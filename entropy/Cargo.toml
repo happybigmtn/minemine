@@ -1,0 +1,42 @@
+[package]
+name = "draupnir-entropy"
+description = "The chain's own randomness: the delay function and its proof, the hourly beacon, and the seats' construction for a round. Integer only, no unsafe code."
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+# This crate, `../mining` and `../bench` form their own small workspace so that the lane that
+# built them did not have to edit `chain/Cargo.toml`. To fold them into the chain's workspace:
+# delete this table, delete `workspace = "../entropy"` from the other two manifests, and add
+# "entropy", "mining" and "bench" to the members of `chain/Cargo.toml`.
+[workspace]
+members = [".", "../mining", "../bench"]
+resolver = "2"
+
+[workspace.dependencies]
+draupnir-entropy = { path = "." }
+draupnir-mining = { path = "../mining" }
+sha2 = { version = "0.10", default-features = false }
+proptest = { version = "1.12", default-features = false, features = ["std"] }
+
+[dependencies]
+sha2 = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+
+[profile.release]
+debug = 0
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+
+[profile.dev]
+debug = 0
+opt-level = 1
+
+[profile.test]
+debug = 0
+opt-level = 3

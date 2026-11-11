@@ -1,0 +1,14 @@
+[package]
+name = "draupnir-mining"
+description = "Mining by the minute: the rules as a pure module the kernel calls. A piece of work for every minute, one claim an hour, pieces checked by lot, equal shares."
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+workspace = "../entropy"
+
+[dependencies]
+draupnir-entropy = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }

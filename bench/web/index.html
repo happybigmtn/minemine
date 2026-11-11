@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Draupnir: what this device can mine</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { font: 16px/1.5 system-ui, sans-serif; max-width: 40rem; margin: 0 auto; padding: 1rem; }
+  h1 { font-size: 1.3rem; }
+  button { font: inherit; padding: 0.7rem 1rem; margin: 0.3rem 0.3rem 0.3rem 0; border-radius: 0.5rem; border: 1px solid; background: none; }
+  button:disabled { opacity: 0.5; }
+  table { border-collapse: collapse; width: 100%; margin: 0.8rem 0; }
+  td, th { text-align: left; padding: 0.3rem 0.5rem; border-bottom: 1px solid #8884; }
+  td.n { text-align: right; font-variant-numeric: tabular-nums; }
+  textarea { width: 100%; height: 9rem; font: 12px/1.4 ui-monospace, monospace; }
+  .big { font-size: 1.6rem; font-variant-numeric: tabular-nums; }
+  label { display: block; margin: 0.5rem 0; }
+  input { font: inherit; width: 8rem; }
+</style>
+</head>
+<body>
+<h1>What this device can mine</h1>
+<p>This page runs Draupnir's mining work in this browser and reports how fast this device does it. Nothing is sent anywhere. Close other apps, keep the screen on, and do not switch away while it runs.</p>
+
+<label>Squarings in one piece <input id="piece" type="number" value="180000" min="1000" step="1000"></label>
+<button id="quick">Quick test (about half a minute)</button>
+<button id="long">Ten minutes flat out</button>
+<p id="status" aria-live="polite"></p>
+
+<p class="big" id="headline"></p>
+<table id="table" hidden>
+  <tbody>
+    <tr><th>Squarings a second (the number to read off)</th><td class="n" id="rate"></td></tr>
+    <tr><th>One piece takes</th><td class="n" id="pieceTime"></td></tr>
+    <tr><th>Share of one core, one piece a minute</th><td class="n" id="share"></td></tr>
+    <tr><th>Proving a piece again, when the lot picks it</th><td class="n" id="proof"></td></tr>
+    <tr><th>Checking a proof</th><td class="n" id="verify"></td></tr>
+    <tr><th>Plain 32-bit arithmetic, for comparison</th><td class="n" id="b32"></td></tr>
+    <tr><th>64-bit arithmetic, for comparison</th><td class="n" id="b64"></td></tr>
+    <tr><th>The browser's own big integers, for comparison</th><td class="n" id="bigint"></td></tr>
+    <tr><th>Flat out for ten minutes: first, last, lowest</th><td class="n" id="sustained">not run</td></tr>
+    <tr><th>Processor cores the browser reports</th><td class="n" id="cores"></td></tr>
+  </tbody>
+</table>
+<p>Send the text below to whoever asked you to run this.</p>
+<textarea id="report" readonly></textarea>
+
+<script type="module">
+  import { quick, sustained } from './bench.js';
+
+  const $ = (id) => document.getElementById(id);
+  const params = new URLSearchParams(location.search);
+  if (params.has('piece')) $('piece').value = params.get('piece');
+  const report = { userAgent: navigator.userAgent, cores: navigator.hardwareConcurrency ?? null, when: new Date().toISOString() };
+  const fmt = (n) => Math.round(n).toLocaleString('en');
+
+  function show() {
+    const q = report.quick;
+    if (q) {
+      $('table').hidden = false;
+      $('headline').textContent = `${fmt(q.b28.per_second)} squarings a second`;
+      $('rate').textContent = fmt(q.b28.per_second);
+      $('pieceTime').textContent = `${q.piece.delay_seconds.toFixed(2)} s for ${fmt(q.piece.t)} squarings`;
+      $('share').textContent = `${((q.piece.delay_seconds / 60) * 100).toFixed(1)}%`;
+      $('proof').textContent = `${q.piece.delay_with_proof_seconds.toFixed(2)} s`;
+      $('verify').textContent = `${(q.piece.verify_seconds * 1000).toFixed(2)} ms`;
+      $('b32').textContent = fmt(q.b32.per_second);
+      $('b64').textContent = fmt(q.b64.per_second);
+      $('bigint').textContent = fmt(q.bigint.per_second);
+      $('cores').textContent = report.cores ?? 'not reported';
+    }
+    const s = report.sustained;
+    if (s) $('sustained').textContent = `${fmt(s.first)}, ${fmt(s.last)}, ${fmt(s.lowest)}`;
+    $('report').value = JSON.stringify(report);
+    window.__results = report;
+  }
+
+  // On a worker, as the app would mine; or on this thread with ?thread=main, which is how
+  // the headless run is throttled.
+  function measure(message, onSlice) {
+    if (params.get('thread') === 'main') {
+      return message.kind === 'quick' ? quick(message.piece, message.seconds, message.runs) : sustained(message.minutes, onSlice);
+    }
+    return new Promise((resolve, reject) => {
+      const worker = new Worker('./worker.js', { type: 'module' });
+      worker.onmessage = (e) => {
+        if (e.data.kind === 'slice') return onSlice?.(e.data.slice);
+        worker.terminate();
+        e.data.kind === 'done' ? resolve(e.data.result) : reject(new Error(e.data.message));
+      };
+      worker.onerror = (e) => reject(new Error(e.message));
+      worker.postMessage(message);
+    });
+  }
+
+  async function go(kind) {
+    $('quick').disabled = $('long').disabled = true;
+    try {
+      if (kind === 'quick') {
+        $('status').textContent = 'Measuring…';
+        report.quick = await measure({ kind: 'quick', piece: Number($('piece').value), seconds: Number(params.get('seconds') ?? 3), runs: Number(params.get('runs') ?? 3) });
+      } else {
+        const minutes = Number(params.get('minutes') ?? 10);
+        report.sustained = await measure({ kind: 'sustained', minutes }, (slice) => {
+          $('status').textContent = `${slice.elapsed_seconds} s of ${minutes * 60}: ${fmt(slice.per_second)} squarings a second`;
+        });
+      }
+      $('status').textContent = 'Done.';
+    } catch (err) {
+      report.error = String(err);
+      $('status').textContent = `It failed: ${err}`;
+    }
+    show();
+    $('quick').disabled = $('long').disabled = false;
+  }
+
+  $('quick').onclick = () => go('quick');
+  $('long').onclick = () => go('long');
+  if (params.has('auto')) go('quick');
+</script>
+</body>
+</html>

@@ -1,0 +1,25 @@
+/* The same squarings with GMP, as the speed a farm would have without writing anything.
+ *
+ *   gcc -O2 -o scratch/gmpref gmpref.c -lgmp && scratch/gmpref 2000000
+ *
+ * GMP's modular exponentiation with the exponent 2^t is t modular squarings in assembly.
+ */
+#include <gmp.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <time.h>
+int main(int argc, char **argv) {
+  unsigned long t = strtoul(argv[1], 0, 10);
+  mpz_t n, x, e, y;
+  mpz_init_set_str(n, "25195908475657893494027183240048398571429282126204032027777137836043662020707595556264018525880784406918290641249515082189298559149176184502808489120072844992687392807287776735971418347270261896375014971824691165077613379859095700097330459748808428401797429100642458691817195118746121515172654632282216869987549182422433637259085141865462043576798423387184774447920739934236584823824281198163815010674810451660377306056201619676256133844143603833904414952634432190114657544454178424020924616515723350778707749817125772467962926386356373289912154831438167899885040445364023527381951378636564391212010397122822120720357", 10);
+  mpz_init_set_str(x, "123456789012345678901234567890123456789", 10);
+  mpz_init(e); mpz_init(y);
+  mpz_setbit(e, t);
+  struct timespec a, b;
+  clock_gettime(CLOCK_MONOTONIC, &a);
+  mpz_powm(y, x, e, n);
+  clock_gettime(CLOCK_MONOTONIC, &b);
+  double s = (b.tv_sec - a.tv_sec) + (b.tv_nsec - a.tv_nsec) / 1e9;
+  printf("gmp %s squarings=%lu seconds=%.4f per_second=%.0f\n", gmp_version, t, s, t / s);
+  return 0;
+}

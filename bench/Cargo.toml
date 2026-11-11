@@ -1,0 +1,11 @@
+[package]
+name = "draupnir-bench"
+description = "Measures the delay function: natively, and compiled to WebAssembly for a browser or a phone."
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+workspace = "../entropy"
+
+[dependencies]
+draupnir-entropy = { workspace = true }
