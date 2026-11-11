@@ -117,7 +117,7 @@ try {
     results.push({ rate, ...q });
     console.log(
       `throttle=${rate} js_loop_per_second=${q.spin.per_second} b28_per_second=${q.b28.per_second} b28_runs=${q.b28.runs.join('/')} ` +
-        `b32_per_second=${q.b32.per_second} b32_runs=${q.b32.runs.join('/')} b64_per_second=${q.b64.per_second} piece_t=${q.piece.t} ` +
+        `b32_per_second=${q.b32.per_second} b32_runs=${q.b32.runs.join('/')} b64_per_second=${q.b64.per_second} bigint_per_second=${q.bigint.per_second} bigint_runs=${q.bigint.runs.join('/')} piece_t=${q.piece.t} ` +
         `piece_seconds=${q.piece.delay_seconds} piece_with_proof_seconds=${q.piece.delay_with_proof_seconds} ` +
         `verify_ms=${(q.piece.verify_seconds * 1000).toFixed(3)}`,
     );

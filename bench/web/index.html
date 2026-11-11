@@ -38,6 +38,7 @@
     <tr><th>Checking a proof</th><td class="n" id="verify"></td></tr>
     <tr><th>Plain 32-bit arithmetic, for comparison</th><td class="n" id="b32"></td></tr>
     <tr><th>64-bit arithmetic, for comparison</th><td class="n" id="b64"></td></tr>
+    <tr><th>The browser's own big integers, for comparison</th><td class="n" id="bigint"></td></tr>
     <tr><th>Flat out for ten minutes: first, last, lowest</th><td class="n" id="sustained">not run</td></tr>
     <tr><th>Processor cores the browser reports</th><td class="n" id="cores"></td></tr>
   </tbody>
@@ -66,6 +67,7 @@
       $('verify').textContent = `${(q.piece.verify_seconds * 1000).toFixed(2)} ms`;
       $('b32').textContent = fmt(q.b32.per_second);
       $('b64').textContent = fmt(q.b64.per_second);
+      $('bigint').textContent = fmt(q.bigint.per_second);
       $('cores').textContent = report.cores ?? 'not reported';
     }
     const s = report.sustained;

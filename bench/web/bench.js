@@ -63,6 +63,55 @@ export function spin(seconds = 1) {
   return { per_second: Math.round(turns / seconds), check: x };
 }
 
+// RSA-2048, for the measurement with the browser's own big integers.
+const N = BigInt(
+  '0xc7970ceedcc3b0754490201a7aa613cd73911081c790f5f1a8726f463550bb5b7ff0db8e1ea1189ec72f93d1650011bd721aeeacc2acde32a04107f0648c2813a31f5b0b7765ff8b44b4b6ffc93384b646eb09c7cf5e8592d40ea33c80039f35b4f14a04b51f7bfd781be4d1673164ba8eb991c2c4d730bbbe35f592bdef524af7e8daefd26c66fc02c479af89d64d373f442709439de66ceb955f3ea37d5159f6135809f85334b5cb1813addc80cd05609f10ac6a95ad65872c909525bdad32bc729592642920f24c61dc5b3c3b7923e56b16a4d9d373d8721f24a3fc0f1b3131f55615172866bccc30f95054c824e733a5eb6817f7bc16399d48c6361cc7e5',
+);
+const R_BITS = 2048;
+
+/**
+ * Squarings a second with the browser's own big integers in Montgomery form: three
+ * multiplications and two truncations a squaring, each done by the browser in native
+ * code. It is not the program the chain runs, only a rival way to do the same work.
+ */
+export function bigint(seconds, runs = 3) {
+  let inv = 1n;
+  for (let k = 0; k < 12; k++) inv = BigInt.asUintN(R_BITS, inv * (2n - N * inv));
+  const nPrime = BigInt.asUintN(R_BITS, -inv);
+  const shift = BigInt(R_BITS);
+  const square = (a, t) => {
+    for (let i = 0; i < t; i++) {
+      const s = a * a;
+      const m = BigInt.asUintN(R_BITS, BigInt.asUintN(R_BITS, s) * nPrime);
+      a = (s + m * N) >> shift;
+      if (a >= N) a -= N;
+    }
+    return a;
+  };
+  const x = 0x1234567890abcdef1234567890abcdefn;
+  // The Montgomery squarings must agree with plain ones: R * (xR^-1)^2... is checked by
+  // squaring a value in Montgomery form and comparing with the plain square.
+  const entered = (x << shift) % N;
+  const left = (square(entered, 3) * 1n) % N;
+  let plain = x;
+  for (let i = 0; i < 3; i++) plain = (plain * plain) % N;
+  if (left !== (plain << shift) % N) throw new Error('the big-integer squaring is wrong');
+  let rate = 0;
+  for (let i = 0; i < 4; i++) {
+    const start = performance.now();
+    square(entered, 5000);
+    rate = Math.max(rate, 5000 / ((performance.now() - start) / 1000));
+  }
+  const count = Math.max(5000, Math.round(rate * seconds));
+  const all = [];
+  for (let i = 0; i < runs; i++) {
+    const start = performance.now();
+    square(entered, count);
+    all.push(Math.round(count / ((performance.now() - start) / 1000)));
+  }
+  return { backend: 'bigint', count, per_second: Math.max(...all), runs: all };
+}
+
 /** One piece of `t` squarings: the delay, the delay with its proof, and the check. */
 export async function piece(t) {
   return bench(['piece', String(t), String(8 << 20)]);
@@ -105,5 +154,6 @@ export async function quick(pieceSquarings, seconds = 3, runs = 3) {
         }
       : p;
   }
-  return { spin: { per_second: Math.max(...loops), runs: loops }, b28, b32, b64, piece: one };
+  const big = bigint(Math.min(seconds, 2), runs);
+  return { spin: { per_second: Math.max(...loops), runs: loops }, b28, b32, b64, bigint: big, piece: one };
 }

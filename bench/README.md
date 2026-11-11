@@ -15,7 +15,7 @@ Measures the delay function that mining, the beacon and a staked round's delay a
 ## On a real phone
 
 1. On a machine the phone can reach, with Rust installed and the target added (`rustup target add wasm32-wasip1`), run `./serve.sh`. It prints the address to open.
-2. On the phone: close other apps, plug nothing in, open the address in Chrome, and tap **Quick test**. Keep the screen on and the page in front until it says Done, about half a minute.
+2. On the phone: close other apps, unplug the charger, open the address in Chrome, and tap **Quick test**. Keep the screen on and the page in front until it says Done, about half a minute.
 3. Read off **Squarings a second**. That one number sets the size of a minute's piece.
 4. Tap **Ten minutes flat out** and hold the phone as you would. When it finishes, note whether it was warm, and how far the battery fell.
 5. Copy the text in the box at the bottom and send it. It holds every figure, the browser's name and the processor count, and nothing else.
