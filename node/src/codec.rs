@@ -114,6 +114,12 @@ impl<'a> Reader<'a> {
         let n = self.u32()? as usize;
         (n <= self.data.len() - self.at).then_some(n)
     }
+    /// A count of things that follow, each of at least `least` bytes: refused if the bytes left
+    /// could not hold that many. A decoder sizes nothing from a count it has not checked so.
+    pub fn count_of(&mut self, least: usize) -> Option<usize> {
+        let n = self.u32()? as usize;
+        (n <= (self.data.len() - self.at) / least.max(1)).then_some(n)
+    }
     /// Text.
     pub fn string(&mut self) -> Option<String> {
         String::from_utf8(self.bytes()?.to_vec()).ok()

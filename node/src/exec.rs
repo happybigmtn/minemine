@@ -912,8 +912,24 @@ impl Chain {
         if block.timestamp < head.time_ms {
             return Err("time went back".into());
         }
-        let got: Vec<SeedId> = block.seeds.iter().map(seed_id).collect();
-        if got != self.seeds_wanted(term, block.view) {
+        // The seeds: the count is checked against the gap of views before anything is built from
+        // it, because the proposer chooses the view; then each seed's view is checked in turn.
+        let first = if same_term { head.view + 1 } else { 1 };
+        let own = u64::from(head.view >= 1);
+        let carried = block.seeds.len() as u64;
+        if carried < own || block.view - first != carried - own {
+            return Err("the block does not carry the seeds it must".into());
+        }
+        let mut ids = block.seeds.iter().map(seed_id);
+        let parents = (own == 1).then_some(SeedId {
+            term: head.term,
+            view: head.view,
+        });
+        let in_order = parents.is_none_or(|id| ids.next() == Some(id))
+            && ids
+                .zip(first..)
+                .all(|(id, view)| id == SeedId { term, view });
+        if !in_order {
             return Err("the block does not carry the seeds it must".into());
         }
         if !block.seeds.iter().all(|seed| checks.seed(seed)) {
@@ -931,15 +947,14 @@ impl Chain {
         if !block.txs.iter().all(|tx| checks.tx(tx)) {
             return Err("a transaction's signature is not its signer's".into());
         }
-        let leader_place = self.place_of(&block.leader);
-        if !self
-            .registry
-            .term_at(block.height)
-            .set
-            .contains(&block.leader)
-        {
-            return Err("the leader holds no place in the term".into());
+        // The leader is the one the library's round-robin gives the view: the participant at
+        // (epoch + view) mod n in ascending key order. Only that validator is credited the turn.
+        let set = &self.registry.term_at(block.height).set;
+        let turn = (term.wrapping_add(block.view) % set.len().max(1) as u64) as usize;
+        if set.get(turn) != Some(&block.leader) {
+            return Err("the leader is not the leader of the view".into());
         }
+        let leader_place = self.place_of(&block.leader);
 
         let mut next = self.clone();
         let rules = next.config.node;
@@ -1179,7 +1194,6 @@ impl Chain {
             }
         }
         let set = next.registry.term_at(block.height).set.clone();
-        let first = if same_term { head.view + 1 } else { 1 };
         for view in first..block.view {
             // The library's round-robin: the leader of a view is the participant at
             // (epoch + view) mod n, in ascending key order.

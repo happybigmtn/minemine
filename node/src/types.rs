@@ -39,6 +39,11 @@ pub const MAX_BLOCK_BYTES: usize = 1024 * 1024;
 /// The most transactions of the chain's own lane (registry, ceremony, delay results) in a block.
 pub const CHAIN_LANE: usize = 64;
 
+/// The fewest bytes a transaction is: signer, nonce, a one-byte call and the signature.
+pub const MIN_TX_BYTES: usize = 32 + 8 + 1 + 64;
+/// The fewest bytes a seed takes in a block: its length and one byte.
+pub const MIN_SEED_BYTES: usize = 5;
+
 /// Decode one of the library's types from a slice.
 pub fn dec<T: DecodeExt<()>>(data: &[u8]) -> Option<T> {
     T::decode(Bytes::copy_from_slice(data)).ok()
@@ -450,14 +455,16 @@ impl Block {
         let parent_view = r.u64()?;
         let timestamp = r.u64()?;
         let leader = r.arr()?;
-        let n = r.count()?;
-        let mut seeds = Vec::with_capacity(n);
+        // Nothing is allocated from a count: each is checked against the bytes that are left,
+        // at the least size of what it counts, and the vectors grow as elements decode.
+        let n = r.count_of(MIN_SEED_BYTES)?;
+        let mut seeds = Vec::new();
         for _ in 0..n {
             seeds.push(dec::<Seed>(r.bytes()?)?);
         }
         let state_root = r.arr()?;
-        let n = r.count()?;
-        let mut txs = Vec::with_capacity(n);
+        let n = r.count_of(MIN_TX_BYTES)?;
+        let mut txs = Vec::new();
         for _ in 0..n {
             txs.push(Tx::read(&mut r)?);
         }

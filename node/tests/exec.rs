@@ -297,6 +297,22 @@ fn a_block_that_breaks_a_rule_of_the_chain_is_not_valid() {
         "the nonce is signed"
     );
     assert!(refused(&|b| b.leader = [7; 32]).contains("leader"));
+    // A validator of the term that is not the view's leader cannot take the turn.
+    let set = sim.chain.registry.term().set.clone();
+    let other = *set.iter().find(|k| **k != good.leader).unwrap();
+    assert!(refused(&|b| b.leader = other).contains("leader"));
+    // A view far ahead is refused on its count of seeds, before anything is sized from the gap.
+    let began = std::time::Instant::now();
+    assert!(refused(&|b| b.view = u64::MAX - 1).contains("seeds"));
+    assert!(refused(&|b| {
+        b.view = 1 << 40;
+        b.seeds.clear();
+    })
+    .contains("seeds"));
+    assert!(began.elapsed() < std::time::Duration::from_secs(2));
+    // Each carried seed is of its own view, in order.
+    let stray = sim.seed(mine_table::SeedId { term: 0, view: 9 });
+    assert!(refused(&|b| b.seeds[2] = stray.clone()).contains("seeds"));
     // The chain's own lane holds 64 transactions.
     let many: Vec<_> = (0..65)
         .map(|i| {
@@ -514,4 +530,33 @@ fn a_seat_that_misses_an_opening_is_counted_on_the_chain() {
         sim.block(200, txs).receipts[0].why,
         "table/link-not-of-the-chain"
     );
+}
+
+#[test]
+fn a_decoder_sizes_nothing_from_a_count_it_has_not_checked() {
+    use mine_node::codec::{Reader, Writer};
+    use mine_node::types::{MIN_SEED_BYTES, MIN_TX_BYTES};
+    // A megabyte that claims a million transactions holds at most 9,986 of the smallest.
+    let mut w = Writer::default();
+    w.count(1_000_000);
+    w.fixed(&vec![0u8; 1 << 20]);
+    assert_eq!(Reader::new(&w.0).count_of(MIN_TX_BYTES), None);
+    assert_eq!(Reader::new(&w.0).count_of(MIN_SEED_BYTES), None);
+    let mut w = Writer::default();
+    w.count(3);
+    w.fixed(&[0u8; 3 * MIN_TX_BYTES]);
+    assert_eq!(Reader::new(&w.0).count_of(MIN_TX_BYTES), Some(3));
+    w.0.pop();
+    assert_eq!(Reader::new(&w.0).count_of(MIN_TX_BYTES), None);
+    // A block whose counts lie is refused, whichever count it is.
+    let sim = sim(4);
+    let (good, ..) = sim.build(200, 1, Vec::new()).unwrap();
+    let bytes = good.encode();
+    let seeds_at = 32 + 5 * 8 + 32;
+    for at in [seeds_at, bytes.len() - 4] {
+        let mut lying = bytes.clone();
+        lying[at..at + 4].copy_from_slice(&u32::MAX.to_be_bytes());
+        lying.extend_from_slice(&vec![0u8; 500_000]);
+        assert_eq!(Block::decode(&lying), None);
+    }
 }
