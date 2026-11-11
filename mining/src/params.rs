@@ -47,8 +47,8 @@ impl Params {
         Params {
             chain,
             genesis_ms,
-            piece_squarings: 100_000,
-            beacon_squarings: 40_000_000,
+            piece_squarings: 180_000,
+            beacon_squarings: 36_000_000,
             checks: 3,
             first_hour_pool: 15_000 * MINE,
             halving_hours: 15_000,
