@@ -1,0 +1,10 @@
+[package]
+name = "mine-core"
+description = "The heat engine every MINE game runs on, ported from platform/core: deterministic, integer only."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+sha3 = { workspace = true }

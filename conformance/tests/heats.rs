@@ -1,0 +1,260 @@
+//! Drives the Rust heat with the inputs the TypeScript heat was given and requires the same
+//! events, states, scores, views, refusals, logs and hashes.
+use mine_conformance::{field, int, ints, list, read, read_json, text};
+use mine_conformance::high_card::HighCard;
+use mine_core::{
+    action_cue, hex, keccak256, local_seed, parse_seed, payouts, replay, Action, GameModule, Heat, HeatConfig, HeatEvent, HeatStatus, Json, PaidSeat, Scheme, SeatInit,
+    SeedSource,
+};
+use mine_roulette::Roulette;
+
+fn config(c: &Json) -> HeatConfig {
+    HeatConfig {
+        game: text(field(c, "game")).to_string(),
+        seats: int(field(c, "seats")) as usize,
+        buy_in: text(field(c, "buyIn")).to_string(),
+        payout_bps: ints(field(c, "payoutBps")).into_iter().map(|b| b as u32).collect(),
+        scheme: c.get("scheme").map(|s| Scheme::parse(text(s)).expect("a scheme")),
+        heats: None,
+        tally: None,
+        room: None,
+        options: field(c, "options").clone(),
+    }
+}
+
+fn seat_init(j: &Json) -> SeatInit {
+    let paid = j.get("paid").map(|p| PaidSeat {
+        heat: text(field(p, "heat")).to_string(),
+        key: text(field(p, "key")).to_string(),
+        buy_in: text(field(p, "buyIn")).to_string(),
+        seat: int(field(p, "seat")) as usize,
+        reference: text(field(p, "ref")).to_string(),
+    });
+    SeatInit { name: text(field(j, "name")).to_string(), bot: field(j, "bot").as_bool().expect("bot"), key: j.get("key").map(|k| text(k).to_string()), paid }
+}
+
+fn refusal_json(r: Option<mine_core::Refusal>) -> Json {
+    r.map_or(Json::Null, |r| Json::Str(r.refused))
+}
+
+#[derive(Default)]
+struct Counts {
+    heats: usize,
+    inputs: usize,
+    events: usize,
+    refusals: usize,
+    views: usize,
+}
+
+struct Player<G: GameModule> {
+    heat: Heat<G>,
+    roll: [u8; 32],
+    step: usize,
+    counts: Counts,
+}
+
+impl<G: GameModule + Clone> Player<G> {
+    /// Compare everything the heat shows after one input with the vector's digest of it.
+    fn check(&mut self, v: &Json, input: &[Json], events: &[HeatEvent], at: i64) -> Result<(), String> {
+        let heat = &self.heat;
+        let seats = heat.config().seats;
+        let state = heat.game().state_json(heat.state().expect("a started heat has a state"));
+        let views: Vec<Json> = (0..seats).map(Some).chain([None]).map(|seat| heat.view(seat, at).expect("a started heat has views").to_json()).collect();
+        let e = Json::Arr(events.iter().map(HeatEvent::to_json).collect());
+        let c = Json::arr(heat.scores());
+        // The cue each viewer gets for each accepted action: in a sealed phase only the seat itself sees what it was.
+        let viewers = || (0..seats).map(Some).chain([None]);
+        let acts = events.iter().filter(|e| matches!(e, HeatEvent::Action { .. }));
+        let k = Json::Arr(acts.map(|e| Json::Arr(viewers().map(|viewer| action_cue(e, viewer).expect("an action has a cue").to_json()).collect())).collect());
+        let out = Json::obj([("e", e.clone()), ("s", state.clone()), ("c", c.clone()), ("v", Json::Arr(views)), ("k", k)]);
+        let digest = keccak256(out.canonical().as_bytes());
+        let mut both = self.roll.to_vec();
+        both.extend_from_slice(&digest);
+        self.roll = keccak256(&both);
+        self.counts.inputs += 1;
+        self.counts.events += events.len();
+        self.counts.views += seats + 1;
+        let want = text(input.last().expect("a digest"));
+        let step = self.step;
+        self.step += 1;
+        if let Some(full) = v.get("full") {
+            let f = &list(full)[step];
+            for (key, got) in [("e", &e), ("s", &state), ("c", &c)] {
+                if field(f, key) != got {
+                    return Err(format!("{key} differs\n  rust {}\n  ts   {}", got.canonical(), field(f, key).canonical()));
+                }
+            }
+        }
+        if &hex(&digest)[2..8] != want {
+            return Err(format!("digest {} is not {want}\n  events {}\n  state {}", &hex(&digest)[2..8], e.canonical(), state.canonical()));
+        }
+        Ok(())
+    }
+}
+
+fn play(v: &Json) -> Result<Counts, String> {
+    match text(field(field(v, "config"), "game")) {
+        "roulette" => play_game(v, Roulette),
+        "high-card" => play_game(v, HighCard { quick: field(v, "quick") == &Json::Bool(true) }),
+        other => Err(format!("no Rust port of {other}")),
+    }
+}
+
+fn play_game<G: GameModule + Clone>(v: &Json, game: G) -> Result<Counts, String> {
+    let master = text(field(v, "master"));
+    let seeds = if field(v, "delaySeeds") == &Json::Bool(true) { SeedSource::Fixed { init: local_seed(master, None), rounds: Vec::new() } } else { SeedSource::Local(master.to_string()) };
+    let heat = Heat::new(game.clone(), text(field(v, "id")), config(field(v, "config")), seeds)?;
+    let mut p = Player { heat, roll: [0; 32], step: 0, counts: Counts::default() };
+    for (n, input) in list(field(v, "inputs")).iter().enumerate() {
+        let input = list(input);
+        let fail = |why: String| format!("input {n} {}: {why}", Json::Arr(input.to_vec()).canonical());
+        match text(&input[0]) {
+            "j" => {
+                let got = match p.heat.join(seat_init(&input[1])) {
+                    Ok(seat) => Json::from(seat),
+                    Err(r) => Json::Str(r.refused),
+                };
+                if got != input[2] {
+                    return Err(fail(format!("join gave {}", got.canonical())));
+                }
+            }
+            "trim" => {
+                let bps: Option<Vec<u32>> = input[1].as_arr().map(|b| b.iter().map(|b| int(b) as u32).collect());
+                let got = refusal_json(p.heat.trim(bps.as_deref()));
+                if got != input[2] {
+                    return Err(fail(format!("trim gave {}", got.canonical())));
+                }
+            }
+            "s" => {
+                let at = int(&input[1]);
+                let events = p.heat.start(at)?;
+                p.check(v, input, &events, at).map_err(fail)?;
+            }
+            tag @ ("a" | "b") => {
+                let (seat, at) = (int(&input[1]) as usize, int(&input[2]));
+                let (action, want) = if tag == "b" {
+                    (Action::new("bet").with_str("target", text(&input[3])).with_int("amount", int(&input[4])), Json::Null)
+                } else {
+                    (Action::from_json(&input[3]).map_err(|r| fail(r.refused))?, input[4].clone())
+                };
+                let (refusal, events) = p.heat.act(seat, &action, at);
+                p.counts.refusals += refusal.is_some() as usize;
+                let got = refusal_json(refusal);
+                if got != want {
+                    return Err(fail(format!("the refusal was {}", got.canonical())));
+                }
+                p.check(v, input, &events, at).map_err(fail)?;
+            }
+            "t" => {
+                let at = int(&input[1]);
+                let events = p.heat.tick(at);
+                p.check(v, input, &events, at).map_err(fail)?;
+            }
+            "l" => {
+                let events = p.heat.set_live(int(&input[1]) as usize, int(&input[2]) == 1, input[3].as_int());
+                p.check(v, input, &events, int(&input[4])).map_err(fail)?;
+            }
+            "seed" => {
+                if p.heat.seed_wanted() != Some(int(&input[1]) as u32) {
+                    return Err(fail(format!("the heat wants the seed of {:?}", p.heat.seed_wanted())));
+                }
+                p.heat.set_round_seed(int(&input[1]) as u32, parse_seed(text(&input[2])).expect("a seed"));
+            }
+            other => return Err(fail(format!("unknown input {other}"))),
+        }
+    }
+    if p.heat.status() != HeatStatus::Over {
+        return Err("the heat did not end".into());
+    }
+    let r = p.heat.result().ok_or("the heat has no result")?;
+    let places = Json::Arr(r.places.iter().map(|g| Json::arr(g.iter().copied())).collect());
+    let shares = Json::Arr(r.shares.iter().map(|&(b, n)| Json::arr([b, n])).collect());
+    let pool: u128 = text(field(v, "pool")).parse().expect("a pool");
+    let paid = payouts(&r.places, &p.heat.config().payout_bps, pool);
+    let checks = [
+        ("roll", Json::Str(hex(&p.roll))),
+        ("scores", Json::arr(r.scores.iter().copied())),
+        ("ranks", Json::arr(r.ranks.iter().copied())),
+        ("places", places),
+        ("shares", shares),
+        ("logHash", Json::Str(hex(&r.log_hash))),
+        ("scoresHash", Json::Str(hex(&r.scores_hash))),
+        ("settleScores", Json::Arr(r.settle_scores.iter().map(|s| Json::Str(s.to_string())).collect())),
+        ("payouts", Json::Arr(paid.iter().map(|s| Json::Str(s.to_string())).collect())),
+    ];
+    for (key, got) in checks {
+        if field(v, key) != &got {
+            return Err(format!("{key} is {}, the vector has {}", got.canonical(), field(v, key).canonical()));
+        }
+    }
+    if let Some(log) = v.get("log") {
+        if text(log) != r.log {
+            return Err(format!("the log differs\n  rust {}\n  ts   {}", r.log, text(log)));
+        }
+    }
+    let replayed = replay(&r.log, game)?;
+    let rounds = Json::Arr(replayed.round_scores.iter().map(|s| Json::arr(s.iter().copied())).collect());
+    if replayed.scores != r.scores || replayed.scores_hash != r.scores_hash || replayed.shares != r.shares || field(v, "roundScores") != &rounds {
+        return Err("the replay disagrees with the heat".into());
+    }
+    p.counts.heats = 1;
+    Ok(p.counts)
+}
+
+#[test]
+fn rust_heats_match_the_typescript_engine() {
+    let started = std::time::Instant::now();
+    let text = read("heats.jsonl");
+    let lines: Vec<&str> = text.lines().collect();
+    let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).min(16);
+    let results: Vec<(i64, Result<Counts, String>)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|w| {
+                let lines = &lines;
+                scope.spawn(move || {
+                    let mine = lines.iter().skip(w).step_by(workers);
+                    mine.map(|line| {
+                        let v = Json::parse(line).expect("a vector is JSON");
+                        (int(field(&v, "index")), play(&v))
+                    })
+                    .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        handles.into_iter().flat_map(|h| h.join().expect("a worker finished")).collect()
+    });
+    let mut total = Counts::default();
+    let mut failures = Vec::new();
+    for (index, result) in results {
+        match result {
+            Ok(c) => {
+                total.heats += c.heats;
+                total.inputs += c.inputs;
+                total.events += c.events;
+                total.refusals += c.refusals;
+                total.views += c.views;
+            }
+            Err(why) => failures.push(format!("heat {index}: {why}")),
+        }
+    }
+    failures.sort();
+    println!(
+        "{} heats, {} inputs, {} events, {} refusals, {} views compared in {:?}; {} heats failed",
+        total.heats,
+        total.inputs,
+        total.events,
+        total.refusals,
+        total.views,
+        started.elapsed(),
+        failures.len()
+    );
+    for f in failures.iter().take(3) {
+        println!("{}", &f[..f.len().min(3000)]);
+    }
+    assert!(failures.is_empty(), "{} heats differ from the TypeScript engine", failures.len());
+    let counts = read_json("counts.json");
+    for (key, got) in [("heats", total.heats), ("inputs", total.inputs), ("events", total.events), ("refusals", total.refusals), ("views", total.views)] {
+        assert_eq!(int(field(&counts, key)) as usize, got, "{key}");
+    }
+    assert!(total.heats >= 600 || std::env::var("MINE_VECTORS").is_ok());
+}

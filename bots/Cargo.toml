@@ -1,0 +1,11 @@
+[package]
+name = "mine-bots"
+description = "Off-chain house bots: strategy presets and bot timing. Floats are allowed here and nowhere in the rules."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+mine-core = { workspace = true }
+mine-roulette = { workspace = true }

@@ -1,0 +1,12 @@
+[package]
+name = "mine-conformance"
+description = "Vectors from the TypeScript engine and the tests that hold the Rust port to them."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+mine-core = { workspace = true }
+mine-roulette = { workspace = true }
+mine-bots = { workspace = true }
