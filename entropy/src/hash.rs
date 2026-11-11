@@ -196,12 +196,36 @@ mod tests {
 
     #[test]
     fn below_rejects_the_uneven_tail() {
-        // For n = 2^63 + 1 only values up to 2^63 are accepted, so every result is a value
-        // the stream produced unchanged.
+        // For n = 2^63 + 1 only raw values up to 2^63 are accepted, and those are their
+        // own remainders. So the draws are exactly the raw values that are not above
+        // 2^63, in order, and about half the raw values are thrown away.
         let n = (1u64 << 63) + 1;
+        let mut raw = Stream::new("test", &[1; 32]);
         let mut s = Stream::new("test", &[1; 32]);
+        let mut thrown = 0;
         for _ in 0..200 {
-            assert!(s.below(n) < n);
+            let expected = loop {
+                let v = raw.next_u64();
+                if v <= 1 << 63 {
+                    break v;
+                }
+                thrown += 1;
+            };
+            assert_eq!(s.below(n), expected);
+        }
+        assert!((120..290).contains(&thrown), "{thrown}");
+        // The same for amounts of money.
+        let n = (1u128 << 127) + 1;
+        let mut raw = Stream::new("test", &[2; 32]);
+        let mut s = Stream::new("test", &[2; 32]);
+        for _ in 0..100 {
+            let expected = loop {
+                let v = raw.next_u128();
+                if v <= 1 << 127 {
+                    break v;
+                }
+            };
+            assert_eq!(s.below_u128(n), expected);
         }
     }
 
