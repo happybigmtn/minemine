@@ -571,6 +571,20 @@ impl Motion {
         })
     }
 
+    /// The motion's canonical bytes, as a transaction carries it.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = Writer::default();
+        self.write(&mut w);
+        w.0
+    }
+
+    /// A motion from its canonical bytes; none for any other bytes.
+    pub fn decode(bytes: &[u8]) -> Option<Motion> {
+        let mut r = Reader(bytes);
+        let motion = Motion::read(&mut r)?;
+        r.done().then_some(motion)
+    }
+
     fn names(&self, id: &OperatorId) -> bool {
         match self {
             Motion::Admit { operator, .. } | Motion::Tenure { operator, .. } => operator == id,
@@ -1059,6 +1073,66 @@ impl Registry {
             last_rekey_week: 0,
             closed_day: 0,
         })
+    }
+
+    /// The registry of a measurement network smaller than the launch set: one to seven project
+    /// operators in the lowest places of the Home stage and the other places vacant. Never a
+    /// real chain's first block: [`Registry::genesis`] is, and it takes exactly seven. Such a
+    /// network cannot leave Home, because the move to Spread asks for all seven places.
+    pub fn genesis_local(
+        chain_id: [u8; 32],
+        rules: Rules,
+        project_operators: Vec<(OperatorId, OperatorInfo)>,
+        genesis_key: Vec<u8>,
+    ) -> Result<Registry, Refusal> {
+        let n = project_operators.len();
+        if n == GENESIS_PLACES {
+            return Registry::genesis(chain_id, rules, project_operators, genesis_key);
+        }
+        if n == 0 || n > GENESIS_PLACES {
+            return Err(Refusal::GenesisCount);
+        }
+        // Fill the set to seven with stand-ins, build the real genesis, then vacate them.
+        let mut padded = project_operators;
+        let real: BTreeSet<OperatorId> = padded.iter().map(|(id, _)| *id).collect();
+        if real.len() != n {
+            return Err(Refusal::GenesisCount);
+        }
+        let mut filler = 0u8;
+        while padded.len() < GENESIS_PLACES {
+            let id = [0xff - filler; 32];
+            filler += 1;
+            if real.contains(&id) {
+                return Err(Refusal::GenesisCount);
+            }
+            let info = OperatorInfo {
+                account: id,
+                host: 0,
+                country: *b"--",
+                gateway: String::new(),
+            };
+            padded.push((id, info));
+        }
+        let mut registry = Registry::genesis(chain_id, rules, padded, genesis_key)?;
+        registry.operators.retain(|id, _| real.contains(id));
+        let set: Vec<OperatorId> = registry.operators.keys().copied().collect();
+        registry.places = (0..GENESIS_PLACES)
+            .map(|place| set.get(place).copied())
+            .collect();
+        for (place, id) in set.iter().enumerate() {
+            let op = registry.operators.get_mut(id).expect("just listed");
+            op.status = Status::Seated {
+                place: place as u8,
+                drawn_until_week: None,
+            };
+        }
+        registry.terms[0].set = set;
+        Ok(registry)
+    }
+
+    /// The nonce an operator's next signed input must carry; 0 for one not yet registered.
+    pub fn nonce_of(&self, id: &OperatorId) -> u64 {
+        self.operators.get(id).map_or(0, |op| op.nonce)
     }
 
     // ---------------------------------------------------------------- reading

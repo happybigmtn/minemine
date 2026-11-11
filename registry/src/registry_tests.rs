@@ -2690,3 +2690,48 @@ fn rehearsal_spread_to_shared_key_with_four_outsiders() {
     }
     assert_eq!(late, client);
 }
+
+#[test]
+fn a_local_network_seats_fewer_than_seven_and_cannot_leave_home() {
+    let make = |n: u64| -> Vec<(OperatorId, OperatorInfo)> {
+        (0..n)
+            .map(|i| {
+                let info = OperatorInfo {
+                    account: account(i),
+                    host: i as u32,
+                    country: if i % 2 == 0 { *b"DE" } else { *b"FR" },
+                    gateway: String::new(),
+                };
+                (id_of(&secret_project(i)), info)
+            })
+            .collect()
+    };
+    let local = |n| Registry::genesis_local(CHAIN, Rules::settled(), make(n), b"key".to_vec());
+    assert_eq!(local(0).err(), Some(Refusal::GenesisCount));
+    assert_eq!(local(8).err(), Some(Refusal::GenesisCount));
+    let reg = local(4).unwrap();
+    assert_eq!(reg.seated().len(), 4);
+    assert_eq!(reg.quorum(), 3);
+    assert_eq!(reg.places.len(), 7);
+    assert_eq!(reg.term().set, reg.seated());
+    assert_eq!(Registry::decode(&reg.encode()).unwrap(), reg);
+    assert_eq!(reg.plan(Ctx { height: 1, day: 0 }), None);
+    // Seven through the same door is the launch set itself.
+    assert_eq!(
+        local(7).unwrap(),
+        Registry::genesis(CHAIN, Rules::settled(), make(7), b"key".to_vec()).unwrap()
+    );
+    // A motion has one byte form.
+    let motion = Motion::Advance { to: Stage::Spread };
+    assert_eq!(Motion::decode(&motion.encode()), Some(motion));
+    assert_eq!(Motion::decode(&[2, 1, 0]), None);
+    // Four operators cannot be ready for Spread.
+    let mut reg = reg;
+    let voter = reg.seated()[0];
+    let vote = Input::Vote {
+        signer: voter,
+        nonce: 0,
+        motion,
+    };
+    assert!(reg.apply(Ctx { height: 2, day: 0 }, vote).is_err());
+}
