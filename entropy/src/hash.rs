@@ -94,6 +94,40 @@ impl Stream {
         }
     }
 
+    /// The next 16 bytes as a big-endian integer.
+    pub fn next_u128(&mut self) -> u128 {
+        ((self.next_u64() as u128) << 64) | self.next_u64() as u128
+    }
+
+    /// A uniform integer in `0..n` for amounts too large for [`Stream::below`].
+    ///
+    /// # Panics
+    ///
+    /// If `n` is zero.
+    pub fn below_u128(&mut self, n: u128) -> u128 {
+        assert!(n > 0, "a draw needs at least one outcome");
+        let reject_from = u128::MAX - (u128::MAX % n + 1) % n;
+        loop {
+            let v = self.next_u128();
+            if v <= reject_from {
+                return v % n;
+            }
+        }
+    }
+
+    /// True with probability `num / den`, exactly, for amounts of money.
+    ///
+    /// # Panics
+    ///
+    /// If `den` is zero or `num > den`.
+    pub fn chance_u128(&mut self, num: u128, den: u128) -> bool {
+        assert!(
+            den > 0 && num <= den,
+            "a chance is a fraction between 0 and 1"
+        );
+        self.below_u128(den) < num
+    }
+
     /// True with probability `num / den`, exactly.
     ///
     /// # Panics

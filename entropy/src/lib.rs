@@ -15,8 +15,11 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod beacon;
 pub mod hash;
+pub mod merkle;
 pub mod modulus;
 pub mod mont;
 pub mod prime;
+pub mod seat;
 pub mod vdf;
