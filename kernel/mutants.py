@@ -4,7 +4,7 @@
 Each mutant below breaks one rule of the kernel in a scratch copy of the crate, then runs a set of
 tests there. A mutant that the tests do not catch is a hole in the tests. Run from chain/kernel:
 
-    python3 mutants.py            # the property tests and the wall test
+    python3 mutants.py            # the property tests, the wall and the ratio
     python3 mutants.py --rules    # the property tests and the rule tests
 
 The copy lives under scratch/ (ignored by git) and is removed at the end.
@@ -35,6 +35,8 @@ MUTANTS = [
     ("a transfer credits one unit more than it takes", "src/apply.rs", "            s.debit(from, amount)?;\n            s.credit(to, amount);", "            s.debit(from, amount)?;\n            s.credit(to, amount + 1);", "4 balances"),
     ("a refunded table keeps its pool", "src/tables.rs", "            give_back(s, seat.payee, table.buy_in, seat.bound);", "", "6 held buy-ins"),
     ("a table's payout skims one unit to an account that is not at the table", "src/tables.rs", "            s.credit(id, amount);\n            instruct::mine_arrived(s, id, amount, false, effects);", "            let skim = amount.min(1);\n            s.credit(id, amount - skim);\n            let other = s.params.keys.treasury;\n            s.credit(other, skim);\n            instruct::mine_arrived(s, id, amount - skim, false, effects);", "5 the wall"),
+    ("the wide division drops a bit of the quotient", "src/num.rs", "q |= 1 << i;", "q |= 1 << (i & 126);", "every ratio is the exact ratio rounded down"),
+    ("the wide product loses a carry", "src/num.rs", "let hi = high + (mid1 >> 64) + (mid2 >> 64) + carry;", "let hi = high + (mid1 >> 64) + (mid2 >> 64);", "every ratio is the exact ratio rounded down"),
     ("an Ember is made for every swap fee", "src/market.rs", "s.revenue.embers_today = add(s.revenue.embers_today, fee_embers);", "s.revenue.embers_today = add(s.revenue.embers_today, fee_embers + fee_embers);", "12 no Ember is ever made"),
 ]
 
@@ -44,7 +46,7 @@ def run(tests):
     return done.returncode == 0
 
 def main():
-    tests = ["properties", "wall"]
+    tests = ["properties", "wall", "ratio"]
     if "--rules" in sys.argv:
         tests += sorted(p.stem for p in (HERE / "tests").glob("rules_*.rs"))
     if WORK.exists():

@@ -3,8 +3,50 @@
 
 /// An account: the 32 bytes of the key that signs for it. The kernel never checks a signature; the
 /// node does that before it orders a transaction (see `Tx`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug)]
 pub struct AccountId(pub [u8; 32]);
+
+impl AccountId {
+    /// The key as two numbers, high half first. Comparing these is comparing the bytes in order.
+    ///
+    /// Equality and order are written on the two halves and not derived, because the derived
+    /// forms compare byte by byte in a loop, and every loop a model checker meets must be
+    /// unwound: with this, comparing two keys costs it two comparisons of numbers.
+    #[inline]
+    pub fn halves(&self) -> (u128, u128) {
+        let b = &self.0;
+        (
+            u128::from_be_bytes([
+                b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12],
+                b[13], b[14], b[15],
+            ]),
+            u128::from_be_bytes([
+                b[16], b[17], b[18], b[19], b[20], b[21], b[22], b[23], b[24], b[25], b[26], b[27],
+                b[28], b[29], b[30], b[31],
+            ]),
+        )
+    }
+}
+
+impl PartialEq for AccountId {
+    fn eq(&self, other: &AccountId) -> bool {
+        self.halves() == other.halves()
+    }
+}
+
+impl Eq for AccountId {}
+
+impl PartialOrd for AccountId {
+    fn partial_cmp(&self, other: &AccountId) -> Option<core::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for AccountId {
+    fn cmp(&self, other: &AccountId) -> core::cmp::Ordering {
+        self.halves().cmp(&other.halves())
+    }
+}
 
 /// One of the two assets of incubation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -139,4 +181,31 @@ pub enum PlaceHolder {
     Project,
     /// An outside operator, paid to this account.
     Outsider(AccountId),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keys_compare_as_their_bytes_do() {
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for round in 0..20_000 {
+            let mut a = [0u8; 32];
+            let mut b = [0u8; 32];
+            for i in 0..32 {
+                a[i] = next() as u8;
+                // Often equal up to a point, so that the order is decided late.
+                b[i] = if (round % 33) > i { a[i] } else { next() as u8 };
+            }
+            assert_eq!(AccountId(a).cmp(&AccountId(b)), a.cmp(&b));
+            assert_eq!(AccountId(a) == AccountId(b), a == b);
+        }
+    }
 }
