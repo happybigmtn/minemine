@@ -1,0 +1,9 @@
+[package]
+name = "mine-validator"
+description = "The validator binary: consensus, execution and a gateway in one process."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]

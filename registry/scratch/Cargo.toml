@@ -1,0 +1,35 @@
+[workspace]
+resolver = "2"
+members = ["mine-registry"]
+# The kernel keeps its own workspace (chain/kernel/LANE-REPORT.md); the node lane depends on it by path.
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+sha3 = "0.10"
+commonware-codec = "2026.10.0"
+commonware-consensus = "2026.10.0"
+commonware-cryptography = { version = "2026.10.0", features = ["std"] }
+commonware-utils = "2026.10.0"
+commonware-parallel = { version = "2026.10.0", features = ["std"] }
+commonware-math = "2026.10.0"
+rand = { version = "0.10", features = ["std_rng"] }
+rand_core = "0.10"
+proptest = { version = "1", default-features = false, features = ["std"] }
+
+[profile.release]
+debug = 0
+# The kernel's sums must stop the process, not wrap (chain/kernel/LANE-REPORT.md).
+overflow-checks = true
+
+[profile.dev]
+debug = 0
+opt-level = 1
+
+[profile.test]
+debug = 0
+opt-level = 1
