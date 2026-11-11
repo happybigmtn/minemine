@@ -4,6 +4,27 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "The MINE app chain's validator, gateway, bots and local network on Commonware."
+description = "Draupnir's node: blocks, execution on the money kernel and the table layer, the incremental state root, consensus on Commonware's Simplex with the threshold scheme, and the key ceremony."
 
 [dependencies]
+mine-core.workspace = true
+mine-kernel.workspace = true
+mine-table.workspace = true
+mine-registry.workspace = true
+bytes = "1.12"
+commonware-actor = "2026.10.0"
+commonware-codec.workspace = true
+commonware-consensus.workspace = true
+commonware-cryptography.workspace = true
+commonware-macros = "2026.10.0"
+commonware-p2p = "2026.10.0"
+commonware-parallel.workspace = true
+commonware-runtime = "2026.10.0"
+commonware-stream = "2026.10.0"
+commonware-utils.workspace = true
+rand.workspace = true
+rand_core.workspace = true
+tracing = "0.1"
+
+[dev-dependencies]
+proptest.workspace = true

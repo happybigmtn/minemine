@@ -80,7 +80,13 @@ pub struct Proof {
 impl Tree {
     /// An empty tree.
     pub fn new() -> Tree {
-        Tree { buckets: BTreeMap::new(), nodes: BTreeMap::new(), dirty: BTreeSet::new(), empty: empties(), leaves: 0 }
+        Tree {
+            buckets: BTreeMap::new(),
+            nodes: BTreeMap::new(),
+            dirty: BTreeSet::new(),
+            empty: empties(),
+            leaves: 0,
+        }
     }
 
     /// How many leaves the tree holds.
@@ -128,7 +134,10 @@ impl Tree {
     }
 
     fn node(&self, position: u32, height: usize) -> Hash {
-        self.nodes.get(&position).copied().unwrap_or(self.empty[height])
+        self.nodes
+            .get(&position)
+            .copied()
+            .unwrap_or(self.empty[height])
     }
 
     fn store(&mut self, position: u32, height: usize, hash: Hash) {
@@ -143,14 +152,20 @@ impl Tree {
     pub fn root(&mut self) -> Hash {
         let mut level: BTreeSet<u32> = BTreeSet::new();
         for b in std::mem::take(&mut self.dirty) {
-            let hash = self.buckets.get(&b).map_or([0; 32], |bucket| bucket_hash(bucket));
+            let hash = self
+                .buckets
+                .get(&b)
+                .map_or([0; 32], |bucket| bucket_hash(bucket));
             self.store(BUCKETS + b, 0, hash);
             level.insert((BUCKETS + b) / 2);
         }
         for height in 1..=DEPTH as usize {
             let mut above = BTreeSet::new();
             for position in level {
-                let hash = node_hash(&self.node(position * 2, height - 1), &self.node(position * 2 + 1, height - 1));
+                let hash = node_hash(
+                    &self.node(position * 2, height - 1),
+                    &self.node(position * 2 + 1, height - 1),
+                );
                 self.store(position, height, hash);
                 above.insert(position / 2);
             }
@@ -169,7 +184,14 @@ impl Tree {
             siblings.push(self.node(position ^ 1, height));
             position /= 2;
         }
-        Proof { bucket: self.buckets.get(&b).map(|bucket| bucket.as_ref().clone()).unwrap_or_default(), siblings }
+        Proof {
+            bucket: self
+                .buckets
+                .get(&b)
+                .map(|bucket| bucket.as_ref().clone())
+                .unwrap_or_default(),
+            siblings,
+        }
     }
 }
 
@@ -199,19 +221,31 @@ impl Proof {
                 return Err(ProofError::Malformed);
             }
         }
-        if self.bucket.iter().any(|(k, _)| k.len() > u16::MAX as usize || bucket_of(k) != b) {
+        if self
+            .bucket
+            .iter()
+            .any(|(k, _)| k.len() > u16::MAX as usize || bucket_of(k) != b)
+        {
             return Err(ProofError::WrongBucket);
         }
         let mut hash = bucket_hash(&self.bucket);
         let mut position = BUCKETS + b;
         for sibling in &self.siblings {
-            hash = if position % 2 == 0 { node_hash(&hash, sibling) } else { node_hash(sibling, &hash) };
+            hash = if position.is_multiple_of(2) {
+                node_hash(&hash, sibling)
+            } else {
+                node_hash(sibling, &hash)
+            };
             position /= 2;
         }
         if hash != *root {
             return Err(ProofError::WrongRoot);
         }
-        let held = self.bucket.iter().find(|(k, _)| k.as_slice() == key).map(|(_, v)| *v);
+        let held = self
+            .bucket
+            .iter()
+            .find(|(k, _)| k.as_slice() == key)
+            .map(|(_, v)| *v);
         if held == value.map(keccak256) {
             Ok(())
         } else {
@@ -281,7 +315,10 @@ mod tests {
         assert_eq!(root, empties()[16]);
         let proof = tree.prove(b"anything");
         assert_eq!(proof.verify(&root, b"anything", None), Ok(()));
-        assert_eq!(proof.verify(&root, b"anything", Some(b"x")), Err(ProofError::WrongValue));
+        assert_eq!(
+            proof.verify(&root, b"anything", Some(b"x")),
+            Err(ProofError::WrongValue)
+        );
     }
 
     #[test]
@@ -294,17 +331,32 @@ mod tests {
         let key = 77u32.to_be_bytes();
         let proof = tree.prove(&key);
         assert_eq!(proof.verify(&root, &key, Some(&[77; 5])), Ok(()));
-        assert_eq!(proof.verify(&root, &key, Some(&[78; 5])), Err(ProofError::WrongValue));
+        assert_eq!(
+            proof.verify(&root, &key, Some(&[78; 5])),
+            Err(ProofError::WrongValue)
+        );
         assert_eq!(proof.verify(&root, &key, None), Err(ProofError::WrongValue));
         let mut other_root = root;
         other_root[0] ^= 1;
-        assert_eq!(proof.verify(&other_root, &key, Some(&[77; 5])), Err(ProofError::WrongRoot));
+        assert_eq!(
+            proof.verify(&other_root, &key, Some(&[77; 5])),
+            Err(ProofError::WrongRoot)
+        );
         // A proof for one key says nothing about a key of another bucket.
-        let far = (0..2_000u32).map(|i| i.to_be_bytes()).find(|k| bucket_of(k) != bucket_of(&key)).unwrap();
-        assert_eq!(proof.verify(&root, &far, Some(&[0; 5])), Err(ProofError::WrongBucket));
+        let far = (0..2_000u32)
+            .map(|i| i.to_be_bytes())
+            .find(|k| bucket_of(k) != bucket_of(&key))
+            .unwrap();
+        assert_eq!(
+            proof.verify(&root, &far, Some(&[0; 5])),
+            Err(ProofError::WrongBucket)
+        );
         let mut cut = proof.clone();
         cut.siblings.pop();
-        assert_eq!(cut.verify(&root, &key, Some(&[77; 5])), Err(ProofError::Malformed));
+        assert_eq!(
+            cut.verify(&root, &key, Some(&[77; 5])),
+            Err(ProofError::Malformed)
+        );
         let mut forged = proof.clone();
         forged.bucket.retain(|(k, _)| k.as_slice() != key);
         assert_eq!(forged.verify(&root, &key, None), Err(ProofError::WrongRoot));
