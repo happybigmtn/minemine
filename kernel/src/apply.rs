@@ -1,0 +1,398 @@
+//! The transition function. One block in, one state out, and nothing else: no clock but the
+//! block's time, no randomness but the block's beacon, no I/O.
+
+use crate::effect::{Effect, Refusal};
+use crate::input::{BlockInputs, ChainInput, Item, TableInput, Tx, TxBody};
+use crate::num::{add, Amount};
+use crate::state::{Instructions, State};
+use crate::types::{AccountId, Asset, PlaceHolder, RuleAccount};
+use crate::{day, instruct, market, mining, staking, tables};
+
+/// Applies one block to a state and returns the new state with what the block did.
+///
+/// This is the whole kernel: everything that can move MINE or Embers happens inside this call,
+/// and the result depends on nothing but the two arguments. It never fails. A block with the wrong
+/// height or a time before the last block's is refused whole and the state comes back unchanged;
+/// an item that breaks a rule is refused alone and the rest of the block goes on.
+///
+/// In debug builds every invariant in `invariants` is checked on the way out, and a breach stops
+/// the process.
+pub fn apply(state: &State, inputs: &BlockInputs) -> (State, Vec<Effect>) {
+    let mut next = state.clone();
+    let effects = apply_in_place(&mut next, inputs);
+    (next, effects)
+}
+
+/// `apply`, changing the state where it stands. The node uses this to avoid copying the state.
+pub fn apply_in_place(s: &mut State, inputs: &BlockInputs) -> Vec<Effect> {
+    #[cfg(all(debug_assertions, not(kani)))]
+    let before = s.clone();
+    let effects = step(s, inputs);
+    #[cfg(all(debug_assertions, not(kani)))]
+    if let Err(breach) = crate::invariants::check_block(&before, s, &effects) {
+        panic!(
+            "kernel invariant broken at height {}: {breach:?}",
+            inputs.height
+        );
+    }
+    effects
+}
+
+/// How much of each lane a block has used.
+#[derive(Default)]
+struct Lanes {
+    general: u32,
+    play: u32,
+    mining: u32,
+}
+
+/// The transition itself, without the debug check around it.
+pub(crate) fn step(s: &mut State, inputs: &BlockInputs) -> Vec<Effect> {
+    let mut fx = Vec::new();
+    if s.height.checked_add(1) != Some(inputs.height) {
+        fx.push(Effect::BlockRefused(Refusal::WrongHeight));
+        return fx;
+    }
+    if inputs.time_ms < s.time_ms {
+        fx.push(Effect::BlockRefused(Refusal::TimeWentBack));
+        return fx;
+    }
+    // 1. The clock. The pool's reserves as the last block left them count toward the day's average
+    //    price for as long as they stood.
+    let elapsed = inputs.time_ms - s.time_ms;
+    if !s.ending.done {
+        let r = &mut s.revenue;
+        r.price_mine_today = r
+            .price_mine_today
+            .saturating_add(s.pool.mine.saturating_mul(elapsed as Amount));
+        r.price_embers_today = r
+            .price_embers_today
+            .saturating_add(s.pool.embers.saturating_mul(elapsed as Amount));
+    }
+    s.height = inputs.height;
+    s.time_ms = inputs.time_ms;
+    s.epoch = s.params.epoch_at(inputs.time_ms);
+    let today = s.params.day_of(s.epoch);
+    if today > s.day {
+        let passed = today - s.day;
+        s.day = today;
+        day::roll(s, passed, &mut fx);
+    }
+    // 2. Tables that may not stay open: all of them across a gap, and any past its limit.
+    tables::sweep(s, elapsed > s.params.gap_ms, &mut fx);
+    // 3. The end of incubation, at the announced epoch or the backstop.
+    if !s.ending.done && s.epoch >= s.ending_epoch() {
+        market::last_batch(s, &mut fx);
+    }
+    // 4. The hour's beacon: the bank's trade, and the hour of the day's payment.
+    if let Some(beacon) = &inputs.beacon {
+        if let Err(why) = market::beacon(s, beacon, &mut fx) {
+            fx.push(Effect::BeaconRefused(why));
+        }
+    }
+    // 5. The block's items, in the block's order.
+    let mut lanes = Lanes::default();
+    for (i, item) in inputs.items.iter().enumerate() {
+        let done = match item {
+            Item::Tx(tx) => transact(s, tx, &mut lanes),
+            Item::Table(input) => table(s, input, &mut fx),
+            Item::Mining(close) => {
+                if lanes.mining >= s.params.mining_lane {
+                    Err(Refusal::LaneFull)
+                } else {
+                    lanes.mining += 1;
+                    mining::close(s, close, &mut fx)
+                }
+            }
+            Item::Chain(input) => chain(s, input),
+        };
+        if let Err(why) = done {
+            fx.push(Effect::Refused {
+                item: i as u32,
+                why,
+            });
+        }
+    }
+    // 6. The prologue's latches.
+    latch(s, &mut fx);
+    // 7. The closed day's payment, at its hour.
+    if s.revenue.pending && s.opened.staking && s.epoch >= day::pay_epoch(s) {
+        day::pay(s, &mut fx);
+    }
+    // 8. Every swap of the block, at one price.
+    market::clear(s, &mut fx);
+    fx
+}
+
+/// Opens each part of the prologue by rule, once (GDD 9.2).
+fn latch(s: &mut State, fx: &mut Vec<Effect>) {
+    if !s.opened.faucet && s.rule_balance(RuleAccount::Faucet) >= s.params.faucet_opens_at {
+        s.opened.faucet = true;
+        fx.push(Effect::Opened(1));
+    }
+    if s.opened.tables_day == 0 && s.rule_balance(RuleAccount::Bots) >= s.params.tables_open_at {
+        s.opened.tables_day = s.day + 1;
+        fx.push(Effect::Opened(2));
+    }
+    if !s.opened.staking
+        && s.opened.tables_day > 0
+        && s.day >= s.opened.tables_day - 1 + s.params.staking_after_days
+    {
+        s.opened.staking = true;
+        fx.push(Effect::Opened(3));
+    }
+}
+
+/// One signed transaction. The lanes and the allowances stand in for fees: a transaction that
+/// passes them spends its nonce and its allowance whether or not its own rule then refuses it.
+fn transact(s: &mut State, tx: &Tx, lanes: &mut Lanes) -> Result<(), Refusal> {
+    let who = tx.signer;
+    let account = s.accounts.get(&who).ok_or(Refusal::NoAccount)?;
+    if account.nonce != tx.nonce || account.nonce == u64::MAX {
+        return Err(Refusal::BadNonce);
+    }
+    let play = matches!(tx.body, TxBody::Enter { .. } | TxBody::Leave { .. });
+    if play {
+        if lanes.play >= s.params.play_lane {
+            return Err(Refusal::LaneFull);
+        }
+    } else {
+        if lanes.general >= s.params.general_lane {
+            return Err(Refusal::LaneFull);
+        }
+        let used = if account.lane.general_epoch == s.epoch {
+            account.lane.general
+        } else {
+            0
+        };
+        if used >= s.params.general_allowance {
+            return Err(Refusal::AllowanceSpent);
+        }
+    }
+    let epoch = s.epoch;
+    let account = s.account(who);
+    account.nonce += 1;
+    if play {
+        lanes.play += 1;
+    } else {
+        lanes.general += 1;
+        if account.lane.general_epoch != epoch {
+            account.lane.general_epoch = epoch;
+            account.lane.general = 0;
+        }
+        account.lane.general += 1;
+    }
+    match &tx.body {
+        TxBody::Transfer {
+            to,
+            asset,
+            amount,
+            tag: _,
+        } => transfer(s, who, *to, *asset, *amount),
+        TxBody::Invite { to, amount } => invite(s, who, *to, *amount),
+        TxBody::FaucetGrant { to, daily } => grant(s, who, *to, *daily),
+        TxBody::Enter { lobby } => tables::enter(s, who, *lobby),
+        TxBody::Leave { lobby } => tables::leave(s, who, *lobby),
+        TxBody::Delegate {
+            key,
+            budget,
+            expires_epoch,
+            agent_bps,
+        } => tables::delegate(s, who, *key, *budget, *expires_epoch, *agent_bps),
+        TxBody::Revoke { key } => tables::revoke(s, who, *key),
+        TxBody::Stake { amount, months } => staking::stake(s, who, *amount, *months),
+        TxBody::Unstake { amount } => staking::unstake(s, who, *amount),
+        TxBody::ChooseTerm { months } => staking::choose_term(s, who, *months),
+        TxBody::ExtendLock { months } => staking::extend(s, who, *months),
+        TxBody::Swap {
+            sell,
+            amount,
+            min_out,
+        } => market::swap(s, who, *sell, *amount, *min_out),
+        TxBody::SetWaiting {
+            sell,
+            amount,
+            min_out,
+            then_stake,
+        } => market::set_waiting(s, who, *sell, *amount, *min_out, *then_stake),
+        TxBody::CancelWaiting => market::cancel_waiting(s, who),
+        TxBody::Instruct(i) => instruct::set(s, who, *i),
+    }
+}
+
+/// A transfer moves exactly what it names, and no account spends what it does not hold (invariant 4).
+fn transfer(
+    s: &mut State,
+    from: AccountId,
+    to: AccountId,
+    asset: Asset,
+    amount: Amount,
+) -> Result<(), Refusal> {
+    if amount == 0 {
+        return Err(Refusal::ZeroAmount);
+    }
+    if from == to {
+        return Err(Refusal::SelfTransfer);
+    }
+    // The project's service keys hold no money of their own and take none.
+    if s.is_service_key(&from) || s.is_service_key(&to) {
+        return Err(Refusal::NotAllowed);
+    }
+    match asset {
+        Asset::Mine => {
+            if !s.accounts.contains_key(&to) && amount < s.params.min_new_account {
+                return Err(Refusal::NewAccountTooSmall);
+            }
+            s.debit(from, amount)?;
+            s.credit(to, amount);
+        }
+        Asset::Ember => {
+            if s.ending.done {
+                return Err(Refusal::EmberEnded);
+            }
+            if s.is_barred(&from) || s.is_barred(&to) {
+                return Err(Refusal::NotAllowed);
+            }
+            if !s.accounts.contains_key(&to) {
+                return Err(Refusal::NoSuchReceiver);
+            }
+            s.debit_embers(from, amount)?;
+            s.credit_embers(to, amount);
+        }
+    }
+    Ok(())
+}
+
+/// An invite: a new account, a grant from the sender's own MINE, and the sender recorded as its
+/// inviter (GDD 9.3, 9.5).
+fn invite(s: &mut State, from: AccountId, to: AccountId, amount: Amount) -> Result<(), Refusal> {
+    if s.is_service_key(&from) {
+        return Err(Refusal::NotAllowed);
+    }
+    if s.accounts.contains_key(&to) {
+        return Err(Refusal::AccountExists);
+    }
+    if amount < s.params.min_new_account {
+        return Err(Refusal::NewAccountTooSmall);
+    }
+    s.debit(from, amount)?;
+    s.credit(to, amount);
+    s.account(to).inviter = Some(from);
+    Ok(())
+}
+
+/// The faucet's grant of bound MINE (GDD 9.3). The check of device and rate is the project's, off
+/// the chain; the kernel holds the amounts, the day's counts and one first grant an account.
+fn grant(s: &mut State, signer: AccountId, to: AccountId, daily: bool) -> Result<(), Refusal> {
+    if signer != s.params.keys.faucet_operator
+        || s.is_service_key(&to)
+        || to == s.params.keys.treasury
+    {
+        return Err(Refusal::NotAllowed);
+    }
+    let amount = s.params.halved(
+        if daily {
+            s.params.daily_light
+        } else {
+            s.params.first_grant
+        },
+        s.epoch,
+    );
+    let (made, most) = if daily {
+        (s.budgets.lights, s.params.daily_lights_a_day)
+    } else {
+        (s.budgets.first_grants, s.params.first_grants_a_day)
+    };
+    if !s.opened.faucet
+        || amount == 0
+        || made >= most
+        || s.rule_balance(RuleAccount::Faucet) < amount
+    {
+        return Err(Refusal::FaucetShut);
+    }
+    let today = s.day + 1;
+    let (granted, light_day) = s
+        .accounts
+        .get(&to)
+        .map_or((false, 0), |a| (a.granted, a.light_day));
+    if (daily && (!granted || light_day == today)) || (!daily && granted) {
+        return Err(Refusal::AlreadyGranted);
+    }
+    s.rule_sub(RuleAccount::Faucet, amount);
+    let account = s.account(to);
+    account.bound = add(account.bound, amount);
+    if daily {
+        account.light_day = today;
+        s.budgets.lights += 1;
+    } else {
+        account.granted = true;
+        s.budgets.first_grants += 1;
+    }
+    Ok(())
+}
+
+/// One decision of the table layer.
+fn table(s: &mut State, input: &TableInput, fx: &mut Vec<Effect>) -> Result<(), Refusal> {
+    match input {
+        TableInput::Open {
+            table,
+            game,
+            lobby,
+            seats,
+        } => tables::open(s, *table, *game, *lobby, seats),
+        TableInput::Release { lobby, key } => tables::release(s, *lobby, *key),
+        TableInput::Settle { table, split } => tables::settle(s, *table, split, false, fx),
+        TableInput::Fault { table, standings } => {
+            tables::fault(s, *table, standings.as_deref(), fx)
+        }
+    }
+}
+
+/// One decision of the chain's own rules.
+fn chain(s: &mut State, input: &ChainInput) -> Result<(), Refusal> {
+    match input {
+        ChainInput::AnnounceBigBang { epoch } => {
+            let notice = s.params.window_days * s.params.day_epochs;
+            let earliest = s.params.big_bang_min_days * s.params.day_epochs;
+            if s.ending.announced != 0
+                || s.ending.done
+                || *epoch < s.epoch.saturating_add(notice)
+                || *epoch < earliest
+                || *epoch >= s.params.backstop_epoch
+            {
+                return Err(Refusal::BadAnnouncement);
+            }
+            s.ending.announced = *epoch + 1;
+        }
+        ChainInput::SetPlace { index, holder } => {
+            if *index as usize >= s.places.len() {
+                return Err(Refusal::NoSuchPlace);
+            }
+            if let PlaceHolder::Outsider(id) = holder {
+                if *id == s.params.keys.treasury || s.is_service_key(id) {
+                    return Err(Refusal::NotAllowed);
+                }
+                // A validator's registered account earns no Embers from here on (GDD 9.5).
+                s.barred.insert(*id);
+                let _ = market::cancel_waiting(s, *id);
+                s.account(*id).instructions = Instructions::default();
+            }
+            s.places[*index as usize] = *holder;
+        }
+        ChainInput::Evidence { reporter } => {
+            let bounty = s.params.evidence_bounty;
+            if s.is_service_key(reporter) {
+                return Err(Refusal::NotAllowed);
+            }
+            if bounty == 0 || s.rule_balance(RuleAccount::Evidence) < bounty {
+                return Err(Refusal::EvidenceShort);
+            }
+            s.rule_sub(RuleAccount::Evidence, bounty);
+            s.credit(*reporter, bounty);
+        }
+        ChainInput::GameReleased { game } => {
+            s.suspended.remove(game);
+        }
+    }
+    Ok(())
+}

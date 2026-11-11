@@ -1,0 +1,34 @@
+[package]
+name = "mine-kernel"
+description = "The money kernel: one pure transition function over everything that can move MINE or Embers."
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+# Standalone until the lead adds `kernel` to the members of chain/Cargo.toml (this lane may not edit
+# that file). Delete this table when that is done.
+[workspace]
+
+[features]
+# The byte-driven generator of block inputs that the property tests and the fuzz target share.
+testkit = []
+
+[dev-dependencies]
+mine-kernel = { path = ".", features = ["testkit"] }
+proptest = { version = "1", default-features = false, features = ["std"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+
+[profile.release]
+debug = 0
+overflow-checks = true
+
+[profile.dev]
+debug = 0
+opt-level = 1
+
+[profile.test]
+debug = 0
+opt-level = 1

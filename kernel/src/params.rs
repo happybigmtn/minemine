@@ -1,0 +1,411 @@
+//! The parameters of genesis. Every number the kernel uses is here, named, with the passage of
+//! `GDD.md` it comes from. A number the design tags [H] is a hypothesis: it is a parameter so that
+//! the first measurement can replace it without touching a rule.
+
+use crate::num::Amount;
+use crate::types::AccountId;
+
+/// One MINE in the smallest unit. Eighteen decimals, as the prototype's token and the local node
+/// have; the design is silent on the unit (`LANE-REPORT.md`).
+pub const MINE: Amount = 1_000_000_000_000_000_000;
+
+/// One Ember in the smallest unit.
+pub const EMBER: Amount = 1_000_000_000_000_000_000;
+
+/// Fixed point for a price: MINE for one Ember, times this.
+pub const PRICE_ONE: Amount = 1_000_000_000_000_000_000;
+
+/// The project's keys that the kernel knows by name (GDD 9.9, "Two kinds of project account").
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProjectKeys {
+    /// The treasury: the builders' account. Liquid, may transfer, play and stake; capped (9.9).
+    pub treasury: AccountId,
+    /// The key that signs the faucet's grants after its check off the chain (9.3).
+    pub faucet_operator: AccountId,
+    /// The keys the project bots sit with. They buy in from the project bots' account (9.3).
+    pub bots: Vec<AccountId>,
+    /// The fleet's named mining accounts, at most ten (9.2).
+    pub fleet: Vec<AccountId>,
+}
+
+/// The shares of the treasury's credit that pass to rule-bound accounts, in basis points
+/// (GDD 9.9, the table "What the treasury's credit pays for"; all [H]). What is left is the builders'.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TreasuryShares {
+    /// Validators' places: 20%.
+    pub places: u32,
+    /// The bench: 4%.
+    pub bench: u32,
+    /// Funded seats: 8%.
+    pub funded_seats: u32,
+    /// Evidence: 5%.
+    pub evidence: u32,
+    /// Held back: 3%.
+    pub held_back: u32,
+    /// The faucet and the daily light: 4%.
+    pub faucet: u32,
+    /// The project bots: 2%.
+    pub bots: u32,
+    /// The market's reserve: 4%.
+    pub market_reserve: u32,
+}
+
+impl TreasuryShares {
+    /// The sum of the shares, which genesis requires to be at most 10,000.
+    pub fn total(&self) -> u32 {
+        self.places
+            + self.bench
+            + self.funded_seats
+            + self.evidence
+            + self.held_back
+            + self.faucet
+            + self.bots
+            + self.market_reserve
+    }
+}
+
+/// Every parameter of genesis.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Params {
+    /// The project's named keys.
+    pub keys: ProjectKeys,
+
+    // ---- Time (GDD 9, "Two words are used exactly") ----
+    /// The time of the first block, in milliseconds. Epochs and days count from it.
+    pub genesis_ms: u64,
+    /// A mining epoch: one hour. Frozen.
+    pub epoch_ms: u64,
+    /// Mining epochs in a day: 24. Frozen.
+    pub day_epochs: u64,
+
+    // ---- Supply and mining (GDD 9.1; frozen by 10.6) ----
+    /// MINE created in the Ember's pool at the first block: 100 million.
+    pub pool_mine: Amount,
+    /// The most that work can ever mine: 450 million. The treasury's credit has the same bound.
+    pub mined_cap: Amount,
+    /// The miners' pool of the first era's epochs: 15,000 MINE.
+    pub epoch_pool: Amount,
+    /// Epochs in an era, after which the pool halves: 15,000.
+    pub halving_epochs: u64,
+    /// Share periods in an epoch: 60, one a minute.
+    pub minutes: u32,
+    /// How many epochs must have closed after an epoch before it is credited: 2, "at the close of
+    /// the following hour".
+    pub credit_after_epochs: u64,
+    /// The treasury's rule-bound shares [H].
+    pub treasury_shares: TreasuryShares,
+    /// The fleet stops for good when its share of an epoch's valid shares has been under this many
+    /// basis points (500, 5%) for `fleet_stop_epochs` epochs running (GDD 9.2).
+    pub fleet_stop_bps: u32,
+    /// 720 epochs: 30 days.
+    pub fleet_stop_epochs: u32,
+    /// Of what the fleet mines, the faucet's parts against the bots' one: 2 (GDD 9.2, "2 : 1").
+    pub fleet_faucet_parts: u32,
+    /// The bots' part of what the fleet mines: 1.
+    pub fleet_bots_parts: u32,
+
+    // ---- The prologue (GDD 9.2; balances [H]) ----
+    /// The faucet opens when its account first holds this: 100,000 MINE [H].
+    pub faucet_opens_at: Amount,
+    /// Tables open when the project bots' account first holds this: 50,000 MINE [H].
+    pub tables_open_at: Amount,
+    /// Staking opens this many days after tables: 7 [H].
+    pub staking_after_days: u64,
+
+    // ---- The faucet (GDD 9.3; [H]) ----
+    /// A first grant in the first era: 20 MINE. Halves with each era.
+    pub first_grant: Amount,
+    /// A daily light in the first era: 2 MINE. Halves with each era.
+    pub daily_light: Amount,
+    /// First grants in a day: 500.
+    pub first_grants_a_day: u32,
+    /// Daily lights in a day: 2,200.
+    pub daily_lights_a_day: u32,
+    /// What the project bots may lose in a day in the first era: 7,200 MINE. Halves with each era.
+    pub bots_daily_budget: Amount,
+
+    // ---- Accounts ----
+    /// The least a transfer must leave in an account it creates: 1 MINE (Economics, "Each kind of action").
+    pub min_new_account: Amount,
+    /// What one accepted report of evidence pays from the evidence account [H; the design gives no figure].
+    pub evidence_bounty: Amount,
+
+    // ---- Tables (GDD 9.3, 11; tiers and seats changeable on notice) ----
+    /// The buy-in of each tier, lowest first: 1, 10, 100 and 1,000 MINE.
+    pub tiers: Vec<Amount>,
+    /// The fewest seats a table may have. Two, for private rooms; the table layer holds public
+    /// tiers to six.
+    pub min_seats: u8,
+    /// The most seats: 8.
+    pub max_seats: u8,
+    /// Of every table pool, burned: 1% (frozen: "the rake is 2% with half burned").
+    pub rake_burn_bps: u32,
+    /// Of every table pool, to validators' places: 0.5%.
+    pub rake_places_bps: u32,
+    /// Of every table pool, to stakers: 0.5%.
+    pub rake_stakers_bps: u32,
+    /// The most dust a division may leave unpaid, for each seat, in the smallest unit. The engine's
+    /// rounding leaves under two units a seat. Dust is burned (GDD 9.3).
+    pub dust_per_seat: Amount,
+    /// A gap between two blocks longer than this returns every open table's buy-ins: one hour (10.7, invariant 6).
+    pub gap_ms: u64,
+    /// A table still open this long after it was seated is returned in full [the design is silent; one hour].
+    pub table_max_ms: u64,
+
+    // ---- Staking and rake credits (GDD 9.6, 9.7) ----
+    /// Notice to leave a stake during incubation: 30 days.
+    pub notice_days: u64,
+    /// Days in a month of a lock: 30. Frozen with the lock curve.
+    pub month_days: u64,
+    /// The longest lock: 48 months. Frozen.
+    pub max_months: u8,
+    /// What a rake credit keeps of its value each day, in parts per billion: 998,102,795, which is
+    /// a half every 365 days. Changeable on notice.
+    pub credit_keep_ppb: u64,
+    /// The most the play boost adds to a stake's weight, in basis points of the stake: 10,000, a
+    /// boost of at most 2. Changeable on notice.
+    pub boost_extra_bps: u32,
+    /// The most of a day's staker revenue that stakes from the treasury receive: 20%. Frozen.
+    pub treasury_cap_bps: u32,
+
+    // ---- The Ember, its pool and the bank (GDD 9.5, 9.8; frozen by 10.6 except the fee) ----
+    /// Embers in the pool at the first block: 100,000.
+    pub pool_embers: Amount,
+    /// The bank's endowment: 20,000 Embers [H].
+    pub bank_embers: Amount,
+    /// Embers to be paid out for growth: 80,000.
+    pub incentive_embers: Amount,
+    /// The swap fee, in basis points of what is sold: 25 [H, the owner's figure].
+    pub swap_fee_bps: u32,
+    /// A calm trade of the bank, in basis points of the pool's Embers: 10 [H].
+    pub bank_calm_bps: u32,
+    /// A busy trade: 40 [H].
+    pub bank_busy_bps: u32,
+    /// The bank's mood flips with one chance in this many each hour: 8.
+    pub bank_flip_one_in: u8,
+    /// A day's Embers are one part in this many of those not yet paid: 365 [H].
+    pub incentive_days: u64,
+    /// Embers paid for play are worth this many basis points of the rake an account paid: 5,000.
+    pub play_reward_bps: u32,
+    /// Embers paid to an inviter are worth this many basis points of the newcomer's rake: 2,500.
+    pub invite_reward_bps: u32,
+    /// An invited account counts from this day of its life: 30.
+    pub invite_from_day: u64,
+    /// And until this day: 120.
+    pub invite_to_day: u64,
+    /// The backstop: the epoch at which the last batch runs if no Big Bang was announced: 35,040.
+    pub backstop_epoch: u64,
+    /// Days of notice before the Big Bang, which is also the length of the staking window: 30.
+    pub window_days: u64,
+    /// The Big Bang may not be set earlier than this many days after the first block: 180 (GDD 9.10).
+    pub big_bang_min_days: u64,
+
+    // ---- Validators' places (GDD 9.9) ----
+    /// The target number of places: 31.
+    pub target_places: u8,
+
+    // ---- Block space (Economics, "The principle"; all [H]) ----
+    /// The most general-lane transactions in a block.
+    pub general_lane: u32,
+    /// The most play-lane transactions (entering and leaving a lobby) in a block.
+    pub play_lane: u32,
+    /// The most mining-lane items (closings of an hour) in a block.
+    pub mining_lane: u32,
+    /// The most general-lane transactions one account may send in a mining epoch.
+    pub general_allowance: u32,
+    /// The most times one account may enter a lobby in a minute: 6.
+    pub enters_a_minute: u32,
+    /// The most times one account may leave a lobby in ten minutes: 3.
+    pub leaves_in_ten_minutes: u32,
+    /// The most swaps that waiting instructions add to one block's batch.
+    pub waiting_per_block: u32,
+}
+
+impl Params {
+    /// The parameters as `GDD.md` version 0.5 settles them.
+    pub fn settled(keys: ProjectKeys, genesis_ms: u64) -> Params {
+        Params {
+            keys,
+            genesis_ms,
+            epoch_ms: 3_600_000,
+            day_epochs: 24,
+            pool_mine: 100_000_000 * MINE,
+            mined_cap: 450_000_000 * MINE,
+            epoch_pool: 15_000 * MINE,
+            halving_epochs: 15_000,
+            minutes: 60,
+            credit_after_epochs: 2,
+            treasury_shares: TreasuryShares {
+                places: 2_000,
+                bench: 400,
+                funded_seats: 800,
+                evidence: 500,
+                held_back: 300,
+                faucet: 400,
+                bots: 200,
+                market_reserve: 400,
+            },
+            fleet_stop_bps: 500,
+            fleet_stop_epochs: 720,
+            fleet_faucet_parts: 2,
+            fleet_bots_parts: 1,
+            faucet_opens_at: 100_000 * MINE,
+            tables_open_at: 50_000 * MINE,
+            staking_after_days: 7,
+            first_grant: 20 * MINE,
+            daily_light: 2 * MINE,
+            first_grants_a_day: 500,
+            daily_lights_a_day: 2_200,
+            bots_daily_budget: 7_200 * MINE,
+            min_new_account: MINE,
+            evidence_bounty: 1_000 * MINE,
+            tiers: vec![MINE, 10 * MINE, 100 * MINE, 1_000 * MINE],
+            min_seats: 2,
+            max_seats: 8,
+            rake_burn_bps: 100,
+            rake_places_bps: 50,
+            rake_stakers_bps: 50,
+            dust_per_seat: 2,
+            gap_ms: 3_600_000,
+            table_max_ms: 3_600_000,
+            notice_days: 30,
+            month_days: 30,
+            max_months: 48,
+            credit_keep_ppb: 998_102_795,
+            boost_extra_bps: 10_000,
+            treasury_cap_bps: 2_000,
+            pool_embers: 100_000 * EMBER,
+            bank_embers: 20_000 * EMBER,
+            incentive_embers: 80_000 * EMBER,
+            swap_fee_bps: 25,
+            bank_calm_bps: 10,
+            bank_busy_bps: 40,
+            bank_flip_one_in: 8,
+            incentive_days: 365,
+            play_reward_bps: 5_000,
+            invite_reward_bps: 2_500,
+            invite_from_day: 30,
+            invite_to_day: 120,
+            backstop_epoch: 35_040,
+            window_days: 30,
+            big_bang_min_days: 180,
+            target_places: 31,
+            general_lane: 2_000,
+            play_lane: 2_000,
+            mining_lane: 4,
+            general_allowance: 120,
+            enters_a_minute: 6,
+            leaves_in_ten_minutes: 3,
+            waiting_per_block: 64,
+        }
+    }
+
+    /// Why these parameters cannot begin a chain, if they cannot.
+    pub fn check(&self) -> Result<(), &'static str> {
+        if self.epoch_ms == 0
+            || self.day_epochs == 0
+            || self.halving_epochs == 0
+            || self.minutes == 0
+            || self.minutes > 64
+        {
+            return Err(
+                "time and the schedule need non-zero periods and at most 64 minutes an epoch",
+            );
+        }
+        if self.treasury_shares.total() > 10_000 {
+            return Err("the treasury's shares pass the whole");
+        }
+        if self.rake_burn_bps + self.rake_places_bps + self.rake_stakers_bps > 10_000
+            || self.swap_fee_bps >= 10_000
+        {
+            return Err("the rake or the swap fee passes the whole");
+        }
+        if self.pool_mine == 0 || self.pool_embers == 0 {
+            return Err("the pool needs both reserves");
+        }
+        if self
+            .pool_mine
+            .checked_add(self.mined_cap)
+            .and_then(|v| v.checked_add(self.mined_cap))
+            .is_none_or(|all| all > u128::MAX / 4)
+        {
+            return Err("all MINE must leave room for sums");
+        }
+        // The schedule's whole sum, twice the first pool times the era, must not pass the cap.
+        let schedule = self
+            .epoch_pool
+            .checked_mul(2)
+            .and_then(|v| v.checked_mul(self.halving_epochs as Amount));
+        if schedule.is_none_or(|total| total > self.mined_cap) {
+            return Err("the schedule would mine more than the cap");
+        }
+        if self.tiers.is_empty()
+            || self.tiers.len() > 255
+            || self.tiers.iter().any(|&t| t == 0 || t > self.mined_cap)
+        {
+            return Err("tiers need buy-ins above zero");
+        }
+        if self.min_seats < 2 || self.max_seats < self.min_seats {
+            return Err("a table needs two seats or more");
+        }
+        if self.max_months == 0
+            || self.month_days == 0
+            || self.credit_keep_ppb > 1_000_000_000
+            || self.treasury_cap_bps > 10_000
+        {
+            return Err(
+                "the lock curve, the credits' fading or the treasury's cap is out of range",
+            );
+        }
+        if self.incentive_days == 0
+            || self.bank_flip_one_in == 0
+            || self.bank_calm_bps > 10_000
+            || self.bank_busy_bps > 10_000
+        {
+            return Err("the Ember's daily part or the bank's sizes are out of range");
+        }
+        if self.play_reward_bps > 10_000
+            || self.invite_reward_bps > 10_000
+            || self.target_places == 0
+        {
+            return Err("a reward passes the rake it rewards, or there are no places");
+        }
+        if self.keys.fleet.len() > 10 {
+            return Err("the fleet has at most ten accounts");
+        }
+        if self.fleet_faucet_parts + self.fleet_bots_parts == 0 {
+            return Err("the fleet's division needs a part");
+        }
+        Ok(())
+    }
+
+    /// The mining epoch a time falls in.
+    pub fn epoch_at(&self, time_ms: u64) -> u64 {
+        time_ms.saturating_sub(self.genesis_ms) / self.epoch_ms
+    }
+
+    /// The day an epoch falls in.
+    pub fn day_of(&self, epoch: u64) -> u64 {
+        epoch / self.day_epochs
+    }
+
+    /// The era of the schedule an epoch falls in.
+    pub fn era_of(&self, epoch: u64) -> u64 {
+        epoch / self.halving_epochs
+    }
+
+    /// An amount of the first era, halved once for each era since.
+    pub fn halved(&self, amount: Amount, epoch: u64) -> Amount {
+        let era = self.era_of(epoch);
+        if era >= 128 {
+            0
+        } else {
+            amount >> era
+        }
+    }
+
+    /// The miners' pool for one minute of an epoch: the epoch's pool in equal parts, rounded down (GDD 9.1).
+    pub fn minute_pool(&self, epoch: u64) -> Amount {
+        self.halved(self.epoch_pool, epoch) / self.minutes as Amount
+    }
+}

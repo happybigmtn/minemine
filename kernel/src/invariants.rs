@@ -1,0 +1,481 @@
+//! The kernel invariants of `GDD.md` section 10.7, as checks that run.
+//!
+//! [`check_state`] holds of every state the kernel can reach. [`check_block`] holds of every block:
+//! it compares the state before with the state after, and reads the block's effects. Debug builds
+//! run `check_block` inside `apply`; the property tests and the fuzz target run it in every build.
+//!
+//! Each [`Breach`] names the invariant it belongs to. The proofs in `chain/proofs` state the same
+//! predicates, so a proof and a test cannot drift apart without one of them failing.
+
+use std::collections::BTreeMap;
+
+use crate::effect::{Effect, Refusal};
+use crate::num::{add, cmp_products, part, Amount};
+use crate::state::State;
+use crate::types::{AccountId, Asset, Payee, TableId, TableKind};
+
+/// An invariant that does not hold.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Breach {
+    /// Invariant 1. MINE in existence is not what the mint rule issued less what was burned.
+    Supply {
+        /// MINE found in the state.
+        held: Amount,
+        /// The first block's 100 million, plus mined, plus the treasury's credit, less burned.
+        issued: Amount,
+    },
+    /// Invariants 2 and 15. More was mined than the schedule allows, or the treasury's credit is
+    /// not equal to what was mined.
+    Schedule,
+    /// Invariant 1, second half. MINE was made or destroyed by something other than mining, the
+    /// treasury's credit and the rake's burn.
+    Unruly,
+    /// Invariant 12. Embers in existence are not the 200,000 less those destroyed, or one was made.
+    Embers {
+        /// Embers found in the state.
+        held: Amount,
+        /// Those of the first block less those destroyed.
+        expected: Amount,
+    },
+    /// Invariant 4. An account that may hold no Embers holds some, or bound MINE is where it may not be.
+    Balances(AccountId),
+    /// Invariant 6. A held buy-in is not its tier's buy-in, or a table's pool is not its seats' buy-ins.
+    Held,
+    /// Invariant 7. A table did not pay exactly its pool less the rake, with the rake divided as settled.
+    TablePayment(TableId),
+    /// Invariant 5. A table changed or vanished without being paid or returned.
+    Wall(TableId),
+    /// Invariant 9. A session key holds more than its budget, or its count of open buy-ins is wrong.
+    Session(AccountId),
+    /// Invariant 11. A lock or a chosen term was shortened, or a stake left before its notice or its lock ended.
+    Lock(AccountId),
+    /// Invariant 11. A rule-bound or service key has a stake, or a stake holds nothing.
+    Stake(AccountId),
+    /// Invariant 11. A day paid out something other than what it took in, or the treasury's stake
+    /// took more than its cap.
+    DayPayment,
+    /// Invariant 12. The day's Embers passed their budget, or the bank traded twice or over its size.
+    EmberRule,
+    /// Invariant 13. The pool's product fell, or a batch paid out more than the pool held.
+    Pool,
+    /// Invariant 12. The last batch paid more than the pool held, or left an Ember in existence.
+    LastBatch,
+    /// Standing instructions moved more than arrived (GDD 9.12).
+    Instruction(AccountId),
+    /// The block's batch was not empty at the end of the block, or the index of waiting swaps is wrong.
+    Batch,
+    /// The height did not rise by one, time went back, or a refused block changed the state.
+    Clock,
+}
+
+/// All MINE the state holds, wherever it is.
+pub fn total_mine(s: &State) -> Amount {
+    let mut total: Amount = 0;
+    for account in s.accounts.values() {
+        total = add(total, add(account.mine, account.bound));
+    }
+    for balance in s.rule {
+        total = add(total, balance);
+    }
+    for hold in s.holds.values() {
+        total = add(total, hold.amount);
+    }
+    for table in s.tables.values() {
+        total = add(total, table.pool);
+    }
+    for session in s.sessions.values() {
+        total = add(total, session.escrow);
+    }
+    for stake in s.stakes.values() {
+        total = add(total, add(stake.staked, stake.leaving));
+    }
+    for waiting in s.waiting.values() {
+        if waiting.sell == Asset::Mine {
+            total = add(total, waiting.amount);
+        }
+    }
+    for order in &s.batch {
+        if order.sell == Asset::Mine && !matches!(order.owner, crate::state::OrderOwner::Waiting(_))
+        {
+            total = add(total, order.amount);
+        }
+    }
+    add(
+        add(total, add(s.pool.mine, s.bank.mine)),
+        add(s.revenue.mine_today, s.revenue.mine_closed),
+    )
+}
+
+/// All Embers the state holds, wherever they are.
+pub fn total_embers(s: &State) -> Amount {
+    let mut total: Amount = 0;
+    for account in s.accounts.values() {
+        total = add(total, account.embers);
+    }
+    for waiting in s.waiting.values() {
+        if waiting.sell == Asset::Ember {
+            total = add(total, waiting.amount);
+        }
+    }
+    for order in &s.batch {
+        if order.sell == Asset::Ember
+            && !matches!(order.owner, crate::state::OrderOwner::Waiting(_))
+        {
+            total = add(total, order.amount);
+        }
+    }
+    add(
+        add(total, add(s.pool.embers, s.bank.embers)),
+        add(
+            s.incentives,
+            add(s.revenue.embers_today, s.revenue.embers_closed),
+        ),
+    )
+}
+
+/// What the mint rule has issued less what was burned.
+pub fn issued_mine(s: &State) -> Amount {
+    add(
+        add(s.supply.genesis, s.supply.mined),
+        s.supply.treasury_credit,
+    ) - s.supply.burned
+}
+
+/// The invariants that hold of a single state.
+pub fn check_state(s: &State) -> Result<(), Breach> {
+    let p = &s.params;
+    // 1. Supply.
+    let (held, issued) = (total_mine(s), issued_mine(s));
+    if held != issued {
+        return Err(Breach::Supply { held, issued });
+    }
+    // 2 and 15. The mined total never passes its cap, and the treasury's credit equals it.
+    if s.supply.mined > p.mined_cap || s.supply.treasury_credit != s.supply.mined {
+        return Err(Breach::Schedule);
+    }
+    // 12. Exactly the first block's Embers, less those destroyed; after the last batch, none.
+    let (held, expected) = (total_embers(s), s.supply.embers - s.supply.embers_destroyed);
+    if held != expected || (s.ending.done && held != 0) {
+        return Err(Breach::Embers { held, expected });
+    }
+    // 4 and 12. The project's named keys hold no Embers; only the treasury among them holds MINE.
+    for key in core::iter::once(&p.keys.treasury)
+        .chain(&p.keys.bots)
+        .chain(&p.keys.fleet)
+        .chain(core::iter::once(&p.keys.faucet_operator))
+    {
+        let service = *key != p.keys.treasury;
+        if let Some(account) = s.accounts.get(key) {
+            if account.embers != 0
+                || s.waiting.contains_key(key)
+                || (service && (account.mine != 0 || account.bound != 0))
+            {
+                return Err(Breach::Balances(*key));
+            }
+        }
+        if service && s.stakes.contains_key(key) {
+            return Err(Breach::Stake(*key));
+        }
+    }
+    // 6. Held buy-ins and table pools.
+    let mut open: BTreeMap<AccountId, u32> = BTreeMap::new();
+    let mut count = |payee: Payee| {
+        if let Payee::Session(key) | Payee::Mandate(key) = payee {
+            *open.entry(key).or_insert(0) += 1;
+        }
+    };
+    for ((lobby, _), hold) in &s.holds {
+        let tier = p.tiers.get(lobby.tier as usize).copied();
+        let bound_ok = hold.bound == 0
+            || (lobby.kind() == TableKind::Lowest && matches!(hold.payee, Payee::Account(_)));
+        if tier != Some(hold.amount) || hold.bound > hold.amount || !bound_ok {
+            return Err(Breach::Held);
+        }
+        count(hold.payee);
+    }
+    for table in s.tables.values() {
+        let seats = table.seats.len();
+        if seats < p.min_seats as usize
+            || seats > p.max_seats as usize
+            || table.pool != table.buy_in * seats as Amount
+            || p.tiers.get(table.lobby.tier as usize) != Some(&table.buy_in)
+        {
+            return Err(Breach::Held);
+        }
+        for seat in &table.seats {
+            if seat.bound > table.buy_in {
+                return Err(Breach::Held);
+            }
+            count(seat.payee);
+        }
+    }
+    // 9. A session key never holds more than its budget; every delegation's count is exact.
+    for (key, session) in &s.sessions {
+        if (session.agent_bps == 0 && session.escrow > session.funded)
+            || open.get(key).copied().unwrap_or(0) != session.open
+        {
+            return Err(Breach::Session(*key));
+        }
+    }
+    if open.keys().any(|key| !s.sessions.contains_key(key)) {
+        return Err(Breach::Held);
+    }
+    // 11. No empty stakes.
+    for (id, stake) in &s.stakes {
+        if stake.staked == 0 && stake.leaving == 0 {
+            return Err(Breach::Stake(*id));
+        }
+    }
+    // 13. The pool keeps both reserves until the Ember ends.
+    if !s.ending.done && (s.pool.embers == 0 || s.pool.mine == 0) {
+        return Err(Breach::Pool);
+    }
+    // The batch is cleared in its block, and the index of waiting swaps mirrors the swaps.
+    if !s.batch.is_empty()
+        || s.waiting.len() != s.waiting_sell_embers.len() + s.waiting_sell_mine.len()
+    {
+        return Err(Breach::Batch);
+    }
+    for (id, w) in &s.waiting {
+        let indexed = match w.sell {
+            Asset::Ember => s.waiting_sell_embers.contains(&(w.price_key, *id)),
+            Asset::Mine => s.waiting_sell_mine.contains(&(w.price_key, *id)),
+        };
+        if !indexed || w.amount == 0 {
+            return Err(Breach::Batch);
+        }
+    }
+    Ok(())
+}
+
+/// The invariants that hold of a block: `before` is the state it was applied to, `after` the state
+/// it left, `effects` what it reported.
+pub fn check_block(before: &State, after: &State, effects: &[Effect]) -> Result<(), Breach> {
+    if let [Effect::BlockRefused(why)] = effects {
+        let known = matches!(why, Refusal::WrongHeight | Refusal::TimeWentBack);
+        return if known && before == after {
+            Ok(())
+        } else {
+            Err(Breach::Clock)
+        };
+    }
+    if after.height != before.height + 1 || after.time_ms < before.time_ms || after.day < before.day
+    {
+        return Err(Breach::Clock);
+    }
+    check_state(after)?;
+    let p = &after.params;
+
+    // 1, 2, 12, 15. Nothing but the rules makes or destroys MINE or Embers: every change in what
+    // exists is accounted for by an effect of the rule that made it.
+    let (mut mined, mut scheduled, mut burned, mut destroyed, mut bank_trades) = (0, 0, 0, 0, 0u32);
+    for effect in effects {
+        match effect {
+            Effect::Mined {
+                epoch,
+                miners,
+                treasury,
+                ..
+            } => {
+                if treasury != miners {
+                    return Err(Breach::Schedule);
+                }
+                mined = add(mined, *miners);
+                scheduled = add(scheduled, p.minute_pool(*epoch) * p.minutes as Amount);
+                // No epoch credits more than the schedule's amount for that epoch.
+                if *miners > p.minute_pool(*epoch) * p.minutes as Amount {
+                    return Err(Breach::Schedule);
+                }
+            }
+            Effect::TablePaid {
+                table,
+                pool,
+                paid,
+                burned: b,
+                places,
+                stakers,
+                ..
+            } => {
+                // 7. Exactly the pool less the rake; 0.5% to places, 0.5% to stakers, 1% and the dust burned.
+                let exact = add(add(*paid, *b), add(*places, *stakers)) == *pool;
+                let rake = *places == part(*pool, p.rake_places_bps)
+                    && *stakers == part(*pool, p.rake_stakers_bps)
+                    && *b >= part(*pool, p.rake_burn_bps);
+                let dust = *b - part(*pool, p.rake_burn_bps).min(*b);
+                if !exact
+                    || !rake
+                    || dust > p.dust_per_seat * p.max_seats as Amount
+                    || after.tables.contains_key(table)
+                {
+                    return Err(Breach::TablePayment(*table));
+                }
+                burned = add(burned, *b);
+            }
+            Effect::TableReturned { table, .. } => {
+                if after.tables.contains_key(table) {
+                    return Err(Breach::Wall(*table));
+                }
+            }
+            Effect::Instructed {
+                account,
+                arrived,
+                staked,
+                swapped,
+                sent,
+                kept,
+            } => {
+                if add(add(*staked, *swapped), add(*sent, *kept)) != *arrived {
+                    return Err(Breach::Instruction(*account));
+                }
+            }
+            Effect::EmbersInstructed {
+                account,
+                arrived,
+                swapped,
+                waiting,
+                kept,
+            } => {
+                if add(add(*swapped, *waiting), *kept) != *arrived {
+                    return Err(Breach::Instruction(*account));
+                }
+            }
+            Effect::DayPaid {
+                mine_taken,
+                mine_paid,
+                mine_treasury,
+                mine_carried,
+                embers_budget,
+                embers_play,
+                embers_invites,
+                ..
+            } => {
+                // 11. Paid out equals taken in; the treasury's stake takes at most its cap.
+                if add(add(*mine_paid, *mine_treasury), *mine_carried) != *mine_taken
+                    || *mine_treasury > part(*mine_taken, p.treasury_cap_bps)
+                {
+                    return Err(Breach::DayPayment);
+                }
+                // 12. Play and invitations never pass the day's budget, which is one part of what is unpaid.
+                if add(*embers_play, *embers_invites) > *embers_budget
+                    || *embers_budget > before.incentives / p.incentive_days as Amount
+                {
+                    return Err(Breach::EmberRule);
+                }
+            }
+            Effect::BankTraded { sell, amount, .. } => {
+                // 12. Once an hour (so at most once a block), and never over its stated size.
+                bank_trades += 1;
+                let most = part(before.pool.embers, p.bank_busy_bps.max(p.bank_calm_bps));
+                if bank_trades > 1
+                    || (*sell == Asset::Ember && (*amount > most || *amount > before.bank.embers))
+                    || (*sell == Asset::Mine && *amount > before.bank.mine)
+                {
+                    return Err(Breach::EmberRule);
+                }
+            }
+            Effect::BatchCleared {
+                mine_in,
+                embers_in,
+                mine_out,
+                embers_out,
+                ..
+            } => {
+                // 13. A batch never pays out more than the pool holds.
+                if !before.ending.done
+                    && (*mine_out > add(before.pool.mine, *mine_in)
+                        || *embers_out > add(before.pool.embers, *embers_in))
+                {
+                    return Err(Breach::Pool);
+                }
+            }
+            Effect::LastBatch {
+                mine_paid,
+                embers_destroyed,
+                ..
+            } => {
+                // 12. The last batch pays never more than the pool holds, and then no Ember exists.
+                if *mine_paid > before.pool.mine
+                    || (*mine_paid == before.pool.mine && before.pool.mine > 0)
+                    || !after.ending.done
+                {
+                    return Err(Breach::LastBatch);
+                }
+                destroyed = add(destroyed, *embers_destroyed);
+            }
+            _ => {}
+        }
+    }
+    let s0 = &before.supply;
+    let s1 = &after.supply;
+    if s1.genesis != s0.genesis
+        || s1.embers != s0.embers
+        || s1.mined != add(s0.mined, mined)
+        || s1.burned != add(s0.burned, burned)
+        || s1.embers_destroyed != add(s0.embers_destroyed, destroyed)
+    {
+        return Err(Breach::Unruly);
+    }
+    if mined > scheduled {
+        return Err(Breach::Schedule);
+    }
+
+    // 13. The product of the pool's reserves does not fall across a block.
+    if !after.ending.done
+        && cmp_products(
+            after.pool.embers,
+            after.pool.mine,
+            before.pool.embers,
+            before.pool.mine,
+        ) == core::cmp::Ordering::Less
+    {
+        return Err(Breach::Pool);
+    }
+
+    // 5. A table the block did not pay or return is exactly as it was.
+    for (id, table) in &before.tables {
+        match after.tables.get(id) {
+            Some(same) if same == table => {}
+            Some(_) => return Err(Breach::Wall(*id)),
+            None => {
+                let accounted = effects.iter().any(|e| matches!(e, Effect::TablePaid { table, .. } | Effect::TableReturned { table, .. } if table == id));
+                if !accounted {
+                    return Err(Breach::Wall(*id));
+                }
+            }
+        }
+    }
+
+    // 11. A lock cannot be shortened; a stake leaves only after its notice or at the end of its lock.
+    let crossing = !before.ending.done && after.ending.done;
+    for (id, was) in &before.stakes {
+        let now = after.stakes.get(id).copied().unwrap_or_default();
+        if now.staked > 0 && was.staked > 0 {
+            if !after.ending.done && now.months < was.months {
+                return Err(Breach::Lock(*id));
+            }
+            if before.ending.done && now.lock_end_day < was.lock_end_day {
+                return Err(Breach::Lock(*id));
+            }
+        }
+        if now.staked < was.staked {
+            let allowed = if before.ending.done {
+                after.day >= was.lock_end_day
+            } else if crossing {
+                was.months == 0
+            } else {
+                // Before the crossing a stake shrinks only into its notice.
+                now.leaving >= was.staked - now.staked && now.leave_day >= after.day + p.notice_days
+            };
+            if !allowed {
+                return Err(Breach::Lock(*id));
+            }
+        }
+        if was.leaving > 0
+            && after.day < was.leave_day
+            && (now.leaving < was.leaving || now.leave_day < was.leave_day)
+        {
+            return Err(Breach::Lock(*id));
+        }
+    }
+    Ok(())
+}

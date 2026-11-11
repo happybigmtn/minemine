@@ -1,0 +1,484 @@
+//! The kernel's state: everything that holds MINE or Embers, and the few numbers the rules read.
+//! Every collection is ordered, so walking one is the same on every machine.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::num::Amount;
+use crate::params::Params;
+use crate::types::{
+    AccountId, Asset, GameId, Lobby, Payee, PlaceHolder, RuleAccount, TableId, TableKind,
+};
+
+/// What an account does with Embers when they are paid to it (GDD 9.12).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum EmberRule {
+    /// Keep them.
+    #[default]
+    Hold,
+    /// Sell them for MINE in the block they arrive.
+    Swap,
+    /// Leave them as the account's waiting swap, to be sold when one Ember buys at least this much
+    /// MINE (in the smallest unit of MINE for one whole Ember).
+    SwapAt(Amount),
+}
+
+/// An account's standing instructions: a few numbers, read when money arrives (GDD 9.12, 9.13).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct Instructions {
+    /// Of a mining share, the basis points staked.
+    pub mining_stake_bps: u16,
+    /// Of a mining share, the basis points swapped for Embers.
+    pub mining_swap_bps: u16,
+    /// Of winnings, the basis points staked.
+    pub win_stake_bps: u16,
+    /// Of winnings, the basis points swapped for Embers.
+    pub win_swap_bps: u16,
+    /// Of winnings, the basis points sent to `win_send_to`: an allowance.
+    pub win_send_bps: u16,
+    /// Who the allowance goes to.
+    pub win_send_to: Option<AccountId>,
+    /// What happens to Embers when they are paid.
+    pub embers: EmberRule,
+    /// Whether MINE bought with those Embers is then staked.
+    pub embers_then_stake: bool,
+    /// The term, in months, that a stake made by instruction carries once stakes need one.
+    pub stake_months: u8,
+}
+
+/// The windows the allowances are counted in (Economics, "The principle").
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct LaneUse {
+    /// The epoch `general` counts in.
+    pub general_epoch: u64,
+    /// General-lane transactions sent in that epoch.
+    pub general: u32,
+    /// The minute `enters` counts in.
+    pub enter_minute: u64,
+    /// Lobbies entered in that minute.
+    pub enters: u32,
+    /// The ten-minute window `leaves` counts in.
+    pub leave_window: u64,
+    /// Lobbies left in that window.
+    pub leaves: u32,
+}
+
+/// An account.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct Account {
+    /// The number its next transaction must carry.
+    pub nonce: u64,
+    /// Ordinary MINE.
+    pub mine: Amount,
+    /// Bound MINE: a grant that can only become a buy-in at the lowest tier (GDD 9.3).
+    pub bound: Amount,
+    /// Embers.
+    pub embers: Amount,
+    /// Rake credits. Not money: they cannot move, and they fade (GDD 9.7).
+    pub credits: Amount,
+    /// Who invited this account, if it was made by an invitation.
+    pub inviter: Option<AccountId>,
+    /// The day the account was made.
+    pub born_day: u64,
+    /// Whether the faucet has made its first grant to this account.
+    pub granted: bool,
+    /// The day of its last daily light, plus one; zero if none.
+    pub light_day: u64,
+    /// Its standing instructions.
+    pub instructions: Instructions,
+    /// Its use of the allowances.
+    pub lane: LaneUse,
+}
+
+/// A stake (GDD 9.6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct Stake {
+    /// MINE staked and earning.
+    pub staked: Amount,
+    /// MINE on its way out. It earns nothing.
+    pub leaving: Amount,
+    /// The day `leaving` is returned.
+    pub leave_day: u64,
+    /// The term in months: chosen in the window, or when staking after the crossing. Zero is none.
+    pub months: u8,
+    /// The day the lock ends. Zero until the crossing sets it.
+    pub lock_end_day: u64,
+}
+
+/// A buy-in held in a lobby.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Hold {
+    /// Whose money it is.
+    pub payee: Payee,
+    /// The buy-in.
+    pub amount: Amount,
+    /// The part of it that was bound MINE, and returns as bound MINE if it is released.
+    pub bound: Amount,
+}
+
+/// One seat of a seated table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Seat {
+    /// The key that sits there.
+    pub key: AccountId,
+    /// Whose money it is.
+    pub payee: Payee,
+    /// The part of the buy-in that was bound MINE.
+    pub bound: Amount,
+}
+
+/// A seated table: its held pool, until the heat pays or the buy-ins go back.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Table {
+    /// The game played, kept to suspend it on a fault.
+    pub game: GameId,
+    /// Where its seats came from.
+    pub lobby: Lobby,
+    /// What play here earns.
+    pub kind: TableKind,
+    /// Each seat's buy-in.
+    pub buy_in: Amount,
+    /// The seats, in the table layer's order.
+    pub seats: Vec<Seat>,
+    /// The pool: the buy-ins held.
+    pub pool: Amount,
+    /// The time of the block that seated it.
+    pub opened_ms: u64,
+}
+
+/// A session key or a mandate: a key that may only buy in, with a budget set aside for it
+/// (GDD 10.7, invariant 9; 11A, "Mandates").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Session {
+    /// Whose money it is.
+    pub owner: AccountId,
+    /// What is left of the budget, held by the kernel.
+    pub escrow: Amount,
+    /// What the owner put in.
+    pub funded: Amount,
+    /// The epoch after which the key can no longer buy in.
+    pub expires_epoch: u64,
+    /// Zero for a session key, whose winnings go straight to the owner. Above zero it is a mandate:
+    /// winnings return to the escrow, and at the end the agent takes these basis points of any net gain.
+    pub agent_bps: u16,
+    /// Buy-ins of this key still held in a lobby or at a table.
+    pub open: u32,
+}
+
+/// A swap that waits for a price (GDD 9.8, 9.12). Its funds are held here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Waiting {
+    /// The asset sold.
+    pub sell: Asset,
+    /// The amount held.
+    pub amount: Amount,
+    /// The least it will accept for the whole amount.
+    pub min_out: Amount,
+    /// Whether MINE it buys is then staked.
+    pub then_stake: bool,
+    /// Its place in the index: the price it names, in MINE for one Ember.
+    pub price_key: Amount,
+}
+
+/// Whose order a swap in the block's batch is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OrderOwner {
+    /// An account's swap, with its funds held in the batch.
+    Account(AccountId),
+    /// An account's waiting swap, whose funds stay in `State::waiting` unless it clears.
+    Waiting(AccountId),
+    /// The bank's hourly trade.
+    Bank,
+}
+
+/// One swap in the block's batch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Order {
+    /// Whose it is.
+    pub owner: OrderOwner,
+    /// The asset sold.
+    pub sell: Asset,
+    /// The amount sold, before the fee.
+    pub amount: Amount,
+    /// The least accepted in return.
+    pub min_out: Amount,
+    /// Whether MINE bought is then staked.
+    pub then_stake: bool,
+}
+
+/// The Ember's pool (GDD 9.8).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Pool {
+    /// Its Embers.
+    pub embers: Amount,
+    /// Its MINE.
+    pub mine: Amount,
+}
+
+/// The bank (GDD 9.5, "The rule, in eight lines").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Bank {
+    /// Its Embers.
+    pub embers: Amount,
+    /// MINE it has bought.
+    pub mine: Amount,
+    /// Its mood: busy, or calm.
+    pub busy: bool,
+    /// The epoch of the last beacon it traded on, plus one; zero if none.
+    pub traded_epoch: u64,
+}
+
+/// What exists and what was destroyed. The supply invariant is stated on these.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Supply {
+    /// MINE created in the Ember's pool at the first block.
+    pub genesis: Amount,
+    /// MINE mined by work so far.
+    pub mined: Amount,
+    /// MINE credited to the treasury so far. Always equal to `mined`.
+    pub treasury_credit: Amount,
+    /// MINE burned so far.
+    pub burned: Amount,
+    /// Embers that existed at the first block.
+    pub embers: Amount,
+    /// Embers destroyed so far, all of them at the last batch.
+    pub embers_destroyed: Amount,
+}
+
+/// Where mining stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct Mining {
+    /// The first epoch not yet credited or passed over.
+    pub next_epoch: u64,
+    /// Epochs running in which the fleet's share was under its line.
+    pub fleet_low_epochs: u32,
+    /// Whether the fleet has stopped for good.
+    pub fleet_stopped: bool,
+}
+
+/// What the prologue has opened (GDD 9.2). Each latch is set by rule and never unset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct Opened {
+    /// The faucet.
+    pub faucet: bool,
+    /// The day tables opened, plus one; zero while they are closed.
+    pub tables_day: u64,
+    /// Staking, and with it the day's payment.
+    pub staking: bool,
+}
+
+/// The day's counters for the faucet and the bots.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct DayBudgets {
+    /// First grants made today.
+    pub first_grants: u32,
+    /// Daily lights made today.
+    pub lights: u32,
+    /// What the bots bought in for today.
+    pub bots_spent: Amount,
+    /// What the bots were paid or had returned today.
+    pub bots_back: Amount,
+}
+
+/// What stakers are owed, and what the day's Embers are measured on. "Today" gathers; "closed" is
+/// the day that ended and waits for its payment.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct Revenue {
+    /// MINE taken in today for stakers: 0.5% of table pools, and swap fees paid in MINE.
+    pub mine_today: Amount,
+    /// Embers taken in today: swap fees paid in Embers.
+    pub embers_today: Amount,
+    /// MINE of closed days not yet paid.
+    pub mine_closed: Amount,
+    /// Embers of closed days not yet paid.
+    pub embers_closed: Amount,
+    /// Rake each account paid today at batched tiers.
+    pub play_today: BTreeMap<AccountId, Amount>,
+    /// The same for closed days not yet paid.
+    pub play_closed: BTreeMap<AccountId, Amount>,
+    /// Rake paid today by accounts an inviter brought, by inviter.
+    pub invite_today: BTreeMap<AccountId, Amount>,
+    /// The same for closed days not yet paid.
+    pub invite_closed: BTreeMap<AccountId, Amount>,
+    /// The pool's MINE, summed over today's milliseconds: the numerator of the day's average price.
+    pub price_mine_today: Amount,
+    /// The pool's Embers, summed over today's milliseconds: its denominator.
+    pub price_embers_today: Amount,
+    /// The numerator for closed days.
+    pub price_mine_closed: Amount,
+    /// The denominator for closed days.
+    pub price_embers_closed: Amount,
+    /// Whether a closed day waits for its payment.
+    pub pending: bool,
+    /// The epoch at which it is paid, plus one, once a beacon has drawn it; zero until then.
+    pub pay_epoch: u64,
+}
+
+/// How incubation ends (GDD 9.5, 9.6, 9.10).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct Ending {
+    /// The epoch of an announced Big Bang, plus one; zero if none was announced.
+    pub announced: u64,
+    /// Whether the last batch has run. After it no Ember exists.
+    pub done: bool,
+    /// The day locks began to count down: the day of the last batch.
+    pub crossing_day: u64,
+}
+
+/// The whole state of the kernel.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct State {
+    /// The parameters of genesis.
+    pub params: Params,
+    /// The height of the last block applied. Genesis is zero.
+    pub height: u64,
+    /// The time of the last block applied.
+    pub time_ms: u64,
+    /// The mining epoch of that time.
+    pub epoch: u64,
+    /// The day of that epoch.
+    pub day: u64,
+    /// What exists.
+    pub supply: Supply,
+    /// Accounts with keys.
+    pub accounts: BTreeMap<AccountId, Account>,
+    /// The balances of the rule-bound accounts, by `RuleAccount::index`.
+    pub rule: [Amount; 10],
+    /// Mining.
+    pub mining: Mining,
+    /// The prologue's latches.
+    pub opened: Opened,
+    /// The day's budgets.
+    pub budgets: DayBudgets,
+    /// Buy-ins held in lobbies, by lobby and seat key.
+    pub holds: BTreeMap<(Lobby, AccountId), Hold>,
+    /// Seated tables.
+    pub tables: BTreeMap<TableId, Table>,
+    /// The lowest number the next table may carry.
+    pub next_table: u64,
+    /// Games suspended by a fault until a release.
+    pub suspended: BTreeSet<GameId>,
+    /// Session keys and mandates, by key.
+    pub sessions: BTreeMap<AccountId, Session>,
+    /// Stakes, by account.
+    pub stakes: BTreeMap<AccountId, Stake>,
+    /// The Ember's pool.
+    pub pool: Pool,
+    /// The bank.
+    pub bank: Bank,
+    /// Embers not yet paid out for growth.
+    pub incentives: Amount,
+    /// What stakers are owed.
+    pub revenue: Revenue,
+    /// Waiting swaps, by account.
+    pub waiting: BTreeMap<AccountId, Waiting>,
+    /// Waiting sales of Embers, by the price each names and then by account.
+    pub waiting_sell_embers: BTreeSet<(Amount, AccountId)>,
+    /// Waiting sales of MINE, by the price each names and then by account.
+    pub waiting_sell_mine: BTreeSet<(Amount, AccountId)>,
+    /// The swaps of the block being applied. Empty between blocks.
+    pub batch: Vec<Order>,
+    /// How incubation ends.
+    pub ending: Ending,
+    /// Who holds each validator's place, for pay.
+    pub places: Vec<PlaceHolder>,
+    /// Accounts that earn and hold no Embers: the project's named keys and validators' registered accounts.
+    pub barred: BTreeSet<AccountId>,
+}
+
+impl State {
+    /// The state after the first block: 100 million MINE and 100,000 Embers locked in the pool,
+    /// 20,000 Embers with the bank, 80,000 to be paid out, and nothing anywhere else (GDD 9.1, 9.5).
+    pub fn genesis(params: Params) -> Result<State, &'static str> {
+        params.check()?;
+        let mut accounts = BTreeMap::new();
+        let mut barred = BTreeSet::new();
+        let keys = &params.keys;
+        for key in [keys.treasury, keys.faucet_operator]
+            .into_iter()
+            .chain(keys.bots.iter().copied())
+            .chain(keys.fleet.iter().copied())
+        {
+            accounts.insert(key, Account::default());
+            barred.insert(key);
+        }
+        if barred.len() != 2 + keys.bots.len() + keys.fleet.len() {
+            return Err("the project's named keys must all differ");
+        }
+        let supply = Supply {
+            genesis: params.pool_mine,
+            mined: 0,
+            treasury_credit: 0,
+            burned: 0,
+            embers: params.pool_embers + params.bank_embers + params.incentive_embers,
+            embers_destroyed: 0,
+        };
+        Ok(State {
+            height: 0,
+            time_ms: params.genesis_ms,
+            epoch: 0,
+            day: 0,
+            supply,
+            accounts,
+            rule: [0; 10],
+            mining: Mining::default(),
+            opened: Opened::default(),
+            budgets: DayBudgets::default(),
+            holds: BTreeMap::new(),
+            tables: BTreeMap::new(),
+            next_table: 0,
+            suspended: BTreeSet::new(),
+            sessions: BTreeMap::new(),
+            stakes: BTreeMap::new(),
+            pool: Pool {
+                embers: params.pool_embers,
+                mine: params.pool_mine,
+            },
+            bank: Bank {
+                embers: params.bank_embers,
+                mine: 0,
+                busy: false,
+                traded_epoch: 0,
+            },
+            incentives: params.incentive_embers,
+            revenue: Revenue::default(),
+            waiting: BTreeMap::new(),
+            waiting_sell_embers: BTreeSet::new(),
+            waiting_sell_mine: BTreeSet::new(),
+            batch: Vec::new(),
+            ending: Ending::default(),
+            places: vec![PlaceHolder::Empty; params.target_places as usize],
+            barred,
+            params,
+        })
+    }
+
+    /// The balance of a rule-bound account.
+    pub fn rule_balance(&self, account: RuleAccount) -> Amount {
+        self.rule[account.index()]
+    }
+
+    /// The epoch at which incubation ends: the announced Big Bang, or the backstop.
+    pub fn ending_epoch(&self) -> u64 {
+        if self.ending.announced > 0 {
+            self.ending.announced - 1
+        } else {
+            self.params.backstop_epoch
+        }
+    }
+
+    /// Whether the staking window is open: the last `window_days` before incubation ends.
+    pub fn in_window(&self) -> bool {
+        !self.ending.done
+            && self
+                .epoch
+                .saturating_add(self.params.window_days * self.params.day_epochs)
+                >= self.ending_epoch()
+    }
+
+    /// Whether a key is one of the project's named keys other than the treasury: the faucet's
+    /// operator, a bot or a fleet account. Such a key does only its own job.
+    pub fn is_service_key(&self, key: &AccountId) -> bool {
+        let keys = &self.params.keys;
+        *key == keys.faucet_operator || keys.bots.contains(key) || keys.fleet.contains(key)
+    }
+}

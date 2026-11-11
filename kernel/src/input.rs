@@ -1,0 +1,243 @@
+//! What a block hands the kernel: signed transactions already ordered, what the table layer and
+//! the mining check decided, the block's time, and the random value the chain supplies.
+
+use crate::num::Amount;
+use crate::state::Instructions;
+use crate::types::{AccountId, Asset, GameId, Lobby, PlaceHolder, TableId};
+
+/// A transaction. The kernel does not check signatures and depends on no cryptography: the node
+/// verifies the signer's signature over the transaction's bytes before it orders it, and hands the
+/// kernel only transactions that passed. The kernel checks the nonce, so none can be replayed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Tx {
+    /// The key that signed.
+    pub signer: AccountId,
+    /// Must equal the signer's nonce in the state.
+    pub nonce: u64,
+    /// What it asks for.
+    pub body: TxBody,
+}
+
+/// Everything an account can ask of the kernel.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TxBody {
+    /// Move MINE or Embers to another account. `tag` is free: a tip carries its heat's number.
+    Transfer {
+        /// The receiver.
+        to: AccountId,
+        /// The asset moved.
+        asset: Asset,
+        /// How much.
+        amount: Amount,
+        /// A label the kernel ignores.
+        tag: u64,
+    },
+    /// Make a new account with a grant from the sender's own MINE, and record the sender as its inviter.
+    Invite {
+        /// The new account. It must not exist.
+        to: AccountId,
+        /// The grant.
+        amount: Amount,
+    },
+    /// The faucet's grant of bound MINE: a first grant, or a daily light. Only the faucet's operator may send it.
+    FaucetGrant {
+        /// The receiver.
+        to: AccountId,
+        /// A daily light, not a first grant.
+        daily: bool,
+    },
+    /// Enter a lobby: the tier's buy-in is held from this moment.
+    Enter {
+        /// The lobby.
+        lobby: Lobby,
+    },
+    /// Leave a lobby before being seated: the buy-in is released in full.
+    Leave {
+        /// The lobby.
+        lobby: Lobby,
+    },
+    /// Set a budget aside for a key that may only buy in: a session key, or a mandate when
+    /// `agent_bps` is above zero.
+    Delegate {
+        /// The key delegated to.
+        key: AccountId,
+        /// The budget, taken from the sender and held.
+        budget: Amount,
+        /// The last epoch in which the key may buy in.
+        expires_epoch: u64,
+        /// The agent's share of a mandate's net gain, in basis points. Zero makes a session key.
+        agent_bps: u16,
+    },
+    /// End a session key or a mandate and return what it holds. Its owner may at any time; anyone may once it has expired.
+    Revoke {
+        /// The delegated key.
+        key: AccountId,
+    },
+    /// Stake MINE. `months` is zero during incubation outside the window.
+    Stake {
+        /// How much.
+        amount: Amount,
+        /// The term, where one may or must be named.
+        months: u8,
+    },
+    /// Give notice to withdraw part of a stake. It stops earning now and returns after the notice.
+    Unstake {
+        /// How much.
+        amount: Amount,
+    },
+    /// In the window, choose the term a stake will be locked for at the crossing.
+    ChooseTerm {
+        /// 1 to 48.
+        months: u8,
+    },
+    /// After the crossing, extend a lock to this many months from today.
+    ExtendLock {
+        /// 1 to 48.
+        months: u8,
+    },
+    /// Swap in this block's batch.
+    Swap {
+        /// The asset sold.
+        sell: Asset,
+        /// How much of it.
+        amount: Amount,
+        /// The least to accept in return. If the batch's price gives less, nothing moves.
+        min_out: Amount,
+    },
+    /// Leave one swap to wait for a price. Its funds are held.
+    SetWaiting {
+        /// The asset sold.
+        sell: Asset,
+        /// How much of it.
+        amount: Amount,
+        /// The least to accept for the whole amount, which names the price.
+        min_out: Amount,
+        /// Whether MINE it buys is then staked.
+        then_stake: bool,
+    },
+    /// Cancel the waiting swap and take its funds back.
+    CancelWaiting,
+    /// Set the account's standing instructions.
+    Instruct(Instructions),
+}
+
+/// What the table layer asks of the kernel. It can name a lobby, a seat key and a table, and it can
+/// divide a table's pool among that table's seats by position. It cannot name an account to pay,
+/// an amount outside a pool, or anything else: this type is the wall (GDD 10.2, invariant 5).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TableInput {
+    /// Seat held buy-ins at a new table.
+    Open {
+        /// The table's number, at least `State::next_table`.
+        table: TableId,
+        /// The game it plays.
+        game: GameId,
+        /// The lobby its seats come from.
+        lobby: Lobby,
+        /// The keys seated, each with a buy-in held in that lobby.
+        seats: Vec<AccountId>,
+    },
+    /// Release a held buy-in in full: three ticks passed without a seat.
+    Release {
+        /// The lobby.
+        lobby: Lobby,
+        /// The key whose buy-in is released.
+        key: AccountId,
+    },
+    /// The heat ended: divide the pool. `split[i]` is what seat `i` is paid.
+    Settle {
+        /// The table.
+        table: TableId,
+        /// One amount for each seat. They must add up to the pool less the rake, less at most the allowed dust.
+        split: Vec<Amount>,
+    },
+    /// The game faulted. With standings, the pool is divided by them, as at the last completed
+    /// round; with none, every buy-in is returned in full. Either way the game is suspended.
+    Fault {
+        /// The table.
+        table: TableId,
+        /// The division by the last standings, if a round was completed.
+        standings: Option<Vec<Amount>>,
+    },
+}
+
+/// One account's valid shares in a closed hour, as the mining check found them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MinerShare {
+    /// The account.
+    pub account: AccountId,
+    /// Bit `m` is set if the account's piece of work for minute `m` counts.
+    pub minutes: u64,
+}
+
+/// The closing of one mining epoch: who did which minutes' work. The mining check (the claim, the
+/// lot and the three proofs) is the mining layer's; the schedule and the crediting are the kernel's.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MiningClose {
+    /// The epoch closed.
+    pub epoch: u64,
+    /// The shares, in strictly rising order of account.
+    pub shares: Vec<MinerShare>,
+}
+
+/// What the chain's own rules ask of the kernel. The node raises these; no account can.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ChainInput {
+    /// The Big Bang is announced for an epoch at least the notice ahead.
+    AnnounceBigBang {
+        /// The epoch of the last batch.
+        epoch: u64,
+    },
+    /// Who holds a validator's place, for pay.
+    SetPlace {
+        /// The place, below `Params::target_places`.
+        index: u8,
+        /// Its holder.
+        holder: PlaceHolder,
+    },
+    /// The node checked evidence (two finality certificates for one height) and names who posted it.
+    Evidence {
+        /// Who is paid the bounty.
+        reporter: AccountId,
+    },
+    /// A release of the binary carries a repaired game: it may be seated again.
+    GameReleased {
+        /// The game.
+        game: GameId,
+    },
+}
+
+/// One item of a block, in the order the block gives.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Item {
+    /// A signed transaction.
+    Tx(Tx),
+    /// A decision of the table layer.
+    Table(TableInput),
+    /// The closing of a mining epoch.
+    Mining(MiningClose),
+    /// A decision of the chain's own rules.
+    Chain(ChainInput),
+}
+
+/// The hour's mining beacon, in the block where it lands (GDD 11A).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Beacon {
+    /// The epoch it belongs to.
+    pub epoch: u64,
+    /// Its 32 bytes. The kernel reads disjoint bytes for each draw and does no hashing of its own.
+    pub value: [u8; 32],
+}
+
+/// Everything `apply` is given for one block.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlockInputs {
+    /// The block's height: one more than the state's.
+    pub height: u64,
+    /// The block's time in milliseconds, not before the state's.
+    pub time_ms: u64,
+    /// The hour's beacon, if it lands in this block.
+    pub beacon: Option<Beacon>,
+    /// The block's items, in order.
+    pub items: Vec<Item>,
+}

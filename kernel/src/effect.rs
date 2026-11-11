@@ -1,0 +1,256 @@
+//! What a block did, and why an item was refused. Effects are for the node, the gateway and the
+//! checks; nothing in the kernel reads them back.
+
+use crate::num::Amount;
+use crate::types::{AccountId, Asset, TableId};
+
+/// Why the kernel refused something. A refusal changes nothing but, for a transaction whose nonce
+/// was right, the signer's nonce and allowance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// The block's height is not the next one.
+    WrongHeight,
+    /// The block's time is before the last block's.
+    TimeWentBack,
+    /// The signer has no account.
+    NoAccount,
+    /// The nonce is not the signer's next.
+    BadNonce,
+    /// The lane this item travels in is full for this block.
+    LaneFull,
+    /// The signer has used its allowance for this period.
+    AllowanceSpent,
+    /// An amount of zero.
+    ZeroAmount,
+    /// The sender does not hold what it would spend.
+    Insufficient,
+    /// The receiver is the sender.
+    SelfTransfer,
+    /// The receiver does not exist and the transfer would leave it under the least a new account must hold.
+    NewAccountTooSmall,
+    /// The receiver does not exist, and only MINE can make an account.
+    NoSuchReceiver,
+    /// The account already exists.
+    AccountExists,
+    /// This key may not do this: a project key outside its one job, or an account barred from Embers.
+    NotAllowed,
+    /// The faucet has not opened, or is out of grants for the day, or its account is short.
+    FaucetShut,
+    /// The account already had its first grant, or today's light, or has had no first grant yet.
+    AlreadyGranted,
+    /// Tables have not opened.
+    TablesShut,
+    /// No such tier.
+    NoSuchTier,
+    /// The key already has a buy-in held in this lobby.
+    AlreadyHeld,
+    /// The key has no buy-in held in this lobby.
+    NotHeld,
+    /// The project bots are out of budget for the day, or tried to sit above the lowest tier.
+    BotsOut,
+    /// The session key or mandate has expired, lacks the budget, or may not sit here.
+    SessionRefused,
+    /// The key is already delegated, or is not, or still has buy-ins held.
+    SessionState,
+    /// No such table, or its number is below the next allowed.
+    NoSuchTable,
+    /// The seats are too few, too many, repeated, or one has no buy-in held.
+    BadSeats,
+    /// The game is suspended after a fault.
+    GameSuspended,
+    /// The division does not add up to the pool less the rake.
+    SplitDoesNotAddUp,
+    /// Staking has not opened.
+    StakingShut,
+    /// A term was named where none may be, or none where one must be, or one out of range.
+    BadTerm,
+    /// The change would shorten a lock or a chosen term.
+    LockShortened,
+    /// No stake, or not enough staked.
+    NoStake,
+    /// The stake is locked: it leaves at the end of its lock.
+    Locked,
+    /// The window is not open.
+    NotInWindow,
+    /// The Ember has ended, and its pool with it.
+    EmberEnded,
+    /// The account already has a waiting swap, or has none.
+    WaitingState,
+    /// Instructions whose parts pass the whole, or name the account itself.
+    BadInstructions,
+    /// The mining epoch is already credited, not yet closed, or its shares are malformed.
+    BadMiningClose,
+    /// The announcement is too early, too late, or not the first.
+    BadAnnouncement,
+    /// No such place.
+    NoSuchPlace,
+    /// The evidence account cannot pay the bounty.
+    EvidenceShort,
+    /// The beacon is for an epoch already used or not yet begun.
+    BadBeacon,
+}
+
+/// Why a table's buy-ins went back in full.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Returned {
+    /// A gap of more than an hour between two blocks.
+    Gap,
+    /// The table stayed open past its limit.
+    TooOld,
+    /// Its game faulted before a round was completed.
+    Fault,
+}
+
+/// One thing a block did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Effect {
+    /// The whole block was refused and the state is unchanged.
+    BlockRefused(Refusal),
+    /// An item was refused.
+    Refused {
+        /// Its position in the block.
+        item: u32,
+        /// Why.
+        why: Refusal,
+    },
+    /// The beacon was refused.
+    BeaconRefused(Refusal),
+    /// A mining epoch was credited.
+    Mined {
+        /// The epoch.
+        epoch: u64,
+        /// What miners were credited in all, the fleet included.
+        miners: Amount,
+        /// The treasury's equal credit.
+        treasury: Amount,
+        /// Of the treasury's credit, what stayed with the builders.
+        builders: Amount,
+        /// Shares counted.
+        shares: u64,
+    },
+    /// The fleet stopped for good.
+    FleetStopped,
+    /// A part of the prologue opened: 1 the faucet, 2 tables, 3 staking.
+    Opened(u8),
+    /// A table paid. `paid + burned + places + stakers` is the pool.
+    TablePaid {
+        /// The table.
+        table: TableId,
+        /// The pool it held.
+        pool: Amount,
+        /// What the seats were paid in all.
+        paid: Amount,
+        /// What was burned: 1% and the dust.
+        burned: Amount,
+        /// What went to validators' places.
+        places: Amount,
+        /// What went to stakers.
+        stakers: Amount,
+        /// Whether this was a fault paid by the last standings.
+        fault: bool,
+    },
+    /// A table's buy-ins went back in full.
+    TableReturned {
+        /// The table.
+        table: TableId,
+        /// The pool returned.
+        pool: Amount,
+        /// Why.
+        why: Returned,
+    },
+    /// A standing instruction acted on MINE that arrived. `staked + swapped + sent + kept` is `arrived`.
+    Instructed {
+        /// The account.
+        account: AccountId,
+        /// What arrived.
+        arrived: Amount,
+        /// What was staked.
+        staked: Amount,
+        /// What went into the block's batch.
+        swapped: Amount,
+        /// What was sent on as an allowance.
+        sent: Amount,
+        /// What stayed.
+        kept: Amount,
+    },
+    /// A standing instruction acted on Embers that arrived. `swapped + waiting + kept` is `arrived`.
+    EmbersInstructed {
+        /// The account.
+        account: AccountId,
+        /// What arrived.
+        arrived: Amount,
+        /// What went into the block's batch.
+        swapped: Amount,
+        /// What was added to the account's waiting swap.
+        waiting: Amount,
+        /// What stayed.
+        kept: Amount,
+    },
+    /// The bank put its hourly trade into the batch.
+    BankTraded {
+        /// The asset it sells.
+        sell: Asset,
+        /// How much.
+        amount: Amount,
+        /// Its mood after this hour's draw.
+        busy: bool,
+    },
+    /// The block's batch cleared at one price: every Ember sold bought `mine_out / embers_in` MINE.
+    BatchCleared {
+        /// MINE sold into the batch, after fees.
+        mine_in: Amount,
+        /// Embers sold into the batch, after fees.
+        embers_in: Amount,
+        /// MINE paid out.
+        mine_out: Amount,
+        /// Embers paid out.
+        embers_out: Amount,
+        /// Fees taken in MINE, to stakers.
+        fee_mine: Amount,
+        /// Fees taken in Embers, to stakers.
+        fee_embers: Amount,
+        /// Swaps carried out.
+        cleared: u32,
+        /// Swaps whose least was not met.
+        unmet: u32,
+    },
+    /// A day's payment was made.
+    DayPaid {
+        /// MINE taken in for the days paid.
+        mine_taken: Amount,
+        /// MINE paid to stakes not made from the treasury.
+        mine_paid: Amount,
+        /// MINE paid to the treasury's stake.
+        mine_treasury: Amount,
+        /// MINE carried to the next day: dust, and what nobody was there to receive.
+        mine_carried: Amount,
+        /// The day's Embers: one part in 365 of those not yet paid.
+        embers_budget: Amount,
+        /// Embers paid for play.
+        embers_play: Amount,
+        /// Embers paid to inviters.
+        embers_invites: Amount,
+        /// Embers paid to stakers: what play and invitations left, and the swap fees paid in Embers.
+        embers_stakers: Amount,
+    },
+    /// Validators' places were paid for the day.
+    PlacesPaid {
+        /// What went to outside operators.
+        outsiders: Amount,
+        /// What went to the project, for one place.
+        project: Amount,
+        /// What was stored for unfilled places.
+        stored: Amount,
+    },
+    /// The last batch ran and the Ember ceased to exist.
+    LastBatch {
+        /// Embers held by accounts and sold.
+        embers_sold: Amount,
+        /// MINE they received.
+        mine_paid: Amount,
+        /// Embers destroyed, those sold included.
+        embers_destroyed: Amount,
+        /// MINE that became the protocol's liquidity.
+        liquidity: Amount,
+    },
+}
