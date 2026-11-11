@@ -1,0 +1,281 @@
+//! Which test covers which refusal, and a check of the tests' own arithmetic.
+//!
+//! `covered_by` is an exhaustive match over `Refusal`: a variant added to the kernel without a
+//! line here stops this file compiling, and a line that names a test which does not exist, or a
+//! test that never mentions the variant, fails `every_refusal_has_a_test_that_names_it`.
+
+mod common;
+
+use common::ratio;
+use mine_kernel::Refusal;
+
+/// The file (under `tests/`) and the test that produces a refusal, asserts the exact effect and
+/// asserts that the state changed in nothing but what the kernel documents.
+fn covered_by(why: Refusal) -> (&'static str, &'static str) {
+    const ACCOUNTS: &str = "rules_accounts.rs";
+    const MINING: &str = "rules_mining.rs";
+    const TABLES: &str = "rules_tables.rs";
+    const STAKING: &str = "rules_staking.rs";
+    const MARKET: &str = "rules_market.rs";
+    const INSTRUCTIONS: &str = "rules_instructions.rs";
+    match why {
+        Refusal::WrongHeight => (ACCOUNTS, "a_block_with_the_wrong_height_is_refused_whole"),
+        Refusal::TimeWentBack => (ACCOUNTS, "a_block_whose_time_went_back_is_refused_whole"),
+        Refusal::NoAccount => (ACCOUNTS, "a_key_with_no_account_cannot_sign"),
+        Refusal::BadNonce => (
+            ACCOUNTS,
+            "a_nonce_that_is_not_the_signers_next_is_refused_so_nothing_is_replayed",
+        ),
+        Refusal::LaneFull => (
+            ACCOUNTS,
+            "a_block_takes_at_most_its_general_lane_of_transactions",
+        ),
+        Refusal::AllowanceSpent => (
+            ACCOUNTS,
+            "an_account_sends_at_most_its_allowance_of_general_transactions_in_an_epoch",
+        ),
+        Refusal::ZeroAmount => (ACCOUNTS, "a_transfer_of_nothing_is_refused"),
+        Refusal::Insufficient => (ACCOUNTS, "no_account_spends_what_it_does_not_hold"),
+        Refusal::SelfTransfer => (ACCOUNTS, "a_transfer_to_oneself_is_refused"),
+        Refusal::NewAccountTooSmall => (
+            ACCOUNTS,
+            "a_transfer_that_would_make_an_account_under_one_mine_is_refused",
+        ),
+        Refusal::NoSuchReceiver => (
+            ACCOUNTS,
+            "embers_move_between_accounts_that_exist_and_may_hold_them",
+        ),
+        Refusal::AccountExists => (ACCOUNTS, "an_invite_to_an_account_that_exists_is_refused"),
+        Refusal::NotAllowed => (
+            ACCOUNTS,
+            "the_projects_service_keys_send_and_receive_no_money",
+        ),
+        Refusal::FaucetShut => (
+            ACCOUNTS,
+            "the_faucet_is_shut_until_its_account_first_holds_its_opening_balance",
+        ),
+        Refusal::AlreadyGranted => (
+            ACCOUNTS,
+            "a_first_grant_is_twenty_bound_mine_from_the_faucets_account_once_an_account",
+        ),
+        Refusal::NoSuchPlace => (ACCOUNTS, "a_place_that_does_not_exist_cannot_be_set"),
+        Refusal::EvidenceShort => (
+            ACCOUNTS,
+            "accepted_evidence_pays_its_bounty_from_the_evidence_account_while_it_can",
+        ),
+        Refusal::BadMiningClose => (
+            MINING,
+            "an_epoch_is_credited_only_two_epochs_later_and_only_once",
+        ),
+        Refusal::TablesShut => (
+            TABLES,
+            "tables_are_shut_until_the_bots_account_first_holds_its_opening_balance",
+        ),
+        Refusal::NoSuchTier => (
+            TABLES,
+            "a_tier_that_does_not_exist_cannot_be_entered_or_seated",
+        ),
+        Refusal::AlreadyHeld => (TABLES, "a_key_holds_one_buy_in_in_a_lobby"),
+        Refusal::NotHeld => (
+            TABLES,
+            "there_is_nothing_to_leave_or_release_where_no_buy_in_is_held",
+        ),
+        Refusal::BotsOut => (TABLES, "bots_sit_only_at_the_lowest_tiers_public_tables"),
+        Refusal::SessionRefused => (
+            TABLES,
+            "a_session_key_spends_at_most_its_budget_and_only_on_buy_ins",
+        ),
+        Refusal::SessionState => (
+            TABLES,
+            "a_key_is_delegated_once_and_there_is_nothing_to_revoke_where_nothing_is_delegated",
+        ),
+        Refusal::NoSuchTable => (TABLES, "a_table_that_is_not_open_cannot_be_paid_or_faulted"),
+        Refusal::BadSeats => (
+            TABLES,
+            "seats_too_few_too_many_repeated_or_without_a_held_buy_in_are_refused",
+        ),
+        Refusal::GameSuspended => (
+            TABLES,
+            "a_suspended_game_is_not_seated_until_a_release_lifts_it",
+        ),
+        Refusal::SplitDoesNotAddUp => (
+            TABLES,
+            "a_division_that_adds_up_to_one_unit_more_than_the_pool_less_the_rake_is_refused",
+        ),
+        Refusal::StakingShut => (
+            STAKING,
+            "staking_is_shut_until_seven_days_after_tables_open",
+        ),
+        Refusal::BadTerm => (STAKING, "during_incubation_a_stake_has_no_term"),
+        Refusal::LockShortened => (
+            STAKING,
+            "in_the_window_a_term_of_one_to_forty_eight_months_is_chosen_and_cannot_be_shortened",
+        ),
+        Refusal::NoStake => (STAKING, "notice_can_be_given_only_on_what_is_staked"),
+        Refusal::Locked => (
+            STAKING,
+            "after_the_crossing_a_stake_does_not_leave_on_notice",
+        ),
+        Refusal::NotInWindow => (
+            STAKING,
+            "the_window_opens_thirty_days_before_the_backstop_and_not_an_hour_sooner",
+        ),
+        Refusal::EmberEnded => (
+            MARKET,
+            "after_the_last_batch_swaps_waiting_swaps_and_ember_transfers_are_refused",
+        ),
+        Refusal::WaitingState => (
+            MARKET,
+            "an_account_has_one_waiting_swap_and_cancels_only_one_it_has",
+        ),
+        Refusal::BadAnnouncement => (
+            MARKET,
+            "an_announcement_too_early_too_late_too_short_of_notice_or_not_the_first_is_refused",
+        ),
+        Refusal::BadBeacon => (
+            MARKET,
+            "the_bank_trades_once_on_each_hours_beacon_and_never_on_one_from_the_future",
+        ),
+        Refusal::BadInstructions => (
+            INSTRUCTIONS,
+            "instructions_whose_parts_pass_the_whole_or_that_name_the_account_itself_are_refused",
+        ),
+    }
+}
+
+/// Every refusal. `covered_by` keeps this honest: a variant missing here is still a compile error
+/// there, and the count below is checked against the kernel's own source.
+const ALL: [Refusal; 40] = [
+    Refusal::WrongHeight,
+    Refusal::TimeWentBack,
+    Refusal::NoAccount,
+    Refusal::BadNonce,
+    Refusal::LaneFull,
+    Refusal::AllowanceSpent,
+    Refusal::ZeroAmount,
+    Refusal::Insufficient,
+    Refusal::SelfTransfer,
+    Refusal::NewAccountTooSmall,
+    Refusal::NoSuchReceiver,
+    Refusal::AccountExists,
+    Refusal::NotAllowed,
+    Refusal::FaucetShut,
+    Refusal::AlreadyGranted,
+    Refusal::TablesShut,
+    Refusal::NoSuchTier,
+    Refusal::AlreadyHeld,
+    Refusal::NotHeld,
+    Refusal::BotsOut,
+    Refusal::SessionRefused,
+    Refusal::SessionState,
+    Refusal::NoSuchTable,
+    Refusal::BadSeats,
+    Refusal::GameSuspended,
+    Refusal::SplitDoesNotAddUp,
+    Refusal::StakingShut,
+    Refusal::BadTerm,
+    Refusal::LockShortened,
+    Refusal::NoStake,
+    Refusal::Locked,
+    Refusal::NotInWindow,
+    Refusal::EmberEnded,
+    Refusal::WaitingState,
+    Refusal::BadInstructions,
+    Refusal::BadMiningClose,
+    Refusal::BadAnnouncement,
+    Refusal::NoSuchPlace,
+    Refusal::EvidenceShort,
+    Refusal::BadBeacon,
+];
+
+/// The text of one test function in a test file: from its `fn` line to the next line that is a
+/// lone closing brace.
+fn body_of<'a>(source: &'a str, test: &str) -> Option<&'a str> {
+    let start = source.find(&format!("\nfn {test}("))?;
+    let rest = &source[start..];
+    let end = rest.find("\n}\n")?;
+    Some(&rest[..end])
+}
+
+#[test]
+fn every_refusal_has_a_test_that_names_it() {
+    let tests = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    for why in ALL {
+        let (file, test) = covered_by(why);
+        let source = std::fs::read_to_string(tests.join(file))
+            .unwrap_or_else(|e| panic!("{file} cannot be read: {e}"));
+        let body = body_of(&source, test).unwrap_or_else(|| {
+            panic!("{why:?} is said to be covered by {test} in {file}, which is not there")
+        });
+        assert!(
+            body.contains(&format!("Refusal::{why:?}")),
+            "{test} in {file} is said to cover {why:?} and never names it"
+        );
+        let before = &source[..source.find(&format!("\nfn {test}(")).unwrap()];
+        let attributes = before.rsplit("\n\n").next().unwrap_or("");
+        assert!(
+            attributes.contains("#[test]") && !attributes.contains("#[ignore"),
+            "{test} in {file} must be a test that runs"
+        );
+    }
+}
+
+#[test]
+fn the_list_of_refusals_is_the_kernels_whole_list() {
+    // Each variant once.
+    for (i, a) in ALL.iter().enumerate() {
+        assert!(!ALL[..i].contains(a), "{a:?} is listed twice");
+    }
+    // And as many as the kernel declares: the variants of `Refusal` in `src/effect.rs` are the
+    // lines of its body that are a bare name and a comma.
+    let source = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/effect.rs"),
+    )
+    .expect("src/effect.rs");
+    let start = source.find("pub enum Refusal {").expect("the enum");
+    let body = &source[start..];
+    let body = &body[..body.find("\n}\n").expect("its end")];
+    let declared = body
+        .lines()
+        .map(str::trim)
+        .filter(|line| {
+            line.ends_with(',')
+                && line[..line.len() - 1]
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric())
+        })
+        .count();
+    assert_eq!(declared, ALL.len());
+}
+
+#[test]
+fn the_tests_own_ratio_is_exact_past_128_bits() {
+    // Checked against arbitrary-precision arithmetic outside this crate.
+    assert_eq!(ratio(0, 5, 7), 0);
+    assert_eq!(ratio(6, 7, 3), 14);
+    assert_eq!(ratio(7, 7, 2), 24);
+    assert_eq!(ratio(u128::MAX, 3, 6), u128::MAX / 2);
+    let mine = 1_000_000_000_000_000_000u128;
+    // 99.75 Embers sold into 100,000 Embers and 100 million MINE.
+    assert_eq!(
+        ratio(
+            9_975 * mine / 100,
+            100_000_000 * mine,
+            100_000 * mine + 9_975 * mine / 100
+        ),
+        99_650_598_527_968_351_569_309
+    );
+    // 1,000 MINE sold into the same pool.
+    assert_eq!(
+        ratio(
+            1_000 * mine,
+            100_000 * mine,
+            100_000_000 * mine + 1_000 * mine
+        ),
+        999_990_000_099_999_000
+    );
+    // All MINE times all MINE over all MINE.
+    let all = 1_000_000_000 * mine;
+    assert_eq!(ratio(all, all - 1, all), all - 1);
+    assert_eq!(ratio(all - 1, all - 1, all), all - 2);
+}

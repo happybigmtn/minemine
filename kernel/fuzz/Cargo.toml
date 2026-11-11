@@ -1,0 +1,27 @@
+[package]
+name = "mine-kernel-fuzz"
+description = "Fuzz targets for the money kernel. Run with cargo-fuzz on a nightly toolchain."
+version = "0.0.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+mine-kernel = { path = "..", features = ["testkit"] }
+
+[[bin]]
+name = "apply"
+path = "fuzz_targets/apply.rs"
+test = false
+doc = false
+bench = false
+
+[profile.release]
+debug = 0
+overflow-checks = true

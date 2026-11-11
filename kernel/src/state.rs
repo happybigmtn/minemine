@@ -17,9 +17,12 @@ pub enum EmberRule {
     Hold,
     /// Sell them for MINE in the block they arrive.
     Swap,
-    /// Leave them as the account's waiting swap, to be sold when one Ember buys at least this much
-    /// MINE (in the smallest unit of MINE for one whole Ember).
-    SwapAt(Amount),
+    /// Leave them as the account's waiting swap, to be sold when one Ember buys at least
+    /// `Instructions::embers_level` MINE.
+    ///
+    /// The level is a field beside this choice and not a payload of it: an enum that carries a
+    /// 128-bit number inside a map's value crashes the Kani compiler (`chain/proofs/README.md`).
+    SwapAt,
 }
 
 /// An account's standing instructions: a few numbers, read when money arrives (GDD 9.12, 9.13).
@@ -41,6 +44,8 @@ pub struct Instructions {
     pub embers: EmberRule,
     /// Whether MINE bought with those Embers is then staked.
     pub embers_then_stake: bool,
+    /// For `EmberRule::SwapAt`: the least MINE one whole Ember must buy, in the smallest unit of MINE.
+    pub embers_level: Amount,
     /// The term, in months, that a stake made by instruction carries once stakes need one.
     pub stake_months: u8,
 }

@@ -18,7 +18,8 @@ fn settled() -> Params {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig { cases: 400, max_shrink_iters: 2_000, ..ProptestConfig::default() })]
+    #![proptest_config(ProptestConfig { cases: 400, max_shrink_iters: 2_000, failure_persistence: None,
+        ..ProptestConfig::default() })]
 
     /// Invariants 1 to 15 as far as the kernel states them, on the shortened parameters, which
     /// pass through the prologue, the window, the last batch and the end of a lock.

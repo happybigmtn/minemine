@@ -10,6 +10,9 @@ use crate::state::{DayBudgets, State};
 use crate::types::{AccountId, PlaceHolder, RuleAccount};
 use std::collections::BTreeMap;
 
+/// The most one account's ask for Embers is counted as, before asks are scaled to the budget.
+const ASK_CAP: Amount = 1 << 96;
+
 fn merge(into: &mut BTreeMap<AccountId, Amount>, from: BTreeMap<AccountId, Amount>) {
     if into.is_empty() {
         *into = from;
@@ -172,9 +175,12 @@ pub(crate) fn pay(s: &mut State, effects: &mut Vec<Effect>) {
             if pm == 0 {
                 return 0;
             }
+            // An ask may be far above the day's budget; the scaling below brings all asks down
+            // alike. The cap only keeps their sum inside 128 bits, and is a million times more
+            // Embers than exist.
             checked_mul_div(part(rake, bps), pe, pm)
-                .unwrap_or(embers_budget)
-                .min(embers_budget)
+                .unwrap_or(ASK_CAP)
+                .min(ASK_CAP)
         };
         let mut asks: Vec<(AccountId, Amount, bool)> =
             Vec::with_capacity(play.len() + invites.len());

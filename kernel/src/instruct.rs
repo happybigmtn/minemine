@@ -123,8 +123,8 @@ pub(crate) fn embers_arrived(
                 swapped = arrived;
             }
         }
-        EmberRule::SwapAt(level) => {
-            if market::add_waiting_embers(s, who, arrived, level, i.embers_then_stake) {
+        EmberRule::SwapAt => {
+            if market::add_waiting_embers(s, who, arrived, i.embers_level, i.embers_then_stake) {
                 waiting = arrived;
             }
         }

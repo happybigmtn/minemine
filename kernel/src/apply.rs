@@ -377,7 +377,14 @@ fn chain(s: &mut State, input: &ChainInput) -> Result<(), Refusal> {
                 let _ = market::cancel_waiting(s, *id);
                 s.account(*id).instructions = Instructions::default();
             }
+            let was = s.places[*index as usize];
             s.places[*index as usize] = *holder;
+            // An operator that holds no place any more is an ordinary account again.
+            if let PlaceHolder::Outsider(old) = was {
+                if !s.places.contains(&PlaceHolder::Outsider(old)) {
+                    s.barred.remove(&old);
+                }
+            }
         }
         ChainInput::Evidence { reporter } => {
             let bounty = s.params.evidence_bounty;

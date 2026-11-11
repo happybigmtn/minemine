@@ -269,8 +269,9 @@ fn tx(g: &mut Script, s: &State) -> Tx {
                 embers: match g.below(3) {
                     0 => EmberRule::Hold,
                     1 => EmberRule::Swap,
-                    _ => EmberRule::SwapAt((500 + g.below(1_000) as Amount) * MINE),
+                    _ => EmberRule::SwapAt,
                 },
+                embers_level: (500 + g.below(1_000) as Amount) * MINE,
                 embers_then_stake: g.below(2) == 0,
                 stake_months: g.below(50) as u8,
             })

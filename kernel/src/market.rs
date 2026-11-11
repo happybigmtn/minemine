@@ -12,6 +12,7 @@ use crate::effect::{Effect, Refusal};
 use crate::input::Beacon;
 use crate::num::{add, checked_mul_div, mul_div, part, sub, Amount};
 use crate::params::{EMBER, PRICE_ONE};
+use crate::rules::quote;
 use crate::staking;
 use crate::state::{Order, OrderOwner, State, Waiting};
 use crate::types::{AccountId, Asset, RuleAccount};
@@ -225,17 +226,6 @@ pub(crate) fn beacon(s: &mut State, b: &Beacon, effects: &mut Vec<Effect>) -> Re
     Ok(())
 }
 
-/// What a sale of `net` receives when the batch leaves `x1` Embers and `y1` MINE to divide.
-fn quote(sell: Asset, net: Amount, x1: Amount, y1: Amount) -> Amount {
-    if x1 == 0 || y1 == 0 {
-        return 0;
-    }
-    match sell {
-        Asset::Mine => mul_div(net, x1, y1),
-        Asset::Ember => mul_div(net, y1, x1),
-    }
-}
-
 /// Clears the block's batch at one price.
 pub(crate) fn clear(s: &mut State, effects: &mut Vec<Effect>) {
     if !s.ending.done && s.pool.embers > 0 {
@@ -306,10 +296,13 @@ pub(crate) fn clear(s: &mut State, effects: &mut Vec<Effect>) {
         }
     }
     let (mut mine_out, mut embers_out, mut fee_mine, mut fee_embers) = (0, 0, 0, 0);
-    let (mut cleared, mut unmet) = (0u32, 0u32);
+    let (mut cleared, mut unmet, mut still_waiting) = (0u32, 0u32, 0u32);
     for (i, o) in orders.iter().enumerate() {
         if !live[i] {
             unmet += 1;
+            if matches!(o.owner, OrderOwner::Waiting(_)) {
+                still_waiting += 1;
+            }
             // Nothing moves: the funds go back whole. A waiting swap's funds never left.
             match (o.owner, o.sell) {
                 (OrderOwner::Account(id), Asset::Mine) => s.credit(id, o.amount),
@@ -363,6 +356,10 @@ pub(crate) fn clear(s: &mut State, effects: &mut Vec<Effect>) {
     // Fees go only to the stakers' account for the day, in the asset sold.
     s.revenue.mine_today = add(s.revenue.mine_today, fee_mine);
     s.revenue.embers_today = add(s.revenue.embers_today, fee_embers);
+    // A block in which nothing happened but waiting swaps going on waiting reports nothing.
+    if cleared == 0 && unmet == still_waiting {
+        return;
+    }
     effects.push(Effect::BatchCleared {
         mine_in,
         embers_in,

@@ -367,6 +367,7 @@ pub fn check_block(before: &State, after: &State, effects: &[Effect]) -> Result<
                 bank_trades += 1;
                 let most = part(before.pool.embers, p.bank_busy_bps.max(p.bank_calm_bps));
                 if bank_trades > 1
+                    || after.bank.traded_epoch <= before.bank.traded_epoch
                     || (*sell == Asset::Ember && (*amount > most || *amount > before.bank.embers))
                     || (*sell == Asset::Mine && *amount > before.bank.mine)
                 {
@@ -389,13 +390,19 @@ pub fn check_block(before: &State, after: &State, effects: &[Effect]) -> Result<
                 }
             }
             Effect::LastBatch {
+                embers_sold,
                 mine_paid,
                 embers_destroyed,
                 ..
             } => {
-                // 12. The last batch pays never more than the pool holds, and then no Ember exists.
-                if *mine_paid > before.pool.mine
-                    || (*mine_paid == before.pool.mine && before.pool.mine > 0)
+                // 12. The last batch sells every Ember held at one price with the pool's own price
+                // impact: `y * H / (x + H)` at most, which is less than the pool holds. Then no
+                // Ember exists.
+                let (x, y) = (before.pool.embers, before.pool.mine);
+                let most =
+                    crate::num::checked_mul_div(y, *embers_sold, add(x, *embers_sold).max(1));
+                if most.is_none_or(|most| *mine_paid > most)
+                    || (*mine_paid >= y && y > 0)
                     || !after.ending.done
                 {
                     return Err(Breach::LastBatch);

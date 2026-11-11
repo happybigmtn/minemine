@@ -33,6 +33,7 @@ mod market;
 mod mining;
 pub mod num;
 pub mod params;
+pub mod rules;
 mod staking;
 pub mod state;
 mod tables;

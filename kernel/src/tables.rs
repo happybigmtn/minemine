@@ -4,7 +4,8 @@
 
 use crate::effect::{Effect, Refusal, Returned};
 use crate::instruct;
-use crate::num::{add, part, sub, Amount};
+use crate::num::{add, part, Amount};
+use crate::rules::{divide_pool, Division};
 use crate::state::{Hold, Seat, Session, State, Table};
 use crate::types::{AccountId, GameId, Lobby, Payee, RuleAccount, TableId, TableKind};
 
@@ -299,24 +300,21 @@ pub(crate) fn settle(
         return Err(Refusal::SplitDoesNotAddUp);
     }
     let pool = table.pool;
-    let burned = part(pool, s.params.rake_burn_bps);
-    let places = part(pool, s.params.rake_places_bps);
-    let stakers = part(pool, s.params.rake_stakers_bps);
-    let payable = sub(pool, add(add(burned, places), stakers));
-    let mut paid: Amount = 0;
-    for amount in split {
-        paid = paid
-            .checked_add(*amount)
-            .ok_or(Refusal::SplitDoesNotAddUp)?;
-    }
-    if paid > payable {
-        return Err(Refusal::SplitDoesNotAddUp);
-    }
-    // Dust left by division is burned, and is never more than rounding can leave (GDD 9.3).
-    let dust = payable - paid;
-    if dust > s.params.dust_per_seat.saturating_mul(split.len() as Amount) {
-        return Err(Refusal::SplitDoesNotAddUp);
-    }
+    let p = &s.params;
+    let Division {
+        paid,
+        burned,
+        dust,
+        places,
+        stakers,
+    } = divide_pool(
+        pool,
+        split,
+        p.rake_burn_bps,
+        p.rake_places_bps,
+        p.rake_stakers_bps,
+        p.dust_per_seat,
+    )?;
     let table = match s.tables.remove(&id) {
         Some(table) => table,
         None => return Err(Refusal::NoSuchTable),

@@ -1,0 +1,16 @@
+[package]
+name = "mine-kernel-proofs"
+description = "Proof harnesses for the money kernel, checked with the Kani model checker."
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+# Standalone: the harnesses build only under `cargo kani`, with Kani's own toolchain.
+[workspace]
+
+[dependencies]
+mine-kernel = { path = "../kernel" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
