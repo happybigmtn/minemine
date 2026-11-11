@@ -111,7 +111,7 @@ proptest! {
     #[test]
     fn a_share_is_not_earned_without_the_work(plans in prop::collection::vec(plan(), 1..6)) {
         let mut w = World::new(params());
-        w.to_minute(59);
+        w.run_to(59);
         let mut devices = Vec::new();
         for (i, plan) in plans.iter().enumerate() {
             let work = device(&w, i as u32, plan);
@@ -120,7 +120,7 @@ proptest! {
                 devices.push((i as u32, plan.clone(), work));
             }
         }
-        w.to_minute(120);
+        w.run_to(120);
         w.land_beacon();
 
         let mut proven: BTreeMap<u32, &Plan> = BTreeMap::new();
@@ -142,7 +142,7 @@ proptest! {
                 }
             }
         }
-        w.to_minute(180);
+        w.run_to(180);
 
         // What each proven account marked, true or not, is what it is paid for: the lot
         // is the only check there is.
@@ -193,7 +193,7 @@ proptest! {
         let minutes: Vec<u8> = minutes.into_iter().collect();
         let owner_total = |accounts: u32| {
             let mut w = World::new(params());
-            w.to_minute(59);
+            w.run_to(59);
             let mut works = Vec::new();
             for i in 0..others {
                 works.push((1000 + i, w.mine(&account(1000 + i), 0, &minutes)));
@@ -201,12 +201,12 @@ proptest! {
             for i in 0..accounts {
                 works.push((i, w.mine(&account(i), 0, &minutes)));
             }
-            w.to_minute(120);
+            w.run_to(120);
             w.land_beacon();
             for (i, work) in &works {
                 w.prove(&account(*i), work).unwrap();
             }
-            w.to_minute(180);
+            w.run_to(180);
             (0..accounts).map(|i| w.credit_of(0, &account(i))).sum::<u128>()
         };
         let one = owner_total(1);
@@ -227,12 +227,12 @@ proptest! {
     fn one_piece_of_work_never_serves_two_accounts(minutes in prop::collection::btree_set(0u8..60, 1..10)) {
         let minutes: Vec<u8> = minutes.into_iter().collect();
         let mut w = World::new(params());
-        w.to_minute(59);
+        w.run_to(59);
         let (first, second) = (account(1), account(2));
         let work = w.mine(&first, 0, &minutes);
         // The second account claims the very same outputs.
         w.m.claim(&second, &work.claim(entropy(2)).unwrap()).unwrap();
-        w.to_minute(120);
+        w.run_to(120);
         w.land_beacon();
         prop_assert_eq!(w.prove(&first, &work), Ok(()));
         // Whatever it sends, the outputs are not its pieces. With the first account's
@@ -244,7 +244,7 @@ proptest! {
         prop_assert_eq!(w.m.check(&second, &copied), Err(MiningError::BadProof));
         // And with honest proofs of its own pieces, which are not what it committed to:
         prop_assert_eq!(w.prove(&second, &work), Err(MiningError::WrongPieces));
-        w.to_minute(180);
+        w.run_to(180);
         prop_assert_eq!(w.credit_of(0, &second), 0);
         prop_assert_eq!(w.credit_of(0, &first), minutes.len() as u128 * 250 * MINE);
     }
@@ -259,7 +259,7 @@ proptest! {
         let mut pending: Vec<(u64, u32, HourWork)> = Vec::new();
         for (h, accounts) in hours.iter().enumerate() {
             let h = h as u64;
-            w.to_minute(h * 60 + 59);
+            w.run_to(h * 60 + 59);
             for (i, minutes) in accounts.iter().enumerate() {
                 let minutes: Vec<u8> = minutes.iter().copied().collect();
                 if !minutes.is_empty() {
@@ -269,7 +269,7 @@ proptest! {
         }
         let last = hours.len() as u64 + 3;
         for h in hours.len() as u64..=last {
-            w.to_minute(h * 60);
+            w.run_to(h * 60);
             while w.m.beacon_due().is_some() {
                 w.land_beacon();
             }

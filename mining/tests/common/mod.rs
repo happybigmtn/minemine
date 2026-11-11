@@ -43,6 +43,9 @@ pub fn entropy(i: u64) -> Hash {
     tagged("test/entropy", &[&i.to_be_bytes()])
 }
 
+/// An hour's crediting: the credits, the MINE mined, the treasury's credit, the claims voided.
+pub type Settled = (Vec<(Account, u128)>, u128, u128, u32);
+
 pub struct World {
     pub m: Mining,
     pub blocks: u64,
@@ -73,7 +76,7 @@ impl World {
 
     /// One block at the start of every minute from the one after the current up to
     /// `minute`, so that every minute on the way opens.
-    pub fn to_minute(&mut self, minute: u64) -> Vec<Effect> {
+    pub fn run_to(&mut self, minute: u64) -> Vec<Effect> {
         let mut out = Vec::new();
         let from = self.m.minute().map_or(0, |m| m + 1);
         for m in from..=minute {
@@ -118,8 +121,11 @@ impl World {
 
     /// The check an honest device sends for what it did, proving each picked piece again.
     pub fn answer(&self, who: &Account, w: &HourWork) -> Option<Check> {
+        self.answer_with(who, w, self.m.params().piece_squarings)
+    }
+
+    pub fn answer_with(&self, who: &Account, w: &HourWork, t: u64) -> Option<Check> {
         let lot = self.m.lot_of(w.hour(), who)?;
-        let t = self.m.params().piece_squarings;
         w.answer(&lot, |m| {
             let input = self
                 .m
@@ -135,7 +141,7 @@ impl World {
     }
 
     /// The credits of `hour`, once it has been credited.
-    pub fn credited(&self, hour: u64) -> Option<(Vec<(Account, u128)>, u128, u128, u32)> {
+    pub fn credited(&self, hour: u64) -> Option<Settled> {
         self.effects.iter().find_map(|e| match e {
             Effect::Credited {
                 hour: h,

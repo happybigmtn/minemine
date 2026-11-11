@@ -28,7 +28,7 @@ const ALL: [u8; 60] = {
 fn an_hour_from_its_first_minute_to_its_crediting() {
     let mut w = World::new(params());
     let (a, b, c) = (account(1), account(2), account(3));
-    w.to_minute(59);
+    w.run_to(59);
     assert_eq!(w.m.phase(0), Some(Phase::Open));
     // a did every minute, b the first thirty, c minute 0 only.
     let wa = w.mine(&a, 0, &ALL);
@@ -37,9 +37,9 @@ fn an_hour_from_its_first_minute_to_its_crediting() {
     // Nothing is known of the lot, and nothing can be checked, before the beacon.
     assert_eq!(w.m.lot_of(0, &a), None);
     // Hour 1 passes; claims for hour 0 close at the first block of hour 2.
-    let e = w.to_minute(119);
+    let e = w.run_to(119);
     assert!(e.is_empty(), "nothing closes or is credited during hour 1");
-    let e = w.to_minute(120);
+    let e = w.run_to(120);
     assert!(matches!(
         e[0],
         Effect::ClaimsClosed {
@@ -58,7 +58,7 @@ fn an_hour_from_its_first_minute_to_its_crediting() {
     ));
     assert_eq!(w.m.phase(0), Some(Phase::AwaitingBeacon));
     // The beacon lands two minutes in; the lots are drawn.
-    w.to_minute(122);
+    w.run_to(122);
     w.land_beacon();
     assert_eq!(w.m.phase(0), Some(Phase::Proving));
     assert_eq!(w.m.lot_of(0, &a).unwrap().len(), 3);
@@ -71,8 +71,8 @@ fn an_hour_from_its_first_minute_to_its_crediting() {
     w.prove(&b, &wb).unwrap();
     w.prove(&c, &wc).unwrap();
     // Credited at the close of hour 2, with no collect step.
-    assert!(w.to_minute(179).is_empty());
-    w.to_minute(180);
+    assert!(w.run_to(179).is_empty());
+    w.run_to(180);
     let (credits, mined, treasury, voided) = w.credited(0).unwrap();
     let pool = 250 * MINE;
     // Minute 0 had three miners, minutes 1 to 29 two, minutes 30 to 59 one.
@@ -95,11 +95,11 @@ fn a_device_that_was_away_catches_up_until_the_end_of_the_following_hour() {
     let mut w = World::new(params());
     let a = account(1);
     // It arrives in the last minute of hour 1 and does all of hour 0 and hour 1 so far.
-    w.to_minute(119);
+    w.run_to(119);
     let w0 = w.mine(&a, 0, &ALL);
     let w1 = w.mine(&a, 1, &ALL);
     // One block later hour 0's claims have closed; hour 1's are open for another hour.
-    w.to_minute(120);
+    w.run_to(120);
     let late = w.work(&account(2), 0, &[5]);
     assert_eq!(
         w.m.claim(&account(2), &claim_of(&late, 0)),
@@ -108,11 +108,11 @@ fn a_device_that_was_away_catches_up_until_the_end_of_the_following_hour() {
     w.mine(&account(2), 1, &[5]);
     w.land_beacon();
     w.prove(&a, &w0).unwrap();
-    w.to_minute(180);
+    w.run_to(180);
     assert_eq!(w.credit_of(0, &a), 15_000 * MINE);
     w.land_beacon();
     w.prove(&a, &w1).unwrap();
-    w.to_minute(240);
+    w.run_to(240);
     assert_eq!(
         w.credit_of(1, &a),
         15_000 * MINE,
@@ -139,7 +139,7 @@ fn every_refusal_of_a_claim() {
         entropy: [0; 32],
     };
     assert_eq!(w.m.claim(&a, &claim), Err(MiningError::NotStarted));
-    w.to_minute(3);
+    w.run_to(3);
     // An hour that has not begun; a mark that is no minute; no marks; a minute that has
     // not opened yet.
     assert_eq!(
@@ -185,7 +185,7 @@ fn every_refusal_of_a_claim() {
         "a replacement takes room too"
     );
     // Two hours on, hour 0 is closed to claims.
-    w.to_minute(120);
+    w.run_to(120);
     assert_eq!(
         w.m.claim(&account(5), &claim),
         Err(MiningError::ClaimsClosed)
@@ -195,7 +195,7 @@ fn every_refusal_of_a_claim() {
 #[test]
 fn a_minute_no_block_fell_in_cannot_be_mined() {
     let mut w = World::new(params());
-    w.to_minute(1);
+    w.run_to(1);
     w.block(4 * MINUTE + 500); // nothing in minutes 2 and 3
     let a = account(1);
     assert!(w.m.piece_input(2, &a).is_none() && w.m.piece_input(3, &a).is_none());
@@ -214,15 +214,15 @@ fn a_minute_no_block_fell_in_cannot_be_mined() {
 fn a_later_claim_replaces_an_earlier_one() {
     let mut w = World::new(params());
     let a = account(1);
-    w.to_minute(10);
+    w.run_to(10);
     w.mine(&a, 0, &ALL[..11]);
-    w.to_minute(59);
+    w.run_to(59);
     let full = w.mine(&a, 0, &ALL);
     assert_eq!(w.m.claim_of(0, &a).unwrap().count(), 60);
-    w.to_minute(120);
+    w.run_to(120);
     w.land_beacon();
     w.prove(&a, &full).unwrap();
-    w.to_minute(180);
+    w.run_to(180);
     // One share a minute, not one for each claim.
     assert_eq!(w.credit_of(0, &a), 15_000 * MINE);
 }
@@ -231,9 +231,9 @@ fn a_later_claim_replaces_an_earlier_one() {
 /// proven yet.
 fn proving() -> (World, HourWork) {
     let mut w = World::new(params());
-    w.to_minute(59);
+    w.run_to(59);
     let work = w.mine(&account(1), 0, &ALL);
-    w.to_minute(120);
+    w.run_to(120);
     w.land_beacon();
     (w, work)
 }
@@ -243,14 +243,14 @@ fn every_refusal_of_a_check() {
     let a = account(1);
     // Before the beacon: not yet.
     let mut early = World::new(params());
-    early.to_minute(59);
+    early.run_to(59);
     let work = early.mine(&a, 0, &ALL);
     let nothing = Check {
         hour: 0,
         openings: vec![],
     };
     assert_eq!(early.m.check(&a, &nothing), Err(MiningError::NotProving));
-    early.to_minute(120);
+    early.run_to(120);
     assert_eq!(early.m.check(&a, &nothing), Err(MiningError::NotProving));
     assert_eq!(
         early.prove(&a, &work),
@@ -302,7 +302,7 @@ fn every_refusal_of_a_check() {
     assert_eq!(w.m.check(&a, &good), Ok(()));
     assert_eq!(w.m.check(&a, &good), Err(MiningError::AlreadyProven));
     // After crediting the hour is gone.
-    w.to_minute(180);
+    w.run_to(180);
     assert_eq!(w.m.check(&a, &good), Err(MiningError::NotProving));
 }
 
@@ -315,7 +315,7 @@ fn anyone_may_send_an_accounts_check() {
     let bytes = w.answer(&a, &work).unwrap().encode();
     let relayed = Check::decode(&bytes).unwrap();
     assert_eq!(w.m.check(&a, &relayed), Ok(()));
-    w.to_minute(180);
+    w.run_to(180);
     assert_eq!(w.credit_of(0, &a), 15_000 * MINE);
 }
 
@@ -326,7 +326,7 @@ fn false_claim(hit: bool) -> (World, HourWork, bool) {
     for i in 0..200u64 {
         let mut w = World::new(params());
         let cheat = account(9);
-        w.to_minute(59);
+        w.run_to(59);
         // Forty pieces done, twenty leaves filled with outputs that are not the pieces'.
         let mut work = w.work(&cheat, 0, &ALL[..40]);
         for m in 40..60u8 {
@@ -337,7 +337,7 @@ fn false_claim(hit: bool) -> (World, HourWork, bool) {
         }
         w.m.claim(&cheat, &claim_of(&work, i)).unwrap();
         let honest_work = w.mine(&honest, 0, &ALL);
-        w.to_minute(120);
+        w.run_to(120);
         w.land_beacon();
         w.prove(&honest, &honest_work).unwrap();
         let touched = w.m.lot_of(0, &cheat).unwrap().iter().any(|&m| m >= 40);
@@ -367,7 +367,7 @@ fn a_false_claim_whose_lot_picks_a_piece_not_done_forfeits_the_hour() {
         })
         .unwrap();
     assert_eq!(w.m.check(&cheat, &check), Err(MiningError::BadProof));
-    w.to_minute(180);
+    w.run_to(180);
     // All forty pieces it did do are forfeit with the twenty it did not.
     assert_eq!(w.credit_of(0, &cheat), 0);
     let (credits, mined, _, voided) = w.credited(0).unwrap();
@@ -388,7 +388,7 @@ fn a_false_claim_whose_lot_misses_is_paid_which_is_why_the_odds_matter() {
     assert!(!touched);
     let cheat = account(9);
     w.prove(&cheat, &work).unwrap();
-    w.to_minute(180);
+    w.run_to(180);
     assert_eq!(w.credit_of(0, &cheat), 60 * (250 * MINE / 2));
     assert_eq!(
         draupnir_mining::odds::pass_chance(40, 60, 3),
@@ -399,13 +399,13 @@ fn a_false_claim_whose_lot_misses_is_paid_which_is_why_the_odds_matter() {
 #[test]
 fn a_claim_never_checked_earns_nothing_and_a_minute_nobody_mined_mints_nothing() {
     let mut w = World::new(params());
-    w.to_minute(59);
+    w.run_to(59);
     let _unproven = w.mine(&account(1), 0, &ALL);
     let proven = w.mine(&account(2), 0, &[7]);
-    w.to_minute(120);
+    w.run_to(120);
     w.land_beacon();
     w.prove(&account(2), &proven).unwrap();
-    w.to_minute(180);
+    w.run_to(180);
     let (credits, mined, treasury, voided) = w.credited(0).unwrap();
     // Only minute 7 had a proven miner. The other fifty-nine minutes mint nothing, for
     // miners or for the treasury.
@@ -416,10 +416,10 @@ fn a_claim_never_checked_earns_nothing_and_a_minute_nobody_mined_mints_nothing()
 #[test]
 fn an_hour_nobody_mined_still_has_a_beacon_and_credits_nothing() {
     let mut w = World::new(params());
-    w.to_minute(120);
+    w.run_to(120);
     let genesis = *w.m.beacon();
     assert_ne!(w.land_beacon(), genesis);
-    w.to_minute(180);
+    w.run_to(180);
     assert_eq!(w.credited(0).unwrap(), (vec![], 0, 0, 0));
     assert_eq!(w.m.mined(), 0);
 }
@@ -432,12 +432,12 @@ fn every_refusal_of_a_beacon() {
         w.m.post_beacon(0, &p.y, &p.proof),
         Err(MiningError::NotStarted)
     );
-    w.to_minute(119);
+    w.run_to(119);
     assert_eq!(
         w.m.post_beacon(0, &p.y, &p.proof),
         Err(MiningError::NoBeaconDue)
     );
-    w.to_minute(120);
+    w.run_to(120);
     let (hour, seed) = w.m.beacon_due().unwrap();
     assert_eq!(hour, 0);
     let right = beacon::compute(&seed, BEACON, 1 << 16);
@@ -466,11 +466,11 @@ fn every_refusal_of_a_beacon() {
 fn with_no_beacon_nothing_is_credited_and_mining_goes_on() {
     let mut w = World::new(params());
     let a = account(1);
-    w.to_minute(59);
+    w.run_to(59);
     let w0 = w.mine(&a, 0, &ALL);
     // Nobody posts a beacon for five hours. There is no fallback value.
     let genesis = *w.m.beacon();
-    w.to_minute(6 * 60);
+    w.run_to(6 * 60);
     assert!(w.credited(0).is_none());
     assert_eq!(*w.m.beacon(), genesis);
     assert_eq!(w.m.phase(0), Some(Phase::AwaitingBeacon));
@@ -491,14 +491,14 @@ fn with_no_beacon_nothing_is_credited_and_mining_goes_on() {
     assert!(w.m.beacon_due().is_none(), "hour 5's claims are still open");
     assert_ne!(*w.m.beacon(), b0);
     // Everything that was waiting is credited at the next close.
-    w.to_minute(7 * 60);
+    w.run_to(7 * 60);
     assert_eq!(w.credit_of(0, &a), 15_000 * MINE);
     assert!((1..=4).all(|h| w.credited(h).is_some()));
     // Hour 5 was mined on the genesis beacon and is still good.
-    w.to_minute(7 * 60 + 1);
+    w.run_to(7 * 60 + 1);
     w.land_beacon();
     w.prove(&a, &w5).unwrap();
-    w.to_minute(8 * 60);
+    w.run_to(8 * 60);
     assert_eq!(w.credit_of(5, &a), 15_000 * MINE);
 }
 
@@ -506,21 +506,21 @@ fn with_no_beacon_nothing_is_credited_and_mining_goes_on() {
 fn a_beacon_that_lands_late_in_an_hour_leaves_time_to_answer() {
     let mut w = World::new(params());
     let a = account(1);
-    w.to_minute(59);
+    w.run_to(59);
     let work = w.mine(&a, 0, &ALL);
     // It lands at minute 31 of hour 2: less than thirty minutes before the close.
-    w.to_minute(120 + 31);
+    w.run_to(120 + 31);
     w.land_beacon();
-    w.to_minute(180);
+    w.run_to(180);
     assert!(w.credited(0).is_none(), "not at this close");
     w.prove(&a, &work).unwrap();
-    w.to_minute(240);
+    w.run_to(240);
     assert_eq!(w.credit_of(0, &a), 15_000 * MINE);
     // At minute 30 exactly it is credited at the same hour's close.
     let mut w = World::new(params());
-    w.to_minute(120 + 30);
+    w.run_to(120 + 30);
     w.land_beacon();
-    w.to_minute(180);
+    w.run_to(180);
     assert!(w.credited(0).is_some());
 }
 
@@ -528,14 +528,14 @@ fn a_beacon_that_lands_late_in_an_hour_leaves_time_to_answer() {
 fn a_minutes_input_is_fixed_when_it_opens() {
     let mut w = World::new(params());
     let a = account(1);
-    w.to_minute(120);
+    w.run_to(120);
     let before = w.m.piece_input(120, &a).unwrap();
     let old_beacon = *w.m.beacon();
     let new_beacon = w.land_beacon();
     // The minute that was open keeps its input; the next one is made from the new beacon
     // and its own block's seed.
     assert_eq!(w.m.piece_input(120, &a).unwrap(), before);
-    w.to_minute(121);
+    w.run_to(121);
     let seed = tagged("test/chain-seed", &[&w.blocks.to_be_bytes()]);
     let chain = w.m.params().chain;
     assert_eq!(
@@ -579,7 +579,7 @@ fn time_only_goes_forward() {
 fn a_halt_of_several_hours_closes_what_was_open_and_opens_nothing_in_between() {
     let mut w = World::new(params());
     let a = account(1);
-    w.to_minute(59);
+    w.run_to(59);
     let w0 = w.mine(&a, 0, &ALL);
     // No block for five hours.
     let e = w.block(6 * HOUR);
@@ -595,7 +595,7 @@ fn a_halt_of_several_hours_closes_what_was_open_and_opens_nothing_in_between() {
     assert!(w.m.piece_input(200, &a).is_none());
     w.land_beacon();
     w.prove(&a, &w0).unwrap();
-    w.to_minute(7 * 60);
+    w.run_to(7 * 60);
     assert_eq!(w.credit_of(0, &a), 15_000 * MINE);
     // No beacon is owed for the hours that never were.
     assert!(w.m.beacon_due().is_none());
@@ -611,7 +611,7 @@ fn the_lot_for_turns_comes_into_force_when_more_mine_than_the_lane_holds() {
         ..params()
     };
     let mut w = World::new(p);
-    w.to_minute(0);
+    w.run_to(0);
     // Six accounts claim in hour 0: four general places and two newcomers'.
     for i in 0..6 {
         w.mine(&account(i), 0, &[0]);
@@ -621,7 +621,7 @@ fn the_lot_for_turns_comes_into_force_when_more_mine_than_the_lane_holds() {
         Err(MiningError::Lane(LaneRefusal::Full))
     );
     // Hour 2 begins under the count of hour 0's claims: six miners, four places.
-    w.to_minute(120);
+    w.run_to(120);
     let turns: Vec<bool> = (0..6)
         .map(|i| w.m.has_turn(2, &account(i)).unwrap())
         .collect();
@@ -653,17 +653,17 @@ fn the_pool_halves_with_the_era() {
     };
     let mut w = World::new(p);
     let a = account(1);
-    w.to_minute(179);
+    w.run_to(179);
     let w0 = w.mine(&a, 1, &[0]);
     let w2 = w.mine(&a, 2, &[0]);
-    w.to_minute(180);
+    w.run_to(180);
     w.land_beacon();
     w.land_beacon();
     w.prove(&a, &w0).unwrap();
-    w.to_minute(240);
+    w.run_to(240);
     w.land_beacon();
     w.prove(&a, &w2).unwrap();
-    w.to_minute(300);
+    w.run_to(300);
     assert_eq!(w.credit_of(1, &a), 250 * MINE);
     assert_eq!(w.credit_of(2, &a), 125 * MINE);
 }
@@ -674,13 +674,13 @@ fn the_lot_is_drawn_from_the_beacon_and_not_from_anything_known_at_the_claim() {
     // seed in the second. The claims are the same; the beacons differ; so do the lots.
     let run = |extra_block: bool| {
         let mut w = World::new(params());
-        w.to_minute(59);
+        w.run_to(59);
         w.mine(&account(1), 0, &ALL);
-        w.to_minute(119);
+        w.run_to(119);
         if extra_block {
             w.block(119 * MINUTE + 1);
         }
-        w.to_minute(120);
+        w.run_to(120);
         w.land_beacon();
         (
             w.m.claim_of(0, &account(1)).copied().unwrap(),
@@ -693,4 +693,28 @@ fn the_lot_is_drawn_from_the_beacon_and_not_from_anything_known_at_the_claim() {
     assert_eq!(claim_a, claim_b);
     assert_ne!(beacon_a, beacon_b);
     assert_ne!(lot_a, lot_b);
+}
+
+/// The whole path once at the size a real minute's piece has, with a short beacon.
+#[test]
+fn three_minutes_at_the_recommended_piece_size() {
+    let recommended = Params::recommended([0xD7; 32], GENESIS);
+    assert_eq!(recommended.piece_squarings, 180_000);
+    let p = Params {
+        beacon_squarings: BEACON,
+        ..recommended
+    };
+    let mut w = World::new(p);
+    let a = account(1);
+    w.run_to(2);
+    let work = w.mine(&a, 0, &[0, 1, 2]);
+    w.run_to(120);
+    w.land_beacon();
+    let check = w
+        .answer_with(&a, &work, 180_000)
+        .expect("three pieces were done and all three are picked");
+    assert_eq!(check.encode().len(), 2_127);
+    w.m.check(&a, &check).unwrap();
+    w.run_to(180);
+    assert_eq!(w.credit_of(0, &a), 750 * MINE);
 }
