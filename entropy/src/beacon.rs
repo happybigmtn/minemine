@@ -22,8 +22,9 @@
 //! There is no fallback value, and there must not be one: if a late beacon were replaced
 //! by something else, the first machine to finish could look at its output and choose
 //! between the two by posting or not. Mining goes on, on the last beacon that landed. The
-//! hour whose claims it checks is credited late. The bank skips trades for the hours
-//! without one. Each beacon's seed includes the one before, so they land in order.
+//! hour whose claims it checks is credited late. The bank trades when a beacon lands, so
+//! it does not trade while none does. Each beacon's seed includes the one before, so they
+//! land in order.
 //!
 //! # What can and cannot be biased
 //!
@@ -31,7 +32,7 @@
 //! |---|---|---|
 //! | A machine that finishes first and says nothing | Delay the beacon until the next machine finishes | Change it |
 //! | A miner with `k` accounts | Choose which of them claim, so choose among `2^k` roots | Learn what any root gives before the claims close: the seed also holds the chain's seed of the closing block, which no group smaller than a quorum knows, and other accounts' bytes |
-//! | A quorum of validators | Know the chain's seed ahead; leave claims out of blocks to shape the root | Know what a root gives without running the delay on it. To choose among `k` roots it must stop accepting claims for the length of `k` delays on its machines before the close, or hold the closing block back that long. Miners whose claims were left out see it |
+//! | A quorum of validators | Know the chain's seed ahead; leave claims out of blocks to shape the root | Know what a root gives without running the delay on it. To choose among `k` roots it must run `k` delays, side by side on `k` cores, and for the length of one delay either stop accepting claims before the close or hold the closing block back. Miners whose claims were left out see it |
 //! | Whoever can square much faster than the processors measured | Shorten every interval above in proportion | |
 //! | Anyone | | Use a fallback: there is none |
 //!
