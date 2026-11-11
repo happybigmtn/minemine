@@ -3,11 +3,12 @@
 #![allow(dead_code)]
 use mine_core::{keccak256, Action, Hash};
 use mine_kernel::{
-    apply_in_place, invariants, AccountId, BlockInputs, Effect, Item, Lobby, MinerShare, MiningClose, Params, ProjectKeys,
-    State as Kernel, Tx, TxBody, MINE,
+    apply_in_place, invariants, AccountId, BlockInputs, Effect, Item, Lobby, MinerShare,
+    MiningClose, Params, ProjectKeys, State as Kernel, Tx, TxBody, MINE,
 };
 use mine_table::{
-    chain_root, link_at, GameId, Commit, Ctx, Delay, DelayOutput, Event, HashDelay, PlayCall, Refusal, Rules, SeedId, Tables,
+    chain_root, link_at, Commit, Ctx, Delay, DelayOutput, Event, GameId, HashDelay, PlayCall,
+    Refusal, Rules, SeedId, Tables,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -44,7 +45,10 @@ pub fn secret(key: &AccountId, heat: u64) -> Hash {
 }
 
 pub fn commit_of(key: &AccountId, heat: u64) -> Commit {
-    Commit { rounds: chain_root(&secret(key, heat)), cards: chain_root(&keccak256(&secret(key, heat))) }
+    Commit {
+        rounds: chain_root(&secret(key, heat)),
+        cards: chain_root(&keccak256(&secret(key, heat))),
+    }
 }
 
 pub fn seed_of(view: u64) -> Hash {
@@ -108,11 +112,23 @@ impl Sim {
         };
         let mut miners: Vec<AccountId> = (0..users).map(user).chain((0..10).map(fleet)).collect();
         miners.sort();
-        let shares: Vec<MinerShare> = miners.iter().map(|a| MinerShare { account: *a, minutes: (1 << 60) - 1 }).collect();
+        let shares: Vec<MinerShare> = miners
+            .iter()
+            .map(|a| MinerShare {
+                account: *a,
+                minutes: (1 << 60) - 1,
+            })
+            .collect();
         sim.time_ms += 4 * HOUR;
         sim.raw_block(vec![
-            Item::Mining(MiningClose { epoch: 0, shares: shares.clone() }),
-            Item::Mining(MiningClose { epoch: 1, shares: shares.clone() }),
+            Item::Mining(MiningClose {
+                epoch: 0,
+                shares: shares.clone(),
+            }),
+            Item::Mining(MiningClose {
+                epoch: 1,
+                shares: shares.clone(),
+            }),
             Item::Mining(MiningClose { epoch: 2, shares }),
         ]);
         assert!(sim.kernel.opened.tables_day > 0, "tables are open");
@@ -122,7 +138,12 @@ impl Sim {
 
     fn raw_block(&mut self, items: Vec<Item>) {
         self.view += 1;
-        let inputs = BlockInputs { height: self.kernel.height + 1, time_ms: self.time_ms, beacon: None, items };
+        let inputs = BlockInputs {
+            height: self.kernel.height + 1,
+            time_ms: self.time_ms,
+            beacon: None,
+            items,
+        };
         self.effects = apply_in_place(&mut self.kernel, &inputs);
         self.check();
     }
@@ -146,17 +167,34 @@ impl Sim {
         assert!(view > self.view);
         for v in 1..view {
             let seed = match self.salt {
-                Some((from, salt)) if v >= from => keccak256(&[seed_of(v).as_slice(), &[salt]].concat()),
+                Some((from, salt)) if v >= from => {
+                    keccak256(&[seed_of(v).as_slice(), &[salt]].concat())
+                }
                 _ => seed_of(v),
             };
-            self.seeds.entry(SeedId { term: 0, view: v }).or_insert(seed);
+            self.seeds
+                .entry(SeedId { term: 0, view: v })
+                .or_insert(seed);
         }
         self.view = view;
         self.time_ms += dt;
-        let ctx = Ctx { height: self.kernel.height + 1, time_ms: self.time_ms, next: SeedId { term: 0, view: view + 1 }, seeds: &self.seeds };
+        let ctx = Ctx {
+            height: self.kernel.height + 1,
+            time_ms: self.time_ms,
+            next: SeedId {
+                term: 0,
+                view: view + 1,
+            },
+            seeds: &self.seeds,
+        };
         let mut items = Vec::new();
         let mut out = Vec::new();
-        let before: BTreeMap<Vec<u8>, Option<Vec<u8>>> = self.tables.leaf_keys().into_iter().map(|k| (k.clone(), self.tables.leaf(&k))).collect();
+        let before: BTreeMap<Vec<u8>, Option<Vec<u8>>> = self
+            .tables
+            .leaf_keys()
+            .into_iter()
+            .map(|k| (k.clone(), self.tables.leaf(&k)))
+            .collect();
         self.tables.take_dirty();
         self.tables.begin(&self.kernel, &ctx, &mut items, &mut out);
         let mut entered = Vec::new();
@@ -168,27 +206,50 @@ impl Sim {
                     let nonce = *nonces.entry(who).or_insert_with(|| self.nonce(&who));
                     nonces.insert(who, nonce + 1);
                     results.push((Some(items.len()), Ok(())));
-                    items.push(Item::Tx(Tx { signer: who, nonce, body }));
+                    items.push(Item::Tx(Tx {
+                        signer: who,
+                        nonce,
+                        body,
+                    }));
                 }
                 Send::Enter(who, lobby, commit) => {
                     let nonce = *nonces.entry(who).or_insert_with(|| self.nonce(&who));
                     nonces.insert(who, nonce + 1);
                     entered.push((items.len(), lobby, who, commit));
                     results.push((Some(items.len()), Ok(())));
-                    items.push(Item::Tx(Tx { signer: who, nonce, body: TxBody::Enter { lobby } }));
+                    items.push(Item::Tx(Tx {
+                        signer: who,
+                        nonce,
+                        body: TxBody::Enter { lobby },
+                    }));
                 }
                 Send::Play(who, call) => {
-                    let r = self.tables.play(&who, &call, &self.kernel, &mut items, &mut out);
+                    let r = self
+                        .tables
+                        .play(&who, &call, &self.kernel, &mut items, &mut out);
                     results.push((None, r.map_err(|r| r.code().to_string())));
                 }
                 Send::Delay(table, round, output) => {
-                    let r = self.tables.delay_result(table, round, &output, &DELAY, &self.kernel, &mut items, &mut out);
+                    let r = self.tables.delay_result(
+                        table,
+                        round,
+                        &output,
+                        &DELAY,
+                        &self.kernel,
+                        &mut items,
+                        &mut out,
+                    );
                     results.push((None, r.map_err(|r| r.code().to_string())));
                 }
             }
         }
         self.tables.end(&ctx, &mut out);
-        let inputs = BlockInputs { height: ctx.height, time_ms: self.time_ms, beacon: None, items };
+        let inputs = BlockInputs {
+            height: ctx.height,
+            time_ms: self.time_ms,
+            beacon: None,
+            items,
+        };
         self.effects = apply_in_place(&mut self.kernel, &inputs);
         let refused: BTreeMap<usize, String> = self
             .effects
@@ -198,7 +259,10 @@ impl Sim {
                 _ => None,
             })
             .collect();
-        self.tables.after(&self.kernel, &refused.keys().copied().collect::<BTreeSet<usize>>());
+        self.tables.after(
+            &self.kernel,
+            &refused.keys().copied().collect::<BTreeSet<usize>>(),
+        );
         for (index, lobby, who, commit) in entered {
             if !refused.contains_key(&index) {
                 self.tables.entered(&self.kernel, lobby, who, commit);
@@ -218,7 +282,10 @@ impl Sim {
         for key in keys {
             let was = before.get(&key).cloned().flatten();
             if was != self.tables.leaf(&key) {
-                assert!(dirty.contains(&key), "leaf {key:?} changed and was not marked");
+                assert!(
+                    dirty.contains(&key),
+                    "leaf {key:?} changed and was not marked"
+                );
             }
         }
         self.check();
@@ -241,12 +308,28 @@ impl Sim {
 
     pub fn bet(&mut self, who: AccountId, table: u64, spot: &str, amount: i64) -> Send {
         self.seq += 1;
-        let action = Action::new("bet").with_str("target", spot).with_int("amount", amount);
-        Send::Play(who, PlayCall::Act { table, seq: self.seq, action: action.to_json().canonical() })
+        let action = Action::new("bet")
+            .with_str("target", spot)
+            .with_int("amount", amount);
+        Send::Play(
+            who,
+            PlayCall::Act {
+                table,
+                seq: self.seq,
+                action: action.to_json().canonical(),
+            },
+        )
     }
 
     pub fn open(&self, who: AccountId, table: u64, round: u32) -> Send {
-        Send::Play(who, PlayCall::Open { table, round, link: link_at(&secret(&who, 0), round).unwrap() })
+        Send::Play(
+            who,
+            PlayCall::Open {
+                table,
+                round,
+                link: link_at(&secret(&who, 0), round).unwrap(),
+            },
+        )
     }
 
     pub fn mine_of(&self, who: &AccountId) -> u128 {
@@ -260,16 +343,28 @@ impl Sim {
 
     /// Play the heat at `table` to its end with every seat opening every round, betting as
     /// `bets` says for (round, seat). Returns every event of the heat.
-    pub fn play_out(&mut self, table: u64, mut bets: impl FnMut(u32, usize) -> Option<(&'static str, i64)>, mut opens: impl FnMut(u32, usize) -> bool) -> Vec<Event> {
+    pub fn play_out(
+        &mut self,
+        table: u64,
+        mut bets: impl FnMut(u32, usize) -> Option<(&'static str, i64)>,
+        mut opens: impl FnMut(u32, usize) -> bool,
+    ) -> Vec<Event> {
         let mut all = Vec::new();
         let mut bet_round = None;
         let mut opened_round = None;
         for _ in 0..2_000 {
-            let Some(t) = self.tables.table(table) else { break };
+            let Some(t) = self.tables.table(table) else {
+                break;
+            };
             let keys: Vec<AccountId> = t.seats.iter().map(|s| s.key).collect();
             let summary = t.summary();
             let round = summary.get("round").and_then(|r| r.as_int()).unwrap() as u32;
-            let stage = summary.get("stage").and_then(|s| s.get("t")).and_then(|t| t.as_str()).unwrap().to_string();
+            let stage = summary
+                .get("stage")
+                .and_then(|s| s.get("t"))
+                .and_then(|t| t.as_str())
+                .unwrap()
+                .to_string();
             let mut sends = Vec::new();
             if stage == "play" && bet_round != Some(round) {
                 bet_round = Some(round);
@@ -288,7 +383,12 @@ impl Sim {
                 }
             }
             if stage == "delay" {
-                let (_, r, input) = self.tables.delays_wanted().into_iter().find(|(t, _, _)| *t == table).unwrap();
+                let (_, r, input) = self
+                    .tables
+                    .delays_wanted()
+                    .into_iter()
+                    .find(|(t, _, _)| *t == table)
+                    .unwrap();
                 sends.push(Send::Delay(table, r, DELAY.eval(&input)));
             }
             all.extend(self.block(200, sends));
@@ -300,7 +400,13 @@ impl Sim {
 
 pub fn settled(events: &[Event], table: u64) -> Option<(Vec<i64>, Vec<i64>, Vec<u128>)> {
     events.iter().find_map(|e| match e {
-        Event::Settled { table: t, scores, penalties, split, .. } if *t == table => Some((scores.clone(), penalties.clone(), split.clone())),
+        Event::Settled {
+            table: t,
+            scores,
+            penalties,
+            split,
+            ..
+        } if *t == table => Some((scores.clone(), penalties.clone(), split.clone())),
         _ => None,
     })
 }

@@ -102,7 +102,13 @@ impl Links {
 /// is missing; the actions as they stood at the close; and the chain's seed. Nothing added or
 /// reordered after the close can change it, because the actions' root was fixed at the close and
 /// the links are fixed by the commitments.
-pub fn mix(table: u64, round: u32, seed: &Hash, links: &[Option<Hash>], actions_root: &Hash) -> Hash {
+pub fn mix(
+    table: u64,
+    round: u32,
+    seed: &Hash,
+    links: &[Option<Hash>],
+    actions_root: &Hash,
+) -> Hash {
     let mut data = Vec::with_capacity(64 + 40 + links.len() * 33 + 32);
     data.extend_from_slice(b"draupnir/round/v1");
     data.extend_from_slice(&table.to_be_bytes());
@@ -212,8 +218,14 @@ mod tests {
         let s = secret(3);
         let mut links = Links::new(chain_root(&s));
         links.open(2, &link_at(&s, 2).unwrap()).unwrap();
-        assert_eq!(links.open(2, &link_at(&s, 2).unwrap()), Err(LinkRefusal::OutOfOrder));
-        assert_eq!(links.open(1, &link_at(&s, 1).unwrap()), Err(LinkRefusal::OutOfOrder));
+        assert_eq!(
+            links.open(2, &link_at(&s, 2).unwrap()),
+            Err(LinkRefusal::OutOfOrder)
+        );
+        assert_eq!(
+            links.open(1, &link_at(&s, 1).unwrap()),
+            Err(LinkRefusal::OutOfOrder)
+        );
         assert_eq!(links.open(MAX_LINKS, &s), Err(LinkRefusal::OutOfOrder));
     }
 
@@ -221,9 +233,15 @@ mod tests {
     fn a_link_of_another_chain_or_another_opening_is_refused() {
         let (a, b) = (secret(4), secret(5));
         let mut links = Links::new(chain_root(&a));
-        assert_eq!(links.open(0, &link_at(&b, 0).unwrap()), Err(LinkRefusal::NotOfTheChain));
+        assert_eq!(
+            links.open(0, &link_at(&b, 0).unwrap()),
+            Err(LinkRefusal::NotOfTheChain)
+        );
         // The right chain, the wrong opening: a later link passed off as an earlier one.
-        assert_eq!(links.open(0, &link_at(&a, 1).unwrap()), Err(LinkRefusal::NotOfTheChain));
+        assert_eq!(
+            links.open(0, &link_at(&a, 1).unwrap()),
+            Err(LinkRefusal::NotOfTheChain)
+        );
         // A refusal leaves the chain as it was.
         links.open(0, &link_at(&a, 0).unwrap()).unwrap();
     }

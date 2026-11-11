@@ -45,9 +45,22 @@ impl Rules {
     /// The rules as the design settles them (GDD sections 5, 10.5 and 11), for a ladder whose
     /// lowest buy-in is `unit`.
     pub fn settled(unit: u128) -> Rules {
-        let quick = Timing { act_ms: 9_000, show_ms: 3_000, pay_ms: 1_250 };
-        let slow = Timing { act_ms: 9_000, show_ms: 4_250, pay_ms: 1_250 };
-        let tier = |tick_ms, delay, timing| TierRules { tick_ms, delay, timing, rotation: vec![ROULETTE] };
+        let quick = Timing {
+            act_ms: 9_000,
+            show_ms: 3_000,
+            pay_ms: 1_250,
+        };
+        let slow = Timing {
+            act_ms: 9_000,
+            show_ms: 4_250,
+            pay_ms: 1_250,
+        };
+        let tier = |tick_ms, delay, timing| TierRules {
+            tick_ms,
+            delay,
+            timing,
+            rotation: vec![ROULETTE],
+        };
         Rules {
             tiers: vec![
                 tier(0, false, quick),
@@ -55,7 +68,11 @@ impl Rules {
                 tier(120_000, true, slow),
                 tier(300_000, true, slow),
             ],
-            seating: SeatingRules { min_seats: 6, max_seats: 8, band_from: 12 },
+            seating: SeatingRules {
+                min_seats: 6,
+                max_seats: 8,
+                band_from: 12,
+            },
             window_ms: 750,
             release_after: 3,
             lowest_seats: 8,
@@ -143,18 +160,42 @@ impl Refusal {
     /// Every code with what it means, for the chain's description.
     pub fn all() -> Vec<(&'static str, &'static str)> {
         vec![
-            ("table/no-such-table", "No table has this number, or its heat is over."),
+            (
+                "table/no-such-table",
+                "No table has this number, or its heat is over.",
+            ),
             ("table/not-seated", "The signer has no seat at the table."),
-            ("table/seat-idle", "The seat missed two openings and sits idle for the rest of the heat."),
+            (
+                "table/seat-idle",
+                "The seat missed two openings and sits idle for the rest of the heat.",
+            ),
             ("table/closed", "The table is not taking this now."),
-            ("table/stale-sequence", "The sequence number is not above the seat's last one."),
+            (
+                "table/stale-sequence",
+                "The sequence number is not above the seat's last one.",
+            ),
             ("table/bad-action", "The action is not well formed."),
             ("table/game-refused", "The game refused the action."),
-            ("table/wrong-round", "The opening is for another round than the one that is open."),
-            ("table/already-opened", "The seat has already opened this round."),
-            ("table/link-out-of-order", "The link's number is not after the last one the seat opened."),
-            ("table/link-not-of-the-chain", "The link does not hash back to what the seat committed."),
-            ("table/bad-delay", "The delay's result is not wanted or does not check."),
+            (
+                "table/wrong-round",
+                "The opening is for another round than the one that is open.",
+            ),
+            (
+                "table/already-opened",
+                "The seat has already opened this round.",
+            ),
+            (
+                "table/link-out-of-order",
+                "The link's number is not after the last one the seat opened.",
+            ),
+            (
+                "table/link-not-of-the-chain",
+                "The link does not hash back to what the seat committed.",
+            ),
+            (
+                "table/bad-delay",
+                "The delay's result is not wanted or does not check.",
+            ),
         ]
     }
 }
@@ -291,7 +332,10 @@ fn key_json(key: &AccountId) -> Json {
 }
 
 fn lobby_json(lobby: &Lobby) -> Json {
-    Json::obj([("tier", Json::from(lobby.tier as u32)), ("room", Json::from(lobby.room.to_string()))])
+    Json::obj([
+        ("tier", Json::from(lobby.tier as u32)),
+        ("room", Json::from(lobby.room.to_string())),
+    ])
 }
 
 fn amounts(list: &[u128]) -> Json {
@@ -317,44 +361,85 @@ impl Event {
 
     /// The event as JSON. `t` names its kind.
     pub fn to_json(&self) -> Json {
-        let links = |links: &[Option<Hash>]| Json::Arr(links.iter().map(|l| l.map(|l| Json::from(hex(&l))).unwrap_or(Json::Null)).collect());
+        let links = |links: &[Option<Hash>]| {
+            Json::Arr(
+                links
+                    .iter()
+                    .map(|l| l.map(|l| Json::from(hex(&l))).unwrap_or(Json::Null))
+                    .collect(),
+            )
+        };
         match self {
-            Event::Seated { table, lobby, game, seats, tick } => Json::obj([
+            Event::Seated {
+                table,
+                lobby,
+                game,
+                seats,
+                tick,
+            } => Json::obj([
                 ("t", Json::from("seated")),
                 ("table", Json::from(table.to_string())),
                 ("lobby", lobby_json(lobby)),
                 ("game", Json::from(game.0)),
                 ("seats", Json::Arr(seats.iter().map(key_json).collect())),
-                ("tick", tick.map(|t| Json::from(t.to_string())).unwrap_or(Json::Null)),
+                (
+                    "tick",
+                    tick.map(|t| Json::from(t.to_string()))
+                        .unwrap_or(Json::Null),
+                ),
             ]),
-            Event::Heat { table, what } => Json::obj([("t", Json::from("heat")), ("table", Json::from(table.to_string())), ("what", what.clone())]),
+            Event::Heat { table, what } => Json::obj([
+                ("t", Json::from("heat")),
+                ("table", Json::from(table.to_string())),
+                ("what", what.clone()),
+            ]),
             Event::Opened { table, round, seat } => Json::obj([
                 ("t", Json::from("opened")),
                 ("table", Json::from(table.to_string())),
                 ("round", Json::from(*round)),
                 ("seat", Json::from(*seat)),
             ]),
-            Event::Missed { table, round, seat, misses } => Json::obj([
+            Event::Missed {
+                table,
+                round,
+                seat,
+                misses,
+            } => Json::obj([
                 ("t", Json::from("missed")),
                 ("table", Json::from(table.to_string())),
                 ("round", Json::from(*round)),
                 ("seat", Json::from(*seat)),
                 ("misses", Json::from(*misses)),
             ]),
-            Event::DelayWanted { table, round, input } => Json::obj([
+            Event::DelayWanted {
+                table,
+                round,
+                input,
+            } => Json::obj([
                 ("t", Json::from("delayWanted")),
                 ("table", Json::from(table.to_string())),
                 ("round", Json::from(*round)),
                 ("input", Json::from(hex(input))),
             ]),
-            Event::RoundSeed { table, round, seed, links: l } => Json::obj([
+            Event::RoundSeed {
+                table,
+                round,
+                seed,
+                links: l,
+            } => Json::obj([
                 ("t", Json::from("roundSeed")),
                 ("table", Json::from(table.to_string())),
                 ("round", Json::from(*round)),
                 ("seed", Json::from(hex(seed))),
                 ("links", links(l)),
             ]),
-            Event::Settled { table, scores, penalties, split, log_hash } => Json::obj([
+            Event::Settled {
+                table,
+                scores,
+                penalties,
+                split,
+                log_hash,
+            } => Json::obj([
                 ("t", Json::from("settled")),
                 ("table", Json::from(table.to_string())),
                 ("scores", Json::arr(scores.iter().copied())),
@@ -362,21 +447,50 @@ impl Event {
                 ("split", amounts(split)),
                 ("logHash", Json::from(hex(log_hash))),
             ]),
-            Event::Faulted { table, kind, standings } => Json::obj([
+            Event::Faulted {
+                table,
+                kind,
+                standings,
+            } => Json::obj([
                 ("t", Json::from("faulted")),
                 ("table", Json::from(table.to_string())),
-                ("kind", Json::from(if *kind == FaultKind::Game { "game" } else { "division" })),
-                ("standings", standings.as_ref().map(|s| amounts(s)).unwrap_or(Json::Null)),
+                (
+                    "kind",
+                    Json::from(if *kind == FaultKind::Game {
+                        "game"
+                    } else {
+                        "division"
+                    }),
+                ),
+                (
+                    "standings",
+                    standings.as_ref().map(|s| amounts(s)).unwrap_or(Json::Null),
+                ),
             ]),
-            Event::Returned { table } => Json::obj([("t", Json::from("returned")), ("table", Json::from(table.to_string()))]),
-            Event::Tick { tier, tick, entrants } => Json::obj([
+            Event::Returned { table } => Json::obj([
+                ("t", Json::from("returned")),
+                ("table", Json::from(table.to_string())),
+            ]),
+            Event::Tick {
+                tier,
+                tick,
+                entrants,
+            } => Json::obj([
                 ("t", Json::from("tick")),
                 ("tier", Json::from(*tier as u32)),
                 ("tick", Json::from(tick.to_string())),
                 ("entrants", Json::from(*entrants)),
             ]),
-            Event::Rolled { lobby, count } => Json::obj([("t", Json::from("rolled")), ("lobby", lobby_json(lobby)), ("count", Json::from(*count))]),
-            Event::Released { lobby, key } => Json::obj([("t", Json::from("released")), ("lobby", lobby_json(lobby)), ("key", key_json(key))]),
+            Event::Rolled { lobby, count } => Json::obj([
+                ("t", Json::from("rolled")),
+                ("lobby", lobby_json(lobby)),
+                ("count", Json::from(*count)),
+            ]),
+            Event::Released { lobby, key } => Json::obj([
+                ("t", Json::from("released")),
+                ("lobby", lobby_json(lobby)),
+                ("key", key_json(key)),
+            ]),
         }
     }
 }

@@ -1244,7 +1244,8 @@ impl Registry {
             if drawn.len() <= faults(n) as usize {
                 return;
             }
-            let (_, std::cmp::Reverse(place)) = drawn.into_iter().min().expect("drawn is not empty");
+            let (_, std::cmp::Reverse(place)) =
+                drawn.into_iter().min().expect("drawn is not empty");
             places[place] = None;
         }
     }
@@ -1288,7 +1289,10 @@ impl Registry {
                 advancing: false,
             };
         };
-        if full[..to.rule().tenured as usize].iter().all(Option::is_some) {
+        if full[..to.rule().tenured as usize]
+            .iter()
+            .all(Option::is_some)
+        {
             return Projection {
                 places: full,
                 advancing: true,
@@ -1424,8 +1428,10 @@ impl Registry {
             if reporter == a || reporter == b {
                 continue;
             }
-            let (Some(ra), Some(rb)) = (self.rtt.get(&(*reporter, *a)), self.rtt.get(&(*reporter, *b)))
-            else {
+            let (Some(ra), Some(rb)) = (
+                self.rtt.get(&(*reporter, *a)),
+                self.rtt.get(&(*reporter, *b)),
+            ) else {
                 continue;
             };
             if ra.abs_diff(*rb) > self.rules.cluster_ms {
@@ -1654,7 +1660,12 @@ impl Registry {
 
     // ------------------------------------------------------------------ votes
 
-    fn vote(&mut self, ctx: Ctx, signer: OperatorId, motion: Motion) -> Result<Vec<Event>, Refusal> {
+    fn vote(
+        &mut self,
+        ctx: Ctx,
+        signer: OperatorId,
+        motion: Motion,
+    ) -> Result<Vec<Event>, Refusal> {
         self.seated_signer(&signer)?;
         self.check_motion(ctx, &motion)?;
         let state = self.motions.entry(motion).or_insert_with(|| MotionState {
@@ -2135,7 +2146,10 @@ impl Registry {
         let term_end = (ctx.day / 7).saturating_add(self.rules.lot_term_weeks);
         for id in old.iter().flatten() {
             if !self.places.contains(&Some(*id)) {
-                let op = self.operators.get_mut(id).expect("a seated operator exists");
+                let op = self
+                    .operators
+                    .get_mut(id)
+                    .expect("a seated operator exists");
                 if !op.removed() {
                     op.status = Status::Bench;
                 }

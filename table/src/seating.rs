@@ -59,7 +59,13 @@ pub fn table_sizes(n: usize, rules: &SeatingRules) -> Vec<usize> {
     vec![hi; most_tables]
 }
 
-fn seat_band(band: &mut [Entrant], seed: &Hash, label: u8, rules: &SeatingRules, out: &mut Seating) {
+fn seat_band(
+    band: &mut [Entrant],
+    seed: &Hash,
+    label: u8,
+    rules: &SeatingRules,
+    out: &mut Seating,
+) {
     let mut tagged = Vec::with_capacity(33);
     tagged.extend_from_slice(seed);
     tagged.push(label);
@@ -74,11 +80,16 @@ fn seat_band(band: &mut [Entrant], seed: &Hash, label: u8, rules: &SeatingRules,
     sitting.sort_unstable();
     let mut at = 0;
     for size in sizes {
-        out.tables
-            .push(sitting[at..at + size].iter().map(|&i| band[i].key).collect());
+        out.tables.push(
+            sitting[at..at + size]
+                .iter()
+                .map(|&i| band[i].key)
+                .collect(),
+        );
         at += size;
     }
-    out.rolled.extend(order[seated..].iter().map(|&i| band[i].key));
+    out.rolled
+        .extend(order[seated..].iter().map(|&i| band[i].key));
 }
 
 /// Seat one tick's entrants. With `band_from` entrants or more they are split at the median
@@ -105,7 +116,11 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
 
-    const RULES: SeatingRules = SeatingRules { min_seats: 6, max_seats: 8, band_from: 12 };
+    const RULES: SeatingRules = SeatingRules {
+        min_seats: 6,
+        max_seats: 8,
+        band_from: 12,
+    };
 
     fn key(n: u32) -> AccountId {
         let mut k = [0u8; 32];
@@ -114,7 +129,13 @@ mod tests {
     }
 
     fn entrants(n: u32) -> Vec<Entrant> {
-        (0..n).map(|i| Entrant { key: key(i), rating: i as i64, waited: 0 }).collect()
+        (0..n)
+            .map(|i| Entrant {
+                key: key(i),
+                rating: i as i64,
+                waited: 0,
+            })
+            .collect()
     }
 
     #[test]
@@ -150,7 +171,10 @@ mod tests {
         let low: Vec<AccountId> = (0..8).map(key).collect();
         for table in &s.tables {
             let in_low = table.iter().filter(|k| low.contains(k)).count();
-            assert!(in_low == 0 || in_low == table.len(), "a table mixes the two bands");
+            assert!(
+                in_low == 0 || in_low == table.len(),
+                "a table mixes the two bands"
+            );
         }
     }
 

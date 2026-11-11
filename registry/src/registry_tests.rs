@@ -61,7 +61,11 @@ pub(crate) struct World {
 impl World {
     /// The first block: seven project operators on one host in one country.
     pub(crate) fn genesis(real: bool) -> World {
-        let deals = if real { vec![deal(1000, 7)] } else { Vec::new() };
+        let deals = if real {
+            vec![deal(1000, 7)]
+        } else {
+            Vec::new()
+        };
         let key = deals.first().map_or(b"key-0".to_vec(), group_key);
         let operators = (0..7)
             .map(|i| {
@@ -155,7 +159,11 @@ impl World {
         })
     }
 
-    pub(crate) fn vote(&mut self, signer: OperatorId, motion: Motion) -> Result<Vec<Event>, Refusal> {
+    pub(crate) fn vote(
+        &mut self,
+        signer: OperatorId,
+        motion: Motion,
+    ) -> Result<Vec<Event>, Refusal> {
         self.apply(Input::Vote {
             signer,
             nonce: self.nonce(&signer),
@@ -198,7 +206,11 @@ impl World {
                 if reporter == *target {
                     continue;
                 }
-                let up = if self.down.contains(target) { 0 } else { 10_000 };
+                let up = if self.down.contains(target) {
+                    0
+                } else {
+                    10_000
+                };
                 let rtt = self.rtt.get(target).copied().unwrap_or(10 + 5 * i as u32);
                 self.probe(reporter, *target, up, rtt).unwrap();
             }
@@ -367,7 +379,11 @@ impl World {
 
     pub(crate) fn drawn(&self) -> Vec<OperatorId> {
         let tenured = self.reg.stage.rule().tenured as usize;
-        self.reg.places[tenured..].iter().flatten().copied().collect()
+        self.reg.places[tenured..]
+            .iter()
+            .flatten()
+            .copied()
+            .collect()
     }
 }
 
@@ -1310,9 +1326,15 @@ fn shared_key_is_not_ready_without_four_operators_with_thirty_days() {
     w.register(3).unwrap();
     w.days(1);
     // Three have thirty days; the fourth has one.
-    assert_eq!(not_ready(&mut w, Stage::SharedKey), Some(Unready::Operators));
+    assert_eq!(
+        not_ready(&mut w, Stage::SharedKey),
+        Some(Unready::Operators)
+    );
     w.days(28);
-    assert_eq!(not_ready(&mut w, Stage::SharedKey), Some(Unready::Operators));
+    assert_eq!(
+        not_ready(&mut w, Stage::SharedKey),
+        Some(Unready::Operators)
+    );
     w.days(1);
     assert_eq!(not_ready(&mut w, Stage::SharedKey), None);
 }
@@ -1324,12 +1346,18 @@ fn shared_key_is_not_ready_without_two_clean_rehearsals() {
         w.register(i).unwrap();
     }
     w.days(30);
-    assert_eq!(not_ready(&mut w, Stage::SharedKey), Some(Unready::Rehearsals));
+    assert_eq!(
+        not_ready(&mut w, Stage::SharedKey),
+        Some(Unready::Rehearsals)
+    );
     w.rehearse(true, vec![]);
     // A rehearsal that failed, or published a share, is not clean.
     w.rehearse(false, vec![]);
     w.rehearse(true, vec![(outsider(0), 1)]);
-    assert_eq!(not_ready(&mut w, Stage::SharedKey), Some(Unready::Rehearsals));
+    assert_eq!(
+        not_ready(&mut w, Stage::SharedKey),
+        Some(Unready::Rehearsals)
+    );
     w.rehearse(true, vec![]);
     assert_eq!(not_ready(&mut w, Stage::SharedKey), None);
 }
@@ -1426,7 +1454,10 @@ fn the_lot_draws_the_two_lowest_tickets_and_anyone_can_recompute_it() {
     assert_eq!(w.reg.pending.join[&21], winners[0]);
     assert_eq!(w.reg.pending.join[&22], winners[1]);
     assert_eq!(w.reg.lot_tickets(seed, week), tickets[2..].to_vec());
-    assert!(w.drawn().is_empty(), "the lot's result waits for a ceremony");
+    assert!(
+        w.drawn().is_empty(),
+        "the lot's result waits for a ceremony"
+    );
 
     // The lot is a change of set: a reshare among 23.
     let plan = w.reg.plan(w.ctx).unwrap();
@@ -1502,7 +1533,11 @@ fn drawn_terms_last_five_weeks_and_two_end_each_week() {
     assert_eq!(gone, first);
     assert_eq!(drawn.len(), 2);
     assert!(drawn.iter().all(|id| !first.contains(id)));
-    assert_eq!(w.drawn().len(), 10, "they hold their places until the ceremony");
+    assert_eq!(
+        w.drawn().len(),
+        10,
+        "they hold their places until the ceremony"
+    );
     let drawn = drawn.clone();
     w.ceremony();
     assert_eq!(w.drawn().len(), 10);
@@ -1562,8 +1597,7 @@ fn the_lot_skips_a_ticket_whose_cluster_already_holds_two_drawn_places() {
         // the other drawn operator too, or not.
         w.rtt.insert(candidate, 50);
         w.rtt.insert(seated[0], 51);
-        w.rtt
-            .insert(seated[1], if third_is_near { 49 } else { 60 });
+        w.rtt.insert(seated[1], if third_is_near { 49 } else { 60 });
         let events = w.next_day(Some(beacon(day)));
         let Some(Event::LotDrawn { drawn, .. }) = events.last() else {
             panic!("no lot");
@@ -1592,7 +1626,11 @@ fn a_cluster_needs_a_quorum_of_validators_that_measured_both() {
     let quorum = w.reg.quorum() as usize;
     // The day's reports, made by hand: all but `quorum - 3` of the seated operators see the
     // three at different distances.
-    let few: Vec<OperatorId> = w.reg.places[..quorum - 3].iter().flatten().copied().collect();
+    let few: Vec<OperatorId> = w.reg.places[..quorum - 3]
+        .iter()
+        .flatten()
+        .copied()
+        .collect();
     let targets: Vec<OperatorId> = w
         .reg
         .operators
@@ -1615,7 +1653,11 @@ fn a_cluster_needs_a_quorum_of_validators_that_measured_both() {
     }
     w.ctx.day += 1;
     w.ctx.height += 100;
-    let events = w.apply(Input::CloseDay { beacon: Some(beacon(day)) }).unwrap();
+    let events = w
+        .apply(Input::CloseDay {
+            beacon: Some(beacon(day)),
+        })
+        .unwrap();
     let Some(Event::LotDrawn { drawn, .. }) = events.last() else {
         panic!("no lot");
     };
@@ -1626,13 +1668,16 @@ fn a_cluster_needs_a_quorum_of_validators_that_measured_both() {
 fn a_lost_tenured_place_ends_a_drawn_term_early_so_the_drawn_stay_within_f() {
     let mut w = open_full();
     assert_eq!((w.reg.seated().len(), w.drawn().len()), (31, 10));
-    let earliest = w.drawn().into_iter().min_by_key(|id| match w.op(id).status {
-        Status::Seated {
-            drawn_until_week: Some(week),
-            place,
-        } => (week, std::cmp::Reverse(place)),
-        _ => unreachable!(),
-    });
+    let earliest = w
+        .drawn()
+        .into_iter()
+        .min_by_key(|id| match w.op(id).status {
+            Status::Seated {
+                drawn_until_week: Some(week),
+                place,
+            } => (week, std::cmp::Reverse(place)),
+            _ => unreachable!(),
+        });
     w.slash(w.p(10)).unwrap();
     // Thirty places tolerate nine faults, so ten drawn places would be one too many.
     let plan = w.reg.plan(w.ctx).unwrap();
@@ -1744,7 +1789,12 @@ fn a_slashing_removes_by_rule_and_forces_a_rekey() {
     assert!(w.reg.pending.rekey_forced);
     // It can no longer act.
     assert_eq!(
-        w.vote(bad, Motion::Advance { to: Stage::Minority }),
+        w.vote(
+            bad,
+            Motion::Advance {
+                to: Stage::Minority
+            }
+        ),
         Err(Refusal::RemovedOperator)
     );
     assert_eq!(w.probe(bad, w.p(0), 1, 1), Err(Refusal::RemovedOperator));
@@ -1779,7 +1829,10 @@ fn slash_refuses_an_unknown_or_already_removed_operator() {
 fn slashing_a_bench_operator_needs_no_ceremony() {
     let mut w = shared_key();
     w.slash(outsider(20)).unwrap();
-    assert_eq!(w.op(&outsider(20)).status, Status::Removed(Removal::Slashed));
+    assert_eq!(
+        w.op(&outsider(20)).status,
+        Status::Removed(Removal::Slashed)
+    );
     assert!(!w.reg.pending.rekey_forced);
     assert_eq!(w.reg.plan(w.ctx), None);
 }
@@ -1964,7 +2017,11 @@ fn a_reshare_counts_reveals_against_the_old_sets_dealers() {
     // dealers' reveals count against nobody and five do.
     let mut w = minority();
     let player = outsider(5);
-    w.reg.operators.get_mut(&outsider(6)).unwrap().reveal_ceremonies = 2;
+    w.reg
+        .operators
+        .get_mut(&outsider(6))
+        .unwrap()
+        .reveal_ceremonies = 2;
     w.reg.operators.get_mut(&outsider(6)).unwrap().status = Status::Removed(Removal::Revealed);
     w.reg.pending.leave.insert(outsider(6));
     let mut outcome = w.outcome();
@@ -2269,7 +2326,10 @@ fn a_slashing_while_a_stage_waits_rekeys_without_beginning_the_stage() {
     // outsiders.
     w.admit(2..5, &[9, 6, 0]);
     let plan = w.reg.plan(w.ctx).unwrap();
-    assert_eq!((plan.kind, plan.reason), (Kind::Rekey, Reason::StageAdvance));
+    assert_eq!(
+        (plan.kind, plan.reason),
+        (Kind::Rekey, Reason::StageAdvance)
+    );
     assert_eq!(plan.set.len(), 10);
     w.ceremony();
     assert_eq!(w.reg.stage, Stage::SharedKey);
@@ -2316,8 +2376,14 @@ fn the_state_has_one_byte_form_and_a_root() {
     )
     .unwrap_err();
     w.slash(w.p(9)).unwrap();
-    w.vote(w.p(0), Motion::Tenure { operator: w.drawn()[0], place: 9 })
-        .unwrap();
+    w.vote(
+        w.p(0),
+        Motion::Tenure {
+            operator: w.drawn()[0],
+            place: 9,
+        },
+    )
+    .unwrap();
     w.probe(w.p(0), w.p(1), 9_999, 3).unwrap();
     w.rehearse(true, vec![]);
     let bytes = w.reg.encode();
@@ -2558,11 +2624,18 @@ fn rehearsal_spread_to_shared_key_with_four_outsiders() {
         };
         w.pass(motion).unwrap();
     }
-    assert_eq!(w.reg.seated(), project, "nothing changes before the ceremony");
+    assert_eq!(
+        w.reg.seated(),
+        project,
+        "nothing changes before the ceremony"
+    );
 
     // A rekey is due among the ten.
     let plan = w.reg.plan(w.ctx).unwrap();
-    assert_eq!((plan.kind, plan.reason), (Kind::Rekey, Reason::StageAdvance));
+    assert_eq!(
+        (plan.kind, plan.reason),
+        (Kind::Rekey, Reason::StageAdvance)
+    );
     assert_eq!(plan.set.len(), 10);
     assert!(!plan.set.contains(&gives_up));
 
@@ -2589,10 +2662,7 @@ fn rehearsal_spread_to_shared_key_with_four_outsiders() {
     assert_eq!(w.reg.places.len(), 10);
     assert!(w.reg.places.iter().all(Option::is_some));
     let holders: Vec<Holder> = (0..10).map(|place| w.reg.holder(place)).collect();
-    assert_eq!(
-        holders.iter().filter(|h| **h == Holder::Project).count(),
-        6
-    );
+    assert_eq!(holders.iter().filter(|h| **h == Holder::Project).count(), 6);
     assert_eq!(&holders[..6], &[Holder::Project; 6]);
     assert_eq!(w.op(&gives_up).status, Status::Bench);
     assert_eq!(w.reg.quorum(), 7, "the project's six cannot sign alone");
@@ -2610,7 +2680,11 @@ fn rehearsal_spread_to_shared_key_with_four_outsiders() {
     assert_eq!(client.set(), &w.reg.seated()[..]);
 
     // Every term's handoff is on chain; a new client follows them all from the first block.
-    let mut late = KeyChain::new(CHAIN, w.reg.terms[0].key.clone(), w.reg.terms[0].set.clone());
+    let mut late = KeyChain::new(
+        CHAIN,
+        w.reg.terms[0].key.clone(),
+        w.reg.terms[0].set.clone(),
+    );
     for term in &w.reg.terms[1..] {
         late.accept(term.handoff.as_ref().unwrap()).unwrap();
     }

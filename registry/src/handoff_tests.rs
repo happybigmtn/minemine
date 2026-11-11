@@ -23,11 +23,7 @@ pub(crate) const CHAIN: [u8; 32] = [7; 32];
 pub(crate) type Deal = (Sharing<MinSig>, Vec<Share>);
 
 pub(crate) fn deal(seed: u64, n: u32) -> Deal {
-    deal_anonymous::<MinSig, N3f1>(
-        StdRng::seed_from_u64(seed),
-        Mode::NonZeroCounter,
-        NZU32!(n),
-    )
+    deal_anonymous::<MinSig, N3f1>(StdRng::seed_from_u64(seed), Mode::NonZeroCounter, NZU32!(n))
 }
 
 pub(crate) fn group_key(deal: &Deal) -> Vec<u8> {
@@ -175,10 +171,24 @@ fn key_at_follows_the_takeover_heights() {
     assert_eq!(term(&chain, u64::MAX), Some(0));
 
     chain
-        .accept(&build(&CHAIN, 1, 100, &deals[0], group_key(&deals[1]), &set))
+        .accept(&build(
+            &CHAIN,
+            1,
+            100,
+            &deals[0],
+            group_key(&deals[1]),
+            &set,
+        ))
         .unwrap();
     chain
-        .accept(&build(&CHAIN, 2, 101, &deals[1], group_key(&deals[2]), &set))
+        .accept(&build(
+            &CHAIN,
+            2,
+            101,
+            &deals[1],
+            group_key(&deals[2]),
+            &set,
+        ))
         .unwrap();
     // Term t signs the heights in (takeover_t, takeover_t+1].
     assert_eq!(term(&chain, 0), Some(0));
@@ -296,7 +306,14 @@ fn refuses_a_bad_threshold_signature() {
 
     // Another key's signature.
     let other = deal(9, 7);
-    let forged = build(&CHAIN, 1, 100, &other, f.handoff.new_key.clone(), &f.new_set);
+    let forged = build(
+        &CHAIN,
+        1,
+        100,
+        &other,
+        f.handoff.new_key.clone(),
+        &f.new_set,
+    );
     assert_eq!(f.verify(&forged), bad);
 
     // A signature over another message: the height was changed after signing.
@@ -328,7 +345,10 @@ fn a_handoff_signed_by_fewer_than_a_quorum_of_old_shares_does_not_verify() {
         Err(HandoffError::TooFewPartials)
     );
     let copies = vec![partials[0].clone(); 5];
-    assert_eq!(recover(&f.old.0, &copies), Err(HandoffError::TooFewPartials));
+    assert_eq!(
+        recover(&f.old.0, &copies),
+        Err(HandoffError::TooFewPartials)
+    );
 
     // And what four signers can produce is not the old key's signature: neither one partial,
     // nor a signature recovered under a sharing of their own.
@@ -338,10 +358,7 @@ fn a_handoff_signed_by_fewer_than_a_quorum_of_old_shares_does_not_verify() {
         .value
         .encode()
         .to_vec();
-    assert_eq!(
-        f.verify(&handoff),
-        Err(HandoffError::BadThresholdSignature)
-    );
+    assert_eq!(f.verify(&handoff), Err(HandoffError::BadThresholdSignature));
 
     // Any five do recover it, and it is the same signature whichever five.
     let first = recover(&f.old.0, &partials[..5]).unwrap();

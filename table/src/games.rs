@@ -21,7 +21,12 @@ pub trait Play: Send + Sync {
     /// Move with the clock.
     fn tick(&mut self, now: i64) -> Vec<HeatEvent>;
     /// One seat's action.
-    fn act(&mut self, seat: Seat, action: &Action, now: i64) -> (Option<GameRefusal>, Vec<HeatEvent>);
+    fn act(
+        &mut self,
+        seat: Seat,
+        action: &Action,
+        now: i64,
+    ) -> (Option<GameRefusal>, Vec<HeatEvent>);
     /// Give a round its seed. False if it already had one.
     fn set_round_seed(&mut self, round: u32, seed: Hash) -> bool;
     /// Each seat's score now.
@@ -68,7 +73,12 @@ where
         Heat::tick(self, now)
     }
 
-    fn act(&mut self, seat: Seat, action: &Action, now: i64) -> (Option<GameRefusal>, Vec<HeatEvent>) {
+    fn act(
+        &mut self,
+        seat: Seat,
+        action: &Action,
+        now: i64,
+    ) -> (Option<GameRefusal>, Vec<HeatEvent>) {
         Heat::act(self, seat, action, now)
     }
 
@@ -160,7 +170,14 @@ pub struct Game {
 impl Game {
     /// A heat of this game for a table. The config's split of the pool is the default for the
     /// number of seats: the best three share it (GDD section 1).
-    pub fn heat(&self, table: u64, seats: usize, buy_in: u128, timing: Timing, init: Hash) -> Result<Box<dyn Play>, String> {
+    pub fn heat(
+        &self,
+        table: u64,
+        seats: usize,
+        buy_in: u128,
+        timing: Timing,
+        init: Hash,
+    ) -> Result<Box<dyn Play>, String> {
         let config = HeatConfig {
             game: self.name.to_string(),
             seats,
@@ -192,7 +209,12 @@ fn roulette_options(t: Timing) -> Json {
 }
 
 fn make_roulette(table: u64, config: HeatConfig, init: Hash) -> Result<Box<dyn Play>, String> {
-    Ok(Box::new(Heat::new(Roulette, table.to_string(), config, fixed(init))?))
+    Ok(Box::new(Heat::new(
+        Roulette,
+        table.to_string(),
+        config,
+        fixed(init),
+    )?))
 }
 
 /// Roulette's number in the catalogue.
@@ -270,11 +292,23 @@ pub mod testgame {
     }
 
     pub(super) fn options(t: Timing) -> Json {
-        Json::obj([("actMs", Json::Int(t.act_ms)), ("showMs", Json::Int(t.show_ms + t.pay_ms))])
+        Json::obj([
+            ("actMs", Json::Int(t.act_ms)),
+            ("showMs", Json::Int(t.show_ms + t.pay_ms)),
+        ])
     }
 
-    pub(super) fn make(table: u64, config: HeatConfig, init: Hash) -> Result<Box<dyn Play>, String> {
-        Ok(Box::new(Heat::new(Breaks, table.to_string(), config, fixed(init))?))
+    pub(super) fn make(
+        table: u64,
+        config: HeatConfig,
+        init: Hash,
+    ) -> Result<Box<dyn Play>, String> {
+        Ok(Box::new(Heat::new(
+            Breaks,
+            table.to_string(),
+            config,
+            fixed(init),
+        )?))
     }
 
     impl GameModule for Breaks {
@@ -290,13 +324,23 @@ pub mod testgame {
             "For tests only."
         }
         fn seats(&self) -> SeatRange {
-            SeatRange { min: 2, max: 8, default: 8 }
+            SeatRange {
+                min: 2,
+                max: 8,
+                default: 8,
+            }
         }
         fn configure(&self, options: &Json) -> Result<Json, String> {
             Ok(options.clone())
         }
         fn init(&self, config: &HeatConfig, _: &mut Rng) -> Result<BreaksState, String> {
-            let ms = |key: &str| config.options.get(key).and_then(Json::as_int).unwrap_or(1000);
+            let ms = |key: &str| {
+                config
+                    .options
+                    .get(key)
+                    .and_then(Json::as_int)
+                    .unwrap_or(1000)
+            };
             Ok(BreaksState {
                 seats: config.seats,
                 round: 0,
@@ -309,8 +353,21 @@ pub mod testgame {
             })
         }
         fn phase(&self, s: &BreaksState) -> PhaseSpec {
-            let (id, kind, ms) = if s.show { ("show", PhaseKind::Show, s.show_ms) } else { ("act", PhaseKind::Act, s.act_ms) };
-            PhaseSpec { id: id.into(), kind, line: String::new(), ms, sealed: false, round: s.round, rounds: 4, multiplier: 1 }
+            let (id, kind, ms) = if s.show {
+                ("show", PhaseKind::Show, s.show_ms)
+            } else {
+                ("act", PhaseKind::Act, s.act_ms)
+            };
+            PhaseSpec {
+                id: id.into(),
+                kind,
+                line: String::new(),
+                ms,
+                sealed: false,
+                round: s.round,
+                rounds: 4,
+                multiplier: 1,
+            }
         }
         fn legal(&self, s: &BreaksState, _: Seat) -> Vec<ActionSpec> {
             if s.show {
@@ -330,7 +387,13 @@ pub mod testgame {
                 })
                 .collect()
         }
-        fn apply(&self, s: &BreaksState, seat: Seat, action: &Action, _: i64) -> Result<BreaksState, GameRefusal> {
+        fn apply(
+            &self,
+            s: &BreaksState,
+            seat: Seat,
+            action: &Action,
+            _: i64,
+        ) -> Result<BreaksState, GameRefusal> {
             let mut next = s.clone();
             match action.kind.as_str() {
                 "tap" if !s.tapped[seat] => next.tapped[seat] = true,
