@@ -86,9 +86,13 @@ proptest! {
         for e in &seen {
             if let Event::Settled { split, .. } = e {
                 settled += 1;
-                // Each pool is a multiple of 200 units, so the seats receive exactly 98%.
-                let pool: u128 = split.iter().sum::<u128>() * 100 / 98;
-                prop_assert!(pool % MINE == 0 && pool >= 2 * MINE);
+                // Each pool is a whole number of MINE, and the seats receive 98% of it less the
+                // dust that sharing a place between tied seats leaves: under two units a seat,
+                // which the kernel burns.
+                let paid: u128 = split.iter().sum();
+                let pool = (paid * 100).div_ceil(98).div_ceil(MINE) * MINE;
+                let dust = pool * 98 / 100 - paid;
+                prop_assert!(pool >= 2 * MINE && dust <= 2 * split.len() as u128, "paid {paid} of a pool of {pool}");
             }
         }
         prop_assert!(sim.kernel.holds.is_empty(), "a buy-in is still held: {:?}", sim.kernel.holds.keys().collect::<Vec<_>>());

@@ -1890,7 +1890,7 @@ impl Registry {
             events.push(Event::MotionExpired { motion });
         }
 
-        if ctx.day % 7 == 0 && self.stage.rule().drawn > 0 {
+        if ctx.day.is_multiple_of(7) && self.stage.rule().drawn > 0 {
             let week = ctx.day / 7;
             events.push(match beacon {
                 Some(beacon) => self.lot(beacon, week),

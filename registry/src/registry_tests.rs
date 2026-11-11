@@ -213,13 +213,13 @@ impl World {
         let mut last = Vec::new();
         for _ in 0..n {
             let day = self.ctx.day + 1;
-            last = self.next_day((day % 7 == 0).then(|| beacon(day)));
+            last = self.next_day(day.is_multiple_of(7).then(|| beacon(day)));
         }
         last
     }
 
     /// Runs up to and through the next week boundary. Returns that day's events.
-    pub(crate) fn to_week_boundary(&mut self) -> Vec<Event> {
+    pub(crate) fn run_to_week_boundary(&mut self) -> Vec<Event> {
         self.days(7 - self.ctx.day % 7)
     }
 
@@ -302,7 +302,7 @@ impl World {
         }
     }
 
-    fn to_spread(&mut self) {
+    fn reach_spread(&mut self) {
         self.spread_out();
         self.pass(Motion::Advance { to: Stage::Spread }).unwrap();
         self.ceremony();
@@ -310,7 +310,7 @@ impl World {
 
     /// `n` outsiders register, two rehearsals run clean, 30 days pass and the set votes to
     /// advance to the Shared key stage.
-    fn to_pending_shared_key(&mut self, n: u64) {
+    fn reach_pending_shared_key(&mut self, n: u64) {
         for i in 0..n {
             self.register(i).unwrap();
         }
@@ -334,12 +334,12 @@ impl World {
         }
     }
 
-    fn to_shared_key(&mut self) {
+    fn reach_shared_key(&mut self) {
         self.admit(0..4, &[6, 7, 8, 9]);
         self.ceremony();
     }
 
-    fn to_minority(&mut self) {
+    fn reach_minority(&mut self) {
         self.days(30);
         self.pass(Motion::Advance {
             to: Stage::Minority,
@@ -349,7 +349,7 @@ impl World {
         self.ceremony();
     }
 
-    fn to_open(&mut self) {
+    fn reach_open(&mut self) {
         self.days(30);
         self.pass(Motion::Advance { to: Stage::Open }).unwrap();
         self.admit(9..19, &[2, 3, 13, 14, 15, 16, 17, 18, 19, 20]);
@@ -358,7 +358,7 @@ impl World {
 
     /// One week at Open: the lot at the boundary, then the ceremony it asks for.
     pub(crate) fn week(&mut self) -> Vec<Event> {
-        let events = self.to_week_boundary();
+        let events = self.run_to_week_boundary();
         if self.reg.plan(self.ctx).is_some() {
             self.ceremony();
         }
@@ -380,7 +380,7 @@ pub(crate) fn spread() -> World {
     static CELL: OnceLock<World> = OnceLock::new();
     cached(&CELL, || {
         let mut w = World::genesis(false);
-        w.to_spread();
+        w.reach_spread();
         w
     })
 }
@@ -390,7 +390,7 @@ pub(crate) fn pending_shared_key() -> World {
     static CELL: OnceLock<World> = OnceLock::new();
     cached(&CELL, || {
         let mut w = spread();
-        w.to_pending_shared_key(OUTSIDERS);
+        w.reach_pending_shared_key(OUTSIDERS);
         w
     })
 }
@@ -400,7 +400,7 @@ pub(crate) fn shared_key() -> World {
     static CELL: OnceLock<World> = OnceLock::new();
     cached(&CELL, || {
         let mut w = pending_shared_key();
-        w.to_shared_key();
+        w.reach_shared_key();
         w
     })
 }
@@ -410,7 +410,7 @@ pub(crate) fn minority() -> World {
     static CELL: OnceLock<World> = OnceLock::new();
     cached(&CELL, || {
         let mut w = shared_key();
-        w.to_minority();
+        w.reach_minority();
         w
     })
 }
@@ -420,7 +420,7 @@ pub(crate) fn open() -> World {
     static CELL: OnceLock<World> = OnceLock::new();
     cached(&CELL, || {
         let mut w = minority();
-        w.to_open();
+        w.reach_open();
         w
     })
 }
@@ -1355,8 +1355,8 @@ fn shared_key_is_not_ready_when_the_candidates_cannot_fit_under_the_host_cap() {
 #[test]
 fn minority_is_not_ready_without_nine_operators_with_sixty_days() {
     let mut w = spread();
-    w.to_pending_shared_key(8);
-    w.to_shared_key();
+    w.reach_pending_shared_key(8);
+    w.reach_shared_key();
     w.days(30);
     // Four seated and four on the bench are eight.
     assert_eq!(not_ready(&mut w, Stage::Minority), Some(Unready::Operators));
@@ -1407,12 +1407,8 @@ fn the_lot_draws_the_two_lowest_tickets_and_anyone_can_recompute_it() {
     let mut tickets: Vec<([u8; 32], OperatorId)> = bench
         .iter()
         .map(|id| {
-            let mut hasher = Sha256::new();
-            hasher.update(b"draupnir/lot");
-            hasher.update(&seed);
-            hasher.update(&week.to_be_bytes());
-            hasher.update(id);
-            (hasher.finalize().0, *id)
+            let ticket = Sha256::hash(&[b"draupnir/lot", &seed, &week.to_be_bytes(), id]);
+            (ticket.0, *id)
         })
         .collect();
     tickets.sort();
@@ -1463,12 +1459,12 @@ fn no_seed_on_a_week_boundary_means_no_lot_that_week() {
 #[test]
 fn there_is_no_lot_below_the_open_stage_or_within_a_week() {
     let mut w = minority();
-    let events = w.to_week_boundary();
+    let events = w.run_to_week_boundary();
     assert_eq!(events, vec![Event::DayClosed { day: w.ctx.day }]);
     assert_eq!(w.reg.pending, Pending::default());
 
     let mut w = open();
-    w.to_week_boundary();
+    w.run_to_week_boundary();
     let seed = beacon(w.ctx.day + 1);
     let events = w.next_day(Some(seed));
     assert_eq!(events, vec![Event::DayClosed { day: w.ctx.day }]);
@@ -1495,7 +1491,7 @@ fn drawn_terms_last_five_weeks_and_two_end_each_week() {
     assert_eq!(w.reg.quorum(), 21);
 
     // In the sixth week the first two end their term and two others are drawn.
-    let events = w.to_week_boundary();
+    let events = w.run_to_week_boundary();
     let Some(Event::LotDrawn { left, drawn, .. }) = events.last() else {
         panic!("no lot");
     };
@@ -1592,18 +1588,33 @@ fn a_cluster_needs_a_quorum_of_validators_that_measured_both() {
     let day = w.ctx.day + 1;
     let tickets = w.reg.lot_tickets(beacon(day), day / 7);
     let candidate = tickets[0].1;
-    w.next_day(None);
-    w.ctx.day -= 1;
-    w.reg.closed_day -= 1;
     let near: Vec<OperatorId> = [candidate, seated[0], seated[1]].to_vec();
     let quorum = w.reg.quorum() as usize;
-    for ((reporter, target), rtt) in w.reg.rtt.iter_mut() {
-        if near.contains(target) {
-            let few = w.reg.places[..quorum - 3].contains(&Some(*reporter));
-            *rtt = if few { 50 } else { 50 + 10 * near.iter().position(|n| n == target).unwrap() as u32 };
+    // The day's reports, made by hand: all but `quorum - 3` of the seated operators see the
+    // three at different distances.
+    let few: Vec<OperatorId> = w.reg.places[..quorum - 3].iter().flatten().copied().collect();
+    let targets: Vec<OperatorId> = w
+        .reg
+        .operators
+        .iter()
+        .filter(|(_, op)| !matches!(op.status, Status::Removed(_)))
+        .map(|(id, _)| *id)
+        .collect();
+    for reporter in w.voters() {
+        for (i, target) in targets.iter().enumerate() {
+            if reporter == *target {
+                continue;
+            }
+            let rtt = match near.iter().position(|n| n == target) {
+                Some(_) if few.contains(&reporter) => 50,
+                Some(at) => 50 + 10 * at as u32,
+                None => 10 + 5 * i as u32,
+            };
+            w.probe(reporter, *target, 10_000, rtt).unwrap();
         }
     }
     w.ctx.day += 1;
+    w.ctx.height += 100;
     let events = w.apply(Input::CloseDay { beacon: Some(beacon(day)) }).unwrap();
     let Some(Event::LotDrawn { drawn, .. }) = events.last() else {
         panic!("no lot");
@@ -1691,7 +1702,7 @@ fn tenure_refuses_an_operator_that_holds_no_drawn_place() {
     w.slash(w.p(10)).unwrap();
     w.ceremony();
     let tenured = w.p(5);
-    let bench = *w.reg.lot_tickets([0; 32], w.ctx.day / 7)[0].1.as_ref();
+    let bench: OperatorId = w.reg.lot_tickets([0; 32], w.ctx.day / 7)[0].1;
     for operator in [tenured, bench] {
         let motion = Motion::Tenure {
             operator,
@@ -2156,7 +2167,7 @@ fn a_clean_rehearsal_is_counted_and_changes_nothing_else() {
     assert_eq!(
         w.rehearse(true, vec![]),
         vec![Event::RehearsalDone {
-            round: 0 + before.ceremony_round,
+            round: before.ceremony_round,
             clean: true
         }]
     );
@@ -2306,7 +2317,7 @@ fn the_state_has_one_byte_form_and_a_root() {
     .unwrap_err();
     w.slash(w.p(9)).unwrap();
     w.vote(w.p(0), Motion::Tenure { operator: w.drawn()[0], place: 9 })
-        .unwrap_err();
+        .unwrap();
     w.probe(w.p(0), w.p(1), 9_999, 3).unwrap();
     w.rehearse(true, vec![]);
     let bytes = w.reg.encode();

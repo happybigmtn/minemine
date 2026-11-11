@@ -619,8 +619,8 @@ impl Tables {
         if scores.len() != table.seats.len() {
             return;
         }
-        for seat in 0..scores.len() {
-            let gain = scores[seat] - table.base[seat];
+        for (seat, score) in scores.iter().enumerate() {
+            let gain = score - table.base[seat];
             if table.missed_now[seat] && gain > worst {
                 table.penalties[seat] += gain - worst;
             }

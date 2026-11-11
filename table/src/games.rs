@@ -130,6 +130,9 @@ pub struct Timing {
     pub pay_ms: i64,
 }
 
+/// How a game makes a heat: the table's number, the heat's config and its own seed.
+type Make = fn(u64, HeatConfig, Hash) -> Result<Box<dyn Play>, String>;
+
 /// One game of the catalogue.
 pub struct Game {
     /// Its number, as the kernel suspends it by.
@@ -151,7 +154,7 @@ pub struct Game {
     pub rules: &'static str,
     /// The options it is played with at a table of this timing.
     pub options: fn(Timing) -> Json,
-    make: fn(u64, HeatConfig, Hash) -> Result<Box<dyn Play>, String>,
+    make: Make,
 }
 
 impl Game {
