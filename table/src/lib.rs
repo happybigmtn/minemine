@@ -20,6 +20,7 @@ pub mod entropy;
 pub mod games;
 pub mod rules;
 pub mod seating;
+pub mod snapshot;
 pub mod state;
 
 pub use entropy::{chain_root, link_at, Commit, Delay, DelayOutput, HashDelay};

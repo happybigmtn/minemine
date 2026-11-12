@@ -16,6 +16,7 @@ use crate::entropy::{mix, round_seed, Commit, Delay, DelayOutput, Links};
 use crate::games::{game, Game, Play};
 use crate::rules::{Event, FaultKind, Refusal, Rules};
 use crate::seating::{seat, Entrant as TickEntrant};
+use crate::snapshot::Fed;
 use mine_core::{
     hash_log, hex, keccak256, payouts, rank, Action, Hash, HeatEvent, HeatStatus, Json,
 };
@@ -152,21 +153,30 @@ pub struct Table {
     pub stage: Stage,
     /// Whether its rounds take the delay.
     pub delay: bool,
-    heat: Box<dyn Play>,
+    pub(crate) heat: Box<dyn Play>,
     /// The engine's scores when the round in play began.
-    base: Vec<i64>,
+    pub(crate) base: Vec<i64>,
     /// What missed openings have taken from each seat's score.
-    penalties: Vec<i64>,
+    pub(crate) penalties: Vec<i64>,
     /// Which seats missed the opening of the round in play.
-    missed_now: Vec<bool>,
+    pub(crate) missed_now: Vec<bool>,
     /// The links opened for the round in play.
-    opened_now: Vec<Option<Hash>>,
+    pub(crate) opened_now: Vec<Option<Hash>>,
     /// The scores, less penalties, at the last completed round.
-    standings: Option<Vec<i64>>,
+    pub(crate) standings: Option<Vec<i64>>,
     /// The round in play.
-    round: u32,
+    pub(crate) round: u32,
     /// A running hash of every action taken, in order: the actions as they stand.
-    actions_root: Hash,
+    pub(crate) actions_root: Hash,
+    /// The heat's own seed: with `started_at` and `fed`, what the engine is built again from.
+    pub(crate) init: Hash,
+    /// The table's time when the heat started.
+    pub(crate) started_at: i64,
+    /// Everything the engine has been given since it started, in order. The engine has no byte
+    /// form, so a snapshot carries this and a node that loads one feeds a fresh engine the same
+    /// (`snapshot.rs`). It is not in the table's leaf: the leaf commits to what the engine holds
+    /// after it.
+    pub(crate) fed: Vec<Fed>,
 }
 
 impl Clone for Table {
@@ -187,6 +197,9 @@ impl Clone for Table {
             standings: self.standings.clone(),
             round: self.round,
             actions_root: self.actions_root,
+            init: self.init,
+            started_at: self.started_at,
+            fed: self.fed.clone(),
         }
     }
 }
@@ -231,6 +244,33 @@ fn stage_json(stage: &Stage) -> Json {
 }
 
 impl Table {
+    /// Move the engine with the clock, and remember that it was.
+    fn tick(&mut self, now: i64) -> Vec<HeatEvent> {
+        self.fed.push(Fed::Tick(now));
+        self.heat.tick(now)
+    }
+
+    /// Give the engine a seat's action, and remember that it was.
+    fn act(
+        &mut self,
+        seat: usize,
+        action: &Action,
+        now: i64,
+    ) -> (Option<mine_core::Refusal>, Vec<HeatEvent>) {
+        self.fed.push(Fed::Act {
+            seat: seat as u32,
+            action: action.to_json().canonical(),
+            now,
+        });
+        self.heat.act(seat, action, now)
+    }
+
+    /// Give the engine a round's seed, and remember that it was.
+    fn give_seed(&mut self, round: u32, seed: Hash) {
+        self.fed.push(Fed::Seed { round, seed });
+        self.heat.set_round_seed(round, seed);
+    }
+
     /// The seat a key sits in.
     pub fn seat_of(&self, key: &AccountId) -> Option<usize> {
         self.seats.iter().position(|s| s.key == *key)
@@ -407,14 +447,14 @@ pub struct Tables {
     /// The table clock in milliseconds. It follows block times and never jumps, so a stalled
     /// chain pauses every heat (Validators, section 8).
     pub clock: i64,
-    last_time_ms: u64,
-    lobbies: BTreeMap<Lobby, LobbyState>,
-    tables: BTreeMap<u64, Table>,
-    ratings: BTreeMap<AccountId, i64>,
+    pub(crate) last_time_ms: u64,
+    pub(crate) lobbies: BTreeMap<Lobby, LobbyState>,
+    pub(crate) tables: BTreeMap<u64, Table>,
+    pub(crate) ratings: BTreeMap<AccountId, i64>,
     /// Counters.
     pub stats: Stats,
-    next_order: u64,
-    next_table: u64,
+    pub(crate) next_order: u64,
+    pub(crate) next_table: u64,
     /// The height of the block being run: a betting close is stamped with it.
     height: u64,
     emitted: Vec<(usize, Emitted)>,
@@ -685,7 +725,7 @@ impl Tables {
         let table = self.tables.get_mut(&id).expect("the table exists");
         match table.stage.clone() {
             Stage::Play => {
-                let events = table.heat.tick(clock);
+                let events = table.tick(clock);
                 if !events.is_empty() {
                     self.handle(id, events, kernel, items, out);
                 }
@@ -748,10 +788,10 @@ impl Tables {
             seed,
             links: table.opened_now.clone(),
         });
-        table.heat.set_round_seed(round, seed);
+        table.give_seed(round, seed);
         table.stage = Stage::Play;
-        let mut events = table.heat.tick(window_end.min(clock));
-        events.extend(table.heat.tick(clock));
+        let mut events = table.tick(window_end.min(clock));
+        events.extend(table.tick(clock));
         self.handle(id, events, kernel, items, out);
     }
 
@@ -903,7 +943,8 @@ impl Tables {
         if let Some((_, seed)) = ctx.seeds.iter().next_back() {
             data.extend_from_slice(seed);
         }
-        let Ok(mut heat) = play.heat(id, keys.len(), buy_in, tier.timing, keccak256(&data)) else {
+        let init = keccak256(&data);
+        let Ok(mut heat) = play.heat(id, keys.len(), buy_in, tier.timing, init) else {
             return false;
         };
         let names: Vec<String> = keys.iter().map(name_of).collect();
@@ -936,6 +977,9 @@ impl Tables {
             standings: None,
             round: heat.round(),
             actions_root: [0; 32],
+            init,
+            started_at: self.clock,
+            fed: Vec::new(),
             heat,
         };
         self.next_table += 1;
@@ -1195,7 +1239,7 @@ impl Tables {
                     .ok()
                     .and_then(|j| Action::from_json(&j).ok())
                     .ok_or(Refusal::BadAction)?;
-                let (refusal, events) = table.heat.act(seat, &parsed, clock);
+                let (refusal, events) = table.act(seat, &parsed, clock);
                 if refusal.is_none() {
                     let mut data = table.actions_root.to_vec();
                     data.extend_from_slice(&(seat as u32).to_be_bytes());

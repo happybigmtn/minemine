@@ -1,0 +1,510 @@
+//! The table layer's state as bytes, for a snapshot a node restarts from or is sent by a peer.
+//!
+//! Lobbies, ratings, counters and each table's own fields are written as they are. A heat's
+//! engine has no byte form (`games::Play` gives none, and a game's state is the game crate's), so
+//! a table carries what its engine was given since it started: the start, every tick of the
+//! clock, every action and every round's seed, in order ([`Fed`]). Decoding builds a fresh engine
+//! from the catalogue and feeds it the same. The engine reads no clock and draws nothing of its
+//! own, so it ends where the original stood.
+//!
+//! **What this does not prove.** Decoding checks shape only. Whether the state is the chain's is
+//! decided by the node, which builds every leaf from what was decoded and compares the root with
+//! one a finality certificate covers. A table's leaf commits to the engine's status, phase and
+//! the game's whole state, and not to the list of what it was fed: two lists that leave the
+//! engine in the same committed state are told apart by nothing here. A node that was sent such
+//! a list would compute another root at some later block and stop following; it cannot be made
+//! to accept a state the validators did not sign.
+use crate::entropy::{Commit, Links};
+use crate::games::game;
+use crate::rules::Rules;
+use crate::state::{
+    Entrant, LobbyState, PendingTick, SeatState, SeedId, Stage, Stats, Table, Tables,
+};
+use mine_core::{hex, Action, Hash, Json};
+use mine_kernel::{AccountId, GameId, Lobby};
+
+/// One thing a heat's engine was given.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Fed {
+    /// The clock, moved to this time.
+    Tick(i64),
+    /// A seat's action, as canonical JSON, at this time. Refused ones are here too: the engine
+    /// was asked, and is asked again.
+    Act {
+        /// The seat.
+        seat: u32,
+        /// The action.
+        action: String,
+        /// The table's time.
+        now: i64,
+    },
+    /// A round's seed.
+    Seed {
+        /// The round.
+        round: u32,
+        /// The seed.
+        seed: Hash,
+    },
+}
+
+#[derive(Default)]
+struct W(Vec<u8>);
+
+impl W {
+    fn u8(&mut self, v: u8) {
+        self.0.push(v);
+    }
+    fn bool(&mut self, v: bool) {
+        self.0.push(u8::from(v));
+    }
+    fn u32(&mut self, v: u32) {
+        self.0.extend_from_slice(&v.to_be_bytes());
+    }
+    fn u64(&mut self, v: u64) {
+        self.0.extend_from_slice(&v.to_be_bytes());
+    }
+    fn i64(&mut self, v: i64) {
+        self.0.extend_from_slice(&v.to_be_bytes());
+    }
+    fn u128(&mut self, v: u128) {
+        self.0.extend_from_slice(&v.to_be_bytes());
+    }
+    fn hash(&mut self, v: &Hash) {
+        self.0.extend_from_slice(v);
+    }
+    fn bytes(&mut self, v: &[u8]) {
+        self.u32(v.len() as u32);
+        self.0.extend_from_slice(v);
+    }
+    fn scores(&mut self, v: &[i64]) {
+        self.u32(v.len() as u32);
+        for s in v {
+            self.i64(*s);
+        }
+    }
+}
+
+struct R<'a>(&'a [u8]);
+
+impl<'a> R<'a> {
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        if self.0.len() < n {
+            return None;
+        }
+        let (head, rest) = self.0.split_at(n);
+        self.0 = rest;
+        Some(head)
+    }
+    fn u8(&mut self) -> Option<u8> {
+        self.take(1).map(|b| b[0])
+    }
+    fn bool(&mut self) -> Option<bool> {
+        match self.u8()? {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        }
+    }
+    fn u32(&mut self) -> Option<u32> {
+        Some(u32::from_be_bytes(self.take(4)?.try_into().ok()?))
+    }
+    fn u64(&mut self) -> Option<u64> {
+        Some(u64::from_be_bytes(self.take(8)?.try_into().ok()?))
+    }
+    fn i64(&mut self) -> Option<i64> {
+        Some(i64::from_be_bytes(self.take(8)?.try_into().ok()?))
+    }
+    fn u128(&mut self) -> Option<u128> {
+        Some(u128::from_be_bytes(self.take(16)?.try_into().ok()?))
+    }
+    fn hash(&mut self) -> Option<Hash> {
+        self.take(32)?.try_into().ok()
+    }
+    fn bytes(&mut self) -> Option<&'a [u8]> {
+        let n = self.u32()? as usize;
+        self.take(n)
+    }
+    /// A count of things that take at least `least` bytes each: checked against what is left, so
+    /// that nothing is sized from a number the bytes cannot back.
+    fn count(&mut self, least: usize) -> Option<usize> {
+        let n = self.u32()? as usize;
+        (n.checked_mul(least.max(1))? <= self.0.len()).then_some(n)
+    }
+    fn scores(&mut self) -> Option<Vec<i64>> {
+        let n = self.count(8)?;
+        (0..n).map(|_| self.i64()).collect()
+    }
+}
+
+fn write_stage(w: &mut W, stage: &Stage) {
+    match stage {
+        Stage::Play => w.u8(0),
+        Stage::Opening {
+            round,
+            until,
+            closed,
+        } => {
+            w.u8(1);
+            w.u32(*round);
+            w.i64(*until);
+            w.u64(*closed);
+        }
+        Stage::Seed {
+            round,
+            target,
+            window_end,
+        } => {
+            w.u8(2);
+            w.u32(*round);
+            w.u64(target.term);
+            w.u64(target.view);
+            w.i64(*window_end);
+        }
+        Stage::Delay {
+            round,
+            input,
+            window_end,
+        } => {
+            w.u8(3);
+            w.u32(*round);
+            w.hash(input);
+            w.i64(*window_end);
+        }
+        Stage::Done => w.u8(4),
+        Stage::Broken => w.u8(5),
+    }
+}
+
+fn read_stage(r: &mut R<'_>) -> Option<Stage> {
+    Some(match r.u8()? {
+        0 => Stage::Play,
+        1 => Stage::Opening {
+            round: r.u32()?,
+            until: r.i64()?,
+            closed: r.u64()?,
+        },
+        2 => Stage::Seed {
+            round: r.u32()?,
+            target: SeedId {
+                term: r.u64()?,
+                view: r.u64()?,
+            },
+            window_end: r.i64()?,
+        },
+        3 => Stage::Delay {
+            round: r.u32()?,
+            input: r.hash()?,
+            window_end: r.i64()?,
+        },
+        4 => Stage::Done,
+        5 => Stage::Broken,
+        _ => return None,
+    })
+}
+
+fn write_table(w: &mut W, t: &Table) {
+    w.u64(t.id);
+    w.u32(t.game.0);
+    w.u8(t.lobby.tier);
+    w.u64(t.lobby.room);
+    w.u128(t.pool);
+    w.bool(t.delay);
+    w.u32(t.seats.len() as u32);
+    for s in &t.seats {
+        w.hash(&s.key.0);
+        w.0.extend_from_slice(&s.links.bytes());
+        w.hash(&s.cards);
+        w.u64(s.last_seq);
+        w.u32(s.misses);
+    }
+    write_stage(w, &t.stage);
+    w.scores(&t.base);
+    w.scores(&t.penalties);
+    for missed in &t.missed_now {
+        w.bool(*missed);
+    }
+    for link in &t.opened_now {
+        match link {
+            None => w.u8(0),
+            Some(link) => {
+                w.u8(1);
+                w.hash(link);
+            }
+        }
+    }
+    match &t.standings {
+        None => w.u8(0),
+        Some(s) => {
+            w.u8(1);
+            w.scores(s);
+        }
+    }
+    w.u32(t.round);
+    w.hash(&t.actions_root);
+    w.hash(&t.init);
+    w.i64(t.started_at);
+    w.u32(t.fed.len() as u32);
+    for fed in &t.fed {
+        match fed {
+            Fed::Tick(now) => {
+                w.u8(0);
+                w.i64(*now);
+            }
+            Fed::Act { seat, action, now } => {
+                w.u8(1);
+                w.u32(*seat);
+                w.bytes(action.as_bytes());
+                w.i64(*now);
+            }
+            Fed::Seed { round, seed } => {
+                w.u8(2);
+                w.u32(*round);
+                w.hash(seed);
+            }
+        }
+    }
+}
+
+fn read_table(r: &mut R<'_>, rules: &Rules) -> Option<Table> {
+    let id = r.u64()?;
+    let game_id = GameId(r.u32()?);
+    let lobby = Lobby {
+        tier: r.u8()?,
+        room: r.u64()?,
+    };
+    let pool = r.u128()?;
+    let delay = r.bool()?;
+    let n = r.count(32 + 36 + 32 + 8 + 4)?;
+    let mut seats = Vec::new();
+    for _ in 0..n {
+        seats.push(SeatState {
+            key: AccountId(r.hash()?),
+            links: Links::from_parts(r.hash()?, r.u32()?),
+            cards: r.hash()?,
+            last_seq: r.u64()?,
+            misses: r.u32()?,
+        });
+    }
+    let stage = read_stage(r)?;
+    let base = r.scores()?;
+    let penalties = r.scores()?;
+    let missed_now = (0..n).map(|_| r.bool()).collect::<Option<Vec<_>>>()?;
+    let opened_now = (0..n)
+        .map(|_| match r.u8()? {
+            0 => Some(None),
+            1 => r.hash().map(Some),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let standings = match r.u8()? {
+        0 => None,
+        1 => Some(r.scores()?),
+        _ => return None,
+    };
+    let round = r.u32()?;
+    let actions_root = r.hash()?;
+    let init = r.hash()?;
+    let started_at = r.i64()?;
+    if n == 0 || base.len() != n || penalties.len() != n {
+        return None;
+    }
+
+    // The engine, built as `Tables::open` built it and fed what it was fed.
+    let play = game(game_id)?;
+    let timing = rules.tiers.get(lobby.tier as usize)?.timing;
+    let mut heat = play.heat(id, n, pool / n as u128, timing, init).ok()?;
+    let names: Vec<String> = seats.iter().map(|s| hex(&s.key.0[..6])).collect();
+    heat.start(&names, started_at).ok()?;
+    let count = r.count(9)?;
+    let mut fed = Vec::new();
+    for _ in 0..count {
+        let item = match r.u8()? {
+            0 => Fed::Tick(r.i64()?),
+            1 => Fed::Act {
+                seat: r.u32()?,
+                action: String::from_utf8(r.bytes()?.to_vec()).ok()?,
+                now: r.i64()?,
+            },
+            2 => Fed::Seed {
+                round: r.u32()?,
+                seed: r.hash()?,
+            },
+            _ => return None,
+        };
+        match &item {
+            Fed::Tick(now) => {
+                heat.tick(*now);
+            }
+            Fed::Act { seat, action, now } => {
+                if *seat as usize >= n {
+                    return None;
+                }
+                let action = Action::from_json(&Json::parse(action).ok()?).ok()?;
+                heat.act(*seat as usize, &action, *now);
+            }
+            Fed::Seed { round, seed } => {
+                heat.set_round_seed(*round, *seed);
+            }
+        }
+        fed.push(item);
+    }
+    Some(Table {
+        id,
+        game: game_id,
+        lobby,
+        pool,
+        seats,
+        stage,
+        delay,
+        heat,
+        base,
+        penalties,
+        missed_now,
+        opened_now,
+        standings,
+        round,
+        actions_root,
+        init,
+        started_at,
+        fed,
+    })
+}
+
+impl Tables {
+    /// The table layer's whole state as bytes. The rules are not in it: they are the chain's,
+    /// and whoever decodes holds them from genesis.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = W::default();
+        w.i64(self.clock);
+        w.u64(self.last_time_ms);
+        let s = &self.stats;
+        for n in [
+            s.settled,
+            s.faulted,
+            s.opened,
+            s.missed,
+            s.seated,
+            s.released,
+            self.next_order,
+            self.next_table,
+        ] {
+            w.u64(n);
+        }
+        w.u32(self.lobbies.len() as u32);
+        for (lobby, state) in &self.lobbies {
+            w.u8(lobby.tier);
+            w.u64(lobby.room);
+            w.u64(state.last_tick);
+            match &state.pending {
+                None => w.u8(0),
+                Some(p) => {
+                    w.u8(1);
+                    w.u64(p.tick);
+                    w.u64(p.target.term);
+                    w.u64(p.target.view);
+                    w.u32(p.frozen.len() as u32);
+                    for key in &p.frozen {
+                        w.hash(&key.0);
+                    }
+                }
+            }
+            w.u32(state.entrants.len() as u32);
+            for (key, e) in &state.entrants {
+                w.hash(&key.0);
+                w.hash(&e.commit.rounds);
+                w.hash(&e.commit.cards);
+                w.i64(e.entered_at);
+                w.u64(e.order);
+                w.u32(e.waited);
+                w.bool(e.bound);
+                w.bool(e.bot);
+            }
+        }
+        w.u32(self.ratings.len() as u32);
+        for (key, rating) in &self.ratings {
+            w.hash(&key.0);
+            w.i64(*rating);
+        }
+        w.u32(self.tables.len() as u32);
+        for table in self.tables.values() {
+            write_table(&mut w, table);
+        }
+        w.0
+    }
+
+    /// The table layer from [`Tables::encode`]'s bytes, under the chain's rules. None if the
+    /// bytes are not such a state, or name a game this binary does not have.
+    pub fn decode(rules: Rules, bytes: &[u8]) -> Option<Tables> {
+        let mut r = R(bytes);
+        let mut tables = Tables::new(rules);
+        tables.clock = r.i64()?;
+        tables.last_time_ms = r.u64()?;
+        tables.stats = Stats {
+            settled: r.u64()?,
+            faulted: r.u64()?,
+            opened: r.u64()?,
+            missed: r.u64()?,
+            seated: r.u64()?,
+            released: r.u64()?,
+        };
+        tables.next_order = r.u64()?;
+        tables.next_table = r.u64()?;
+        for _ in 0..r.count(1 + 8 + 8 + 1 + 4)? {
+            let lobby = Lobby {
+                tier: r.u8()?,
+                room: r.u64()?,
+            };
+            let last_tick = r.u64()?;
+            let pending = match r.u8()? {
+                0 => None,
+                1 => {
+                    let tick = r.u64()?;
+                    let target = SeedId {
+                        term: r.u64()?,
+                        view: r.u64()?,
+                    };
+                    let n = r.count(32)?;
+                    let frozen = (0..n)
+                        .map(|_| r.hash().map(AccountId))
+                        .collect::<Option<Vec<_>>>()?;
+                    Some(PendingTick {
+                        tick,
+                        target,
+                        frozen,
+                    })
+                }
+                _ => return None,
+            };
+            let mut state = LobbyState {
+                last_tick,
+                pending,
+                ..LobbyState::default()
+            };
+            for _ in 0..r.count(32 * 3 + 8 + 8 + 4 + 2)? {
+                let key = AccountId(r.hash()?);
+                let entrant = Entrant {
+                    commit: Commit {
+                        rounds: r.hash()?,
+                        cards: r.hash()?,
+                    },
+                    entered_at: r.i64()?,
+                    order: r.u64()?,
+                    waited: r.u32()?,
+                    bound: r.bool()?,
+                    bot: r.bool()?,
+                };
+                state.entrants.insert(key, entrant);
+            }
+            tables.lobbies.insert(lobby, state);
+        }
+        for _ in 0..r.count(40)? {
+            let key = AccountId(r.hash()?);
+            tables.ratings.insert(key, r.i64()?);
+        }
+        for _ in 0..r.count(64)? {
+            let table = read_table(&mut r, &tables.rules)?;
+            tables.tables.insert(table.id, table);
+        }
+        r.0.is_empty().then_some(tables)
+    }
+}
