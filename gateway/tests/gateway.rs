@@ -681,3 +681,100 @@ fn a_tables_state_is_taken_only_from_its_own_leaf_at_the_verified_height() {
         Ok(None)
     );
 }
+
+/// Eight agents ask for `game` at the lobby and play a whole heat of it through the gateway, one
+/// of them a light client that checks every block and its table's proven leaf. Returns the
+/// agents' reports, the light agent's first.
+fn a_heat_of(game: mine_kernel::GameId) -> Vec<mine_gateway::agent::HeatReport> {
+    let local = local(4);
+    let genesis = Arc::new(local.genesis());
+    let signers = signers(&local);
+    let mut sim = Sim::new(local.clone());
+    let hub = Hub::new(sim.chain.clone());
+    let (sender, mut inbox) = mpsc::unbounded_channel::<Msg>();
+    hub.connect(Mailbox(sender));
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    hub.serve(listener);
+    let stop = Arc::new(Mutex::new(false));
+    let driver = {
+        let (hub, stop) = (hub.clone(), stop.clone());
+        thread::spawn(move || {
+            while !*stop.lock().unwrap() {
+                thread::sleep(Duration::from_millis(40));
+                let mut txs = Vec::new();
+                while let Ok(Msg::Tx { bytes, .. }) = inbox.try_recv() {
+                    txs.extend(Tx::decode(&bytes));
+                }
+                let outcome: Outcome = sim.block(200, txs);
+                let block = sim.last.clone().unwrap();
+                hub.publish(Published {
+                    digest: block.digest(),
+                    certificate: Some(certify(&signers, 3, &block)),
+                    block: Arc::new(block),
+                    chain: Arc::new(sim.chain.clone()),
+                    outcome: Arc::new(outcome),
+                });
+            }
+            sim
+        })
+    };
+    let agents: Vec<_> = (0..8)
+        .map(|i| {
+            let (genesis, local) = (genesis.clone(), local.clone());
+            thread::spawn(move || {
+                let mut agent = Agent::new(&genesis, vec![addr], 0, local.player_key(i), i == 0);
+                agent.game = Some(game);
+                agent.play_heat(0, 0, i)
+            })
+        })
+        .collect();
+    let reports: Vec<_> = agents.into_iter().map(|a| a.join().unwrap()).collect();
+    *stop.lock().unwrap() = true;
+    let sim = driver.join().unwrap();
+    assert!(reports.iter().all(|r| r.ended == "settled"), "{reports:?}");
+    assert!(reports.iter().all(|r| r.table == reports[0].table));
+    assert_eq!(
+        reports.iter().map(|r| r.misses).sum::<u64>(),
+        0,
+        "{reports:?}"
+    );
+    assert!(reports.iter().all(|r| r.refused.is_empty()), "{reports:?}");
+    let mut seats: Vec<usize> = reports.iter().map(|r| r.seat).collect();
+    seats.sort_unstable();
+    assert_eq!(seats, (0..8).collect::<Vec<_>>());
+    let light = &reports[0];
+    assert!(light.proofs > 100 && light.proofs_bad == 0, "{light:?}");
+    assert_eq!(light.certificates_bad, 0);
+    println!(
+        "game {} through the gateway: {} ms on the table's clock, {} proofs",
+        game.0, light.clock_ms, light.proofs
+    );
+    assert_eq!(sim.chain.tables.stats.settled, 1);
+    assert!(sim.chain.kernel.tables.is_empty() && sim.chain.kernel.holds.is_empty());
+    reports
+}
+
+#[test]
+fn agents_play_a_heat_of_craps_through_the_gateway() {
+    let reports = a_heat_of(mine_table::games::CRAPS);
+    // A buy-in, eight openings and a chip a roll.
+    assert!(reports.iter().all(|r| r.txs >= 17), "{reports:?}");
+}
+
+/// Dragon Tiger's picks are sealed and the agent does not seal (docs/build/GAMES.md, section 6):
+/// it sends its buy-in and its openings, and the game puts a seat that picked nothing on the
+/// favourite. The heat is still played to its end and paid through the gateway.
+#[test]
+fn agents_play_a_heat_of_dragon_tiger_through_the_gateway() {
+    let reports = a_heat_of(mine_table::games::DRAGON_TIGER);
+    assert!(reports.iter().all(|r| r.txs == 9), "{reports:?}");
+}
+
+/// Dream Catcher's picks are sealed too: the agents send their buy-ins and openings, and each
+/// seat stays on the lowest number. The heat is still played to its end through the gateway.
+#[test]
+fn agents_play_a_heat_of_dream_catcher_through_the_gateway() {
+    let reports = a_heat_of(mine_table::games::DREAM_CATCHER);
+    assert!(reports.iter().all(|r| r.txs == 9), "{reports:?}");
+}

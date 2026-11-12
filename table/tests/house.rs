@@ -7,7 +7,7 @@
 mod common;
 use common::*;
 use mine_kernel::{AccountId, GameId, Payee, RuleAccount, MINE};
-use mine_table::games::{HIGHLOW, ROULETTE};
+use mine_table::games::{CRAPS, DRAGON_TIGER, DREAM_CATCHER, HIGHLOW, ROULETTE};
 use mine_table::Event;
 
 fn with_house(users: u32) -> Sim {
@@ -182,4 +182,152 @@ fn a_newcomers_waiting_table_still_starts_at_once_with_seven_house_seats() {
     sim.block(200, vec![send]);
     let events = sim.run(400);
     assert_eq!(tables(&sim, &events), [(ROULETTE, 1, 7)]);
+}
+
+/// The house seats' chips in a heat's events, as (seat, spot), in order.
+fn house_chips(events: &[Event], house: &[bool]) -> Vec<(usize, String)> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Heat { what, .. }
+                if what.get("t").and_then(|t| t.as_str()) == Some("action") =>
+            {
+                let seat = what.get("seat").and_then(|s| s.as_int())? as usize;
+                let spot = what.get("action")?.get("type")?.as_str()?.to_string();
+                house[seat].then_some((seat, spot))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_lowest_tier_craps_table_keeps_three_house_seats() {
+    let mut sim = with_house(8);
+    // Four people are one short of the five free seats; the fifth fills them, and the chain
+    // buys in Social Craps's minimum of three (GDD section 7).
+    let sends = (0..4).map(|i| sim.enter_game(user(i), 0, CRAPS)).collect();
+    sim.block(200, sends);
+    let events = sim.run(1_000);
+    assert!(tables(&sim, &events).is_empty());
+    assert_eq!(house_held(&sim), 0);
+    sim.block(200, vec![sim.enter_game(user(4), 0, CRAPS)]);
+    let events = sim.run(600);
+    assert_eq!(tables(&sim, &events), [(CRAPS, 5, 3)]);
+}
+
+#[test]
+fn a_lone_newcomers_craps_table_is_seated_at_once_and_plays_to_settlement_with_house_seats() {
+    let mut sim = with_house(1);
+    let newcomer = id(5_000);
+    let grant = mine_kernel::TxBody::FaucetGrant {
+        to: newcomer,
+        daily: false,
+    };
+    sim.block(200, vec![Send::Kernel(faucet_operator(), grant)]);
+    let pool = sim.kernel.rule_balance(RuleAccount::Bots);
+    sim.block(200, vec![sim.enter_game(newcomer, 0, CRAPS)]);
+    let events = sim.run(400);
+    assert_eq!(tables(&sim, &events), [(CRAPS, 1, 7)]);
+    let table = seated(&events)[0].0;
+    let house: Vec<bool> = sim
+        .tables
+        .table(table)
+        .unwrap()
+        .seats
+        .iter()
+        .map(|s| s.house)
+        .collect();
+    let all = sim.play_out(
+        table,
+        |_, seat| (!house[seat]).then_some(("n7", 1)),
+        |_, seat| !house[seat],
+    );
+    let (scores, _, split) = settled(&all, table).expect("the heat settled");
+    // Every house seat put its one chip down at every one of the eight rolls, at the close.
+    let chips = house_chips(&all, &house);
+    assert_eq!(chips.len(), 7 * 8, "{chips:?}");
+    assert_eq!(sim.tables.stats.missed, 0);
+    assert!(scores.iter().any(|&s| s > 0));
+    // The bot pool paid seven buy-ins and was paid what its seats won, through the kernel.
+    let won: u128 = split
+        .iter()
+        .zip(&house)
+        .filter(|(_, h)| **h)
+        .map(|(p, _)| *p)
+        .sum();
+    assert_eq!(
+        sim.kernel.rule_balance(RuleAccount::Bots),
+        pool - 7 * MINE + won
+    );
+    assert!(sim.kernel.holds.is_empty() && sim.kernel.tables.is_empty());
+}
+
+#[test]
+fn dragon_tiger_keeps_no_house_seat_by_section_7_and_seats_eight_people() {
+    let mut sim = with_house(8);
+    let sends = (0..8)
+        .map(|i| sim.enter_game(user(i), 0, DRAGON_TIGER))
+        .collect();
+    sim.block(200, sends);
+    let events = sim.run(600);
+    assert_eq!(tables(&sim, &events), [(DRAGON_TIGER, 8, 0)]);
+    assert_eq!(house_held(&sim), 0);
+}
+
+#[test]
+fn a_lowest_tier_dream_catcher_table_keeps_four_house_seats() {
+    let mut sim = with_house(8);
+    let sends = (0..3)
+        .map(|i| sim.enter_game(user(i), 0, DREAM_CATCHER))
+        .collect();
+    sim.block(200, sends);
+    let events = sim.run(1_000);
+    assert!(tables(&sim, &events).is_empty());
+    sim.block(200, vec![sim.enter_game(user(3), 0, DREAM_CATCHER)]);
+    let events = sim.run(600);
+    assert_eq!(tables(&sim, &events), [(DREAM_CATCHER, 4, 4)]);
+}
+
+#[test]
+fn a_lone_newcomers_dream_catcher_table_is_seated_at_once_and_plays_to_settlement() {
+    let mut sim = with_house(1);
+    let newcomer = id(5_000);
+    let grant = mine_kernel::TxBody::FaucetGrant {
+        to: newcomer,
+        daily: false,
+    };
+    sim.block(200, vec![Send::Kernel(faucet_operator(), grant)]);
+    let pool = sim.kernel.rule_balance(RuleAccount::Bots);
+    sim.block(200, vec![sim.enter_game(newcomer, 0, DREAM_CATCHER)]);
+    let events = sim.run(400);
+    assert_eq!(tables(&sim, &events), [(DREAM_CATCHER, 1, 7)]);
+    let table = seated(&events)[0].0;
+    let house: Vec<bool> = sim
+        .tables
+        .table(table)
+        .unwrap()
+        .seats
+        .iter()
+        .map(|s| s.house)
+        .collect();
+    // The newcomer picks nothing (its picks would be sealed) and stays on the lowest number.
+    let all = sim.play_out(table, |_, _| None, |_, seat| !house[seat]);
+    let (_, _, split) = settled(&all, table).expect("the heat settled");
+    // Every house seat picked at every one of the eight spins, when the picks were opened.
+    let picks = house_chips(&all, &house);
+    assert_eq!(picks.len(), 7 * 8, "{picks:?}");
+    assert!(picks.iter().all(|(_, p)| p.starts_with("pick-")));
+    assert_eq!(sim.tables.stats.missed, 0);
+    let won: u128 = split
+        .iter()
+        .zip(&house)
+        .filter(|(_, h)| **h)
+        .map(|(p, _)| *p)
+        .sum();
+    assert_eq!(
+        sim.kernel.rule_balance(RuleAccount::Bots),
+        pool - 7 * MINE + won
+    );
+    assert!(sim.kernel.holds.is_empty() && sim.kernel.tables.is_empty());
 }

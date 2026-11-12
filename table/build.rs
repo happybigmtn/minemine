@@ -44,4 +44,16 @@ fn main() {
         "cargo:rustc-env=MINE_HIGHLOW_SOURCE_HASH={}",
         hash_dir(&chain.join("highlow/src"))
     );
+    println!(
+        "cargo:rustc-env=MINE_CRAPS_SOURCE_HASH={}",
+        hash_dir(&chain.join("craps/src"))
+    );
+    println!(
+        "cargo:rustc-env=MINE_DRAGON_TIGER_SOURCE_HASH={}",
+        hash_dir(&chain.join("dragon-tiger/src"))
+    );
+    println!(
+        "cargo:rustc-env=MINE_DREAM_CATCHER_SOURCE_HASH={}",
+        hash_dir(&chain.join("dream-catcher/src"))
+    );
 }

@@ -15,6 +15,11 @@ import { SPOTS } from '../../../app/games/roulette/src/board.ts';
 import { roulette } from '../../../app/games/roulette/src/game.ts';
 import { HOUSE_MIX, HOUSE_TIMING, PRESETS } from '../../../app/games/roulette/src/strategies.ts';
 import { highlow } from '../../../app/platform/shell/src/games/highlow/game.ts';
+import { craps } from '../../../app/games/craps/src/game.ts';
+import { HOUSE_TIMING as CRAPS_HOUSE_TIMING } from '../../../app/games/craps/src/strategies.ts';
+import { dragonTiger } from '../../../app/games/dragon-tiger/src/game.ts';
+import { HOUSE_TIMING as DT_HOUSE_TIMING } from '../../../app/games/dragon-tiger/src/strategy.ts';
+import { dreamCatcher } from '../../../app/games/dream-catcher/src/game.ts';
 
 import { pathToFileURL } from 'node:url';
 
@@ -28,14 +33,30 @@ const BOT_HEATS = Number(process.env.BOT_HEATS ?? 300);
 /** Heats of High or Low, the app's Play Now game, after the High Card heats. */
 const HIGHLOW_HEATS = Number(process.env.HIGHLOW_HEATS ?? 240);
 const HL_FROM = HEATS + HIGH_CARD_HEATS;
-const FULL = new Set([0, 1, 2, 3, HEATS, HEATS + 1, HL_FROM, HL_FROM + 1]);
+/** Heats of Social Craps, after the High or Low heats. */
+const CRAPS_HEATS = Number(process.env.CRAPS_HEATS ?? 240);
+const CR_FROM = HL_FROM + HIGHLOW_HEATS;
+/** Heats of Dragon Tiger, after the Craps heats. */
+const DT_HEATS = Number(process.env.DT_HEATS ?? 240);
+const DT_FROM = CR_FROM + CRAPS_HEATS;
+/** Heats of Dream Catcher, after the Dragon Tiger heats. */
+const DC_HEATS = Number(process.env.DC_HEATS ?? 240);
+const DC_FROM = DT_FROM + DT_HEATS;
+const END = DC_FROM + DC_HEATS;
+const FULL = new Set([0, 1, 2, 3, HEATS, HEATS + 1, HL_FROM, HL_FROM + 1, CR_FROM, CR_FROM + 1, DT_FROM, DT_FROM + 1, DC_FROM, DC_FROM + 1]);
 const RAKE_BPS = 200n;
 const UNIT = 10n ** 18n;
 
-/** Canonical JSON that leaves out undefined keys and refuses a number the chain could not hold. */
+/**
+ * Canonical JSON that leaves out undefined keys and refuses a number the chain could not hold. A
+ * fraction (a game's display value, never a score) is written as the chain carries it: its value
+ * in millionths, rounded half up, under `ppm` (`docs/build/GAMES.md`, "A fraction in a view or a
+ * cue").
+ */
 function canon(value: unknown): string {
   if (value === null || typeof value === 'boolean' || typeof value === 'string') return JSON.stringify(value);
   if (typeof value === 'number') {
+    if (Number.isFinite(value) && !Number.isInteger(value) && Math.abs(value) < 1e6) return canon({ ppm: Math.round(value * 1e6) });
     if (!Number.isSafeInteger(value)) throw new Error(`not a whole number: ${value}`);
     return JSON.stringify(value === 0 ? 0 : value);
   }
@@ -46,6 +67,10 @@ function canon(value: unknown): string {
   }
   throw new Error(`cannot hold a ${typeof value}`);
 }
+
+/** A JSON.stringify replacer that writes a fraction as `canon` does, for the vectors written out in full. */
+const fractions = (_: string, v: unknown): unknown =>
+  typeof v === 'number' && Number.isFinite(v) && !Number.isInteger(v) && Math.abs(v) < 1e6 ? { ppm: Math.round(v * 1e6) } : v;
 
 const utf8 = new TextEncoder();
 const hash = (text: string): Uint8Array => keccak_256(utf8.encode(text));
@@ -123,7 +148,78 @@ function highLowSpec(index: number): Spec {
   };
 }
 
+function crapsSpec(index: number): Spec {
+  const rng = seededRng(Math.imul(index + 1, 0x9e3779b1));
+  const seats = FULL.has(index) ? 3 : index < CR_FROM + 40 ? 8 : 2 + rng.int(7);
+  // The shipped rules, short phases, every board, more chips, no carry, no bonus, set antes, and
+  // throw times whose 70% the TypeScript rounds as a float (45, 335: see chain/craps/src/jsnum.rs).
+  const options = [
+    {}, {}, {}, { rolls: 3, betMs: 2000, throwMs: 45, payMs: 500 }, { board: 'hilo', chips: 3 }, { board: 'nine', chips: 2, solo: 1 },
+    { carry: false, rolls: 4 }, { rolls: 3, antes: [100, 1, 10000], throwMs: 335 }, { board: 'wide', throwMs: 0, payMs: 0 },
+    { board: 'pairs', solo: 5, rolls: 2 }, { rolls: 1 }, { board: 'five', chips: 2, throwMs: 165 }, { board: 'place', carry: false },
+  ][FULL.has(index) ? 3 : rng.int(13)]!;
+  const kind = index % 3;
+  const presets = craps.presets!.filter((d) => d.preset !== 'pair' || kind === 2);
+  const field = kind === 0 ? [...craps.presets!] : Array.from({ length: seats }, () => pickOf(presets, rng));
+  return {
+    index, game: craps, quick: false, seed: (Math.imul(index, 0x85ebca6b) + 17) | 0, seats, joined: seats,
+    field, timing: kind === 0 || rng.int(3) === 0 ? CRAPS_HOUSE_TIMING : undefined, options, payoutBps: null,
+    buyIn: index % 5 === 4 ? '1000000000000000000' : '0',
+    inject: index % 3 === 2 ? 0.08 : 0,
+    away: index % 4 === 2,
+    delaySeeds: index % 6 === 1,
+  };
+}
+
+function dragonTigerSpec(index: number): Spec {
+  const rng = seededRng(Math.imul(index + 1, 0x9e3779b1));
+  const seats = FULL.has(index) ? 3 : index < DT_FROM + 40 ? 8 : 2 + rng.int(7);
+  // The shipped rules, short and odd phase lengths, long shots paid more, a short shoe of many
+  // rounds (deep into it, with ties), no deal again on a tie, other weights and chips.
+  const options = [
+    {}, {}, {}, { rounds: 3, pickMs: 2000, openMs: 500, tigerMs: 700, againMs: 300, payoutMs: 500 },
+    { longShotTimes: 3, burnEdge: 0 }, { decks: 2, rounds: 24, burnEdge: 0 }, { tieAgain: 0, burnEdge: 0, decks: 2 },
+    { rounds: 3, weights: [1, 3, 2] }, { rounds: 3, weights: [2, 4, 6], chips: 1000 }, { openMs: 0, tigerMs: 0, againMs: 0, payoutMs: 0 },
+    { rounds: 1 }, { openMs: 1337, againMs: 777, tigerMs: 1001, payoutMs: 999, longShotRanks: 5, longShotTimes: 5 },
+  ][FULL.has(index) ? 3 : rng.int(12)]!;
+  const kind = index % 3;
+  const field = kind === 0 ? [...dragonTiger.presets!] : Array.from({ length: seats }, () => pickOf(dragonTiger.presets!, rng));
+  return {
+    index, game: dragonTiger, quick: false, seed: (Math.imul(index, 0x85ebca6b) + 17) | 0, seats, joined: seats,
+    field, timing: kind === 0 || rng.int(3) === 0 ? DT_HOUSE_TIMING : undefined, options, payoutBps: null,
+    buyIn: index % 5 === 4 ? '1000000000000000000' : '0',
+    inject: index % 3 === 2 ? 0.1 : 0,
+    away: index % 4 === 2,
+    delaySeeds: index % 6 === 1,
+  };
+}
+
+function dreamCatcherSpec(index: number): Spec {
+  const rng = seededRng(Math.imul(index + 1, 0x9e3779b1));
+  const seats = FULL.has(index) ? 3 : index < DC_FROM + 40 ? 8 : 2 + rng.int(7);
+  // The shipped wheel, short phases, the `alone` contest, other faces and wheels (whose ring the
+  // TypeScript lays out in doubles), no multipliers and no carry, long chains, none, other counts.
+  const options = [
+    {}, {}, {}, { rounds: 3, pickMs: 2000, spinMs: 900, respinMs: 500, payMs: 500 }, { contest: 'alone', alone: 250 },
+    { faces: [1, 3, 7], panes: [5, 3, 1] }, { multis: [], carry: false }, { multis: [2, 5, 10, 7], maxChain: 4 }, { maxChain: 0 },
+    { rounds: 5 }, { spinMs: 0, respinMs: 0, payMs: 0 }, { faces: [2, 4, 6, 8, 10, 12], panes: [13, 11, 7, 5, 3, 1], multis: [3, 3, 9] }, { rounds: 1 },
+  ][FULL.has(index) ? 3 : rng.int(13)]!;
+  const kind = index % 3;
+  const field = kind === 0 ? [...dreamCatcher.presets!] : Array.from({ length: seats }, () => pickOf(dreamCatcher.presets!, rng));
+  return {
+    index, game: dreamCatcher, quick: false, seed: (Math.imul(index, 0x85ebca6b) + 17) | 0, seats, joined: seats,
+    field, timing: undefined, options, payoutBps: null,
+    buyIn: index % 5 === 4 ? '1000000000000000000' : '0',
+    inject: index % 3 === 2 ? 0.1 : 0,
+    away: index % 4 === 2,
+    delaySeeds: index % 6 === 1,
+  };
+}
+
 function specFor(index: number): Spec {
+  if (index >= DC_FROM) return dreamCatcherSpec(index);
+  if (index >= DT_FROM) return dragonTigerSpec(index);
+  if (index >= CR_FROM) return crapsSpec(index);
   if (index >= HL_FROM) return highLowSpec(index);
   if (index >= HEATS) return highCardSpec(index);
   const rng = seededRng(Math.imul(index + 1, 0x9e3779b1));
@@ -190,6 +286,40 @@ function injected(heat: Heat<any, any>, rng: Rng, seats: number): { seat: number
       default: return { seat, action: { type: 'high' } };
     }
   }
+  if (heat.game.id === 'dream-catcher') {
+    const seat = rng.int(seats);
+    switch (rng.int(8)) {
+      case 0: return { seat, action: { type: 'pick-7' } };
+      case 1: return { seat: 99, action: { type: 'pick-1' } };
+      case 2: return { seat, action: { type: 'pick-2', extra: 1 } };
+      case 3: return { seat, action: { type: 'spin' } };
+      case 4: return { seat, action: { type: 'pick-40' } };
+      default: return { seat, action: { type: 'pick-1' } };
+    }
+  }
+  if (heat.game.id === 'dragon-tiger') {
+    const seat = rng.int(seats);
+    switch (rng.int(8)) {
+      case 0: return { seat, action: { type: 'tie' } };
+      case 1: return { seat: 99, action: { type: 'dragon' } };
+      case 2: return { seat, action: { type: 'tiger', extra: 1 } };
+      case 3: return { seat, action: { type: 'pick' } };
+      case 4: return { seat, action: { type: 'dragon' } };
+      default: return { seat, action: { type: 'tiger' } };
+    }
+  }
+  if (heat.game.id === 'craps') {
+    const seat = rng.int(seats);
+    const spot = `n${2 + rng.int(11)}`;
+    switch (rng.int(9)) {
+      case 0: return { seat, action: { type: 'nowhere' } };
+      case 1: return { seat, action: { type: 'bet', target: spot } };
+      case 2: return { seat: 99, action: { type: spot } };
+      case 3: return { seat, action: { type: spot, extra: true } };
+      case 4: return { seat, action: { type: spot, amount: 5 } };
+      default: return { seat, action: { type: spot } };
+    }
+  }
   const spot = pickOf(SPOTS, rng).id;
   const seat = rng.int(seats);
   switch (rng.int(12)) {
@@ -214,7 +344,7 @@ function playRecorded(spec: Spec) {
     ...(spec.scheme ? { scheme: spec.scheme } : {}),
   };
   const heat = new Heat(spec.game, { id, config, seeds });
-  const anyAction: Action = spec.game.id === 'roulette' ? { type: 'day' } : spec.game.id === 'highlow' ? { type: 'high' } : { type: 'pick', n: 1 };
+  const anyAction: Action = spec.game.id === 'roulette' ? { type: 'day' } : spec.game.id === 'highlow' ? { type: 'high' } : spec.game.id === 'craps' ? { type: 'n7' } : spec.game.id === 'dragon-tiger' ? { type: 'dragon' } : spec.game.id === 'dream-catcher' ? { type: 'pick-1' } : { type: 'pick', n: 1 };
   const bots = new Bots(heat, spec.timing);
   const rng = seededRng(spec.seed ^ 0x1234567);
   const inputs: unknown[][] = [];
@@ -471,13 +601,15 @@ function botVectors() {
 }
 
 mkdirSync(OUT, { recursive: true });
+/** `FROM=<index>` writes only the heats from that index on, to iterate on one game's port; the full run writes everything. */
+const FROM = Number(process.env.FROM ?? 0);
 const lines: string[] = [];
 const totals = { heats: 0, inputs: 0, events: 0, refusals: 0, views: 0 };
 let sample = '';
-for (let index = 0; index < HL_FROM + HIGHLOW_HEATS; index++) {
+for (let index = FROM; index < END; index++) {
   const { vector, counts, log } = playRecorded(specFor(index));
   if (index === 0) sample = log;
-  lines.push(JSON.stringify(vector));
+  lines.push(JSON.stringify(vector, fractions));
   totals.heats++;
   totals.inputs += counts.inputs;
   totals.events += counts.events;
@@ -485,7 +617,9 @@ for (let index = 0; index < HL_FROM + HIGHLOW_HEATS; index++) {
   totals.views += counts.views;
 }
 writeFileSync(new URL('heats.jsonl', OUT), `${lines.join('\n')}\n`);
-writeFileSync(new URL('direct.json', OUT), `${JSON.stringify(directVectors(sample))}\n`);
-writeFileSync(new URL('bots.json', OUT), `${JSON.stringify(botVectors())}\n`);
+if (FROM === 0) {
+  writeFileSync(new URL('direct.json', OUT), `${JSON.stringify(directVectors(sample))}\n`);
+  writeFileSync(new URL('bots.json', OUT), `${JSON.stringify(botVectors())}\n`);
+}
 writeFileSync(new URL('counts.json', OUT), `${JSON.stringify({ ...totals, botHeats: BOT_HEATS }, null, 1)}\n`);
 console.log(JSON.stringify(totals));
