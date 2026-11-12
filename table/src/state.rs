@@ -86,12 +86,16 @@ impl PlayCall {
 pub enum Stage {
     /// The engine is running a phase.
     Play,
-    /// Betting closed at the table's time `until - window`. Seats send their links until `until`.
+    /// Betting closed at the table's time `until - window`, in the block at height `closed`.
+    /// Seats send their links until the first block that is both at or past `until` on the
+    /// table's clock and at least the rules' `window_blocks` blocks after `closed`.
     Opening {
         /// The round.
         round: u32,
-        /// When the window ends, on the table's clock.
+        /// When the window ends on the table's clock, at the earliest.
         until: i64,
+        /// The height of the close block: the block in which betting closed.
+        closed: u64,
     },
     /// The window is over. The round waits for the seed of the view after the opening block's.
     Seed {
@@ -190,10 +194,15 @@ impl Clone for Table {
 fn stage_json(stage: &Stage) -> Json {
     match stage {
         Stage::Play => Json::obj([("t", Json::from("play"))]),
-        Stage::Opening { round, until } => Json::obj([
+        Stage::Opening {
+            round,
+            until,
+            closed,
+        } => Json::obj([
             ("t", Json::from("opening")),
             ("round", Json::from(*round)),
             ("until", Json::Int(*until)),
+            ("closed", Json::from(closed.to_string())),
         ]),
         Stage::Seed {
             round,
@@ -406,6 +415,8 @@ pub struct Tables {
     pub stats: Stats,
     next_order: u64,
     next_table: u64,
+    /// The height of the block being run: a betting close is stamped with it.
+    height: u64,
     emitted: Vec<(usize, Emitted)>,
     dirty: BTreeSet<Vec<u8>>,
 }
@@ -449,6 +460,7 @@ impl Tables {
             stats: Stats::default(),
             next_order: 0,
             next_table: 0,
+            height: 0,
             emitted: Vec::new(),
             dirty,
         }
@@ -592,6 +604,7 @@ impl Tables {
         out: &mut Vec<Event>,
     ) {
         self.emitted.clear();
+        self.height = ctx.height;
         self.dirty.insert(GLOBALS.to_vec());
         let step = if self.last_time_ms == 0 {
             0
@@ -770,6 +783,7 @@ impl Tables {
     ) {
         self.touch_table(id);
         let window = self.rules.window_ms;
+        let height = self.height;
         let unit = self.rules.unit.max(1);
         let rake = {
             let p = &kernel.params;
@@ -800,6 +814,7 @@ impl Tables {
                     table.stage = Stage::Opening {
                         round,
                         until: at + window,
+                        closed: height,
                     };
                 }
                 HeatEvent::Over { result, .. } => {
@@ -1274,10 +1289,19 @@ impl Tables {
         let ids: Vec<u64> = self.tables.keys().copied().collect();
         for id in ids {
             let table = self.tables.get_mut(&id).expect("the table exists");
-            let Stage::Opening { round, until } = table.stage else {
+            let Stage::Opening {
+                round,
+                until,
+                closed,
+            } = table.stage
+            else {
                 continue;
             };
-            if clock < until {
+            // The window is over at the first block that is past it on the table's clock and is
+            // also far enough after the close block. The clock alone would let a view nobody led
+            // eat the window: the next block comes a leader's timeout later, already past
+            // `until`, and no seat had a block to open in.
+            if clock < until || ctx.height < closed + self.rules.window_blocks {
                 continue;
             }
             for seat in 0..table.seats.len() {

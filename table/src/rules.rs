@@ -27,6 +27,11 @@ pub struct Rules {
     pub seating: SeatingRules,
     /// The opening window: how long after betting closes a seat may send its link. 0.75 s [H].
     pub window_ms: i64,
+    /// The fewest blocks after the close block the window stays open for, however far the
+    /// table's clock has moved: three, the blocks 0.75 s spans at the chain's 0.2 s a block. A
+    /// view nobody led moves the clock and makes no block, so without this it can use the
+    /// window up before any seat had a block to open in.
+    pub window_blocks: u64,
     /// Ticks a buy-in waits through before it is released: three.
     pub release_after: u32,
     /// Seats at a table of the lowest tier: eight.
@@ -74,6 +79,7 @@ impl Rules {
                 band_from: 12,
             },
             window_ms: 750,
+            window_blocks: 3,
             release_after: 3,
             lowest_seats: 8,
             lowest_wait_ms: 60_000,
@@ -101,6 +107,7 @@ impl Rules {
             ("maxSeats", Json::from(self.seating.max_seats)),
             ("bandFrom", Json::from(self.seating.band_from)),
             ("windowMs", Json::Int(self.window_ms)),
+            ("windowBlocks", Json::Int(self.window_blocks as i64)),
             ("releaseAfterTicks", Json::from(self.release_after)),
             ("lowestSeats", Json::from(self.lowest_seats)),
             ("lowestWaitMs", Json::Int(self.lowest_wait_ms)),
