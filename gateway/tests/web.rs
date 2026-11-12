@@ -34,6 +34,7 @@ fn local() -> Local {
         validators: 4,
         players: 24,
         base_port: 0,
+        hosts: Vec::new(),
         start_ms: 1_800_000_000_000,
         tick_ms: 60_000,
         delay_steps: 300,
