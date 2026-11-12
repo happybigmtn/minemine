@@ -1,7 +1,7 @@
 //! The session as a page calls it: every argument is text or a small number, every answer is
 //! JSON as text. `wasm.rs` exports exactly this, so the native tests of this file are tests of
 //! what the browser runs.
-use crate::session::{Error, Sealing, Session, Signed, Taken};
+use crate::session::{Error, Sealing, Session, Signed, Signer, Taken};
 use mine_core::{hex, parse_hex, Json};
 use mine_node::types::Key;
 
@@ -24,6 +24,19 @@ impl Page {
         let anchor = parse_hex(anchor).ok_or_else(|| Error::BadAnchor.text())?;
         let secret_key = parse_hex(secret_key).ok_or_else(|| Error::BadKey.text())?;
         Session::new(&anchor, &secret_key)
+            .map(Page)
+            .map_err(|e| e.text())
+    }
+
+    /// A session for the account `address` (hex) whose key is held outside the page: `sign` signs
+    /// a message under a namespace with it (the Android app's bridge, `docs/build/ANDROID.md`).
+    pub fn external(
+        anchor: &str,
+        address: &str,
+        sign: Box<dyn Fn(&[u8], &[u8]) -> Option<[u8; 64]>>,
+    ) -> Result<Page, String> {
+        let anchor = parse_hex(anchor).ok_or_else(|| Error::BadAnchor.text())?;
+        Session::external(&anchor, key(address)?, Signer::External(sign))
             .map(Page)
             .map_err(|e| e.text())
     }

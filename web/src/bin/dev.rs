@@ -62,6 +62,10 @@ mod native {
         /// the chain: every process of a network is given the same.
         #[arg(long)]
         window_ms: Option<i64>,
+        /// A test network's own figures for mining (`mine-validator --mining`): the same text, so
+        /// that the anchor is the network's.
+        #[arg(long)]
+        mining: Option<String>,
         #[command(subcommand)]
         command: Command,
     }
@@ -128,6 +132,10 @@ mod native {
 
     pub fn main() {
         let cli = Cli::parse();
+        if let Some(text) = &cli.mining {
+            let tuning = mine_node::local::Tuning::parse(text).expect("--mining names figures");
+            mine_node::local::tune(tuning);
+        }
         let local = Local {
             validators: cli.validators,
             players: cli.players,

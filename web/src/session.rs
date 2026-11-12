@@ -33,7 +33,7 @@ use mine_kernel::{rules::rake_of, AccountId, Asset, GameId, Lobby, TxBody};
 use mine_node::{
     exec::account_key,
     kcodec,
-    types::{dec, key_of, Block, Call, Key, Tx},
+    types::{dec, key_of, Block, Call, Key, Tx, TX_NAMESPACE},
 };
 use mine_table::{
     chain_root, entropy::MAX_LINKS, link_at, seal_and_reveal, Commit, PlayCall, MAX_SEALED,
@@ -454,9 +454,34 @@ pub enum Taken {
     Final(Vec<Checked>),
 }
 
+/// What signs for the account: its key, or something outside the session that holds the key, such
+/// as the Android app's native store (`docs/build/ANDROID.md`). Both sign the same bytes under the
+/// same namespaces, so a session signs alike whichever it has.
+pub enum Signer {
+    /// The key itself, held in the session.
+    Key(ed25519::PrivateKey),
+    /// A function that signs `message` under `namespace` with the account's key and returns the
+    /// 64-byte signature, or none if it refuses.
+    External(Box<dyn Fn(&[u8], &[u8]) -> Option<[u8; 64]>>),
+}
+
+impl Signer {
+    fn sign(&self, namespace: &[u8], message: &[u8]) -> [u8; 64] {
+        match self {
+            Signer::Key(key) => {
+                let mut out = [0u8; 64];
+                out.copy_from_slice(key.sign(namespace, message).as_ref());
+                out
+            }
+            // A refusal signs nothing: a zero signature, which every gateway turns away.
+            Signer::External(sign) => sign(namespace, message).unwrap_or([0u8; 64]),
+        }
+    }
+}
+
 /// One account's session.
 pub struct Session {
-    key: ed25519::PrivateKey,
+    key: Signer,
     address: Key,
     light: Light,
     rake: Option<Rake>,
@@ -562,10 +587,25 @@ impl Session {
             .then(|| dec::<ed25519::PrivateKey>(key))
             .flatten()
             .ok_or(Error::BadKey)?;
-        Ok(Session {
-            address: key_of(&key.public_key()),
+        Ok(Session::with_signer(
+            &anchor,
+            key_of(&key.public_key()),
+            Signer::Key(key),
+        ))
+    }
+
+    /// A session for the account `address`, whose signatures `signer` makes. The key never
+    /// enters the session.
+    pub fn external(anchor: &[u8], address: Key, signer: Signer) -> Result<Session, Error> {
+        let anchor = Anchor::decode(anchor).ok_or(Error::BadAnchor)?;
+        Ok(Session::with_signer(&anchor, address, signer))
+    }
+
+    fn with_signer(anchor: &Anchor, address: Key, key: Signer) -> Session {
+        Session {
+            address,
             key,
-            light: Light::from_anchor(&anchor),
+            light: Light::from_anchor(anchor),
             rake: None,
             tiers: Vec::new(),
             entering: None,
@@ -576,7 +616,7 @@ impl Session {
             sealing: None,
             proofs: 0,
             bad: 0,
-        })
+        }
     }
 
     /// The account: the key's public half.
@@ -647,7 +687,17 @@ impl Session {
     }
 
     fn sign(&self, nonce: u64, call: Call, kind: &'static str, number: u64) -> Signed {
-        let tx = Tx::sign(&self.light.chain_id(), &self.key, nonce, call);
+        let chain = self.light.chain_id();
+        let signature = self.key.sign(
+            TX_NAMESPACE,
+            &Tx::signed_bytes(&chain, &self.address, nonce, &call),
+        );
+        let tx = Tx {
+            signer: self.address,
+            nonce,
+            call,
+            signature: signature.to_vec(),
+        };
         Signed {
             bytes: tx.encode(),
             id: hex(tx.id().as_ref()),
@@ -661,7 +711,7 @@ impl Session {
     fn salt(&self, table: u64, phase: u64) -> Hash {
         let mut message = table.to_be_bytes().to_vec();
         message.extend_from_slice(&phase.to_be_bytes());
-        let mut input = self.key.sign(SEAL_NAMESPACE, &message).as_ref().to_vec();
+        let mut input = self.key.sign(SEAL_NAMESPACE, &message).to_vec();
         input.extend_from_slice(&self.address);
         keccak256(&input)
     }
@@ -719,7 +769,6 @@ impl Session {
         let mut input = self
             .key
             .sign(SECRET_NAMESPACE, &heat.to_be_bytes())
-            .as_ref()
             .to_vec();
         input.extend_from_slice(&self.address);
         keccak256(&input)

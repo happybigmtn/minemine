@@ -2,6 +2,15 @@
 use crate::page::Page;
 use wasm_bindgen::prelude::*;
 
+#[wasm_bindgen]
+extern "C" {
+    /// What signs for a session whose key is held outside the page: `sign(namespace, message)`,
+    /// both hex, returns the 64-byte signature as hex, or an empty string if it refuses.
+    pub type ExternalSigner;
+    #[wasm_bindgen(method)]
+    fn sign(this: &ExternalSigner, namespace: &str, message: &str) -> String;
+}
+
 /// One account's session with a chain.
 #[wasm_bindgen]
 pub struct WebSession(Page);
@@ -16,6 +25,23 @@ impl WebSession {
     #[wasm_bindgen(constructor)]
     pub fn new(anchor: &str, secret_key: &str) -> Result<WebSession, JsError> {
         Page::new(anchor, secret_key)
+            .map(WebSession)
+            .map_err(|e| JsError::new(&e))
+    }
+
+    /// A session for the account `address` (hex) whose key is held outside the page and whose
+    /// signatures `signer` makes: the key never enters the page.
+    #[wasm_bindgen(js_name = withSigner)]
+    pub fn with_signer(
+        anchor: &str,
+        address: &str,
+        signer: ExternalSigner,
+    ) -> Result<WebSession, JsError> {
+        let sign = move |namespace: &[u8], message: &[u8]| -> Option<[u8; 64]> {
+            let text = signer.sign(&mine_core::hex(namespace), &mine_core::hex(message));
+            mine_core::parse_hex(&text)?.try_into().ok()
+        };
+        Page::external(anchor, address, Box::new(sign))
             .map(WebSession)
             .map_err(|e| JsError::new(&e))
     }
