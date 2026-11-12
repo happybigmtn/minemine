@@ -20,6 +20,8 @@
 //! proven holds whatever the rounding of a ratio is; that `mul_div` computes the exact ratio is
 //! held by the kernel's tests against a second implementation, and is not proven.
 //!
+//! No harness has more than four accounts: the fixed store holds four and stops at a fifth.
+//!
 //! In each harness every amount is arbitrary. What is fixed is the shape: which accounts exist,
 //! which one item the block carries, and the block's time, which is a constant so that the clock
 //! (the epoch, the day and the day's rules) is not explored. `README.md` records what each proved
@@ -137,20 +139,23 @@ fn supply_is_conserved_by_a_transfer() {
     );
 }
 
-/// A transfer of any amount between any two of three accounts holding any amounts, or to a
-/// fourth that does not exist, or to the sender itself.
+/// A transfer of any amount between two accounts holding any amounts, in either direction, or
+/// from either to a third that does not exist, or to itself. With the faucet's operator, which
+/// the smallest chain also has, that fills the fixed store's four slots.
 #[kani::proof]
 #[kani::stub(mine_kernel::num::mul_div, crate::model::ratio)]
 #[kani::stub(mine_kernel::num::checked_mul_div, crate::model::checked_ratio)]
 #[kani::unwind(11)]
-fn supply_is_conserved_by_a_transfer_among_three_accounts() {
+fn supply_is_conserved_by_a_transfer_between_two_accounts_or_to_a_third() {
     let mut s = small();
+    let held = any_mine();
+    s.accounts.get_mut(&id(100)).unwrap().mine = held;
+    issue(&mut s, held);
     holder(&mut s, 1);
-    holder(&mut s, 2);
-    holder(&mut s, 3);
     let from: u8 = kani::any();
     let to: u8 = kani::any();
-    kani::assume(from >= 1 && from <= 3 && to >= 1 && to <= 4);
+    kani::assume(from == 1 || from == 100);
+    kani::assume(to == 1 || to == 100 || to == 3);
     let amount: u128 = kani::any();
     conserved_by(
         s,
@@ -175,9 +180,8 @@ fn supply_is_conserved_by_a_transfer_among_three_accounts() {
 fn supply_is_conserved_by_an_invite() {
     let mut s = small();
     holder(&mut s, 1);
-    holder(&mut s, 2);
     let to: u8 = kani::any();
-    kani::assume(to >= 2 && to <= 3);
+    kani::assume(to == 100 || to == 3);
     let amount: u128 = kani::any();
     conserved_by(s, 0, tx(id(1), TxBody::Invite { to: id(to), amount }));
 }
