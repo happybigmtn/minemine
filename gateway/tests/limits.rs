@@ -104,12 +104,16 @@ fn a_head_sent_a_byte_at_a_time_is_cut_off_at_one_deadline() {
             break;
         }
         thread::sleep(Duration::from_secs(1));
-        stream.set_read_timeout(Some(Duration::from_millis(1))).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_millis(1)))
+            .unwrap();
         let mut buf = [0u8; 256];
         match stream.read(&mut buf) {
             // The gateway answered or closed: the deadline held.
             Ok(_) => break,
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut => {}
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut => {}
             Err(_) => break,
         }
         assert!(

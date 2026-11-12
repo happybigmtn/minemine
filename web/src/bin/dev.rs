@@ -22,20 +22,16 @@ fn main() {
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
     use clap::{Parser, Subcommand};
+    use commonware_codec::Encode as _;
     use mine_core::{hex, parse_hex, Json};
     use mine_gateway::{
         agent::{Agent, Conn},
         light::Light,
     };
     use mine_kernel::{AccountId, TxBody};
-    use commonware_codec::Encode as _;
     use mine_node::{local::Local, types::dec};
     use mine_web::harness;
-    use std::{
-        net::SocketAddr,
-        sync::Arc,
-        thread,
-    };
+    use std::{net::SocketAddr, sync::Arc, thread};
 
     #[derive(Parser)]
     struct Cli {
@@ -141,7 +137,11 @@ mod native {
                 let anchor = Light::anchor_of(&local.genesis()).expect("the genesis builds");
                 println!("{}", hex(&anchor.encode()));
             }
-            Command::Grant { to, key_file, index } => {
+            Command::Grant {
+                to,
+                key_file,
+                index,
+            } => {
                 let key = match key_file {
                     Some(path) => {
                         let text = std::fs::read_to_string(&path).expect("the key file is read");
@@ -152,10 +152,10 @@ mod native {
                     None => local.faucet_key(),
                 };
                 let granted = Agent::new(&local.genesis(), gateways(&local), index, key, false)
-                .kernel(TxBody::FaucetGrant {
-                    to: address(&to),
-                    daily: false,
-                });
+                    .kernel(TxBody::FaucetGrant {
+                        to: address(&to),
+                        daily: false,
+                    });
                 println!("{}", if granted { "granted" } else { "refused" });
                 if !granted {
                     std::process::exit(1);
@@ -169,7 +169,8 @@ mod native {
                     .mode(0o600)
                     .open(&out)
                     .expect("the key file is new");
-                writeln!(file, "{}", hex(&local.faucet_key().encode())).expect("the key is written");
+                writeln!(file, "{}", hex(&local.faucet_key().encode()))
+                    .expect("the key is written");
                 println!("{}", out.display());
             }
             Command::House { seats, heats } => {

@@ -801,7 +801,10 @@ mod tests {
         };
         let phone: IpAddr = "203.0.113.7".parse().unwrap();
         // Through the proxy the forwarded address counts; from anyone else the header is ignored.
-        assert_eq!(doors.client(proxy, &head(Some("1.2.3.4, 203.0.113.7"))), phone);
+        assert_eq!(
+            doors.client(proxy, &head(Some("1.2.3.4, 203.0.113.7"))),
+            phone
+        );
         assert_eq!(doors.client(proxy, &head(None)), proxy);
         assert_eq!(doors.client(phone, &head(Some("9.9.9.9"))), phone);
         // Through the proxy each connection is counted once its head names the client.
@@ -819,7 +822,10 @@ mod tests {
         assert!(doors.admit(&mut fourth, phone, now));
         drop(fourth);
         let mut fifth = doors.enter(proxy, now).unwrap();
-        assert!(!doors.admit(&mut fifth, phone, now), "three opens in ten seconds");
+        assert!(
+            !doors.admit(&mut fifth, phone, now),
+            "three opens in ten seconds"
+        );
         let other: IpAddr = "198.51.100.1".parse().unwrap();
         assert!(doors.admit(&mut fifth, other, now));
         drop((first, third, fifth));
@@ -829,7 +835,10 @@ mod tests {
         let held = doors.enter(direct, now).unwrap();
         assert_eq!(held.address, Some(direct));
         let also = doors.enter(direct, now).unwrap();
-        assert!(doors.enter(direct, now).is_none(), "two from one address, with no head yet");
+        assert!(
+            doors.enter(direct, now).is_none(),
+            "two from one address, with no head yet"
+        );
         drop((held, also));
         // Every forwarded line counts, in order: the proxy's is the last.
         let two_lines = Head {
