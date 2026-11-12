@@ -153,6 +153,7 @@ fn play(v: &Json) -> Result<Counts, String> {
         "roulette" => play_game(v, Roulette),
         "highlow" => play_game(v, mine_highlow::HighLow),
         "craps" => play_game(v, mine_craps::Craps),
+        "dragon-tiger" => play_game(v, mine_dragon_tiger::DragonTiger),
         "high-card" => play_game(
             v,
             HighCard {

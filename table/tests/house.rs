@@ -7,7 +7,7 @@
 mod common;
 use common::*;
 use mine_kernel::{AccountId, GameId, Payee, RuleAccount, MINE};
-use mine_table::games::{CRAPS, HIGHLOW, ROULETTE};
+use mine_table::games::{CRAPS, DRAGON_TIGER, HIGHLOW, ROULETTE};
 use mine_table::Event;
 
 fn with_house(users: u32) -> Sim {
@@ -262,3 +262,16 @@ fn a_lone_newcomers_craps_table_is_seated_at_once_and_plays_to_settlement_with_h
     );
     assert!(sim.kernel.holds.is_empty() && sim.kernel.tables.is_empty());
 }
+
+#[test]
+fn dragon_tiger_keeps_no_house_seat_by_section_7_and_seats_eight_people() {
+    let mut sim = with_house(8);
+    let sends = (0..8)
+        .map(|i| sim.enter_game(user(i), 0, DRAGON_TIGER))
+        .collect();
+    sim.block(200, sends);
+    let events = sim.run(600);
+    assert_eq!(tables(&sim, &events), [(DRAGON_TIGER, 8, 0)]);
+    assert_eq!(house_held(&sim), 0);
+}
+

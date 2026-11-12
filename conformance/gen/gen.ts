@@ -17,6 +17,8 @@ import { HOUSE_MIX, HOUSE_TIMING, PRESETS } from '../../../app/games/roulette/sr
 import { highlow } from '../../../app/platform/shell/src/games/highlow/game.ts';
 import { craps } from '../../../app/games/craps/src/game.ts';
 import { HOUSE_TIMING as CRAPS_HOUSE_TIMING } from '../../../app/games/craps/src/strategies.ts';
+import { dragonTiger } from '../../../app/games/dragon-tiger/src/game.ts';
+import { HOUSE_TIMING as DT_HOUSE_TIMING } from '../../../app/games/dragon-tiger/src/strategy.ts';
 
 import { pathToFileURL } from 'node:url';
 
@@ -33,8 +35,11 @@ const HL_FROM = HEATS + HIGH_CARD_HEATS;
 /** Heats of Social Craps, after the High or Low heats. */
 const CRAPS_HEATS = Number(process.env.CRAPS_HEATS ?? 240);
 const CR_FROM = HL_FROM + HIGHLOW_HEATS;
-const END = CR_FROM + CRAPS_HEATS;
-const FULL = new Set([0, 1, 2, 3, HEATS, HEATS + 1, HL_FROM, HL_FROM + 1, CR_FROM, CR_FROM + 1]);
+/** Heats of Dragon Tiger, after the Craps heats. */
+const DT_HEATS = Number(process.env.DT_HEATS ?? 240);
+const DT_FROM = CR_FROM + CRAPS_HEATS;
+const END = DT_FROM + DT_HEATS;
+const FULL = new Set([0, 1, 2, 3, HEATS, HEATS + 1, HL_FROM, HL_FROM + 1, CR_FROM, CR_FROM + 1, DT_FROM, DT_FROM + 1]);
 const RAKE_BPS = 200n;
 const UNIT = 10n ** 18n;
 
@@ -162,7 +167,31 @@ function crapsSpec(index: number): Spec {
   };
 }
 
+function dragonTigerSpec(index: number): Spec {
+  const rng = seededRng(Math.imul(index + 1, 0x9e3779b1));
+  const seats = FULL.has(index) ? 3 : index < DT_FROM + 40 ? 8 : 2 + rng.int(7);
+  // The shipped rules, short and odd phase lengths, long shots paid more, a short shoe of many
+  // rounds (deep into it, with ties), no deal again on a tie, other weights and chips.
+  const options = [
+    {}, {}, {}, { rounds: 3, pickMs: 2000, openMs: 500, tigerMs: 700, againMs: 300, payoutMs: 500 },
+    { longShotTimes: 3, burnEdge: 0 }, { decks: 2, rounds: 24, burnEdge: 0 }, { tieAgain: 0, burnEdge: 0, decks: 2 },
+    { rounds: 3, weights: [1, 3, 2] }, { rounds: 3, weights: [2, 4, 6], chips: 1000 }, { openMs: 0, tigerMs: 0, againMs: 0, payoutMs: 0 },
+    { rounds: 1 }, { openMs: 1337, againMs: 777, tigerMs: 1001, payoutMs: 999, longShotRanks: 5, longShotTimes: 5 },
+  ][FULL.has(index) ? 3 : rng.int(12)]!;
+  const kind = index % 3;
+  const field = kind === 0 ? [...dragonTiger.presets!] : Array.from({ length: seats }, () => pickOf(dragonTiger.presets!, rng));
+  return {
+    index, game: dragonTiger, quick: false, seed: (Math.imul(index, 0x85ebca6b) + 17) | 0, seats, joined: seats,
+    field, timing: kind === 0 || rng.int(3) === 0 ? DT_HOUSE_TIMING : undefined, options, payoutBps: null,
+    buyIn: index % 5 === 4 ? '1000000000000000000' : '0',
+    inject: index % 3 === 2 ? 0.1 : 0,
+    away: index % 4 === 2,
+    delaySeeds: index % 6 === 1,
+  };
+}
+
 function specFor(index: number): Spec {
+  if (index >= DT_FROM) return dragonTigerSpec(index);
   if (index >= CR_FROM) return crapsSpec(index);
   if (index >= HL_FROM) return highLowSpec(index);
   if (index >= HEATS) return highCardSpec(index);
@@ -230,6 +259,17 @@ function injected(heat: Heat<any, any>, rng: Rng, seats: number): { seat: number
       default: return { seat, action: { type: 'high' } };
     }
   }
+  if (heat.game.id === 'dragon-tiger') {
+    const seat = rng.int(seats);
+    switch (rng.int(8)) {
+      case 0: return { seat, action: { type: 'tie' } };
+      case 1: return { seat: 99, action: { type: 'dragon' } };
+      case 2: return { seat, action: { type: 'tiger', extra: 1 } };
+      case 3: return { seat, action: { type: 'pick' } };
+      case 4: return { seat, action: { type: 'dragon' } };
+      default: return { seat, action: { type: 'tiger' } };
+    }
+  }
   if (heat.game.id === 'craps') {
     const seat = rng.int(seats);
     const spot = `n${2 + rng.int(11)}`;
@@ -266,7 +306,7 @@ function playRecorded(spec: Spec) {
     ...(spec.scheme ? { scheme: spec.scheme } : {}),
   };
   const heat = new Heat(spec.game, { id, config, seeds });
-  const anyAction: Action = spec.game.id === 'roulette' ? { type: 'day' } : spec.game.id === 'highlow' ? { type: 'high' } : spec.game.id === 'craps' ? { type: 'n7' } : { type: 'pick', n: 1 };
+  const anyAction: Action = spec.game.id === 'roulette' ? { type: 'day' } : spec.game.id === 'highlow' ? { type: 'high' } : spec.game.id === 'craps' ? { type: 'n7' } : spec.game.id === 'dragon-tiger' ? { type: 'dragon' } : { type: 'pick', n: 1 };
   const bots = new Bots(heat, spec.timing);
   const rng = seededRng(spec.seed ^ 0x1234567);
   const inputs: unknown[][] = [];

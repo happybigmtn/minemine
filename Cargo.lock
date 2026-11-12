@@ -1870,6 +1870,7 @@ dependencies = [
  "mine-bots",
  "mine-core",
  "mine-craps",
+ "mine-dragon-tiger",
  "mine-highlow",
  "mine-roulette",
 ]
@@ -1883,6 +1884,13 @@ dependencies = [
 
 [[package]]
 name = "mine-craps"
+version = "0.1.0"
+dependencies = [
+ "mine-core",
+]
+
+[[package]]
+name = "mine-dragon-tiger"
 version = "0.1.0"
 dependencies = [
  "mine-core",
@@ -1970,6 +1978,7 @@ version = "0.1.0"
 dependencies = [
  "mine-core",
  "mine-craps",
+ "mine-dragon-tiger",
  "mine-highlow",
  "mine-kernel",
  "mine-roulette",

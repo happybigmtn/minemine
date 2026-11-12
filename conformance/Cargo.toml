@@ -12,3 +12,4 @@ mine-roulette = { workspace = true }
 mine-bots = { workspace = true }
 mine-highlow = { workspace = true }
 mine-craps = { workspace = true }
+mine-dragon-tiger = { workspace = true }

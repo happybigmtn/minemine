@@ -5,7 +5,7 @@ mod common;
 use common::*;
 use mine_core::{keccak256, Action, Json};
 use mine_kernel::{AccountId, Payee, TxBody, MINE};
-use mine_table::games::{game, CRAPS, HIGHLOW, ROULETTE};
+use mine_table::games::{game, CRAPS, DRAGON_TIGER, HIGHLOW, ROULETTE};
 use mine_table::{seal_and_reveal, Event, PlayCall};
 
 fn summary(sim: &Sim, table: u64) -> Json {
@@ -422,6 +422,35 @@ fn a_newcomers_craps_heat_shows_every_seat_only_what_the_leaf_proves() {
     assert_eq!(chips, 8 * 8);
     let me = seats.iter().position(|k| *k == newcomer).unwrap();
     assert!(me < 8);
+}
+
+#[test]
+fn a_lone_newcomers_dragon_tiger_table_is_seated_with_house_seats_and_settles() {
+    let newcomer = id(5_000);
+    // The newcomer sends nothing: its picks are sealed, and a seat that sends none is put on the
+    // favourite by the game. `newcomer_heat` checks every view against the leaf in every block.
+    let (sim, seats, events) = newcomer_heat(Some(DRAGON_TIGER), |_, _| Vec::new());
+    assert_eq!(seats.len(), 8);
+    let bots = &sim.kernel.params.keys.bots;
+    assert_eq!(seats.iter().filter(|k| bots.contains(k)).count(), 7);
+    assert_eq!(sim.tables.stats.settled, 1);
+    // Every house seat picked every round, at the reveal, the favourite (`chalk`).
+    let picks: Vec<String> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Heat { what, .. }
+                if what.get("t").and_then(|t| t.as_str()) == Some("action") =>
+            {
+                let seat = what.get("seat").and_then(|s| s.as_int())? as usize;
+                let kind = what.get("action")?.get("type")?.as_str()?.to_string();
+                (seats[seat] != newcomer).then_some(kind)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(picks.len(), 7 * 8, "{picks:?}");
+    assert!(picks.iter().all(|k| k == "dragon" || k == "tiger"));
+    assert!(sim.kernel.tables.is_empty() && sim.kernel.holds.is_empty());
 }
 
 #[test]
