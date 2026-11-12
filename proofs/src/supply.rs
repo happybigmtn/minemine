@@ -5,8 +5,8 @@
 //! difference falling below zero. `total_mine` and `issued_mine` are the kernel's own, the ones
 //! its debug builds and property tests use.
 //!
-//! These harnesses run `mine_kernel::step_items`, which is the function `apply` runs, handed the
-//! block's items as a slice. Under `cfg(kani)` the kernel's state sits on its fixed store
+//! These harnesses run `mine_kernel::apply_in_place` itself, on a block as the node builds one.
+//! Under `cfg(kani)` the kernel's state sits on its fixed store
 //! (`mine_kernel::store::fixed`). Over the standard library's B-tree, and over a sorted vector,
 //! none finished (`docs/build/PROOF-TRIAL.md`, day 0 and section 8).
 //!
@@ -76,15 +76,21 @@ fn holder(s: &mut State, n: u8) {
 }
 
 /// Applies one block carrying one item, at `time_ms`, and checks conservation around it.
-fn conserved_by<const N: usize>(mut s: State, time_ms: u64, items: [Item; N]) {
+fn conserved_by(mut s: State, time_ms: u64, items: Vec<Item>) {
     assert!(total_mine(&s) == issued_mine(&s));
-    let _effects = step_items(&mut s, 1, time_ms, None, &items);
+    let block = BlockInputs {
+        height: 1,
+        time_ms,
+        beacon: None,
+        items,
+    };
+    let _effects = apply_in_place(&mut s, &block);
     assert!(total_mine(&s) == issued_mine(&s));
     assert!(s.height == 1);
 }
 
-fn tx(signer: AccountId, body: TxBody) -> [Item; 1] {
-    [Item::Tx(Tx {
+fn tx(signer: AccountId, body: TxBody) -> Vec<Item> {
+    vec![Item::Tx(Tx {
         signer,
         nonce: 0,
         body,
@@ -101,7 +107,7 @@ fn supply_is_conserved_by_an_empty_block() {
     let held = any_mine();
     s.accounts.get_mut(&id(100)).unwrap().mine = held;
     issue(&mut s, held);
-    conserved_by(s, 0, []);
+    conserved_by(s, 0, vec![]);
 }
 
 /// A transfer of any amount, from an account holding any amount, to an account that does not
@@ -284,7 +290,7 @@ fn supply_is_conserved_by_a_minute_landing() {
     conserved_by(
         s,
         120_000,
-        [Item::Minute(MinuteShares {
+        vec![Item::Minute(MinuteShares {
             epoch: 0,
             minute: 0,
             accounts: vec![id(1), id(2)],
@@ -336,7 +342,7 @@ fn supply_is_conserved_by_a_voided_hour() {
     conserved_by(
         s,
         3 * 3_600_000,
-        [Item::Check(HourCheck {
+        vec![Item::Check(HourCheck {
             epoch: 0,
             passed: vec![],
         })],
@@ -377,7 +383,7 @@ fn supply_is_conserved_by_a_table_paid() {
     conserved_by(
         s,
         0,
-        [Item::Table(TableInput::Settle {
+        vec![Item::Table(TableInput::Settle {
             table: TableId(0),
             split: split.to_vec(),
         })],
