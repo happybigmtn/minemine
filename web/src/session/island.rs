@@ -109,13 +109,13 @@ impl Session {
     /// Stake MINE. During incubation a stake has no term (GDD 9.6).
     pub fn stake(&mut self, amount: u128, nonce: u64) -> Signed {
         let body = TxBody::Stake { amount, months: 0 };
-        self.sign(nonce, Call::Kernel(body), "stake", nonce)
+        self.sign_owner(nonce, Call::Kernel(body), "stake", nonce)
     }
 
     /// Give notice to withdraw part of the stake.
     pub fn unstake(&mut self, amount: u128, nonce: u64) -> Signed {
         let body = TxBody::Unstake { amount };
-        self.sign(nonce, Call::Kernel(body), "unstake", nonce)
+        self.sign_owner(nonce, Call::Kernel(body), "unstake", nonce)
     }
 
     /// What a swap of `amount` would receive if it were its block's only one, by the kernel's

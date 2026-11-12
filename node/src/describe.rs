@@ -122,6 +122,9 @@ pub fn params(p: &Params) -> Json {
         ("entersAMinute", Json::from(p.enters_a_minute)),
         ("leavesInTenMinutes", Json::from(p.leaves_in_ten_minutes)),
         ("waitingPerBlock", Json::from(p.waiting_per_block)),
+        ("keysMost", Json::from(u32::from(p.keys_most))),
+        ("keyDayBlocks", Json::from(p.key_day_blocks.to_string())),
+        ("keyLifeBlocks", Json::from(p.key_life_blocks.to_string())),
     ])
 }
 
@@ -288,6 +291,9 @@ pub fn schema() -> Json {
     Json::obj([
         ("tx", Json::from("signer:32 nonce:u64 call signature:64")),
         ("signed", Json::from("ed25519 under namespace DRAUPNIR_TX over chainId:32 signer:32 nonce:u64 call")),
+        ("sessionTx", Json::from("signer:32 nonce:u64 0x20 sessionKey:32 call signature:64; signer is the account acted for, nonce the session key's own, and the signature the session key's")),
+        ("sessionSigned", Json::from("ed25519 under namespace DRAUPNIR_TX over chainId:32 signer:32 nonce:u64 0x20 sessionKey:32 call")),
+        ("scopes", Json::from("bits: 1 play (enter and leave a public lobby, act, open, a round's delay), 2 mine (claim, answer, beacon), 4 trade (swap, a waiting swap that does not stake, cancel), 8 tip (a transfer of MINE inside the daily tip allowance)")),
         ("block", Json::from("parent:32 height:u64 term:u64 view:u64 parentView:u64 timestamp:u64 leader:32 seeds:count*bytes stateRoot:32 txs:count*tx")),
         ("digest", Json::from("sha256 of the bytes")),
         (
@@ -330,6 +336,8 @@ pub fn schema() -> Json {
                     "12 setWaiting sell:u8 amount:u128 minOut:u128 thenStake:bool",
                     "13 cancelWaiting",
                     "14 instruct miningStakeBps:u16 miningSwapBps:u16 winStakeBps:u16 winSwapBps:u16 winSendBps:u16 winSendTo:opt32 embers:u8 embersThenStake:bool embersLevel:u128 stakeMonths:u8",
+                    "15 authorise by:u8 (0: the signature of the account's own key on this transaction) key:32 scope:u8 limit:u128 tips:u128 expires:u64; only the account's own key",
+                    "16 revokeKey by:u8 (0, as in authorise) key:32; only the account's own key",
                 ]
                 .into_iter()
                 .map(Json::from)
@@ -427,6 +435,14 @@ pub const NODE_REFUSALS: &[(&str, &str)] = &[
         "The dealer's log for this round is already in a block.",
     ),
     ("node/bad-handoff", "The handoff does not decode."),
+    (
+        "node/owner-only",
+        "A session key signed a call that only the signer's own key may send.",
+    ),
+    (
+        "gateway/not-a-session-key",
+        "The session key that signed is not one of the account's, has expired, or may not sign this call.",
+    ),
     (
         "gateway/quota",
         "The account or the connection has used its allowance for these ten seconds.",

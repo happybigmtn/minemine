@@ -267,6 +267,15 @@ impl Hub {
         let tx = Tx::decode(&bytes)
             .filter(|tx| tx.verify(&chain.config.chain_id))
             .ok_or("gateway/bad-transaction")?;
+        // Anybody can make a key and name any account as the one it signs for. A session key
+        // the state does not say is that account's, or that may not sign this, is dropped here
+        // as a bad signature is, before anything is counted. One the state does authorise is
+        // counted against the session key itself and never against the account: a stolen
+        // session key cannot use up the quota its account needs to revoke it.
+        if tx.session.is_some() && chain.may_sign(&tx).is_err() {
+            self.counters.throttled.fetch_add(1, Ordering::Relaxed);
+            return Err("gateway/not-a-session-key");
+        }
         let limit = chain.config.node.submits_per_ten_seconds;
         {
             let mut submits = self.submits.lock().unwrap();
@@ -274,7 +283,7 @@ impl Hub {
                 submits.retain(|_, a| now.duration_since(a.started) < QUOTA_WINDOW);
             }
             if !submits
-                .entry(tx.signer)
+                .entry(*tx.signed_by())
                 .or_insert_with(|| Allowance::new(now))
                 .take(limit, now)
             {
@@ -381,6 +390,43 @@ impl Hub {
                         Json::from(account.map_or(0, |a| a.mined + a.fresh).to_string()),
                     ),
                     ("operatorNonce", num(chain.registry.nonce_of(&key))),
+                    // The account's session keys, each with its terms, its own nonce and what
+                    // it has spent and tipped in its day (`docs/build/KEYS.md`).
+                    (
+                        "keys",
+                        Json::Arr(
+                            chain
+                                .kernel
+                                .keys
+                                .get(&AccountId(key))
+                                .map(|ring| ring.keys.as_slice())
+                                .unwrap_or(&[])
+                                .iter()
+                                .map(|k| {
+                                    let today = k.day == chain.kernel.key_day();
+                                    Json::obj([
+                                        ("key", Json::from(hex(&k.key.0))),
+                                        ("scope", num(u64::from(k.scope))),
+                                        ("limit", Json::from(k.limit.to_string())),
+                                        ("tips", Json::from(k.tips.to_string())),
+                                        ("expires", num(k.expires)),
+                                        ("nonce", num(k.nonce)),
+                                        (
+                                            "spent",
+                                            Json::from(if today { k.spent } else { 0 }.to_string()),
+                                        ),
+                                        (
+                                            "tipped",
+                                            Json::from(
+                                                if today { k.tipped } else { 0 }.to_string(),
+                                            ),
+                                        ),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    ("keyDayBlocks", num(chain.kernel.params.key_day_blocks)),
                     (
                         "table",
                         chain

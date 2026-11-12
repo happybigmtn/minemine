@@ -15,8 +15,8 @@ use mine_kernel::{
         Bank, DayBudgets, Ending, Hold, Ladder, LaneUse, Mining, Notice, Opened, Pool, Revenue,
         Seat, Session, Share, Supply, Table, Waiting,
     },
-    Account, AccountId, Asset, Change, EmberRule, GameId, Instructions, Lobby, Payee, PlaceHolder,
-    Stake, State, TableId, TableKind, MINE,
+    Account, AccountId, Asset, Authoriser, Change, EmberRule, GameId, Instructions, KeyRing, Lobby,
+    Payee, PlaceHolder, SessionKey, Stake, State, TableId, TableKind, MINE,
 };
 use mine_node::{exec::Chain, kstate::KernelBytes, local::Local};
 
@@ -47,6 +47,9 @@ const LOBBY: Lobby = Lobby { tier: 1, room: 0 };
 
 fn account(s: &mut State) -> &mut Account {
     s.accounts.get_mut(&a(1)).unwrap()
+}
+fn ring(s: &mut State) -> &mut KeyRing {
+    s.keys.get_mut(&a(1)).unwrap()
 }
 fn stake(s: &mut State) -> &mut Stake {
     s.stakes.get_mut(&a(3)).unwrap()
@@ -93,6 +96,26 @@ fn populated() -> Chain {
         },
     );
     s.born.insert((0, a(1)));
+    s.keys.insert(
+        a(1),
+        KeyRing {
+            authoriser: Authoriser::AccountKey,
+            floor: 3,
+            keys: vec![SessionKey {
+                key: a(40),
+                scope: 3,
+                limit: MINE,
+                tips: 1,
+                expires: 900,
+                nonce: 4,
+                day: 0,
+                spent: 2,
+                tipped: 1,
+                general_epoch: 0,
+                general: 1,
+            }],
+        },
+    );
     s.stakes.insert(a(3), Stake::default());
     s.shares.insert((7, a(1)), Share::default());
     s.holds.insert(
@@ -196,6 +219,9 @@ fn mutations() -> Vec<Mutation> {
         sessions => |s| {
             s.sessions.remove(&a(10));
         },
+        keys => |s| {
+            s.keys.remove(&a(1));
+        },
         stakes => |s| {
             s.stakes.remove(&a(3));
         },
@@ -289,6 +315,27 @@ fn mutations() -> Vec<Mutation> {
         lost_to_pool => |s| account(s).lost_to_pool += 1,
         won_from_pool => |s| account(s).won_from_pool += 1,
         repaid => |s| account(s).repaid += 1,
+    }));
+    // The authoriser has one kind today, so there is no other value to change it to. It is
+    // written to the leaf as a tag all the same (`kcodec::keys`).
+    all.extend(fields!(KeyRing {
+        floor => |s| ring(s).floor += 1,
+        keys => |s| {
+            ring(s).keys.pop();
+        },
+    } not leaves: authoriser));
+    all.extend(fields!(SessionKey {
+        key => |s| ring(s).keys[0].key = a(41),
+        scope => |s| ring(s).keys[0].scope ^= 4,
+        limit => |s| ring(s).keys[0].limit += 1,
+        tips => |s| ring(s).keys[0].tips += 1,
+        expires => |s| ring(s).keys[0].expires += 1,
+        nonce => |s| ring(s).keys[0].nonce += 1,
+        day => |s| ring(s).keys[0].day += 1,
+        spent => |s| ring(s).keys[0].spent += 1,
+        tipped => |s| ring(s).keys[0].tipped += 1,
+        general_epoch => |s| ring(s).keys[0].general_epoch += 1,
+        general => |s| ring(s).keys[0].general += 1,
     }));
     all.extend(fields!(Instructions {
         mining_stake_bps => |s| account(s).instructions.mining_stake_bps += 1,

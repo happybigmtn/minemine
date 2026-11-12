@@ -987,7 +987,7 @@ impl World {
                 let nonce = if call.counted() {
                     let n = used
                         .entry(signer)
-                        .or_insert_with(|| chain.next_nonce(&signer, &call));
+                        .or_insert_with(|| chain.next_nonce(&signer, None, &call));
                     *n += 1;
                     *n - 1
                 } else {

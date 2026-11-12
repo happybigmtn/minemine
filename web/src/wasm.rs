@@ -121,6 +121,56 @@ impl WebSession {
         js(self.0.transfer(to, amount, nonce as u64))
     }
 
+    /// From here on a session key signs play, mining and trades; its public half, hex.
+    #[wasm_bindgen(js_name = useSessionKey)]
+    pub fn use_session_key(&mut self, secret: &str) -> Result<String, JsError> {
+        js(self.0.use_session_key(secret))
+    }
+
+    /// The session key that signs play, hex; empty if the account's own key does.
+    #[wasm_bindgen(js_name = sessionKey)]
+    pub fn session_key(&self) -> String {
+        self.0.session_key()
+    }
+
+    /// The key of the leaf that holds this account's session keys, hex.
+    #[wasm_bindgen(js_name = keysLeaf)]
+    pub fn keys_leaf(&self) -> String {
+        self.0.keys_leaf()
+    }
+
+    /// A signed authorisation of a session key, by the account's own key.
+    pub fn authorise(
+        &self,
+        session: &str,
+        scope: u8,
+        limit: &str,
+        tips: &str,
+        expires: f64,
+        nonce: f64,
+    ) -> Result<String, JsError> {
+        js(self
+            .0
+            .authorise(session, scope, limit, tips, expires as u64, nonce as u64))
+    }
+
+    /// A signed revocation of a session key, by the account's own key.
+    #[wasm_bindgen(js_name = revokeKey)]
+    pub fn revoke_key(&self, session: &str, nonce: f64) -> Result<String, JsError> {
+        js(self.0.revoke_key(session, nonce as u64))
+    }
+
+    /// A signed tip, by the key that signs play.
+    pub fn tip(
+        &mut self,
+        to: &str,
+        amount: &str,
+        heat: &str,
+        nonce: f64,
+    ) -> Result<String, JsError> {
+        js(self.0.tip(to, amount, heat, nonce as u64))
+    }
+
     /// Follow a table.
     pub fn follow(&mut self, table: &str) -> Result<bool, JsError> {
         self.0.follow(table).map_err(|e| JsError::new(&e))

@@ -6,7 +6,7 @@ use commonware_consensus::{
     simplex::types::{Finalization, Finalize, Proposal},
     types::{Epoch, Round, View},
 };
-use commonware_cryptography::Signer as _;
+use commonware_cryptography::{ed25519, Signer as _};
 use commonware_parallel::Sequential;
 use commonware_utils::{channel::mpsc, non_empty};
 use mine_core::{hex, parse_hex, Json};
@@ -368,6 +368,30 @@ fn what_an_account_and_a_connection_may_ask_is_a_rule() {
     assert!(hub.accept(tx(&b, 0), now).is_ok());
     // And it is steady: the next window gives it again.
     assert!(hub.accept(tx(&a, 1_000), now + QUOTA_WINDOW).is_ok());
+    // A session key nobody authorised may name any account. It is turned away before anything
+    // is counted, so it cannot use up the account's allowance: `b` has all of its own left.
+    let stranger = ed25519::PrivateKey::from_seed(77_001);
+    let named = key_of(&b.public_key());
+    let forged = |n: u64| {
+        Tx::sign_for(
+            &chain_id,
+            named,
+            &stranger,
+            n,
+            Call::Kernel(TxBody::CancelWaiting),
+        )
+    };
+    for n in 0..2 * limit as u64 {
+        assert!(forged(n).verify(&chain_id));
+        assert_eq!(
+            hub.accept(forged(n).encode(), now),
+            Err("gateway/not-a-session-key")
+        );
+    }
+    for n in 1..limit as u64 {
+        assert!(hub.accept(tx(&b, n), now).is_ok());
+    }
+    assert_eq!(hub.accept(tx(&b, 999), now), Err("gateway/quota"));
     // Bytes that are not a transaction, or not signed for this chain, are refused.
     assert_eq!(
         hub.accept(vec![1, 2, 3], now),

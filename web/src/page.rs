@@ -136,6 +136,67 @@ impl Page {
         Ok(signed(self.0.transfer(key(to)?, amount, nonce)))
     }
 
+    /// From here on the session key whose 32 bytes are `secret` (hex) signs play, mining and
+    /// trades. Returns its public half, hex.
+    pub fn use_session_key(&mut self, secret: &str) -> Result<String, String> {
+        let secret = parse_hex(secret).ok_or_else(|| Error::BadKey.text())?;
+        self.0
+            .use_session_key(&secret)
+            .map(|k| hex(&k))
+            .map_err(|e| e.text())
+    }
+
+    /// The session key that signs play, hex; empty if the account's own key does.
+    pub fn session_key(&self) -> String {
+        self.0.session_key().map(|k| hex(&k)).unwrap_or_default()
+    }
+
+    /// The key of the leaf that holds this account's session keys, hex.
+    pub fn keys_leaf(&self) -> String {
+        hex(&mine_node::exec::keys_key(&self.0.address()))
+    }
+
+    /// A signed authorisation of the session key `session` (hex): `scope` as bits, `limit` and
+    /// `tips` decimals in the smallest unit a day, `expires` the last height it may sign at.
+    /// Signed by the account's own key, with the account's nonce.
+    pub fn authorise(
+        &self,
+        session: &str,
+        scope: u8,
+        limit: &str,
+        tips: &str,
+        expires: u64,
+        nonce: u64,
+    ) -> Result<String, String> {
+        let grant = mine_kernel::KeyGrant {
+            key: mine_kernel::AccountId(key(session)?),
+            scope,
+            limit: limit.parse().map_err(|_| "not an amount".to_string())?,
+            tips: tips.parse().map_err(|_| "not an amount".to_string())?,
+            expires,
+        };
+        Ok(signed(self.0.authorise(grant, nonce)))
+    }
+
+    /// A signed revocation of the session key `session` (hex), by the account's own key.
+    pub fn revoke_key(&self, session: &str, nonce: u64) -> Result<String, String> {
+        Ok(signed(self.0.revoke_key(key(session)?, nonce)))
+    }
+
+    /// A signed tip: `to` hex, `amount` a decimal, `heat` the table's number as a decimal.
+    /// `nonce` is that of the key that signs play.
+    pub fn tip(
+        &mut self,
+        to: &str,
+        amount: &str,
+        heat: &str,
+        nonce: u64,
+    ) -> Result<String, String> {
+        let amount = amount.parse().map_err(|_| "not an amount".to_string())?;
+        let heat = heat.parse().map_err(|_| "not a heat".to_string())?;
+        Ok(signed(self.0.tip(key(to)?, amount, heat, nonce)))
+    }
+
     /// Follow a table, named by its number as a decimal. False: the session is proven seated
     /// at another table whose heat has not ended, and stays there.
     pub fn follow(&mut self, table: &str) -> Result<bool, String> {

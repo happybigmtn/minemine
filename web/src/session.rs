@@ -503,7 +503,14 @@ impl Signer {
 
 /// One account's session.
 pub struct Session {
+    /// What signs play, mining and trades: the account's key, or a session key once
+    /// [`Session::use_session_key`] has been called.
     key: Signer,
+    /// The account's key, once a session key signs in its place. It signs what only the
+    /// account's key may: a session key's authorisation and revocation, a transfer, a stake.
+    owner: Option<Signer>,
+    /// The session key's public half, if one signs.
+    session: Option<Key>,
     address: Key,
     light: Light,
     rake: Option<Rake>,
@@ -629,6 +636,8 @@ impl Session {
         Session {
             address,
             key,
+            owner: None,
+            session: None,
             light: Light::from_anchor(anchor),
             rake: None,
             tiers: Vec::new(),
@@ -713,14 +722,45 @@ impl Session {
         self.light.handoff(bytes).map_err(Error::Light)
     }
 
+    /// Sign with the key that signs play: the session key if there is one.
     fn sign(&self, nonce: u64, call: Call, kind: &'static str, number: u64) -> Signed {
+        self.sign_with(&self.key, self.session, nonce, call, kind, number)
+    }
+
+    /// Sign with the account's own key, whatever signs play.
+    pub(crate) fn sign_owner(
+        &self,
+        nonce: u64,
+        call: Call,
+        kind: &'static str,
+        number: u64,
+    ) -> Signed {
+        let owner = self.owner.as_ref().unwrap_or(&self.key);
+        let session = if self.owner.is_some() {
+            None
+        } else {
+            self.session
+        };
+        self.sign_with(owner, session, nonce, call, kind, number)
+    }
+
+    fn sign_with(
+        &self,
+        key: &Signer,
+        session: Option<Key>,
+        nonce: u64,
+        call: Call,
+        kind: &'static str,
+        number: u64,
+    ) -> Signed {
         let chain = self.light.chain_id();
-        let signature = self.key.sign(
+        let signature = key.sign(
             TX_NAMESPACE,
-            &Tx::signed_bytes(&chain, &self.address, nonce, &call),
+            &Tx::signed_bytes(&chain, &self.address, session.as_ref(), nonce, &call),
         );
         let tx = Tx {
             signer: self.address,
+            session,
             nonce,
             call,
             signature: signature.to_vec(),
@@ -732,6 +772,63 @@ impl Session {
             number,
             sealed: None,
         }
+    }
+
+    /// From here on a session key signs play, mining and trades, and the key the session was
+    /// made with signs only what the account's own key must (`docs/build/KEYS.md`). `secret`
+    /// is the session key's 32 bytes; its public half is returned. Calling it again replaces
+    /// the session key. The chain refuses what the key signs until the account authorises it.
+    pub fn use_session_key(&mut self, secret: &[u8]) -> Result<Key, Error> {
+        let key = (secret.len() == 32)
+            .then(|| dec::<ed25519::PrivateKey>(secret))
+            .flatten()
+            .ok_or(Error::BadKey)?;
+        let public = key_of(&key.public_key());
+        if public == self.address {
+            return Err(Error::BadKey);
+        }
+        let was = core::mem::replace(&mut self.key, Signer::Key(Box::new(key)));
+        if self.owner.is_none() {
+            self.owner = Some(was);
+        }
+        self.session = Some(public);
+        Ok(public)
+    }
+
+    /// The session key that signs play, if one does.
+    pub fn session_key(&self) -> Option<Key> {
+        self.session
+    }
+
+    /// Authorise a session key for this account, or give one it has new terms. Signed by the
+    /// account's own key, with the account's nonce.
+    pub fn authorise(&self, grant: mine_kernel::KeyGrant, nonce: u64) -> Signed {
+        let body = TxBody::Authorise {
+            by: mine_kernel::Authority::AccountKey,
+            grant,
+        };
+        self.sign_owner(nonce, Call::Kernel(body), "authorise", nonce)
+    }
+
+    /// Revoke a session key of this account. Signed by the account's own key.
+    pub fn revoke_key(&self, key: Key, nonce: u64) -> Signed {
+        let body = TxBody::RevokeKey {
+            by: mine_kernel::Authority::AccountKey,
+            key: AccountId(key),
+        };
+        self.sign_owner(nonce, Call::Kernel(body), "revoke", nonce)
+    }
+
+    /// A tip: MINE to another account, carrying the heat's number, signed by the key that
+    /// signs play. A session key's tips are held to its daily allowance.
+    pub fn tip(&mut self, to: Key, amount: u128, heat: u64, nonce: u64) -> Signed {
+        let body = TxBody::Transfer {
+            to: AccountId(to),
+            asset: Asset::Mine,
+            amount,
+            tag: heat,
+        };
+        self.sign(nonce, Call::Kernel(body), "tip", nonce)
     }
 
     /// The salt of this account's seals at `table` in phase `phase`.
@@ -848,7 +945,8 @@ impl Session {
         self.sign(nonce, Call::Kernel(TxBody::Leave { lobby }), "leave", nonce)
     }
 
-    /// Move MINE to another account.
+    /// Move MINE to another account. The account's own key signs: a session key sends only
+    /// tips ([`Session::tip`]).
     pub fn transfer(&mut self, to: Key, amount: u128, nonce: u64) -> Signed {
         let body = TxBody::Transfer {
             to: AccountId(to),
@@ -856,7 +954,7 @@ impl Session {
             amount,
             tag: 0,
         };
-        self.sign(nonce, Call::Kernel(body), "transfer", nonce)
+        self.sign_owner(nonce, Call::Kernel(body), "transfer", nonce)
     }
 
     /// Follow table `id`: the session then expects every block message to prove that table's
