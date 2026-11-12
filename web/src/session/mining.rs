@@ -9,26 +9,21 @@
 //! A miner reads a leaf with a gateway's one-shot `read`, which carries a proof at the gateway's
 //! head. [`Session::read_mining`] holds that proof against the root this session verified at the
 //! same height, so a minute's opening, an hour's beacon and the account's claims are proven, not
-//! a gateway's word. A read from a height the session has not yet verified is answered `later`.
+//! a gateway's word. A read from a height the session has not yet verified is answered `later`,
+//! one from well behind its newest verified block `stale`. The rule is `mine_light::mining`'s,
+//! shared with the Android miner.
 use super::{Session, Signed};
 use draupnir_mining::{entropy::vdf::Elem, minute::Proven};
 use mine_core::{hex, Hash, Json};
-use mine_gateway::light::LightError;
 use mine_node::{
     mining::{claims_key, hour_key, opened_key, Claims, Hour, Opened},
     types::Call,
 };
 
-/// What a proven read gave.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Read {
-    /// The leaf, or none, proven under the root this session verified at the read's height.
-    Proven(Option<Vec<u8>>),
-    /// The session has not yet verified the read's height: ask again after the next block.
-    Later,
-    /// The proof does not hold, or the read is of a height the session no longer keeps.
-    Bad(String),
-}
+/// What a proven read gave: the shared rule (`mine_light::mining`), the same one the Android
+/// miner applies. A proof from more than `STALE_BLOCKS` behind this session's newest verified
+/// block is `Stale`, never `Proven`.
+pub use mine_light::mining::Read;
 
 /// One account's mining leaf, as JSON for the page.
 fn hour_json(h: &Hour) -> Json {
@@ -73,7 +68,8 @@ impl Session {
         self.sign(0, call, "answer", hour)
     }
 
-    /// A leaf a gateway's `read` gave at `height`, held against the root verified there.
+    /// A leaf a gateway's `read` gave at `height`, held against the root verified there, and
+    /// refused as stale when well behind the newest block this session verified.
     pub fn read_mining(
         &mut self,
         height: u64,
@@ -81,20 +77,13 @@ impl Session {
         leaf: Option<&[u8]>,
         proof: &[u8],
     ) -> Read {
-        match self.light.read(height, key, leaf, proof) {
-            Ok(()) => {
-                self.proofs += 1;
-                Read::Proven(leaf.map(<[u8]>::to_vec))
-            }
-            Err(LightError::NoRootAt(h)) if self.light.height().is_none_or(|top| h > top) => {
-                Read::Later
-            }
-            Err(LightError::NoRootAt(h)) => Read::Bad(format!("no verified root kept at {h}")),
-            Err(e) => {
-                self.bad += 1;
-                Read::Bad(format!("{e:?}"))
-            }
+        let read = mine_light::mining::check(&self.light, height, key, leaf, proof);
+        match &read {
+            Read::Proven { .. } => self.proofs += 1,
+            Read::Bad(_) => self.bad += 1,
+            Read::Later | Read::Stale { .. } => {}
         }
+        read
     }
 }
 

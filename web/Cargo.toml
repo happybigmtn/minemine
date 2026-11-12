@@ -15,6 +15,7 @@ mine-kernel.workspace = true
 mine-table.workspace = true
 mine-node.workspace = true
 mine-gateway.workspace = true
+mine-light.workspace = true
 draupnir-mining = { path = "../mining" }
 commonware-cryptography.workspace = true
 

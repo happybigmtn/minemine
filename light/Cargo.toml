@@ -1,0 +1,16 @@
+[package]
+name = "mine-light"
+description = "The light client every device runs, in one place: blocks taken only with their finality certificates under the key reached from the anchor, reads held against a certified state root, and a miner's reads of the mining leaves with the rules for when they are fresh and when an hour is final. Used by the gateway's tests and agents, the browser's session (chain/web) and the Android miner (android/miner-core)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+mine-core.workspace = true
+mine-node.workspace = true
+mine-registry.workspace = true
+commonware-consensus.workspace = true
+commonware-cryptography.workspace = true
+commonware-parallel.workspace = true
+rand.workspace = true

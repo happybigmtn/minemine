@@ -20,6 +20,7 @@ pub mod agent;
 pub mod hub;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod island;
-pub mod light;
+/// The light client lives in `mine-light`, so that a device links it without the hub.
+pub use mine_light::light;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod ws;
