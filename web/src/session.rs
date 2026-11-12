@@ -41,6 +41,7 @@ use mine_table::{
 use std::collections::BTreeMap;
 
 pub mod island;
+pub mod mining;
 
 /// The namespace a seat's secret is derived under: the key signs the heat's number, and the
 /// signature with the address is hashed. The agent in `mine-gateway` derives its secret the same
@@ -1240,6 +1241,10 @@ impl Session {
                     stake_moved,
                     said.as_ref().map(|s| s.0),
                 ),
+                // A claim and an answer: whether they took is read from the account's claims
+                // leaf, by the miner (`mining`), not here.
+                Call::Claim { .. } => ("claim", said.as_ref().map(|s| s.0), false),
+                Call::Answer { .. } => ("answer", said.as_ref().map(|s| s.0), false),
                 _ => ("transfer", said.as_ref().map(|s| s.0), false),
             };
             out.mine.push(Verdict {

@@ -245,8 +245,8 @@ impl Parts {
         match self {
             Parts::Memory(all) => Ok(all),
             Parts::File(file, path) => {
-                file.sync_all()?;
-                drop(file);
+                // Written out and closed before it is read again.
+                sync_and_close(file)?;
                 let mut all = Vec::new();
                 File::open(&path)?.read_to_end(&mut all)?;
                 let _ = fs::remove_file(&path);
@@ -254,6 +254,12 @@ impl Parts {
             }
         }
     }
+}
+
+/// Writes a file out and closes it: it is taken by value, so it is dropped here. (On WebAssembly a
+/// `File` has no `Drop`, and an explicit `drop` of it is clippy's error.)
+fn sync_and_close(file: File) -> io::Result<()> {
+    file.sync_all()
 }
 
 struct Fetching<P> {

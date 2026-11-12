@@ -2036,6 +2036,7 @@ dependencies = [
  "commonware-cryptography",
  "commonware-parallel",
  "commonware-utils",
+ "draupnir-mining",
  "mine-bots",
  "mine-core",
  "mine-gateway",

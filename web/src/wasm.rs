@@ -3,6 +3,7 @@ use crate::page::Page;
 use wasm_bindgen::prelude::*;
 
 mod island;
+mod mining;
 
 #[wasm_bindgen]
 extern "C" {
