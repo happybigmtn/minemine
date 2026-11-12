@@ -2113,6 +2113,32 @@ impl Registry {
         standing > self.quorum().max(1)
     }
 
+    /// Removes every operator whose share has been revealed in enough ceremonies, in key order,
+    /// as far as [`Self::may_remove`] allows. One that cannot be removed yet keeps its count, and
+    /// this runs again at every ceremony, so a held removal is applied at the first ceremony
+    /// after which a quorum would still be in good standing without the operator: it is put
+    /// off, never dropped.
+    fn remove_revealed(&mut self) -> Vec<Event> {
+        let due: Vec<OperatorId> = self
+            .operators
+            .iter()
+            .filter(|(_, op)| !op.removed() && op.reveal_ceremonies >= self.rules.reveal_ceremonies)
+            .map(|(id, _)| *id)
+            .collect();
+        let mut events = Vec::new();
+        for operator in due {
+            if self.may_remove(&operator) {
+                events.push(self.remove(operator, Removal::Revealed));
+            } else {
+                events.push(Event::RemovalHeld {
+                    operator,
+                    removal: Removal::Revealed,
+                });
+            }
+        }
+        events
+    }
+
     /// Removes an operator by rule. It leaves its place at the next ceremony, loses any place it
     /// was promised, and its votes and the motions about it are dropped.
     fn remove(&mut self, operator: OperatorId, removal: Removal) -> Event {
@@ -2217,19 +2243,8 @@ impl Registry {
             }
             let op = self.operators.get_mut(player).expect("checked above");
             op.reveal_ceremonies = op.reveal_ceremonies.saturating_add(1);
-            if op.reveal_ceremonies >= self.rules.reveal_ceremonies && !op.removed() {
-                if self.may_remove(player) {
-                    events.push(self.remove(*player, Removal::Revealed));
-                } else {
-                    // The count stands; the removal waits for a ceremony after which a quorum
-                    // would still be in good standing without this operator.
-                    events.push(Event::RemovalHeld {
-                        operator: *player,
-                        removal: Removal::Revealed,
-                    });
-                }
-            }
         }
+        events.extend(self.remove_revealed());
         Ok(events)
     }
 

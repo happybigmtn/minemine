@@ -2795,4 +2795,22 @@ fn a_removal_for_revealed_shares_is_held_at_the_floor_and_not_forgotten() {
     assert_eq!(w.op(&victim).reveal_ceremonies, 2);
     assert!(w.voters().len() >= w.reg.quorum() as usize);
     assert!(!w.reg.seated().is_empty());
+
+    // The removal is put off, not dropped. The rekey the slashings asked for seats the five in
+    // good standing, the victim among them; the quorum of five is four, so the victim can now
+    // go, and it does, in that same ceremony, with nothing new revealed.
+    let events = w.ceremony();
+    assert_eq!((w.reg.seated().len(), w.reg.quorum()), (5, 4));
+    assert!(
+        events.contains(&Event::Removed {
+            operator: victim,
+            removal: Removal::Revealed
+        }),
+        "{events:?}"
+    );
+    assert_eq!(w.op(&victim).status, Status::Removed(Removal::Revealed));
+    assert_eq!(w.voters().len(), 4);
+    // It leaves its place at the next ceremony, like any operator removed by rule.
+    let plan = w.reg.plan(w.ctx).expect("a removal asks for a ceremony");
+    assert!(!plan.set.contains(&victim));
 }
