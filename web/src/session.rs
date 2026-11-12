@@ -1056,9 +1056,13 @@ impl Session {
             .filter(|(h, _)| h + 1 == height)
             .map(|(_, a)| a)
             .zip(out.account);
-        let stake_moved =
-            stake_before.zip(self.island_stake_at(height));
-        let alone = block.txs.iter().filter(|t| t.signer == self.address).count() == 1;
+        let stake_moved = stake_before.zip(self.island_stake_at(height));
+        let alone = block
+            .txs
+            .iter()
+            .filter(|t| t.signer == self.address)
+            .count()
+            == 1;
 
         // The hold of a buy-in that waits for a seat, proven.
         let hold = self.entering.and_then(|e| {

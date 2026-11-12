@@ -119,9 +119,16 @@ pub fn standing(s: &State) -> Json {
             stakers += 1;
             staked = staked.saturating_add(stake.staked);
         }
-        let all = [a.mine, a.bound, a.mined, a.fresh, stake.staked, stake.leaving]
-            .iter()
-            .fold(0u128, |sum, v| sum.saturating_add(*v));
+        let all = [
+            a.mine,
+            a.bound,
+            a.mined,
+            a.fresh,
+            stake.staked,
+            stake.leaving,
+        ]
+        .iter()
+        .fold(0u128, |sum, v| sum.saturating_add(*v));
         if all > 0 {
             mine.push(all);
         }
@@ -197,7 +204,8 @@ impl Island {
             if path.samples.len() >= SAMPLES {
                 path.samples.pop_front();
             }
-            path.samples.push_back((k.time_ms, k.height, pool.0, pool.1));
+            path.samples
+                .push_back((k.time_ms, k.height, pool.0, pool.1));
         }
         let now = (k.bank.embers, k.bank.mine, k.bank.traded_epoch);
         if let Some((embers, mine, epoch)) = path.bank {
@@ -244,7 +252,10 @@ impl Island {
             Json::obj([
                 ("timeMs", num(t.time_ms)),
                 ("height", num(t.height)),
-                ("sold", Json::from(if t.sold_embers { "ember" } else { "mine" })),
+                (
+                    "sold",
+                    Json::from(if t.sold_embers { "ember" } else { "mine" }),
+                ),
                 ("embers", Json::from(t.embers.to_string())),
                 ("mine", Json::from(t.mine.to_string())),
                 ("busy", Json::Bool(t.busy)),
@@ -271,7 +282,10 @@ mod tests {
             .iter()
             .map(|b| {
                 let b = b.as_arr().unwrap();
-                (b[0].as_str().unwrap().parse().unwrap(), b[1].as_int().unwrap())
+                (
+                    b[0].as_str().unwrap().parse().unwrap(),
+                    b[1].as_int().unwrap(),
+                )
             })
             .collect()
     }

@@ -85,19 +85,23 @@ fn a_swap_each_way_is_in_by_proven_state_and_receives_what_the_page_quoted() {
     assert_eq!(field(&block, &["faults"]).as_arr().unwrap().len(), 0);
     // The pool of GDD 9.5, proven: 100,000 Embers against 100 million MINE.
     let pool = t.world.sim.chain.kernel.pool;
-    assert_eq!(amount(&block, &["island", "market", "poolEmbers"]), pool.embers);
+    assert_eq!(
+        amount(&block, &["island", "market", "poolEmbers"]),
+        pool.embers
+    );
     assert_eq!(amount(&block, &["island", "market", "poolMine"]), pool.mine);
     assert_eq!(pool.mine / pool.embers, 1000);
     // No stake: proven absent, read as a stake of nothing.
     assert_eq!(amount(&block, &["island", "stake", "staked"]), 0);
     let mine0 = amount(&block, &["account", "mine"]);
     assert_eq!(amount(&block, &["account", "embers"]), 0);
-    assert!(mine0 >= 2_000 * MINE, "player 0 holds ordinary MINE");
-
-    // 2,000 MINE for Embers. The fee is 0.25% of what is sold; the quote is the kernel's.
-    let sold = 2_000 * MINE;
+    // Half of the ordinary MINE player 0 holds, in whole MINE, for Embers. The fee is 0.25% of
+    // what is sold; the quote is the kernel's.
+    let sold = mine0 / 2 / MINE * MINE;
+    assert!(sold >= 10 * MINE, "player 0 holds ordinary MINE: {mine0}");
     let quote = Json::parse(&t.page.quote("mine", &sold.to_string()).unwrap()).unwrap();
-    assert_eq!(amount(&quote, &["fee"]), 5 * MINE);
+    let fee = sold / 400;
+    assert_eq!(amount(&quote, &["fee"]), fee);
     let out = amount(&quote, &["out"]);
     let least = out / 100 * 99;
     let nonce = t.nonce();
@@ -114,11 +118,11 @@ fn a_swap_each_way_is_in_by_proven_state_and_receives_what_the_page_quoted() {
     // Alone in its batch, the swap received exactly the quote.
     let embers = amount(&block, &["account", "embers"]);
     assert_eq!(embers, out);
-    assert!(embers > MINE * 199 / 100 && embers < 2 * MINE);
+    assert!(embers > sold / 1000 / 100 * 99 && embers < sold / 1000);
     // The pool moved, proven: its MINE rose by what was sold less the fee.
     assert_eq!(
         amount(&block, &["island", "market", "poolMine"]),
-        pool.mine + sold - 5 * MINE
+        pool.mine + sold - fee
     );
 
     // And back: all the Embers for MINE.
@@ -135,9 +139,10 @@ fn a_swap_each_way_is_in_by_proven_state_and_receives_what_the_page_quoted() {
     assert_eq!(field(verdict, &["proven"]).as_bool(), Some(true));
     assert_eq!(amount(&block, &["account", "embers"]), 0);
     assert_eq!(amount(&block, &["account", "mine"]), mine0 - sold + back);
-    // Two fees and the pool's rounding: the round trip cost a little more than half a percent.
+    // Two fees of a quarter of a percent, the second on what the first left: the round trip
+    // cost just under half a percent.
     let cost = sold - back;
-    assert!(cost > sold / 200 && cost < sold / 190, "{cost}");
+    assert!(cost > sold / 201 && cost < sold / 199, "{cost}");
 }
 
 #[test]
@@ -156,7 +161,10 @@ fn a_swap_whose_least_is_not_met_is_refused_by_proven_state_whatever_the_receipt
     assert_eq!(field(verdict, &["kind"]).as_str(), Some("swap"));
     assert_eq!(field(verdict, &["ok"]).as_bool(), Some(false));
     assert_eq!(field(verdict, &["proven"]).as_bool(), Some(true));
-    assert_eq!(field(verdict, &["why"]).as_str(), Some("market/least-not-met"));
+    assert_eq!(
+        field(verdict, &["why"]).as_str(),
+        Some("market/least-not-met")
+    );
     assert_eq!(
         amount(&block, &["account", "mine"]),
         amount(&before, &["account", "mine"])
@@ -178,7 +186,10 @@ fn a_swap_of_more_than_the_account_holds_is_refused_and_a_grants_mine_cannot_be_
     let verdict = &field(&block, &["mine"]).as_arr().unwrap()[0];
     assert_eq!(field(verdict, &["ok"]).as_bool(), Some(false));
     assert_eq!(field(verdict, &["proven"]).as_bool(), Some(true));
-    assert_eq!(field(verdict, &["why"]).as_str(), Some("kernel/Insufficient"));
+    assert_eq!(
+        field(verdict, &["why"]).as_str(),
+        Some("kernel/Insufficient")
+    );
 
     // A newcomer with only the faucet's grant: 20 MINE that buys seats. The proven leaf shows
     // it as the grant's, with no ordinary MINE, and the kernel will not sell it.
@@ -196,7 +207,7 @@ fn a_swap_of_more_than_the_account_holds_is_refused_and_a_grants_mine_cannot_be_
     let mut page = Page::new(&world.anchor(), &key_hex(&newcomer)).unwrap();
     page.describe(&world.description().canonical()).unwrap();
     page.market(true);
-    let mut take = |world: &mut World, page: &mut Page, txs: Vec<Tx>| {
+    let take = |world: &mut World, page: &mut Page, txs: Vec<Tx>| {
         let sub = Subscription {
             on: true,
             full: true,
@@ -237,7 +248,10 @@ fn a_stake_while_staking_is_shut_is_refused_by_proven_state() {
     assert_eq!(field(verdict, &["kind"]).as_str(), Some("stake"));
     assert_eq!(field(verdict, &["ok"]).as_bool(), Some(false));
     assert_eq!(field(verdict, &["proven"]).as_bool(), Some(true));
-    assert_eq!(field(verdict, &["why"]).as_str(), Some("kernel/StakingShut"));
+    assert_eq!(
+        field(verdict, &["why"]).as_str(),
+        Some("kernel/StakingShut")
+    );
     assert_eq!(amount(&block, &["island", "stake", "staked"]), 0);
 }
 

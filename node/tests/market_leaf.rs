@@ -26,10 +26,18 @@ fn local() -> Local {
 
 fn agrees(s: &State) {
     let m = kcodec::read_market(&kcodec::globals(s)).expect("the leaf reads");
-    assert_eq!((m.height, m.time_ms, m.epoch, m.day), (s.height, s.time_ms, s.epoch, s.day));
+    assert_eq!(
+        (m.height, m.time_ms, m.epoch, m.day),
+        (s.height, s.time_ms, s.epoch, s.day)
+    );
     assert_eq!(
         (m.genesis, m.mined, m.burned, m.unchecked),
-        (s.supply.genesis, s.supply.mined, s.supply.burned, s.supply.unchecked)
+        (
+            s.supply.genesis,
+            s.supply.mined,
+            s.supply.burned,
+            s.supply.unchecked
+        )
     );
     assert_eq!(
         (m.embers, m.embers_destroyed),
@@ -71,7 +79,7 @@ fn the_market_read_from_the_globals_leaf_is_the_kernels() {
     agrees(&s);
     // A leaf cut short is not a market.
     let leaf = kcodec::globals(&s);
-    assert_eq!(kcodec::read_market(&leaf[..leaf.len() / 3]), None);
+    assert_eq!(kcodec::read_market(&leaf[..300]), None);
 }
 
 #[test]
