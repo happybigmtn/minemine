@@ -91,6 +91,14 @@ fn run(params: Params, data: &[u8], most_blocks: usize) -> Seen {
                     seen.worst = seen.worst.max(*all / (most / 1_000));
                 }
             }
+            // A key the account's own key has revoked, or that expired and was pushed out, is
+            // gone, and its tally with it: if its authoriser adds it again, that is a new grant,
+            // by the authoriser's own act, and begins its counts again.
+            taken.retain(|(account, key, _), _| {
+                next.keys
+                    .get(account)
+                    .is_some_and(|ring| ring.get(key).is_some())
+            });
             state = next;
         }
     }
@@ -116,7 +124,7 @@ proptest! {
 
     /// Through any sequence of its own transactions, among anything else the chain does, a
     /// session key takes out of its account in one of its days no more than its limit and its
-    /// tip allowance; a transaction of its that is refused takes nothing; and none of them
+    /// tip allowance, for as long as it stays authorised; a transaction of its that is refused takes nothing; and none of them
     /// moves the account's own nonce or allowance.
     #[test]
     fn a_session_key_never_takes_more_in_a_day_than_its_limit_and_its_tips(data in scripts(60_000)) {

@@ -73,8 +73,8 @@ pub enum Breach {
     /// The height did not rise by one, time went back, or a refused block changed the state.
     Clock,
     /// Session keys (`keys.rs`). An account has more than it may, one twice, itself, or a scope
-    /// that does not exist; a key has spent past its limit or tipped past its allowance in a
-    /// day; a nonce went back or began under the ring's floor; or a project key has a ring.
+    /// that does not exist; a nonce went back or began under the ring's floor; a ring was
+    /// removed or its floor fell; or a project key has a session key.
     Keys(AccountId),
 }
 
@@ -364,9 +364,16 @@ fn check_keys(s: &State) -> Result<(), Breach> {
     Ok(())
 }
 
-/// Session keys: what holds across a block. A key's nonce never goes back, a ring's floor never
-/// falls, a key that was not there begins at or over the floor the ring had, and what a
-/// block adds to a key's counts leaves them within its terms.
+/// Session keys: what holds across a block. A ring is never removed and its floor never falls; a
+/// key's nonce never goes back; and a key that was not there begins at or over the floor the
+/// ring had. Together these say that no nonce a key has used is ever its next again, whether
+/// the key stayed, was revoked and authorised again, or expired and was pushed out.
+///
+/// Nothing is stated here about what a key has spent or tipped. A block may revoke a key and
+/// authorise it again, which begins its counts again by its authoriser's own act, or give it new
+/// terms twice, and two states cannot tell those from a breach. That bound is held where it
+/// can be measured: on the account's balances, one transaction a block
+/// (`tests/properties_keys.rs`).
 fn check_keys_block(before: &State, after: &State) -> Result<(), Breach> {
     for (account, now) in after.keys.iter() {
         let bad = Err(Breach::Keys(*account));
@@ -376,33 +383,14 @@ fn check_keys_block(before: &State, after: &State) -> Result<(), Breach> {
             return bad;
         }
         for k in &now.keys {
-            match was.and_then(|ring| ring.get(&k.key)) {
-                Some(old) => {
-                    if k.nonce < old.nonce {
-                        return bad;
-                    }
-                    // What a block added to a count left it within the terms, unless the block
-                    // also changed the terms. (New terms may be under what was already spent.)
-                    let same_terms = k.limit == old.limit && k.tips == old.tips;
-                    let spent = k.spent != old.spent && k.spent > k.limit;
-                    let tipped = k.tipped != old.tipped && k.tipped > k.tips;
-                    if same_terms && (spent || tipped) {
-                        return bad;
-                    }
-                    // Within a day what is counted only rises.
-                    if k.day == old.day && (k.spent < old.spent || k.tipped < old.tipped) {
-                        return bad;
-                    }
-                }
-                None => {
-                    if k.nonce < floor || k.spent != 0 || k.tipped != 0 {
-                        return bad;
-                    }
-                }
+            let least = was
+                .and_then(|ring| ring.get(&k.key))
+                .map_or(floor, |old| old.nonce);
+            if k.nonce < least {
+                return bad;
             }
         }
     }
-    // A ring is never removed: its floor must outlive its keys.
     if let Some(gone) = before.keys.keys().find(|a| !after.keys.contains_key(a)) {
         return Err(Breach::Keys(*gone));
     }
