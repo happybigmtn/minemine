@@ -76,6 +76,8 @@ pub enum Breach {
     /// that does not exist; a nonce went back or began under the ring's floor; a ring was
     /// removed or its floor fell; or a project key has a session key.
     Keys(AccountId),
+    /// An account's owners broke their rule (`owners.rs`).
+    Owners(AccountId),
 }
 
 /// All MINE the state holds, wherever it is.
@@ -360,8 +362,51 @@ fn check_keys(s: &State) -> Result<(), Breach> {
                 return bad;
             }
         }
+        check_owners(s, account)?;
     }
     Ok(())
+}
+
+/// Owners: an account that has written its owners down has at least one and at most
+/// `owners_most`, none twice, now and once its waiting change holds; a project key has none
+/// written. An account that has written none is owned by the one it is named by, so every
+/// account has an owner in every state.
+fn check_owners(s: &State, account: &AccountId) -> Result<(), Breach> {
+    use crate::owners::{OwnerChange, Pending};
+    let Some(set) = s.owner_set(account) else {
+        return Ok(());
+    };
+    let bad = Err(Breach::Owners(*account));
+    let most = s.params.owners_most as usize;
+    let distinct = |owners: &[crate::types::Owner]| {
+        owners
+            .iter()
+            .enumerate()
+            .all(|(i, o)| !owners[..i].contains(o))
+    };
+    let after = set.at(u64::MAX);
+    if s.is_project_key(account)
+        || set.owners.is_empty()
+        || set.owners.len() > most
+        || !distinct(&set.owners)
+        || after.is_empty()
+        || after.len() > most
+        || !distinct(&after)
+    {
+        return bad;
+    }
+    // A waiting change is one that changes something when it holds.
+    match set.pending {
+        Some(Pending {
+            change: OwnerChange::Add(owner),
+            ..
+        }) if set.owners.contains(&owner) => bad,
+        Some(Pending {
+            change: OwnerChange::Remove(owner),
+            ..
+        }) if !set.owners.contains(&owner) => bad,
+        _ => Ok(()),
+    }
 }
 
 /// Session keys: what holds across a block. A ring is never removed and its floor never falls; a
@@ -393,6 +438,20 @@ fn check_keys_block(before: &State, after: &State) -> Result<(), Breach> {
     }
     if let Some(gone) = before.keys.keys().find(|a| !after.keys.contains_key(a)) {
         return Err(Breach::Keys(*gone));
+    }
+    // Owners once written down stay written, and a change of them never holds before it has
+    // waited: whoever owns an account in the block after this one owned it in this one, or was
+    // waiting to, and whoever stops owning it was waiting to be removed.
+    for account in before.keys.keys() {
+        let Some(was) = before.owner_set(account) else {
+            continue;
+        };
+        let Some(now) = after.owner_set(account) else {
+            return Err(Breach::Owners(*account));
+        };
+        if now.at(after.height) != was.at(after.height) {
+            return Err(Breach::Owners(*account));
+        }
     }
     Ok(())
 }

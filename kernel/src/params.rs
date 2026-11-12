@@ -312,6 +312,18 @@ pub struct Params {
     pub key_day_blocks: u64,
     /// The most blocks ahead a session key's expiry may be set.
     pub key_life_blocks: u64,
+    /// The most owners an account may have (`owners.rs`).
+    pub owners_most: u8,
+    /// The blocks a change of owners, or a grant over a prompt's ceilings, waits before it
+    /// holds. Any owner may cancel it until then.
+    pub owner_wait_blocks: u64,
+    /// The most a session key's daily limit may be when a passkey grants it at once, in lowest
+    /// buy-ins as the ladder stands.
+    pub prompt_limit_buy_ins: u32,
+    /// The most its daily tip allowance may be then, in lowest buy-ins.
+    pub prompt_tips_buy_ins: u32,
+    /// The most blocks ahead its expiry may be set then.
+    pub prompt_life_blocks: u64,
 }
 
 impl Params {
@@ -413,6 +425,14 @@ impl Params {
             keys_most: 4,
             key_day_blocks: 432_000,
             key_life_blocks: 30 * 432_000,
+            // The wallet lane's [H] (`docs/build/WALLET.md`): six owners; a day's wait; and what
+            // one tap of a passkey may hand out at once: the page's own default grant of 100
+            // lowest buy-ins a day, 2 of tips, for seven days.
+            owners_most: 6,
+            owner_wait_blocks: 432_000,
+            prompt_limit_buy_ins: 100,
+            prompt_tips_buy_ins: 2,
+            prompt_life_blocks: 7 * 432_000,
         }
     }
 
@@ -519,6 +539,9 @@ impl Params {
         }
         if self.keys_most == 0 || self.key_day_blocks == 0 || self.key_life_blocks == 0 {
             return Err("an account may have no session key, or a key's day or life is nothing");
+        }
+        if self.owners_most == 0 || self.owner_wait_blocks == 0 || self.prompt_life_blocks == 0 {
+            return Err("an account may have no owner, a change of owners does not wait, or a prompt grants no time");
         }
         if self.fleet_faucet_parts + self.fleet_bots_parts == 0 {
             return Err("the fleet's division needs a part");

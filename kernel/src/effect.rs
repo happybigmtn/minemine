@@ -105,13 +105,32 @@ pub enum Refusal {
     OverLimit,
     /// The session key would pass its daily tip allowance.
     OverTips,
-    /// Only the account's authoriser may add or remove its session keys.
+    /// The signer is not an owner of the account, or a session key asked for what only an owner
+    /// may: a change to the account's session keys or to its owners.
     NotOwner,
     /// The account already has as many session keys as an account may.
     KeysFull,
     /// The grant names the account itself, no scope or an unknown one, or an expiry that has
     /// passed or is further ahead than a key may live.
     BadKey,
+    /// A passkey asked for a session key on terms over a ceiling a prompt may grant at once: the
+    /// daily limit, the tip allowance or the expiry. Such terms take the delayed path.
+    OverCeiling,
+    /// A passkey asked for something only a plain key may sign: its prompt does not show what
+    /// is signed, so it signs only what is bounded or delayed.
+    NeedsKey,
+    /// The account already has a change waiting. One waits at a time.
+    OwnerPending,
+    /// The owner to add is already an owner.
+    OwnerExists,
+    /// The owner to remove is not an owner.
+    NoSuchOwner,
+    /// The account already has as many owners as an account may.
+    OwnersFull,
+    /// The change would leave the account with no owner.
+    LastOwner,
+    /// There is no waiting change to cancel.
+    NothingPending,
 }
 
 /// Why a table's buy-ins went back in full.

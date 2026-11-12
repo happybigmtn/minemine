@@ -119,13 +119,17 @@ fn the_generator_reaches_every_rule() {
         all.pool_paid += reached.pool_paid;
         all.session_txs += reached.session_txs;
         all.session_refused += reached.session_refused;
+        all.owner_txs += reached.owner_txs;
+        all.many_owners += reached.many_owners;
     }
     println!("{all:?}");
     assert!(
         all.minutes_landed > 1_000
             && all.voided > 100
             && all.ladder_moves > 100
-            && all.pool_paid > 100,
+            // Fewer than before owners were generated (132 then, 77 now): one account in
+            // eight is named by a passkey and buys in only through a session key.
+            && all.pool_paid > 50,
         "{all:?}"
     );
     assert!(
@@ -144,6 +148,7 @@ fn the_generator_reaches_every_rule() {
         all.session_txs > 1_000 && all.session_refused > 1_000,
         "{all:?}"
     );
+    assert!(all.owner_txs > 1_000 && all.many_owners > 1_000, "{all:?}");
 }
 
 #[test]

@@ -6,8 +6,8 @@ use crate::input::{BlockInputs, ChainInput, Change, Item, Signed, TableInput, Tx
 use crate::keys::{self, Counted};
 use crate::num::{add, Amount};
 use crate::state::{Instructions, Notice, State};
-use crate::types::{AccountId, Asset, Lobby, PlaceHolder, RuleAccount, TableId};
-use crate::{day, instruct, market, mining, staking, tables};
+use crate::types::{AccountId, Asset, Lobby, Owner, PlaceHolder, RuleAccount, TableId};
+use crate::{day, instruct, market, mining, owners, staking, tables};
 
 /// Applies one block to a state and returns the new state with what the block did.
 ///
@@ -187,8 +187,9 @@ pub(crate) fn step(s: &mut State, inputs: &BlockInputs) -> Vec<Effect> {
     let mut lanes = Lanes::default();
     for (i, item) in inputs.items.iter().enumerate() {
         let done = match item {
-            Item::Tx(tx) => transact(s, tx, &mut lanes),
+            Item::Tx(tx) => transact(s, tx, Signed::Account, tx.signer, &mut lanes),
             Item::Session { key, tx } => transact_for(s, *key, tx, &mut lanes),
+            Item::Owner { by, home, tx } => transact(s, tx, Signed::Owner(*by), *home, &mut lanes),
             Item::Table(input) => table(s, input, &mut fx),
             Item::Mining(close) => {
                 if lanes.mining >= s.params.mining_lane {
@@ -315,11 +316,30 @@ fn changes_due(s: &mut State, fx: &mut Vec<Effect>) {
     }
 }
 
-/// One signed transaction. The lanes and the allowances stand in for fees: a transaction that
-/// passes them spends its nonce and its allowance whether or not its own rule then refuses it.
-fn transact(s: &mut State, tx: &Tx, lanes: &mut Lanes) -> Result<(), Refusal> {
+/// One transaction signed by an owner of the account it acts for: the key the account is named
+/// by (`Signed::Account`, whose home is the account), or an owner whose proof the node checked
+/// (`Signed::Owner`, with the account that owner names by itself). The lanes and the allowances
+/// stand in for fees: a transaction that passes them spends its nonce and its allowance whether
+/// or not its own rule then refuses it.
+///
+/// A signer that is not an owner of the account changes nothing at all: anyone can name any
+/// account, and the account's nonce is its owners' sequence (`owners.rs`).
+fn transact(
+    s: &mut State,
+    tx: &Tx,
+    signed: Signed,
+    home: AccountId,
+    lanes: &mut Lanes,
+) -> Result<(), Refusal> {
     let who = tx.signer;
     let account = s.accounts.get(&who).ok_or(Refusal::NoAccount)?;
+    let by = match signed {
+        Signed::Owner(owner) => owner,
+        _ => Owner::Key(who.0),
+    };
+    if !s.owns(&who, &by, &home, s.height) {
+        return Err(Refusal::NotOwner);
+    }
     if account.nonce != tx.nonce || account.nonce == u64::MAX {
         return Err(Refusal::BadNonce);
     }
@@ -354,7 +374,12 @@ fn transact(s: &mut State, tx: &Tx, lanes: &mut Lanes) -> Result<(), Refusal> {
         }
         account.lane.general += 1;
     }
-    carry_out(s, tx, Signed::Account)
+    // A change that waited and whose height has come is written down before anything is asked.
+    owners::settle(s, who);
+    if matches!(by, Owner::Passkey(_)) && !owners::may_prompt(&tx.body) {
+        return Err(Refusal::NeedsKey);
+    }
+    carry_out(s, tx, signed)
 }
 
 /// One transaction signed by a session key of the account it acts for (`keys.rs`).
@@ -367,6 +392,16 @@ fn transact_for(s: &mut State, key: AccountId, tx: &Tx, lanes: &mut Lanes) -> Re
     let who = tx.signer;
     if !s.accounts.contains_key(&who) {
         return Err(Refusal::NoAccount);
+    }
+    // A grant that waited for this key and whose height has come is written into the ring by
+    // the key's first transaction.
+    let due = s
+        .keys
+        .get(&who)
+        .and_then(|ring| ring.due_grant(s.height))
+        .is_some_and(|grant| grant.key == key);
+    if due {
+        owners::settle(s, who);
     }
     let live = s
         .keys
@@ -503,6 +538,20 @@ fn carry_out(s: &mut State, tx: &Tx, signed: Signed) -> Result<(), Refusal> {
         TxBody::Instruct(i) => instruct::set(s, who, *i),
         TxBody::Authorise { by, grant } => keys::authorise(s, who, signed, *by, grant),
         TxBody::RevokeKey { by, key } => keys::revoke(s, who, signed, *by, *key),
+        // A session key never reaches these: `keys::price` refuses it first.
+        TxBody::AddOwner { owner } => owners::add(s, who, owner_of(who, signed)?, *owner),
+        TxBody::RemoveOwner { owner } => owners::remove(s, who, owner_of(who, signed)?, *owner),
+        TxBody::CancelOwnerChange => owner_of(who, signed).and_then(|_| owners::cancel(s, who)),
+        TxBody::AuthoriseLater { grant } => owners::later(s, who, owner_of(who, signed)?, grant),
+    }
+}
+
+/// The owner a transaction was signed by, for what only an owner may ask.
+fn owner_of(who: AccountId, signed: Signed) -> Result<Owner, Refusal> {
+    match signed {
+        Signed::Account => Ok(Owner::Key(who.0)),
+        Signed::Owner(owner) => Ok(owner),
+        Signed::Session(_) => Err(Refusal::NotOwner),
     }
 }
 

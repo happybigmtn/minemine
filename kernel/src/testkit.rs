@@ -15,7 +15,7 @@ use crate::invariants::{check_block, Breach};
 use crate::num::{part, Amount};
 use crate::params::{Params, ProjectKeys, EMBER, MINE};
 use crate::state::{EmberRule, Instructions, State};
-use crate::types::{AccountId, Asset, GameId, Lobby, PlaceHolder, TableId};
+use crate::types::{AccountId, Asset, GameId, Lobby, Owner, PlaceHolder, TableId};
 
 /// A reader of the script. Past its end every read is zero.
 pub struct Script<'a> {
@@ -97,6 +97,108 @@ pub fn tips_of(key: AccountId) -> Amount {
     }
 }
 
+/// The plain keys the generator adds as owners beside an account's own: a phrase's key, an
+/// exported one.
+pub const OWNER_KEYS: [u8; 3] = [70, 71, 72];
+/// The passkeys the generator adds as owners, by the byte their public key repeats.
+pub const PASSKEYS: [u8; 3] = [80, 81, 82];
+
+/// The ordinary accounts from this one up are named by a passkey: no plain key signs for one
+/// unless it is added.
+pub const FIRST_PASSKEY_USER: u8 = 8;
+
+/// The passkey whose public key repeats `n`. The account it names by itself is `id(n)`: no hash
+/// is taken here, because the node works that account out and the kernel takes its word.
+pub fn passkey(n: u8) -> Owner {
+    let mut key = [n; 33];
+    key[0] = 2;
+    Owner::Passkey(key)
+}
+
+/// The account an owner names by itself, as the node would say it.
+pub fn home_of(owner: &Owner) -> AccountId {
+    match owner {
+        Owner::Key(key) => AccountId(*key),
+        Owner::Passkey(key) => id(key[1]),
+    }
+}
+
+/// The owner an account is named by: its own key, or for the last of the ordinary accounts a
+/// passkey.
+pub fn named(account: AccountId) -> Owner {
+    let n = account.0[0];
+    if (FIRST_PASSKEY_USER..=USERS).contains(&n) {
+        passkey(n)
+    } else {
+        Owner::Key(account.0)
+    }
+}
+
+/// An owner the generator may name: the one the account is named by, or one of the few added
+/// owners.
+fn an_owner(g: &mut Script, account: AccountId) -> Owner {
+    match g.below(8) {
+        0..=3 => named(account),
+        4 | 5 => Owner::Key([OWNER_KEYS[g.below(3)]; 32]),
+        _ => passkey(PASSKEYS[g.below(3)]),
+    }
+}
+
+/// The terms the generator gives a session key, at once or after the wait: always the key's
+/// own limit and tips, so that a property can be stated on them.
+fn grant(g: &mut Script, s: &State, signer: AccountId, from: u64) -> KeyGrant {
+    let key = id(SIGNING_KEYS[g.below(5)]);
+    KeyGrant {
+        // Now and then the account itself, which is refused.
+        key: if g.below(30) == 0 { signer } else { key },
+        // Mostly every scope; sometimes a part, none, or one that does not exist.
+        scope: match g.below(6) {
+            0 => g.byte() & 31,
+            _ => crate::keys::EVERY_SCOPE,
+        },
+        limit: limit_of(key),
+        tips: tips_of(key),
+        expires: match g.below(8) {
+            0 => from,
+            1 => from + s.params.key_life_blocks + 2,
+            2 => from + 2 + g.below(s.params.prompt_life_blocks as usize) as u64,
+            _ => from + 2 + g.below(s.params.key_life_blocks as usize) as u64,
+        },
+    }
+}
+
+/// What only an owner may ask: a session key at once or after the wait, a revocation, an owner
+/// added or removed, the waiting change cancelled.
+fn owner_body(g: &mut Script, s: &State, signer: AccountId) -> TxBody {
+    match g.below(8) {
+        0 | 1 => TxBody::Authorise {
+            by: Authority::AccountKey,
+            grant: grant(g, s, signer, s.height),
+        },
+        2 => TxBody::RevokeKey {
+            by: Authority::AccountKey,
+            key: id(SIGNING_KEYS[g.below(5)]),
+        },
+        3 | 4 => TxBody::AddOwner {
+            owner: an_owner(g, signer),
+        },
+        // Mostly an added owner: an account whose named owner is gone plays less of the rest.
+        5 => TxBody::RemoveOwner {
+            owner: if g.below(6) == 0 {
+                named(signer)
+            } else if g.below(2) == 0 {
+                Owner::Key([OWNER_KEYS[g.below(3)]; 32])
+            } else {
+                passkey(PASSKEYS[g.below(3)])
+            },
+        },
+        6 => TxBody::CancelOwnerChange,
+        _ => TxBody::AuthoriseLater {
+            grant: grant(g, s, signer, s.height + s.params.owner_wait_blocks),
+        },
+    }
+}
+
 /// The project's keys in every generated chain.
 pub fn keys() -> ProjectKeys {
     ProjectKeys {
@@ -139,6 +241,11 @@ pub fn quick_params() -> Params {
     // A session key's day and life are a few dozen blocks, so that a script crosses both.
     p.key_day_blocks = 40;
     p.key_life_blocks = 300;
+    // A change of owners waits a few dozen blocks, and a prompt's grant lasts a hundred. Three
+    // owners fill an account, so that a script fills one.
+    p.owners_most = 3;
+    p.owner_wait_blocks = 30;
+    p.prompt_life_blocks = 100;
     p
 }
 
@@ -190,7 +297,7 @@ fn tx(g: &mut Script, s: &State) -> Tx {
     if g.below(40) == 0 {
         nonce += 1;
     }
-    let body = match g.below(25) {
+    let body = match g.below(26) {
         0 | 1 => TxBody::Transfer {
             to: anyone(g),
             asset: Asset::Mine,
@@ -294,32 +401,7 @@ fn tx(g: &mut Script, s: &State) -> Tx {
             }
         }
         20 => TxBody::CancelWaiting,
-        21 | 22 => {
-            let key = id(SIGNING_KEYS[g.below(5)]);
-            TxBody::Authorise {
-                by: Authority::AccountKey,
-                grant: KeyGrant {
-                    // Now and then the account itself, which is refused.
-                    key: if g.below(30) == 0 { signer } else { key },
-                    // Mostly every scope; sometimes a part, none, or one that does not exist.
-                    scope: match g.below(6) {
-                        0 => g.byte() & 31,
-                        _ => crate::keys::EVERY_SCOPE,
-                    },
-                    limit: limit_of(key),
-                    tips: tips_of(key),
-                    expires: match g.below(8) {
-                        0 => s.height,
-                        1 => s.height + s.params.key_life_blocks + 2,
-                        _ => s.height + 2 + g.below(s.params.key_life_blocks as usize) as u64,
-                    },
-                },
-            }
-        }
-        23 => TxBody::RevokeKey {
-            by: Authority::AccountKey,
-            key: id(SIGNING_KEYS[g.below(5)]),
-        },
+        21..=24 => owner_body(g, s, signer),
         _ => {
             let bps = |g: &mut Script| g.below(6) as u16 * 2_500;
             TxBody::Instruct(Instructions {
@@ -408,7 +490,37 @@ fn signed(g: &mut Script, s: &State) -> Item {
             key: id(SIGNING_KEYS[g.below(5)]),
             tx,
         },
-        _ => Item::Tx(tx),
+        _ => {
+            // The key the account is named by signs in its own form while it is an owner. An
+            // account named by a passkey, or one whose own key has been removed, is signed for
+            // through an owner's proof, and now and then so is any other: mostly by one of its
+            // owners, sometimes by one that is not. A passkey mostly asks for what it may.
+            let written = s.owner_set(&tx.signer);
+            let own = Owner::Key(tx.signer.0);
+            let own_key_owns = written.map_or(named(tx.signer) == own, |set| {
+                set.at(s.height + 1).contains(&own)
+            });
+            if own_key_owns && g.below(16) != 0 {
+                return Item::Tx(tx);
+            }
+            let by = match written {
+                Some(set) if g.below(8) != 0 => set.owners[g.below(set.owners.len())],
+                None if g.below(8) != 0 => named(tx.signer),
+                _ => an_owner(g, tx.signer),
+            };
+            let asks = match by {
+                Owner::Passkey(_) => g.below(8) != 0,
+                Owner::Key(_) => g.below(3) == 0,
+            };
+            if asks {
+                tx.body = owner_body(g, s, tx.signer);
+            }
+            Item::Owner {
+                by,
+                home: home_of(&by),
+                tx,
+            }
+        }
     }
 }
 
@@ -716,6 +828,10 @@ pub struct Reached {
     pub session_txs: u64,
     /// Transactions of session keys refused.
     pub session_refused: u64,
+    /// Transactions signed through an owner's proof carried out.
+    pub owner_txs: u64,
+    /// Blocks after which some account had more than one owner.
+    pub many_owners: u64,
 }
 
 /// A script failed an invariant.
@@ -754,10 +870,13 @@ pub fn play(
         watch(&state, &inputs, &next, &effects);
         if !matches!(effects.as_slice(), [Effect::BlockRefused(_)]) {
             for (i, item) in inputs.items.iter().enumerate() {
+                let refused = effects
+                    .iter()
+                    .any(|e| matches!(e, Effect::Refused { item, .. } if *item as usize == i));
+                if matches!(item, Item::Owner { .. }) && !refused {
+                    reached.owner_txs += 1;
+                }
                 if matches!(item, Item::Session { .. }) {
-                    let refused = effects
-                        .iter()
-                        .any(|e| matches!(e, Effect::Refused { item, .. } if *item as usize == i));
                     if refused {
                         reached.session_refused += 1;
                     } else {
@@ -787,6 +906,13 @@ pub fn play(
                 Effect::PoolPaid { paid, .. } if *paid > 0 => reached.pool_paid += 1,
                 _ => {}
             }
+        }
+        if next
+            .keys
+            .iter()
+            .any(|(id, _)| next.owner_set(id).is_some_and(|set| set.owners.len() > 1))
+        {
+            reached.many_owners += 1;
         }
         reached.blocks += 1;
         state = next;

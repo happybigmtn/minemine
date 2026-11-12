@@ -21,6 +21,7 @@ fn covered_by(why: Refusal) -> (&'static str, &'static str) {
     const LADDER: &str = "rules_ladder.rs";
     const CREDITS: &str = "rules_credits.rs";
     const KEYS: &str = "rules_keys.rs";
+    const OWNERS: &str = "rules_owners.rs";
     match why {
         Refusal::WrongHeight => (ACCOUNTS, "a_block_with_the_wrong_height_is_refused_whole"),
         Refusal::TimeWentBack => (ACCOUNTS, "a_block_whose_time_went_back_is_refused_whole"),
@@ -184,12 +185,26 @@ fn covered_by(why: Refusal) -> (&'static str, &'static str) {
             KEYS,
             "a_grant_that_names_the_account_no_scope_or_a_bad_expiry_is_refused",
         ),
+        Refusal::OverCeiling => (
+            OWNERS,
+            "a_passkey_grants_a_session_key_only_inside_the_ceilings",
+        ),
+        Refusal::NeedsKey => (OWNERS, "a_passkey_signs_only_what_is_bounded_or_delayed"),
+        Refusal::OwnerPending => (OWNERS, "one_change_waits_at_a_time"),
+        Refusal::OwnerExists => (OWNERS, "an_owner_is_added_once"),
+        Refusal::NoSuchOwner => (OWNERS, "an_owner_that_is_not_one_cannot_be_removed"),
+        Refusal::OwnersFull => (OWNERS, "an_account_has_at_most_six_owners"),
+        Refusal::LastOwner => (OWNERS, "the_last_owner_cannot_be_removed"),
+        Refusal::NothingPending => (
+            OWNERS,
+            "any_owner_cancels_a_waiting_change_and_only_a_waiting_one",
+        ),
     }
 }
 
 /// Every refusal. `covered_by` keeps this honest: a variant missing here is still a compile error
 /// there, and the count below is checked against the kernel's own source.
-const ALL: [Refusal; 51] = [
+const ALL: [Refusal; 59] = [
     Refusal::WrongHeight,
     Refusal::TimeWentBack,
     Refusal::NoAccount,
@@ -241,6 +256,14 @@ const ALL: [Refusal; 51] = [
     Refusal::NotOwner,
     Refusal::KeysFull,
     Refusal::BadKey,
+    Refusal::OverCeiling,
+    Refusal::NeedsKey,
+    Refusal::OwnerPending,
+    Refusal::OwnerExists,
+    Refusal::NoSuchOwner,
+    Refusal::OwnersFull,
+    Refusal::LastOwner,
+    Refusal::NothingPending,
 ];
 
 /// The text of one test function in a test file: from its `fn` line to the next line that is a

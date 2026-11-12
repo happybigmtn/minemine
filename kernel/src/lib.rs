@@ -33,6 +33,7 @@ mod ledger;
 mod market;
 mod mining;
 pub mod num;
+pub mod owners;
 pub mod params;
 pub mod payout;
 pub mod rules;
@@ -52,9 +53,10 @@ pub use input::{
 };
 pub use keys::{Authoriser, KeyRing, SessionKey};
 pub use num::Amount;
+pub use owners::{OwnerChange, OwnerSet, Pending};
 pub use params::{Params, PoolPayout, ProjectKeys, TreasuryShares, EMBER, MINE};
 pub use staking::weight;
 pub use state::{Account, EmberRule, Instructions, Stake, State};
 pub use types::{
-    AccountId, Asset, GameId, Lobby, Payee, PlaceHolder, RuleAccount, TableId, TableKind,
+    AccountId, Asset, GameId, Lobby, Owner, Payee, PlaceHolder, RuleAccount, TableId, TableKind,
 };

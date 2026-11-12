@@ -208,3 +208,16 @@ mod tests {
         }
     }
 }
+
+/// One who speaks for a whole account (`owners.rs`; `docs/build/WALLET.md`). The kernel checks no
+/// signature and knows neither curve: the node verifies an owner's proof and hands the kernel
+/// which owner it was.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Owner {
+    /// A plain ed25519 key: an agent's, an exported key, a secret phrase's.
+    Key([u8; 32]),
+    /// A passkey: a P-256 public key in its compressed form, checked by the node through a
+    /// WebAuthn assertion. What it may sign at once is held to ceilings, because its prompt
+    /// does not show what is signed.
+    Passkey([u8; 33]),
+}

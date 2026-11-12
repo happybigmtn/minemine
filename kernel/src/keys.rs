@@ -12,8 +12,9 @@
 use crate::effect::Refusal;
 use crate::input::{Authority, KeyGrant, Signed, TxBody};
 use crate::num::{checked_mul_div, Amount};
+use crate::owners::{OwnerChange, OwnerSet, Pending};
 use crate::state::State;
-use crate::types::{AccountId, Asset};
+use crate::types::{AccountId, Asset, Owner};
 
 /// Scope: enter and leave a public lobby, and act and open at a table.
 pub const PLAY: u8 = 1;
@@ -26,17 +27,19 @@ pub const TIP: u8 = 8;
 /// Every scope there is. A grant that names any other bit is refused.
 pub const EVERY_SCOPE: u8 = PLAY | MINE | TRADE | TIP;
 
-/// Who may add or remove an account's session keys.
+/// Who may add or remove an account's session keys: its owners.
 ///
-/// Today there is one kind. The type exists so that a second kind (a sign-in credential the
-/// kernel is handed already verified, or a key derived by the validators' threshold) is a new
-/// variant here and in [`Authority`], and changes nothing about the session keys themselves
-/// (`docs/build/KEYS.md`, "Where another authoriser plugs in").
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+/// The type exists so that another kind (a sign-in credential the kernel is handed already
+/// verified) is a new variant here and in [`Authority`], and changes nothing about the session
+/// keys themselves (`docs/build/KEYS.md`, "Where another authoriser plugs in").
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub enum Authoriser {
-    /// The account's own key: the 32 bytes the account is named by.
+    /// The one owner the account is named by: the ed25519 key its 32 bytes are, or the passkey
+    /// whose public key hashes to them. An account has this until it writes its owners down.
     #[default]
     AccountKey,
+    /// The owners the account has written down, with the change that waits (`owners.rs`).
+    Owners(OwnerSet),
 }
 
 /// One session key of an account.
@@ -82,6 +85,22 @@ impl KeyRing {
     /// The session key `key`, if the ring holds it.
     pub fn get(&self, key: &AccountId) -> Option<&SessionKey> {
         self.keys.iter().find(|k| k.key == *key)
+    }
+
+    /// The grant that waited and holds in the block at `height`, if one does and it has not
+    /// been written into the ring yet.
+    pub fn due_grant(&self, height: u64) -> Option<&KeyGrant> {
+        match &self.authoriser {
+            Authoriser::Owners(OwnerSet {
+                pending:
+                    Some(Pending {
+                        change: OwnerChange::Grant(grant),
+                        lands,
+                    }),
+                ..
+            }) if height >= *lands => Some(grant),
+            _ => None,
+        }
     }
 }
 
@@ -163,7 +182,12 @@ pub(crate) fn price(s: &State, body: &TxBody) -> Result<(u8, Cost), Refusal> {
             amount,
             ..
         } => (TIP, Cost::tip(*amount)),
-        TxBody::Authorise { .. } | TxBody::RevokeKey { .. } => return Err(Refusal::NotOwner),
+        TxBody::Authorise { .. }
+        | TxBody::RevokeKey { .. }
+        | TxBody::AddOwner { .. }
+        | TxBody::RemoveOwner { .. }
+        | TxBody::CancelOwnerChange
+        | TxBody::AuthoriseLater { .. } => return Err(Refusal::NotOwner),
         // Embers sent, an invite, a grant, a delegation, a stake in any form and the standing
         // instructions are the account's own key's.
         TxBody::Transfer { .. }
@@ -188,28 +212,40 @@ fn sold(s: &State, sell: Asset, amount: Amount) -> Amount {
     }
 }
 
-/// Whether what a transaction presents is the account's authoriser speaking.
+/// Whether what a transaction presents is the account's authoriser speaking, and which owner
+/// it is.
 ///
-/// This is the one place the kernel decides who may change an account's keys. A second kind of
-/// authoriser adds an arm here: it would compare the claims of a credential the node has
-/// verified with what the ring records for the account.
-fn authorised(authoriser: Authoriser, signed: Signed, by: Authority) -> Result<(), Refusal> {
-    match (authoriser, by) {
-        (Authoriser::AccountKey, Authority::AccountKey) => match signed {
-            Signed::Account => Ok(()),
-            Signed::Session(_) => Err(Refusal::NotOwner),
-        },
+/// Whether the signer is an owner at all was decided before the transaction's nonce was spent
+/// (`apply.rs`, `transact`, by [`State::owns`]). What is left to say here is that a session key
+/// is never one. A second kind of authority adds an arm: it would compare the claims of a
+/// credential the node has verified with what the ring records for the account.
+fn authorised(account: &AccountId, signed: Signed, by: Authority) -> Result<Owner, Refusal> {
+    match (signed, by) {
+        (Signed::Account, Authority::AccountKey) => Ok(Owner::Key(account.0)),
+        (Signed::Owner(owner), Authority::AccountKey) => Ok(owner),
+        (Signed::Session(_), Authority::AccountKey) => Err(Refusal::NotOwner),
     }
 }
 
-impl State {
-    /// The account's authoriser: the ring's, or the account's own key if it has no ring yet.
-    fn authoriser_of(&self, account: &AccountId) -> Authoriser {
-        self.keys
-            .get(account)
-            .map_or(Authoriser::default(), |ring| ring.authoriser)
+/// Whether a grant could be a session key's terms for `account` if authorised at `height`.
+pub(crate) fn well_formed(
+    account: &AccountId,
+    grant: &KeyGrant,
+    height: u64,
+    life: u64,
+) -> Result<(), Refusal> {
+    if grant.key == *account
+        || grant.scope == 0
+        || grant.scope & !EVERY_SCOPE != 0
+        || grant.expires <= height
+        || grant.expires > height.saturating_add(life)
+    {
+        return Err(Refusal::BadKey);
     }
+    Ok(())
+}
 
+impl State {
     /// The day a session key's limits count in at the state's height.
     pub fn key_day(&self) -> u64 {
         self.height / self.params.key_day_blocks.max(1)
@@ -226,22 +262,30 @@ impl State {
         scope: u8,
         height: u64,
     ) -> Result<(), Refusal> {
-        let live = self
-            .keys
-            .get(account)
-            .and_then(|ring| ring.get(key))
-            .ok_or(Refusal::NoSuchKey)?;
-        if height > live.expires {
+        let ring = self.keys.get(account).ok_or(Refusal::NoSuchKey)?;
+        // A grant that waited and whose height has come holds from that height, though it is
+        // written into the ring only by the key's first transaction (`owners::settle`).
+        let (expires, has) = match (ring.due_grant(height), ring.get(key)) {
+            (Some(grant), _) if grant.key == *key => (grant.expires, grant.scope),
+            (_, Some(live)) => (live.expires, live.scope),
+            _ => return Err(Refusal::NoSuchKey),
+        };
+        if height > expires {
             return Err(Refusal::KeyExpired);
         }
-        if live.scope & scope != scope {
+        if has & scope != scope {
             return Err(Refusal::OutOfScope);
         }
         Ok(())
     }
 }
 
-/// Adds a session key to an account, or replaces the terms of one it has.
+/// Adds a session key to an account, or replaces the terms of one it has, at once.
+///
+/// A plain key may give any terms: it could send the account's MINE away itself. A passkey
+/// signs by a prompt that does not show what is signed, so what one tap may hand out at once
+/// has ceilings: a daily limit and a tip allowance in lowest buy-ins, and an expiry. Terms over
+/// a ceiling take the delayed path (`TxBody::AuthoriseLater`).
 pub(crate) fn authorise(
     s: &mut State,
     account: AccountId,
@@ -249,21 +293,34 @@ pub(crate) fn authorise(
     by: Authority,
     grant: &KeyGrant,
 ) -> Result<(), Refusal> {
-    authorised(s.authoriser_of(&account), signed, by)?;
+    let owner = authorised(&account, signed, by)?;
     // A project key does one job, and a key that signed for one could do it too.
     if s.is_project_key(&account) {
         return Err(Refusal::NotAllowed);
     }
-    let height = s.height;
-    let last = height.saturating_add(s.params.key_life_blocks);
-    if grant.key == account
-        || grant.scope == 0
-        || grant.scope & !EVERY_SCOPE != 0
-        || grant.expires <= height
-        || grant.expires > last
-    {
-        return Err(Refusal::BadKey);
+    well_formed(&account, grant, s.height, s.params.key_life_blocks)?;
+    if let Owner::Passkey(_) = owner {
+        let p = &s.params;
+        let lowest = s.buy_in(0).unwrap_or(0);
+        if grant.limit > lowest.saturating_mul(Amount::from(p.prompt_limit_buy_ins))
+            || grant.tips > lowest.saturating_mul(Amount::from(p.prompt_tips_buy_ins))
+            || grant.expires > s.height.saturating_add(p.prompt_life_blocks)
+        {
+            return Err(Refusal::OverCeiling);
+        }
     }
+    grant_now(s, account, grant)
+}
+
+/// Authorises a waiting grant whose height has come (`owners::settle`).
+pub(crate) fn grant(s: &mut State, account: AccountId, grant: &KeyGrant) -> Result<(), Refusal> {
+    well_formed(&account, grant, s.height, s.params.key_life_blocks)?;
+    grant_now(s, account, grant)
+}
+
+/// Puts a well-formed grant in the account's ring.
+fn grant_now(s: &mut State, account: AccountId, grant: &KeyGrant) -> Result<(), Refusal> {
+    let height = s.height;
     let most = s.params.keys_most as usize;
     let mut ring = s.keys.get(&account).cloned().unwrap_or_default();
     // Keys that have expired make room. Their nonces raise the floor as a revocation would.
@@ -312,7 +369,7 @@ pub(crate) fn revoke(
     by: Authority,
     key: AccountId,
 ) -> Result<(), Refusal> {
-    authorised(s.authoriser_of(&account), signed, by)?;
+    authorised(&account, signed, by)?;
     let ring = s.keys.get_mut(&account).ok_or(Refusal::NoSuchKey)?;
     let at = ring
         .keys

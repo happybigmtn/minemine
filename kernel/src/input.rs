@@ -3,26 +3,28 @@
 
 use crate::num::Amount;
 use crate::state::Instructions;
-use crate::types::{AccountId, Asset, GameId, Lobby, PlaceHolder, TableId};
+use crate::types::{AccountId, Asset, GameId, Lobby, Owner, PlaceHolder, TableId};
 
 /// Which key the node found a transaction signed by. The kernel checks no signature: the node
 /// verifies it over bytes that name the chain, the account and, for a session key, the key, and
-/// says here which of the two it was.
+/// says here which it was.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Signed {
-    /// The account's own key.
+    /// The ed25519 key the account is named by.
     Account,
     /// A session key, which must be in the account's ring (`keys.rs`).
     Session(AccountId),
+    /// An owner, which must be one of the account's (`owners.rs`).
+    Owner(Owner),
 }
 
 /// What a transaction that changes an account's session keys presents as its right to. Today
-/// there is one kind, and it carries nothing: the transaction is signed by the account's own
-/// key. A credential checked by the node would be a second variant with its verified claims
-/// (`docs/build/KEYS.md`, "Where another authoriser plugs in").
+/// there is one kind, and it carries nothing: the transaction is signed by an owner of the
+/// account, whose proof the node checked. A sign-in token checked by the node would be a second
+/// variant with its verified claims (`docs/build/KEYS.md`, "Where another authoriser plugs in").
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Authority {
-    /// The signature of the account's own key on this transaction.
+    /// The signature of an owner of the account on this transaction.
     AccountKey,
 }
 
@@ -47,8 +49,8 @@ pub struct KeyGrant {
 /// kernel only transactions that passed. The kernel checks the nonce, so none can be replayed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Tx {
-    /// The account the transaction acts for. As `Item::Tx` its own key signed; as
-    /// `Item::Session` a session key of its ring did.
+    /// The account the transaction acts for. As `Item::Tx` the key it is named by signed; as
+    /// `Item::Session` a session key of its ring did; as `Item::Owner` one of its owners.
     pub signer: AccountId,
     /// Must equal the next nonce in the state: the account's, or the session key's own.
     pub nonce: u64,
@@ -171,6 +173,25 @@ pub enum TxBody {
         by: Authority,
         /// The session key.
         key: AccountId,
+    },
+    /// Ask for an owner to be added to the account. It is one after `Params::owner_wait_blocks`,
+    /// unless an owner cancels first (`owners.rs`).
+    AddOwner {
+        /// The owner to add.
+        owner: Owner,
+    },
+    /// Ask for an owner to be removed, after the same wait. Never the last one.
+    RemoveOwner {
+        /// The owner to remove.
+        owner: Owner,
+    },
+    /// Drop the account's waiting change.
+    CancelOwnerChange,
+    /// Ask for a session key on any terms a key may have, to be authorised after the same wait:
+    /// how an owner that signs by a prompt grants more than a prompt may grant at once.
+    AuthoriseLater {
+        /// The key and its terms. Its expiry counts from the height it is authorised at.
+        grant: KeyGrant,
     },
 }
 
@@ -327,6 +348,18 @@ pub enum Item {
         /// The session key.
         key: AccountId,
         /// The transaction. Its nonce is the session key's.
+        tx: Tx,
+    },
+    /// A transaction signed by an owner of the account it acts for, as the node verified
+    /// (`owners.rs`).
+    Owner {
+        /// The owner whose proof the node checked.
+        by: Owner,
+        /// The account that owner names by itself: an ed25519 key's own bytes, a passkey's hash.
+        /// The kernel does no hashing; the node says. An account that has written no owners is
+        /// owned by the one whose home it is.
+        home: AccountId,
+        /// The transaction. Its nonce is the account's.
         tx: Tx,
     },
     /// A decision of the table layer.
