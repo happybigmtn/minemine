@@ -108,11 +108,14 @@ pub struct Hub {
     submits: Mutex<BTreeMap<Key, Allowance>>,
     /// What it has counted.
     pub counters: Counters,
+    /// The standing and the pool's path (`island`).
+    island: crate::island::Island,
 }
 
 impl Sink for Hub {
     fn publish(&self, published: Published) {
         let published = Arc::new(published);
+        self.island.observe(&published);
         *self.latest.lock().unwrap() = Some(published.clone());
         self.subscribers
             .lock()
@@ -218,6 +221,7 @@ impl Hub {
             submit: Mutex::new(None),
             submits: Mutex::new(BTreeMap::new()),
             counters: Counters::default(),
+            island: crate::island::Island::default(),
         })
     }
 
@@ -428,6 +432,9 @@ impl Hub {
                     ),
                 ]))
             }
+            // The gateway's own figures: no proof covers them (`island`).
+            "standing" => Some(self.island.standing(&chain.kernel, now)),
+            "market" => Some(self.island.market(&chain.kernel)),
             "handoffs" => {
                 let from = request.get("from").and_then(Json::as_int).unwrap_or(1) as u64;
                 let list = chain

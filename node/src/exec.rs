@@ -381,6 +381,17 @@ pub fn account_key(account: &Key) -> Vec<u8> {
     key2(b"ka", account)
 }
 
+/// The key of an account's stake's leaf.
+pub fn stake_key(account: &Key) -> Vec<u8> {
+    key2(b"ks", account)
+}
+
+/// The key of the leaf that holds everything the kernel does not keep by key: the supply, the
+/// Ember's pool, the bank ([`kcodec::read_market`] reads what a client needs of it).
+pub fn globals_key() -> Vec<u8> {
+    kernel_key(&KernelKey::Globals)
+}
+
 /// The key of a table's leaf in the table layer.
 pub fn table_key(table: u64) -> Vec<u8> {
     key2(b"Tt", &table.to_be_bytes())

@@ -5,6 +5,8 @@ use crate::session::{Error, Sealing, Session, Signed, Taken};
 use mine_core::{hex, parse_hex, Json};
 use mine_node::types::Key;
 
+mod island;
+
 /// A session behind text.
 pub struct Page(pub Session);
 
