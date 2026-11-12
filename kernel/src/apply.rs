@@ -134,6 +134,38 @@ struct Lanes {
 
 /// The transition itself, without the debug check around it.
 pub(crate) fn step(s: &mut State, inputs: &BlockInputs) -> Vec<Effect> {
+    step_items(
+        s,
+        inputs.height,
+        inputs.time_ms,
+        inputs.beacon.as_ref(),
+        &inputs.items,
+    )
+}
+
+/// The transition, on a block's parts. This is the function `apply` runs and there is no other:
+/// `apply`, `apply_in_place` and `apply_tracked` hand it the block's own height, time, beacon
+/// and items. It is public so that a proof harness can hand it items that are not in a vector,
+/// which a model checker reads far more cheaply (`docs/build/PROOF-TRIAL.md`, section 8).
+pub fn step_items(
+    s: &mut State,
+    height: u64,
+    time_ms: u64,
+    beacon: Option<&crate::input::Beacon>,
+    items: &[Item],
+) -> Vec<Effect> {
+    struct Inputs<'a> {
+        height: u64,
+        time_ms: u64,
+        beacon: Option<&'a crate::input::Beacon>,
+        items: &'a [Item],
+    }
+    let inputs = Inputs {
+        height,
+        time_ms,
+        beacon,
+        items,
+    };
     let mut fx = Vec::new();
     if s.height.checked_add(1) != Some(inputs.height) {
         fx.push(Effect::BlockRefused(Refusal::WrongHeight));
@@ -173,7 +205,7 @@ pub(crate) fn step(s: &mut State, inputs: &BlockInputs) -> Vec<Effect> {
         market::last_batch(s, &mut fx);
     }
     // 4. The hour's beacon: the bank's trade, and the hour of the day's payment.
-    if let Some(beacon) = &inputs.beacon {
+    if let Some(beacon) = inputs.beacon {
         if let Err(why) = market::beacon(s, beacon, &mut fx) {
             fx.push(Effect::BeaconRefused(why));
         }

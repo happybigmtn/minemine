@@ -43,7 +43,7 @@ mod tables;
 pub mod testkit;
 pub mod types;
 
-pub use apply::{apply, apply_in_place, apply_tracked, Key};
+pub use apply::{apply, apply_in_place, apply_tracked, step_items, Key};
 pub use effect::{Effect, Refusal, Returned};
 pub use input::{
     Beacon, BlockInputs, ChainInput, Change, HourCheck, Item, MinerShare, MiningClose,

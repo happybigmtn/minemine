@@ -53,11 +53,14 @@ pub(crate) fn roll(s: &mut State, passed: u64, effects: &mut Vec<Effect>) {
     staking::release_due(s);
     pay_places(s, effects);
     // Accounts past their 120th day are no longer newcomers and leave the index.
-    while let Some(&first) = s.born.iter().next() {
-        if first.0.saturating_add(s.params.invite_to_day) > s.day {
-            break;
+    loop {
+        let oldest = s.born.iter().next().copied();
+        match oldest {
+            Some(first) if first.0.saturating_add(s.params.invite_to_day) <= s.day => {
+                s.born.remove(&first);
+            }
+            _ => break,
         }
-        s.born.remove(&first);
     }
     move_ladder(s, effects);
 }

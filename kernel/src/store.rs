@@ -1,12 +1,16 @@
 //! The one ordered-map interface the kernel's state sits behind (GDD 10.2, "The kernel's state
 //! gets a structure a checker can walk"; decision 54).
 //!
-//! [`Map`] and [`Set`] are what every keyed collection of [`crate::State`] is. Beneath them is the
-//! standard library's B-tree when validators run the kernel, and a plain sorted vector
-//! ([`sorted`]) when the kernel is being model-checked (`cfg(kani)`) or built with the
-//! `sorted-store` feature, which exists so that the whole test suite can be run over the sorted
-//! store and the two stores compared. The rules cannot tell which is beneath: they use only the
-//! methods named here, and both stores walk their keys in the same order.
+//! [`Map`] and [`Set`] are what every keyed collection of [`crate::State`] is. Beneath them is one
+//! of three stores, and the rules cannot tell which: they use only the methods named here, and
+//! every store walks its keys in the same order.
+//!
+//! - The standard library's B-tree, when validators run the kernel.
+//! - A fixed array of slots ([`fixed`]), when the kernel is model-checked (`cfg(kani)`). It holds
+//!   four entries, which is the bound of every proof made over it.
+//! - A sorted vector ([`sorted`]), with the `sorted-store` feature. It was the first store written
+//!   for the checker, which could not walk it either; it is kept because the whole test suite
+//!   runs over it, which shows that the rules do not depend on the B-tree.
 //!
 //! A `Map` also keeps the record of what a block changed. While a block is being applied through
 //! [`crate::apply_tracked`], the first change to a key keeps a copy of what was there; at the end
@@ -14,19 +18,30 @@
 //! (`docs/build/NODE.md`, section 4). The record is empty between blocks and is no part of a
 //! map's value: two maps are equal when their entries are.
 
+pub mod fixed;
 pub mod sorted;
 
-use std::collections::BTreeMap;
+/// What each changed key held when recording began. The record is the node's, for its state
+/// root; a proof harness never asks for it, so under the model checker it is nothing at all and
+/// the checker is spared a second map.
+#[cfg(not(kani))]
+type Was<K, V> = std::collections::BTreeMap<K, Option<V>>;
+#[cfg(kani)]
+type Was<K, V> = core::marker::PhantomData<(K, V)>;
 
 #[cfg(not(any(kani, feature = "sorted-store")))]
 type Inner<K, V> = std::collections::BTreeMap<K, V>;
-#[cfg(any(kani, feature = "sorted-store"))]
+#[cfg(all(not(kani), feature = "sorted-store"))]
 type Inner<K, V> = sorted::SortedMap<K, V>;
+#[cfg(kani)]
+type Inner<K, V> = fixed::FixedMap<K, V>;
 
 #[cfg(not(any(kani, feature = "sorted-store")))]
 type InnerSet<K> = std::collections::BTreeSet<K>;
-#[cfg(any(kani, feature = "sorted-store"))]
+#[cfg(all(not(kani), feature = "sorted-store"))]
 type InnerSet<K> = sorted::SortedSet<K>;
+#[cfg(kani)]
+type InnerSet<K> = fixed::FixedSet<K>;
 
 /// An ordered map from keys to values.
 #[derive(Clone)]
@@ -35,7 +50,7 @@ pub struct Map<K, V> {
     /// Whether changes are being recorded.
     recording: bool,
     /// For each key changed since recording began, what it held then.
-    was: BTreeMap<K, Option<V>>,
+    was: Was<K, V>,
 }
 
 impl<K, V> Default for Map<K, V> {
@@ -43,7 +58,7 @@ impl<K, V> Default for Map<K, V> {
         Map {
             inner: Inner::new(),
             recording: false,
-            was: BTreeMap::new(),
+            was: Was::default(),
         }
     }
 }
@@ -86,11 +101,15 @@ impl<K: Ord + Clone, V: Clone + PartialEq> Map<K, V> {
     }
 
     /// Keeps what `key` holds now, if this is its first change since recording began.
+    #[cfg(not(kani))]
     fn note(&mut self, key: &K) {
         if self.recording && !self.was.contains_key(key) {
             self.was.insert(key.clone(), self.inner.get(key).cloned());
         }
     }
+
+    #[cfg(kani)]
+    fn note(&mut self, _key: &K) {}
 
     /// The value of a key, to change.
     pub fn get_mut(&mut self, key: &K) -> Option<&mut V> {
@@ -112,6 +131,7 @@ impl<K: Ord + Clone, V: Clone + PartialEq> Map<K, V> {
 
     /// Calls `change` on every entry, in order of key.
     pub fn for_each_mut(&mut self, mut change: impl FnMut(&K, &mut V)) {
+        #[cfg(not(kani))]
         if self.recording {
             for (key, value) in &self.inner {
                 if !self.was.contains_key(key) {
@@ -150,15 +170,19 @@ impl<K: Ord + Clone, V: Clone + PartialEq> Map<K, V> {
     }
 
     /// Begins recording changes. What was recorded before is forgotten.
+    #[cfg(not(kani))]
     pub(crate) fn record(&mut self) {
-        // The record is the node's, for its state root. A proof harness never asks for it, and
-        // the model checker is spared a second map.
         self.was.clear();
-        self.recording = !cfg!(kani);
+        self.recording = true;
     }
+
+    /// Under the model checker nothing is recorded.
+    #[cfg(kani)]
+    pub(crate) fn record(&mut self) {}
 
     /// Stops recording and returns the keys whose value is not what it was when recording began,
     /// in order of key.
+    #[cfg(not(kani))]
     pub(crate) fn changed(&mut self) -> Vec<K> {
         self.recording = false;
         let was = core::mem::take(&mut self.was);
@@ -166,6 +190,12 @@ impl<K: Ord + Clone, V: Clone + PartialEq> Map<K, V> {
             .filter(|(key, old)| self.inner.get(key) != old.as_ref())
             .map(|(key, _)| key)
             .collect()
+    }
+
+    /// Under the model checker nothing was recorded.
+    #[cfg(kani)]
+    pub(crate) fn changed(&mut self) -> Vec<K> {
+        Vec::new()
     }
 }
 
