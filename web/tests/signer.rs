@@ -38,7 +38,10 @@ fn a_session_with_an_outside_signer_signs_what_the_key_signs() {
         page.describe(&world.description().canonical()).unwrap();
     }
     let (a, b) = (tx_of(&external.enter(0, 4)), tx_of(&inside.enter(0, 4)));
-    assert_eq!(a, b, "the buy-in, its commitment to the secret and its signature");
+    assert_eq!(
+        a, b,
+        "the buy-in, its commitment to the secret and its signature"
+    );
     let chain = parse_hex(&inside.chain_id()).unwrap().try_into().unwrap();
     assert!(a.verify(&chain));
     let names: Vec<_> = asked.borrow().clone();
@@ -51,7 +54,12 @@ fn a_refusing_signer_signs_nothing_a_gateway_takes() {
     let world = World::new(local());
     let key = world.sim.local.player_key(4);
     let address = mine_core::hex(&key_of(&key.public_key()));
-    let mut page = Page::external(&world.anchor(), &address, Box::new(|_: &[u8], _: &[u8]| None)).unwrap();
+    let mut page = Page::external(
+        &world.anchor(),
+        &address,
+        Box::new(|_: &[u8], _: &[u8]| None),
+    )
+    .unwrap();
     page.describe(&world.description().canonical()).unwrap();
     let tx = tx_of(&page.enter(0, 0));
     let chain = parse_hex(&page.chain_id()).unwrap().try_into().unwrap();

@@ -6,6 +6,8 @@
 //! - [`light`]: what a client runs. It checks every block's certificate against the key of the
 //!   block's term, which it reaches from the first block by the chain of handoffs, and checks
 //!   every read against a certified state root.
+//! - [`island`]: two reads no proof covers, served as the gateway's own figures: how MINE and
+//!   Embers are spread over players, and the pool's recent path.
 //! - [`ws`]: the same hub for a browser, over WebSocket and plain HTTP.
 //! - [`agent`]: a bot that plays whole heats through a gateway the way any agent would.
 #![forbid(unsafe_code)]
@@ -16,6 +18,8 @@ pub mod agent;
 // compiled to WebAssembly (chain/web) takes the light client and the agent's checks only.
 #[cfg(not(target_arch = "wasm32"))]
 pub mod hub;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod island;
 pub mod light;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod ws;

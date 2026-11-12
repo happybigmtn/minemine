@@ -355,6 +355,106 @@ pub fn read_account_head(leaf: &[u8]) -> Option<(u64, u128, u128, u128, u128)> {
     Some((r.u64()?, r.u128()?, r.u128()?, r.u128()?, r.u128()?))
 }
 
+/// What a client reads of the island's market from the kernel's globals leaf: the pool, the
+/// bank, the supply, and when. Amounts are in the smallest unit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct Market {
+    /// The height of the block the leaf is of.
+    pub height: u64,
+    /// That block's time.
+    pub time_ms: u64,
+    /// The mining epoch (the hour) the chain is in.
+    pub epoch: u64,
+    /// The day.
+    pub day: u64,
+    /// MINE made in the pool at the first block.
+    pub genesis: u128,
+    /// MINE mined and checked.
+    pub mined: u128,
+    /// MINE burned.
+    pub burned: u128,
+    /// Embers made.
+    pub embers: u128,
+    /// Embers destroyed.
+    pub embers_destroyed: u128,
+    /// MINE of mining shares not yet checked.
+    pub unchecked: u128,
+    /// Whether staking has opened.
+    pub staking_open: bool,
+    /// The pool's Embers.
+    pub pool_embers: u128,
+    /// The pool's MINE.
+    pub pool_mine: u128,
+    /// The bank's Embers.
+    pub bank_embers: u128,
+    /// MINE the bank has bought.
+    pub bank_mine: u128,
+    /// The bank's mood.
+    pub bank_busy: bool,
+    /// The epoch of the last beacon the bank traded on, plus one; zero if none.
+    pub bank_traded_epoch: u64,
+    /// Embers not yet paid out as incentives.
+    pub incentives: u128,
+}
+
+/// The market from the globals leaf ([`globals`]): the fields up to the incentives, in the
+/// order `globals` writes them. The rest of the leaf is not read.
+pub fn read_market(leaf: &[u8]) -> Option<Market> {
+    let mut r = Reader::new(leaf);
+    let (height, time_ms, epoch, day) = (r.u64()?, r.u64()?, r.u64()?, r.u64()?);
+    let (genesis, mined, _treasury_credit, burned) = (r.u128()?, r.u128()?, r.u128()?, r.u128()?);
+    let (embers, embers_destroyed, unchecked, _owed) = (r.u128()?, r.u128()?, r.u128()?, r.u128()?);
+    // The rule-bound accounts, one balance each.
+    for _ in 0..RULE_ACCOUNTS {
+        r.u128()?;
+    }
+    // Mining: the next epoch, the fleet's two figures, the landed minutes, what is pending.
+    r.u64()?;
+    r.u32()?;
+    r.bool()?;
+    for _ in 0..r.count_of(16)? {
+        r.u64()?;
+        r.u64()?;
+    }
+    r.u128()?;
+    // What has opened.
+    r.bool()?;
+    r.u64()?;
+    let staking_open = r.bool()?;
+    // The day's budgets, the next table, the suspended games.
+    r.u32()?;
+    r.u32()?;
+    r.u128()?;
+    r.u128()?;
+    r.u64()?;
+    for _ in 0..r.count_of(4)? {
+        r.u32()?;
+    }
+    Some(Market {
+        height,
+        time_ms,
+        epoch,
+        day,
+        genesis,
+        mined,
+        burned,
+        embers,
+        embers_destroyed,
+        unchecked,
+        staking_open,
+        pool_embers: r.u128()?,
+        pool_mine: r.u128()?,
+        bank_embers: r.u128()?,
+        bank_mine: r.u128()?,
+        bank_busy: r.bool()?,
+        bank_traded_epoch: r.u64()?,
+        incentives: r.u128()?,
+    })
+}
+
+/// How many rule-bound accounts the globals leaf carries a balance for (`State::rule`).
+const RULE_ACCOUNTS: usize = 9;
+
 /// A stake's leaf.
 pub fn stake(s: &Stake) -> Vec<u8> {
     let Stake {
@@ -608,6 +708,8 @@ pub fn globals(s: &State) -> Vec<u8> {
     ] {
         w.u128(v);
     }
+    // `read_market` steps over these by their number: a rule-bound account more is caught here.
+    let _: &[u128; RULE_ACCOUNTS] = rule;
     for v in rule {
         w.u128(*v);
     }

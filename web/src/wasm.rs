@@ -2,6 +2,8 @@
 use crate::page::Page;
 use wasm_bindgen::prelude::*;
 
+mod island;
+
 #[wasm_bindgen]
 extern "C" {
     /// What signs for a session whose key is held outside the page: `sign(namespace, message)`,

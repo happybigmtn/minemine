@@ -62,8 +62,9 @@ mod native {
         /// the chain: every process of a network is given the same.
         #[arg(long)]
         window_ms: Option<i64>,
-        /// A test network's own figures for mining (`mine-validator --mining`): the same text, so
-        /// that the anchor is the network's.
+        /// A test network's own figures for mining, as `mine-validator --mining` takes them
+        /// (`mine_node::local::Tuning`). They are in the genesis, so in the anchor: every
+        /// process of a network is given the same.
         #[arg(long)]
         mining: Option<String>,
         #[command(subcommand)]
