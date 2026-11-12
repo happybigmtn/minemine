@@ -1,0 +1,122 @@
+//! The browser gateway's limits as the open internet meets them, on real sockets: a client that
+//! opens connections and sends nothing, a client that forges the proxy's header, and a client
+//! that sends its request's head one byte at a time (docs/build/PHONE.md, "The gateway's limits").
+use mine_gateway::{hub::Hub, ws::WebLimits};
+use mine_node::{local::Local, sim::Sim};
+use std::{
+    io::{Read, Write},
+    net::{Ipv4Addr, TcpListener, TcpStream},
+    thread,
+    time::{Duration, Instant},
+};
+
+fn gateway(limits: WebLimits) -> u16 {
+    let local = Local {
+        validators: 4,
+        players: 4,
+        base_port: 0,
+        hosts: Vec::new(),
+        start_ms: 1_800_000_000_000,
+        tick_ms: 60_000,
+        delay_steps: 300,
+        ceremony_blocks: 30,
+        takeover_blocks: 10,
+    };
+    let hub = Hub::new(Sim::new(local).chain.clone());
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    hub.serve_web_with(listener, limits);
+    port
+}
+
+/// What the gateway sends first on `stream` within `wait`, as text; empty if nothing came.
+fn first_answer(stream: &mut TcpStream, wait: Duration) -> String {
+    stream.set_read_timeout(Some(wait)).unwrap();
+    let mut buf = [0u8; 512];
+    match stream.read(&mut buf) {
+        Ok(n) => String::from_utf8_lossy(&buf[..n]).into_owned(),
+        Err(_) => String::new(),
+    }
+}
+
+fn upgrade(port: u16, forwarded: &[&str]) -> String {
+    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+    let mut head = String::from("GET / HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n");
+    for line in forwarded {
+        head.push_str(&format!("X-Forwarded-For: {line}\r\n"));
+    }
+    head.push_str("\r\n");
+    stream.write_all(head.as_bytes()).unwrap();
+    let answer = first_answer(&mut stream, Duration::from_secs(3));
+    // Held open, as a phone holds its socket.
+    std::mem::forget(stream);
+    answer
+}
+
+#[test]
+fn connections_that_send_nothing_count_against_their_address_at_once() {
+    let port = gateway(WebLimits {
+        connections: 8,
+        per_address: 2,
+        opens_per_ten_seconds: 0,
+        forwarded_by: Vec::new(),
+    });
+    let mut idle: Vec<TcpStream> = (0..2)
+        .map(|_| TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap())
+        .collect();
+    thread::sleep(Duration::from_millis(200));
+    // A third from the same address is turned away before it sends a byte, so that one address
+    // cannot hold the gateway's places with sockets that never speak.
+    let mut third = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+    let answer = first_answer(&mut third, Duration::from_secs(2));
+    assert!(answer.starts_with("HTTP/1.1 429"), "answered {answer:?}");
+    idle.clear();
+}
+
+#[test]
+fn a_client_cannot_choose_its_address_with_a_header_of_its_own() {
+    // The peer is the proxy; the proxy's line is the last. A client's own line before it is not
+    // the address the limit counts.
+    let port = gateway(WebLimits {
+        connections: 8,
+        per_address: 1,
+        opens_per_ten_seconds: 0,
+        forwarded_by: vec![Ipv4Addr::LOCALHOST.into()],
+    });
+    let first = upgrade(port, &["6.6.6.6", "203.0.113.9"]);
+    assert!(first.starts_with("HTTP/1.1 101"), "answered {first:?}");
+    let second = upgrade(port, &["7.7.7.7", "203.0.113.9"]);
+    assert!(second.starts_with("HTTP/1.1 429"), "answered {second:?}");
+    // Another client behind the same proxy is still let in.
+    let other = upgrade(port, &["198.51.100.4"]);
+    assert!(other.starts_with("HTTP/1.1 101"), "answered {other:?}");
+}
+
+#[test]
+fn a_head_sent_a_byte_at_a_time_is_cut_off_at_one_deadline() {
+    let port = gateway(WebLimits::default());
+    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+    let began = Instant::now();
+    let request = b"GET / HTTP/1.1\r\nHost: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx";
+    // A byte every second, each well inside a per-read timeout; the whole head has ten seconds.
+    for byte in request.iter() {
+        if stream.write_all(&[*byte]).is_err() {
+            break;
+        }
+        thread::sleep(Duration::from_secs(1));
+        stream.set_read_timeout(Some(Duration::from_millis(1))).unwrap();
+        let mut buf = [0u8; 256];
+        match stream.read(&mut buf) {
+            // The gateway answered or closed: the deadline held.
+            Ok(_) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut => {}
+            Err(_) => break,
+        }
+        assert!(
+            began.elapsed() < Duration::from_secs(13),
+            "the gateway still waited for the head after {:?}",
+            began.elapsed()
+        );
+    }
+    assert!(began.elapsed() < Duration::from_secs(13));
+}

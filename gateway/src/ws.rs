@@ -33,7 +33,8 @@ use std::{
 const MAX_HEAD: usize = 8 * 1024;
 /// The most bytes of one message from a client: a transaction is a few hundred.
 pub const MAX_MESSAGE: usize = 64 * 1024;
-/// How long a client has to send its request's head.
+/// How long a client has to send its request's head, all of it: one deadline, not a timeout
+/// that each byte starts again.
 const HEAD_TIMEOUT: Duration = Duration::from_secs(10);
 
 const CORS: &str = "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: content-type\r\nAccess-Control-Max-Age: 86400\r\n";
@@ -49,8 +50,10 @@ pub struct WebLimits {
     pub per_address: usize,
     /// The most connections one address may open in ten seconds; 0 is no limit.
     pub opens_per_ten_seconds: u32,
-    /// Proxies whose `X-Forwarded-For` names the client (its last entry). From any other peer
-    /// the header is ignored and the peer's own address is the client's.
+    /// Proxies whose `X-Forwarded-For` names the client: the last entry of all its lines taken
+    /// together, which is the one the proxy added. From any other peer the header is ignored
+    /// and the connection is counted against the peer's address as soon as it is accepted;
+    /// only a connection from a proxy waits for its head to be counted.
     pub forwarded_by: Vec<IpAddr>,
 }
 
@@ -83,23 +86,27 @@ impl Drop for Ticket {
 }
 
 impl Doors {
-    /// A place for a connection just accepted, unless as many are open as the limit allows.
-    fn enter(self: &Arc<Self>) -> Option<Ticket> {
+    /// A place for a connection just accepted from `peer`, unless as many are open as the limit
+    /// allows. A peer that is not a trusted proxy is the client: it is counted against its own
+    /// address here, before it has sent a byte, and turned away if that address is at its limit.
+    fn enter(self: &Arc<Self>, peer: IpAddr, now: Instant) -> Option<Ticket> {
+        let direct = !self.limits.forwarded_by.contains(&peer);
         let mut open = self.open.lock().unwrap();
         if self.limits.connections > 0 && open.all >= self.limits.connections {
+            return None;
+        }
+        if direct && !self.count(&mut open, peer, now) {
             return None;
         }
         open.all += 1;
         Some(Ticket {
             doors: self.clone(),
-            address: None,
+            address: direct.then_some(peer),
         })
     }
 
-    /// Count the connection against its client's address: false if that address has as many
-    /// open as it may, or has opened as many as it may in this window.
-    fn admit(&self, ticket: &mut Ticket, address: IpAddr, now: Instant) -> bool {
-        let mut open = self.open.lock().unwrap();
+    /// Take one of `address`'s places and one of its opens, if it has both left.
+    fn count(&self, open: &mut Open, address: IpAddr, now: Instant) -> bool {
         if open.by_address.len() > 10_000 {
             open.by_address.retain(|_, (n, _)| *n > 0);
         }
@@ -114,19 +121,63 @@ impl Doors {
             return false;
         }
         *n += 1;
+        true
+    }
+
+    /// Count a connection that came through a proxy against the client's address the proxy
+    /// forwarded: false if that address has as many open as it may, or has opened as many as
+    /// it may in this window. A connection already counted at [`Doors::enter`] passes.
+    fn admit(&self, ticket: &mut Ticket, address: IpAddr, now: Instant) -> bool {
+        if ticket.address.is_some() {
+            return true;
+        }
+        let mut open = self.open.lock().unwrap();
+        if !self.count(&mut open, address, now) {
+            return false;
+        }
         ticket.address = Some(address);
         true
     }
 
-    /// The client's address: the peer's, or the last a trusted proxy forwarded.
+    /// The client's address: the peer's, or, from a trusted proxy, the last entry of every
+    /// `X-Forwarded-For` line taken in order. A proxy appends the address it saw; whatever a
+    /// client wrote itself comes before it.
     fn client(&self, peer: IpAddr, head: &Head) -> IpAddr {
         if !self.limits.forwarded_by.contains(&peer) {
             return peer;
         }
-        head.header("x-forwarded-for")
-            .and_then(|v| v.rsplit(',').next())
+        let forwarded: Vec<&str> = head
+            .headers
+            .iter()
+            .filter(|(name, _)| name == "x-forwarded-for")
+            .map(|(_, value)| value.as_str())
+            .collect();
+        forwarded
+            .join(",")
+            .rsplit(',')
+            .next()
             .and_then(|a| a.trim().parse().ok())
             .unwrap_or(peer)
+    }
+}
+
+/// A connection's reads under one deadline while `until` is set: every read is given only the
+/// time left, so a client that sends a byte at a time cannot stretch it.
+struct Timed {
+    stream: TcpStream,
+    until: Option<Instant>,
+}
+
+impl Read for Timed {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if let Some(until) = self.until {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(std::io::ErrorKind::TimedOut.into());
+            }
+            self.stream.set_read_timeout(Some(left))?;
+        }
+        self.stream.read(buf)
     }
 }
 
@@ -325,7 +376,7 @@ impl Head {
     }
 }
 
-fn read_head(reader: &mut BufReader<TcpStream>) -> Option<Head> {
+fn read_head(reader: &mut BufReader<Timed>) -> Option<Head> {
     let mut used = 0;
     let mut line = String::new();
     let mut next = |line: &mut String| -> Option<()> {
@@ -401,7 +452,11 @@ impl Hub {
         });
         thread::spawn(move || {
             for mut stream in listener.incoming().flatten() {
-                let Some(ticket) = doors.enter() else {
+                let Some(ticket) = stream
+                    .peer_addr()
+                    .ok()
+                    .and_then(|peer| doors.enter(peer.ip(), Instant::now()))
+                else {
                     let _ = stream.set_write_timeout(Some(HEAD_TIMEOUT));
                     respond(
                         &mut stream,
@@ -420,9 +475,11 @@ impl Hub {
 
     fn web_connection(self: Arc<Self>, mut stream: TcpStream, mut ticket: Ticket) {
         let _ = stream.set_nodelay(true);
-        let _ = stream.set_read_timeout(Some(HEAD_TIMEOUT));
         let Ok(read) = stream.try_clone() else { return };
-        let mut reader = BufReader::new(read);
+        let mut reader = BufReader::new(Timed {
+            stream: read,
+            until: Some(Instant::now() + HEAD_TIMEOUT),
+        });
         let Some(head) = read_head(&mut reader) else {
             return respond(
                 &mut stream,
@@ -461,6 +518,7 @@ impl Hub {
                     )
                     .is_ok();
                 if accepted {
+                    reader.get_mut().until = None;
                     let _ = stream.set_read_timeout(None);
                     self.web_socket(stream, reader);
                 }
@@ -526,7 +584,7 @@ impl Hub {
         }
     }
 
-    fn web_socket(self: Arc<Self>, stream: TcpStream, mut reader: BufReader<TcpStream>) {
+    fn web_socket(self: Arc<Self>, stream: TcpStream, mut reader: BufReader<Timed>) {
         let out = Arc::new(Mutex::new(stream));
         let subscription = Arc::new(Mutex::new(Subscription::default()));
         let receiver = self.subscribe();
@@ -746,25 +804,43 @@ mod tests {
         assert_eq!(doors.client(proxy, &head(Some("1.2.3.4, 203.0.113.7"))), phone);
         assert_eq!(doors.client(proxy, &head(None)), proxy);
         assert_eq!(doors.client(phone, &head(Some("9.9.9.9"))), phone);
+        // Through the proxy each connection is counted once its head names the client.
         let now = Instant::now();
-        let mut first = doors.enter().unwrap();
-        let mut second = doors.enter().unwrap();
-        let mut third = doors.enter().unwrap();
-        assert!(doors.enter().is_none(), "three in all");
+        let mut first = doors.enter(proxy, now).unwrap();
+        let mut second = doors.enter(proxy, now).unwrap();
+        let mut third = doors.enter(proxy, now).unwrap();
+        assert!(doors.enter(proxy, now).is_none(), "three in all");
         assert!(doors.admit(&mut first, phone, now));
         assert!(doors.admit(&mut second, phone, now));
         assert!(!doors.admit(&mut third, phone, now), "two from one address");
         drop(second);
         // A place is given back when a connection ends, but the opens in the window are not.
-        let mut fourth = doors.enter().unwrap();
+        let mut fourth = doors.enter(proxy, now).unwrap();
         assert!(doors.admit(&mut fourth, phone, now));
         drop(fourth);
-        let mut fifth = doors.enter().unwrap();
+        let mut fifth = doors.enter(proxy, now).unwrap();
         assert!(!doors.admit(&mut fifth, phone, now), "three opens in ten seconds");
         let other: IpAddr = "198.51.100.1".parse().unwrap();
         assert!(doors.admit(&mut fifth, other, now));
         drop((first, third, fifth));
         assert_eq!(doors.open.lock().unwrap().all, 0);
+        // A client that is its own peer is counted when it is accepted, before its head.
+        let direct: IpAddr = "192.0.2.50".parse().unwrap();
+        let held = doors.enter(direct, now).unwrap();
+        assert_eq!(held.address, Some(direct));
+        let also = doors.enter(direct, now).unwrap();
+        assert!(doors.enter(direct, now).is_none(), "two from one address, with no head yet");
+        drop((held, also));
+        // Every forwarded line counts, in order: the proxy's is the last.
+        let two_lines = Head {
+            method: "GET".into(),
+            path: "/".into(),
+            headers: vec![
+                ("x-forwarded-for".into(), "6.6.6.6".into()),
+                ("x-forwarded-for".into(), "203.0.113.7".into()),
+            ],
+        };
+        assert_eq!(doors.client(proxy, &two_lines), phone);
     }
 
     #[test]

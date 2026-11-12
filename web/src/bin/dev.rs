@@ -32,7 +32,7 @@ mod native {
     use mine_node::{local::Local, types::dec};
     use mine_web::harness;
     use std::{
-        net::{Ipv4Addr, SocketAddr},
+        net::SocketAddr,
         sync::Arc,
         thread,
     };
@@ -55,6 +55,10 @@ mod native {
         ceremony_blocks: u64,
         #[arg(long, default_value_t = 40)]
         takeover_blocks: u64,
+        /// Each validator's host, as fleet.sh writes them; every validator is on this machine if
+        /// none are given.
+        #[arg(long, value_delimiter = ',')]
+        hosts: Vec<std::net::IpAddr>,
         #[command(subcommand)]
         command: Command,
     }
@@ -108,7 +112,7 @@ mod native {
 
     fn gateways(local: &Local) -> Vec<SocketAddr> {
         (0..local.validators)
-            .map(|i| SocketAddr::from((Ipv4Addr::LOCALHOST, local.gateway_port(i))))
+            .map(|i| local.gateway_addr(i))
             .collect()
     }
 
@@ -125,7 +129,7 @@ mod native {
             validators: cli.validators,
             players: cli.players,
             base_port: cli.base_port,
-            hosts: Vec::new(),
+            hosts: cli.hosts,
             start_ms: cli.start_ms,
             tick_ms: cli.tick_ms,
             delay_steps: cli.delay_steps,
