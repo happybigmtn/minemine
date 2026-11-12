@@ -67,6 +67,12 @@ impl Sim {
     /// A chain at its genesis.
     pub fn new(local: Local) -> Sim {
         let chain = local.chain();
+        Sim::on(local, chain)
+    }
+
+    /// A chain at a genesis that is the local network's with something changed: `chain` is
+    /// built from `local.genesis()` after the change.
+    pub fn on(local: Local, chain: Chain) -> Sim {
         let (seed_key, _) = ops::keypair::<_, MinSig>(&mut StdRng::seed_from_u64(7));
         Sim {
             time_ms: chain.head.time_ms,

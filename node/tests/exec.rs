@@ -92,6 +92,7 @@ fn eight_seats_play_a_heat_and_only_the_kernel_moves_money() {
     let before: Vec<u128> = keys.iter().map(|k| mine_of(&sim, k)).collect();
     let total = invariants::total_mine(&sim.chain.kernel) + sim.chain.kernel.supply.burned;
     let leaves = sim.chain.leaf_count();
+    let mining = sim.chain.mining.leaves().len() as u64;
 
     let table = seat(&mut sim, &keys, 0);
     let start = sim.chain.tables.clock;
@@ -143,7 +144,10 @@ fn eight_seats_play_a_heat_and_only_the_kernel_moves_money() {
     let played = &sim.chain.kernel.revenue.played_today;
     assert_eq!(played.len(), 8);
     assert!(keys.iter().all(|k| played[&account(k)] == MINE));
-    assert_eq!(sim.chain.leaf_count(), leaves + 8);
+    // Beside them, mining's own: a leaf for each minute that opened while the heat ran, and
+    // for the hour (`docs/build/MINING-CHAIN.md`). They leave when the hour is made final.
+    let opened = sim.chain.mining.leaves().len() as u64 - mining;
+    assert_eq!(sim.chain.leaf_count(), leaves + 8 + opened);
 }
 
 #[test]

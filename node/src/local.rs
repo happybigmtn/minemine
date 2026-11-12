@@ -61,6 +61,68 @@ pub struct Local {
 
 const HOUR: u64 = 3_600_000;
 
+/// A test network's own figures for mining, where it does not use the settled ones: a short
+/// hour so that a run sees hours checked, and small delays so that many scripted miners fit
+/// on one machine. `None` leaves the settled figure. It is set once for a process, before the
+/// genesis is built ([`tune`]), because every process of a network must build the same
+/// genesis and `Local`'s fields are fixed by the crates that construct it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Tuning {
+    /// The kernel's epoch, the mining hour, in milliseconds.
+    pub hour_ms: Option<u64>,
+    /// Minutes in an hour.
+    pub minutes: Option<u32>,
+    /// Squarings in a minute's piece.
+    pub piece: Option<u64>,
+    /// Squarings in the hour's beacon.
+    pub beacon: Option<u64>,
+    /// The grace after a minute's end, in milliseconds.
+    pub grace_ms: Option<u64>,
+    /// The time to answer the lot, in milliseconds.
+    pub proving_ms: Option<u64>,
+    /// Claims in a block.
+    pub claims_per_block: Option<u32>,
+    /// Claims in a minute.
+    pub claims_per_minute: Option<u32>,
+    /// Answers in a block.
+    pub answers_per_block: Option<u32>,
+}
+
+impl Tuning {
+    /// Figures from text such as `hour_ms=240000,minutes=4,piece=2000`. An unknown name or a
+    /// value that is not a number is an error.
+    pub fn parse(text: &str) -> Result<Tuning, String> {
+        let mut t = Tuning::default();
+        for part in text.split(',').filter(|p| !p.is_empty()) {
+            let (name, value) = part.split_once('=').ok_or(format!("no value in {part}"))?;
+            let n: u64 = value
+                .parse()
+                .map_err(|_| format!("{value} is not a number"))?;
+            match name {
+                "hour_ms" => t.hour_ms = Some(n),
+                "minutes" => t.minutes = Some(n as u32),
+                "piece" => t.piece = Some(n),
+                "beacon" => t.beacon = Some(n),
+                "grace_ms" => t.grace_ms = Some(n),
+                "proving_ms" => t.proving_ms = Some(n),
+                "claims_per_block" => t.claims_per_block = Some(n as u32),
+                "claims_per_minute" => t.claims_per_minute = Some(n as u32),
+                "answers_per_block" => t.answers_per_block = Some(n as u32),
+                _ => return Err(format!("{name} is not a figure of mining")),
+            }
+        }
+        Ok(t)
+    }
+}
+
+static TUNING: std::sync::OnceLock<Tuning> = std::sync::OnceLock::new();
+
+/// Sets this process's figures for mining on a local network. Call it once, before anything
+/// builds a genesis; a second call changes nothing and returns false.
+pub fn tune(tuning: Tuning) -> bool {
+    TUNING.set(tuning).is_ok()
+}
+
 /// How many of a local network's players hold ordinary MINE sent by the treasury. The rest hold
 /// mined MINE. It is under the kernel's allowance of general transactions an account may send in
 /// an hour (120), which the treasury's transfers are counted against like anyone's.
@@ -145,6 +207,12 @@ impl Local {
         let mut p = Params::settled(keys, self.start_ms - 5 * HOUR);
         p.faucet_opens_at = 100 * MINE;
         p.tables_open_at = 50 * MINE;
+        if let Some(t) = TUNING.get() {
+            // The genesis stays five of the network's hours before its start.
+            p.epoch_ms = t.hour_ms.unwrap_or(p.epoch_ms);
+            p.genesis_ms = self.start_ms - 5 * p.epoch_ms;
+            p.minutes = t.minutes.unwrap_or(p.minutes);
+        }
         p
     }
 
@@ -180,11 +248,13 @@ impl Local {
             .chain(params.keys.fleet.iter().copied())
             .collect();
         miners.sort();
+        // Every minute of each of the bootstrap's hours.
+        let every = u64::MAX >> (64 - params.minutes.clamp(1, 64));
         let shares: Vec<MinerShare> = miners
             .iter()
             .map(|a| MinerShare {
                 account: *a,
-                minutes: (1 << 60) - 1,
+                minutes: every,
             })
             .collect();
         let mut bootstrap: Vec<Item> = (0..3)
@@ -201,7 +271,7 @@ impl Local {
             // with it.
             // A minute's pool is divided equally and its remainder is not minted, so a hundredth
             // is left aside.
-            let minted = 3 * 60 * params.minute_pool(0) / 100 * 99;
+            let minted = 3 * params.minutes as u128 * params.minute_pool(0) / 100 * 99;
             let kept = minted * (10_000 - params.treasury_shares.total() as u128) / 10_000;
             let each = (kept / funded as u128 / MINE * MINE).min(2_500 * MINE);
             bootstrap.extend((0..funded).map(|i| {
@@ -234,6 +304,15 @@ impl Local {
         node.delay_steps = self.delay_steps;
         node.ceremony_blocks = self.ceremony_blocks;
         node.takeover_blocks = self.takeover_blocks;
+        if let Some(t) = TUNING.get() {
+            node.piece_squarings = t.piece.unwrap_or(node.piece_squarings);
+            node.beacon_squarings = t.beacon.unwrap_or(node.beacon_squarings);
+            node.claim_grace_ms = t.grace_ms.unwrap_or(node.claim_grace_ms);
+            node.proving_ms = t.proving_ms.unwrap_or(node.proving_ms);
+            node.claims_per_block = t.claims_per_block.unwrap_or(node.claims_per_block);
+            node.claims_per_minute = t.claims_per_minute.unwrap_or(node.claims_per_minute);
+            node.answers_per_block = t.answers_per_block.unwrap_or(node.answers_per_block);
+        }
         Genesis {
             name: "draupnir-local".into(),
             params,
