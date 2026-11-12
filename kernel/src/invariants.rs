@@ -390,10 +390,16 @@ pub fn check_block(before: &State, after: &State, effects: &[Effect]) -> Result<
                 let rake = *places == part(*pool, p.rake_places_bps)
                     && *stakers == part(*pool, p.rake_stakers_bps)
                     && *b >= part(*pool, p.rake_burn_bps);
+                // Dust is at most two units for each seat of this table (GDD 9.3; decision 53). A
+                // table seated and paid in one block is held to the most seats a table may have.
                 let dust = *b - part(*pool, p.rake_burn_bps).min(*b);
+                let seats = before
+                    .tables
+                    .get(table)
+                    .map_or(p.max_seats as usize, |t| t.seats.len());
                 if !exact
                     || !rake
-                    || dust > p.dust_per_seat * p.max_seats as Amount
+                    || dust > p.dust_per_seat * seats as Amount
                     || after.tables.contains_key(table)
                 {
                     return Err(Breach::TablePayment(*table));
@@ -535,6 +541,16 @@ pub fn check_block(before: &State, after: &State, effects: &[Effect]) -> Result<
     }
     if mined > scheduled {
         return Err(Breach::Schedule);
+    }
+
+    // 4. No account is removed from the state (GDD 9.3, "An account that holds little";
+    // decision 52).
+    if let Some(gone) = before
+        .accounts
+        .keys()
+        .find(|id| !after.accounts.contains_key(id))
+    {
+        return Err(Breach::Balances(*gone));
     }
 
     // 16. The ladder moves only down, one power of ten at a time, and only with its effect.

@@ -348,6 +348,54 @@ fn a_division_must_name_every_seat_once() {
 }
 
 #[test]
+fn each_part_of_the_rake_rounds_down_on_a_pool_that_is_not_a_multiple_of_200_units() {
+    // A ladder of 333 units: two seats make a pool of 666 (GDD 9.3, "Rounding, and dust";
+    // decision 53). 1% is 6.66, and 0.5% is 3.33 twice.
+    let mut p = settled();
+    p.tiers = vec![333, 3_330];
+    p.first_grant = 20 * 333;
+    p.daily_light = 2 * 333;
+    let mut c = Chain::new(p);
+    c.open_tables();
+    c.fund(&[(u(1), 1), (u(2), 1)]);
+    c.seat(0, 1, LOWEST, &[u(1), u(2)]);
+    // The seats are paid the pool less the three parts, each rounded down: 654, two units more
+    // than 98%. One unit over is refused.
+    c.refuse_item(settle(0, vec![655, 0]), Refusal::SplitDoesNotAddUp);
+    // Two seats allow four units of dust; five is refused.
+    c.refuse_item(settle(0, vec![649, 0]), Refusal::SplitDoesNotAddUp);
+    let effects = c.settle(0, vec![400, 250]);
+    assert_eq!(
+        effects,
+        vec![Effect::TablePaid {
+            table: TableId(0),
+            pool: 666,
+            paid: 650,
+            // 6 of rake and 4 of dust.
+            burned: 10,
+            places: 3,
+            stakers: 3,
+            fault: false,
+        }]
+    );
+}
+
+#[test]
+fn no_account_is_removed_however_little_it_holds() {
+    let mut c = tables();
+    // An account emptied to nothing, and one that was only ever credited a share's dust.
+    c.run(u(1), transfer(u(2), 250 * MINE));
+    assert_eq!(c.mine_of(u(1)), 0);
+    c.mine(&[(u(77), 1), (u(78), 1), (u(79), 1)]);
+    for day in 1..400 {
+        c.goto(day, 0, vec![]);
+    }
+    assert!(c.s.accounts.contains_key(&u(1)));
+    assert_eq!(c.credited_of(u(77)), 83_333_333_333_333_333_333);
+    assert_eq!(c.nonce_of(u(1)), 1);
+}
+
+#[test]
 fn dust_within_two_units_a_seat_is_burned_and_more_is_refused() {
     let mut c = tables();
     c.seat(0, 1, LOWEST, &eight());
