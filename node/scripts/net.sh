@@ -24,7 +24,10 @@ case "$cmd" in
   stop)
     for f in "$run"/v*.pid; do
       [ -e "$f" ] || continue
-      kill "$(cat "$f")" 2>/dev/null || true
+      pid=$(cat "$f")
+      kill "$pid" 2>/dev/null || true
+      # Wait for it to be gone, so that its ports are free for the next network.
+      for _ in $(seq 1 50); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
       rm -f "$f"
     done
     ;;

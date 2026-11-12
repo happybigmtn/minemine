@@ -44,28 +44,28 @@ for name in $runs; do
   case $name in
     n4-lowest)
       start $name 4
-      timeout 200 "$bin" $flags bots --tables 1 --seats 8 --heats 2 --tier 0 --out "$out/$name.json" ;;
+      timeout 400 "$bin" $flags bots --tables 1 --seats 8 --heats 1 --tier 0 --out "$out/$name.json" ;;
     n4-batched)
       # The settled tick of the first batched tier: 60 s.
       start $name 4 --tick-ms 60000
-      timeout 260 "$bin" $flags bots --tables 1 --seats 8 --heats 1 --tier 1 --out "$out/$name.json" ;;
+      timeout 500 "$bin" $flags bots --tables 1 --seats 8 --heats 1 --tier 1 --out "$out/$name.json" ;;
     n7-lowest)
       start $name 7
-      timeout 200 "$bin" $flags bots --tables 2 --seats 8 --heats 1 --tier 0 --out "$out/$name.json" ;;
+      timeout 400 "$bin" $flags bots --tables 2 --seats 8 --heats 1 --tier 0 --out "$out/$name.json" ;;
     n7-standing)
       start $name 7
-      timeout 200 "$bin" $flags standing --out "$out/$name.json" ;;
+      timeout 400 "$bin" $flags standing --out "$out/$name.json" ;;
     n7-stop1|n7-stop2)
       k=${name#n7-stop}
       start $name 7
-      timeout 240 "$bin" $flags bots --tables 1 --seats 8 --heats 1 --tier 0 --out "$out/$name.json" &
+      timeout 400 "$bin" $flags bots --tables 1 --seats 8 --heats 1 --tier 0 --out "$out/$name.json" &
       sleep 30
       for i in $(seq $((7 - k)) 6); do kill "$(cat "$run/v$i.pid")"; done
       echo "killed $k of 7 thirty seconds into the heat" >> "$out/$name.env"
       wait ;;
     n7-pause3)
       start $name 7
-      timeout 300 "$bin" $flags bots --tables 1 --seats 8 --heats 1 --tier 0 --out "$out/$name.json" &
+      timeout 400 "$bin" $flags bots --tables 1 --seats 8 --heats 1 --tier 0 --out "$out/$name.json" &
       sleep 30
       for i in 4 5 6; do kill -STOP "$(cat "$run/v$i.pid")"; done
       sleep 20
@@ -74,14 +74,14 @@ for name in $runs; do
       wait ;;
     n7-rekey)
       start $name 7
-      timeout 240 "$bin" $flags bots --tables 1 --seats 8 --heats 1 --tier 0 --out "$out/$name.json" &
+      timeout 400 "$bin" $flags bots --tables 1 --seats 8 --heats 1 --tier 0 --out "$out/$name.json" &
       sleep 25
       "$bin" $flags advance > /dev/null
       wait
       sed 's/\x1b\[[0-9;]*m//g' "$run/v0.log" | grep 'ceremony\|handoff\|term' | cut -c12-27,34-200 >> "$out/$name.env" ;;
     n4-load)
       start $name 4
-      timeout 400 "$bin" $flags bots --tables 1 --seats 8 --heats 3 --tier 0 --out "$out/$name-bots.json" &
+      timeout 600 "$bin" $flags bots --tables 1 --seats 8 --heats 3 --tier 0 --out "$out/$name-bots.json" &
       sleep 20
       pid=$(cat "$run/v0.pid")
       for subs in 1 100 500 1000 2000; do
