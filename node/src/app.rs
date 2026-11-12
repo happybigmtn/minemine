@@ -1840,6 +1840,7 @@ mod tests {
             takeover_blocks: 10,
             hosts: Vec::new(),
             house_min: false,
+            window_ms: None,
         };
         let mut chain = local.chain();
         let id = chain.config.chain_id;

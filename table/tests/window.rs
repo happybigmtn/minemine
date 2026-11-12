@@ -276,7 +276,12 @@ fn a_heat_with_a_dead_leader_at_every_close_still_runs_eighty_four_seconds_on_th
 /// A table of eight ordinary seats at High or Low, whose calls are sealed. Every seat seals a
 /// call in the first block of round 0's act phase. Returns the reveals, in seat order.
 fn sealed_table() -> (Sim, u64, Vec<Send>) {
-    let mut sim = Sim::new(8, |_| {});
+    sealed_table_with(|_| {})
+}
+
+/// [`sealed_table`] under rules changed by `rules`.
+fn sealed_table_with(rules: impl FnOnce(&mut mine_table::Rules)) -> (Sim, u64, Vec<Send>) {
+    let mut sim = Sim::new(8, rules);
     let sends = (0..8)
         .map(|i| sim.enter_game(user(i), 0, HIGHLOW))
         .collect();
@@ -388,4 +393,61 @@ fn with_every_block_on_time_the_reveal_window_is_the_clocks_as_before() {
     // 0.75 s after the phase's end is the fourth 200 ms block after the block that closed it at
     // the latest, and the third at the earliest: the block count never binds.
     assert!((3..=4).contains(&blocks), "{blocks}");
+}
+
+/// A sealed table under a window of `window_ms`, at the block that closes round 0's sealing,
+/// with the table's clock at that block. The seals are in; the reveals are returned.
+fn at_the_sealing_close(window_ms: i64) -> (Sim, u64, Vec<Send>, u64) {
+    let (mut sim, table, reveals) = sealed_table_with(|r| r.window_ms = window_ms);
+    while stage(&sim, table) == "play" {
+        sim.block(200, Vec::new());
+    }
+    assert_eq!(stage(&sim, table), "reveal");
+    let closed_at = sim.time_ms;
+    (sim, table, reveals, closed_at)
+}
+
+/// Reveal every seal in the first block at or after `after_ms` from the close, and say how many
+/// reveals the chain took and how many seats it counted as withholding.
+fn reveal_at(window_ms: i64, after_ms: u64) -> (usize, usize) {
+    let (mut sim, table, reveals, closed_at) = at_the_sealing_close(window_ms);
+    let mut missed_seats = 0;
+    while sim.time_ms + 200 < closed_at + after_ms {
+        missed_seats += missed(&sim.block(200, Vec::new()));
+    }
+    let events = sim.block(200, reveals);
+    missed_seats += missed(&events);
+    let taken = sim.results.iter().filter(|r| r.is_ok()).count();
+    while stage(&sim, table) == "reveal" {
+        missed_seats += missed(&sim.block(200, Vec::new()));
+    }
+    (taken, missed_seats)
+}
+
+#[test]
+fn a_network_with_a_window_of_1500_ms_holds_a_reveal_at_1200_and_refuses_one_at_1700() {
+    // The window is a rule of the network (`--window-ms`, `Local::window_ms`): here 1.5 s.
+    assert_eq!(
+        reveal_at(1_500, 1_200),
+        (8, 0),
+        "every reveal 1.2 s after the close is taken"
+    );
+    assert_eq!(
+        reveal_at(1_500, 1_700),
+        (0, 8),
+        "1.7 s after the close the window is over"
+    );
+    // Under the settled rules' 0.75 s, the same reveal at 1.2 s is too late.
+    assert_eq!(reveal_at(750, 1_200), (0, 8));
+    // Each round of a sealed game waits the longer window: the reveal stage lasts it.
+    let blocks = |window_ms| {
+        let (mut sim, table, _, _) = at_the_sealing_close(window_ms);
+        let mut n = 0;
+        while stage(&sim, table) == "reveal" {
+            sim.block(200, Vec::new());
+            n += 1;
+        }
+        n
+    };
+    assert!((7..=8).contains(&blocks(1_500)), "{}", blocks(1_500));
 }

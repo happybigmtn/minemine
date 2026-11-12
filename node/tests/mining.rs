@@ -36,6 +36,7 @@ fn sim() -> Sim {
         takeover_blocks: 10,
         hosts: Vec::new(),
         house_min: false,
+        window_ms: None,
     });
     sim.check_root = true;
     sim

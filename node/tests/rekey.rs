@@ -30,6 +30,7 @@ fn local() -> Local {
         takeover_blocks: 12,
         hosts: Vec::new(),
         house_min: false,
+        window_ms: None,
     }
 }
 

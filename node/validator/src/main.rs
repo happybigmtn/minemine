@@ -62,6 +62,10 @@ struct Cli {
     /// a rule of the chain, so every process of a network is given the same.
     #[arg(long)]
     no_house_min: bool,
+    /// The opening and reveal window in milliseconds, if not the settled rules' 750. A rule of
+    /// the chain: every process of a network is given the same.
+    #[arg(long)]
+    window_ms: Option<i64>,
     #[command(subcommand)]
     command: Command,
 }
@@ -196,6 +200,7 @@ fn main() {
         takeover_blocks: cli.takeover_blocks,
         hosts: cli.hosts,
         house_min: !cli.no_house_min,
+        window_ms: cli.window_ms,
     };
     assert!(
         local.hosts.is_empty() || local.hosts.len() == local.validators,

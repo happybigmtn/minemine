@@ -53,6 +53,10 @@ pub struct Local {
     /// Off, eight people fill a table alone and only a newcomer's waiting table has house
     /// seats; the tests written for eight people at a table run on such a chain.
     pub house_min: bool,
+    /// The opening and reveal window in milliseconds of the table's clock (`Rules::window_ms`),
+    /// when the network sets one; the settled rules' 750 if not. It is in the rules, so a
+    /// network with another window has another rules hash and anchor.
+    pub window_ms: Option<i64>,
 }
 
 const HOUR: u64 = 3_600_000;
@@ -149,6 +153,9 @@ impl Local {
     pub fn table_rules(&self) -> Rules {
         let mut rules = Rules::settled(MINE);
         rules.house_floor = self.house_min;
+        if let Some(window) = self.window_ms {
+            rules.window_ms = window;
+        }
         if self.tick_ms > 0 {
             for tier in rules.tiers.iter_mut().skip(1) {
                 tier.tick_ms = self.tick_ms;

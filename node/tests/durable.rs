@@ -67,6 +67,7 @@ fn local(validators: usize) -> Local {
         takeover_blocks: 10,
         hosts: Vec::new(),
         house_min: false,
+        window_ms: None,
     }
 }
 
