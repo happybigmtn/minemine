@@ -43,7 +43,7 @@ proptest! {
     fn supply_is_what_the_mint_rule_issued_less_what_was_burned(data in scripts(12_000)) {
         let mut worst = Ok(());
         let played = play(quick_params(), &data, 2_000, |_, _, after, _| {
-            let all = after.params.pool_mine + 2 * after.params.mined_cap;
+            let all = after.params.all_mine;
             if total_mine(after) != issued_mine(after) || total_mine(after) > all || total_embers(after) > after.supply.embers {
                 worst = Err((after.height, total_mine(after), issued_mine(after)));
             }

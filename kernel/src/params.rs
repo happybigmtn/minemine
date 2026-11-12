@@ -79,6 +79,10 @@ pub struct Params {
     pub day_epochs: u64,
 
     // ---- Supply and mining (GDD 9.1; frozen by 10.6) ----
+    /// All MINE there can ever be: one billion (GDD 9.1, "Where all MINE comes from"; the owner's
+    /// "something like 1b in total"). Genesis requires the pool's tenth, what work can mine and
+    /// the treasury's equal credit to add up to exactly this.
+    pub all_mine: Amount,
     /// MINE created in the Ember's pool at the first block: 100 million.
     pub pool_mine: Amount,
     /// The most that work can ever mine: 450 million. The treasury's credit has the same bound.
@@ -258,6 +262,7 @@ impl Params {
             genesis_ms,
             epoch_ms: 3_600_000,
             day_epochs: 24,
+            all_mine: 1_000_000_000 * MINE,
             pool_mine: 100_000_000 * MINE,
             mined_cap: 450_000_000 * MINE,
             epoch_pool: 15_000 * MINE,
@@ -360,13 +365,17 @@ impl Params {
         if self.pool_mine == 0 || self.pool_embers == 0 {
             return Err("the pool needs both reserves");
         }
-        if self
+        // GDD 9.1: all MINE is the pool's part, what is mined by work, and the treasury's credit,
+        // one for one with what is mined.
+        let parts = self
             .pool_mine
             .checked_add(self.mined_cap)
-            .and_then(|v| v.checked_add(self.mined_cap))
-            .is_none_or(|all| all > u128::MAX / 4)
-        {
+            .and_then(|v| v.checked_add(self.mined_cap));
+        if parts.is_none_or(|all| all > u128::MAX / 4) {
             return Err("all MINE must leave room for sums");
+        }
+        if parts != Some(self.all_mine) {
+            return Err("the pool, the mined part and the treasury's equal part must be all MINE");
         }
         // The schedule's whole sum, twice the first pool times the era, must not pass the cap.
         let schedule = self

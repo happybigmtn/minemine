@@ -161,6 +161,10 @@ pub fn check_state(s: &State) -> Result<(), Breach> {
     if held != issued {
         return Err(Breach::Supply { held, issued });
     }
+    // 1. Never more than all MINE: one billion (GDD 9.1).
+    if issued > p.all_mine || s.supply.genesis != p.pool_mine {
+        return Err(Breach::Supply { held, issued });
+    }
     // 2 and 15. The mined total never passes its cap, and the treasury's credit equals it.
     if s.supply.mined > p.mined_cap || s.supply.treasury_credit != s.supply.mined {
         return Err(Breach::Schedule);
