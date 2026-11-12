@@ -9,12 +9,12 @@ use mine_core::{
     hex, keccak256, parse_hex, Action, ActionSpec, Hash, Json, PhaseKind, PhaseSpec, Rng, SeatView,
     View,
 };
-use mine_kernel::{Lobby, TxBody};
+use mine_kernel::{GameId, Lobby, TxBody};
 use mine_node::{
-    exec::Genesis,
+    exec::{table_key, Genesis},
     types::{key_of, Call, Key, Tx},
 };
-use mine_table::{chain_root, link_at, Commit, PlayCall};
+use mine_table::{chain_root, entropy::MAX_LINKS, link_at, Commit, PlayCall};
 use std::{
     collections::BTreeMap,
     io::{BufRead, BufReader, Write},
@@ -133,6 +133,133 @@ fn parse_view(json: &Json) -> Option<View> {
         legal: legal.collect(),
         table: json.get("table")?.clone(),
     })
+}
+
+/// The least time between two rounds an agent will believe: no launch game's round is shorter
+/// than six seconds (GDD section 13), so a table said to be a round further on sooner than this
+/// is not believed yet.
+pub const ROUND_FLOOR_MS: u64 = 5_000;
+
+/// One receipt of a block message: the transaction's id, whether it was carried out, and the
+/// refusal's code. None for anything that is not shaped so.
+pub fn receipt(tx: &Json) -> Option<(&str, bool, &str)> {
+    match tx.as_arr()? {
+        [id, ok, why, ..] => Some((id.as_str()?, ok.as_bool()?, why.as_str().unwrap_or(""))),
+        _ => None,
+    }
+}
+
+/// Which round a seat will open next. Opening a round gives its link, and a link opens every
+/// link before it, so a seat must never open a round because it was told to: only the round it
+/// has itself come to, one at a time.
+#[derive(Clone, Copy, Debug)]
+pub struct OpenGate {
+    /// The round the seat will open next; none until it has seen the heat's first round.
+    next: Option<u32>,
+    /// The first round it saw, and how many rounds a heat can open.
+    first: u32,
+    openings: u32,
+    floor: Duration,
+    moved: Option<Instant>,
+}
+
+impl OpenGate {
+    /// A gate for a heat that opens at most `openings` times, in which two rounds are never
+    /// closer than `floor`.
+    pub fn new(openings: u32, floor: Duration) -> OpenGate {
+        OpenGate {
+            next: None,
+            first: 0,
+            openings,
+            floor,
+            moved: None,
+        }
+    }
+
+    /// The heat opens at most `openings` times: the figure of the game the table plays.
+    pub fn limit(&mut self, openings: u32) {
+        self.openings = self.openings.min(openings);
+    }
+
+    /// The table is in round `current`. The first round seen is where the seat starts. After
+    /// that the seat moves on one round at a time, and only if it has opened the round before
+    /// or enough time has passed for that round to have gone by without it.
+    pub fn observe(&mut self, current: u32, now: Instant) {
+        match self.next {
+            None => {
+                self.next = Some(current);
+                self.first = current;
+                self.moved = Some(now);
+            }
+            Some(next) if current == next + 1 => {
+                let waited = self
+                    .moved
+                    .is_none_or(|at| now.duration_since(at) >= self.floor);
+                if waited {
+                    self.next = Some(current);
+                    self.moved = Some(now);
+                }
+            }
+            Some(_) => {}
+        }
+    }
+
+    /// Whether to open `round` now, the table being in round `current`. True once for a round.
+    pub fn take(&mut self, round: u32, current: u32, now: Instant) -> bool {
+        let expected = self.next == Some(round) && round == current;
+        if !expected || round - self.first >= self.openings {
+            return false;
+        }
+        self.next = Some(round + 1);
+        self.moved = Some(now);
+        true
+    }
+}
+
+/// A block message did not prove its table's state: it named another leaf, its proof does not
+/// hold under the verified root, or the leaf is not a table's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NotProven;
+
+/// A table's leaf as a certified root commits to it, from a block message. The key is computed
+/// here from the table's number and the height is the caller's, the verified block's: nothing
+/// the message says about either is used, and a message that names another key is refused.
+/// `Ok(None)` if the message carries no proof or the table has no leaf; `Err` if what it
+/// carries does not prove this table's state at that height.
+pub fn proven_leaf(
+    light: &Light,
+    height: u64,
+    table: u64,
+    message: &Json,
+) -> Result<Option<Option<Json>>, NotProven> {
+    let Some(proof) = message
+        .get("proof")
+        .and_then(Json::as_str)
+        .and_then(parse_hex)
+    else {
+        return Ok(None);
+    };
+    let key = table_key(table);
+    if parse_hex(str_field(message, "leafKey")).as_deref() != Some(&key[..]) {
+        return Err(NotProven);
+    }
+    let leaf = message
+        .get("leaf")
+        .and_then(Json::as_str)
+        .and_then(parse_hex);
+    light
+        .read(height, &key, leaf.as_deref(), &proof)
+        .map_err(|_| NotProven)?;
+    let parsed = match leaf {
+        None => None,
+        Some(bytes) => Some(
+            String::from_utf8(bytes)
+                .ok()
+                .and_then(|text| Json::parse(&text).ok())
+                .ok_or(NotProven)?,
+        ),
+    };
+    Ok(Some(parsed))
 }
 
 /// What one agent saw of one heat.
@@ -302,17 +429,24 @@ impl Agent {
                 return false;
             };
             for tx in message.get("txs").and_then(Json::as_arr).unwrap_or(&[]) {
-                if let Some([got, ok, _]) = tx.as_arr() {
-                    if got.as_str() == Some(&id) {
-                        return ok.as_bool() == Some(true);
+                if let Some((got, ok, _)) = receipt(tx) {
+                    if got == id {
+                        return ok;
                     }
                 }
             }
         }
     }
 
-    /// Check a block message as a light client does. None if this agent is not one.
-    fn verify(&mut self, message: &Json, report: &mut HeatReport) -> Option<Seen> {
+    /// Check a block message as a light client does. None if this agent is not one, or the
+    /// block did not verify. With a table named, the second part is that table's leaf as the
+    /// certified root commits to it: the only thing a light agent takes the table's stage from.
+    fn verify(
+        &mut self,
+        message: &Json,
+        table: Option<u64>,
+        report: &mut HeatReport,
+    ) -> Option<(Seen, Option<Json>)> {
         let light = self.light.as_mut()?;
         if let Some(handoff) = message
             .get("handoff")
@@ -328,39 +462,33 @@ impl Agent {
             .get("certificate")
             .and_then(Json::as_str)
             .and_then(parse_hex);
-        match light.block(&block, certificate.as_deref()) {
-            Ok(seen) => {
-                if matches!(seen, Seen::Final(_)) {
-                    report.certificates += 1;
-                    // The table's state, as the certified root commits to it.
-                    if let Some(proof) = message
-                        .get("proof")
-                        .and_then(Json::as_str)
-                        .and_then(parse_hex)
-                    {
-                        let key = parse_hex(str_field(message, "leafKey")).unwrap_or_default();
-                        let leaf = message
-                            .get("leaf")
-                            .and_then(Json::as_str)
-                            .and_then(parse_hex);
-                        match light.read(
-                            int_field(message, "height") as u64,
-                            &key,
-                            leaf.as_deref(),
-                            &proof,
-                        ) {
-                            Ok(()) => report.proofs += 1,
-                            Err(_) => report.proofs_bad += 1,
-                        }
-                    }
-                }
-                Some(seen)
-            }
+        let seen = match light.block(&block, certificate.as_deref()) {
+            Ok(seen) => seen,
             Err(_) => {
                 report.certificates_bad += 1;
+                return None;
+            }
+        };
+        // The height is the verified block's own, never the one the message states.
+        let Seen::Final(heights) = &seen else {
+            return Some((seen, None));
+        };
+        report.certificates += 1;
+        let (Some(height), Some(table)) = (heights.last().copied(), table) else {
+            return Some((seen, None));
+        };
+        let leaf = match proven_leaf(light, height, table, message) {
+            Ok(Some(leaf)) => {
+                report.proofs += 1;
+                leaf
+            }
+            Ok(None) => None,
+            Err(NotProven) => {
+                report.proofs_bad += 1;
                 None
             }
-        }
+        };
+        Some((seen, leaf))
     }
 
     /// Buy in at a tier's public lobby and play the heat to its end. `heat` numbers the secret
@@ -413,7 +541,7 @@ impl Agent {
         let mut seat: Option<usize> = None;
         let mut started: Option<(Instant, i64)> = None;
         let mut acting = 0usize;
-        let mut opened: Option<u32> = None;
+        let mut gate = OpenGate::new(MAX_LINKS, Duration::from_millis(ROUND_FLOOR_MS));
         loop {
             let Some(message) = self.conn.until("block") else {
                 // What was sent to a gateway that died may never have reached a block.
@@ -424,21 +552,21 @@ impl Agent {
                 continue;
             };
             let now = Instant::now();
-            let seen = self.verify(&message, &mut report);
+            let verified = self.verify(&message, table, &mut report);
             if started.is_some() {
                 report.blocks += 1;
                 report.block_bytes += int_field(&message, "size") as u64;
             }
             for tx in message.get("txs").and_then(Json::as_arr).unwrap_or(&[]) {
-                let Some(tx) = tx.as_arr() else { continue };
-                if let Some(at) = self.pending.remove(tx[0].as_str().unwrap_or("")) {
+                let Some((id, ok, why)) = receipt(tx) else {
+                    continue;
+                };
+                if let Some(at) = self.pending.remove(id) {
                     report
                         .latencies
                         .push(now.duration_since(at).as_millis() as u64);
-                    if tx[1].as_bool() == Some(false) {
-                        report
-                            .refused
-                            .push(tx[2].as_str().unwrap_or("").to_string());
+                    if !ok {
+                        report.refused.push(why.to_string());
                     }
                     acting = acting.saturating_sub(1);
                 }
@@ -509,20 +637,35 @@ impl Agent {
             let Some(table_view) = message.get("table") else {
                 continue;
             };
-            let summary = table_view.get("summary").unwrap_or(&Json::Null);
+            // The stage this agent acts on. A light agent takes it from the table's leaf as
+            // proven under the root it has just verified, and from nothing else: a block that
+            // came with no certificate, or with no proof of the table, moves it to nothing. An
+            // agent that is not a light client has only the gateway's word, and says so.
+            let stated = table_view.get("summary").unwrap_or(&Json::Null);
+            let summary = match (&self.light, &verified) {
+                (None, _) => stated,
+                (Some(_), Some((Seen::Final(_), Some(leaf)))) => {
+                    leaf.get("summary").unwrap_or(&Json::Null)
+                }
+                (Some(_), _) => continue,
+            };
             if str_field(summary, "table") != id.to_string() {
                 continue;
             }
+            let current = int_field(summary, "round") as u32;
+            if let Some(game) = mine_table::games::game(GameId(int_field(summary, "game") as u32)) {
+                gate.limit(game.openings);
+            }
+            gate.observe(current, Instant::now());
             let stage = summary.get("stage").unwrap_or(&Json::Null);
             match str_field(stage, "t") {
                 "opening" => {
                     // The device opens only once it holds the certificate of the block in which
-                    // betting closed (GDD 10.5, step 3). A light client has just checked it; a
-                    // block that is final only through a descendant is waited out.
+                    // betting closed (GDD 10.5, step 3), and only the round it expects: a link
+                    // opens every link before it, so a round named early by a gateway would
+                    // give away the rounds between.
                     let round = int_field(stage, "round") as u32;
-                    let certified = self.light.is_none() || matches!(seen, Some(Seen::Final(_)));
-                    if opened != Some(round) && certified {
-                        opened = Some(round);
+                    if gate.take(round, current, Instant::now()) {
                         if let Some(link) = link_at(&secret, round) {
                             report.tx_bytes += self.submit(Call::Play(PlayCall::Open {
                                 table: id,

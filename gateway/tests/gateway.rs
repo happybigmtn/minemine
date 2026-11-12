@@ -11,7 +11,7 @@ use commonware_parallel::Sequential;
 use commonware_utils::{channel::mpsc, non_empty};
 use mine_core::{hex, parse_hex, Json};
 use mine_gateway::{
-    agent::{summarize, Agent, Conn},
+    agent::{proven_leaf, receipt, summarize, Agent, Conn, NotProven, OpenGate},
     hub::{description, Allowance, Hub, Subscription, QUOTA_WINDOW},
     light::{Light, LightError, Seen},
 };
@@ -509,4 +509,172 @@ fn agents_play_a_heat_through_the_gateway_and_one_of_them_checks_everything() {
         .unwrap()
         .description(&about)
         .expect("the description checks");
+}
+
+#[test]
+fn a_receipt_that_is_not_shaped_as_one_is_passed_over() {
+    // The second review's third finding: a gateway's array was indexed without a look at its length.
+    let parse = |text: &str| Json::parse(text).unwrap();
+    assert_eq!(
+        receipt(&parse(r#"["0xab",true,""]"#)),
+        Some(("0xab", true, ""))
+    );
+    assert_eq!(
+        receipt(&parse(r#"["0xab",false,"kernel/Insufficient"]"#)),
+        Some(("0xab", false, "kernel/Insufficient"))
+    );
+    for bad in [
+        "[]",
+        r#"["0xab"]"#,
+        r#"["0xab",true]"#,
+        r#"[1,true,""]"#,
+        r#"["0xab","yes",""]"#,
+        "7",
+        "{}",
+        "null",
+    ] {
+        assert_eq!(receipt(&parse(bad)), None, "{bad}");
+    }
+}
+
+#[test]
+fn a_seat_opens_only_the_round_it_has_come_to() {
+    // The second review's first finding: a link opens every link before it, so a seat that
+    // opened whatever round it was shown could be made to give away rounds not yet played.
+    let floor = Duration::from_secs(5);
+    let t0 = Instant::now();
+    let at = |seconds: u64| t0 + Duration::from_secs(seconds);
+    let mut gate = OpenGate::new(16, floor);
+    gate.limit(6);
+    // The heat starts in round 0. A gateway that names round 4 at once is not believed.
+    gate.observe(0, at(0));
+    assert!(!gate.take(4, 4, at(1)));
+    assert!(
+        !gate.take(1, 0, at(1)),
+        "the stage names a round the table is not in"
+    );
+    gate.observe(5, at(2));
+    assert!(
+        !gate.take(5, 5, at(2)),
+        "the table cannot have jumped five rounds"
+    );
+    // Its own round opens, once.
+    assert!(gate.take(0, 0, at(9)));
+    assert!(!gate.take(0, 0, at(9)));
+    // The next round opens when the table is in it, and not before.
+    assert!(!gate.take(1, 0, at(10)));
+    gate.observe(1, at(14));
+    assert!(gate.take(1, 1, at(23)));
+    // A round the seat missed is passed only after a round's time, one round at a time.
+    gate.observe(3, at(24));
+    assert!(!gate.take(3, 3, at(24)));
+    gate.observe(3, at(25));
+    assert!(
+        !gate.take(3, 3, at(25)),
+        "round 2 was neither opened nor waited out"
+    );
+    gate.observe(3, at(27));
+    assert!(
+        !gate.take(3, 3, at(27)),
+        "a round cannot pass in four seconds"
+    );
+    gate.observe(3, at(29));
+    assert!(gate.take(3, 3, at(30)));
+    // And never past the heat's count of openings.
+    let mut gate = OpenGate::new(16, Duration::ZERO);
+    gate.limit(6);
+    gate.observe(0, at(0));
+    for round in 0..6 {
+        gate.observe(round, at(40 + round as u64));
+        assert!(gate.take(round, round, at(40 + round as u64)));
+    }
+    gate.observe(6, at(50));
+    assert!(!gate.take(6, 6, at(50)));
+}
+
+#[test]
+fn a_tables_state_is_taken_only_from_its_own_leaf_at_the_verified_height() {
+    // The second review's second finding: the key and the height of a proof came from the
+    // gateway's message, so a true proof of another leaf, or of another height, passed.
+    let mut w = world();
+    let hub = Hub::new(w.sim.chain.clone());
+    let keys: Vec<_> = (0..8).map(|i| w.sim.local.player_key(i)).collect();
+    let calls = keys.iter().map(|k| (k, w.sim.enter(k, 0, 0))).collect();
+    let txs = w.sim.sign(calls);
+    w.sim.block(200, txs);
+    let outcome = w.sim.block(200, Vec::new());
+    let table = w.sim.table_of(&keys[0]).expect("the eight were seated");
+    let block = w.sim.last.clone().unwrap();
+    let certificate = certify(&w.signers, 3, &block);
+    hub.publish(Published {
+        block: Arc::new(block.clone()),
+        digest: block.digest(),
+        certificate: Some(certificate.clone()),
+        chain: Arc::new(w.sim.chain.clone()),
+        outcome: Arc::new(outcome),
+    });
+    w.light.block(&block.encode(), Some(&certificate)).unwrap();
+    let height = block.height;
+
+    let mut reads = Allowance::new(Instant::now());
+    let mut read = |key: &[u8]| {
+        hub.answer(
+            &Json::obj([("t", Json::from("read")), ("key", Json::from(hex(key)))]),
+            &subscription(),
+            &mut reads,
+            Instant::now(),
+        )
+        .unwrap()
+    };
+    let message = |from: &Json, stated_height: u64| {
+        Json::obj([
+            ("height", Json::Int(stated_height as i64)),
+            ("leafKey", from.get("key").unwrap().clone()),
+            ("leaf", from.get("leaf").unwrap().clone()),
+            ("proof", from.get("proof").unwrap().clone()),
+        ])
+    };
+    // The table's own leaf, proven: its stage is read from it.
+    let own = read(&mine_node::exec::table_key(table));
+    let leaf = proven_leaf(&w.light, height, table, &message(&own, height))
+        .unwrap()
+        .unwrap()
+        .expect("the table has a leaf");
+    assert_eq!(
+        leaf.get("summary").unwrap().get("table").unwrap().as_str(),
+        Some(table.to_string().as_str())
+    );
+    // The height the message states is not used: a lie about it changes nothing.
+    assert!(proven_leaf(&w.light, height, table, &message(&own, 1)).is_ok());
+    // A true proof of another leaf is not a proof of this table.
+    let account = read(&account_key(&key_of(&keys[0].public_key())));
+    assert_eq!(
+        proven_leaf(&w.light, height, table, &message(&account, height)),
+        Err(NotProven)
+    );
+    // Nor is this table's proof a proof of another table, nor at a height not verified.
+    assert_eq!(
+        proven_leaf(&w.light, height, table + 1, &message(&own, height)),
+        Err(NotProven)
+    );
+    assert_eq!(
+        proven_leaf(&w.light, height + 1, table, &message(&own, height + 1)),
+        Err(NotProven)
+    );
+    // A table that is gone is proven gone.
+    let gone = read(&mine_node::exec::table_key(table + 7));
+    assert_eq!(
+        proven_leaf(&w.light, height, table + 7, &message(&gone, height)),
+        Ok(Some(None))
+    );
+    // A message with no proof proves nothing, and says so.
+    assert_eq!(
+        proven_leaf(
+            &w.light,
+            height,
+            table,
+            &Json::obj([("height", Json::Int(1))])
+        ),
+        Ok(None)
+    );
 }

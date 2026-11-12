@@ -267,7 +267,8 @@ pub struct App<
     /// Uncounted transactions by id, with the finalized height they arrived at.
     uncounted: BTreeMap<Digest, (Tx, u64)>,
     verified: BTreeSet<Digest>,
-    proposal: Option<(Context<Digest, PublicKey>, oneshot::Sender<Digest>)>,
+    /// The proposal each term's engine waits for: one at a time for each.
+    proposals: BTreeMap<u64, (Context<Digest, PublicKey>, oneshot::Sender<Digest>)>,
     verifying: Vec<(Context<Digest, PublicKey>, Digest, oneshot::Sender<bool>)>,
     /// Finalized digests whose blocks are not all executed yet, oldest first.
     finalizing: Vec<(Digest, Vec<u8>)>,
@@ -300,6 +301,17 @@ pub fn timestamp_verdict(timestamp: u64, now: u64) -> Option<bool> {
     } else {
         Some(false)
     }
+}
+
+/// Whether a block may be voted for, by its time alone: it must come at least `interval` after
+/// its parent (`parent` is none for the first block), and it must pass [`timestamp_verdict`]
+/// against local time. Every block a validator votes on passes through this, including one it
+/// had already executed as the ancestor of another.
+pub fn vote_verdict(timestamp: u64, parent: Option<u64>, interval: u64, now: u64) -> Option<bool> {
+    if parent.is_some_and(|parent| timestamp < parent.saturating_add(interval)) {
+        return Some(false);
+    }
+    timestamp_verdict(timestamp, now)
 }
 
 fn now_ms(at: SystemTime) -> u64 {
@@ -356,7 +368,7 @@ impl<
             counted: BTreeMap::new(),
             uncounted: BTreeMap::new(),
             verified: BTreeSet::new(),
-            proposal: None,
+            proposals: BTreeMap::new(),
             verifying: Vec::new(),
             finalizing: Vec::new(),
             finalized: genesis_digest,
@@ -400,7 +412,10 @@ impl<
 
     fn on(&mut self, msg: Msg) {
         match msg {
-            Msg::Propose { context, response } => self.proposal = Some((context, response)),
+            Msg::Propose { context, response } => {
+                self.proposals
+                    .insert(context.round.epoch().get(), (context, response));
+            }
             Msg::Verify {
                 context,
                 payload,
@@ -666,19 +681,15 @@ impl<
                 && block.parent_view == context.parent.0.get()
                 && block.leader == key_of(&context.leader)
         };
-        if let Some(done) = self.executed.get(&payload) {
-            return Some(fits(&done.block));
-        }
-        let Some(block) = self.blocks.get(&payload).cloned() else {
+        // One path for every block, whether or not it was already run as another block's
+        // ancestor: having run says its state follows, not that it may be voted for now.
+        let ran = self.executed.get(&payload).map(|done| done.block.clone());
+        let Some(block) = ran.clone().or_else(|| self.blocks.get(&payload).cloned()) else {
             self.request(payload);
             return None;
         };
         if !fits(&block) {
             return Some(false);
-        }
-        match timestamp_verdict(block.timestamp, now_ms(self.context.current())) {
-            Some(true) => {}
-            other => return other,
         }
         let parent = match self.ensure(block.parent) {
             Ok(Some(parent)) => parent,
@@ -688,11 +699,19 @@ impl<
                 return Some(false);
             }
         };
+        let first = parent.head.height == self.genesis.head.height;
         let interval = self.config.block_interval.as_millis() as u64;
-        if block.timestamp < parent.head.time_ms + interval
-            && parent.head.height > self.genesis.head.height
-        {
-            return Some(false);
+        match vote_verdict(
+            block.timestamp,
+            (!first).then_some(parent.head.time_ms),
+            interval,
+            now_ms(self.context.current()),
+        ) {
+            Some(true) => {}
+            other => return other,
+        }
+        if ran.is_some() {
+            return Some(true);
         }
         match self.run_block(&parent, &block) {
             Ok((next, outcome)) if next.root() == block.state_root => {
@@ -768,9 +787,14 @@ impl<
     }
 
     fn try_propose(&mut self) {
-        let Some((context, response)) = self.proposal.take() else {
-            return;
-        };
+        for term in self.proposals.keys().copied().collect::<Vec<_>>() {
+            if let Some((context, response)) = self.proposals.remove(&term) {
+                self.propose(context, response);
+            }
+        }
+    }
+
+    fn propose(&mut self, context: Context<Digest, PublicKey>, response: oneshot::Sender<Digest>) {
         if response.is_closed() {
             return;
         }
@@ -778,7 +802,8 @@ impl<
         let parent = match self.ensure(context.parent.1) {
             Ok(Some(parent)) => parent,
             Ok(None) => {
-                self.proposal = Some((context, response));
+                self.proposals
+                    .insert(context.round.epoch().get(), (context, response));
                 return;
             }
             Err(why) => {
@@ -804,7 +829,8 @@ impl<
             .map(|id| self.seeds.get(id).cloned())
             .collect();
         let (Some(seeds), true) = (seeds, now >= earliest) else {
-            self.proposal = Some((context, response));
+            self.proposals
+                .insert(context.round.epoch().get(), (context, response));
             return;
         };
         let mut block = Block {
@@ -824,7 +850,8 @@ impl<
             Err(why) => {
                 // The last block of a term waits for its handoff; anything else is a fault here.
                 debug!(why, height, "my own block does not execute yet");
-                self.proposal = Some((context, response));
+                self.proposals
+                    .insert(context.round.epoch().get(), (context, response));
                 return;
             }
         };
@@ -1025,8 +1052,16 @@ impl<
                     .party
                     .as_mut()
                     .and_then(|party| party.receive(&from, &wire));
-                if let Some(reply) = reply {
-                    self.send_ceremony(Some(&from), &reply);
+                match reply {
+                    // This validator's acknowledgement of its own dealing never touches the
+                    // network, which delivers nothing to oneself.
+                    Some(reply) if from == self.me => {
+                        if let Some(party) = self.party.as_mut() {
+                            party.receive(&from, &reply);
+                        }
+                    }
+                    Some(reply) => self.send_ceremony(Some(&from), &reply),
+                    None => {}
                 }
             }
             Wire::HandoffSig { .. } => {
@@ -1202,7 +1237,24 @@ pub fn pump<E: Spawner, R: Receiver<PublicKey = PublicKey>>(
 
 #[cfg(test)]
 mod tests {
-    use super::timestamp_verdict;
+    use super::{timestamp_verdict, vote_verdict};
+
+    #[test]
+    fn a_block_is_voted_for_only_in_its_time_however_it_reached_the_validator() {
+        let now = 1_800_000_000_000;
+        // Too soon after its parent.
+        assert_eq!(vote_verdict(now, Some(now - 100), 200, now), Some(false));
+        assert_eq!(vote_verdict(now, Some(now - 200), 200, now), Some(true));
+        // From the future, whatever its parent's time.
+        assert_eq!(
+            vote_verdict(now + 3_600_000, Some(now - 200), 200, now),
+            Some(false)
+        );
+        assert_eq!(vote_verdict(now + 2_000, Some(now - 200), 200, now), None);
+        // The first block has no parent to follow.
+        assert_eq!(vote_verdict(now, None, 200, now), Some(true));
+        assert_eq!(vote_verdict(now + 60_000, None, 200, now), Some(false));
+    }
 
     #[test]
     fn a_block_from_the_future_is_waited_for_briefly_and_then_refused() {
