@@ -110,7 +110,7 @@ impl Port for HighLow {
     }
 
     fn house(s: &Self::State, seat: Seat, _: i64, rng: &mut Rng) -> Vec<Action> {
-        mine_highlow::contrarian(s, seat, rng)
+        mine_highlow::house(s, seat, rng)
     }
 
     fn mark_sealed(table: &mut Json, sealed: &[Seat]) {

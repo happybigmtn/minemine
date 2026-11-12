@@ -557,9 +557,8 @@ fn house_calls_in_a_world(newcomer: AccountId, salt: u8) -> (Json, u64, Vec<(usi
 
 #[test]
 fn nobody_who_knows_everything_public_before_the_close_can_predict_the_house_better_than_chance() {
-    // A heat whose first card leaves the strategy a real choice: the likely side's chance under
-    // nine in ten (a card from 3 to J). With an ace, a 2, a queen or a king the published
-    // strategy calls the likely side every time, and there is nothing to hide.
+    // A heat whose first card leaves the strategy a real choice: a card from 3 to J. With an ace
+    // or a king the equilibrium calls the only side that can win, and there is nothing to hide.
     let (newcomer, card) = (5_000..5_100)
         .map(|n| {
             let (leaf, _, _) = house_calls_in_a_world(id(n), 0);
@@ -622,20 +621,27 @@ fn nobody_who_knows_everything_public_before_the_close_can_predict_the_house_bet
         by_seat.values().all(|sides| sides.len() == 2),
         "{by_seat:?}"
     );
-    // The strategy's own odds: the other side seven times in ten. The best any guess made before
-    // the close can do is to always name that side, right 70% of the time: chance, as the
-    // published strategy defines it. The old rule's simulation does no better (it is right about
-    // 58% of the time, as two independent draws of the same 70/30 agree); before this rule it
-    // was right every time.
+    // The strategy's own odds: the other side with the equilibrium's chance (`lane/fair`). The
+    // best any guess made before the close can do is to always name the likelier of the two
+    // calls: chance, as the published strategy defines it. The old rule's simulation does no
+    // better (it is right as often as two independent draws of the same mix agree); before this
+    // rule it was right every time.
+    let high = mine_highlow::high_odds(card);
+    let likely_odds = high.max(12 - high);
+    let want = 1.0
+        - mine_highlow::equilibrium(likely_odds, 12 - likely_odds, 8) as f64
+            / mine_highlow::MIX_PARTS as f64;
     let p_other = others as f64 / samples as f64;
     let p_old = old_rule_right as f64 / samples as f64;
     println!(
-        "house calls: {samples} samples, other side {p_other:.3}, old-rule guess right {p_old:.3}"
+        "house calls: {samples} samples, other side {p_other:.3} (the mix's {want:.3}), old-rule guess right {p_old:.3}"
     );
-    assert!((0.6..0.8).contains(&p_other), "{p_other} of {samples}");
+    assert!(
+        (p_other - want).abs() < 0.1,
+        "{p_other} of {samples}, want {want}"
+    );
     assert!(
         p_old <= p_other.max(1.0 - p_other) + 0.05,
         "the old rule's guess was right {p_old} of the time"
     );
-    assert!(p_old < 0.7, "{p_old}");
 }
