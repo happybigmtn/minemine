@@ -1,0 +1,10 @@
+[package]
+name = "mine-craps"
+description = "Social Craps as a GameModule, ported from the app's games/craps."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+mine-core = { workspace = true }

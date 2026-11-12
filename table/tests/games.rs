@@ -5,7 +5,7 @@ mod common;
 use common::*;
 use mine_core::{keccak256, Action, Json};
 use mine_kernel::{AccountId, Payee, TxBody, MINE};
-use mine_table::games::{game, HIGHLOW, ROULETTE};
+use mine_table::games::{game, CRAPS, HIGHLOW, ROULETTE};
 use mine_table::{seal_and_reveal, Event, PlayCall};
 
 fn summary(sim: &Sim, table: u64) -> Json {
@@ -402,6 +402,26 @@ fn house_seats_play_high_or_low_at_the_close_and_seal_like_everyone() {
         .unwrap();
     let me = seats.iter().position(|k| *k == newcomer).unwrap();
     assert_eq!(split[me], 0);
+}
+
+#[test]
+fn a_newcomers_craps_heat_shows_every_seat_only_what_the_leaf_proves() {
+    let newcomer = id(5_000);
+    // `newcomer_heat` checks every seat's view and a spectator's against the leaf in every block.
+    let (sim, seats, events) = newcomer_heat(Some(CRAPS), |_, _| vec![Action::new("n6")]);
+    assert_eq!(seats.len(), 8);
+    assert_eq!(sim.tables.stats.settled, 1);
+    let chips = events
+        .iter()
+        .filter(|e| {
+            matches!(e, Event::Heat { what, .. }
+                if what.get("t").and_then(|t| t.as_str()) == Some("action"))
+        })
+        .count();
+    // Eight seats, a chip each, eight rolls.
+    assert_eq!(chips, 8 * 8);
+    let me = seats.iter().position(|k| *k == newcomer).unwrap();
+    assert!(me < 8);
 }
 
 #[test]

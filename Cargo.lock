@@ -586,7 +586,7 @@ dependencies = [
  "rand 0.10.3",
  "rand_chacha 0.10.0",
  "rand_core 0.10.1",
- "sha2",
+ "sha2 0.11.1",
  "sha3 0.11.0",
  "thiserror",
  "x25519-dalek",
@@ -1102,6 +1102,20 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "draupnir-entropy"
+version = "0.1.0"
+dependencies = [
+ "sha2 0.10.9",
+]
+
+[[package]]
+name = "draupnir-mining"
+version = "0.1.0"
+dependencies = [
+ "draupnir-entropy",
 ]
 
 [[package]]
@@ -1855,6 +1869,7 @@ version = "0.1.0"
 dependencies = [
  "mine-bots",
  "mine-core",
+ "mine-craps",
  "mine-highlow",
  "mine-roulette",
 ]
@@ -1864,6 +1879,13 @@ name = "mine-core"
 version = "0.1.0"
 dependencies = [
  "sha3 0.10.9",
+]
+
+[[package]]
+name = "mine-craps"
+version = "0.1.0"
+dependencies = [
+ "mine-core",
 ]
 
 [[package]]
@@ -1912,6 +1934,7 @@ dependencies = [
  "commonware-runtime",
  "commonware-stream",
  "commonware-utils",
+ "draupnir-mining",
  "mine-core",
  "mine-kernel",
  "mine-registry",
@@ -1946,6 +1969,7 @@ name = "mine-table"
 version = "0.1.0"
 dependencies = [
  "mine-core",
+ "mine-craps",
  "mine-highlow",
  "mine-kernel",
  "mine-roulette",
@@ -2230,7 +2254,7 @@ dependencies = [
  "elliptic-curve",
  "primefield",
  "primeorder",
- "sha2",
+ "sha2 0.11.1",
 ]
 
 [[package]]
@@ -2847,6 +2871,17 @@ checksum = "66cf8fedced2fcf12406bcb34223dffb92eaf34908ede12fed414c82b7f00b3e"
 dependencies = [
  "base16ct",
  "serde",
+]
+
+[[package]]
+name = "sha2"
+version = "0.10.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a7507d819769d01a365ab707794a4084392c824f54a7a6a7862f8c3d0892b283"
+dependencies = [
+ "cfg-if",
+ "cpufeatures 0.2.17",
+ "digest 0.10.7",
 ]
 
 [[package]]
