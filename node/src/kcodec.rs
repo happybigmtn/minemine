@@ -5,9 +5,9 @@
 //! kernel declares it; nothing is taken from a debug format.
 use crate::codec::{Reader, Writer};
 use mine_kernel::{
-    state::{Hold, LaneUse, Seat, Session, Table, Waiting},
-    Account, AccountId, Asset, EmberRule, GameId, Instructions, Lobby, Payee, PlaceHolder, Stake,
-    State, TableKind, TxBody,
+    state::{Hold, LaneUse, Notice, Seat, Session, Share, Table, Waiting},
+    Account, AccountId, Asset, Change, EmberRule, GameId, Instructions, Lobby, Payee, PlaceHolder,
+    Stake, State, TableKind, TxBody,
 };
 
 fn asset(w: &mut Writer, a: Asset) {
@@ -264,19 +264,49 @@ fn payee(w: &mut Writer, p: &Payee) {
     }
 }
 
-/// An account's leaf.
+/// An account's leaf. Every field of the account is named here, so a field the kernel gains
+/// does not compile until it is written. The first five are what a client reads
+/// ([`read_account_head`]) and stay first.
 pub fn account(a: &Account) -> Vec<u8> {
+    let Account {
+        nonce,
+        mine,
+        bound,
+        mined,
+        fresh,
+        in_play,
+        checked,
+        debt,
+        open_shares,
+        embers,
+        credits,
+        inviter,
+        born_day,
+        granted,
+        light_day,
+        instructions: standing,
+        lane,
+        play_week,
+        play_weeks,
+        week_heats,
+        rake_paid,
+        newcomer_drawn,
+        active_day,
+        lost_to_pool,
+        won_from_pool,
+        repaid,
+    } = a;
     let mut w = Writer::default();
-    w.u64(a.nonce);
-    w.u128(a.mine);
-    w.u128(a.bound);
-    w.u128(a.embers);
-    w.u128(a.credits);
-    opt_account(&mut w, &a.inviter);
-    w.u64(a.born_day);
-    w.bool(a.granted);
-    w.u64(a.light_day);
-    instructions(&mut w, &a.instructions);
+    w.u64(*nonce);
+    w.u128(*mine);
+    w.u128(*bound);
+    w.u128(*embers);
+    w.u128(*credits);
+    opt_account(&mut w, inviter);
+    w.u64(*born_day);
+    w.bool(*granted);
+    w.u64(*light_day);
+    instructions(&mut w, standing);
     let LaneUse {
         general_epoch,
         general,
@@ -284,14 +314,38 @@ pub fn account(a: &Account) -> Vec<u8> {
         enters,
         leave_window,
         leaves,
-    } = a.lane;
+    } = *lane;
     w.u64(general_epoch);
     w.u32(general);
     w.u64(enter_minute);
     w.u32(enters);
     w.u64(leave_window);
     w.u32(leaves);
+    for v in [mined, fresh, in_play, checked, debt] {
+        w.u128(*v);
+    }
+    w.u32(*open_shares);
+    w.u64(*play_week);
+    w.u8(*play_weeks);
+    w.u32(*week_heats);
+    w.u128(*rake_paid);
+    w.u128(*newcomer_drawn);
+    w.u64(*active_day);
+    for v in [lost_to_pool, won_from_pool, repaid] {
+        w.u128(*v);
+    }
     w.0
+}
+
+/// Where an account's mined MINE begins in its leaf, counted from the end: `mined`, `fresh`,
+/// `in_play`, `checked`, `debt` and what follows them are of fixed length.
+const ACCOUNT_TAIL: usize = 5 * 16 + 4 + 8 + 1 + 4 + 16 + 16 + 8 + 3 * 16;
+
+/// What a client reads of an account's mined MINE from its leaf: checked, and provisional.
+/// Mined MINE can be a buy-in at a public table or be staked; it cannot be sent or traded.
+pub fn read_account_mined(leaf: &[u8]) -> Option<(u128, u128)> {
+    let mut r = Reader::new(leaf.get(leaf.len().checked_sub(ACCOUNT_TAIL)?..)?);
+    Some((r.u128()?, r.u128()?))
 }
 
 /// What a client reads from an account's leaf: its nonce, MINE, bound MINE, Embers and rake
@@ -303,43 +357,108 @@ pub fn read_account_head(leaf: &[u8]) -> Option<(u64, u128, u128, u128, u128)> {
 
 /// A stake's leaf.
 pub fn stake(s: &Stake) -> Vec<u8> {
+    let Stake {
+        staked,
+        leaving,
+        leave_day,
+        months,
+        lock_end_day,
+        bound,
+    } = *s;
     let mut w = Writer::default();
-    w.u128(s.staked);
-    w.u128(s.leaving);
-    w.u64(s.leave_day);
-    w.u8(s.months);
-    w.u64(s.lock_end_day);
+    w.u128(staked);
+    w.u128(leaving);
+    w.u64(leave_day);
+    w.u8(months);
+    w.u64(lock_end_day);
+    w.u128(bound);
     w.0
 }
 
 /// A held buy-in's leaf.
 pub fn hold(h: &Hold) -> Vec<u8> {
+    let Hold {
+        payee: whose,
+        amount,
+        bound,
+        mined,
+        fresh,
+    } = h;
     let mut w = Writer::default();
-    payee(&mut w, &h.payee);
-    w.u128(h.amount);
-    w.u128(h.bound);
+    payee(&mut w, whose);
+    for v in [amount, bound, mined, fresh] {
+        w.u128(*v);
+    }
     w.0
+}
+
+/// An account's mining shares of an hour not yet final: a leaf of `State::shares`.
+pub fn share(s: &Share) -> Vec<u8> {
+    let Share {
+        minutes,
+        landed,
+        waiting,
+        withheld,
+        held,
+    } = *s;
+    let mut w = Writer::default();
+    w.u8(minutes);
+    for v in [landed, waiting, withheld, held] {
+        w.u128(v);
+    }
+    w.0
+}
+
+/// Mining shares from their leaf.
+pub fn read_share(leaf: &[u8]) -> Option<Share> {
+    let mut r = Reader::new(leaf);
+    let share = Share {
+        minutes: r.u8()?,
+        landed: r.u128()?,
+        waiting: r.u128()?,
+        withheld: r.u128()?,
+        held: r.u128()?,
+    };
+    r.done().then_some(share)
 }
 
 /// A seated table's leaf, as the kernel holds it: its pool and who is paid.
 pub fn table(t: &Table) -> Vec<u8> {
+    let Table {
+        game,
+        lobby: from,
+        kind,
+        buy_in,
+        seats,
+        pool,
+        opened_ms,
+    } = t;
     let mut w = Writer::default();
-    w.u32(t.game.0);
-    lobby(&mut w, &t.lobby);
-    w.u8(match t.kind {
+    w.u32(game.0);
+    lobby(&mut w, from);
+    w.u8(match kind {
         TableKind::Lowest => 0,
         TableKind::Batched => 1,
         TableKind::Room => 2,
     });
-    w.u128(t.buy_in);
-    w.count(t.seats.len());
-    for seat in &t.seats {
-        w.fixed(&seat.key.0);
-        payee(&mut w, &seat.payee);
-        w.u128(seat.bound);
+    w.u128(*buy_in);
+    w.count(seats.len());
+    for seat in seats {
+        let Seat {
+            key,
+            payee: whose,
+            bound,
+            mined,
+            fresh,
+        } = seat;
+        w.fixed(&key.0);
+        payee(&mut w, whose);
+        for v in [bound, mined, fresh] {
+            w.u128(*v);
+        }
     }
-    w.u128(t.pool);
-    w.u64(t.opened_ms);
+    w.u128(*pool);
+    w.u64(*opened_ms);
     w.0
 }
 
@@ -366,71 +485,200 @@ pub fn waiting(x: &Waiting) -> Vec<u8> {
     w.0
 }
 
+fn change(w: &mut Writer, c: &Change) {
+    match c {
+        Change::FirstGrantsADay(n) => {
+            w.u8(0);
+            w.u32(*n);
+        }
+        Change::DailyLightsADay(n) => {
+            w.u8(1);
+            w.u32(*n);
+        }
+        Change::BotsDailyBudget(amount) => {
+            w.u8(2);
+            w.u128(*amount);
+        }
+        Change::RakeSplit {
+            places_bps,
+            stakers_bps,
+        } => {
+            w.u8(3);
+            w.u32(*places_bps);
+            w.u32(*stakers_bps);
+        }
+        Change::CreditKeepPpb(ppb) => {
+            w.u8(4);
+            w.u64(*ppb);
+        }
+        Change::BoostExtraBps(bps) => {
+            w.u8(5);
+            w.u32(*bps);
+        }
+    }
+}
+
+/// A change of a parameter that a notice can make (GDD 10.6), as bytes.
+pub fn write_change(w: &mut Writer, c: &Change) {
+    change(w, c);
+}
+
+/// A change of a parameter from its bytes.
+pub fn read_change(r: &mut Reader<'_>) -> Option<Change> {
+    Some(match r.u8()? {
+        0 => Change::FirstGrantsADay(r.u32()?),
+        1 => Change::DailyLightsADay(r.u32()?),
+        2 => Change::BotsDailyBudget(r.u128()?),
+        3 => Change::RakeSplit {
+            places_bps: r.u32()?,
+            stakers_bps: r.u32()?,
+        },
+        4 => Change::CreditKeepPpb(r.u64()?),
+        5 => Change::BoostExtraBps(r.u32()?),
+        _ => return None,
+    })
+}
+
 /// Everything in the kernel's state that is not kept by key: the clock, the supply, the
-/// rule-bound accounts, the latches, the pool, the bank, the day's sums and the places. The two
-/// indexes of waiting swaps are left out: they are a function of the waiting swaps, which have
-/// leaves of their own. The block's batch is empty between blocks.
+/// rule-bound accounts, mining's place, the latches, the pool, the bank, the day's sums, the
+/// places, the ladder, the notices, and the parameters a notice can change, which are state
+/// (GDD 10.6). Every field of the state is named here: one the kernel gains does not compile
+/// until it is written or said to be under another leaf. The two indexes of waiting swaps and
+/// the index of young accounts are left out: each is a function of a collection that has leaves
+/// of its own. The block's batch is empty between blocks.
 pub fn globals(s: &State) -> Vec<u8> {
+    let State {
+        params,
+        height,
+        time_ms,
+        epoch,
+        day,
+        supply,
+        accounts: _,
+        shares: _,
+        rule,
+        mining,
+        opened,
+        budgets,
+        holds: _,
+        tables: _,
+        next_table,
+        suspended,
+        sessions: _,
+        stakes: _,
+        pool,
+        bank,
+        incentives,
+        revenue,
+        waiting: _,
+        waiting_sell_embers: _,
+        waiting_sell_mine: _,
+        batch,
+        ending,
+        places,
+        barred,
+        ladder,
+        notices,
+        born: _,
+    } = s;
     let mut w = Writer::default();
-    w.u64(s.height);
-    w.u64(s.time_ms);
-    w.u64(s.epoch);
-    w.u64(s.day);
+    w.u64(*height);
+    w.u64(*time_ms);
+    w.u64(*epoch);
+    w.u64(*day);
+    let mine_kernel::state::Supply {
+        genesis,
+        mined,
+        treasury_credit,
+        unchecked,
+        owed,
+        burned,
+        embers,
+        embers_destroyed,
+    } = *supply;
     for v in [
-        s.supply.genesis,
-        s.supply.mined,
-        s.supply.treasury_credit,
-        s.supply.burned,
-        s.supply.embers,
-        s.supply.embers_destroyed,
+        genesis,
+        mined,
+        treasury_credit,
+        burned,
+        embers,
+        embers_destroyed,
+        unchecked,
+        owed,
     ] {
         w.u128(v);
     }
-    for v in s.rule {
-        w.u128(v);
+    for v in rule {
+        w.u128(*v);
     }
-    w.u64(s.mining.next_epoch);
-    w.u32(s.mining.fleet_low_epochs);
-    w.bool(s.mining.fleet_stopped);
-    w.bool(s.opened.faucet);
-    w.u64(s.opened.tables_day);
-    w.bool(s.opened.staking);
-    w.u32(s.budgets.first_grants);
-    w.u32(s.budgets.lights);
-    w.u128(s.budgets.bots_spent);
-    w.u128(s.budgets.bots_back);
-    w.u64(s.next_table);
-    w.count(s.suspended.len());
-    for GameId(g) in &s.suspended {
+    let mine_kernel::state::Mining {
+        next_epoch,
+        landed,
+        pending,
+        fleet_low_epochs,
+        fleet_stopped,
+    } = mining;
+    w.u64(*next_epoch);
+    w.u32(*fleet_low_epochs);
+    w.bool(*fleet_stopped);
+    w.count(landed.len());
+    for (epoch, minutes) in landed {
+        w.u64(*epoch);
+        w.u64(*minutes);
+    }
+    w.u128(*pending);
+    w.bool(opened.faucet);
+    w.u64(opened.tables_day);
+    w.bool(opened.staking);
+    w.u32(budgets.first_grants);
+    w.u32(budgets.lights);
+    w.u128(budgets.bots_spent);
+    w.u128(budgets.bots_back);
+    w.u64(*next_table);
+    w.count(suspended.len());
+    for GameId(g) in suspended {
         w.u32(*g);
     }
-    w.u128(s.pool.embers);
-    w.u128(s.pool.mine);
-    w.u128(s.bank.embers);
-    w.u128(s.bank.mine);
-    w.bool(s.bank.busy);
-    w.u64(s.bank.traded_epoch);
-    w.u128(s.incentives);
-    let r = &s.revenue;
+    w.u128(pool.embers);
+    w.u128(pool.mine);
+    w.u128(bank.embers);
+    w.u128(bank.mine);
+    w.bool(bank.busy);
+    w.u64(bank.traded_epoch);
+    w.u128(*incentives);
+    let mine_kernel::state::Revenue {
+        mine_today,
+        embers_today,
+        mine_closed,
+        embers_closed,
+        price_mine_today,
+        price_embers_today,
+        price_mine_closed,
+        price_embers_closed,
+        played_today: _,
+        played_closed: _,
+        pending: day_waits,
+        pay_epoch,
+    } = revenue;
     for v in [
-        r.mine_today,
-        r.embers_today,
-        r.mine_closed,
-        r.embers_closed,
-        r.price_mine_today,
-        r.price_embers_today,
-        r.price_mine_closed,
-        r.price_embers_closed,
+        mine_today,
+        embers_today,
+        mine_closed,
+        embers_closed,
+        price_mine_today,
+        price_embers_today,
+        price_mine_closed,
+        price_embers_closed,
     ] {
-        w.u128(v);
+        w.u128(*v);
     }
-    w.bool(r.pending);
-    w.u64(r.pay_epoch);
-    w.u64(s.ending.announced);
-    w.bool(s.ending.done);
-    w.u64(s.ending.crossing_day);
-    w.count(s.places.len());
-    for place in &s.places {
+    w.bool(*day_waits);
+    w.u64(*pay_epoch);
+    w.u64(ending.announced);
+    w.bool(ending.done);
+    w.u64(ending.crossing_day);
+    w.count(places.len());
+    for place in places {
         match place {
             PlaceHolder::Empty => w.u8(0),
             PlaceHolder::Project => w.u8(1),
@@ -440,11 +688,35 @@ pub fn globals(s: &State) -> Vec<u8> {
             }
         }
     }
-    w.count(s.barred.len());
-    for a in &s.barred {
+    w.count(barred.len());
+    for a in barred {
         w.fixed(&a.0);
     }
-    w.count(s.batch.len());
+    w.count(batch.len());
+    let mine_kernel::state::Ladder {
+        moves,
+        since_day,
+        share_sum,
+        minutes,
+    } = *ladder;
+    w.u8(moves);
+    w.u64(since_day);
+    w.u128(share_sum);
+    w.u64(minutes);
+    w.count(notices.len());
+    for Notice { change: c, epoch } in notices {
+        change(&mut w, c);
+        w.u64(*epoch);
+    }
+    // The parameters a notice can change. Everything else in `params` is fixed for the chain's
+    // life and is in the rules hash, not in the state.
+    w.u32(params.first_grants_a_day);
+    w.u32(params.daily_lights_a_day);
+    w.u128(params.bots_daily_budget);
+    w.u32(params.rake_places_bps);
+    w.u32(params.rake_stakers_bps);
+    w.u64(params.credit_keep_ppb);
+    w.u32(params.boost_extra_bps);
     w.0
 }
 
@@ -480,6 +752,21 @@ pub fn read_account(leaf: &[u8]) -> Option<Account> {
             leave_window: r.u64()?,
             leaves: r.u32()?,
         },
+        mined: r.u128()?,
+        fresh: r.u128()?,
+        in_play: r.u128()?,
+        checked: r.u128()?,
+        debt: r.u128()?,
+        open_shares: r.u32()?,
+        play_week: r.u64()?,
+        play_weeks: r.u8()?,
+        week_heats: r.u32()?,
+        rake_paid: r.u128()?,
+        newcomer_drawn: r.u128()?,
+        active_day: r.u64()?,
+        lost_to_pool: r.u128()?,
+        won_from_pool: r.u128()?,
+        repaid: r.u128()?,
     };
     r.done().then_some(account)
 }
@@ -493,6 +780,7 @@ pub fn read_stake(leaf: &[u8]) -> Option<Stake> {
         leave_day: r.u64()?,
         months: r.u8()?,
         lock_end_day: r.u64()?,
+        bound: r.u128()?,
     };
     r.done().then_some(stake)
 }
@@ -504,6 +792,8 @@ pub fn read_hold(leaf: &[u8]) -> Option<Hold> {
         payee: read_payee(&mut r)?,
         amount: r.u128()?,
         bound: r.u128()?,
+        mined: r.u128()?,
+        fresh: r.u128()?,
     };
     r.done().then_some(hold)
 }
@@ -521,11 +811,13 @@ pub fn read_table(leaf: &[u8]) -> Option<Table> {
     };
     let buy_in = r.u128()?;
     let mut seats = Vec::new();
-    for _ in 0..r.count_of(32 + 1 + 16)? {
+    for _ in 0..r.count_of(32 + 1 + 3 * 16)? {
         seats.push(Seat {
             key: AccountId(r.arr()?),
             payee: read_payee(&mut r)?,
             bound: r.u128()?,
+            mined: r.u128()?,
+            fresh: r.u128()?,
         });
     }
     let table = Table {
@@ -581,12 +873,19 @@ pub fn read_globals(s: &mut State, leaf: &[u8]) -> bool {
         s.supply.burned = r.u128()?;
         s.supply.embers = r.u128()?;
         s.supply.embers_destroyed = r.u128()?;
+        s.supply.unchecked = r.u128()?;
+        s.supply.owed = r.u128()?;
         for v in &mut s.rule {
             *v = r.u128()?;
         }
         s.mining.next_epoch = r.u64()?;
         s.mining.fleet_low_epochs = r.u32()?;
         s.mining.fleet_stopped = r.bool()?;
+        s.mining.landed.clear();
+        for _ in 0..r.count_of(16)? {
+            s.mining.landed.push((r.u64()?, r.u64()?));
+        }
+        s.mining.pending = r.u128()?;
         s.opened.faucet = r.bool()?;
         s.opened.tables_day = r.u64()?;
         s.opened.staking = r.bool()?;
@@ -595,7 +894,7 @@ pub fn read_globals(s: &mut State, leaf: &[u8]) -> bool {
         s.budgets.bots_spent = r.u128()?;
         s.budgets.bots_back = r.u128()?;
         s.next_table = r.u64()?;
-        s.suspended.clear();
+        s.suspended = mine_kernel::store::Set::new();
         for _ in 0..r.count_of(4)? {
             s.suspended.insert(GameId(r.u32()?));
         }
@@ -629,12 +928,35 @@ pub fn read_globals(s: &mut State, leaf: &[u8]) -> bool {
                 _ => return None,
             });
         }
-        s.barred.clear();
+        s.barred = mine_kernel::store::Set::new();
         for _ in 0..r.count_of(32)? {
             s.barred.insert(AccountId(r.arr()?));
         }
         // The block's batch is empty between blocks, and a snapshot is taken between blocks.
-        (r.count()? == 0 && r.done()).then_some(())
+        if r.count()? != 0 {
+            return None;
+        }
+        s.ladder = mine_kernel::state::Ladder {
+            moves: r.u8()?,
+            since_day: r.u64()?,
+            share_sum: r.u128()?,
+            minutes: r.u64()?,
+        };
+        s.notices.clear();
+        for _ in 0..r.count_of(13)? {
+            s.notices.push(Notice {
+                change: read_change(r)?,
+                epoch: r.u64()?,
+            });
+        }
+        s.params.first_grants_a_day = r.u32()?;
+        s.params.daily_lights_a_day = r.u32()?;
+        s.params.bots_daily_budget = r.u128()?;
+        s.params.rake_places_bps = r.u32()?;
+        s.params.rake_stakers_bps = r.u32()?;
+        s.params.credit_keep_ppb = r.u64()?;
+        s.params.boost_extra_bps = r.u32()?;
+        r.done().then_some(())
     }
     go(s, &mut Reader::new(leaf)).is_some()
 }

@@ -60,6 +60,20 @@ const CLOCK_SLACK_MS: u64 = 500;
 /// A block further ahead of this validator's clock than this is refused outright.
 const CLOCK_REFUSE_MS: u64 = 5_000;
 const MAX_MEMPOOL_PER_SIGNER: usize = 64;
+/// Uncounted transactions of one signer the mempool holds at a time. They carry no nonce to
+/// order or bound them, so this is their bound: a seat sends at most sixteen play calls a block.
+const MAX_UNCOUNTED_PER_SIGNER: usize = 64;
+
+/// Whether an uncounted transaction is taken into the mempool on the finalized state `state`,
+/// when its signer already has `held` there. Its nonce is zero; its signer is under the limit;
+/// and a call only an operator may send (a minute's shares, an hour's check, a notice) comes
+/// from a signer that may send it, so that nobody else can fill those calls' lanes with
+/// transactions execution will refuse.
+fn admissible_uncounted(state: &Chain, tx: &Tx, held: usize) -> bool {
+    tx.nonce == 0
+        && held < MAX_UNCOUNTED_PER_SIGNER
+        && state.operator_call(&tx.signer, &tx.call).is_ok()
+}
 /// Blocks an uncounted transaction stays in the mempool before it is dropped.
 const UNCOUNTED_LIFE: u64 = 100;
 /// A block asked for is sent with this many of its ancestors, so that a validator catching up
@@ -915,7 +929,12 @@ impl<
             }
             queue.insert(tx.nonce, tx);
         } else {
-            if tx.nonce != 0 {
+            let held = self
+                .uncounted
+                .values()
+                .filter(|(held, _)| held.signer == tx.signer)
+                .count();
+            if !admissible_uncounted(&self.finalized_state(), &tx, held) {
                 return false;
             }
             self.uncounted.insert(id, (tx, self.finalized_height));
@@ -1204,16 +1223,18 @@ impl<
     /// its next nonce, then the uncounted, each lane up to its space.
     fn pick(&self, parent: &Chain) -> Vec<Tx> {
         let params = parent.params();
-        let (mut general, mut play, mut chain) = (
+        let (mut general, mut play, mut chain, mut mining) = (
             params.general_lane as usize,
             params.play_lane as usize,
             CHAIN_LANE,
+            params.mining_lane as usize,
         );
         let mut room = |tx: &Tx| {
             let left = match tx.call.lane() {
                 Lane::General => &mut general,
                 Lane::Play => &mut play,
                 Lane::Chain => &mut chain,
+                Lane::Mining => &mut mining,
             };
             if *left == 0 {
                 return false;
@@ -1243,7 +1264,10 @@ impl<
             _ => (tx.signer, 0),
         });
         for tx in uncounted {
-            if room(tx) {
+            // A call only an operator may send is picked only if its signer may send it on the
+            // state the block builds on: execution would refuse it, and it would have taken a
+            // place in its lane from one that counts.
+            if parent.operator_call(&tx.signer, &tx.call).is_ok() && room(tx) {
                 txs.push(tx.clone());
             }
         }
@@ -1792,7 +1816,79 @@ pub fn pump<E: Spawner, R: Receiver<PublicKey = PublicKey>>(
 
 #[cfg(test)]
 mod tests {
-    use super::{timestamp_verdict, vote_verdict};
+    use super::{admissible_uncounted, timestamp_verdict, vote_verdict, MAX_UNCOUNTED_PER_SIGNER};
+    use crate::{
+        local::Local,
+        types::{Call, Tx},
+    };
+    use mine_kernel::{HourCheck, MinuteShares};
+    use mine_registry::registry::Stage;
+    use mine_table::PlayCall;
+
+    #[test]
+    fn the_mempool_takes_an_operators_call_only_from_one_that_may_send_it_and_bounds_a_signer() {
+        // Before this rule any key could fill the mining lane, four calls a block, with calls
+        // execution refuses, and a real minute or check would wait behind them.
+        let local = Local {
+            validators: 4,
+            players: 8,
+            base_port: 0,
+            start_ms: 1_800_000_000_000,
+            tick_ms: 60_000,
+            delay_steps: 300,
+            ceremony_blocks: 30,
+            takeover_blocks: 10,
+            hosts: Vec::new(),
+            house_min: false,
+        };
+        let mut chain = local.chain();
+        let id = chain.config.chain_id;
+        let calls = [
+            Call::Minute(MinuteShares {
+                epoch: 5,
+                minute: 0,
+                accounts: Vec::new(),
+            }),
+            Call::Check(HourCheck {
+                epoch: 2,
+                passed: Vec::new(),
+            }),
+            Call::Notice {
+                change: mine_kernel::Change::FirstGrantsADay(1),
+                epoch: 900,
+            },
+        ];
+        let (operator, player) = (local.validator_key(1), local.player_key(0));
+        for call in calls {
+            let from_player = Tx::sign(&id, &player, 0, call.clone());
+            assert!(!admissible_uncounted(&chain, &from_player, 0), "{call:?}");
+            let from_operator = Tx::sign(&id, &operator, 0, call.clone());
+            assert!(admissible_uncounted(&chain, &from_operator, 0), "{call:?}");
+            // Not past the stages at which the project runs the chain alone.
+            chain.registry.stage = Stage::SharedKey;
+            assert!(!admissible_uncounted(&chain, &from_operator, 0), "{call:?}");
+            chain.registry.stage = Stage::Home;
+            // And never with a nonce: it would be a second transaction with the same effect.
+            assert!(!admissible_uncounted(
+                &chain,
+                &Tx::sign(&id, &operator, 1, call),
+                0
+            ));
+        }
+        // Anyone's uncounted transaction is taken, up to the signer's limit.
+        let play = Call::Play(PlayCall::Open {
+            table: 1,
+            round: 0,
+            link: [0; 32],
+        });
+        let tx = Tx::sign(&id, &player, 0, play);
+        assert!(admissible_uncounted(
+            &chain,
+            &tx,
+            MAX_UNCOUNTED_PER_SIGNER - 1
+        ));
+        assert!(!admissible_uncounted(&chain, &tx, MAX_UNCOUNTED_PER_SIGNER));
+    }
 
     #[test]
     fn a_block_is_voted_for_only_in_its_time_however_it_reached_the_validator() {

@@ -52,14 +52,14 @@ fn tables_are_shut_until_the_bots_account_first_holds_its_opening_balance() {
     let mut c = Chain::settled();
     c.fund(&[(u(1), 1)]);
     c.refuse_tx(u(1), enter(LOWEST), Refusal::TablesShut);
-    for _ in 0..8 {
+    for _ in 0..10 {
         c.mine(&[(fleet(0), ALL_MINUTES)]);
     }
-    // 8 fleet hours and 2% of the 250 MINE above: 42,405 MINE, short of 50,000.
-    assert_eq!(c.rule(RuleAccount::Bots), 42_405 * MINE);
+    // 10 fleet hours of 6,500 and 10% of the 250 MINE above: 65,025 MINE, short of 72,000 (GDD 9.2).
+    assert_eq!(c.rule(RuleAccount::Bots), 65_025 * MINE);
     c.refuse_tx(u(1), enter(LOWEST), Refusal::TablesShut);
     c.mine(&[(fleet(0), ALL_MINUTES)]);
-    assert_eq!(c.rule(RuleAccount::Bots), 47_705 * MINE);
+    assert_eq!(c.rule(RuleAccount::Bots), 71_525 * MINE);
     c.refuse_tx(u(1), enter(LOWEST), Refusal::TablesShut);
     c.mine(&[(fleet(0), ALL_MINUTES)]);
     c.run(u(1), enter(LOWEST));
@@ -77,6 +77,8 @@ fn entering_a_lobby_holds_the_tiers_buy_in() {
             payee: Payee::Account(u(1)),
             amount: MINE,
             bound: 0,
+            mined: 0,
+            fresh: 0,
         }
     );
     // The tiers are 1, 10, 100 and 1,000 MINE; a private room costs its tier's buy-in.
@@ -346,6 +348,54 @@ fn a_division_must_name_every_seat_once() {
 }
 
 #[test]
+fn each_part_of_the_rake_rounds_down_on_a_pool_that_is_not_a_multiple_of_200_units() {
+    // A ladder of 333 units: two seats make a pool of 666 (GDD 9.3, "Rounding, and dust";
+    // decision 53). 1% is 6.66, and 0.5% is 3.33 twice.
+    let mut p = settled();
+    p.tiers = vec![333, 3_330];
+    p.first_grant = 20 * 333;
+    p.daily_light = 2 * 333;
+    let mut c = Chain::new(p);
+    c.open_tables();
+    c.fund(&[(u(1), 1), (u(2), 1)]);
+    c.seat(0, 1, LOWEST, &[u(1), u(2)]);
+    // The seats are paid the pool less the three parts, each rounded down: 654, two units more
+    // than 98%. One unit over is refused.
+    c.refuse_item(settle(0, vec![655, 0]), Refusal::SplitDoesNotAddUp);
+    // Two seats allow four units of dust; five is refused.
+    c.refuse_item(settle(0, vec![649, 0]), Refusal::SplitDoesNotAddUp);
+    let effects = c.settle(0, vec![400, 250]);
+    assert_eq!(
+        effects,
+        vec![Effect::TablePaid {
+            table: TableId(0),
+            pool: 666,
+            paid: 650,
+            // 6 of rake and 4 of dust.
+            burned: 10,
+            places: 3,
+            stakers: 3,
+            fault: false,
+        }]
+    );
+}
+
+#[test]
+fn no_account_is_removed_however_little_it_holds() {
+    let mut c = tables();
+    // An account emptied to nothing, and one that was only ever credited a share's dust.
+    c.run(u(1), transfer(u(2), 250 * MINE));
+    assert_eq!(c.mine_of(u(1)), 0);
+    c.mine(&[(u(77), 1), (u(78), 1), (u(79), 1)]);
+    for day in 1..400 {
+        c.goto(day, 0, vec![]);
+    }
+    assert!(c.s.accounts.contains_key(&u(1)));
+    assert_eq!(c.credited_of(u(77)), 83_333_333_333_333_333_333);
+    assert_eq!(c.nonce_of(u(1)), 1);
+}
+
+#[test]
 fn dust_within_two_units_a_seat_is_burned_and_more_is_refused() {
     let mut c = tables();
     c.seat(0, 1, LOWEST, &eight());
@@ -414,9 +464,9 @@ fn a_fault_with_standings_pays_like_a_settle_gives_no_rake_credits_and_suspends_
     );
     assert_eq!(c.mine_of(u(1)), 252 * MINE);
     assert_eq!(c.mine_of(u(2)), 240 * MINE + 76 * MINE / 10);
-    // No rake credits and no measure of play, though the tier is a batched one.
+    // No rake credits and no week of play counted, though the tier is a batched one.
     assert_eq!((c.credits_of(u(1)), c.credits_of(u(2))), (0, 0));
-    assert!(c.s.revenue.play_today.is_empty());
+    assert_eq!(c.s.accounts[&u(1)].play_weeks, 0);
     assert!(c.s.suspended.contains(&GameId(42)));
     assert_eq!(c.s.revenue.mine_today, MINE / 10);
 }
@@ -579,10 +629,19 @@ fn a_heat_settled_at_a_batched_tier_earns_each_seat_its_buy_in_in_rake_credits()
     assert_eq!(c.credits_of(u(2)), 10 * MINE);
     assert_eq!(c.credits_of(u(3)), 110 * MINE);
     assert_eq!(c.credits_of(u(4)), 100 * MINE);
-    // The day's measure of play is the rake each seat paid: 2% of its buy-in.
-    assert_eq!(c.s.revenue.play_today[&u(1)], 2 * MINE / 10);
-    assert_eq!(c.s.revenue.play_today[&u(3)], 2 * MINE / 10 + 2 * MINE);
-    assert_eq!(c.s.revenue.play_today[&u(4)], 2 * MINE);
+    // Each heat counts toward a kept newcomer's week for every seat, with the rake its seat
+    // paid: 2% of its buy-in (GDD 9.5). Nothing is paid back for it.
+    let played = |n: u8| {
+        (
+            c.s.accounts[&u(n)].week_heats,
+            c.s.accounts[&u(n)].rake_paid,
+        )
+    };
+    assert_eq!(played(1), (1, 2 * MINE / 10));
+    assert_eq!(played(3), (2, 2 * MINE / 10 + 2 * MINE));
+    assert_eq!(played(4), (1, 2 * MINE));
+    // One heat is not yet a week that counts: a week needs three (proposed).
+    assert_eq!(c.s.accounts[&u(1)].play_weeks, 0);
 }
 
 #[test]
@@ -598,8 +657,8 @@ fn nothing_is_earned_at_the_lowest_tier_or_in_a_private_room() {
     ]);
     for n in 1..=6 {
         assert_eq!(c.credits_of(u(n)), 0);
+        assert_eq!(c.s.accounts[&u(n)].play_weeks, 0);
     }
-    assert!(c.s.revenue.play_today.is_empty());
 }
 
 #[test]
@@ -645,6 +704,8 @@ fn a_bot_buys_in_from_the_bots_account_and_is_paid_back_into_it() {
             payee: Payee::Bots,
             amount: MINE,
             bound: 0,
+            mined: 0,
+            fresh: 0,
         }
     );
     assert_eq!(c.s.budgets.bots_spent, MINE);
@@ -664,11 +725,16 @@ fn a_bot_buys_in_from_the_bots_account_and_is_paid_back_into_it() {
 }
 
 #[test]
-fn bots_sit_only_at_the_lowest_tiers_public_tables() {
+fn house_seats_sit_at_a_public_table_of_any_tier_and_never_in_a_private_room() {
     let mut c = tables();
-    c.refuse_tx(bot(0), enter(batched(1)), Refusal::BotsOut);
-    c.refuse_tx(bot(0), enter(batched(3)), Refusal::BotsOut);
-    c.refuse_tx(bot(0), enter(room(0, 1)), Refusal::BotsOut);
+    let pool = c.rule(RuleAccount::Bots);
+    c.run(bot(0), enter(LOWEST));
+    c.run(bot(0), enter(batched(1)));
+    c.run(bot(0), enter(batched(3)));
+    // Each buy-in comes from the bot pool (GDD 9.3; decisions 62 and 64).
+    assert_eq!(c.rule(RuleAccount::Bots), pool - 1_011 * MINE);
+    c.refuse_tx(bot(1), enter(room(0, 1)), Refusal::BotsOut);
+    c.refuse_tx(bot(1), enter(room(2, 9)), Refusal::BotsOut);
 }
 
 #[test]
@@ -775,10 +841,15 @@ fn a_session_keys_winnings_go_to_its_owner_and_never_back_to_the_key() {
     assert_eq!(c.mine_of(u(50)), 0);
     let session = c.s.sessions[&u(50)];
     assert_eq!((session.escrow, session.open), (10 * MINE, 0));
-    // The play is the owner's: its rake credits and its measure of play.
+    // The play is the owner's: its rake credits and its week of play.
     assert_eq!((c.credits_of(u(1)), c.credits_of(u(50))), (10 * MINE, 0));
-    assert_eq!(c.s.revenue.play_today[&u(1)], 2 * MINE / 10);
-    assert!(!c.s.revenue.play_today.contains_key(&u(50)));
+    assert_eq!(
+        (
+            c.s.accounts[&u(1)].week_heats,
+            c.s.accounts[&u(50)].week_heats
+        ),
+        (1, 0)
+    );
 }
 
 #[test]

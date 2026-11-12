@@ -16,6 +16,7 @@ fn gateway(limits: WebLimits) -> u16 {
         players: 4,
         base_port: 0,
         hosts: Vec::new(),
+        house_min: false,
         start_ms: 1_800_000_000_000,
         tick_ms: 60_000,
         delay_steps: 300,

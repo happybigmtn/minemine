@@ -57,6 +57,11 @@ struct Cli {
     /// out when every validator runs on this machine.
     #[arg(long, value_delimiter = ',')]
     hosts: Vec<IpAddr>,
+    /// Seat public tables without their game's minimum of house seats (GDD section 7, decision
+    /// 62): eight people then fill a table alone. The minimum is on unless this is given; it is
+    /// a rule of the chain, so every process of a network is given the same.
+    #[arg(long)]
+    no_house_min: bool,
     #[command(subcommand)]
     command: Command,
 }
@@ -190,6 +195,7 @@ fn main() {
         ceremony_blocks: cli.ceremony_blocks,
         takeover_blocks: cli.takeover_blocks,
         hosts: cli.hosts,
+        house_min: !cli.no_house_min,
     };
     assert!(
         local.hosts.is_empty() || local.hosts.len() == local.validators,

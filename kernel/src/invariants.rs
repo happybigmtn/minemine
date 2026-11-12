@@ -64,6 +64,12 @@ pub enum Breach {
     Instruction(AccountId),
     /// The block's batch was not empty at the end of the block, or the index of waiting swaps is wrong.
     Batch,
+    /// Invariant 3. An account's provisional shares, what it has in play unchecked, or its count
+    /// of hours not yet final is not what the hours not yet final hold.
+    Provisional(AccountId),
+    /// Invariant 16. The ladder moved other than down by one power of ten with its effect, or the
+    /// opening buy-ins or grants changed.
+    Ladder,
     /// The height did not rise by one, time went back, or a refused block changed the state.
     Clock,
 }
@@ -73,6 +79,10 @@ pub fn total_mine(s: &State) -> Amount {
     let mut total: Amount = 0;
     for account in s.accounts.values() {
         total = add(total, add(account.mine, account.bound));
+        total = add(total, add(account.mined, account.fresh));
+    }
+    for share in s.shares.values() {
+        total = add(total, share.held);
     }
     for balance in s.rule {
         total = add(total, balance);
@@ -133,12 +143,26 @@ pub fn total_embers(s: &State) -> Amount {
     )
 }
 
-/// What the mint rule has issued less what was burned.
+/// What the mint rule has issued less what was burned: the first block's 100 million, MINE mined
+/// by work, the treasury's equal credit, shares that have landed and are not yet final, and what
+/// voided shares could not give back.
 pub fn issued_mine(s: &State) -> Amount {
     add(
-        add(s.supply.genesis, s.supply.mined),
-        s.supply.treasury_credit,
+        add(
+            add(s.supply.genesis, s.supply.mined),
+            s.supply.treasury_credit,
+        ),
+        add(s.supply.unchecked, s.supply.owed),
     ) - s.supply.burned
+}
+
+/// Whether a table's buy-in is its tier's at some point of the ladder's descent so far: a table
+/// seated before a move keeps the buy-in it was seated at (invariant 16).
+fn on_ladder(s: &State, tier: u8, buy_in: Amount) -> bool {
+    let Some(opening) = s.params.tiers.get(tier as usize).copied() else {
+        return false;
+    };
+    (0..=s.ladder.moves).any(|moves| opening / crate::state::ladder_divisor(moves) == buy_in)
 }
 
 /// The invariants that hold of a single state.
@@ -149,8 +173,47 @@ pub fn check_state(s: &State) -> Result<(), Breach> {
     if held != issued {
         return Err(Breach::Supply { held, issued });
     }
-    // 2 and 15. The mined total never passes its cap, and the treasury's credit equals it.
-    if s.supply.mined > p.mined_cap || s.supply.treasury_credit != s.supply.mined {
+    // 1. Never more than all MINE: one billion (GDD 9.1).
+    if issued > p.all_mine || s.supply.genesis != p.pool_mine {
+        return Err(Breach::Supply { held, issued });
+    }
+    // 2 and 15. The mined total never passes its cap, counting what has landed and is not yet
+    // final; the treasury's credit equals what was mined by work, and nothing else.
+    let landed_or_mined = add(
+        add(s.supply.mined, s.supply.unchecked),
+        add(s.supply.owed, s.mining.pending),
+    );
+    if landed_or_mined > p.mined_cap || s.supply.treasury_credit != s.supply.mined {
+        return Err(Breach::Schedule);
+    }
+    // 3. Provisional shares: what the supply counts as unchecked, owed and waiting is exactly
+    // what the hours not yet final hold; an account's count of open hours is exact; it has in
+    // play, unchecked, no more than it has had checked; and with no hour open nothing it holds
+    // is provisional.
+    let (mut unchecked, mut owed, mut pending) = (0 as Amount, 0 as Amount, 0 as Amount);
+    let mut open_hours: BTreeMap<AccountId, u32> = BTreeMap::new();
+    for ((epoch, id), share) in &s.shares {
+        if *epoch < s.mining.next_epoch {
+            return Err(Breach::Provisional(*id));
+        }
+        unchecked = add(unchecked, share.landed);
+        owed = add(owed, share.withheld);
+        pending = add(pending, share.waiting);
+        if share.landed > 0 {
+            *open_hours.entry(*id).or_insert(0) += 1;
+        }
+    }
+    for (id, account) in &s.accounts {
+        owed = add(owed, account.debt);
+        if account.open_shares != open_hours.get(id).copied().unwrap_or(0)
+            || account.in_play > account.checked
+            || (account.open_shares == 0 && (account.fresh != 0 || account.in_play != 0))
+            || (account.checked == 0 && account.fresh != 0)
+        {
+            return Err(Breach::Provisional(*id));
+        }
+    }
+    if unchecked != s.supply.unchecked || owed != s.supply.owed || pending != s.mining.pending {
         return Err(Breach::Schedule);
     }
     // 12. Exactly the first block's Embers, less those destroyed; after the last batch, none.
@@ -169,6 +232,7 @@ pub fn check_state(s: &State) -> Result<(), Breach> {
             if account.embers != 0
                 || s.waiting.contains_key(key)
                 || (service && (account.mine != 0 || account.bound != 0))
+                || (service && (account.mined != 0 || account.fresh != 0))
             {
                 return Err(Breach::Balances(*key));
             }
@@ -185,10 +249,14 @@ pub fn check_state(s: &State) -> Result<(), Breach> {
         }
     };
     for ((lobby, _), hold) in &s.holds {
-        let tier = p.tiers.get(lobby.tier as usize).copied();
+        let tier = s.buy_in(lobby.tier);
         let bound_ok = hold.bound == 0
             || (lobby.kind() == TableKind::Lowest && matches!(hold.payee, Payee::Account(_)));
-        if tier != Some(hold.amount) || hold.bound > hold.amount || !bound_ok {
+        // 4. Mined MINE becomes a buy-in only at a public table, and only an account's own.
+        let mined_ok = (hold.mined == 0 && hold.fresh == 0)
+            || (lobby.room == 0 && matches!(hold.payee, Payee::Account(_)));
+        let parts = add(add(hold.bound, hold.mined), hold.fresh);
+        if tier != Some(hold.amount) || parts > hold.amount || !bound_ok || !mined_ok {
             return Err(Breach::Held);
         }
         count(hold.payee);
@@ -198,12 +266,31 @@ pub fn check_state(s: &State) -> Result<(), Breach> {
         if seats < p.min_seats as usize
             || seats > p.max_seats as usize
             || table.pool != table.buy_in * seats as Amount
-            || p.tiers.get(table.lobby.tier as usize) != Some(&table.buy_in)
+            || !on_ladder(s, table.lobby.tier, table.buy_in)
+        {
+            return Err(Breach::Held);
+        }
+        // 6. A house seat never sits in a private room, and a table with more house seats than a
+        // game's minimum is a waiting table: at the lowest tier, beside a grant's bound MINE.
+        let house = table
+            .seats
+            .iter()
+            .filter(|seat| seat.payee == Payee::Bots)
+            .count();
+        let waiting_ok = table.kind == TableKind::Lowest
+            && table
+                .seats
+                .iter()
+                .all(|seat| seat.payee == Payee::Bots || seat.bound > 0);
+        if (house > 0 && table.kind == TableKind::Room)
+            || (house > p.house_seats_most as usize && !waiting_ok)
         {
             return Err(Breach::Held);
         }
         for seat in &table.seats {
-            if seat.bound > table.buy_in {
+            let mined_ok = (seat.mined == 0 && seat.fresh == 0)
+                || (table.lobby.room == 0 && matches!(seat.payee, Payee::Account(_)));
+            if add(add(seat.bound, seat.mined), seat.fresh) > table.buy_in || !mined_ok {
                 return Err(Breach::Held);
             }
             count(seat.payee);
@@ -222,7 +309,9 @@ pub fn check_state(s: &State) -> Result<(), Breach> {
     }
     // 11. No empty stakes.
     for (id, stake) in &s.stakes {
-        if stake.staked == 0 && stake.leaving == 0 {
+        if (stake.staked == 0 && stake.leaving == 0)
+            || stake.bound > add(stake.staked, stake.leaving)
+        {
             return Err(Breach::Stake(*id));
         }
     }
@@ -301,10 +390,16 @@ pub fn check_block(before: &State, after: &State, effects: &[Effect]) -> Result<
                 let rake = *places == part(*pool, p.rake_places_bps)
                     && *stakers == part(*pool, p.rake_stakers_bps)
                     && *b >= part(*pool, p.rake_burn_bps);
+                // Dust is at most two units for each seat of this table (GDD 9.3; decision 53). A
+                // table seated and paid in one block is held to the most seats a table may have.
                 let dust = *b - part(*pool, p.rake_burn_bps).min(*b);
+                let seats = before
+                    .tables
+                    .get(table)
+                    .map_or(p.max_seats as usize, |t| t.seats.len());
                 if !exact
                     || !rake
-                    || dust > p.dust_per_seat * p.max_seats as Amount
+                    || dust > p.dust_per_seat * seats as Amount
                     || after.tables.contains_key(table)
                 {
                     return Err(Breach::TablePayment(*table));
@@ -344,28 +439,50 @@ pub fn check_block(before: &State, after: &State, effects: &[Effect]) -> Result<
                 mine_paid,
                 mine_treasury,
                 mine_carried,
+                mine_pool,
                 embers_budget,
-                embers_play,
+                embers_newcomers,
                 embers_invites,
                 ..
             } => {
                 // 11. Paid out equals taken in; the treasury's stake takes at most its cap.
-                if add(add(*mine_paid, *mine_treasury), *mine_carried) != *mine_taken
-                    || *mine_treasury > part(*mine_taken, p.treasury_cap_bps)
+                if add(
+                    add(*mine_paid, *mine_treasury),
+                    add(*mine_carried, *mine_pool),
+                ) != *mine_taken
+                    || *mine_treasury > part(*mine_taken - *mine_pool, p.treasury_cap_bps)
                 {
                     return Err(Breach::DayPayment);
                 }
-                // 12. Play and invitations never pass the day's budget, which is one part of what is unpaid.
-                if add(*embers_play, *embers_invites) > *embers_budget
+                // 12. Newcomers and inviters never pass the day's budget, which is one part of what is unpaid.
+                if add(*embers_newcomers, *embers_invites) > *embers_budget
                     || *embers_budget > before.incentives / p.incentive_days as Amount
                 {
                     return Err(Breach::EmberRule);
                 }
             }
+            Effect::PoolPaid { excess, paid, .. } => {
+                // The pool pays players no more than it held above its top, out of itself.
+                if paid > excess {
+                    return Err(Breach::DayPayment);
+                }
+            }
             Effect::BankTraded { sell, amount, .. } => {
                 // 12. Once an hour (so at most once a block), and never over its stated size.
                 bank_trades += 1;
-                let most = part(before.pool.embers, p.bank_busy_bps.max(p.bank_calm_bps));
+                // The pool's reserves are as the last block left them when the beacon lands, so
+                // the bound can be recomputed here: a share of the pool's Embers, and a share of
+                // the bank's own holdings counted in Embers at the pool's price.
+                let own = before.bank.embers.saturating_add(
+                    crate::num::checked_mul_div(
+                        before.bank.mine,
+                        before.pool.embers,
+                        before.pool.mine.max(1),
+                    )
+                    .unwrap_or(Amount::MAX),
+                );
+                let most = part(before.pool.embers, p.bank_busy_bps.max(p.bank_calm_bps))
+                    .min(part(own, p.bank_own_busy_bps.max(p.bank_own_calm_bps)));
                 if bank_trades > 1
                     || after.bank.traded_epoch <= before.bank.traded_epoch
                     || (*sell == Asset::Ember && (*amount > most || *amount > before.bank.embers))
@@ -424,6 +541,31 @@ pub fn check_block(before: &State, after: &State, effects: &[Effect]) -> Result<
     }
     if mined > scheduled {
         return Err(Breach::Schedule);
+    }
+
+    // 4. No account is removed from the state (GDD 9.3, "An account that holds little";
+    // decision 52).
+    if let Some(gone) = before
+        .accounts
+        .keys()
+        .find(|id| !after.accounts.contains_key(id))
+    {
+        return Err(Breach::Balances(*gone));
+    }
+
+    // 16. The ladder moves only down, one power of ten at a time, and only with its effect.
+    let moved = effects
+        .iter()
+        .filter(|e| matches!(e, Effect::LadderMoved { .. }))
+        .count();
+    if after.ladder.moves as usize != before.ladder.moves as usize + moved || moved > 1 {
+        return Err(Breach::Ladder);
+    }
+    if after.params.tiers != before.params.tiers
+        || after.params.first_grant != before.params.first_grant
+        || after.params.daily_light != before.params.daily_light
+    {
+        return Err(Breach::Ladder);
     }
 
     // 13. The product of the pool's reserves does not fall across a block.

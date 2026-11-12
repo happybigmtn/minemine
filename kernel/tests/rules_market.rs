@@ -51,8 +51,9 @@ fn deep(pool_embers: Amount, pool_mine: Amount) -> Chain {
     p.pool_mine = pool_mine;
     p.epoch_pool = 60_000_000 * MINE;
     p.mined_cap = 2 * 60_000_000 * MINE * 15_000;
+    p.all_mine = pool_mine + 2 * p.mined_cap;
     let mut c = Chain::new(p);
-    c.mine(&[(u(1), ALL_MINUTES)]);
+    c.fund(&[(u(1), 60)]);
     assert_eq!(c.mine_of(u(1)), 60_000_000 * MINE);
     c
 }
@@ -414,14 +415,51 @@ fn the_banks_mood_flips_when_the_beacons_first_byte_divides_by_eight_and_a_busy_
     }
 }
 
+/// The size of the bank's next trade, in Embers (GDD 9.5, the bank's lines 4 and 5): 0.1% of the
+/// pool's Embers when calm and 0.4% when busy, and never more than 0.5% or 2% of what the bank
+/// holds, counted in Embers at the pool's price.
+fn bank_size(c: &Chain, busy: bool) -> Amount {
+    let (x, y) = (c.s.pool.embers, c.s.pool.mine);
+    let own = c.s.bank.embers + ratio(c.s.bank.mine, x, y);
+    let (pool_bps, own_bps) = if busy { (40, 200) } else { (10, 50) };
+    (x * pool_bps / 10_000).min(own * own_bps / 10_000)
+}
+
+#[test]
+fn no_trade_of_the_bank_is_larger_than_a_share_of_what_the_bank_itself_holds() {
+    // Line 5 of the bank's rule: with 1,000 Embers and no MINE, a calm trade is 0.5% of that and a
+    // busy one 2%, though 0.1% and 0.4% of the pool's Embers would be 100 and 400.
+    let mut p = settled();
+    p.bank_embers = 1_000 * EMBER;
+    let mut c = Chain::new(p.clone());
+    let effects = c.land(beacon(0, 1));
+    assert_eq!(
+        the(&effects, |e| match e {
+            Effect::BankTraded { amount, busy, .. } => Some((*amount, *busy)),
+            _ => None,
+        }),
+        (5 * EMBER, false)
+    );
+    let mut c = Chain::new(p);
+    let effects = c.land(beacon(0, 0));
+    assert_eq!(
+        the(&effects, |e| match e {
+            Effect::BankTraded { amount, busy, .. } => Some((*amount, *busy)),
+            _ => None,
+        }),
+        (20 * EMBER, true)
+    );
+}
+
 #[test]
 fn the_banks_mood_lasts_until_it_is_flipped_again() {
     let mut c = Chain::settled();
     c.land(beacon(0, 0));
     assert!(c.s.bank.busy);
     c.after(HOUR, vec![]);
-    // Kept: still busy, 0.4% of what the pool holds now.
-    let size = c.s.pool.embers * 40 / 10_000;
+    // Kept: still busy, 0.4% of what the pool holds now, and no more than 2% of what the bank holds.
+    let size = bank_size(&c, true);
+    assert!(size < c.s.pool.embers * 40 / 10_000);
     let effects = c.land(beacon(1, 3));
     assert_eq!(
         effects[0],
@@ -432,7 +470,7 @@ fn the_banks_mood_lasts_until_it_is_flipped_again() {
         }
     );
     c.after(HOUR, vec![]);
-    let size = c.s.pool.embers * 10 / 10_000;
+    let size = bank_size(&c, false);
     let effects = c.land(beacon(2, 16));
     assert_eq!(
         effects[0],
@@ -475,7 +513,7 @@ fn the_bank_sells_embers_with_a_chance_equal_to_the_share_of_its_holdings_that_i
     let (bank_embers, bank_mine) = (c.s.bank.embers, c.s.bank.mine);
     // Its Embers at the pool's price, against its MINE: the draw falls among the first or the second.
     let worth = ratio(bank_embers, y, x);
-    let size = x * 10 / 10_000;
+    let size = bank_size(&c, false);
 
     // The last draw that falls on Embers.
     let mut sells_embers = c.clone();

@@ -8,14 +8,16 @@
 //! chain's, and whoever restores holds them from genesis. The two indexes of waiting swaps are
 //! built again from the swaps.
 //!
-//! This is the one place the node needs the kernel's state to round-trip. When the kernel has an
-//! encoding of its own, [`KernelBytes`] is implemented with it and this file goes.
+//! This is the one place the node needs the kernel's state to round-trip. It is written for the
+//! kernel of decisions 1 to 71 (`lane/kernel2`): mining shares of hours not yet final are a
+//! collection of their own, and the parameters a notice can change are read back from the
+//! globals. When the kernel has an encoding of its own, [`KernelBytes`] is implemented with it
+//! and this file goes.
 use crate::{
     codec::{Reader, Writer},
     kcodec,
 };
-use mine_kernel::{AccountId, Amount, Asset, Params, State, TableId};
-use std::collections::BTreeMap;
+use mine_kernel::{store::Map, AccountId, Amount, Asset, Params, State, TableId};
 
 /// A kernel state that can be written to bytes and read back under the chain's parameters.
 pub trait KernelBytes: Sized {
@@ -25,7 +27,7 @@ pub trait KernelBytes: Sized {
     fn from_bytes(params: Params, bytes: &[u8]) -> Option<Self>;
 }
 
-fn amounts(w: &mut Writer, map: &BTreeMap<AccountId, Amount>) {
+fn amounts(w: &mut Writer, map: &Map<AccountId, Amount>) {
     w.count(map.len());
     for (id, v) in map {
         w.fixed(&id.0);
@@ -33,8 +35,8 @@ fn amounts(w: &mut Writer, map: &BTreeMap<AccountId, Amount>) {
     }
 }
 
-fn read_amounts(r: &mut Reader<'_>) -> Option<BTreeMap<AccountId, Amount>> {
-    let mut map = BTreeMap::new();
+fn read_amounts(r: &mut Reader<'_>) -> Option<Map<AccountId, Amount>> {
+    let mut map = Map::new();
     for _ in 0..r.count_of(48)? {
         map.insert(AccountId(r.arr()?), r.u128()?);
     }
@@ -54,6 +56,12 @@ impl KernelBytes for State {
         for (id, s) in &self.stakes {
             w.fixed(&id.0);
             w.bytes(&kcodec::stake(s));
+        }
+        w.count(self.shares.len());
+        for ((epoch, id), s) in &self.shares {
+            w.u64(*epoch);
+            w.fixed(&id.0);
+            w.bytes(&kcodec::share(s));
         }
         w.count(self.holds.len());
         for ((lobby, id), h) in &self.holds {
@@ -76,32 +84,45 @@ impl KernelBytes for State {
             w.fixed(&id.0);
             w.bytes(&kcodec::waiting(x));
         }
-        let r = &self.revenue;
-        for map in [
-            &r.play_today,
-            &r.play_closed,
-            &r.invite_today,
-            &r.invite_closed,
-        ] {
-            amounts(&mut w, map);
-        }
+        amounts(&mut w, &self.revenue.played_today);
+        amounts(&mut w, &self.revenue.played_closed);
         w.0
     }
 
     fn from_bytes(params: Params, bytes: &[u8]) -> Option<State> {
         let mut r = Reader::new(bytes);
         let mut s = State::genesis(params).ok()?;
+        // The parameters a notice can change come back with the globals; the rest are the
+        // chain's, from genesis.
         if !kcodec::read_globals(&mut s, r.bytes()?) {
             return None;
         }
-        s.accounts.clear();
+        let project: Vec<AccountId> = s.accounts.keys().copied().collect();
+        s.accounts = Map::new();
         for _ in 0..r.count_of(36)? {
             s.accounts
                 .insert(AccountId(r.arr()?), kcodec::read_account(r.bytes()?)?);
         }
+        // The index of accounts young enough to be newcomers is a function of the accounts:
+        // every account made after genesis, until the day it passes `invite_to_day` (the kernel
+        // prunes it at each day's start).
+        for (id, account) in &s.accounts {
+            if !project.contains(id)
+                && account.born_day.saturating_add(s.params.invite_to_day) > s.day
+            {
+                s.born.insert((account.born_day, *id));
+            }
+        }
         for _ in 0..r.count_of(36)? {
             s.stakes
                 .insert(AccountId(r.arr()?), kcodec::read_stake(r.bytes()?)?);
+        }
+        for _ in 0..r.count_of(44)? {
+            let epoch = r.u64()?;
+            s.shares.insert(
+                (epoch, AccountId(r.arr()?)),
+                kcodec::read_share(r.bytes()?)?,
+            );
         }
         for _ in 0..r.count_of(45)? {
             let lobby = kcodec::read_lobby(&mut r)?;
@@ -125,10 +146,8 @@ impl KernelBytes for State {
             };
             s.waiting.insert(id, waiting);
         }
-        s.revenue.play_today = read_amounts(&mut r)?;
-        s.revenue.play_closed = read_amounts(&mut r)?;
-        s.revenue.invite_today = read_amounts(&mut r)?;
-        s.revenue.invite_closed = read_amounts(&mut r)?;
+        s.revenue.played_today = read_amounts(&mut r)?;
+        s.revenue.played_closed = read_amounts(&mut r)?;
         r.done().then_some(s)
     }
 }

@@ -18,6 +18,8 @@ fn covered_by(why: Refusal) -> (&'static str, &'static str) {
     const STAKING: &str = "rules_staking.rs";
     const MARKET: &str = "rules_market.rs";
     const INSTRUCTIONS: &str = "rules_instructions.rs";
+    const LADDER: &str = "rules_ladder.rs";
+    const CREDITS: &str = "rules_credits.rs";
     match why {
         Refusal::WrongHeight => (ACCOUNTS, "a_block_with_the_wrong_height_is_refused_whole"),
         Refusal::TimeWentBack => (ACCOUNTS, "a_block_whose_time_went_back_is_refused_whole"),
@@ -65,7 +67,7 @@ fn covered_by(why: Refusal) -> (&'static str, &'static str) {
         ),
         Refusal::BadMiningClose => (
             MINING,
-            "an_epoch_is_credited_only_two_epochs_later_and_only_once",
+            "an_epoch_is_made_final_at_the_close_of_the_second_hour_after_it_and_only_once",
         ),
         Refusal::TablesShut => (
             TABLES,
@@ -80,7 +82,10 @@ fn covered_by(why: Refusal) -> (&'static str, &'static str) {
             TABLES,
             "there_is_nothing_to_leave_or_release_where_no_buy_in_is_held",
         ),
-        Refusal::BotsOut => (TABLES, "bots_sit_only_at_the_lowest_tiers_public_tables"),
+        Refusal::BotsOut => (
+            TABLES,
+            "house_seats_sit_at_a_public_table_of_any_tier_and_never_in_a_private_room",
+        ),
         Refusal::SessionRefused => (
             TABLES,
             "a_session_key_spends_at_most_its_budget_and_only_on_buy_ins",
@@ -136,6 +141,18 @@ fn covered_by(why: Refusal) -> (&'static str, &'static str) {
             MARKET,
             "the_bank_trades_once_on_each_hours_beacon_and_never_on_one_from_the_future",
         ),
+        Refusal::BadMinute => (
+            CREDITS,
+            "after_its_first_check_a_share_lands_as_its_minute_closes_and_is_provisional",
+        ),
+        Refusal::BadCheck => (
+            CREDITS,
+            "a_check_is_refused_before_the_close_of_the_second_hour_after_or_twice_or_out_of_order",
+        ),
+        Refusal::BadNotice => (
+            LADDER,
+            "a_change_with_too_little_notice_or_out_of_range_is_refused",
+        ),
         Refusal::BadInstructions => (
             INSTRUCTIONS,
             "instructions_whose_parts_pass_the_whole_or_that_name_the_account_itself_are_refused",
@@ -145,7 +162,7 @@ fn covered_by(why: Refusal) -> (&'static str, &'static str) {
 
 /// Every refusal. `covered_by` keeps this honest: a variant missing here is still a compile error
 /// there, and the count below is checked against the kernel's own source.
-const ALL: [Refusal; 40] = [
+const ALL: [Refusal; 43] = [
     Refusal::WrongHeight,
     Refusal::TimeWentBack,
     Refusal::NoAccount,
@@ -186,6 +203,9 @@ const ALL: [Refusal; 40] = [
     Refusal::NoSuchPlace,
     Refusal::EvidenceShort,
     Refusal::BadBeacon,
+    Refusal::BadNotice,
+    Refusal::BadMinute,
+    Refusal::BadCheck,
 ];
 
 /// The text of one test function in a test file: from its `fn` line to the next line that is a

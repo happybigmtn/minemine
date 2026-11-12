@@ -46,18 +46,17 @@ pub(crate) fn enter(s: &mut State, signer: AccountId, lobby: Lobby) -> Result<()
     if s.opened.tables_day == 0 {
         return Err(Refusal::TablesShut);
     }
-    let buy_in = *s
-        .params
-        .tiers
-        .get(lobby.tier as usize)
-        .ok_or(Refusal::NoSuchTier)?;
+    let buy_in = s.buy_in(lobby.tier).ok_or(Refusal::NoSuchTier)?;
     if s.holds.contains_key(&(lobby, signer)) {
         return Err(Refusal::AlreadyHeld);
     }
     let kind = lobby.kind();
     let hold = if s.params.keys.bots.contains(&signer) {
-        // Project bots sit only at the lowest tier, and lose at most the day's budget (GDD 9.3).
-        if kind != TableKind::Lowest {
+        // A house seat sits at a staked public table of any tier, never in a private room
+        // (GDD 9.3, "House seats, and the bot pool"; decisions 62 and 64; invariant 6). What the
+        // seats may lose in a day is still bounded by the day's budget: the design leaves that
+        // bound open (9.3, "What a house seat may lose in a day"), and it is a parameter.
+        if kind == TableKind::Room {
             return Err(Refusal::BotsOut);
         }
         let lost = s.budgets.bots_spent.saturating_sub(s.budgets.bots_back);
@@ -71,6 +70,8 @@ pub(crate) fn enter(s: &mut State, signer: AccountId, lobby: Lobby) -> Result<()
             payee: Payee::Bots,
             amount: buy_in,
             bound: 0,
+            mined: 0,
+            fresh: 0,
         }
     } else if let Some(session) = s.sessions.get(&signer).copied() {
         // A delegated key spends at most its budget, and only on buy-ins (invariant 9). A mandate
@@ -95,42 +96,83 @@ pub(crate) fn enter(s: &mut State, signer: AccountId, lobby: Lobby) -> Result<()
             payee,
             amount: buy_in,
             bound: 0,
+            mined: 0,
+            fresh: 0,
         }
     } else {
         if s.is_service_key(&signer) {
             return Err(Refusal::NotAllowed);
         }
         let account = s.accounts.get(&signer).ok_or(Refusal::NoAccount)?;
-        // Bound MINE can only become a buy-in at the lowest tier's public tables (invariant 4).
+        // A grant's bound MINE can only become a buy-in at the lowest tier's public tables
+        // (invariant 4).
         let bound = if kind == TableKind::Lowest {
             account.bound.min(buy_in)
         } else {
             0
         };
-        if account.mine < buy_in - bound {
+        // Mined MINE can only become a buy-in at a public table, never in a private room: a room
+        // of two seats would pass it to a second account for the rake (GDD 9.1, "Mined MINE
+        // arrives bound"; invariant 4). Checked MINE goes first, since a table frees it.
+        let public = lobby.room == 0;
+        let mined = if public {
+            account.mined.min(buy_in - bound)
+        } else {
+            0
+        };
+        // An account may have in play, unchecked, no more MINE than it has had checked
+        // (GDD 9.1, proposed).
+        let fresh = if public {
+            account
+                .fresh
+                .min(buy_in - bound - mined)
+                .min(account.checked.saturating_sub(account.in_play))
+        } else {
+            0
+        };
+        let ordinary = buy_in - bound - mined - fresh;
+        if account.mine < ordinary {
             return Err(Refusal::Insufficient);
         }
         count_enter(s, signer)?;
         let account = s.account(signer);
         account.bound -= bound;
-        account.mine -= buy_in - bound;
+        account.mined -= mined;
+        account.fresh -= fresh;
+        account.in_play = add(account.in_play, fresh);
+        account.mine -= ordinary;
         Hold {
             payee: Payee::Account(signer),
             amount: buy_in,
             bound,
+            mined,
+            fresh,
         }
     };
     s.holds.insert((lobby, signer), hold);
     Ok(())
 }
 
-/// Returns a held buy-in to where it came from, in full, bound MINE as bound MINE.
-fn give_back(s: &mut State, payee: Payee, amount: Amount, bound: Amount) {
+/// The parts of a buy-in that were not ordinary MINE: a grant's bound MINE, checked mined MINE
+/// and unchecked mined MINE.
+type Parts = (Amount, Amount, Amount);
+
+/// Returns a held buy-in to where it came from, in full, each part as what it was.
+fn give_back(s: &mut State, payee: Payee, amount: Amount, (bound, mined, fresh): Parts) {
     match payee {
         Payee::Account(id) => {
             let account = s.account(id);
-            account.mine = add(account.mine, amount - bound);
+            account.mine = add(account.mine, amount - bound - mined - fresh);
             account.bound = add(account.bound, bound);
+            account.in_play -= account.in_play.min(fresh);
+            if account.open_shares > 0 {
+                account.fresh = add(account.fresh, fresh);
+                s.credit_mined(id, mined);
+            } else {
+                // Every hour of the account is final: what was unchecked is checked now.
+                s.credit_mined(id, add(mined, fresh));
+            }
+            s.collect_debt(id);
         }
         Payee::Bots => {
             s.rule_add(RuleAccount::Bots, amount);
@@ -148,6 +190,22 @@ fn give_back(s: &mut State, payee: Payee, amount: Amount, bound: Amount) {
     }
 }
 
+/// Returns every buy-in held in a lobby, in full: the ladder moved, and each was held at the old
+/// price (GDD 9.3).
+pub(crate) fn release_all(s: &mut State) {
+    let held: Vec<(Lobby, AccountId)> = s.holds.keys().copied().collect();
+    for key in held {
+        if let Some(hold) = s.holds.remove(&key) {
+            give_back(
+                s,
+                hold.payee,
+                hold.amount,
+                (hold.bound, hold.mined, hold.fresh),
+            );
+        }
+    }
+}
+
 /// A key leaves a lobby before it was seated.
 pub(crate) fn leave(s: &mut State, signer: AccountId, lobby: Lobby) -> Result<(), Refusal> {
     let hold = *s.holds.get(&(lobby, signer)).ok_or(Refusal::NotHeld)?;
@@ -160,14 +218,24 @@ pub(crate) fn leave(s: &mut State, signer: AccountId, lobby: Lobby) -> Result<()
         count_leave(s, payer)?;
     }
     s.holds.remove(&(lobby, signer));
-    give_back(s, hold.payee, hold.amount, hold.bound);
+    give_back(
+        s,
+        hold.payee,
+        hold.amount,
+        (hold.bound, hold.mined, hold.fresh),
+    );
     Ok(())
 }
 
 /// The table layer releases a held buy-in.
 pub(crate) fn release(s: &mut State, lobby: Lobby, key: AccountId) -> Result<(), Refusal> {
     let hold = s.holds.remove(&(lobby, key)).ok_or(Refusal::NotHeld)?;
-    give_back(s, hold.payee, hold.amount, hold.bound);
+    give_back(
+        s,
+        hold.payee,
+        hold.amount,
+        (hold.bound, hold.mined, hold.fresh),
+    );
     Ok(())
 }
 
@@ -185,11 +253,7 @@ pub(crate) fn open(
     if s.suspended.contains(&game) {
         return Err(Refusal::GameSuspended);
     }
-    let buy_in = *s
-        .params
-        .tiers
-        .get(lobby.tier as usize)
-        .ok_or(Refusal::NoSuchTier)?;
+    let buy_in = s.buy_in(lobby.tier).ok_or(Refusal::NoSuchTier)?;
     if seats.len() < s.params.min_seats as usize || seats.len() > s.params.max_seats as usize {
         return Err(Refusal::BadSeats);
     }
@@ -197,6 +261,22 @@ pub(crate) fn open(
         if seats[..i].contains(key) || !s.holds.contains_key(&(lobby, *key)) {
             return Err(Refusal::BadSeats);
         }
+    }
+    // A table kept waiting, which fills more of its seats with house seats so that it can start,
+    // sits only at the lowest tier and only beside buy-ins of a grant's bound MINE (invariant 6).
+    let (mut house, mut granted) = (0usize, true);
+    for key in seats {
+        if let Some(hold) = s.holds.get(&(lobby, *key)) {
+            if hold.payee == Payee::Bots {
+                house += 1;
+            } else if hold.bound == 0 {
+                granted = false;
+            }
+        }
+    }
+    if house > s.params.house_seats_most as usize && (lobby.kind() != TableKind::Lowest || !granted)
+    {
+        return Err(Refusal::BadSeats);
     }
     let mut seated = Vec::with_capacity(seats.len());
     let mut pool = 0;
@@ -207,6 +287,8 @@ pub(crate) fn open(
                 key: *key,
                 payee: hold.payee,
                 bound: hold.bound,
+                mined: hold.mined,
+                fresh: hold.fresh,
             });
         }
     }
@@ -230,7 +312,12 @@ pub(crate) fn open(
 pub(crate) fn return_table(s: &mut State, id: TableId, why: Returned, effects: &mut Vec<Effect>) {
     if let Some(table) = s.tables.remove(&id) {
         for seat in &table.seats {
-            give_back(s, seat.payee, table.buy_in, seat.bound);
+            give_back(
+                s,
+                seat.payee,
+                table.buy_in,
+                (seat.bound, seat.mined, seat.fresh),
+            );
         }
         effects.push(Effect::TableReturned {
             table: id,
@@ -249,12 +336,44 @@ fn earner(s: &State, payee: Payee) -> Option<AccountId> {
     }
 }
 
-/// Pays one seat its part of the pool.
-fn pay(s: &mut State, payee: Payee, amount: Amount, effects: &mut Vec<Effect>) {
+/// Pays one seat its part of the pool. `fresh` of its buy-in of `buy_in` was unchecked MINE.
+fn pay(
+    s: &mut State,
+    payee: Payee,
+    amount: Amount,
+    (fresh, buy_in): (Amount, Amount),
+    effects: &mut Vec<Effect>,
+) {
     match payee {
         Payee::Account(id) => {
-            s.credit(id, amount);
-            instruct::mine_arrived(s, id, amount, false, effects);
+            // What a table pays is ordinary MINE: a public table frees mined MINE (GDD 9.1).
+            // Except what was won with unchecked MINE, which cannot be sent or traded before the
+            // check (decision 68): the part of the payment that the unchecked part of the buy-in
+            // won, rounded up, pays the account's debt first and is then kept with this hour's
+            // shares until the hour is final. With every hour of the account final and no debt,
+            // nothing is kept.
+            let account = s.account(id);
+            let mut kept = 0;
+            if fresh > 0 && (account.open_shares > 0 || account.debt > 0) {
+                kept = amount - crate::num::mul_div(amount, buy_in - fresh, buy_in.max(1));
+                let paid = kept.min(account.debt);
+                account.debt -= paid;
+                s.supply.owed = crate::num::sub(s.supply.owed, paid);
+                let held = kept - paid;
+                if held > 0 {
+                    let epoch = s.epoch;
+                    if s.accounts.get(&id).is_some_and(|a| a.open_shares > 0) {
+                        let mut share = s.shares.get(&(epoch, id)).copied().unwrap_or_default();
+                        share.held = add(share.held, held);
+                        s.shares.insert((epoch, id), share);
+                    } else {
+                        kept = paid;
+                    }
+                }
+            }
+            let free = amount - kept;
+            s.credit(id, free);
+            instruct::mine_arrived(s, id, free, false, effects);
         }
         Payee::Bots => {
             s.rule_add(RuleAccount::Bots, amount);
@@ -319,36 +438,73 @@ pub(crate) fn settle(
         Some(table) => table,
         None => return Err(Refusal::NoSuchTable),
     };
-    // Rake credits and the day's measure of play: only for a heat played to the end at a batched
-    // tier, where the chain chose the table (GDD 9.7, 9.5).
-    if !fault && table.kind == TableKind::Batched {
-        let rake = add(add(burned, places), stakers) / table.seats.len() as Amount;
-        for seat in &table.seats {
-            let Some(who) = earner(s, seat.payee) else {
-                continue;
-            };
-            let today = s.day;
-            let account = s.account(who);
+    // Rake credits, and the week counted toward a kept newcomer: only for a heat played to the
+    // end at a batched tier, where the chain chose the table (GDD 9.7; 9.5, "A kept newcomer").
+    // Nothing is paid back for rake.
+    let (week, today) = (s.day / 7, s.day + 1);
+    let enough = s.params.newcomer_week_heats.max(1);
+    let seat_rake = add(add(burned, places), stakers) / table.seats.len() as Amount;
+    // What the bot pool itself won or lost at this table, and so what each other seat lost to
+    // the pool or won from it. A house seat being at the table does not show where a seat's
+    // loss went: one account can lose to another beside it. Only the part of a seat's loss that
+    // ended in the pool counts toward a repayment from the pool, so that the pool never repays
+    // more than it took (GDD 9.3, "Paid back to accounts that have lost net"; the attribution
+    // is this lane's, after a security review).
+    let (mut house_in, mut house_out, mut lost, mut won) = (0, 0, 0, 0);
+    for (seat, paid) in table.seats.iter().zip(split) {
+        if seat.payee == Payee::Bots {
+            house_in = add(house_in, table.buy_in);
+            house_out = add(house_out, *paid);
+        } else {
+            lost = add(lost, table.buy_in.saturating_sub(*paid));
+            won = add(won, paid.saturating_sub(table.buy_in));
+        }
+    }
+    let (pool_won, pool_lost) = (
+        house_out.saturating_sub(house_in).min(lost),
+        house_in.saturating_sub(house_out).min(won),
+    );
+    for (seat, paid) in table.seats.iter().zip(split) {
+        let Some(who) = earner(s, seat.payee) else {
+            continue;
+        };
+        if !fault && table.kind != TableKind::Room {
+            // Who played today, and what each has put in and taken out at public tables: what the
+            // rule that pays the bot pool's excess to players reads (GDD 9.3; decision 69).
+            let played = s.revenue.played_today.get(&who).copied().unwrap_or(0);
+            s.revenue
+                .played_today
+                .insert(who, add(played, table.buy_in));
+            // This seat's share of what the pool won, by its share of the seats' losses; or
+            // of what the pool lost, by its share of the seats' winnings.
+            let to_pool =
+                crate::rules::share_of(pool_won, table.buy_in.saturating_sub(*paid), lost);
+            let from_pool =
+                crate::rules::share_of(pool_lost, paid.saturating_sub(table.buy_in), won);
+            if to_pool > 0 || from_pool > 0 {
+                let account = s.account(who);
+                account.lost_to_pool = add(account.lost_to_pool, to_pool);
+                account.won_from_pool = add(account.won_from_pool, from_pool);
+            }
+        }
+        let account = s.account(who);
+        if !fault && table.kind != TableKind::Room && account.active_day == 0 {
+            account.active_day = today;
+        }
+        if !fault && table.kind == TableKind::Batched {
             account.credits = add(account.credits, table.buy_in);
-            let (inviter, age) = (account.inviter, today.saturating_sub(account.born_day));
-            if s.is_barred(&who) {
-                continue;
+            account.rake_paid = add(account.rake_paid, seat_rake);
+            let weeks = crate::rules::weeks_played(account.play_weeks, account.play_week, week);
+            if account.play_week != week {
+                account.week_heats = 0;
             }
-            let entry = s.revenue.play_today.entry(who).or_insert(0);
-            *entry = add(*entry, rake);
-            if let Some(inviter) = inviter {
-                if age >= s.params.invite_from_day
-                    && age < s.params.invite_to_day
-                    && !s.is_barred(&inviter)
-                {
-                    let entry = s.revenue.invite_today.entry(inviter).or_insert(0);
-                    *entry = add(*entry, rake);
-                }
-            }
+            account.week_heats = account.week_heats.saturating_add(1);
+            account.play_week = week;
+            account.play_weeks = weeks | (account.week_heats >= enough) as u8;
         }
     }
     for (seat, amount) in table.seats.iter().zip(split) {
-        pay(s, seat.payee, *amount, effects);
+        pay(s, seat.payee, *amount, (seat.fresh, table.buy_in), effects);
     }
     s.burn(add(burned, dust));
     s.rule_add(RuleAccount::Places, places);
@@ -394,11 +550,16 @@ pub(crate) fn sweep(s: &mut State, gap: bool, effects: &mut Vec<Effect>) {
     }
     // Table numbers rise with time, so the oldest tables come first and the walk stops at the
     // first one young enough.
-    while let Some((&id, table)) = s.tables.iter().next() {
-        if s.time_ms - table.opened_ms.min(s.time_ms) <= s.params.table_max_ms {
-            break;
+    loop {
+        let oldest = s.tables.iter().next().map(|(id, t)| (*id, t.opened_ms));
+        match oldest {
+            Some((id, opened_ms))
+                if s.time_ms - opened_ms.min(s.time_ms) > s.params.table_max_ms =>
+            {
+                return_table(s, id, Returned::TooOld, effects)
+            }
+            _ => break,
         }
-        return_table(s, id, Returned::TooOld, effects);
     }
 }
 

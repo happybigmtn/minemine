@@ -45,12 +45,13 @@ pub struct Rules {
     /// The lowest buy-in in the smallest unit: a rating is counted in these.
     pub unit: u128,
     /// Whether the chain buys in and plays house seats itself (GDD decisions 62 and 64), from the
-    /// project bots' keys, where the kernel lets a bot sit: the lowest tier.
+    /// project bots' keys, at every tier's public lobby.
     pub house_seats: bool,
-    /// Whether a lowest-tier table of people who did not buy in with bound MINE also keeps the
-    /// game's minimum of house seats (GDD section 7, decision 62). Off, such a table seats people
-    /// only, as before: turning it on means eight people no longer fill a table alone, which is
-    /// the owner's to rule on (GDD section 11 lists it; nothing measured it at the lowest tier).
+    /// Whether every public table keeps its game's minimum of house seats (GDD section 7,
+    /// decision 62), whatever its seats bought in with: at the lowest tier a table of people
+    /// who did not use a grant's bound MINE, and every table of a batched tier. On, a table of a
+    /// game whose minimum is four seats four people and four house seats; off, only a table
+    /// kept waiting for a grant's bound MINE has house seats.
     pub house_floor: bool,
 }
 
@@ -95,7 +96,7 @@ impl Rules {
             idle_after: 2,
             unit,
             house_seats: true,
-            house_floor: false,
+            house_floor: true,
         }
     }
 

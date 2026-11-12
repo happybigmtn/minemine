@@ -362,9 +362,19 @@ impl Hub {
                         "mine",
                         Json::from(account.map_or(0, |a| a.mine).to_string()),
                     ),
+                    // MINE that can be a buy-in and cannot be sent: a grant's, and mined MINE that
+                    // has not been through a public table.
                     (
                         "bound",
-                        Json::from(account.map_or(0, |a| a.bound).to_string()),
+                        Json::from(
+                            account
+                                .map_or(0, |a| a.bound + a.mined + a.fresh)
+                                .to_string(),
+                        ),
+                    ),
+                    (
+                        "mined",
+                        Json::from(account.map_or(0, |a| a.mined + a.fresh).to_string()),
                     ),
                     ("operatorNonce", num(chain.registry.nonce_of(&key))),
                     (

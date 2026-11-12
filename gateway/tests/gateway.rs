@@ -42,6 +42,7 @@ fn local(validators: usize) -> Local {
         ceremony_blocks: 30,
         takeover_blocks: 10,
         hosts: Vec::new(),
+        house_min: false,
     }
 }
 

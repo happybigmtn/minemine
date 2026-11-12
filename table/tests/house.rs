@@ -1,0 +1,185 @@
+//! House seats at every public table (GDD section 7; decisions 62 and 64).
+//!
+//! Every staked public table keeps at least its game's minimum of house seats, so that no one
+//! owner or team can hold more than the free seats: four of eight at Roulette. The chain buys
+//! them in itself from the bot pool, through the kernel, at the lowest tier and at the batched
+//! tiers alike. High or Low is not in section 7 and keeps none.
+mod common;
+use common::*;
+use mine_kernel::{AccountId, GameId, Payee, RuleAccount, MINE};
+use mine_table::games::{HIGHLOW, ROULETTE};
+use mine_table::Event;
+
+fn with_house(users: u32) -> Sim {
+    Sim::new(users, |r| {
+        r.house_seats = true;
+        r.house_floor = true;
+    })
+}
+
+fn is_bot(sim: &Sim, key: &AccountId) -> bool {
+    sim.kernel.params.keys.bots.contains(key)
+}
+
+fn house_held(sim: &Sim) -> usize {
+    sim.kernel
+        .holds
+        .values()
+        .filter(|h| h.payee == Payee::Bots)
+        .count()
+}
+
+/// The seats of each table an event list seats, as (game, people, house seats).
+fn tables(sim: &Sim, events: &[Event]) -> Vec<(GameId, usize, usize)> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Seated { game, seats, .. } => {
+                let house = seats.iter().filter(|k| is_bot(sim, k)).count();
+                Some((*game, seats.len() - house, house))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_lowest_tier_table_of_ordinary_mine_keeps_four_house_seats_at_roulette() {
+    let mut sim = with_house(8);
+    // Three people are one short of the four free seats: nobody is seated, nothing is bought.
+    let sends = (0..3).map(|i| sim.enter(user(i), 0)).collect();
+    sim.block(200, sends);
+    let events = sim.run(1_000);
+    assert!(tables(&sim, &events).is_empty());
+    assert_eq!(house_held(&sim), 0);
+    // The fourth fills the free seats. The block after, the chain has bought in four house
+    // seats from the bot pool; the block after that, the table starts.
+    let pool = sim.kernel.rule_balance(RuleAccount::Bots);
+    let send = sim.enter(user(3), 0);
+    sim.block(200, vec![send]);
+    sim.block(200, Vec::new());
+    assert_eq!(house_held(&sim), 4);
+    assert_eq!(sim.kernel.rule_balance(RuleAccount::Bots), pool - 4 * MINE);
+    let events = sim.block(200, Vec::new());
+    assert_eq!(tables(&sim, &events), [(ROULETTE, 4, 4)]);
+    // The heat is played to its end; the house seats move at each close and the bot pool is
+    // paid what they won, through the kernel.
+    let table = seated(&events)[0].0;
+    let house: Vec<bool> = sim
+        .tables
+        .table(table)
+        .unwrap()
+        .seats
+        .iter()
+        .map(|s| s.house)
+        .collect();
+    let all = sim.play_out(
+        table,
+        |_, seat| (!house[seat]).then_some(("dozen-2", 1)),
+        |_, seat| !house[seat],
+    );
+    let (_, _, split) = settled(&all, table).expect("the heat settled");
+    let won: u128 = split
+        .iter()
+        .zip(&house)
+        .filter(|(_, h)| **h)
+        .map(|(p, _)| *p)
+        .sum();
+    assert_eq!(
+        sim.kernel.rule_balance(RuleAccount::Bots),
+        pool - 4 * MINE + won
+    );
+    assert_eq!(sim.tables.stats.missed, 0);
+    assert!(sim.kernel.holds.is_empty() && sim.kernel.tables.is_empty());
+}
+
+#[test]
+fn high_or_low_has_no_minimum_in_section_7_and_seats_eight_people() {
+    let mut sim = with_house(8);
+    let sends = (0..8)
+        .map(|i| sim.enter_game(user(i), 0, HIGHLOW))
+        .collect();
+    sim.block(200, sends);
+    let events = sim.run(600);
+    assert_eq!(tables(&sim, &events), [(HIGHLOW, 8, 0)]);
+    assert_eq!(house_held(&sim), 0);
+}
+
+#[test]
+fn a_batched_tiers_table_keeps_the_minimum_and_its_house_seats_have_no_rating() {
+    let mut sim = with_house(8);
+    let pool = sim.kernel.rule_balance(RuleAccount::Bots);
+    // Eight people at the tier of 10 MINE: on the tick they are two tables of four, each
+    // beside four house seats bought in at ten MINE a seat.
+    let sends = (0..8).map(|i| sim.enter(user(i), 1)).collect();
+    sim.block(200, sends);
+    assert_eq!(house_held(&sim), 0, "nothing is bought before the tick");
+    let events = sim.run(61_000);
+    assert_eq!(tables(&sim, &events), [(ROULETTE, 4, 4), (ROULETTE, 4, 4)]);
+    assert_eq!(
+        sim.kernel.rule_balance(RuleAccount::Bots),
+        pool - 8 * 10 * MINE
+    );
+    assert_eq!(house_held(&sim), 0, "every house seat is at a table");
+    assert!(sim.kernel.tables.values().all(|t| t.pool == 80 * MINE));
+    // One of the two is played out.
+    let table = seated(&events)[0].0;
+    let seats = sim.tables.table(table).unwrap().seats.clone();
+    let all = sim.play_out(
+        table,
+        |_, seat| (!seats[seat].house).then_some(("dozen-2", 1)),
+        |_, seat| !seats[seat].house,
+    );
+    let (_, _, split) = settled(&all, table).expect("the heat settled");
+    assert_eq!(split.iter().sum::<u128>(), 80 * MINE * 98 / 100);
+    // People are rated by what the heat paid them; a house seat is never banded and has none.
+    for (seat, paid) in seats.iter().zip(&split) {
+        let rating = sim.tables.rating(&seat.key) as i128;
+        if seat.house {
+            assert_eq!(rating, 0);
+            assert!(sim
+                .tables
+                .leaf(&[&b"r"[..], &seat.key.0].concat())
+                .is_none());
+        } else {
+            assert_eq!(rating, (*paid as i128 - 10 * MINE as i128) / MINE as i128);
+        }
+    }
+}
+
+#[test]
+fn a_tick_the_bot_pool_cannot_give_house_seats_seats_nobody_and_the_buy_ins_go_back() {
+    // GDD 9.3 leaves open whether a public table may run without its house seats when the
+    // pool is low. It may not: the minimum is what keeps a team from holding the table.
+    let mut sim = with_house(4);
+    sim.kernel.params.bots_daily_budget = 0;
+    let held: Vec<u128> = (0..4).map(|i| sim.mine_of(&user(i))).collect();
+    let sends = (0..4).map(|i| sim.enter(user(i), 1)).collect();
+    sim.block(200, sends);
+    let events = sim.run(4 * 60_000);
+    assert!(tables(&sim, &events).is_empty());
+    let released = events
+        .iter()
+        .filter(|e| matches!(e, Event::Released { .. }))
+        .count();
+    assert_eq!(released, 4, "after three ticks without a seat");
+    assert!(sim.kernel.holds.is_empty());
+    for i in 0..4 {
+        assert_eq!(sim.mine_of(&user(i)), held[i as usize]);
+    }
+}
+
+#[test]
+fn a_newcomers_waiting_table_still_starts_at_once_with_seven_house_seats() {
+    let mut sim = with_house(1);
+    let newcomer = id(5_000);
+    let grant = mine_kernel::TxBody::FaucetGrant {
+        to: newcomer,
+        daily: false,
+    };
+    sim.block(200, vec![Send::Kernel(faucet_operator(), grant)]);
+    let send = sim.enter(newcomer, 0);
+    sim.block(200, vec![send]);
+    let events = sim.run(400);
+    assert_eq!(tables(&sim, &events), [(ROULETTE, 1, 7)]);
+}

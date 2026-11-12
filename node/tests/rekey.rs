@@ -29,6 +29,7 @@ fn local() -> Local {
         ceremony_blocks: 30,
         takeover_blocks: 12,
         hosts: Vec::new(),
+        house_min: false,
     }
 }
 

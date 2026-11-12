@@ -88,6 +88,7 @@ fn during_incubation_a_stake_has_no_term() {
             leave_day: 0,
             months: 0,
             lock_end_day: 0,
+            bound: 0,
         }
     );
     c.run(u(1), stake(50 * MINE, 0));
@@ -133,6 +134,7 @@ fn a_stake_leaves_on_thirty_days_notice() {
             leave_day: 37,
             months: 0,
             lock_end_day: 0,
+            bound: 0,
         }
     );
     // Not before its notice has run: the last hour of day 36 is too early.
@@ -150,6 +152,7 @@ fn a_stake_leaves_on_thirty_days_notice() {
             leave_day: 37,
             months: 0,
             lock_end_day: 0,
+            bound: 0,
         }
     );
 }
@@ -273,6 +276,7 @@ fn in_the_window_a_stake_may_name_the_term_it_will_carry() {
             leave_day: 0,
             months: 24,
             lock_end_day: 0,
+            bound: 0,
         }
     );
     // Staking more with no term named keeps the one chosen.
@@ -333,6 +337,7 @@ fn at_the_crossing_chosen_terms_begin_to_count_down_and_a_stake_that_chose_nothi
             months: 12,
             // Twelve months of thirty days from the crossing.
             lock_end_day: 1_460 + 360,
+            bound: 0,
         }
     );
     assert_eq!(c.s.stakes[&u(3)].lock_end_day, 1_460 + 1_440);
@@ -393,6 +398,7 @@ fn a_lock_can_be_extended_and_never_shortened() {
             leave_day: 0,
             months: 48,
             lock_end_day: 1_470 + 1_440,
+            bound: 0,
         }
     );
     assert_eq!(c.mine_of(u(1)), 900 * MINE);
@@ -426,6 +432,7 @@ fn after_the_crossing_a_new_stake_needs_a_term_and_is_locked_for_it() {
             leave_day: 0,
             months: 3,
             lock_end_day: 1_465 + 90,
+            bound: 0,
         }
     );
     c.goto(1_465 + 89, 0, vec![]);
@@ -453,6 +460,7 @@ fn adding_to_a_lock_keeps_its_end_or_moves_it_later() {
             leave_day: 0,
             months: 24,
             lock_end_day: 1_470 + 720,
+            bound: 0,
         }
     );
 }
@@ -525,8 +533,9 @@ fn a_days_revenue_and_embers_are_divided_among_stakes_by_weight() {
             mine_paid: MINE / 100,
             mine_treasury: 0,
             mine_carried: 0,
+            mine_pool: 0,
             embers_budget: BUDGET,
-            embers_play: 0,
+            embers_newcomers: 0,
             embers_invites: 0,
             embers_stakers: to_a + to_b,
         }
@@ -552,8 +561,9 @@ fn the_next_days_budget_is_one_part_in_365_of_what_is_still_unpaid() {
             mine_paid: 0,
             mine_treasury: 0,
             mine_carried: 0,
+            mine_pool: 0,
             embers_budget: BUDGET,
-            embers_play: 0,
+            embers_newcomers: 0,
             embers_invites: 0,
             embers_stakers: BUDGET,
         }
@@ -567,8 +577,9 @@ fn the_next_days_budget_is_one_part_in_365_of_what_is_still_unpaid() {
             mine_paid: 0,
             mine_treasury: 0,
             mine_carried: 0,
+            mine_pool: 0,
             embers_budget: second,
-            embers_play: 0,
+            embers_newcomers: 0,
             embers_invites: 0,
             embers_stakers: second,
         }
@@ -617,8 +628,9 @@ fn revenue_taken_before_staking_opened_waits_and_is_paid_with_the_first_payment(
             mine_paid: MINE / 100,
             mine_treasury: 0,
             mine_carried: 0,
+            mine_pool: 0,
             embers_budget: BUDGET,
-            embers_play: 0,
+            embers_newcomers: 0,
             embers_invites: 0,
             embers_stakers: BUDGET,
         }
@@ -638,8 +650,9 @@ fn a_day_with_nobody_staked_carries_its_revenue_and_leaves_its_embers_unpaid() {
             mine_paid: 0,
             mine_treasury: 0,
             mine_carried: MINE / 100,
+            mine_pool: 0,
             embers_budget: BUDGET,
-            embers_play: 0,
+            embers_newcomers: 0,
             embers_invites: 0,
             embers_stakers: 0,
         }
@@ -657,8 +670,9 @@ fn a_day_with_nobody_staked_carries_its_revenue_and_leaves_its_embers_unpaid() {
             mine_paid: MINE / 100,
             mine_treasury: 0,
             mine_carried: 0,
+            mine_pool: 0,
             embers_budget: BUDGET,
-            embers_play: 0,
+            embers_newcomers: 0,
             embers_invites: 0,
             embers_stakers: BUDGET,
         }
@@ -687,8 +701,9 @@ fn what_division_by_weight_leaves_over_is_carried_to_the_next_day() {
             mine_paid: 3 * each,
             mine_treasury: 0,
             mine_carried: 1,
+            mine_pool: 0,
             embers_budget: BUDGET,
-            embers_play: 0,
+            embers_newcomers: 0,
             embers_invites: 0,
             embers_stakers: 3 * each_embers,
         }
@@ -721,8 +736,9 @@ fn the_days_payment_lands_at_the_hour_the_beacon_drew() {
             mine_paid: MINE / 100,
             mine_treasury: 0,
             mine_carried: 0,
+            mine_pool: 0,
             embers_budget: BUDGET,
-            embers_play: 0,
+            embers_newcomers: 0,
             embers_invites: 0,
             embers_stakers: BUDGET,
         }
@@ -751,8 +767,9 @@ fn swap_fees_of_the_day_are_paid_to_stakers_in_the_asset_they_were_taken_in() {
             mine_paid: MINE,
             mine_treasury: 0,
             mine_carried: 0,
+            mine_pool: 0,
             embers_budget: BUDGET,
-            embers_play: 0,
+            embers_newcomers: 0,
             embers_invites: 0,
             embers_stakers: BUDGET + EMBER / 2_000,
         }
@@ -785,8 +802,9 @@ fn the_treasurys_stake_receives_at_most_a_fifth_of_a_days_revenue_and_no_embers(
             mine_paid: 8 * MINE / 1_000,
             mine_treasury: 2 * MINE / 1_000,
             mine_carried: 0,
+            mine_pool: 0,
             embers_budget: BUDGET,
-            embers_play: 0,
+            embers_newcomers: 0,
             embers_invites: 0,
             embers_stakers: BUDGET,
         }
@@ -816,8 +834,9 @@ fn under_its_cap_the_treasurys_stake_is_paid_by_weight() {
             mine_paid: 9 * MINE / 1_000,
             mine_treasury: MINE / 1_000,
             mine_carried: 0,
+            mine_pool: 0,
             embers_budget: BUDGET,
-            embers_play: 0,
+            embers_newcomers: 0,
             embers_invites: 0,
             embers_stakers: BUDGET,
         }
@@ -839,8 +858,9 @@ fn a_treasury_staked_alone_takes_its_fifth_and_the_rest_waits_for_other_stakers(
             mine_paid: 0,
             mine_treasury: 2 * MINE / 1_000,
             mine_carried: 8 * MINE / 1_000,
+            mine_pool: 0,
             embers_budget: BUDGET,
-            embers_play: 0,
+            embers_newcomers: 0,
             embers_invites: 0,
             embers_stakers: 0,
         }
@@ -850,10 +870,10 @@ fn a_treasury_staked_alone_takes_its_fifth_and_the_rest_waits_for_other_stakers(
     assert_eq!(c.s.revenue.mine_today, 8 * MINE / 1_000);
 }
 
-// ---- The day's payment: Embers for play and invitations ----
+// ---- The day's payment: Embers to kept newcomers, their inviters and stakers (GDD 9.5) ----
 
 #[test]
-fn play_is_paid_embers_worth_half_its_rake_and_the_rest_goes_to_stakers_by_boosted_weight() {
+fn nothing_is_paid_back_for_rake_and_the_days_embers_go_to_stakers_by_boosted_weight() {
     let mut c = staking();
     c.ok(c.txs(&[
         (u(1), stake(100 * MINE, 0)),
@@ -861,7 +881,6 @@ fn play_is_paid_embers_worth_half_its_rake_and_the_rest_goes_to_stakers_by_boost
         (u(3), stake(5 * MINE, 0)),
     ]));
     batched_heat(&mut c, 0, u(1), u(3));
-    assert_eq!(c.s.revenue.play_today[&u(1)], 2 * MINE / 10);
     let effects = c.goto(8, 23, vec![]);
 
     // Credits faded one day before the payment: 9.98102795 each.
@@ -874,10 +893,9 @@ fn play_is_paid_embers_worth_half_its_rake_and_the_rest_goes_to_stakers_by_boost
     // MINE: 0.1 from the heat, by weight.
     let taken = MINE / 10;
     let mine = [w1, w2, w3].map(|w| ratio(taken, w, all));
-    // Embers for play: half of 0.2 MINE of rake, at 1,000 MINE an Ember (the pool never moved).
-    let play = EMBER / 10_000;
-    let pot = BUDGET - 2 * play;
-    let embers = [w1, w2, w3].map(|w| ratio(pot, w, all));
+    // Accounts 1 and 3 paid 0.2 MINE of rake each and are eight days old: no Ember is paid for
+    // rake, and none is a newcomer yet. The whole budget goes to stakers.
+    let embers = [w1, w2, w3].map(|w| ratio(BUDGET, w, all));
     assert_eq!(
         day_paid(&effects),
         Effect::DayPaid {
@@ -885,38 +903,52 @@ fn play_is_paid_embers_worth_half_its_rake_and_the_rest_goes_to_stakers_by_boost
             mine_paid: mine.iter().sum(),
             mine_treasury: 0,
             mine_carried: taken - mine.iter().sum::<Amount>(),
+            mine_pool: 0,
             embers_budget: BUDGET,
-            embers_play: 2 * play,
+            embers_newcomers: 0,
             embers_invites: 0,
             embers_stakers: embers.iter().sum(),
         }
     );
-    assert_eq!(c.embers_of(u(1)), play + embers[0]);
+    assert_eq!(c.embers_of(u(1)), embers[0]);
     assert_eq!(c.embers_of(u(2)), embers[1]);
-    assert_eq!(c.embers_of(u(3)), play + embers[2]);
+    assert_eq!(c.embers_of(u(3)), embers[2]);
     // 1,000 - 100 staked - 10 bought in + 9.8 paid, and the day's MINE.
     assert_eq!(c.mine_of(u(1)), 8_998 * MINE / 10 + mine[0]);
     assert_eq!(c.mine_of(u(2)), 900 * MINE + mine[1]);
     assert_eq!(c.mine_of(u(3)), 9_948 * MINE / 10 + mine[2]);
     assert_eq!(
         c.s.incentives,
-        80_000 * EMBER - 2 * play - embers.iter().sum::<Amount>()
+        80_000 * EMBER - embers.iter().sum::<Amount>()
     );
-    assert!(c.s.revenue.play_closed.is_empty());
 }
 
-/// Staking a day after tables, and an invited account counted from its first day to its third.
+/// Staking a day after tables, and an account a newcomer from its first day to its third, kept
+/// by one week of play.
 fn inviting(incentive_embers: Amount) -> Params {
     let mut p = settled();
     p.staking_after_days = 1;
     p.invite_from_day = 1;
     p.invite_to_day = 3;
+    p.newcomer_weeks = 1;
     p.incentive_embers = incentive_embers;
+    unguarded(p)
+}
+
+/// The rule of GDD 9.5 as it is worded, with the proposed guards switched off.
+fn unguarded(mut p: Params) -> Params {
+    p.newcomer_rake_cap_bps = 0;
+    p.newcomer_week_heats = 1;
+    p.inviter_active_first = false;
+    p.inviter_cap_buy_ins = 0;
     p
 }
 
+/// What a kept newcomer asks for on the opening ladder: 50 MINE's worth at 1,000 MINE an Ember.
+const NEWCOMER: Amount = EMBER / 20;
+
 #[test]
-fn an_inviter_is_paid_embers_worth_a_quarter_of_the_rake_of_accounts_it_invited_while_they_are_of_age(
+fn a_kept_newcomer_is_paid_embers_worth_fifty_lowest_buy_ins_and_its_inviter_a_quarter_as_much_again(
 ) {
     let mut c = Chain::new(inviting(80_000 * EMBER));
     c.open_tables();
@@ -928,43 +960,37 @@ fn an_inviter_is_paid_embers_worth_a_quarter_of_the_rake_of_accounts_it_invited_
             amount: 50 * MINE,
         },
     );
-    // Day 0: the newcomer is not yet a day old. Its play counts for itself, not for its inviter.
+    // Day 0: accounts 30 and 2 play at a batched tier. Account 1 does not.
     batched_heat(&mut c, 0, u(30), u(2));
-    assert!(c.s.revenue.invite_today.is_empty());
-    assert_eq!(c.s.revenue.play_today[&u(30)], 2 * MINE / 10);
-    // Day 1: of age.
     c.goto(1, 0, vec![]);
     assert!(c.s.opened.staking);
     c.run(u(2), stake(100 * MINE, 0));
-    batched_heat(&mut c, 1, u(30), u(2));
-    assert_eq!(c.s.revenue.invite_today[&u(1)], 2 * MINE / 10);
+    // Day 2: both are two days old and played this week: kept. Account 1 invited account 30.
     let effects = c.goto(2, 23, vec![]);
-    // Two heats of play each: half of 0.4 MINE at 1,000 MINE an Ember. One heat for the inviter:
-    // a quarter of 0.2 MINE.
-    let play = 2 * EMBER / 10_000;
-    let invite = EMBER / 20_000;
+    let invite = NEWCOMER / 4;
+    let left = BUDGET - 2 * NEWCOMER - invite;
     assert_eq!(
         day_paid(&effects),
         Effect::DayPaid {
-            mine_taken: 2 * MINE / 10,
-            mine_paid: 2 * MINE / 10,
+            mine_taken: MINE / 10,
+            mine_paid: MINE / 10,
             mine_treasury: 0,
             mine_carried: 0,
+            mine_pool: 0,
             embers_budget: BUDGET,
-            embers_play: 2 * play,
+            embers_newcomers: 2 * NEWCOMER,
             embers_invites: invite,
-            embers_stakers: BUDGET - 2 * play - invite,
+            embers_stakers: left,
         }
     );
     assert_eq!(c.embers_of(u(1)), invite);
-    assert_eq!(c.embers_of(u(30)), play);
-    assert_eq!(c.embers_of(u(2)), play + BUDGET - 2 * play - invite);
+    assert_eq!(c.embers_of(u(30)), NEWCOMER);
+    assert_eq!(c.embers_of(u(2)), NEWCOMER + left);
     assert_eq!(c.s.incentives, 80_000 * EMBER - BUDGET);
 
-    // Day 3: the newcomer has passed the last day that counts.
+    // Day 3: both have passed the last day that counts. Playing changes nothing.
     c.goto(3, 0, vec![]);
     batched_heat(&mut c, 2, u(30), u(2));
-    assert!(c.s.revenue.invite_today.is_empty());
     let effects = c.goto(4, 23, vec![]);
     let second = (80_000 * EMBER - BUDGET) / 365;
     assert_eq!(
@@ -974,19 +1000,23 @@ fn an_inviter_is_paid_embers_worth_a_quarter_of_the_rake_of_accounts_it_invited_
             mine_paid: MINE / 10,
             mine_treasury: 0,
             mine_carried: 0,
+            mine_pool: 0,
             embers_budget: second,
-            embers_play: 2 * (EMBER / 10_000),
+            embers_newcomers: 0,
             embers_invites: 0,
-            embers_stakers: second - 2 * (EMBER / 10_000),
+            embers_stakers: second,
         }
     );
     assert_eq!(c.embers_of(u(1)), invite);
+    assert_eq!(c.embers_of(u(30)), NEWCOMER);
+    // Accounts past the window have left the index of newcomers.
+    assert!(c.s.born.is_empty());
 }
 
 #[test]
-fn play_and_invitations_that_ask_for_more_than_the_budget_are_scaled_down_alike() {
-    // A budget of 0.00015 Embers a day, against asks of 0.0001, 0.0001 and 0.00005.
-    let budget = 150_000_000_000_000u128;
+fn newcomers_and_inviters_that_ask_for_more_than_the_budget_are_scaled_down_alike() {
+    // A budget of 0.045 Embers a day, against asks of 0.05, 0.05 and 0.0125: two parts in five.
+    let budget = 45 * EMBER / 1_000;
     let mut c = Chain::new(inviting(365 * budget));
     c.open_tables();
     c.fund(&[(u(1), 4), (u(2), 4), (u(3), 4)]);
@@ -1001,7 +1031,6 @@ fn play_and_invitations_that_ask_for_more_than_the_budget_are_scaled_down_alike(
     c.run(u(3), stake(100 * MINE, 0));
     batched_heat(&mut c, 0, u(30), u(2));
     let effects = c.goto(2, 23, vec![]);
-    // Each ask keeps the same 150 parts in 250.
     assert_eq!(
         day_paid(&effects),
         Effect::DayPaid {
@@ -1009,54 +1038,154 @@ fn play_and_invitations_that_ask_for_more_than_the_budget_are_scaled_down_alike(
             mine_paid: MINE / 10,
             mine_treasury: 0,
             mine_carried: 0,
+            mine_pool: 0,
             embers_budget: budget,
-            embers_play: 120_000_000_000_000,
-            embers_invites: 30_000_000_000_000,
+            embers_newcomers: 40 * EMBER / 1_000,
+            embers_invites: 5 * EMBER / 1_000,
             // Nothing is left for holding.
             embers_stakers: 0,
         }
     );
-    assert_eq!(c.embers_of(u(2)), 60_000_000_000_000);
-    assert_eq!(c.embers_of(u(30)), 60_000_000_000_000);
-    assert_eq!(c.embers_of(u(1)), 30_000_000_000_000);
+    assert_eq!(c.embers_of(u(2)), 20 * EMBER / 1_000);
+    assert_eq!(c.embers_of(u(30)), 20 * EMBER / 1_000);
+    assert_eq!(c.embers_of(u(1)), 5 * EMBER / 1_000);
     assert_eq!(c.embers_of(u(3)), 0);
     assert_eq!(c.s.incentives, 364 * budget);
 }
 
 #[test]
-fn asks_far_above_the_budget_are_still_scaled_down_alike() {
-    // A budget of 12 units of an Ember a day. Account 1 plays three heats, account 2 one, account
-    // 3 two: asks of 3, 1 and 2 ten-thousandths of an Ember, every one far above the budget.
-    let mut c = Chain::new(inviting(365 * 12));
-    c.open_tables();
-    c.fund(&[(u(1), 4), (u(2), 4), (u(3), 4), (u(4), 4)]);
-    c.goto(1, 0, vec![]);
+fn a_newcomer_is_kept_only_from_its_thirtieth_day_and_with_play_in_three_of_the_last_four_weeks() {
+    let newcomers = |effects: &[Effect]| {
+        the(effects, |e| match e {
+            Effect::DayPaid {
+                embers_newcomers, ..
+            } => Some(*embers_newcomers),
+            _ => None,
+        })
+    };
+    let mut c = staking_with(unguarded(settled()));
     c.run(u(4), stake(100 * MINE, 0));
+    // Accounts 1 and 2 play in the weeks of days 14, 21 and 28; accounts 3 and 4 only in the last two.
+    c.goto(14, 0, vec![]);
     batched_heat(&mut c, 0, u(1), u(2));
-    batched_heat(&mut c, 1, u(1), u(3));
-    batched_heat(&mut c, 2, u(1), u(3));
-    assert_eq!(c.s.revenue.play_today[&u(1)], 6 * MINE / 10);
-    assert_eq!(c.s.revenue.play_today[&u(2)], 2 * MINE / 10);
-    assert_eq!(c.s.revenue.play_today[&u(3)], 4 * MINE / 10);
-    let effects = c.goto(2, 23, vec![]);
-    // Scaled alike, 12 units divide 3 : 1 : 2.
-    assert_eq!(
-        (c.embers_of(u(1)), c.embers_of(u(2)), c.embers_of(u(3))),
-        (6, 2, 4)
-    );
-    assert_eq!(
-        day_paid(&effects),
-        Effect::DayPaid {
-            mine_taken: 3 * MINE / 10,
-            mine_paid: 3 * MINE / 10,
-            mine_treasury: 0,
-            mine_carried: 0,
-            embers_budget: 12,
-            embers_play: 12,
-            embers_invites: 0,
-            embers_stakers: 0,
+    c.goto(21, 0, vec![]);
+    batched_heat(&mut c, 1, u(1), u(2));
+    batched_heat(&mut c, 2, u(3), u(4));
+    c.goto(28, 0, vec![]);
+    batched_heat(&mut c, 3, u(1), u(2));
+    batched_heat(&mut c, 4, u(3), u(4));
+    // Day 29: nobody is thirty days old.
+    assert_eq!(newcomers(&c.goto(29, 23, vec![])), 0);
+    // Day 30: accounts 1 and 2 are kept; three and four played in two weeks only.
+    assert_eq!(newcomers(&c.goto(30, 23, vec![])), 2 * NEWCOMER);
+    assert_eq!(c.embers_of(u(3)), 0);
+    // Three weeks on, one of the last four weeks has play in it.
+    assert_eq!(newcomers(&c.goto(49, 23, vec![])), 0);
+}
+
+// ---- What one owner of many accounts can draw (the guards are proposed, not the owner's) ----
+
+/// One owner: a hub account that has played, eight accounts it invites the next day with 60 MINE
+/// each, and three heats at the 10 MINE tier for each of them among themselves, once. Then
+/// eighteen days of payments. Returns the rake the eight paid and what the owner's nine accounts
+/// were paid in Embers, counted in MINE at the pool's price of 1,000 MINE an Ember.
+fn farm(guards: fn(Params) -> Params) -> (Amount, Amount, Chain) {
+    let mut p = settled();
+    p.staking_after_days = 1;
+    p.invite_from_day = 1;
+    p.invite_to_day = 20;
+    p.newcomer_weeks = 1;
+    let mut c = Chain::new(guards(p));
+    c.open_tables();
+    c.fund(&[(u(1), 4), (u(2), 4)]);
+    lowest_heat(&mut c, 0, u(1), u(2));
+    c.goto(1, 0, vec![]);
+    c.run(u(2), stake(100 * MINE, 0));
+    let accounts: Vec<AccountId> = (30..38).map(u).collect();
+    for account in &accounts {
+        c.run(
+            u(1),
+            TxBody::Invite {
+                to: *account,
+                amount: 60 * MINE,
+            },
+        );
+    }
+    let mut table = 1;
+    for pair in accounts.chunks(2) {
+        for _ in 0..3 {
+            batched_heat(&mut c, table, pair[0], pair[1]);
+            table += 1;
         }
+    }
+    let rake: Amount = accounts.iter().map(|a| c.s.accounts[a].rake_paid).sum();
+    assert_eq!(rake, 8 * 6 * MINE / 10);
+    for day in 2..20 {
+        c.goto(day, 23, vec![]);
+    }
+    let embers: Amount =
+        accounts.iter().map(|a| c.embers_of(*a)).sum::<Amount>() + c.embers_of(u(1));
+    (rake, embers * 1_000, c)
+}
+
+#[test]
+fn as_the_rule_is_worded_one_owner_of_eight_accounts_draws_thousands_of_times_the_rake_it_paid() {
+    let (rake, drawn, _) = farm(unguarded);
+    // 4.8 MINE of rake, once. Each account asks for 50 MINE's worth a day and the hub a quarter
+    // as much again: 500 MINE's worth a day for eighteen days.
+    assert_eq!(rake, 48 * MINE / 10);
+    assert_eq!(drawn, 9_000 * MINE);
+    assert_eq!(drawn / rake, 1_875);
+}
+
+#[test]
+fn with_the_proposed_guards_the_same_owner_draws_no_more_than_the_rake_it_paid() {
+    let (rake, drawn, c) = farm(|p| p);
+    // Each account is paid 0.8 of its own 0.6 MINE of rake over its life, and the hub a quarter
+    // as much again: 0.48 and 0.12 for each of the eight.
+    assert_eq!(drawn, 8 * 60 * MINE / 100);
+    assert_eq!(drawn, rake);
+    assert_eq!(c.s.accounts[&u(30)].newcomer_drawn, 48 * MINE / 100);
+    // The rest of every day's budget went to the staker.
+    assert!(c.embers_of(u(2)) > 18 * 200 * EMBER);
+}
+
+#[test]
+fn each_guard_alone_bounds_what_the_owner_draws() {
+    // One heat a week does not make a kept newcomer when a week needs three: with three heats
+    // played in one week the eight qualify, with the guard at four they do not.
+    let (_, drawn, _) = farm(|p| {
+        let mut p = unguarded(p);
+        p.newcomer_week_heats = 4;
+        p
+    });
+    assert_eq!(drawn, 0);
+    // The newcomers one account invited ask for 200 lowest buy-ins a day between them, not 400;
+    // the hub's quarter follows.
+    let (_, drawn, _) = farm(|p| {
+        let mut p = unguarded(p);
+        p.inviter_cap_buy_ins = 200;
+        p
+    });
+    assert_eq!(drawn, 18 * 250 * MINE);
+    // An inviter that had not played or staked before its newcomers existed is paid nothing.
+    let (_, drawn, c) = farm(|p| {
+        let mut p = unguarded(p);
+        p.inviter_active_first = true;
+        p
+    });
+    assert_eq!(
+        drawn,
+        9_000 * MINE,
+        "the hub played on day 0, before it invited"
     );
+    assert_eq!(c.s.accounts[&u(1)].active_day, 1);
+    let mut late = c.clone();
+    late.s.accounts.get_mut(&u(1)).unwrap().active_day = 3;
+    let before = late.embers_of(u(1));
+    late.goto(20, 0, vec![]);
+    batched_heat(&mut late, 100, u(30), u(31));
+    assert_eq!(late.embers_of(u(1)), before);
 }
 
 #[test]
@@ -1072,8 +1201,9 @@ fn after_the_crossing_revenue_is_divided_by_months_left_and_no_embers_are_paid()
             mine_paid: MINE / 100,
             mine_treasury: 0,
             mine_carried: 0,
+            mine_pool: 0,
             embers_budget: 0,
-            embers_play: 0,
+            embers_newcomers: 0,
             embers_invites: 0,
             embers_stakers: 0,
         }

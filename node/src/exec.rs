@@ -22,17 +22,20 @@ use crate::{
     dkg, kcodec,
     kstate::KernelBytes,
     tree::{Proof, Tree},
-    types::{seed_id, Block, Call, Digest, Key, Lane, Seed, Tx, CHAIN_LANE, MAX_BLOCK_BYTES},
+    types::{
+        seed_id, Block, Call, Digest, Key, Lane, Seed, Tx, CHAIN_LANE, MAX_BLOCK_BYTES,
+        MAX_MINUTE_ACCOUNTS,
+    },
 };
 use commonware_codec::Encode;
 use commonware_cryptography::bls12381::primitives::{sharing::Sharing, variant::MinSig};
 use mine_core::{keccak256, Hash};
 use mine_kernel::{
-    apply_in_place, AccountId, BlockInputs, ChainInput, Effect, GameId, Item, Lobby, Params,
-    PlaceHolder, State as Kernel, TableId, TxBody,
+    apply_tracked, AccountId, BlockInputs, ChainInput, Effect, GameId, Item, Key as KernelKey,
+    Lobby, Params, PlaceHolder, State as Kernel, TableId, TxBody,
 };
 use mine_registry::{
-    registry::{Ctx as RegCtx, Event as RegEvent, Input, Kind, Outcome as CeremonyOutcome},
+    registry::{Ctx as RegCtx, Event as RegEvent, Input, Kind, Outcome as CeremonyOutcome, Stage},
     Handoff, Holder, OperatorInfo, Registry,
 };
 use mine_table::{
@@ -322,6 +325,53 @@ fn hold_key(lobby: &Lobby, key: &AccountId) -> Vec<u8> {
     k
 }
 
+fn share_key(epoch: u64, key: &AccountId) -> Vec<u8> {
+    let mut k = b"km".to_vec();
+    k.extend_from_slice(&epoch.to_be_bytes());
+    k.extend_from_slice(&key.0);
+    k
+}
+
+/// The key of the leaf the state root holds for one of the kernel's leaves.
+fn kernel_key(key: &KernelKey) -> Vec<u8> {
+    match key {
+        KernelKey::Account(id) => key2(b"ka", &id.0),
+        KernelKey::Share(epoch, id) => share_key(*epoch, id),
+        KernelKey::Hold(lobby, id) => hold_key(lobby, id),
+        KernelKey::Table(id) => key2(b"kt", &id.0.to_be_bytes()),
+        KernelKey::Session(id) => key2(b"ke", &id.0),
+        KernelKey::Stake(id) => key2(b"ks", &id.0),
+        KernelKey::Waiting(id) => key2(b"kw", &id.0),
+        KernelKey::PlayedToday(id) => revenue_key(0, id),
+        KernelKey::PlayedClosed(id) => revenue_key(1, id),
+        KernelKey::Globals => b"kg".to_vec(),
+    }
+}
+
+/// The bytes of one of the kernel's leaves, or none if the kernel holds nothing there.
+fn kernel_leaf(k: &Kernel, key: &KernelKey) -> Option<Vec<u8>> {
+    match key {
+        KernelKey::Account(id) => k.accounts.get(id).map(kcodec::account),
+        KernelKey::Share(epoch, id) => k.shares.get(&(*epoch, *id)).map(kcodec::share),
+        KernelKey::Hold(lobby, id) => k.holds.get(&(*lobby, *id)).map(kcodec::hold),
+        KernelKey::Table(id) => k.tables.get(id).map(kcodec::table),
+        KernelKey::Session(id) => k.sessions.get(id).map(kcodec::session),
+        KernelKey::Stake(id) => k.stakes.get(id).map(kcodec::stake),
+        KernelKey::Waiting(id) => k.waiting.get(id).map(kcodec::waiting),
+        KernelKey::PlayedToday(id) => k
+            .revenue
+            .played_today
+            .get(id)
+            .map(|v| v.to_be_bytes().to_vec()),
+        KernelKey::PlayedClosed(id) => k
+            .revenue
+            .played_closed
+            .get(id)
+            .map(|v| v.to_be_bytes().to_vec()),
+        KernelKey::Globals => Some(kcodec::globals(k)),
+    }
+}
+
 /// The key of an account's leaf.
 pub fn account_key(account: &Key) -> Vec<u8> {
     key2(b"ka", account)
@@ -358,6 +408,11 @@ fn chain_input(w: &mut Writer, input: &ChainInput) {
             w.u8(3);
             w.u32(game.0);
         }
+        ChainInput::Notice { change, epoch } => {
+            w.u8(4);
+            kcodec::write_change(w, change);
+            w.u64(*epoch);
+        }
     }
 }
 
@@ -378,6 +433,10 @@ fn read_chain_input(r: &mut Reader<'_>) -> Option<ChainInput> {
         },
         3 => ChainInput::GameReleased {
             game: mine_kernel::GameId(r.u32()?),
+        },
+        4 => ChainInput::Notice {
+            change: kcodec::read_change(r)?,
+            epoch: r.u64()?,
         },
         _ => return None,
     })
@@ -458,7 +517,8 @@ impl Genesis {
                 beacon: None,
                 items,
             };
-            let effects = apply_in_place(&mut kernel, &inputs);
+            // The root is built from every leaf below, so nothing needs the changed keys here.
+            let (effects, _) = apply_tracked(&mut kernel, &inputs);
             if let Some(bad) = effects
                 .iter()
                 .find(|e| matches!(e, Effect::BlockRefused(_) | Effect::Refused { .. }))
@@ -712,6 +772,11 @@ impl Chain {
                 .map(|(id, s)| (key2(b"ks", &id.0), kcodec::stake(s))),
         );
         out.extend(
+            k.shares
+                .iter()
+                .map(|((epoch, id), s)| (share_key(*epoch, id), kcodec::share(s))),
+        );
+        out.extend(
             k.holds
                 .iter()
                 .map(|((l, id), h)| (hold_key(l, id), kcodec::hold(h))),
@@ -732,15 +797,7 @@ impl Chain {
                 .map(|(id, x)| (key2(b"kw", &id.0), kcodec::waiting(x))),
         );
         let r = &k.revenue;
-        for (kind, map) in [
-            &r.play_today,
-            &r.play_closed,
-            &r.invite_today,
-            &r.invite_closed,
-        ]
-        .into_iter()
-        .enumerate()
-        {
+        for (kind, map) in [&r.played_today, &r.played_closed].into_iter().enumerate() {
             out.extend(
                 map.iter()
                     .map(|(id, v)| (revenue_key(kind as u8, id), v.to_be_bytes().to_vec())),
@@ -787,6 +844,12 @@ impl Chain {
         match key {
             [b'k', b'a', rest @ ..] => k.accounts.get(&account(rest)?).map(kcodec::account),
             [b'k', b's', rest @ ..] => k.stakes.get(&account(rest)?).map(kcodec::stake),
+            [b'k', b'm', rest @ ..] if rest.len() == 40 => {
+                let epoch = u64::from_be_bytes(rest[..8].try_into().ok()?);
+                k.shares
+                    .get(&(epoch, account(&rest[8..])?))
+                    .map(kcodec::share)
+            }
             [b'k', b'h', tier, rest @ ..] if rest.len() == 40 => {
                 let lobby = Lobby {
                     tier: *tier,
@@ -805,10 +868,8 @@ impl Chain {
             [b'k', b'r', kind, rest @ ..] => {
                 let r = &k.revenue;
                 let map = match kind {
-                    0 => &r.play_today,
-                    1 => &r.play_closed,
-                    2 => &r.invite_today,
-                    3 => &r.invite_closed,
+                    0 => &r.played_today,
+                    1 => &r.played_closed,
                     _ => return None,
                 };
                 map.get(&account(rest)?).map(|v| v.to_be_bytes().to_vec())
@@ -834,53 +895,15 @@ impl Chain {
 
     /// Bring the tree up to date with what changed since `before`, hashing only changed leaves.
     ///
-    /// Finding them is a walk of the kernel's ordered maps beside the previous state's, comparing
-    /// values and hashing none: the kernel keeps no record of what a block touched. The hashing
-    /// is of the changed leaves, their buckets and sixteen nodes each.
-    fn update_root(&mut self, before: &Chain) {
+    /// The kernel names its own: `changed` is what `apply_tracked` returned for the block, exactly
+    /// the kernel's leaves whose value is not what it was. Nothing of the kernel's state is walked.
+    fn update_root(&mut self, before: &Chain, changed: &[KernelKey]) {
         let seeds_leaf = (self.seeds != before.seeds).then(|| self.seeds_leaf());
         let head_leaf = self.head_leaf();
         let tree = &mut self.tree;
-        let (old, new) = (&before.kernel, &self.kernel);
-        diff(&old.accounts, &new.accounts, |id, a| {
-            tree.set(&key2(b"ka", &id.0), a.map(kcodec::account).as_deref())
-        });
-        diff(&old.stakes, &new.stakes, |id, s| {
-            tree.set(&key2(b"ks", &id.0), s.map(kcodec::stake).as_deref())
-        });
-        diff(&old.holds, &new.holds, |(l, id), h| {
-            tree.set(&hold_key(l, id), h.map(kcodec::hold).as_deref())
-        });
-        diff(&old.tables, &new.tables, |id, t| {
-            tree.set(
-                &key2(b"kt", &id.0.to_be_bytes()),
-                t.map(kcodec::table).as_deref(),
-            )
-        });
-        diff(&old.sessions, &new.sessions, |id, s| {
-            tree.set(&key2(b"ke", &id.0), s.map(kcodec::session).as_deref())
-        });
-        diff(&old.waiting, &new.waiting, |id, x| {
-            tree.set(&key2(b"kw", &id.0), x.map(kcodec::waiting).as_deref())
-        });
-        let (ro, rn) = (&old.revenue, &new.revenue);
-        for (kind, (a, b)) in [
-            (&ro.play_today, &rn.play_today),
-            (&ro.play_closed, &rn.play_closed),
-            (&ro.invite_today, &rn.invite_today),
-            (&ro.invite_closed, &rn.invite_closed),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            diff(a, b, |id, v| {
-                tree.set(
-                    &revenue_key(kind as u8, id),
-                    v.map(|v| v.to_be_bytes()).as_ref().map(|v| v.as_slice()),
-                )
-            });
+        for key in changed {
+            tree.set(&kernel_key(key), kernel_leaf(&self.kernel, key).as_deref());
         }
-        tree.set(b"kg", Some(&kcodec::globals(new)));
         for key in self.tables.take_dirty() {
             tree.set(&key2(b"T", &key), self.tables.leaf(&key).as_deref());
         }
@@ -901,6 +924,40 @@ impl Chain {
             tree.set(&key2(b"O", &term.to_be_bytes()), o.map(|o| o.as_slice()))
         });
         self.root = self.tree.root();
+    }
+
+    /// Whether `signer` may send a call that only an operator may send: a minute's shares, an
+    /// hour's check or a notice. Other calls are not this rule's and pass.
+    ///
+    /// **A minute's shares and an hour's check mint MINE, and the chain does not yet verify
+    /// them.** In the design they follow from mining state under the state root (each account's
+    /// claim finalized in the mining lane, the lot drawn from the hour's beacon, the answers
+    /// finalized), so every validator recomputes them and none can assert them. Until that is
+    /// built they are an operator's word, and the chain takes that word only where the design
+    /// already says the project alone could break any rule (GDD 10.6: the stages Home and
+    /// Spread), and only from a place the project holds. From the shared key on they are
+    /// refused: this trust must not survive those stages. A notice is held to the same two
+    /// conditions; from the shared key on it needs the places' vote, which is not built.
+    pub fn operator_call(&self, signer: &Key, call: &Call) -> Result<(), &'static str> {
+        let mining = match call {
+            Call::Minute(_) | Call::Check(_) => true,
+            Call::Notice { .. } => false,
+            _ => return Ok(()),
+        };
+        let Some(place) = self.place_of(signer) else {
+            return Err("node/not-seated");
+        };
+        if self.registry.holder(place) != Holder::Project {
+            return Err("node/not-a-project-place");
+        }
+        if !matches!(self.registry.stage, Stage::Home | Stage::Spread) {
+            return Err(if mining {
+                "node/mining-not-verified"
+            } else {
+                "node/notice-needs-a-vote"
+            });
+        }
+        Ok(())
     }
 
     fn place_of(&self, operator: &Key) -> Option<u8> {
@@ -1086,6 +1143,7 @@ impl Chain {
         if lanes(Lane::General) > params.general_lane as usize
             || lanes(Lane::Play) > params.play_lane as usize
             || lanes(Lane::Chain) > CHAIN_LANE
+            || lanes(Lane::Mining) > params.mining_lane as usize
             || block.encode().len() > MAX_BLOCK_BYTES
         {
             return Err("a lane of the block is over its space".into());
@@ -1269,6 +1327,47 @@ impl Chain {
                             Err(r) => Err(format!("registry/{r:?}")),
                         }
                     }
+                    // What the mining layer decided, and a notice of a parameter. Each can
+                    // mint or move MINE, so who may send one is a rule of its own
+                    // (`Chain::operator_call`); the kernel then holds it to its rules (a minute
+                    // once, an hour's check in order and not early, a notice far enough ahead).
+                    Call::Minute(_) | Call::Check(_) | Call::Notice { .. }
+                        if next.operator_call(&tx.signer, &tx.call).is_err() =>
+                    {
+                        Err(next
+                            .operator_call(&tx.signer, &tx.call)
+                            .err()
+                            .unwrap_or_default()
+                            .into())
+                    }
+                    Call::Minute(shares) => {
+                        if shares.accounts.len() > MAX_MINUTE_ACCOUNTS {
+                            Err("node/minute-too-long".into())
+                        } else {
+                            items.push(Item::Minute(shares.clone()));
+                            Ok(Some(items.len() - 1))
+                        }
+                    }
+                    Call::Check(check) => {
+                        items.push(Item::Check(check.clone()));
+                        Ok(Some(items.len() - 1))
+                    }
+                    Call::Notice { change, epoch } => {
+                        let waits = next
+                            .kernel
+                            .notices
+                            .iter()
+                            .any(|n| n.change == *change && n.epoch == *epoch);
+                        if waits {
+                            Err("node/notice-already-waiting".into())
+                        } else {
+                            items.push(Item::Chain(ChainInput::Notice {
+                                change: *change,
+                                epoch: *epoch,
+                            }));
+                            Ok(Some(items.len() - 1))
+                        }
+                    }
                     Call::DealerLog { round, log } => next
                         .dealer_log(&tx.signer, *round, log, rctx, &mut notes)
                         .map(|()| None),
@@ -1303,7 +1402,7 @@ impl Chain {
             beacon: None,
             items,
         };
-        let effects = apply_in_place(&mut next.kernel, &inputs);
+        let (effects, changed) = apply_tracked(&mut next.kernel, &inputs);
         let mut refused: BTreeMap<usize, String> = BTreeMap::new();
         for effect in &effects {
             match effect {
@@ -1372,7 +1471,7 @@ impl Chain {
             view: block.view,
             time_ms: block.timestamp,
         };
-        next.update_root(self);
+        next.update_root(self, &changed);
 
         let receipts = block
             .txs

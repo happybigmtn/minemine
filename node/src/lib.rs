@@ -19,6 +19,7 @@ pub mod kcodec;
 pub mod keystore;
 pub mod kstate;
 pub mod local;
+pub mod mining;
 pub mod sim;
 pub mod snapshot;
 pub mod store;

@@ -2,7 +2,10 @@
 mod common;
 use common::*;
 use mine_core::keccak256;
-use mine_kernel::{AccountId, Lobby, TxBody, MINE};
+use mine_kernel::{
+    AccountId, BlockInputs, Effect, GameId, Item, Lobby, Payee, RuleAccount, TableId, TableInput,
+    TxBody, MINE,
+};
 use mine_table::{games::testgame::BREAKS, link_at, Delay, Event, PlayCall};
 
 fn lobby(tier: u8) -> Lobby {
@@ -95,16 +98,89 @@ fn a_seat_with_bound_mine_starts_at_once_with_the_project_bots() {
 }
 
 #[test]
-fn a_bot_is_never_seated_with_ordinary_mine() {
-    // Invariant 6: a buy-in from the project bots' account is seated only at a table whose other
-    // buy-ins are bound MINE.
+fn a_table_kept_waiting_by_house_seats_sits_only_beside_a_grants_bound_mine() {
+    // Decisions 62 and 64 let house seats sit beside anyone, up to the largest minimum a game
+    // keeps. More than that is a table kept waiting for a newcomer, and the kernel seats one
+    // only at the lowest tier beside buy-ins of a grant's bound MINE (invariant 6).
     let mut sim = Sim::new(8, |_| {});
     let mut sends: Vec<Send> = (0..7).map(|i| sim.enter(bot(i), 0)).collect();
     sends.push(sim.enter(user(0), 0));
     sim.block(200, sends);
+    assert!(sim.results.iter().all(|r| r.is_ok()), "{:?}", sim.results);
+    // The table layer does not ask for it.
     assert!(seated(&sim.run(3_000)).is_empty());
-    // And a bot may not enter a batched tier at all: the kernel refuses it.
+    // And the kernel refuses it to anyone who does: seven house seats beside ordinary MINE.
+    let lobby = lobby(0);
+    let most = sim.kernel.params.house_seats_most as u32;
+    let open = |house: u32| {
+        let mut seats: Vec<AccountId> = (0..house).map(bot).collect();
+        seats.push(user(0));
+        Item::Table(TableInput::Open {
+            table: TableId(sim.kernel.next_table),
+            game: GameId(1),
+            lobby,
+            seats,
+        })
+    };
+    let inputs = |item| BlockInputs {
+        height: sim.kernel.height + 1,
+        time_ms: sim.time_ms + 200,
+        beacon: None,
+        items: vec![item],
+    };
+    let (_, effects) = mine_kernel::apply(&sim.kernel, &inputs(open(most + 1)));
+    assert!(
+        effects.iter().any(|e| matches!(
+            e,
+            Effect::Refused {
+                why: mine_kernel::Refusal::BadSeats,
+                ..
+            }
+        )),
+        "{effects:?}"
+    );
+    // As many house seats as the largest minimum sit beside ordinary MINE.
+    let (after, effects) = mine_kernel::apply(&sim.kernel, &inputs(open(most)));
+    assert!(
+        !effects.iter().any(|e| matches!(e, Effect::Refused { .. })),
+        "{effects:?}"
+    );
+    assert_eq!(
+        after.tables.values().next().unwrap().seats.len(),
+        most as usize + 1
+    );
+}
+
+#[test]
+fn a_house_seat_buys_in_at_any_public_tier_and_never_in_a_private_room() {
+    // Decision 62: every staked public table keeps house seats, so a bot key may enter the
+    // public lobby of a batched tier. It is paid from the bot pool, inside the day's budget.
+    let mut sim = Sim::new(8, |_| {});
+    let pool = sim.kernel.rule_balance(RuleAccount::Bots);
     let send = sim.enter(bot(8), 1);
+    sim.block(200, vec![send]);
+    assert_eq!(sim.results[0], Ok(()));
+    let hold = sim.kernel.holds[&(lobby(1), bot(8))];
+    assert_eq!((hold.payee, hold.amount), (Payee::Bots, 10 * MINE));
+    assert_eq!(sim.kernel.rule_balance(RuleAccount::Bots), pool - 10 * MINE);
+    // A private room is not a public table: no house seat sits there.
+    let room = Lobby { tier: 1, room: 7 };
+    sim.block(200, vec![Send::Enter(bot(9), room, commit_of(&bot(9), 0))]);
+    assert_eq!(sim.results[0], Err("BotsOut".to_string()));
+    // Past the day's budget the kernel refuses the buy-in, at any tier.
+    let budget = sim.kernel.params.bots_daily_budget;
+    let top = sim.kernel.params.tiers.len() as u8 - 1;
+    let buy_in = sim.kernel.buy_in(top).unwrap();
+    let mut spent = sim.kernel.budgets.bots_spent - sim.kernel.budgets.bots_back;
+    let mut n = 0;
+    while spent + buy_in <= budget && sim.kernel.rule_balance(RuleAccount::Bots) >= buy_in {
+        let send = sim.enter(bot(n), top);
+        sim.block(200, vec![send]);
+        assert_eq!(sim.results[0], Ok(()), "inside the budget");
+        spent += buy_in;
+        n += 1;
+    }
+    let send = sim.enter(bot(n), top);
     sim.block(200, vec![send]);
     assert_eq!(sim.results[0], Err("BotsOut".to_string()));
 }

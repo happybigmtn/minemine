@@ -43,7 +43,7 @@ proptest! {
     fn supply_is_what_the_mint_rule_issued_less_what_was_burned(data in scripts(12_000)) {
         let mut worst = Ok(());
         let played = play(quick_params(), &data, 2_000, |_, _, after, _| {
-            let all = after.params.pool_mine + 2 * after.params.mined_cap;
+            let all = after.params.all_mine;
             if total_mine(after) != issued_mine(after) || total_mine(after) > all || total_embers(after) > after.supply.embers {
                 worst = Err((after.height, total_mine(after), issued_mine(after)));
             }
@@ -111,8 +111,19 @@ fn the_generator_reaches_every_rule() {
         all.days_paid += reached.days_paid;
         all.instructed += reached.instructed;
         all.last_batches += reached.last_batches;
+        all.minutes_landed += reached.minutes_landed;
+        all.voided += reached.voided;
+        all.ladder_moves += reached.ladder_moves;
+        all.pool_paid += reached.pool_paid;
     }
     println!("{all:?}");
+    assert!(
+        all.minutes_landed > 1_000
+            && all.voided > 100
+            && all.ladder_moves > 100
+            && all.pool_paid > 100,
+        "{all:?}"
+    );
     assert!(
         all.mined > 1_000 && all.tables_paid > 300 && all.tables_returned > 100,
         "{all:?}"

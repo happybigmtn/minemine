@@ -55,6 +55,9 @@ mod native {
         /// none are given.
         #[arg(long, value_delimiter = ',')]
         hosts: Vec<std::net::IpAddr>,
+        /// A network started without the minimum of house seats (`mine-validator --no-house-min`).
+        #[arg(long)]
+        no_house_min: bool,
         #[command(subcommand)]
         command: Command,
     }
@@ -126,6 +129,7 @@ mod native {
             players: cli.players,
             base_port: cli.base_port,
             hosts: cli.hosts,
+            house_min: !cli.no_house_min,
             start_ms: cli.start_ms,
             tick_ms: cli.tick_ms,
             delay_steps: cli.delay_steps,

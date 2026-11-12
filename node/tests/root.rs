@@ -22,6 +22,7 @@ fn measure(players: usize) -> (u64, f64, f64, f64) {
         ceremony_blocks: 30,
         takeover_blocks: 10,
         hosts: Vec::new(),
+        house_min: false,
     };
     let mut sim = Sim::new(local);
     let keys: Vec<_> = (0..8).map(|i| sim.local.player_key(i)).collect();

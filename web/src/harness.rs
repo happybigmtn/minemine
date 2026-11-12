@@ -34,6 +34,7 @@ pub fn local() -> Local {
         players: 24,
         base_port: 0,
         hosts: Vec::new(),
+        house_min: false,
         start_ms: 1_800_000_000_000,
         tick_ms: 60_000,
         delay_steps: 300,
@@ -250,7 +251,7 @@ pub fn play_heat(uncertified: u64) -> Played {
     let balance_of = |world: &World| {
         let account =
             &world.sim.chain.kernel.accounts[&mine_kernel::AccountId(key_of(&player.public_key()))];
-        account.mine + account.bound
+        account.mine + account.bound + account.mined + account.fresh
     };
     let before = balance_of(&world);
     let mut others = Others::new((1..8).map(|i| (world.sim.local.player_key(i), 0)).collect());
