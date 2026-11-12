@@ -54,6 +54,8 @@ pub struct Args {
     pub share_key: Option<PathBuf>,
     /// Blocks between two snapshots.
     pub snapshot_blocks: u64,
+    /// The longest snapshot this validator will fetch from a peer.
+    pub max_snapshot_bytes: u64,
     /// The gateway finalized blocks go to.
     pub sink: Arc<dyn Sink>,
     /// Called once with the mailbox transactions are handed in through.
@@ -71,6 +73,7 @@ pub fn run(args: Args) {
         skip_after,
         share_key,
         snapshot_blocks,
+        max_snapshot_bytes,
         sink,
         connect,
     } = args;
@@ -102,6 +105,7 @@ pub fn run(args: Args) {
         recovered,
         keys,
         snapshot_blocks,
+        max_snapshot_bytes,
     };
     let (certification_timeout, timeout_retry, skip_timeout) =
         skip_timeouts(leader_timeout, skip_after);

@@ -30,7 +30,6 @@ use commonware_codec::Encode;
 use commonware_consensus::simplex::types::Finalization;
 use commonware_cryptography::bls12381::primitives::variant::{MinSig, Variant};
 use commonware_parallel::Sequential;
-use mine_core::{keccak256, Hash};
 use mine_registry::KeyChain;
 use rand::{rngs::StdRng, SeedableRng};
 
@@ -123,11 +122,6 @@ impl Snapshot {
             state: state.to_vec(),
         };
         rest.is_empty().then_some(snapshot)
-    }
-
-    /// The hash a peer names a snapshot's bytes by while they are sent in parts.
-    pub fn hash(bytes: &[u8]) -> Hash {
-        keccak256(bytes)
     }
 
     /// Check the snapshot against `genesis`, the state before the first block, which is all

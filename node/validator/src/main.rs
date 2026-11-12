@@ -85,6 +85,10 @@ enum Command {
         /// Blocks between two snapshots of the state.
         #[arg(long, default_value_t = mine_node::sync::SNAPSHOT_BLOCKS)]
         snapshot_blocks: u64,
+        /// The longest snapshot this validator will fetch from a peer when it syncs, in MiB.
+        /// A peer that offers a longer one is passed over.
+        #[arg(long, default_value_t = mine_node::sync::MAX_SNAPSHOT_BYTES / (1024 * 1024))]
+        max_snapshot_mb: u64,
     },
     /// Agents that buy in and play whole heats through the gateways.
     Bots {
@@ -186,6 +190,7 @@ fn main() {
             skip_after_ms,
             share_key,
             snapshot_blocks,
+            max_snapshot_mb,
         } => {
             let hub = Hub::new(local.chain());
             let listener =
@@ -201,6 +206,7 @@ fn main() {
                 skip_after: Duration::from_millis(skip_after_ms),
                 share_key,
                 snapshot_blocks,
+                max_snapshot_bytes: max_snapshot_mb.saturating_mul(1024 * 1024),
                 sink: hub,
                 connect: Box::new(move |mailbox| connect.connect(mailbox)),
             });

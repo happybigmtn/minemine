@@ -775,6 +775,8 @@ struct World {
     roots: BTreeMap<u64, Hash>,
     /// A validator whose messages of state sync are held back, with what was sent to it.
     liar: Option<(PublicKey, Held)>,
+    /// While set, what the other validators say of state sync is lost.
+    mute_sync: bool,
 }
 
 impl World {
@@ -805,6 +807,7 @@ impl World {
             height: genesis.head.height,
             roots: BTreeMap::new(),
             liar: None,
+            mute_sync: false,
             context,
             local,
         };
@@ -851,6 +854,7 @@ impl World {
                     recovered,
                     keys: None,
                     snapshot_blocks: self.snapshot_blocks,
+                    max_snapshot_bytes: sync::MAX_SNAPSHOT_BYTES,
                 },
             },
             channel(3),
@@ -917,6 +921,13 @@ impl World {
                                 held.push((from.clone(), bytes.clone()));
                                 continue;
                             }
+                        }
+                        let answer = matches!(
+                            sync::Wire::decode(&bytes),
+                            Some(sync::Wire::Have { .. } | sync::Wire::Part { .. })
+                        );
+                        if self.mute_sync && answer {
+                            continue;
                         }
                     }
                     let Some(node) = self.nodes.iter().flatten().find(|n| n.key == to) else {
@@ -1246,54 +1257,56 @@ fn a_validator_far_behind_takes_a_peers_snapshot_only_after_checking_it_against_
         let snapshot_at = w.node(0).height() / 200 * 200;
         assert!(snapshot_at > SYNC_GAP);
 
-        // Validator 1 lies: it offers a snapshot of that very block, with its true
-        // certificate, in which one account has one more MINE.
+        // What validator 0 would send, asked as a peer asks.
         let honest = {
-            // What validator 0 would send, asked as a peer asks.
             let asker = w.node(1).key.clone();
-            let (mut bytes, mut len) = (Vec::new(), None);
-            let _ = w.node(0).mailbox.0.send(Msg::Sync {
-                from: asker.clone(),
-                bytes: sync::Wire::Ask.encode().into(),
-            });
+            let ask = |w: &World, wire: sync::Wire| {
+                let _ = w.node(0).mailbox.0.send(Msg::Sync {
+                    from: asker.clone(),
+                    bytes: wire.encode().into(),
+                });
+            };
+            let (mut bytes, mut offer) = (Vec::new(), None);
+            ask(&w, sync::Wire::Ask { nonce: 77 });
             for _ in 0..500 {
                 w.context.sleep(Duration::from_millis(6)).await;
                 let sent = std::mem::take(&mut *w.out.lock().unwrap());
                 for (_, _, _, message) in sent {
-                    let next = match sync::Wire::decode(&message) {
-                        Some(sync::Wire::Have { height, len: n, .. }) => {
-                            assert_eq!(height, snapshot_at);
-                            len = Some(n);
-                            Some(0)
+                    match sync::Wire::decode(&message) {
+                        Some(sync::Wire::Have { nonce, offer: o }) => {
+                            assert_eq!((nonce, o.height), (77, snapshot_at));
+                            offer = Some(o);
                         }
                         Some(sync::Wire::Part { bytes: part, .. }) => {
-                            bytes.extend_from_slice(&part);
-                            Some(bytes.len() as u64)
+                            bytes.extend_from_slice(&part)
                         }
-                        _ => None,
-                    };
-                    if let Some(offset) = next.filter(|o| Some(*o) != len) {
-                        let get = sync::Wire::Get {
-                            height: snapshot_at,
-                            offset,
-                        };
-                        let _ = w.node(0).mailbox.0.send(Msg::Sync {
-                            from: asker.clone(),
-                            bytes: get.encode().into(),
-                        });
+                        _ => continue,
+                    }
+                    let index = bytes.len().div_ceil(sync::PART_BYTES) as u32;
+                    if offer.as_ref().is_some_and(|o| (bytes.len() as u64) < o.len) {
+                        ask(
+                            &w,
+                            sync::Wire::Get {
+                                height: snapshot_at,
+                                index,
+                            },
+                        );
                     }
                 }
-                if len == Some(bytes.len() as u64) {
+                if offer.as_ref().is_some_and(|o| o.len == bytes.len() as u64) {
                     break;
                 }
             }
             assert_eq!(
-                len,
-                Some(bytes.len() as u64),
+                sync::Offer::of(snapshot_at, &bytes),
+                offer.unwrap(),
                 "validator 0 sent its snapshot"
             );
             bytes
         };
+        // Validator 1 lies: a snapshot of that very block, with its true certificate, in which
+        // one account has one more MINE. Its parts are what it offers, so only the check
+        // against the genesis can tell.
         let lie = {
             let mut snapshot = Snapshot::decode(&honest).unwrap();
             let mut state = genesis.restore(&snapshot.state).unwrap();
@@ -1308,48 +1321,93 @@ fn a_validator_far_behind_takes_a_peers_snapshot_only_after_checking_it_against_
         };
         let liar = w.node(1).key.clone();
         w.liar = Some((liar.clone(), Vec::new()));
+        // For now only the liar is heard: the honest validators' answers are lost.
+        w.mute_sync = true;
 
-        // Validator 3 starts on an empty disk, at the first block, and hears the liar first.
+        // Validator 3 starts on an empty disk, at the first block.
         w.start(3);
         w.nodes[3].as_mut().unwrap().votes = false;
         assert_eq!(w.node(3).height(), 0);
-        let offer = sync::Wire::Have {
-            height: snapshot_at,
-            len: lie.len() as u64,
-            hash: Snapshot::hash(&lie),
+        let tell = |w: &World, wire: sync::Wire| {
+            let _ = w.node(3).mailbox.0.send(Msg::Sync {
+                from: liar.clone(),
+                bytes: wire.encode().into(),
+            });
         };
-        let _ = w.node(3).mailbox.0.send(Msg::Sync {
-            from: liar.clone(),
-            bytes: offer.encode().into(),
-        });
-        let mut asked = 0;
-        for _ in 0..400 {
+        // An offer it did not ask for starts nothing: the liar is asked for no part.
+        let offer = sync::Offer::of(snapshot_at, &lie);
+        tell(
+            &w,
+            sync::Wire::Have {
+                nonce: 1,
+                offer: offer.clone(),
+            },
+        );
+        for _ in 0..50 {
+            w.context.sleep(Duration::from_millis(6)).await;
+            w.deliver().await;
+        }
+        let held = std::mem::take(&mut w.liar.as_mut().unwrap().1);
+        assert!(
+            !held
+                .iter()
+                .any(|(_, m)| matches!(sync::Wire::decode(m), Some(sync::Wire::Get { .. }))),
+            "nothing was fetched on an offer nobody asked for"
+        );
+
+        // It asks. The liar answers the ask, and sends every part it is asked for.
+        let (mut asks, mut gets) = (0, 0);
+        for _ in 0..3_000 {
             w.context.sleep(Duration::from_millis(6)).await;
             w.deliver().await;
             let held = std::mem::take(&mut w.liar.as_mut().unwrap().1);
             for (_, message) in held {
-                if let Some(sync::Wire::Get { height, offset }) = sync::Wire::decode(&message) {
-                    asked += 1;
-                    let end = lie.len().min(offset as usize + sync::PART_BYTES);
-                    let part = sync::Wire::Part {
-                        height,
-                        offset,
-                        bytes: lie[offset as usize..end].to_vec(),
-                    };
-                    let _ = w.node(3).mailbox.0.send(Msg::Sync {
-                        from: liar.clone(),
-                        bytes: part.encode().into(),
-                    });
+                match sync::Wire::decode(&message) {
+                    Some(sync::Wire::Ask { nonce }) => {
+                        asks += 1;
+                        tell(
+                            &w,
+                            sync::Wire::Have {
+                                nonce,
+                                offer: offer.clone(),
+                            },
+                        );
+                    }
+                    Some(sync::Wire::Get { height, index }) => {
+                        gets += 1;
+                        let bytes = lie
+                            .chunks(sync::PART_BYTES)
+                            .nth(index as usize)
+                            .unwrap()
+                            .to_vec();
+                        tell(
+                            &w,
+                            sync::Wire::Part {
+                                height,
+                                index,
+                                bytes,
+                            },
+                        );
+                    }
+                    _ => {}
                 }
             }
-            if asked > 0 && w.out.lock().unwrap().is_empty() && w.node(3).height() > 0 {
+            // The whole lie was fetched, and it was asked again after: it was refused.
+            if gets as usize >= offer.parts.len() && asks >= 3 {
                 break;
             }
         }
-        assert!(asked > 0, "the liar was asked for its snapshot");
+        assert_eq!(
+            gets as usize,
+            offer.parts.len(),
+            "the liar was asked for its snapshot once"
+        );
+        assert!(asks >= 3, "and its later answers were not taken up");
+        assert_eq!(w.node(3).height(), 0, "nothing of the lie was taken");
 
-        // It took nothing from the liar. It asked again, an honest peer answered, and it
-        // stands at the snapshot's block with that block's root, having run no block before.
+        // The honest validators are heard again. It stands at the snapshot's block with that
+        // block's root, having run no block before it.
+        w.mute_sync = false;
         for _ in 0..2_000 {
             if w.node(3).height() >= snapshot_at {
                 break;
@@ -1368,6 +1426,10 @@ fn a_validator_far_behind_takes_a_peers_snapshot_only_after_checking_it_against_
             paid(&w.node(3).state()),
             paid(&w.node(0).state()),
             "the true balance"
+        );
+        assert!(
+            !w.dir(3).join("chain/sync.part").exists(),
+            "what was fetched was written to a file, and the file is gone"
         );
 
         // It fetches the blocks since, votes, and agrees with the others from then on.

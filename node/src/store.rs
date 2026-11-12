@@ -151,6 +151,11 @@ impl Store {
         Ok((store, recovered))
     }
 
+    /// The file a snapshot being fetched from a peer is written to, part by part.
+    pub fn sync_file(&self) -> PathBuf {
+        self.dir.join("sync.part")
+    }
+
     fn next_log(&mut self) -> io::Result<()> {
         let number = self.logs.last().map_or(0, |(number, ..)| number + 1);
         let path = self.dir.join(name("log", number));

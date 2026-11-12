@@ -17,7 +17,9 @@ use crate::{
     keystore::KeyStore,
     snapshot::{Snapshot, Verified},
     store::{Recovered, Store},
-    sync::{self, Fetch, KEPT_BLOCKS, MAX_SNAPSHOT_BYTES, PART_BYTES, SNAPSHOT_BLOCKS},
+    sync::{
+        self, Fetched, Offer, Syncer, KEPT_BLOCKS, MAX_SNAPSHOT_BYTES, PART_BYTES, SNAPSHOT_BLOCKS,
+    },
     types::{
         dec, key_of, seed_id, Block, Call, Digest, Key, Lane, Scheme, Seed, Tx, CHAIN_LANE,
         CONSENSUS_NAMESPACE,
@@ -71,8 +73,6 @@ const MAX_AHEAD: usize = 64;
 const ASK_AFTER: Duration = Duration::from_secs(3);
 /// How often they are asked while nothing becomes final.
 const ASK_EVERY: Duration = Duration::from_secs(2);
-/// How long a peer has for the next part of a snapshot before the fetch is given up.
-const PART_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// What the application is sent.
 pub enum Msg {
@@ -233,6 +233,8 @@ pub struct Durable {
     pub keys: Option<KeyStore>,
     /// A snapshot is taken at the first certified block this many heights after the last.
     pub snapshot_blocks: u64,
+    /// The longest snapshot this validator will fetch from a peer.
+    pub max_snapshot_bytes: u64,
 }
 
 impl Default for Durable {
@@ -242,6 +244,7 @@ impl Default for Durable {
             recovered: Recovered::default(),
             keys: None,
             snapshot_blocks: SNAPSHOT_BLOCKS,
+            max_snapshot_bytes: MAX_SNAPSHOT_BYTES,
         }
     }
 }
@@ -361,15 +364,12 @@ pub struct App<
     replaying: bool,
     /// The certificate of the finalized block, if it was finalized by one of its own.
     tip_certificate: Option<Vec<u8>>,
-    /// The newest snapshot: its height, its bytes and their hash. Peers are served from it.
-    snapshot: Option<(u64, Arc<Vec<u8>>, mine_core::Hash)>,
+    /// The newest snapshot: its bytes, and the offer of them. Peers are served from it.
+    snapshot: Option<(Arc<Vec<u8>>, Offer)>,
     /// The height of the last snapshot taken or loaded.
     last_snapshot: u64,
-    /// A snapshot being fetched from a peer, and when its last part came.
-    fetch: Option<(Fetch<PublicKey>, SystemTime)>,
-    /// Peers whose snapshot did not verify.
-    distrusted: BTreeSet<PublicKey>,
-    asked_at: SystemTime,
+    /// The fetching side of state sync (`sync.rs`).
+    syncer: Syncer<PublicKey>,
     last_final_at: SystemTime,
     /// The term whose shares were last tidied.
     tidied: u64,
@@ -465,6 +465,10 @@ impl<
             info!(terms = ?kept.keys().collect::<Vec<_>>(), "shares loaded from the key store");
             shares.extend(kept);
         }
+        let syncer = Syncer::new(
+            durable.max_snapshot_bytes,
+            durable.store.as_ref().map(Store::sync_file),
+        );
         let mut app = Self {
             context,
             me,
@@ -503,9 +507,7 @@ impl<
             tip_certificate: None,
             snapshot: None,
             last_snapshot: 0,
-            fetch: None,
-            distrusted: BTreeSet::new(),
-            asked_at: UNIX_EPOCH,
+            syncer,
             last_final_at: UNIX_EPOCH,
             tidied: 0,
             behind_since: None,
@@ -617,7 +619,7 @@ impl<
         self.finalized_height = block.height;
         self.finalizing.clear();
         self.last_snapshot = block.height;
-        self.snapshot = Some((block.height, bytes.clone(), Snapshot::hash(&bytes)));
+        self.snapshot = Some((bytes.clone(), Offer::of(block.height, &bytes)));
         self.tip_certificate = Some(certificate.clone());
         self.party = None;
         self.book = None;
@@ -746,130 +748,106 @@ impl<
             .send(recipients, Bytes::from(wire.encode()), false);
     }
 
-    /// While no block becomes final here, ask the peers what snapshot they have; and give up a
-    /// fetch whose peer has gone quiet.
+    fn send_all(&mut self, sends: Vec<sync::Send<PublicKey>>) {
+        for send in sends {
+            match send {
+                sync::Send::All(wire) => self.send_sync(None, &wire),
+                sync::Send::One(to, wire) => self.send_sync(Some(to), &wire),
+            }
+        }
+    }
+
+    /// While no block becomes final here, ask the peers what snapshot they have, choose among
+    /// their offers, and hold a peer that is sending one to its deadline (`sync.rs`).
     fn sync_tick(&mut self) {
         let now = self.context.current();
-        let since = |at: SystemTime| now.duration_since(at).unwrap_or_default();
-        if let Some((fetch, at)) = &self.fetch {
-            if since(*at) < PART_TIMEOUT {
-                return;
-            }
-            warn!(
-                height = fetch.height,
-                "a snapshot's parts stopped coming; asking again"
+        let idle = now.duration_since(self.last_final_at).unwrap_or_default() > ASK_AFTER;
+        let was = self.syncer.fetching();
+        let sends = self
+            .syncer
+            .tick(now, self.finalized_height, idle, ASK_EVERY);
+        if !was && self.syncer.fetching() {
+            info!(
+                mine = self.finalized_height,
+                "far behind; fetching a peer's snapshot"
             );
-            self.fetch = None;
         }
-        if since(self.last_final_at) > ASK_AFTER && since(self.asked_at) > ASK_EVERY {
-            self.asked_at = now;
-            self.send_sync(None, &sync::Wire::Ask);
-        }
+        self.send_all(sends);
     }
 
     fn sync_wire(&mut self, from: PublicKey, wire: sync::Wire) {
         match wire {
-            sync::Wire::Ask => {
-                if let Some((height, bytes, hash)) = &self.snapshot {
+            sync::Wire::Ask { nonce } => {
+                if let Some((_, offer)) = &self.snapshot {
                     let have = sync::Wire::Have {
-                        height: *height,
-                        len: bytes.len() as u64,
-                        hash: *hash,
+                        nonce,
+                        offer: offer.clone(),
                     };
                     self.send_sync(Some(from), &have);
                 }
             }
-            sync::Wire::Get { height, offset } => {
-                let Some((have, bytes, _)) = &self.snapshot else {
+            sync::Wire::Get { height, index } => {
+                let Some((bytes, offer)) = &self.snapshot else {
                     return;
                 };
-                let Some(rest) = usize::try_from(offset)
-                    .ok()
-                    .filter(|_| *have == height)
-                    .and_then(|offset| bytes.get(offset..))
-                else {
+                if offer.height != height {
+                    return;
+                }
+                let Some(part) = bytes.chunks(PART_BYTES).nth(index as usize) else {
                     return;
                 };
                 let part = sync::Wire::Part {
                     height,
-                    offset,
-                    bytes: rest[..rest.len().min(PART_BYTES)].to_vec(),
+                    index,
+                    bytes: part.to_vec(),
                 };
                 self.send_sync(Some(from), &part);
             }
-            sync::Wire::Have { height, len, hash } => {
-                if self.fetch.is_some()
-                    || self.distrusted.contains(&from)
-                    || len == 0
-                    || len > MAX_SNAPSHOT_BYTES
-                    || !sync::worth_syncing(self.finalized_height, height)
-                {
-                    return;
-                }
-                info!(
-                    height,
-                    bytes = len,
-                    mine = self.finalized_height,
-                    "far behind; fetching a peer's snapshot"
-                );
-                self.send_sync(Some(from.clone()), &sync::Wire::Get { height, offset: 0 });
-                self.fetch = Some((
-                    Fetch {
-                        from,
-                        height,
-                        len,
-                        hash,
-                        got: Vec::new(),
-                    },
-                    self.context.current(),
-                ));
+            sync::Wire::Have { nonce, offer } => {
+                // Taken only as the answer to an ask of this validator's own that is still
+                // open; what is done with it is decided when the offers are in.
+                self.syncer.have(from, nonce, offer);
             }
             sync::Wire::Part {
                 height,
-                offset,
+                index,
                 bytes,
             } => {
                 let now = self.context.current();
-                let Some((fetch, at)) = self.fetch.as_mut() else {
-                    return;
-                };
-                if !fetch.take(&from, height, offset, &bytes) {
-                    return;
-                }
-                *at = now;
-                if !fetch.complete() {
-                    let next = sync::Wire::Get {
+                let before = self.syncer.set_aside().len();
+                let (sends, fetched) = self.syncer.part(now, &from, height, index, &bytes);
+                if self.syncer.set_aside().len() > before {
+                    warn!(
                         height,
-                        offset: fetch.got.len() as u64,
-                    };
-                    self.send_sync(Some(from), &next);
-                    return;
+                        index,
+                        "a part of a snapshot was not what was offered; that peer is not asked again"
+                    );
                 }
-                let (fetch, _) = self.fetch.take().expect("the fetch was just read");
-                self.synced(fetch);
+                self.send_all(sends);
+                if let Some(fetched) = fetched {
+                    self.synced(fetched);
+                }
             }
         }
     }
 
-    /// Every byte of a peer's snapshot is here. Believe it only if it verifies against the
-    /// genesis; then make it this validator's state, on disk too, and go on from it.
-    fn synced(&mut self, fetch: Fetch<PublicKey>) {
-        let verified = if Snapshot::hash(&fetch.got) == fetch.hash {
-            Snapshot::decode(&fetch.got)
-                .ok_or(crate::snapshot::SnapshotError::Malformed)
-                .and_then(|s| s.verify(&self.genesis))
-        } else {
-            Err(crate::snapshot::SnapshotError::Malformed)
-        };
+    /// Every part of a snapshot is here and matches what the peers offered. That is still only
+    /// their word. Believe it only if it verifies against the genesis; then make it this
+    /// validator's state, on disk too, and go on from it.
+    fn synced(&mut self, fetched: Fetched<PublicKey>) {
+        let verified = Snapshot::decode(&fetched.bytes)
+            .ok_or(crate::snapshot::SnapshotError::Malformed)
+            .and_then(|s| s.verify(&self.genesis));
         let verified = match verified {
-            Ok(verified) => verified,
-            Err(why) => {
+            Ok(verified) if verified.block.height == fetched.height => verified,
+            other => {
                 warn!(
-                    height = fetch.height,
-                    ?why,
-                    "a peer's snapshot does not verify; that peer is not asked again"
+                    height = fetched.height,
+                    why = ?other.err(),
+                    peers = fetched.offered.len(),
+                    "a snapshot does not verify; the peers that offered it are not asked again"
                 );
-                self.distrusted.insert(fetch.from);
+                self.syncer.refused(fetched.offered);
                 return;
             }
         };
@@ -877,7 +855,7 @@ impl<
             return;
         }
         let height = verified.block.height;
-        let bytes = Arc::new(fetch.got);
+        let bytes = Arc::new(fetched.bytes);
         if let Some(store) = self.store.as_mut() {
             if let Err(why) = store.snapshot(height, &bytes) {
                 warn!(%why, "the synced snapshot could not be written to disk");
@@ -1480,11 +1458,8 @@ impl<
             "snapshot"
         );
         self.last_snapshot = block.height;
-        self.snapshot = Some((
-            block.height,
-            Arc::new(bytes.clone()),
-            Snapshot::hash(&bytes),
-        ));
+        let offer = Offer::of(block.height, &bytes);
+        self.snapshot = Some((Arc::new(bytes), offer));
     }
 
     fn prune(&mut self) {
