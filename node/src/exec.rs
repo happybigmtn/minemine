@@ -17,9 +17,10 @@
 //!
 //! Nothing here reads a clock or draws a random number.
 use crate::{
-    codec::Writer,
+    codec::{Reader, Writer},
     describe::{self, NodeRules},
     dkg, kcodec,
+    kstate::KernelBytes,
     tree::{Proof, Tree},
     types::{seed_id, Block, Call, Digest, Key, Lane, Seed, Tx, CHAIN_LANE, MAX_BLOCK_BYTES},
 };
@@ -116,6 +117,38 @@ impl Ceremony {
             w.bytes(log);
         }
         w.0
+    }
+
+    fn decode(bytes: &[u8]) -> Option<Ceremony> {
+        let mut r = Reader::new(bytes);
+        let round = r.u64()?;
+        let kind = match r.u8()? {
+            0 => Kind::Rekey,
+            1 => Kind::Reshare,
+            2 => Kind::Rehearsal,
+            _ => return None,
+        };
+        let mut sets = [Vec::new(), Vec::new()];
+        for set in &mut sets {
+            for _ in 0..r.count_of(32)? {
+                set.push(r.arr()?);
+            }
+        }
+        let [dealers, players] = sets;
+        let (opened, deadline) = (r.u64()?, r.u64()?);
+        let mut logs = BTreeMap::new();
+        for _ in 0..r.count_of(36)? {
+            logs.insert(r.arr()?, r.bytes()?.to_vec());
+        }
+        r.done().then_some(Ceremony {
+            round,
+            kind,
+            dealers,
+            players,
+            opened,
+            deadline,
+            logs,
+        })
     }
 }
 
@@ -328,6 +361,28 @@ fn chain_input(w: &mut Writer, input: &ChainInput) {
     }
 }
 
+fn read_chain_input(r: &mut Reader<'_>) -> Option<ChainInput> {
+    Some(match r.u8()? {
+        0 => ChainInput::AnnounceBigBang { epoch: r.u64()? },
+        1 => ChainInput::SetPlace {
+            index: r.u8()?,
+            holder: match r.u8()? {
+                0 => PlaceHolder::Empty,
+                1 => PlaceHolder::Project,
+                2 => PlaceHolder::Outsider(AccountId(r.arr()?)),
+                _ => return None,
+            },
+        },
+        2 => ChainInput::Evidence {
+            reporter: AccountId(r.arr()?),
+        },
+        3 => ChainInput::GameReleased {
+            game: mine_kernel::GameId(r.u32()?),
+        },
+        _ => return None,
+    })
+}
+
 fn place_holder(holder: Holder) -> PlaceHolder {
     match holder {
         Holder::Empty => PlaceHolder::Empty,
@@ -449,6 +504,97 @@ impl Chain {
     /// The state root.
     pub fn root(&self) -> Hash {
         self.root
+    }
+
+    /// The whole state as bytes: what a snapshot holds (`snapshot.rs`). What is fixed for the
+    /// chain's life (its id, its rules, the kernel's parameters) is not in them.
+    pub fn state_bytes(&self) -> Vec<u8> {
+        let mut w = Writer::default();
+        w.bytes(&self.head_leaf());
+        w.bytes(&self.kernel.to_bytes());
+        w.bytes(&self.tables.encode());
+        w.bytes(&self.registry.encode());
+        match &self.ceremony {
+            None => w.u8(0),
+            Some(c) => {
+                w.u8(1);
+                w.bytes(&c.encode());
+            }
+        }
+        w.count(self.outputs.len());
+        for (term, output) in &self.outputs {
+            w.u64(*term);
+            w.bytes(output);
+        }
+        w.bytes(&self.seeds_leaf());
+        w.0
+    }
+
+    /// The state [`Chain::state_bytes`] wrote, on the chain `self` is a state of: `self` gives
+    /// what is fixed, and is usually the genesis. The state's root is built from every leaf of
+    /// what was read, so it is the root of exactly that state. Whether that state is the
+    /// chain's is the caller's to decide, by comparing the root with a certified block's.
+    pub fn restore(&self, bytes: &[u8]) -> Option<Chain> {
+        let mut r = Reader::new(bytes);
+        let mut h = Reader::new(r.bytes()?);
+        let head = Head {
+            height: h.u64()?,
+            term: h.u64()?,
+            view: h.u64()?,
+            time_ms: h.u64()?,
+        };
+        let mut queued = Vec::new();
+        for _ in 0..h.count()? {
+            queued.push(read_chain_input(&mut h)?);
+        }
+        if !h.done() {
+            return None;
+        }
+        let kernel = Kernel::from_bytes(self.kernel.params.clone(), r.bytes()?)?;
+        let mut tables = Tables::decode(self.tables.rules.clone(), r.bytes()?)?;
+        tables.take_dirty();
+        let registry = Registry::decode(r.bytes()?)?;
+        let ceremony = match r.u8()? {
+            0 => None,
+            1 => Some(Ceremony::decode(r.bytes()?)?),
+            _ => return None,
+        };
+        let mut outputs = BTreeMap::new();
+        for _ in 0..r.count_of(12)? {
+            outputs.insert(r.u64()?, r.bytes()?.to_vec());
+        }
+        let mut seeds = BTreeMap::new();
+        let mut s = Reader::new(r.bytes()?);
+        for _ in 0..s.count_of(48)? {
+            let id = SeedId {
+                term: s.u64()?,
+                view: s.u64()?,
+            };
+            seeds.insert(id, s.arr()?);
+        }
+        if !s.done() || !r.done() {
+            return None;
+        }
+        let mut chain = Chain {
+            config: self.config.clone(),
+            head,
+            kernel,
+            tables,
+            registry,
+            ceremony,
+            outputs,
+            seeds,
+            queued,
+            tree: Tree::new(),
+            root: [0; 32],
+        };
+        let mut tree = Tree::new();
+        for (key, value) in chain.leaves() {
+            tree.set(&key, Some(&value));
+        }
+        chain.root = tree.root();
+        chain.tree = tree;
+        Some(chain)
     }
 
     /// The kernel's parameters.

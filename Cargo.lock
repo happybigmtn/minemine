@@ -1893,6 +1893,7 @@ name = "mine-node"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "chacha20poly1305",
  "commonware-actor",
  "commonware-codec",
  "commonware-consensus",
