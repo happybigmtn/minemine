@@ -133,10 +133,15 @@ fn eight_seats_play_a_heat_and_only_the_kernel_moves_money() {
         (84_000..=85_000).contains(&length),
         "the heat took {length} ms"
     );
-    // A finished table is settled and dropped: the state is no larger than before the heat.
+    // A finished table is settled and dropped. What the heat leaves in the state is one entry
+    // a seat in the day's list of who played at a public table, which the bot pool's payout
+    // reads and the day's payment clears (GDD 9.3; decision 69).
     assert!(sim.chain.kernel.tables.is_empty() && sim.chain.kernel.holds.is_empty());
     assert_eq!(sim.chain.tables.tables().count(), 0);
-    assert_eq!(sim.chain.leaf_count(), leaves);
+    let played = &sim.chain.kernel.revenue.played_today;
+    assert_eq!(played.len(), 8);
+    assert!(keys.iter().all(|k| played[&account(k)] == MINE));
+    assert_eq!(sim.chain.leaf_count(), leaves + 8);
 }
 
 #[test]

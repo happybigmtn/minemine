@@ -138,9 +138,16 @@ impl Sim {
                 minutes: (1 << 60) - 1,
             })
             .collect();
-        // An hour is final three hours after it.
+        // An hour is final three hours after it. Three hours of the first era are mined, of
+        // which the treasury keeps what its fixed shares leave: its transfers are in the same
+        // block, after the hours that credit it.
         sim.time_ms += 5 * HOUR;
-        sim.raw_block(vec![
+        let p = &sim.kernel.params;
+        let kept =
+            3 * 60 * p.minute_pool(0) * (10_000 - p.treasury_shares.total() as u128) / 10_000;
+        let each = (kept / users.max(1) as u128 / MINE * MINE).min(2_500 * MINE);
+        assert!(each >= 100 * MINE, "the treasury can fund {users} accounts");
+        let mut items = vec![
             Item::Mining(MiningClose {
                 epoch: 0,
                 shares: shares.clone(),
@@ -150,38 +157,30 @@ impl Sim {
                 shares: shares.clone(),
             }),
             Item::Mining(MiningClose { epoch: 2, shares }),
-        ]);
+        ];
+        items.extend((0..users).map(|i| {
+            Item::Tx(Tx {
+                signer: treasury(),
+                nonce: i as u64,
+                body: TxBody::Transfer {
+                    to: user(i),
+                    asset: mine_kernel::Asset::Mine,
+                    amount: each,
+                    tag: 0,
+                },
+            })
+        }));
+        sim.raw_block(items);
         assert!(sim.kernel.opened.tables_day > 0, "tables are open");
         assert!(sim.kernel.opened.faucet, "the faucet is open");
-        if users > 0 {
-            let held = sim.mine_of(&treasury());
-            let each = (held / users as u128 / MINE * MINE).min(2_500 * MINE);
-            assert!(each >= 100 * MINE, "the treasury can fund {users} accounts");
-            let sends = (0..users)
-                .map(|i| {
-                    Item::Tx(Tx {
-                        signer: treasury(),
-                        nonce: i as u64,
-                        body: TxBody::Transfer {
-                            to: user(i),
-                            asset: mine_kernel::Asset::Mine,
-                            amount: each,
-                            tag: 0,
-                        },
-                    })
-                })
-                .collect();
-            sim.time_ms += 200;
-            sim.raw_block(sends);
-            assert!(
-                !sim.effects
-                    .iter()
-                    .any(|e| matches!(e, Effect::Refused { .. })),
-                "the treasury's transfers were taken: {:?}",
-                sim.effects
-            );
-            assert!((0..users).all(|i| sim.mine_of(&user(i)) == each));
-        }
+        assert!(
+            !sim.effects
+                .iter()
+                .any(|e| matches!(e, Effect::Refused { .. })),
+            "the treasury's transfers were taken: {:?}",
+            sim.effects
+        );
+        assert!((0..users).all(|i| sim.mine_of(&user(i)) == each));
         sim
     }
 
