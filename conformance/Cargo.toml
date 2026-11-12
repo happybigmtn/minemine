@@ -10,3 +10,4 @@ publish.workspace = true
 mine-core = { workspace = true }
 mine-roulette = { workspace = true }
 mine-bots = { workspace = true }
+mine-highlow = { workspace = true }

@@ -151,6 +151,7 @@ impl<G: GameModule + Clone> Player<G> {
 fn play(v: &Json) -> Result<Counts, String> {
     match text(field(field(v, "config"), "game")) {
         "roulette" => play_game(v, Roulette),
+        "highlow" => play_game(v, mine_highlow::HighLow),
         "high-card" => play_game(
             v,
             HighCard {

@@ -19,13 +19,13 @@ npm install          # @noble/hashes only, inside this directory
 npm run gen          # about 4 minutes, writes ../vectors/
 ```
 
-The generator imports `app/platform/core/src` and `app/games/roulette/src` directly and runs on plain Node 22.18 or later. The repository root needs no install: `hooks.mjs` resolves `@noble/hashes` from this directory. `OUT=<dir>` writes somewhere else, and `MINE_VECTORS=<dir>` points the Rust tests at it. `HEATS`, `HIGH_CARD_HEATS` and `BOT_HEATS` set the counts.
+The generator imports `app/platform/core/src` and `app/games/roulette/src` directly and runs on plain Node 22.18 or later. The repository root needs no install: `hooks.mjs` resolves `@noble/hashes` from this directory. `OUT=<dir>` writes somewhere else, and `MINE_VECTORS=<dir>` points the Rust tests at it. `HEATS`, `HIGH_CARD_HEATS`, `HIGHLOW_HEATS` and `BOT_HEATS` set the counts.
 
 Regenerate when `app/platform/core` or `app/games/roulette` change their rules (a new import of the app). A changed vector file is then the review: it shows the Rust must change too.
 
 ## What is compared
 
-`tests/heats.rs`, against `vectors/heats.jsonl`: 800 bot-played heats, 640 of Roulette and 160 of High Card.
+`tests/heats.rs`, against `vectors/heats.jsonl`: 1,040 bot-played heats, 640 of Roulette, 160 of High Card and 240 of High or Low.
 
 - The inputs are every call made on the TypeScript `Heat`, in order: joins (with refusals), `trim`, `start`, each `act` with its refusal, each `tick` that caused an event, `setLive`, and each seed handed in late.
 - After every input the Rust heat must give the same events (cues included), the same game state, the same scores, the same view for every seat and for a spectator, and the same action cue for every viewer. Each is canonical JSON. For most heats the vector holds a hash of them, 3 bytes per input and a 32-byte rolling digest per heat. Six small heats hold the full text, so a mismatch can be read.
@@ -37,23 +37,28 @@ Regenerate when `app/platform/core` or `app/games/roulette` change their rules (
 
 `tests/bots.rs`, against `vectors/bots.json`: 300 heats where the Rust bots play from only a seed, a field and a timing, and must produce the TypeScript `playHeat`'s log hash, scores and length.
 
-## Counts (2026-11-12, Roulette as the app draws it at 60919e6)
+## Counts (2026-11-12, Roulette as the app draws it at 60919e6, and High or Low)
 
 | What | Count |
 |---|---|
-| Heats driven input by input | 800 (640 Roulette, 160 High Card) |
-| Inputs compared | 149,276 |
-| Events compared | 146,055 |
-| Refusals compared | 4,921 |
-| Views compared | 1,034,833 |
+| Heats driven input by input | 1,040 (640 Roulette, 160 High Card, 240 High or Low) |
+| Inputs compared | 160,506 |
+| Events compared | 155,935 |
+| Refusals compared | 5,906 |
+| Views compared | 1,111,928 |
 | Heats played by Rust bots from a seed | 300 |
 | Heats that differ | 0 |
 
-The generator took 9 min 17 s on a fleet build host (one core of a shared 12-core host); the Rust check
-40 s. Re-checked on that run: a shared spot's split rounded up instead of down fails 313 of 640
-Roulette heats and 167 of 300 bot heats.
+The generator took about 9 min on a fleet build host (one core of a shared 12-core host); the Rust check
+40 s. Re-checked on these vectors: a shared Roulette spot's split rounded up instead of down fails
+313 of 640 Roulette heats and 167 of 300 bot heats; High or Low's pot split rounded up fails 84 of
+its 240 heats.
 
-Time on a 12-core machine at `opt-level = 1`: 12 to 17 s for the heats, 7.4 s for the bots, under 0.1 s for the rest.
+High or Low (`app/platform/shell/src/games/highlow`, ported in `chain/highlow`) is the app's Play
+Now game. Its heats vary seats (2 to 8), its options (rounds, phase lengths, the pot), its three
+presets dealt to seats or mixed, staked heats, seats set away, late seeds and injected actions
+(the double before a call, unknown types, extra parameters, a seat that does not exist). Its phase
+is sealed, so these also hold the engine's sealed cues to the TypeScript's.
 
 ## The check bites
 

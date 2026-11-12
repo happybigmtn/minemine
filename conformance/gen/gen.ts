@@ -14,6 +14,7 @@ import { highCard } from '../../../app/platform/core/test/high-card.ts';
 import { SPOTS } from '../../../app/games/roulette/src/board.ts';
 import { roulette } from '../../../app/games/roulette/src/game.ts';
 import { HOUSE_MIX, HOUSE_TIMING, PRESETS } from '../../../app/games/roulette/src/strategies.ts';
+import { highlow } from '../../../app/platform/shell/src/games/highlow/game.ts';
 
 import { pathToFileURL } from 'node:url';
 
@@ -24,7 +25,10 @@ const HIGH_CARD_HEATS = Number(process.env.HIGH_CARD_HEATS ?? 160);
 /** High Card with the `ready` rule, as platform/core/scripts/same-everywhere.ts builds it. */
 const quickCard: AnyGame = { ...highCard, ready: (s: any, seat: number) => s.picks[seat] !== null, paid: () => 2 };
 const BOT_HEATS = Number(process.env.BOT_HEATS ?? 300);
-const FULL = new Set([0, 1, 2, 3, HEATS, HEATS + 1]);
+/** Heats of High or Low, the app's Play Now game, after the High Card heats. */
+const HIGHLOW_HEATS = Number(process.env.HIGHLOW_HEATS ?? 240);
+const HL_FROM = HEATS + HIGH_CARD_HEATS;
+const FULL = new Set([0, 1, 2, 3, HEATS, HEATS + 1, HL_FROM, HL_FROM + 1]);
 const RAKE_BPS = 200n;
 const UNIT = 10n ** 18n;
 
@@ -103,7 +107,24 @@ function highCardSpec(index: number): Spec {
   };
 }
 
+function highLowSpec(index: number): Spec {
+  const rng = seededRng(Math.imul(index + 1, 0x9e3779b1));
+  const seats = FULL.has(index) ? 3 : 2 + rng.int(7);
+  const options = [{}, { rounds: 3, pickMs: 2000, showMs: 500 }, { pot: 7 }, { rounds: 1 }, { rounds: 12, pot: 1000 }, { rounds: 2 }][FULL.has(index) ? 5 : rng.int(6)]!;
+  const kind = index % 3;
+  const field = kind === 0 ? [...highlow.presets] : Array.from({ length: seats }, () => pickOf(highlow.presets, rng));
+  return {
+    index, game: highlow, quick: false, seed: (Math.imul(index, 0x85ebca6b) + 17) | 0, seats, joined: seats,
+    field, options, payoutBps: null,
+    buyIn: index % 5 === 4 ? '1000000000000000000' : '0',
+    inject: index % 3 === 2 ? 0.1 : 0,
+    away: index % 4 === 2,
+    delaySeeds: index % 6 === 1,
+  };
+}
+
 function specFor(index: number): Spec {
+  if (index >= HL_FROM) return highLowSpec(index);
   if (index >= HEATS) return highCardSpec(index);
   const rng = seededRng(Math.imul(index + 1, 0x9e3779b1));
   // The first four are small and written out in full, so a mismatch can be read, not only detected.
@@ -157,6 +178,18 @@ function injected(heat: Heat<any, any>, rng: Rng, seats: number): { seat: number
       default: return { seat, action: { type: 'pick', n: 1 + rng.int(max) } };
     }
   }
+  if (heat.game.id === 'highlow') {
+    const seat = rng.int(seats);
+    switch (rng.int(9)) {
+      case 0: return { seat, action: { type: 'double' } };
+      case 1: return { seat, action: { type: 'fold' } };
+      case 2: return { seat: 99, action: { type: 'high' } };
+      case 3: return { seat, action: { type: 'high', n: 1 } };
+      case 4: return { seat, action: { type: 'pick' } };
+      case 5: return { seat, action: { type: 'low' } };
+      default: return { seat, action: { type: 'high' } };
+    }
+  }
   const spot = pickOf(SPOTS, rng).id;
   const seat = rng.int(seats);
   switch (rng.int(12)) {
@@ -181,7 +214,7 @@ function playRecorded(spec: Spec) {
     ...(spec.scheme ? { scheme: spec.scheme } : {}),
   };
   const heat = new Heat(spec.game, { id, config, seeds });
-  const anyAction: Action = spec.game.id === 'roulette' ? { type: 'day' } : { type: 'pick', n: 1 };
+  const anyAction: Action = spec.game.id === 'roulette' ? { type: 'day' } : spec.game.id === 'highlow' ? { type: 'high' } : { type: 'pick', n: 1 };
   const bots = new Bots(heat, spec.timing);
   const rng = seededRng(spec.seed ^ 0x1234567);
   const inputs: unknown[][] = [];
@@ -441,7 +474,7 @@ mkdirSync(OUT, { recursive: true });
 const lines: string[] = [];
 const totals = { heats: 0, inputs: 0, events: 0, refusals: 0, views: 0 };
 let sample = '';
-for (let index = 0; index < HEATS + HIGH_CARD_HEATS; index++) {
+for (let index = 0; index < HL_FROM + HIGHLOW_HEATS; index++) {
   const { vector, counts, log } = playRecorded(specFor(index));
   if (index === 0) sample = log;
   lines.push(JSON.stringify(vector));

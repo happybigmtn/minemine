@@ -1,7 +1,7 @@
 [workspace]
 resolver = "2"
 exclude = ["kernel", "proofs"]
-members = ["core", "roulette", "bots", "conformance", "registry", "table", "node", "gateway", "node/validator", "web"]
+members = ["core", "roulette", "highlow", "bots", "conformance", "registry", "table", "node", "gateway", "node/validator", "web"]
 # The kernel keeps its own workspace (chain/kernel/LANE-REPORT.md); the node lane depends on it by path.
 
 [workspace.package]
@@ -14,6 +14,7 @@ publish = false
 mine-core = { path = "core" }
 mine-roulette = { path = "roulette" }
 mine-bots = { path = "bots" }
+mine-highlow = { path = "highlow" }
 sha3 = "0.10"
 mine-kernel = { path = "kernel" }
 mine-registry = { path = "registry" }
