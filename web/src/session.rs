@@ -1,0 +1,1123 @@
+//! One account's session with a chain it reaches through a gateway it does not trust.
+//!
+//! The session holds the account's key and a light client. It signs what the account sends, and
+//! it turns every message a gateway streams into what is proven and what is only said:
+//!
+//! - a block is taken only with its finality certificate under the key the handoffs give its
+//!   height, or as the parent of such a block ([`Light`]);
+//! - the account's balance and nonce are read from the account's own leaf, whose key is computed
+//!   here, proven under the block's certified root;
+//! - the table's round, stage, seats, scores and penalties are read from the table's leaf, whose
+//!   key is computed here from the table's number, proven the same way;
+//! - whether the chain took a transaction of this account is decided from that state, not from
+//!   the gateway's receipt, wherever the state can show it (see [`Verdict`]);
+//! - the seat's secret opens **only the round the proven leaf says is open**, one round at a
+//!   time, never past the game's count ([`Gate`]). A link opens every link before it, so a seat
+//!   that opened the round a gateway named could be made to give away rounds not yet played;
+//! - when the table is proven gone, what the seat is owed is worked out from the last proven
+//!   leaf by the table layer's own arithmetic, and set beside the proven change in the balance.
+//!
+//! What a gateway can still do is withhold: not tell the seat it was seated, drop its
+//! transactions, stop the stream. That costs the seat a missed opening or a heat, never a wrong
+//! balance, and a second gateway ends it.
+//!
+//! Nothing here reads a clock or draws a random number. The key's 32 bytes come from the device.
+use commonware_cryptography::{ed25519, Signer as _};
+use mine_core::{default_payout, hex, keccak256, parse_hex, payouts, rank, Hash, Json};
+use mine_gateway::{
+    agent::{proven_leaf, receipt},
+    light::{Anchor, Light, LightError, Seen},
+};
+use mine_kernel::{rules::rake_of, AccountId, Asset, GameId, Lobby, TxBody};
+use mine_node::{
+    exec::account_key,
+    kcodec,
+    types::{dec, key_of, Block, Call, Key, Tx},
+};
+use mine_table::{chain_root, entropy::MAX_LINKS, link_at, Commit, PlayCall};
+use std::collections::BTreeMap;
+
+/// The namespace a seat's secret is derived under: the key signs the heat's number, and the
+/// signature with the address is hashed. The agent in `mine-gateway` derives its secret the same
+/// way, so a key and a heat's number give one secret on every device.
+pub const SECRET_NAMESPACE: &[u8] = b"DRAUPNIR_SEAT_SECRET";
+
+/// The most blocks kept while they wait for a descendant's certificate.
+const MAX_HELD: usize = 256;
+
+/// The key of a held buy-in's leaf: `kh`, the lobby's tier and room, the account. The node's own
+/// function is private to it; `the_hold_leafs_key_is_the_chains` holds this one to the chain.
+pub fn hold_key(lobby: &Lobby, account: &Key) -> Vec<u8> {
+    let mut k = b"kh".to_vec();
+    k.push(lobby.tier);
+    k.extend_from_slice(&lobby.room.to_be_bytes());
+    k.extend_from_slice(account);
+    k
+}
+
+/// Which round a seat opens next. It moves only on what a proven leaf says, one round at a
+/// time: the first round seen is where it starts, and it never opens more times than the game
+/// has openings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Gate {
+    next: Option<u32>,
+    first: u32,
+    openings: u32,
+}
+
+impl Default for Gate {
+    fn default() -> Gate {
+        Gate {
+            next: None,
+            first: 0,
+            openings: MAX_LINKS,
+        }
+    }
+}
+
+impl Gate {
+    /// The heat opens at most `openings` times.
+    pub fn limit(&mut self, openings: u32) {
+        self.openings = self.openings.min(openings);
+    }
+
+    /// The proven leaf says the table is in round `current`. The first round seen is where the
+    /// seat starts; after that it follows the table one round at a time.
+    pub fn observe(&mut self, current: u32) {
+        match self.next {
+            None => {
+                self.next = Some(current);
+                self.first = current;
+            }
+            Some(next) if current == next + 1 => self.next = Some(current),
+            Some(_) => {}
+        }
+    }
+
+    /// Whether to open `round` now, the proven table being in round `current` with that round's
+    /// window open. True once for a round.
+    pub fn take(&mut self, round: u32, current: u32) -> bool {
+        let expected = self.next == Some(round) && round == current;
+        if !expected || round - self.first >= self.openings {
+            return false;
+        }
+        self.next = Some(round + 1);
+        true
+    }
+}
+
+/// What a session was refused, or refused.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Error {
+    /// The anchor's bytes are not an anchor.
+    BadAnchor,
+    /// The key's bytes are not a key.
+    BadKey,
+    /// The message is not shaped as a gateway's message of that kind.
+    BadMessage(&'static str),
+    /// The light client refused it.
+    Light(LightError),
+    /// The session is not at a table, or the table's leaf has not been proven yet.
+    NotSeated,
+    /// The action is not JSON an engine would read.
+    BadAction,
+    /// The chain has no such tier.
+    NoSuchTier,
+}
+
+impl Error {
+    /// The error as a short text for a page.
+    pub fn text(&self) -> String {
+        match self {
+            Error::BadAnchor => "the anchor is not one".into(),
+            Error::BadKey => "the key is not one".into(),
+            Error::BadMessage(what) => format!("the gateway's {what} is not shaped as one"),
+            Error::Light(e) => format!("the light client refused it: {e:?}"),
+            Error::NotSeated => "no proven seat at a table".into(),
+            Error::BadAction => "the action is not well formed".into(),
+            Error::NoSuchTier => "the chain has no such tier".into(),
+        }
+    }
+}
+
+/// A signed transaction, ready to send.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Signed {
+    /// Its bytes.
+    pub bytes: Vec<u8>,
+    /// Its id: the hash of its bytes.
+    pub id: String,
+    /// What it is: `enter`, `act`, `open`, `leave` or `transfer`.
+    pub kind: &'static str,
+    /// An action's sequence number, or an opening's round.
+    pub number: u64,
+}
+
+impl Signed {
+    /// As JSON for the page.
+    pub fn to_json(&self) -> Json {
+        Json::obj([
+            ("tx", Json::from(hex(&self.bytes))),
+            ("id", Json::from(self.id.as_str())),
+            ("kind", Json::from(self.kind)),
+            ("number", Json::Int(self.number as i64)),
+        ])
+    }
+}
+
+/// How a transaction of this account fared in a finalized block.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Verdict {
+    /// The transaction's id, computed from the certified block's own bytes.
+    pub id: String,
+    /// What it is.
+    pub kind: &'static str,
+    /// Whether the chain took it. None when neither the state nor a receipt says.
+    pub ok: Option<bool>,
+    /// The refusal's code, as the gateway's receipt gives it.
+    pub why: String,
+    /// Whether `ok` was decided from proven state. False: it is the gateway's receipt, or
+    /// unknown. The transaction being in the block is proven either way.
+    pub proven: bool,
+}
+
+impl Verdict {
+    fn to_json(&self) -> Json {
+        Json::obj([
+            ("id", Json::from(self.id.as_str())),
+            ("kind", Json::from(self.kind)),
+            ("ok", self.ok.map(Json::Bool).unwrap_or(Json::Null)),
+            ("why", Json::from(self.why.as_str())),
+            ("proven", Json::Bool(self.proven)),
+        ])
+    }
+}
+
+/// The first fields of an account's leaf, as proven.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct AccountHead {
+    /// Whether the account exists.
+    pub exists: bool,
+    /// Its next nonce.
+    pub nonce: u64,
+    /// Its MINE.
+    pub mine: u128,
+    /// Its bound MINE.
+    pub bound: u128,
+}
+
+impl AccountHead {
+    fn to_json(self, height: u64) -> Json {
+        Json::obj([
+            ("height", Json::Int(height as i64)),
+            ("exists", Json::Bool(self.exists)),
+            ("nonce", Json::Int(self.nonce as i64)),
+            ("mine", Json::from(self.mine.to_string())),
+            ("bound", Json::from(self.bound.to_string())),
+        ])
+    }
+}
+
+/// The rake's three parts, from the description the light client checked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Rake {
+    burn: u32,
+    places: u32,
+    stakers: u32,
+}
+
+/// A buy-in this session sent and has not yet seen seated or released.
+#[derive(Clone, Copy, Debug)]
+struct Entering {
+    lobby: Lobby,
+    secret: Hash,
+}
+
+/// The table this session follows.
+#[derive(Clone, Debug)]
+struct Following {
+    id: u64,
+    /// The seat's secret, once a buy-in or a resume gave one.
+    secret: Option<Hash>,
+    gate: Gate,
+    /// The seat this account holds, by the last proven leaf.
+    seat: Option<usize>,
+    /// The last proven leaf, its height, and its running hash of actions.
+    leaf: Option<(u64, Json)>,
+    /// Links this session has sent, by round.
+    opened: BTreeMap<u32, Hash>,
+    /// Whether the settlement has been reported.
+    settled: bool,
+}
+
+/// What a session makes of one finalized block.
+#[derive(Clone, Debug, Default)]
+pub struct Checked {
+    /// The block's height, from its own certified bytes.
+    pub height: u64,
+    /// Its time.
+    pub timestamp: u64,
+    /// This account's transactions in it, with how each fared.
+    pub mine: Vec<Verdict>,
+    /// The account as proven under this block's root, if the message proved it.
+    pub account: Option<AccountHead>,
+    /// The followed table as proven under this block's root. `Some(None)`: proven absent.
+    pub table: Option<Option<Json>>,
+    /// The seat this account holds at it.
+    pub seat: Option<usize>,
+    /// The gateway's view for the seat, passed on only if it agrees with the proven leaf.
+    pub view: Option<Json>,
+    /// Why the gateway's view was not passed on.
+    pub view_refused: Option<String>,
+    /// The table layer's events as the gateway told them. Not proven: they drive what is shown
+    /// between proven states, never what is believed about money or rounds.
+    pub events: Vec<Json>,
+    /// The heat's end, when the table is proven gone.
+    pub settled: Option<Json>,
+    /// Transactions the session wants sent now: the opening of the round the leaf proves open.
+    pub submit: Vec<Signed>,
+    /// What in the message did not hold: a proof that failed, receipts that do not match the
+    /// block. Empty when all of it did.
+    pub faults: Vec<String>,
+}
+
+impl Checked {
+    /// As JSON for the page.
+    pub fn to_json(&self) -> Json {
+        Json::obj([
+            ("height", Json::Int(self.height as i64)),
+            ("timestamp", Json::Int(self.timestamp as i64)),
+            (
+                "mine",
+                Json::Arr(self.mine.iter().map(Verdict::to_json).collect()),
+            ),
+            (
+                "account",
+                self.account
+                    .map(|a| a.to_json(self.height))
+                    .unwrap_or(Json::Null),
+            ),
+            (
+                "table",
+                match &self.table {
+                    None => Json::Null,
+                    Some(None) => Json::obj([("present", Json::Bool(false))]),
+                    Some(Some(leaf)) => Json::obj([
+                        ("present", Json::Bool(true)),
+                        (
+                            "summary",
+                            leaf.get("summary").cloned().unwrap_or(Json::Null),
+                        ),
+                        (
+                            "scores",
+                            leaf_scores(leaf)
+                                .map(|s| Json::arr(s.iter().copied()))
+                                .unwrap_or(Json::Null),
+                        ),
+                    ]),
+                },
+            ),
+            ("seat", self.seat.map(Json::from).unwrap_or(Json::Null)),
+            ("view", self.view.clone().unwrap_or(Json::Null)),
+            (
+                "viewRefused",
+                self.view_refused
+                    .as_deref()
+                    .map(Json::from)
+                    .unwrap_or(Json::Null),
+            ),
+            ("events", Json::Arr(self.events.clone())),
+            ("settled", self.settled.clone().unwrap_or(Json::Null)),
+            (
+                "submit",
+                Json::Arr(self.submit.iter().map(Signed::to_json).collect()),
+            ),
+            (
+                "faults",
+                Json::Arr(self.faults.iter().map(|f| Json::from(f.as_str())).collect()),
+            ),
+        ])
+    }
+}
+
+/// What became of a block message.
+#[derive(Clone, Debug)]
+pub enum Taken {
+    /// The block came with no certificate: it is kept until a descendant's arrives.
+    Held,
+    /// These blocks are final, oldest first.
+    Final(Vec<Checked>),
+}
+
+/// One account's session.
+pub struct Session {
+    key: ed25519::PrivateKey,
+    address: Key,
+    light: Light,
+    rake: Option<Rake>,
+    tiers: Vec<u128>,
+    entering: Option<Entering>,
+    table: Option<Following>,
+    /// The account as last proven, with the height.
+    account: Option<(u64, AccountHead)>,
+    held: BTreeMap<String, (Block, Json)>,
+    seq: u64,
+    /// Proofs of a leaf that held.
+    pub proofs: u64,
+    /// Proofs that did not hold, and blocks or certificates that did not verify.
+    pub bad: u64,
+}
+
+fn text<'a>(json: &'a Json, key: &str) -> &'a str {
+    json.get(key).and_then(Json::as_str).unwrap_or("")
+}
+
+fn int(json: &Json, key: &str) -> i64 {
+    json.get(key).and_then(Json::as_int).unwrap_or(0)
+}
+
+fn ints(json: Option<&Json>) -> Option<Vec<i64>> {
+    json?.as_arr()?.iter().map(Json::as_int).collect()
+}
+
+/// The engine's scores, from a table's proven leaf, for a game whose state names them.
+fn leaf_scores(leaf: &Json) -> Option<Vec<i64>> {
+    ints(leaf.get("heat")?.get("state")?.get("scores"))
+}
+
+fn leaf_seats(leaf: &Json) -> Vec<Key> {
+    leaf.get("summary")
+        .and_then(|s| s.get("seats"))
+        .and_then(Json::as_arr)
+        .unwrap_or(&[])
+        .iter()
+        .filter_map(|k| k.as_str().and_then(parse_hex)?.try_into().ok())
+        .collect()
+}
+
+fn leaf_root(leaf: &Json) -> Option<Hash> {
+    parse_hex(text(leaf, "actionsRoot"))?.try_into().ok()
+}
+
+/// Whether the gateway's view for `seat` agrees with the table's proven leaf, in everything the
+/// leaf holds. The view is the engine's projection of the heat's state for one seat; the leaf
+/// commits to the whole state. For roulette every part of the view that changes during a heat is
+/// in the leaf, so a view that passes shows the proven hands, felt, pockets and result.
+pub fn check_view(leaf: &Json, view: &Json, seat: Option<usize>) -> Result<(), String> {
+    let summary = leaf.get("summary").ok_or("the leaf has no summary")?;
+    let seats = leaf_seats(leaf);
+    if text(view, "heat") != text(summary, "table") {
+        return Err("the view is of another table".into());
+    }
+    let me = view.get("me").and_then(Json::as_int).map(|s| s as usize);
+    if me != seat {
+        return Err("the view is for another seat".into());
+    }
+    let shown = view.get("seats").and_then(Json::as_arr).unwrap_or(&[]);
+    if shown.len() != seats.len() {
+        return Err("the view seats another number".into());
+    }
+    let state = leaf.get("heat").and_then(|h| h.get("state"));
+    let scores = leaf_scores(leaf);
+    for (index, s) in shown.iter().enumerate() {
+        if text(s, "name") != hex(&seats[index][..6]) {
+            return Err(format!("seat {index} is shown as someone else"));
+        }
+        if let Some(scores) = &scores {
+            if s.get("score").and_then(Json::as_int) != scores.get(index).copied() {
+                return Err(format!("seat {index} is shown another score"));
+            }
+        }
+    }
+    let phase_round = view
+        .get("phase")
+        .and_then(|p| p.get("round"))
+        .and_then(Json::as_int);
+    if text(view, "game") == "roulette" {
+        let (Some(state), Some(table)) = (state, view.get("table")) else {
+            return Err("the view or the leaf holds no table".into());
+        };
+        let over = text(state, "stage") == "done";
+        if !over && phase_round != state.get("round").and_then(Json::as_int) {
+            return Err("the view is of another round".into());
+        }
+        for field in ["round", "stage", "hands", "felt"] {
+            if table.get(field) != state.get(field) {
+                return Err(format!("the view's {field} is not the proven one"));
+            }
+        }
+        // While the wheel turns the engine shows neither the pocket nor the result.
+        let turning = text(state, "stage") == "spin";
+        let pockets = state.get("pockets").and_then(Json::as_arr).unwrap_or(&[]);
+        let visible = if turning {
+            &pockets[..pockets.len().saturating_sub(1)]
+        } else {
+            pockets
+        };
+        if table.get("pockets").and_then(Json::as_arr) != Some(visible) {
+            return Err("the view's pockets are not the proven ones".into());
+        }
+        let last = if turning {
+            &Json::Null
+        } else {
+            state.get("spin").unwrap_or(&Json::Null)
+        };
+        if table.get("last").unwrap_or(&Json::Null) != last {
+            return Err("the view's result is not the proven one".into());
+        }
+    }
+    Ok(())
+}
+
+impl Session {
+    /// A session for the account whose key is `key`, on the chain `anchor` names.
+    pub fn new(anchor: &[u8], key: &[u8]) -> Result<Session, Error> {
+        let anchor = Anchor::decode(anchor).ok_or(Error::BadAnchor)?;
+        let key = (key.len() == 32)
+            .then(|| dec::<ed25519::PrivateKey>(key))
+            .flatten()
+            .ok_or(Error::BadKey)?;
+        Ok(Session {
+            address: key_of(&key.public_key()),
+            key,
+            light: Light::from_anchor(&anchor),
+            rake: None,
+            tiers: Vec::new(),
+            entering: None,
+            table: None,
+            account: None,
+            held: BTreeMap::new(),
+            seq: 0,
+            proofs: 0,
+            bad: 0,
+        })
+    }
+
+    /// The account: the key's public half.
+    pub fn address(&self) -> Key {
+        self.address
+    }
+
+    /// The light client.
+    pub fn light(&self) -> &Light {
+        &self.light
+    }
+
+    /// The account as last proven, with the height it was proven at.
+    pub fn account(&self) -> Option<(u64, AccountHead)> {
+        self.account
+    }
+
+    /// The table the session follows.
+    pub fn table(&self) -> Option<u64> {
+        self.table.as_ref().map(|t| t.id)
+    }
+
+    /// The leaves a subscription should have proven with every block: the account's, and the
+    /// hold of a buy-in that is waiting for a seat.
+    pub fn watch(&self) -> Vec<Vec<u8>> {
+        let mut keys = vec![account_key(&self.address)];
+        if let Some(e) = &self.entering {
+            keys.push(hold_key(&e.lobby, &self.address));
+        }
+        keys
+    }
+
+    /// Check a gateway's description of the chain against the anchor, and keep the figures a
+    /// settlement is worked out with. Returns the rules.
+    pub fn describe<'a>(&mut self, description: &'a Json) -> Result<&'a Json, Error> {
+        let rules = self.light.description(description).map_err(Error::Light)?;
+        let params = rules
+            .get("params")
+            .ok_or(Error::BadMessage("description"))?;
+        let bps = |json: &Json, key: &str| json.get(key).and_then(Json::as_int).map(|b| b as u32);
+        let frozen = params
+            .get("frozen")
+            .ok_or(Error::BadMessage("description"))?;
+        self.rake = Some(Rake {
+            burn: bps(frozen, "rakeBurnBps").ok_or(Error::BadMessage("description"))?,
+            places: bps(params, "rakePlacesBps").ok_or(Error::BadMessage("description"))?,
+            stakers: bps(params, "rakeStakersBps").ok_or(Error::BadMessage("description"))?,
+        });
+        self.tiers = params
+            .get("tiers")
+            .and_then(Json::as_arr)
+            .unwrap_or(&[])
+            .iter()
+            .filter_map(|t| t.as_str()?.parse().ok())
+            .collect();
+        Ok(rules)
+    }
+
+    /// The buy-in of a tier, once the description has been checked.
+    pub fn buy_in(&self, tier: u8) -> Option<u128> {
+        self.tiers.get(tier as usize).copied()
+    }
+
+    /// Take a handoff. Returns the term the client now holds the key of.
+    pub fn handoff(&mut self, bytes: &[u8]) -> Result<u64, Error> {
+        self.light.handoff(bytes).map_err(Error::Light)
+    }
+
+    fn sign(&self, nonce: u64, call: Call, kind: &'static str, number: u64) -> Signed {
+        let tx = Tx::sign(&self.light.chain_id(), &self.key, nonce, call);
+        Signed {
+            bytes: tx.encode(),
+            id: hex(tx.id().as_ref()),
+            kind,
+            number,
+        }
+    }
+
+    /// The secret of the heat this account buys into with nonce `heat`.
+    fn secret(&self, heat: u64) -> Hash {
+        let mut input = self
+            .key
+            .sign(SECRET_NAMESPACE, &heat.to_be_bytes())
+            .as_ref()
+            .to_vec();
+        input.extend_from_slice(&self.address);
+        keccak256(&input)
+    }
+
+    /// A buy-in at a tier's public lobby, with the account's nonce `nonce`. The seat's secret is
+    /// made from the key and that nonce, so the device can make it again after a reload. The
+    /// buy-in pins the hash of the rules the anchor names.
+    pub fn enter(&mut self, tier: u8, nonce: u64) -> Signed {
+        let secret = self.secret(nonce);
+        let lobby = Lobby { tier, room: 0 };
+        self.entering = Some(Entering { lobby, secret });
+        self.table = None;
+        self.seq = 0;
+        let commit = Commit {
+            rounds: chain_root(&secret),
+            cards: chain_root(&keccak256(&secret)),
+        };
+        let call = Call::Enter {
+            lobby,
+            commit,
+            pinned: self.light.rules_hash(),
+        };
+        self.sign(nonce, call, "enter", nonce)
+    }
+
+    /// Take up a heat this account bought into with nonce `heat` before the page was loaded.
+    pub fn resume(&mut self, tier: u8, heat: u64) {
+        self.entering = Some(Entering {
+            lobby: Lobby { tier, room: 0 },
+            secret: self.secret(heat),
+        });
+    }
+
+    /// Leave a lobby before being seated.
+    pub fn leave(&mut self, tier: u8, nonce: u64) -> Signed {
+        let lobby = Lobby { tier, room: 0 };
+        self.sign(nonce, Call::Kernel(TxBody::Leave { lobby }), "leave", nonce)
+    }
+
+    /// Move MINE to another account.
+    pub fn transfer(&mut self, to: Key, amount: u128, nonce: u64) -> Signed {
+        let body = TxBody::Transfer {
+            to: AccountId(to),
+            asset: Asset::Mine,
+            amount,
+            tag: 0,
+        };
+        self.sign(nonce, Call::Kernel(body), "transfer", nonce)
+    }
+
+    /// Follow table `id`: the session then expects every block message to prove that table's
+    /// leaf. The number may come from a gateway's word; the seat is taken only from the leaf.
+    pub fn follow(&mut self, id: u64) {
+        if self.table.as_ref().is_some_and(|t| t.id == id) {
+            return;
+        }
+        self.table = Some(Following {
+            id,
+            secret: self.entering.map(|e| e.secret),
+            gate: Gate::default(),
+            seat: None,
+            leaf: None,
+            opened: BTreeMap::new(),
+            settled: false,
+        });
+    }
+
+    /// An action at the table, as the game's JSON. Refused unless a proven leaf seats this
+    /// account at the followed table.
+    pub fn act(&mut self, action: &str) -> Result<Signed, Error> {
+        let table = self.table.as_ref().ok_or(Error::NotSeated)?;
+        table.seat.ok_or(Error::NotSeated)?;
+        let parsed = Json::parse(action)
+            .ok()
+            .and_then(|j| mine_core::Action::from_json(&j).ok())
+            .ok_or(Error::BadAction)?;
+        self.seq += 1;
+        let call = Call::Play(PlayCall::Act {
+            table: table.id,
+            seq: self.seq,
+            action: parsed.to_json().canonical(),
+        });
+        Ok(self.sign(0, call, "act", self.seq))
+    }
+
+    /// Take a block message as a gateway streamed it.
+    pub fn block(&mut self, message: &Json) -> Result<Taken, Error> {
+        if let Some(handoff) = message
+            .get("handoff")
+            .and_then(Json::as_str)
+            .and_then(parse_hex)
+        {
+            // A handoff that does not follow is not an error of the block: the block's own
+            // certificate decides whether the client holds the key for it.
+            let _ = self.light.handoff(&handoff);
+        }
+        let bytes = message
+            .get("block")
+            .and_then(Json::as_str)
+            .and_then(parse_hex)
+            .ok_or(Error::BadMessage("block"))?;
+        let certificate = message
+            .get("certificate")
+            .and_then(Json::as_str)
+            .and_then(parse_hex);
+        let block = Block::decode(&bytes).ok_or(Error::BadMessage("block"))?;
+        let digest = hex(block.digest().as_ref());
+        let seen = match self.light.block(&bytes, certificate.as_deref()) {
+            Ok(seen) => seen,
+            Err(e) => {
+                self.bad += 1;
+                return Err(Error::Light(e));
+            }
+        };
+        if self.held.len() >= MAX_HELD {
+            self.held.pop_first();
+        }
+        self.held.insert(digest.clone(), (block, message.clone()));
+        let Seen::Final(heights) = seen else {
+            return Ok(Taken::Held);
+        };
+        // The certified block and every held ancestor the light client made final with it,
+        // found by walking the parents: the same walk the light client made.
+        let mut chain = Vec::new();
+        let mut at = digest;
+        while let Some((block, message)) = self.held.remove(&at) {
+            if !heights.contains(&block.height) {
+                break;
+            }
+            at = hex(block.parent.as_ref());
+            chain.push((block, message));
+        }
+        let newest = chain.first().map_or(0, |(b, _)| b.height);
+        self.held.retain(|_, (b, _)| b.height > newest);
+        chain.reverse();
+        Ok(Taken::Final(
+            chain
+                .into_iter()
+                .map(|(block, message)| self.check(&block, &message))
+                .collect(),
+        ))
+    }
+
+    /// A leaf the message says it proves under this block's root, by the key the session
+    /// computed. `None`: the message does not carry it. `Some(Err)`: what it carries is not a
+    /// proof of it.
+    fn watched(
+        &mut self,
+        height: u64,
+        key: &[u8],
+        message: &Json,
+    ) -> Option<Result<Option<Vec<u8>>, ()>> {
+        let entry = message
+            .get("watched")
+            .and_then(Json::as_arr)?
+            .iter()
+            .find(|w| parse_hex(text(w, "key")).as_deref() == Some(key))?;
+        let leaf = entry.get("leaf").and_then(Json::as_str).and_then(parse_hex);
+        let proven = parse_hex(text(entry, "proof")).ok_or(()).and_then(|proof| {
+            self.light
+                .read(height, key, leaf.as_deref(), &proof)
+                .map_err(|_| ())
+        });
+        match proven {
+            Ok(()) => {
+                self.proofs += 1;
+                Some(Ok(leaf))
+            }
+            Err(()) => {
+                self.bad += 1;
+                Some(Err(()))
+            }
+        }
+    }
+
+    /// Everything the session makes of one final block. The height is the block's own.
+    fn check(&mut self, block: &Block, message: &Json) -> Checked {
+        let height = block.height;
+        let mut out = Checked {
+            height,
+            timestamp: block.timestamp,
+            events: message
+                .get("events")
+                .and_then(Json::as_arr)
+                .map(<[Json]>::to_vec)
+                .unwrap_or_default(),
+            ..Checked::default()
+        };
+
+        // The gateway's receipts, used only if there is one for each transaction of the block
+        // and each names the transaction at its place.
+        let said = message.get("txs").and_then(Json::as_arr).unwrap_or(&[]);
+        let ids: Vec<String> = block.txs.iter().map(|tx| hex(tx.id().as_ref())).collect();
+        let receipts: Option<Vec<(bool, String)>> = (said.len() == ids.len())
+            .then(|| {
+                said.iter()
+                    .zip(&ids)
+                    .map(|(r, id)| {
+                        let (got, ok, why) = receipt(r)?;
+                        (got == id).then(|| (ok, why.to_string()))
+                    })
+                    .collect()
+            })
+            .flatten();
+        if receipts.is_none() && !ids.is_empty() {
+            out.faults
+                .push("the receipts are not the block's transactions".into());
+        }
+
+        // The account, proven.
+        let before = self.account;
+        match self.watched(height, &account_key(&self.address), message) {
+            Some(Ok(leaf)) => {
+                let head = match leaf.as_deref().map(kcodec::read_account_head) {
+                    None => Some(AccountHead::default()),
+                    Some(Some((nonce, mine, bound, ..))) => Some(AccountHead {
+                        exists: true,
+                        nonce,
+                        mine,
+                        bound,
+                    }),
+                    Some(None) => None,
+                };
+                match head {
+                    Some(head) => {
+                        out.account = Some(head);
+                        self.account = Some((height, head));
+                    }
+                    None => out.faults.push("the account's leaf does not read".into()),
+                }
+            }
+            Some(Err(())) => out.faults.push("the account's proof does not hold".into()),
+            None => {}
+        }
+
+        // The hold of a buy-in that waits for a seat, proven.
+        let hold = self.entering.and_then(|e| {
+            match self.watched(height, &hold_key(&e.lobby, &self.address), message) {
+                Some(Ok(leaf)) => Some(leaf.is_some()),
+                Some(Err(())) => {
+                    out.faults.push("the hold's proof does not hold".into());
+                    None
+                }
+                None => None,
+            }
+        });
+
+        // The table, proven. The key is computed from the table's number and the height is the
+        // block's own (`proven_leaf`).
+        let previous = self.table.as_ref().and_then(|t| t.leaf.clone());
+        if let Some(id) = self.table.as_ref().map(|t| t.id) {
+            match proven_leaf(&self.light, height, id, message) {
+                Ok(Some(leaf)) => {
+                    self.proofs += 1;
+                    out.table = Some(leaf);
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    self.bad += 1;
+                    out.faults.push("the table's proof does not hold".into());
+                }
+            }
+        }
+        if let (Some(Some(leaf)), Some(table)) = (&out.table, self.table.as_mut()) {
+            let seats = leaf_seats(leaf);
+            table.seat = seats.iter().position(|k| *k == self.address);
+            out.seat = table.seat;
+            if let Some(seat) = table.seat {
+                // The seat is taken: the buy-in is no longer waiting.
+                self.entering = None;
+                let last_seq = leaf
+                    .get("seatState")
+                    .and_then(Json::as_arr)
+                    .and_then(|s| s.get(seat))
+                    .and_then(|s| text(s, "lastSeq").parse::<u64>().ok())
+                    .unwrap_or(0);
+                self.seq = self.seq.max(last_seq);
+            }
+        }
+
+        // This account's transactions in the block, each with how it fared.
+        let acts_proven = self.acts_proven(block, &receipts, previous.as_ref(), &out, height);
+        for (index, tx) in block.txs.iter().enumerate() {
+            if tx.signer != self.address {
+                continue;
+            }
+            let said = receipts.as_ref().map(|r| r[index].clone());
+            let (kind, ok, proven) = match &tx.call {
+                Call::Enter { .. } => match hold {
+                    Some(held) => ("enter", Some(held), true),
+                    None => ("enter", said.as_ref().map(|s| s.0), false),
+                },
+                Call::Kernel(TxBody::Leave { .. }) => match hold {
+                    Some(held) => ("leave", Some(!held), true),
+                    None => ("leave", said.as_ref().map(|s| s.0), false),
+                },
+                Call::Play(PlayCall::Open { round, link, .. }) => {
+                    let opened = out
+                        .table
+                        .as_ref()
+                        .and_then(|t| t.as_ref())
+                        .zip(out.seat)
+                        .and_then(|(leaf, seat)| {
+                            leaf.get("openedNow")?.as_arr()?.get(seat)?.as_str()
+                        })
+                        .is_some_and(|l| l == hex(link));
+                    let ours = self
+                        .table
+                        .as_ref()
+                        .is_some_and(|t| t.opened.get(round) == Some(link));
+                    if opened && ours {
+                        ("open", Some(true), true)
+                    } else {
+                        ("open", said.as_ref().map(|s| s.0), false)
+                    }
+                }
+                Call::Play(PlayCall::Act { .. }) => {
+                    ("act", said.as_ref().map(|s| s.0), acts_proven)
+                }
+                _ => ("transfer", said.as_ref().map(|s| s.0), false),
+            };
+            out.mine.push(Verdict {
+                id: ids[index].clone(),
+                kind,
+                ok,
+                why: match (ok, said) {
+                    (Some(false), Some((false, why))) => why,
+                    _ => String::new(),
+                },
+                proven,
+            });
+        }
+
+        // What the proven leaf lets the seat do and see.
+        match out.table.clone() {
+            Some(Some(leaf)) => self.seated(&leaf, message, &mut out),
+            Some(None) => self.gone(before, &mut out),
+            None => {}
+        }
+        if out
+            .mine
+            .iter()
+            .any(|v| v.kind == "leave" && v.ok == Some(true))
+        {
+            self.entering = None;
+        }
+        out
+    }
+
+    /// Whether the gateway's receipts for this block's actions at the followed table are the
+    /// chain's. The leaf keeps a running hash of every action the table took, in order: folding
+    /// the actions the receipts call taken onto the last proven leaf's hash must give this
+    /// leaf's. If it does, each of those receipts is proven; if not, none is.
+    fn acts_proven(
+        &self,
+        block: &Block,
+        receipts: &Option<Vec<(bool, String)>>,
+        previous: Option<&(u64, Json)>,
+        out: &Checked,
+        height: u64,
+    ) -> bool {
+        let (Some(table), Some(receipts)) = (self.table.as_ref(), receipts) else {
+            return false;
+        };
+        let (Some((before, old)), Some(Some(new))) = (previous, &out.table) else {
+            return false;
+        };
+        if before + 1 != height {
+            return false;
+        }
+        let (Some(mut root), Some(want)) = (leaf_root(old), leaf_root(new)) else {
+            return false;
+        };
+        let seats = leaf_seats(new);
+        for (tx, (ok, _)) in block.txs.iter().zip(receipts) {
+            let Call::Play(PlayCall::Act {
+                table: at, action, ..
+            }) = &tx.call
+            else {
+                continue;
+            };
+            if *at != table.id || !ok {
+                continue;
+            }
+            let Some(seat) = seats.iter().position(|k| *k == tx.signer) else {
+                return false;
+            };
+            let Some(parsed) = Json::parse(action)
+                .ok()
+                .and_then(|j| mine_core::Action::from_json(&j).ok())
+            else {
+                return false;
+            };
+            let mut data = root.to_vec();
+            data.extend_from_slice(&(seat as u32).to_be_bytes());
+            data.extend_from_slice(parsed.to_json().canonical().as_bytes());
+            root = keccak256(&data);
+        }
+        root == want
+    }
+
+    /// The table's leaf is proven present: open the round it proves open, and pass on the
+    /// gateway's view if it agrees with the leaf.
+    fn seated(&mut self, leaf: &Json, message: &Json, out: &mut Checked) {
+        let Some(table) = self.table.as_mut() else {
+            return;
+        };
+        table.leaf = Some((out.height, leaf.clone()));
+        let summary = leaf.get("summary").unwrap_or(&Json::Null);
+        let current = int(summary, "round") as u32;
+        if let Some(game) = mine_table::games::game(GameId(int(summary, "game") as u32)) {
+            table.gate.limit(game.openings);
+        }
+        table.gate.observe(current);
+        let stage = summary.get("stage").unwrap_or(&Json::Null);
+        let mut open = None;
+        if let (Some(_), Some(secret), "opening") = (table.seat, table.secret, text(stage, "t")) {
+            let round = int(stage, "round") as u32;
+            if table.gate.take(round, current) {
+                if let Some(link) = link_at(&secret, round) {
+                    table.opened.insert(round, link);
+                    open = Some((table.id, round, link));
+                }
+            }
+        }
+        let seat = table.seat;
+        if let Some((table, round, link)) = open {
+            let call = Call::Play(PlayCall::Open { table, round, link });
+            out.submit
+                .push(self.sign(0, call, "open", u64::from(round)));
+        }
+        if let Some(view) = message.get("table").and_then(|t| t.get("view")) {
+            if !view.is_null() {
+                match check_view(leaf, view, seat) {
+                    Ok(()) => out.view = Some(view.clone()),
+                    Err(why) => {
+                        out.faults.push(format!("the view was not shown: {why}"));
+                        out.view_refused = Some(why);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The table's leaf is proven absent. If the session held a leaf of it, the heat is over:
+    /// work out what each seat is owed from that leaf, by the table layer's own arithmetic, and
+    /// set it beside what the account's proven balance changed by in this block.
+    fn gone(&mut self, before: Option<(u64, AccountHead)>, out: &mut Checked) {
+        let rake = self.rake;
+        let Some(table) = self.table.as_mut() else {
+            return;
+        };
+        let Some((at, leaf)) = table.leaf.clone() else {
+            return;
+        };
+        if table.settled {
+            return;
+        }
+        table.settled = true;
+        // What the block did to the account: proven only if the account was proven in the
+        // block before and in this one.
+        let change = match (before, out.account) {
+            (Some((h, old)), Some(new)) if h + 1 == out.height => {
+                let was = old.mine + old.bound;
+                let is = new.mine + new.bound;
+                Some(if is >= was {
+                    (is - was).to_string()
+                } else {
+                    format!("-{}", was - is)
+                })
+            }
+            _ => None,
+        };
+        let owed = (at + 1 == out.height)
+            .then(|| settlement(&leaf, rake))
+            .flatten();
+        let seat = table.seat;
+        let mut pairs = vec![
+            ("table", Json::from(table.id.to_string())),
+            ("seat", seat.map(Json::from).unwrap_or(Json::Null)),
+            ("change", change.map(Json::from).unwrap_or(Json::Null)),
+        ];
+        if let Some((scores, penalties, split)) = owed {
+            let adjusted: Vec<i64> = scores.iter().zip(&penalties).map(|(s, p)| s - p).collect();
+            let places = rank(&adjusted).places;
+            pairs.push(("scores", Json::arr(scores.iter().copied())));
+            pairs.push(("penalties", Json::arr(penalties.iter().copied())));
+            pairs.push((
+                "places",
+                Json::Arr(
+                    places
+                        .iter()
+                        .map(|g| Json::arr(g.iter().copied()))
+                        .collect(),
+                ),
+            ));
+            pairs.push((
+                "split",
+                Json::Arr(split.iter().map(|a| Json::from(a.to_string())).collect()),
+            ));
+            pairs.push((
+                "owed",
+                seat.and_then(|s| split.get(s))
+                    .map(|a| Json::from(a.to_string()))
+                    .unwrap_or(Json::Null),
+            ));
+        }
+        out.settled = Some(Json::obj(pairs));
+    }
+}
+
+/// What a table's last proven leaf says each seat is owed when the heat settles: the engine's
+/// scores, what missed openings took (the leaf's count, and the round in play if it was missed),
+/// and the pool less the rake divided by place. This is `Tables::handle` for a heat that is
+/// over, on the leaf alone.
+fn settlement(leaf: &Json, rake: Option<Rake>) -> Option<(Vec<i64>, Vec<i64>, Vec<u128>)> {
+    let rake = rake?;
+    let summary = leaf.get("summary")?;
+    let scores = leaf_scores(leaf)?;
+    let mut penalties = ints(summary.get("penalties"))?;
+    let base = ints(leaf.get("base"))?;
+    let missed: Vec<bool> = leaf
+        .get("missedNow")?
+        .as_arr()?
+        .iter()
+        .map(Json::as_bool)
+        .collect::<Option<_>>()?;
+    let n = scores.len();
+    if penalties.len() != n || base.len() != n || missed.len() != n {
+        return None;
+    }
+    let worst = mine_table::games::game(GameId(int(summary, "game") as u32))?.worst_round;
+    for seat in 0..n {
+        let gain = scores[seat] - base[seat];
+        if missed[seat] && gain > worst {
+            penalties[seat] += gain - worst;
+        }
+    }
+    let adjusted: Vec<i64> = scores.iter().zip(&penalties).map(|(s, p)| s - p).collect();
+    let pool: u128 = text(summary, "pool").parse().ok()?;
+    let taken = rake_of(pool, rake.burn, rake.places, rake.stakers);
+    let net = pool - (taken.burned + taken.places + taken.stakers);
+    let split = payouts(&rank(&adjusted).places, &default_payout(n), net);
+    Some((scores, penalties, split))
+}

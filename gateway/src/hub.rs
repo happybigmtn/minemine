@@ -77,7 +77,14 @@ pub struct Subscription {
     pub full: bool,
     /// Whether it wants the table's leaf with its proof under each block's root.
     pub proofs: bool,
+    /// Other leaves it wants with their proofs under each block's root, by key: at most
+    /// [`MAX_WATCH`]. A phone names its own account's leaf here, so that its balance and nonce
+    /// are proven at every block and never taken on the gateway's word.
+    pub watch: Vec<Vec<u8>>,
 }
+
+/// The most leaves one subscription may watch.
+pub const MAX_WATCH: usize = 4;
 
 /// What the gateway has counted, for the measurements.
 #[derive(Default)]
@@ -232,6 +239,14 @@ impl Hub {
         });
     }
 
+    /// Every block finalized from now on, for a front end of the gateway other than its own TCP
+    /// lines (`ws`): what it does with each is [`block_message`].
+    pub fn subscribe(&self) -> mpsc::Receiver<Arc<Published>> {
+        let (sender, receiver) = mpsc::channel();
+        self.subscribers.lock().unwrap().push(sender);
+        receiver
+    }
+
     fn chain(&self) -> Arc<Chain> {
         self.latest
             .lock()
@@ -322,6 +337,15 @@ impl Hub {
                         .get("proofs")
                         .and_then(Json::as_bool)
                         .unwrap_or(false),
+                    watch: request
+                        .get("watch")
+                        .and_then(Json::as_arr)
+                        .unwrap_or(&[])
+                        .iter()
+                        .filter_map(|k| k.as_str().and_then(parse_hex))
+                        .filter(|k| k.len() <= 64)
+                        .take(MAX_WATCH)
+                        .collect(),
                 };
                 None
             }
@@ -482,7 +506,7 @@ fn send_line(out: &Mutex<TcpStream>, mut line: String) -> bool {
 }
 
 /// The message a subscriber is sent for a finalized block.
-fn block_message(p: &Published, sub: &Subscription) -> Json {
+pub fn block_message(p: &Published, sub: &Subscription) -> Json {
     let bytes = p.block.encode();
     let txs = p.outcome.receipts.iter().map(|r| {
         Json::arr([
@@ -554,6 +578,20 @@ fn block_message(p: &Published, sub: &Subscription) -> Json {
             ));
             pairs.push(("proof", Json::from(hex(&proof.encode()))));
         }
+    }
+    if !sub.watch.is_empty() {
+        let watched = sub.watch.iter().map(|key| {
+            let (leaf, proof) = p.chain.prove(key);
+            Json::obj([
+                ("key", Json::from(hex(key))),
+                (
+                    "leaf",
+                    leaf.map(|l| Json::from(hex(&l))).unwrap_or(Json::Null),
+                ),
+                ("proof", Json::from(hex(&proof.encode()))),
+            ])
+        });
+        pairs.push(("watched", Json::Arr(watched.collect())));
     }
     Json::obj(pairs)
 }

@@ -1,0 +1,97 @@
+//! [`Page`] exported to JavaScript. Nothing is decided here.
+use crate::page::Page;
+use wasm_bindgen::prelude::*;
+
+/// One account's session with a chain.
+#[wasm_bindgen]
+pub struct WebSession(Page);
+
+fn js(result: Result<String, String>) -> Result<String, JsError> {
+    result.map_err(|e| JsError::new(&e))
+}
+
+#[wasm_bindgen]
+impl WebSession {
+    /// A session from the anchor and the account's 32-byte key, both hex.
+    #[wasm_bindgen(constructor)]
+    pub fn new(anchor: &str, secret_key: &str) -> Result<WebSession, JsError> {
+        Page::new(anchor, secret_key)
+            .map(WebSession)
+            .map_err(|e| JsError::new(&e))
+    }
+
+    /// The account's address.
+    pub fn address(&self) -> String {
+        self.0.address()
+    }
+
+    /// The chain's id.
+    #[wasm_bindgen(js_name = chainId)]
+    pub fn chain_id(&self) -> String {
+        self.0.chain_id()
+    }
+
+    /// The leaves a subscription should watch.
+    pub fn watch(&self) -> String {
+        self.0.watch()
+    }
+
+    /// Check a gateway's description; the rules it proves.
+    pub fn describe(&mut self, description: &str) -> Result<String, JsError> {
+        js(self.0.describe(description))
+    }
+
+    /// Take a `handoffs` answer; the term now held.
+    pub fn handoffs(&mut self, reply: &str) -> Result<f64, JsError> {
+        self.0
+            .handoffs(reply)
+            .map(|t| t as f64)
+            .map_err(|e| JsError::new(&e))
+    }
+
+    /// A tier's buy-in, or nothing before the description is checked.
+    #[wasm_bindgen(js_name = buyIn)]
+    pub fn buy_in(&self, tier: u8) -> Option<String> {
+        self.0.buy_in(tier)
+    }
+
+    /// A signed buy-in.
+    pub fn enter(&mut self, tier: u8, nonce: f64) -> String {
+        self.0.enter(tier, nonce as u64)
+    }
+
+    /// Take up a heat bought into before the page loaded.
+    pub fn resume(&mut self, tier: u8, heat: f64) {
+        self.0.resume(tier, heat as u64)
+    }
+
+    /// A signed leaving of a lobby.
+    pub fn leave(&mut self, tier: u8, nonce: f64) -> String {
+        self.0.leave(tier, nonce as u64)
+    }
+
+    /// A signed transfer of MINE.
+    pub fn transfer(&mut self, to: &str, amount: &str, nonce: f64) -> Result<String, JsError> {
+        js(self.0.transfer(to, amount, nonce as u64))
+    }
+
+    /// Follow a table.
+    pub fn follow(&mut self, table: &str) -> Result<(), JsError> {
+        self.0.follow(table).map_err(|e| JsError::new(&e))
+    }
+
+    /// A signed action at the followed table.
+    pub fn act(&mut self, action: &str) -> Result<String, JsError> {
+        js(self.0.act(action))
+    }
+
+    /// Take a block message.
+    pub fn block(&mut self, message: &str) -> String {
+        self.0.block(message)
+    }
+
+    /// What the session has checked so far.
+    pub fn stats(&self) -> String {
+        self.0.stats()
+    }
+}

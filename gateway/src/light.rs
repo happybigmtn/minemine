@@ -50,6 +50,75 @@ pub enum LightError {
     OtherRules,
 }
 
+/// Everything a light client trusts, in a few hundred bytes: the chain's id, the two hashes of
+/// its rules, and the first term's key and set. A genesis gives exactly these
+/// ([`Light::anchor_of`]); a phone is built with the anchor and never sees the genesis.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Anchor {
+    /// The chain's id.
+    pub chain_id: Hash,
+    /// The hash of the rules, which a buy-in pins.
+    pub rules_hash: Hash,
+    /// The hash of the frozen rules.
+    pub frozen_hash: Hash,
+    /// The first term's group public key, encoded.
+    pub key: Vec<u8>,
+    /// The first term's validators, ascending.
+    pub set: Vec<Key>,
+}
+
+/// The first byte of an anchor's bytes: its format.
+const ANCHOR_V1: u8 = 1;
+
+impl Anchor {
+    /// The anchor's bytes: a version, the three hashes, the key with its length, the set with
+    /// its count.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = vec![ANCHOR_V1];
+        out.extend_from_slice(&self.chain_id);
+        out.extend_from_slice(&self.rules_hash);
+        out.extend_from_slice(&self.frozen_hash);
+        out.extend_from_slice(&(self.key.len() as u16).to_be_bytes());
+        out.extend_from_slice(&self.key);
+        out.extend_from_slice(&(self.set.len() as u16).to_be_bytes());
+        for key in &self.set {
+            out.extend_from_slice(key);
+        }
+        out
+    }
+
+    /// An anchor from its bytes; none for bytes that do not encode back to themselves.
+    pub fn decode(data: &[u8]) -> Option<Anchor> {
+        let (version, mut rest) = data.split_first()?;
+        if *version != ANCHOR_V1 {
+            return None;
+        }
+        let mut take = |n: usize| -> Option<&[u8]> {
+            let (head, tail) = rest.split_at_checked(n)?;
+            rest = tail;
+            Some(head)
+        };
+        let chain_id = take(32)?.try_into().ok()?;
+        let rules_hash = take(32)?.try_into().ok()?;
+        let frozen_hash = take(32)?.try_into().ok()?;
+        let key_len = u16::from_be_bytes(take(2)?.try_into().ok()?) as usize;
+        let key = take(key_len)?.to_vec();
+        let count = u16::from_be_bytes(take(2)?.try_into().ok()?) as usize;
+        let mut set = Vec::new();
+        for _ in 0..count {
+            set.push(take(32)?.try_into().ok()?);
+        }
+        let anchor = Anchor {
+            chain_id,
+            rules_hash,
+            frozen_hash,
+            key,
+            set,
+        };
+        (rest.is_empty() && !anchor.set.is_empty()).then_some(anchor)
+    }
+}
+
 /// What became of a block the client was shown.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Seen {
@@ -93,6 +162,40 @@ impl Light {
             rng: StdRng::seed_from_u64(1),
             certificates: 0,
         })
+    }
+
+    /// A client that trusts an anchor: what a phone carries in place of the whole genesis.
+    pub fn from_anchor(anchor: &Anchor) -> Light {
+        Light {
+            chain_id: anchor.chain_id,
+            rules_hash: anchor.rules_hash,
+            frozen_hash: anchor.frozen_hash,
+            keys: KeyChain::new(anchor.chain_id, anchor.key.clone(), anchor.set.clone()),
+            verifiers: BTreeMap::new(),
+            roots: BTreeMap::new(),
+            digests: BTreeMap::new(),
+            held: BTreeMap::new(),
+            rng: StdRng::seed_from_u64(1),
+            certificates: 0,
+        }
+    }
+
+    /// What this client trusted at its start, for another device to start from.
+    pub fn anchor_of(genesis: &Genesis) -> Result<Anchor, String> {
+        let chain = genesis.build()?;
+        let first = chain.registry.term();
+        Ok(Anchor {
+            chain_id: chain.config.chain_id,
+            rules_hash: chain.config.rules_hash,
+            frozen_hash: chain.config.frozen_hash,
+            key: first.key.clone(),
+            set: first.set.clone(),
+        })
+    }
+
+    /// The hash of the frozen rules.
+    pub fn frozen_hash(&self) -> Hash {
+        self.frozen_hash
     }
 
     /// The chain's id.

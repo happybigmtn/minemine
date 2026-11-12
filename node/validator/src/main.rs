@@ -162,6 +162,11 @@ fn main() {
             let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, local.gateway_port(index)))
                 .expect("the gateway port is free");
             hub.serve(listener);
+            // The same gateway for a browser, a hundred ports up: WebSocket and plain HTTP
+            // (`mine_gateway::ws`; docs/build/CLIENT.md).
+            let web = TcpListener::bind((Ipv4Addr::LOCALHOST, local.gateway_port(index) + 100))
+                .expect("the browser gateway's port is free");
+            hub.serve_web(web);
             let connect = hub.clone();
             validator::run(validator::Args {
                 local,
