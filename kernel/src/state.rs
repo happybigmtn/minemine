@@ -1,7 +1,9 @@
 //! The kernel's state: everything that holds MINE or Embers, and the few numbers the rules read.
-//! Every collection is ordered, so walking one is the same on every machine.
+//! Every collection is ordered, so walking one is the same on every machine, and every keyed
+//! collection is a `store::Map` or a `store::Set`: one interface, with a store a model checker can
+//! walk beneath it when the kernel is being checked (GDD 10.2; decision 54).
 
-use std::collections::{BTreeMap, BTreeSet};
+use crate::store::{Map, Set};
 
 use crate::num::Amount;
 use crate::params::Params;
@@ -124,11 +126,12 @@ pub struct Account {
     pub newcomer_drawn: Amount,
     /// The day it first finished a heat at a public table or staked, plus one; zero if never.
     pub active_day: u64,
-    /// All it has bought in for, in heats finished at public tables that count toward a
-    /// repayment (`Params::net_loss_house_seats`).
-    pub table_in: Amount,
-    /// All those heats paid it.
-    pub table_out: Amount,
+    /// All that the bot pool has won from this account: at each public table, its share of what
+    /// the house seats won there, by its share of the other seats' losses.
+    pub lost_to_pool: Amount,
+    /// All that this account has won from the bot pool, by the same division of what the house
+    /// seats lost.
+    pub won_from_pool: Amount,
     /// What the bot pool has paid it back of its net loss (GDD 9.3, "Paid back to accounts that
     /// have lost net since they began").
     pub repaid: Amount,
@@ -382,9 +385,9 @@ pub struct Revenue {
     pub price_embers_closed: Amount,
     /// What each account bought in for, in heats it finished today at public tables: who played
     /// today, for the rule that pays the bot pool's excess to players (GDD 9.3; decision 69).
-    pub played_today: BTreeMap<AccountId, Amount>,
+    pub played_today: Map<AccountId, Amount>,
     /// The same for closed days not yet paid.
-    pub played_closed: BTreeMap<AccountId, Amount>,
+    pub played_closed: Map<AccountId, Amount>,
     /// Whether a closed day waits for its payment.
     pub pending: bool,
     /// The epoch at which it is paid, plus one, once a beacon has drawn it; zero until then.
@@ -453,9 +456,9 @@ pub struct State {
     /// What exists.
     pub supply: Supply,
     /// Accounts with keys.
-    pub accounts: BTreeMap<AccountId, Account>,
+    pub accounts: Map<AccountId, Account>,
     /// Mining shares of hours not yet final, by epoch and account.
-    pub shares: BTreeMap<(u64, AccountId), Share>,
+    pub shares: Map<(u64, AccountId), Share>,
     /// The balances of the rule-bound accounts, by `RuleAccount::index`.
     pub rule: [Amount; 9],
     /// Mining.
@@ -465,17 +468,17 @@ pub struct State {
     /// The day's budgets.
     pub budgets: DayBudgets,
     /// Buy-ins held in lobbies, by lobby and seat key.
-    pub holds: BTreeMap<(Lobby, AccountId), Hold>,
+    pub holds: Map<(Lobby, AccountId), Hold>,
     /// Seated tables.
-    pub tables: BTreeMap<TableId, Table>,
+    pub tables: Map<TableId, Table>,
     /// The lowest number the next table may carry.
     pub next_table: u64,
     /// Games suspended by a fault until a release.
-    pub suspended: BTreeSet<GameId>,
+    pub suspended: Set<GameId>,
     /// Session keys and mandates, by key.
-    pub sessions: BTreeMap<AccountId, Session>,
+    pub sessions: Map<AccountId, Session>,
     /// Stakes, by account.
-    pub stakes: BTreeMap<AccountId, Stake>,
+    pub stakes: Map<AccountId, Stake>,
     /// The Ember's pool.
     pub pool: Pool,
     /// The bank.
@@ -485,11 +488,11 @@ pub struct State {
     /// What stakers are owed.
     pub revenue: Revenue,
     /// Waiting swaps, by account.
-    pub waiting: BTreeMap<AccountId, Waiting>,
+    pub waiting: Map<AccountId, Waiting>,
     /// Waiting sales of Embers, by the price each names and then by account.
-    pub waiting_sell_embers: BTreeSet<(Amount, AccountId)>,
+    pub waiting_sell_embers: Set<(Amount, AccountId)>,
     /// Waiting sales of MINE, by the price each names and then by account.
-    pub waiting_sell_mine: BTreeSet<(Amount, AccountId)>,
+    pub waiting_sell_mine: Set<(Amount, AccountId)>,
     /// The swaps of the block being applied. Empty between blocks.
     pub batch: Vec<Order>,
     /// How incubation ends.
@@ -497,14 +500,14 @@ pub struct State {
     /// Who holds each validator's place, for pay.
     pub places: Vec<PlaceHolder>,
     /// Accounts that earn and hold no Embers: the project's named keys and validators' registered accounts.
-    pub barred: BTreeSet<AccountId>,
+    pub barred: Set<AccountId>,
     /// The ladder of tiers.
     pub ladder: Ladder,
     /// Changes of parameters announced and not yet in force, in the order announced.
     pub notices: Vec<Notice>,
     /// Accounts young enough to be newcomers, by the day each was made: an index of `accounts`,
     /// pruned as accounts pass `Params::invite_to_day` (GDD 9.5, "A kept newcomer").
-    pub born: BTreeSet<(u64, AccountId)>,
+    pub born: Set<(u64, AccountId)>,
 }
 
 impl State {
@@ -512,8 +515,8 @@ impl State {
     /// 20,000 Embers with the bank, 80,000 to be paid out, and nothing anywhere else (GDD 9.1, 9.5).
     pub fn genesis(params: Params) -> Result<State, &'static str> {
         params.check()?;
-        let mut accounts = BTreeMap::new();
-        let mut barred = BTreeSet::new();
+        let mut accounts = Map::new();
+        let mut barred = Set::new();
         let keys = &params.keys;
         for key in [keys.treasury, keys.faucet_operator]
             .into_iter()
@@ -543,17 +546,17 @@ impl State {
             day: 0,
             supply,
             accounts,
-            shares: BTreeMap::new(),
+            shares: Map::new(),
             rule: [0; 9],
             mining: Mining::default(),
             opened: Opened::default(),
             budgets: DayBudgets::default(),
-            holds: BTreeMap::new(),
-            tables: BTreeMap::new(),
+            holds: Map::new(),
+            tables: Map::new(),
             next_table: 0,
-            suspended: BTreeSet::new(),
-            sessions: BTreeMap::new(),
-            stakes: BTreeMap::new(),
+            suspended: Set::new(),
+            sessions: Map::new(),
+            stakes: Map::new(),
             pool: Pool {
                 embers: params.pool_embers,
                 mine: params.pool_mine,
@@ -566,16 +569,16 @@ impl State {
             },
             incentives: params.incentive_embers,
             revenue: Revenue::default(),
-            waiting: BTreeMap::new(),
-            waiting_sell_embers: BTreeSet::new(),
-            waiting_sell_mine: BTreeSet::new(),
+            waiting: Map::new(),
+            waiting_sell_embers: Set::new(),
+            waiting_sell_mine: Set::new(),
             batch: Vec::new(),
             ending: Ending::default(),
             places: vec![PlaceHolder::Empty; params.target_places as usize],
             barred,
             ladder: Ladder::default(),
             notices: Vec::new(),
-            born: BTreeSet::new(),
+            born: Set::new(),
             params,
         })
     }

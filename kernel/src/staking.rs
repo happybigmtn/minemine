@@ -170,7 +170,7 @@ pub fn weight(s: &State, who: &AccountId, stake: &Stake) -> Amount {
 pub(crate) fn release_due(s: &mut State) {
     let (day, done) = (s.day, s.ending.done);
     let mut out: Vec<(AccountId, Amount, Amount)> = Vec::new();
-    for (id, stake) in s.stakes.iter_mut() {
+    s.stakes.for_each_mut(|id, stake| {
         if stake.leaving > 0 && day >= stake.leave_day {
             let amount = core::mem::take(&mut stake.leaving);
             out.push((*id, amount, leave(stake, amount)));
@@ -179,7 +179,7 @@ pub(crate) fn release_due(s: &mut State) {
             let amount = core::mem::take(&mut stake.staked);
             out.push((*id, amount, leave(stake, amount)));
         }
-    }
+    });
     s.stakes
         .retain(|_, stake| stake.staked > 0 || stake.leaving > 0);
     give_back(s, out);
@@ -205,7 +205,7 @@ fn give_back(s: &mut State, out: Vec<(AccountId, Amount, Amount)>) {
 pub(crate) fn crossing(s: &mut State) {
     let (day, month_days) = (s.day, s.params.month_days);
     let mut out: Vec<(AccountId, Amount, Amount)> = Vec::new();
-    for (id, stake) in s.stakes.iter_mut() {
+    s.stakes.for_each_mut(|id, stake| {
         if stake.months == 0 {
             if stake.staked > 0 {
                 let amount = core::mem::take(&mut stake.staked);
@@ -214,7 +214,7 @@ pub(crate) fn crossing(s: &mut State) {
         } else {
             stake.lock_end_day = day.saturating_add(stake.months as u64 * month_days);
         }
-    }
+    });
     s.stakes
         .retain(|_, stake| stake.staked > 0 || stake.leaving > 0);
     give_back(s, out);

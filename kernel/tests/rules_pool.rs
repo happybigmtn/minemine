@@ -218,32 +218,38 @@ fn under_the_faucets_rule_one_owner_draws_an_equal_part_for_each_account_it_gets
 }
 
 /// The rule that pays net losers back, on a narrow band.
-fn net_losers(house_seats: u8) -> Params {
+fn net_losers() -> Params {
     let mut p = narrow();
     p.pool_payout = PoolPayout::NetLosers;
-    p.net_loss_house_seats = house_seats;
     p
 }
 
-#[test]
-fn the_rule_for_net_losers_repays_two_fifths_of_a_net_loss_at_tables_with_a_house_seat_once() {
-    let mut c = over_the_top(net_losers(1));
-    // A house seat, account 1 and account 2 at the 100 MINE tier: account 2 takes the table.
+/// A house seat, account 1 and account 2 at the 100 MINE tier, paid as given, on day 1; then the
+/// payment of day 2. Returns what the pool paid out, and what accounts 1 and 2 were repaid.
+fn house_table(split: [Amount; 3]) -> (Amount, Amount, Amount, Chain) {
+    let mut c = over_the_top(net_losers());
     c.ok(c.txs(&[
         (bot(0), enter(batched(2))),
         (u(1), enter(batched(2))),
         (u(2), enter(batched(2))),
     ]));
     c.ok(vec![open(0, 1, batched(2), &[bot(0), u(1), u(2)])]);
-    c.settle(0, vec![0, 0, 294 * MINE]);
-    let mine = c.mine_of(u(1));
+    c.settle(0, split.to_vec());
     let effects = c.goto(2, 23, vec![]);
-    // Account 1 lost 100 net: it is paid 40 back, in ordinary MINE. Account 2 won, and is paid nothing.
-    let (_, paid, accounts, bound) = pool_paid(&effects);
-    assert_eq!((paid, accounts, bound), (40 * MINE, 1, false));
-    assert_eq!(c.s.accounts[&u(1)].repaid, 40 * MINE);
-    assert!(c.mine_of(u(1)) >= mine + 40 * MINE);
-    // Playing again without losing more draws nothing more: the two fifths are paid.
+    let paid = pool_paid(&effects).1;
+    let repaid = |n: u8| c.s.accounts[&u(n)].repaid;
+    (paid, repaid(1), repaid(2), c)
+}
+
+#[test]
+fn the_rule_for_net_losers_repays_two_fifths_of_what_the_pool_itself_won_from_an_account() {
+    // The house seat takes the table: it wins 194, half from each of the two accounts.
+    let (paid, first, second, mut c) = house_table([294 * MINE, 0, 0]);
+    assert_eq!(c.s.accounts[&u(1)].lost_to_pool, 97 * MINE);
+    assert_eq!((first, second), (388 * MINE / 10, 388 * MINE / 10));
+    assert_eq!(paid, 776 * MINE / 10);
+    // It is paid in ordinary MINE, once: playing again without losing more to the pool draws
+    // nothing more. Here every seat is paid 9.8 of 10: what each lost went to the rake.
     c.goto(3, 0, vec![]);
     c.ok(c.txs(&[
         (bot(0), enter(batched(1))),
@@ -253,30 +259,97 @@ fn the_rule_for_net_losers_repays_two_fifths_of_a_net_loss_at_tables_with_a_hous
     c.ok(vec![open(1, 1, batched(1), &[bot(0), u(1), u(2)])]);
     c.settle(1, vec![98 * MINE / 10, 98 * MINE / 10, 98 * MINE / 10]);
     let effects = c.goto(4, 23, vec![]);
-    // 0.2 more lost to the rake: two fifths of it.
-    assert_eq!(pool_paid(&effects).1, 8 * MINE / 100);
+    assert_eq!(pool_paid(&effects).1, 0);
 }
 
 #[test]
-fn under_the_rule_for_net_losers_two_accounts_of_one_owner_alone_at_a_table_draw_nothing() {
-    // One owner, accounts 1 and 2, alone at a public table: account 1 passes 100 MINE to account
-    // 2 for 4 MINE of rake.
-    let ring = |house_seats: u8| {
-        let mut c = over_the_top(net_losers(house_seats));
-        let before = c.mine_of(u(1)) + c.mine_of(u(2));
-        c.seat(0, 1, batched(2), &[u(1), u(2)]);
-        c.settle(0, vec![0, 196 * MINE]);
-        let effects = c.goto(2, 23, vec![]);
-        let after = c.mine_of(u(1)) + c.mine_of(u(2));
-        // Account 1 is also paid the day's staking revenue, which is the 1 MINE its own rake
-        // sent to stakers.
-        (pool_paid(&effects).1, after + 4 * MINE - before)
-    };
-    // With every public heat counted, the owner is repaid two fifths of what it passed to
-    // itself: 40 MINE for 4 MINE of rake, of which it gets 1 back as the only staker.
-    assert_eq!(ring(0), (40 * MINE, 41 * MINE));
-    // With the proposed guard, a heat with no house seat at the table is no loss to repay.
-    assert_eq!(ring(1), (0, MINE));
+fn two_accounts_of_one_owner_are_never_repaid_more_than_the_pool_took_from_them() {
+    // One owner, accounts 1 and 2, beside a house seat: account 1 throws its buy-in away.
+    // If account 2 takes the table, account 1's loss went to account 2 and the pool lost 100:
+    // there is nothing to repay.
+    let (paid, first, second, _) = house_table([0, 0, 294 * MINE]);
+    assert_eq!((paid, first, second), (0, 0, 0));
+    // If the house seat takes a part of it, the pool won 50 from the pair, all of it from
+    // account 1. The pair is repaid two fifths of that, 20, and not two fifths of the 100
+    // that account 1 "lost".
+    let (paid, first, second, c) = house_table([150 * MINE, 0, 144 * MINE]);
+    assert_eq!(c.s.accounts[&u(1)].lost_to_pool, 50 * MINE);
+    assert_eq!((paid, first, second), (20 * MINE, 20 * MINE, 0));
+    // With no house seat at the table the pool won nothing, whatever passed between the two.
+    let mut c = over_the_top(net_losers());
+    c.seat(0, 1, batched(2), &[u(1), u(2)]);
+    c.settle(0, vec![0, 196 * MINE]);
+    let effects = c.goto(2, 23, vec![]);
+    assert_eq!(pool_paid(&effects).1, 0);
+    assert_eq!(c.s.accounts[&u(1)].lost_to_pool, 0);
+}
+
+#[test]
+fn an_account_that_won_from_the_pool_is_repaid_only_its_net_loss_to_it() {
+    // Day 1: the house seat wins 97 from account 1. The same day account 1 wins a table from a
+    // house seat: 96 of the house seat's buy-in. Net, the pool has won 1 from it.
+    let mut c = over_the_top(net_losers());
+    c.ok(c.txs(&[
+        (bot(0), enter(batched(2))),
+        (u(1), enter(batched(2))),
+        (u(2), enter(batched(2))),
+    ]));
+    c.ok(vec![open(0, 1, batched(2), &[bot(0), u(1), u(2)])]);
+    c.settle(0, vec![294 * MINE, 0, 0]);
+    c.ok(c.txs(&[(bot(0), enter(batched(2))), (u(1), enter(batched(2)))]));
+    c.ok(vec![open(1, 1, batched(2), &[bot(0), u(1)])]);
+    c.settle(1, vec![0, 196 * MINE]);
+    let account = &c.s.accounts[&u(1)];
+    assert_eq!(
+        (account.lost_to_pool, account.won_from_pool),
+        (97 * MINE, 96 * MINE)
+    );
+    c.goto(2, 23, vec![]);
+    assert_eq!(c.s.accounts[&u(1)].repaid, 4 * MINE / 10);
+}
+
+#[test]
+fn the_pools_first_call_never_takes_more_than_brings_it_to_its_top() {
+    use mine_kernel::payout::first_call;
+    // Under the floor it takes all of the revenue, but no more than the gap to its top.
+    assert_eq!(first_call(40, 100, 200, 30), 30);
+    assert_eq!(first_call(40, 100, 200, 500), 160);
+    assert_eq!(first_call(99, 100, 101, 50), 2);
+    // Inside the band: a part on the straight line, and no more than the gap.
+    assert_eq!(first_call(150, 100, 200, 30), 15);
+    assert_eq!(first_call(199, 100, 200, 1_000), 1);
+    // At the floor it takes all; at or over the top, nothing.
+    assert_eq!(first_call(100, 100, 200, 30), 30);
+    assert_eq!(first_call(200, 100, 200, 30), 0);
+    assert_eq!(first_call(900, 100, 200, 30), 0);
+}
+
+#[test]
+fn revenue_taken_from_stakers_is_never_paid_out_as_the_pools_excess() {
+    // The pool stands a thousandth of a MINE under its top when the day is paid. (The test moves
+    // what the pool holds above that into what is held back, by hand: both are rule-bound.)
+    let mut c = over_the_top(narrow());
+    c.run(faucet_operator(), grant(u(3)));
+    c.run(faucet_operator(), grant(u(4)));
+    c.seat(0, 1, LOWEST, &[u(3), u(4)]);
+    c.settle(0, vec![98 * MINE / 100, 98 * MINE / 100]);
+    c.seat(1, 1, batched(2), &[u(1), u(2)]);
+    c.settle(1, vec![98 * MINE, 98 * MINE]);
+    let top = issued_mine(&c.s) * 2 / 10_000;
+    let gap = MINE / 1_000;
+    let (bots, held) = (RuleAccount::Bots.index(), RuleAccount::HeldBack.index());
+    let over = c.s.rule[bots] - (top - gap);
+    c.s.rule[bots] -= over;
+    c.s.rule[held] += over;
+    let effects = c.goto(2, 23, vec![]);
+    // The day took in 1.01 MINE for stakers. The pool, inside its band, takes its part on the
+    // line, which is under the gap; it ends under its top, and pays nothing out.
+    let (taken, paid, to_pool) = day_mine(&effects);
+    assert_eq!(taken, 101 * MINE / 100);
+    assert!(to_pool <= gap && paid == taken - to_pool);
+    assert_eq!(count(&effects, |e| matches!(e, Effect::PoolPaid { .. })), 0);
+    assert!(c.rule(RuleAccount::Bots) <= top);
+    assert_eq!((c.bound_of(u(3)), c.bound_of(u(4))), (19 * MINE, 19 * MINE));
 }
 
 #[test]

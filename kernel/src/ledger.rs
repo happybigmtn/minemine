@@ -12,11 +12,18 @@ impl State {
         let day = self.day;
         if !self.accounts.contains_key(&id) {
             self.born.insert((day, id));
+            self.accounts.insert(
+                id,
+                Account {
+                    born_day: day,
+                    ..Account::default()
+                },
+            );
         }
-        self.accounts.entry(id).or_insert_with(|| Account {
-            born_day: day,
-            ..Account::default()
-        })
+        match self.accounts.get_mut(&id) {
+            Some(account) => account,
+            None => unreachable!("the account was just made"),
+        }
     }
 
     /// Adds ordinary MINE to an account.

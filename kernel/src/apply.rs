@@ -5,7 +5,7 @@ use crate::effect::{Effect, Refusal};
 use crate::input::{BlockInputs, ChainInput, Change, Item, TableInput, Tx, TxBody};
 use crate::num::{add, Amount};
 use crate::state::{Instructions, Notice, State};
-use crate::types::{AccountId, Asset, PlaceHolder, RuleAccount};
+use crate::types::{AccountId, Asset, Lobby, PlaceHolder, RuleAccount, TableId};
 use crate::{day, instruct, market, mining, staking, tables};
 
 /// Applies one block to a state and returns the new state with what the block did.
@@ -36,6 +36,92 @@ pub fn apply_in_place(s: &mut State, inputs: &BlockInputs) -> Vec<Effect> {
         );
     }
     effects
+}
+
+/// One leaf of the kernel's state: a key of one of its keyed collections, or everything that is
+/// not kept by key. These are the leaves the node hashes into its state root
+/// (`docs/build/NODE.md`, section 4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Key {
+    /// An account, in `State::accounts`.
+    Account(AccountId),
+    /// An account's mining shares of an hour not yet final, in `State::shares`.
+    Share(u64, AccountId),
+    /// A held buy-in, in `State::holds`.
+    Hold(Lobby, AccountId),
+    /// A seated table, in `State::tables`.
+    Table(TableId),
+    /// A delegation, in `State::sessions`.
+    Session(AccountId),
+    /// A stake, in `State::stakes`.
+    Stake(AccountId),
+    /// A waiting swap, in `State::waiting`.
+    Waiting(AccountId),
+    /// What an account played today, in `State::revenue.played_today`.
+    PlayedToday(AccountId),
+    /// What an account played on closed days not yet paid, in `State::revenue.played_closed`.
+    PlayedClosed(AccountId),
+    /// Everything else: the clock, the supply, the rule-bound accounts, the parameters, the
+    /// latches, the pool, the bank, the day's sums, the ladder, the notices and the sets. The
+    /// height is among them, so every block that is not refused whole changes this leaf.
+    Globals,
+}
+
+/// `apply_in_place`, also returning the leaves the block changed: exactly the keys whose value
+/// after the block is not what it was before, in order. A key that was changed and changed back,
+/// or made and removed, inside the block is not among them. The node rehashes these and nothing
+/// else (`docs/build/NODE.md`, section 4).
+///
+/// The cost is a copy of each value the block touches, at its first touch. The rules that walk a
+/// whole collection (the stakes that are due at a day's start, the last batch) touch all of it.
+pub fn apply_tracked(s: &mut State, inputs: &BlockInputs) -> (Vec<Effect>, Vec<Key>) {
+    s.accounts.record();
+    s.shares.record();
+    s.holds.record();
+    s.tables.record();
+    s.sessions.record();
+    s.stakes.record();
+    s.waiting.record();
+    s.revenue.played_today.record();
+    s.revenue.played_closed.record();
+    let effects = apply_in_place(s, inputs);
+    let mut changed: Vec<Key> = Vec::new();
+    changed.extend(s.accounts.changed().into_iter().map(Key::Account));
+    changed.extend(
+        s.shares
+            .changed()
+            .into_iter()
+            .map(|(e, id)| Key::Share(e, id)),
+    );
+    changed.extend(
+        s.holds
+            .changed()
+            .into_iter()
+            .map(|(l, id)| Key::Hold(l, id)),
+    );
+    changed.extend(s.tables.changed().into_iter().map(Key::Table));
+    changed.extend(s.sessions.changed().into_iter().map(Key::Session));
+    changed.extend(s.stakes.changed().into_iter().map(Key::Stake));
+    changed.extend(s.waiting.changed().into_iter().map(Key::Waiting));
+    changed.extend(
+        s.revenue
+            .played_today
+            .changed()
+            .into_iter()
+            .map(Key::PlayedToday),
+    );
+    changed.extend(
+        s.revenue
+            .played_closed
+            .changed()
+            .into_iter()
+            .map(Key::PlayedClosed),
+    );
+    // A block refused whole changes nothing. Any other block moves the height.
+    if !matches!(effects.as_slice(), [Effect::BlockRefused(_)]) {
+        changed.push(Key::Globals);
+    }
+    (effects, changed)
 }
 
 /// How much of each lane a block has used.

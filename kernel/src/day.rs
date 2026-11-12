@@ -28,8 +28,7 @@ pub(crate) fn roll(s: &mut State, passed: u64, effects: &mut Vec<Effect>) {
     r.price_embers_closed = r
         .price_embers_closed
         .saturating_add(core::mem::take(&mut r.price_embers_today));
-    let played = core::mem::take(&mut r.played_today);
-    for (id, amount) in played {
+    for (id, amount) in r.played_today.drain_all() {
         let closed = r.played_closed.get(&id).copied().unwrap_or(0);
         r.played_closed.insert(id, add(closed, amount));
     }
@@ -40,8 +39,14 @@ pub(crate) fn roll(s: &mut State, passed: u64, effects: &mut Vec<Effect>) {
     for _ in 0..passed.min(36_500) {
         keep = keep * s.params.credit_keep_ppb as Amount / 1_000_000_000;
     }
-    for account in s.accounts.values_mut() {
-        if account.credits > 0 {
+    let with_credits: Vec<AccountId> = s
+        .accounts
+        .iter()
+        .filter(|(_, account)| account.credits > 0)
+        .map(|(id, _)| *id)
+        .collect();
+    for id in with_credits {
+        if let Some(account) = s.accounts.get_mut(&id) {
             account.credits = mul_div(account.credits, keep, 1_000_000_000);
         }
     }
@@ -185,19 +190,18 @@ pub(crate) fn pay(s: &mut State, effects: &mut Vec<Effect>) {
     // the floor, a falling part inside the band, none over the top (GDD 9.3, 9.6; decision 65).
     // Embers are not revenue for this rule.
     let band = payout::band(s);
+    // What the pool holds above its top is paid to players, by the rule the parameters name, and
+    // not to stakers by weight (decision 69). The excess is the pool's as it stood before today's
+    // revenue: it is paid first, so that nothing taken from stakers is ever paid out.
+    let players: Vec<(AccountId, Amount)> = s.revenue.played_closed.drain_all();
+    if let Some((_, top)) = band {
+        pay_excess(s, top, &players, effects);
+    }
     let mine_pool = band.map_or(0, |(floor, top)| {
         payout::first_call(s.rule_balance(RuleAccount::Bots), floor, top, mine_taken)
     });
     s.rule_add(RuleAccount::Bots, mine_pool);
     let for_stakers = mine_taken - mine_pool;
-    // What the pool holds above its top is paid to players, by the rule the parameters name, and
-    // not to stakers by weight (decision 69).
-    let players: Vec<(AccountId, Amount)> = core::mem::take(&mut s.revenue.played_closed)
-        .into_iter()
-        .collect();
-    if let Some((_, top)) = band {
-        pay_excess(s, top, &players, effects);
-    }
 
     // MINE: the treasury's stake first, under its cap; the rest by weight among the others.
     let mut mine_treasury = 0;

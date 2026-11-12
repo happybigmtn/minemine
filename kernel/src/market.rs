@@ -237,17 +237,11 @@ pub(crate) fn clear(s: &mut State, effects: &mut Vec<Effect>) {
         let most = s.params.waiting_per_block as usize;
         let sellers = s
             .waiting_sell_embers
-            .range(..=(spot, AccountId([0xff; 32])))
-            .take(most)
-            .map(|&(_, id)| id);
+            .first_up_to(&(spot, AccountId([0xff; 32])), most);
         let buyers = s
             .waiting_sell_mine
-            .range((spot, AccountId([0; 32]))..)
-            .rev()
-            .take(most)
-            .map(|&(_, id)| id);
-        let joined: Vec<AccountId> = sellers.chain(buyers).collect();
-        for id in joined {
+            .last_from(&(spot, AccountId([0; 32])), most);
+        for (_, id) in sellers.into_iter().chain(buyers) {
             if let Some(w) = s.waiting.get(&id) {
                 s.batch.push(Order {
                     owner: OrderOwner::Waiting(id),
@@ -394,14 +388,14 @@ pub(crate) fn last_batch(s: &mut State, effects: &mut Vec<Effect>) {
     let mut paid: Amount = 0;
     if held > 0 {
         let pool_mine = s.pool.mine;
-        for account in s.accounts.values_mut() {
+        s.accounts.for_each_mut(|_, account| {
             if account.embers > 0 {
                 let out = mul_div(account.embers, pool_mine, denominator);
                 account.mine = add(account.mine, out);
                 account.embers = 0;
                 paid = add(paid, out);
             }
-        }
+        });
     }
     let liquidity = add(sub(s.pool.mine, paid), s.bank.mine);
     let destroyed = add(

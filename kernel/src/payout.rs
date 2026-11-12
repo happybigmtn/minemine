@@ -30,15 +30,19 @@ pub fn band(s: &State) -> Option<(Amount, Amount)> {
 
 /// The part of a day's staking revenue in MINE that the pool takes first (GDD 9.3, 9.6): all of
 /// it under the floor, none at or over the top, and between them a part that falls on a straight
-/// line from all at the floor to none at the top (the line is proposed).
+/// line from all at the floor to none at the top (the line is proposed). It never takes more
+/// than brings the pool to its top: revenue taken from stakers refills the pool and is never
+/// what the pool pays out as excess.
 pub fn first_call(pool: Amount, floor: Amount, top: Amount, revenue: Amount) -> Amount {
-    if pool < floor {
+    if pool >= top {
+        return 0;
+    }
+    let wanted = if pool < floor {
         revenue
-    } else if pool >= top {
-        0
     } else {
         mul_div(revenue, top - pool, top - floor)
-    }
+    };
+    wanted.min(top - pool)
 }
 
 /// What one account is paid of the pool's excess.
@@ -102,11 +106,12 @@ impl PayoutRule for FaucetRule {
 /// at public tables since they began, up to a part of the loss (two fifths), in ordinary MINE.
 /// If the claims pass the excess, all are scaled down alike.
 ///
-/// This lane's reading where the design is silent: only accounts that played in the days being
-/// paid are looked at, so that the walk is of a day's players and not of every account; and a
-/// heat counts toward a loss only with a house seat at its table
-/// (`Params::net_loss_house_seats`), since two accounts of one owner alone at a table would
-/// otherwise be repaid two fifths of what one passed to the other.
+/// This lane's reading where the design is silent, the second after a security review. Only
+/// accounts that played in the days being paid are looked at, so that the walk is of a day's
+/// players and not of every account. And a loss is what the pool itself won from the account:
+/// its share of what the house seats won at each table, less what it won from them. What one
+/// account lost to another is no loss to repay, with or without a house seat at the table, so
+/// the pool never repays an account more than two fifths of what it took from it.
 pub struct NetLosers;
 
 impl NetLosers {
@@ -115,7 +120,7 @@ impl NetLosers {
         let Some(account) = s.accounts.get(id) else {
             return 0;
         };
-        let lost = account.table_in.saturating_sub(account.table_out);
+        let lost = account.lost_to_pool.saturating_sub(account.won_from_pool);
         part(lost, s.params.net_loss_repaid_bps).saturating_sub(account.repaid)
     }
 }

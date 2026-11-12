@@ -1,0 +1,184 @@
+//! `apply_tracked` names the leaves a block changed, and they are exactly the leaves that differ
+//! (`docs/build/NODE.md`, section 4: the node rehashes these and walks nothing).
+
+use std::collections::BTreeSet;
+
+use mine_kernel::store::Map;
+use mine_kernel::testkit::{block, quick_params, Script};
+use mine_kernel::{apply, apply_tracked, Effect, Key, State};
+
+/// The keys at which two maps differ, found by walking both: the slow way the node used.
+fn differing<K: Ord + Clone, V: Clone + PartialEq>(
+    before: &Map<K, V>,
+    after: &Map<K, V>,
+    name: impl Fn(K) -> Key,
+    into: &mut BTreeSet<Key>,
+) {
+    for (key, value) in before {
+        if after.get(key) != Some(value) {
+            into.insert(name(key.clone()));
+        }
+    }
+    for (key, _) in after {
+        if !before.contains_key(key) {
+            into.insert(name(key.clone()));
+        }
+    }
+}
+
+/// Every leaf at which two states differ.
+fn leaves_that_differ(before: &State, after: &State) -> BTreeSet<Key> {
+    let mut keys = BTreeSet::new();
+    differing(&before.accounts, &after.accounts, Key::Account, &mut keys);
+    differing(
+        &before.shares,
+        &after.shares,
+        |(epoch, id)| Key::Share(epoch, id),
+        &mut keys,
+    );
+    differing(
+        &before.holds,
+        &after.holds,
+        |(lobby, id)| Key::Hold(lobby, id),
+        &mut keys,
+    );
+    differing(&before.tables, &after.tables, Key::Table, &mut keys);
+    differing(&before.sessions, &after.sessions, Key::Session, &mut keys);
+    differing(&before.stakes, &after.stakes, Key::Stake, &mut keys);
+    differing(&before.waiting, &after.waiting, Key::Waiting, &mut keys);
+    differing(
+        &before.revenue.played_today,
+        &after.revenue.played_today,
+        Key::PlayedToday,
+        &mut keys,
+    );
+    differing(
+        &before.revenue.played_closed,
+        &after.revenue.played_closed,
+        Key::PlayedClosed,
+        &mut keys,
+    );
+    // Everything not kept by key: the two states with their keyed collections made equal.
+    let mut rest = after.clone();
+    rest.accounts = before.accounts.clone();
+    rest.shares = before.shares.clone();
+    rest.holds = before.holds.clone();
+    rest.tables = before.tables.clone();
+    rest.sessions = before.sessions.clone();
+    rest.stakes = before.stakes.clone();
+    rest.waiting = before.waiting.clone();
+    rest.revenue.played_today = before.revenue.played_today.clone();
+    rest.revenue.played_closed = before.revenue.played_closed.clone();
+    if rest != *before {
+        keys.insert(Key::Globals);
+    }
+    keys
+}
+
+#[test]
+fn the_changed_keys_of_a_block_are_exactly_the_leaves_that_differ() {
+    let mut seed = 0x1357_9bdf_2468_ace0u64;
+    let (mut blocks, mut leaves, mut most) = (0u64, 0u64, 0usize);
+    let (mut touched_and_restored, mut refused_whole) = (0u64, 0u64);
+    for _ in 0..40 {
+        let data: Vec<u8> = (0..60_000)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                (seed >> 24) as u8
+            })
+            .collect();
+        let mut state = State::genesis(quick_params()).unwrap();
+        let mut g = Script::new(&data);
+        while !g.done() {
+            let inputs = block(&mut g, &state);
+            let (expected, expected_effects) = apply(&state, &inputs);
+            let mut after = state.clone();
+            let (effects, changed) = apply_tracked(&mut after, &inputs);
+            // The same block, the same state and effects, with or without the record.
+            assert_eq!(after, expected);
+            assert_eq!(effects, expected_effects);
+            // In order, none twice.
+            assert!(
+                changed.windows(2).all(|pair| pair[0] < pair[1]),
+                "{changed:?}"
+            );
+            let named: BTreeSet<Key> = changed.iter().copied().collect();
+            let differ = leaves_that_differ(&state, &after);
+            assert_eq!(
+                named,
+                differ,
+                "at height {}: named and not different {:?}, different and not named {:?}",
+                inputs.height,
+                named.difference(&differ).collect::<Vec<_>>(),
+                differ.difference(&named).collect::<Vec<_>>()
+            );
+            if matches!(effects.as_slice(), [Effect::BlockRefused(_)]) {
+                assert!(changed.is_empty());
+                refused_whole += 1;
+            }
+            // A table seated and paid in one block is made and removed: it is no leaf that changed.
+            let paid_here = effects.iter().any(|e| {
+                matches!(e, Effect::TablePaid { table, .. }
+                    if !state.tables.contains_key(table) && !named.contains(&Key::Table(*table)))
+            });
+            touched_and_restored += paid_here as u64;
+            blocks += 1;
+            leaves += changed.len() as u64;
+            most = most.max(changed.len());
+            state = after;
+        }
+    }
+    println!(
+        "{blocks} blocks, {leaves} changed leaves, at most {most} in a block, \
+         {touched_and_restored} blocks made and removed a table, {refused_whole} refused whole"
+    );
+    assert!(blocks > 20_000 && leaves > 3 * blocks && refused_whole > 100);
+}
+
+#[test]
+fn a_block_names_the_accounts_of_a_transfer_and_the_globals_and_nothing_else() {
+    use mine_kernel::testkit::{id, keys};
+    use mine_kernel::{BlockInputs, Item, MinerShare, MiningClose, Params, Tx, TxBody, MINE};
+    let mut state = State::genesis(Params::settled(keys(), 0)).unwrap();
+    let mine = BlockInputs {
+        height: 1,
+        time_ms: 3 * 3_600_000,
+        beacon: None,
+        items: vec![Item::Mining(MiningClose {
+            epoch: 0,
+            shares: (1..=50)
+                .map(|n| MinerShare {
+                    account: id(n),
+                    minutes: 1,
+                })
+                .collect(),
+        })],
+    };
+    let (_, changed) = apply_tracked(&mut state, &mine);
+    // Fifty miners and the treasury's key, and the globals.
+    assert_eq!(changed.len(), 52);
+    // The treasury sends one MINE to an account that exists: two accounts, and the globals.
+    let send = BlockInputs {
+        height: 2,
+        time_ms: 3 * 3_600_000,
+        beacon: None,
+        items: vec![Item::Tx(Tx {
+            signer: id(100),
+            nonce: 0,
+            body: TxBody::Transfer {
+                to: id(7),
+                asset: mine_kernel::Asset::Mine,
+                amount: MINE,
+                tag: 0,
+            },
+        })],
+    };
+    let (effects, changed) = apply_tracked(&mut state, &send);
+    assert_eq!(effects, vec![]);
+    assert_eq!(
+        changed,
+        vec![Key::Account(id(7)), Key::Account(id(100)), Key::Globals]
+    );
+}

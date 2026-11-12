@@ -444,12 +444,26 @@ pub(crate) fn settle(
     let (week, today) = (s.day / 7, s.day + 1);
     let enough = s.params.newcomer_week_heats.max(1);
     let seat_rake = add(add(burned, places), stakers) / table.seats.len() as Amount;
-    let house = table
-        .seats
-        .iter()
-        .filter(|seat| seat.payee == Payee::Bots)
-        .count();
-    let counts_as_loss = house >= s.params.net_loss_house_seats as usize;
+    // What the bot pool itself won or lost at this table, and so what each other seat lost to
+    // the pool or won from it. A house seat being at the table does not show where a seat's
+    // loss went: one account can lose to another beside it. Only the part of a seat's loss that
+    // ended in the pool counts toward a repayment from the pool, so that the pool never repays
+    // more than it took (GDD 9.3, "Paid back to accounts that have lost net"; the attribution
+    // is this lane's, after a security review).
+    let (mut house_in, mut house_out, mut lost, mut won) = (0, 0, 0, 0);
+    for (seat, paid) in table.seats.iter().zip(split) {
+        if seat.payee == Payee::Bots {
+            house_in = add(house_in, table.buy_in);
+            house_out = add(house_out, *paid);
+        } else {
+            lost = add(lost, table.buy_in.saturating_sub(*paid));
+            won = add(won, paid.saturating_sub(table.buy_in));
+        }
+    }
+    let (pool_won, pool_lost) = (
+        house_out.saturating_sub(house_in).min(lost),
+        house_in.saturating_sub(house_out).min(won),
+    );
     for (seat, paid) in table.seats.iter().zip(split) {
         let Some(who) = earner(s, seat.payee) else {
             continue;
@@ -461,10 +475,16 @@ pub(crate) fn settle(
             s.revenue
                 .played_today
                 .insert(who, add(played, table.buy_in));
-            if counts_as_loss {
+            // This seat's share of what the pool won, by its share of the seats' losses; or
+            // of what the pool lost, by its share of the seats' winnings.
+            let to_pool =
+                crate::rules::share_of(pool_won, table.buy_in.saturating_sub(*paid), lost);
+            let from_pool =
+                crate::rules::share_of(pool_lost, paid.saturating_sub(table.buy_in), won);
+            if to_pool > 0 || from_pool > 0 {
                 let account = s.account(who);
-                account.table_in = add(account.table_in, table.buy_in);
-                account.table_out = add(account.table_out, *paid);
+                account.lost_to_pool = add(account.lost_to_pool, to_pool);
+                account.won_from_pool = add(account.won_from_pool, from_pool);
             }
         }
         let account = s.account(who);
@@ -530,11 +550,16 @@ pub(crate) fn sweep(s: &mut State, gap: bool, effects: &mut Vec<Effect>) {
     }
     // Table numbers rise with time, so the oldest tables come first and the walk stops at the
     // first one young enough.
-    while let Some((&id, table)) = s.tables.iter().next() {
-        if s.time_ms - table.opened_ms.min(s.time_ms) <= s.params.table_max_ms {
-            break;
+    loop {
+        let oldest = s.tables.iter().next().map(|(id, t)| (*id, t.opened_ms));
+        match oldest {
+            Some((id, opened_ms))
+                if s.time_ms - opened_ms.min(s.time_ms) > s.params.table_max_ms =>
+            {
+                return_table(s, id, Returned::TooOld, effects)
+            }
+            _ => break,
         }
-        return_table(s, id, Returned::TooOld, effects);
     }
 }
 

@@ -159,11 +159,6 @@ pub struct Params {
     /// For the rule that pays net losers back: the most of a net loss that is repaid, in basis
     /// points: 4,000, two fifths (GDD 9.3, the table of rules).
     pub net_loss_repaid_bps: u32,
-    /// For the same rule: a heat counts toward a net loss only if at least this many house seats
-    /// sat at its table: 1. Two accounts of one owner alone at a table could otherwise pass MINE
-    /// from one to the other and be repaid two fifths of it. Zero counts every public heat.
-    /// [Proposed by the kernel lane]
-    pub net_loss_house_seats: u8,
     /// A table with more house seats than this is a table kept waiting: allowed only at the
     /// lowest tier, and only beside buy-ins of a grant's bound MINE (10.7, invariant 6). 3, the
     /// largest minimum of house seats that section 7 gives a game [H; this lane's reading].
@@ -351,7 +346,6 @@ impl Params {
             pool_top_bps: 100,
             pool_payout: PoolPayout::Faucet,
             net_loss_repaid_bps: 4_000,
-            net_loss_house_seats: 1,
             house_seats_most: 3,
             min_new_account: MINE,
             evidence_bounty: 1_000 * MINE,

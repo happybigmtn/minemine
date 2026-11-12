@@ -121,6 +121,15 @@ pub fn weeks_played(weeks: u8, last: u64, week: u64) -> u8 {
     }
 }
 
+/// `whole * part / of`, rounded down, and nothing where there is nothing to share.
+pub fn share_of(whole: Amount, part: Amount, of: Amount) -> Amount {
+    if whole == 0 || part == 0 || of == 0 {
+        0
+    } else {
+        crate::num::mul_div(whole, part.min(of), of)
+    }
+}
+
 /// The size of the bank's trade, in Embers (GDD 9.5, the bank's lines 4 and 5): a share of the
 /// pool's Embers, and never more than a share of what the bank itself holds, counted in Embers at
 /// the pool's price. `own_worth` is that count.
