@@ -32,6 +32,10 @@ struct Player {
     called: Option<i64>,
     /// Its view showed its own call locked during a sealed phase.
     saw_own_call: bool,
+    /// The next block reaches it with no proof of the table: its leaf is then stale.
+    starve: bool,
+    /// It was refused a move on a stale leaf in a sealed phase, and sent nothing.
+    refused_stale: bool,
     /// It sent a reveal, and the block's proven verdict on it.
     reveals_sent: usize,
     reveals_in: usize,
@@ -50,6 +54,8 @@ impl Player {
             seat: None,
             called: None,
             saw_own_call: false,
+            starve: false,
+            refused_stale: false,
             reveals_sent: 0,
             reveals_in: 0,
             outcomes: Vec::new(),
@@ -186,6 +192,27 @@ fn high_or_low_is_played_with_sealed_calls_from_a_page() {
             }
         }
         for (index, p) in players.iter_mut().enumerate() {
+            if p.starve {
+                // A gateway leaves the table out of this block: the page holds the block final but
+                // its leaf of the table is now one block old, in a sealed phase.
+                let mut sub = p.subscription();
+                sub.table = None;
+                sub.proofs = false;
+                sub.seat = None;
+                let message = block_message(&published, &sub);
+                Json::parse(&p.page.block(&message.canonical())).unwrap();
+                let tried = p
+                    .page
+                    .act(&Json::obj([("type", Json::from("high"))]).canonical());
+                assert_eq!(
+                    tried.as_ref().err().map(String::as_str),
+                    Some("not taking actions now"),
+                    "no move goes out, in the clear or sealed, on a stale leaf: {tried:?}"
+                );
+                p.starve = false;
+                p.refused_stale = true;
+                continue;
+            }
             let message = block_message(&published, &p.subscription());
             let answer = Json::parse(&p.page.block(&message.canonical())).unwrap();
             for block in field(&answer, &["blocks"]).as_arr().unwrap_or(&[]) {
@@ -239,6 +266,10 @@ fn high_or_low_is_played_with_sealed_calls_from_a_page() {
                 let open = field(view, &["legal"])
                     .as_arr()
                     .is_some_and(|l| !l.is_empty());
+                if index == 0 && sealed_phase && open && round == Some(2) && !p.refused_stale {
+                    p.starve = true;
+                    continue;
+                }
                 if sealed_phase && open && round.is_some() && p.called != round {
                     p.called = round;
                     let side = if index == 0 { "high" } else { "low" };
@@ -299,6 +330,7 @@ fn high_or_low_is_played_with_sealed_calls_from_a_page() {
     assert_eq!(withheld_round, Some(3));
     let (a, b) = (&players[0], &players[1]);
     assert!(a.saw_own_call && b.saw_own_call);
+    assert!(a.refused_stale, "the stale leaf was tried");
     // Page 0 revealed every round; page 1 every round but the one it withheld.
     assert_eq!(a.reveals_in, 5, "{:?}", a.outcomes);
     assert_eq!(b.reveals_in, 4, "{:?}", b.outcomes);

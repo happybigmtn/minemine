@@ -57,7 +57,8 @@ pub trait Play: Send + Sync {
     /// When the current phase began, on the table's clock.
     fn phase_started_at(&self) -> i64;
     /// What a house seat sends now, by the game's published house strategy, drawing only from
-    /// `seed` (GDD decisions 62 and 64). Nothing it reads is hidden from any seat.
+    /// `seed` (GDD decisions 62 and 64). The table layer calls it at a phase's close with a seed
+    /// nobody knew before the close.
     fn house(&self, seat: Seat, now: i64, seed: &Hash) -> Vec<Action>;
     /// What one seat, or a spectator, may see.
     fn view(&self, seat: Option<Seat>, now: i64) -> Option<Json>;
@@ -76,9 +77,10 @@ where
 {
     /// `state_json` read back. None if the JSON is not a state this game writes.
     fn state_from_json(j: &Json) -> Option<Self::State>;
-    /// The actions a house seat sends `ms_in` into the current act phase. Called again and again
-    /// through the phase with the same `rng` seed, so a strategy that waits for its moment and
-    /// then acts sends each action once. Integer only.
+    /// The actions a house seat sends in the current act phase, `ms_in` into it. The table layer
+    /// calls it once, when the phase's clock has ended, with the state as every seat left it
+    /// and a generator drawn from a seed fixed only after the close (`state.rs`, `house_draw`).
+    /// Integer only.
     fn house(s: &Self::State, seat: Seat, ms_in: i64, rng: &mut Rng) -> Vec<Action>;
     /// Mark in the game's view of a seat's table that `sealed` seats have sealed a move in the
     /// sealed phase in play, where the board shows that (High or Low's `locked`). The view is the
@@ -101,8 +103,8 @@ impl Port for HighLow {
         mine_highlow::state_from_json(j)
     }
 
-    fn house(s: &Self::State, seat: Seat, _: i64, _: &mut Rng) -> Vec<Action> {
-        mine_highlow::house(s, seat)
+    fn house(s: &Self::State, seat: Seat, _: i64, rng: &mut Rng) -> Vec<Action> {
+        mine_highlow::house(s, seat, rng)
     }
 
     fn mark_sealed(table: &mut Json, sealed: &[Seat]) {
@@ -438,6 +440,9 @@ pub struct Game {
     pub house_min: usize,
     /// Checks a seat's view against the heat a proven leaf commits to: [`check_view`] for this game.
     pub check_view: CheckView,
+    /// Whether any act phase of the game is sealed. A client of such a game sends an action in
+    /// the clear only when a fresh proven leaf shows the phase in play open (`chain/web`).
+    pub sealed_phases: bool,
     /// Whether a proven leaf's heat is in a sealed act phase: [`sealed_now`] for this game.
     pub sealed_now: fn(&Json) -> bool,
     /// A seat's own view of a sealed phase: [`preview`] for this game.
@@ -536,6 +541,7 @@ static CATALOGUE: &[Game] = &[
         options: roulette_options,
         house_min: 4,
         check_view: check_view::<Roulette>,
+        sealed_phases: false,
         sealed_now: sealed_now::<Roulette>,
         preview: preview::<Roulette>,
         make: make::<Roulette>,
@@ -552,6 +558,7 @@ static CATALOGUE: &[Game] = &[
         options: highlow_options,
         house_min: 0,
         check_view: check_view::<HighLow>,
+        sealed_phases: true,
         sealed_now: sealed_now::<HighLow>,
         preview: preview::<HighLow>,
         make: make::<HighLow>,
@@ -569,6 +576,7 @@ static CATALOGUE: &[Game] = &[
         options: testgame::options,
         house_min: 0,
         check_view: check_view::<testgame::Breaks>,
+        sealed_phases: false,
         sealed_now: sealed_now::<testgame::Breaks>,
         preview: preview::<testgame::Breaks>,
         make: make::<testgame::Breaks>,

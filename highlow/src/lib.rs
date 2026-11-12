@@ -215,20 +215,33 @@ fn spec(kind: &str, label: &str, keys: &str, group: &str) -> ActionSpec {
     }
 }
 
-/// The house's play: the side the odds favour, and the double in the last round. It is the
-/// `odds` preset of the TypeScript, the strongest the app ships (the other two give the likely
-/// side away at random). Integer only, and it reads nothing a seat could not see.
-pub fn house(s: &HighLowState, seat: Seat) -> Vec<Action> {
+/// The house's play: the app's `contrarian` preset (`games/highlow/game.ts`, `below` 0.9). When
+/// the likely side's chance is under nine in ten it calls the other side seven times in ten;
+/// otherwise the likely side; and it doubles in the last round. A call that is a function of the
+/// card alone (the `odds` preset) is read by every seat before it seals its own, whatever the
+/// chain hides; this one is a draw the chain makes after the calls are sealed
+/// (`docs/build/GAMES.md`, "A house seat's move is drawn after the close"). Against a crowd on the
+/// likely side it is also the better call: at 9 in 12 with seven others on the likely side, the
+/// likely side is worth 0.75 x 120 / 8 = 11 points, the other side alone 0.25 x 120 = 30.
+/// Integer only: the roll is `rng.int(10) < 7` where the app draws a fraction under 0.7.
+pub fn house(s: &HighLowState, seat: Seat, rng: &mut Rng) -> Vec<Action> {
     if s.over || s.stage != Stage::Pick || s.picks.get(seat).copied().flatten().is_some() {
         return Vec::new();
     }
     let odds = high_odds(s.card);
-    let likely = if odds * 2 >= RANKS - 1 {
-        Side::High
+    let (likely, other) = if odds * 2 >= RANKS - 1 {
+        (Side::High, Side::Low)
     } else {
-        Side::Low
+        (Side::Low, Side::High)
     };
-    let mut actions = vec![Action::new(likely.as_str())];
+    let best = odds.max(RANKS - 1 - odds);
+    // chance < 0.9, with chance = best / 12.
+    let side = if best * 10 < 9 * (RANKS - 1) && rng.int(10) < 7 {
+        other
+    } else {
+        likely
+    };
+    let mut actions = vec![Action::new(side.as_str())];
     if s.doubles_left.get(seat).copied().unwrap_or(0) > 0 && multiplier(s) > 1 {
         actions.push(Action::new("double"));
     }

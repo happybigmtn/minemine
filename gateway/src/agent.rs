@@ -684,6 +684,11 @@ impl Agent {
                     if view.me != Some(my_seat) || view.phase.kind != PhaseKind::Act {
                         continue;
                     }
+                    // This agent does not seal. In a sealed phase it sends nothing: an action in
+                    // the clear would show its move in a public block before the others sealed.
+                    if view.phase.sealed {
+                        continue;
+                    }
                     let actions: Vec<Action> = strategy.decide(&view, &mut choice);
                     if actions.is_empty() {
                         continue;

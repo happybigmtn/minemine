@@ -93,6 +93,18 @@ pub enum Stage {
         /// When the window ends, on the table's clock.
         until: i64,
     },
+    /// An open act phase of a table with house seats ended at `end`. The engine is held there
+    /// until the seed of view `target` is known, the first view after the block that closed the
+    /// phase: the house seats' moves are drawn from it (`house_draw`), so nobody could know them
+    /// while any seat could still choose.
+    House {
+        /// The round.
+        round: u32,
+        /// When the act phase ended.
+        end: i64,
+        /// The view whose seed the house seats draw from.
+        target: SeedId,
+    },
     /// A sealed act phase ended at `end` (GDD 10.5): no action was shown while it ran, only
     /// seals. Each seat that sealed sends what it sealed until `until`.
     Reveal {
@@ -102,14 +114,20 @@ pub enum Stage {
         until: i64,
         /// When the act phase ended.
         end: i64,
+        /// The view whose seed the house seats draw from: the first after the block that closed
+        /// the sealing.
+        target: SeedId,
     },
-    /// The reveal window is over. The next block hands the engine the house seats' actions and
-    /// every revealed action, at their seal times, and closes the phase.
+    /// The reveal window is over. Once the seed of `target` is known, the next block hands the
+    /// engine the house seats' actions and every revealed action, at their seal times, and closes
+    /// the phase.
     Revealed {
         /// The round.
         round: u32,
         /// When the act phase ended.
         end: i64,
+        /// The view whose seed the house seats draw from.
+        target: SeedId,
     },
     /// The window is over. The round waits for the seed of the view after the opening block's.
     Seed {
@@ -180,6 +198,18 @@ pub fn seal_hash(table: u64, phase: usize, seat: usize, salt: &Hash, actions: &s
     keccak256(&data)
 }
 
+/// What the house seats of a table draw from for a phase: keccak256 of `draupnir/house-draw/v1`,
+/// the table's house seed and the chain's seed of the first view after the block that closed the
+/// phase. That seed is a threshold signature no one short of a quorum of validators can make or
+/// know before the view; the house seed (the heat's seed, which mixes every seat's commitment,
+/// and each round's seed) keeps one view's seed from serving two tables alike.
+pub fn house_draw(house_seed: &Hash, chain_seed: &Hash) -> Hash {
+    let mut data = b"draupnir/house-draw/v1".to_vec();
+    data.extend_from_slice(house_seed);
+    data.extend_from_slice(chain_seed);
+    keccak256(&data)
+}
+
 /// The most actions one seal may hold.
 pub const MAX_SEALED: usize = 16;
 
@@ -237,8 +267,9 @@ pub struct Table {
     house_seed: Hash,
     /// The seals of the sealed phase in play, in the order they were sent.
     seals: Vec<Seal>,
-    /// The phase's actions were just handed over from seals: its close opens the window from now.
-    revealed: bool,
+    /// The phase was held past its clock (seals to reveal, or house seats to draw for), and its
+    /// actions were just handed over: its close opens the window from now.
+    held: bool,
 }
 
 impl Clone for Table {
@@ -261,7 +292,7 @@ impl Clone for Table {
             actions_root: self.actions_root,
             house_seed: self.house_seed,
             seals: self.seals.clone(),
-            revealed: self.revealed,
+            held: self.held,
         }
     }
 }
@@ -295,16 +326,32 @@ fn stage_json(stage: &Stage) -> Json {
             ("input", Json::from(hex(input))),
             ("windowEnd", Json::Int(*window_end)),
         ]),
-        Stage::Reveal { round, until, end } => Json::obj([
+        Stage::House { round, end, target } => Json::obj([
+            ("t", Json::from("house")),
+            ("round", Json::from(*round)),
+            ("end", Json::Int(*end)),
+            ("term", Json::from(target.term.to_string())),
+            ("view", Json::from(target.view.to_string())),
+        ]),
+        Stage::Reveal {
+            round,
+            until,
+            end,
+            target,
+        } => Json::obj([
             ("t", Json::from("reveal")),
             ("round", Json::from(*round)),
             ("until", Json::Int(*until)),
             ("end", Json::Int(*end)),
+            ("term", Json::from(target.term.to_string())),
+            ("view", Json::from(target.view.to_string())),
         ]),
-        Stage::Revealed { round, end } => Json::obj([
+        Stage::Revealed { round, end, target } => Json::obj([
             ("t", Json::from("revealed")),
             ("round", Json::from(*round)),
             ("end", Json::Int(*end)),
+            ("term", Json::from(target.term.to_string())),
+            ("view", Json::from(target.view.to_string())),
         ]),
         Stage::Done => Json::obj([("t", Json::from("done"))]),
         Stage::Broken => Json::obj([("t", Json::from("broken"))]),
@@ -803,37 +850,61 @@ impl Tables {
         let table = self.tables.get_mut(&id).expect("the table exists");
         match table.stage.clone() {
             Stage::Play => {
-                let mut events = Vec::new();
-                // The house seats move first, by their published strategy (GDD decision 64). In a
-                // sealed phase they move when the seals open, like everyone else.
-                if table.heat.acting() && !table.heat.sealed() {
-                    let end = table.heat.phase_end().unwrap_or(clock);
-                    events.extend(Self::house_moves(table, clock.min(end - 1)));
-                }
-                if table.heat.sealed() {
-                    let end = table.heat.phase_end().unwrap_or(clock);
-                    if clock >= end {
-                        // The engine is held at the end of the phase until the seals are opened.
-                        table.stage = Stage::Reveal {
-                            round: table.heat.round(),
+                // An act phase whose clock has ended is held there if it is sealed (the seals are
+                // opened first) or if house seats sit at the table (they move at the close, by
+                // their published strategy, drawing from a seed nobody knew before it: GDD
+                // decisions 62 and 64, and docs/build/GAMES.md). The block that holds it takes no
+                // more actions, so every seat's choice is in a block before the seed's view.
+                let end = table.heat.phase_end().unwrap_or(clock);
+                let house = table.seats.iter().any(|s| s.house);
+                if table.heat.acting() && clock >= end && (table.heat.sealed() || house) {
+                    let round = table.heat.round();
+                    table.stage = if table.heat.sealed() {
+                        Stage::Reveal {
+                            round,
                             until: end + window,
                             end,
-                        };
-                        self.touch_table(id);
+                            target: ctx.next,
+                        }
                     } else {
-                        events.extend(table.heat.tick(clock));
-                    }
-                } else {
-                    events.extend(table.heat.tick(clock));
+                        Stage::House {
+                            round,
+                            end,
+                            target: ctx.next,
+                        }
+                    };
+                    self.touch_table(id);
+                    return;
                 }
+                let events = table.heat.tick(clock);
                 if !events.is_empty() {
                     self.handle(id, events, kernel, items, out);
                 }
             }
-            Stage::Revealed { end, .. } => {
-                // The house seats' choices first, from the state as the phase ended; then every
-                // revealed action at the time it was sealed. Nobody saw another seat's choice.
-                let mut events = Self::house_moves(table, end - 1);
+            Stage::House { end, target, .. } => {
+                let Some(seed) = ctx.seeds.get(&target) else {
+                    return;
+                };
+                let draw = house_draw(&table.house_seed, seed);
+                let mut events = Self::house_moves(table, end - 1, &draw);
+                table.held = true;
+                table.stage = Stage::Play;
+                events.extend(table.heat.tick(end));
+                events.extend(table.heat.tick(clock));
+                self.handle(id, events, kernel, items, out);
+                if let Some(table) = self.tables.get_mut(&id) {
+                    table.held = false;
+                }
+            }
+            Stage::Revealed { end, target, .. } => {
+                let Some(seed) = ctx.seeds.get(&target) else {
+                    return;
+                };
+                // The house seats' choices first, from the state as the phase ended and a draw
+                // fixed after the sealing closed; then every revealed action at the time it was
+                // sealed. Nobody saw another seat's choice, the house's included.
+                let draw = house_draw(&table.house_seed, seed);
+                let mut events = Self::house_moves(table, end - 1, &draw);
                 let mut seals = std::mem::take(&mut table.seals);
                 seals.sort_by_key(|s| s.at);
                 for seal in seals {
@@ -841,13 +912,13 @@ impl Tables {
                         events.extend(table.heat.act(seal.seat, &action, seal.at.min(end - 1)).1);
                     }
                 }
-                table.revealed = true;
+                table.held = true;
                 table.stage = Stage::Play;
                 events.extend(table.heat.tick(end));
                 events.extend(table.heat.tick(clock));
                 self.handle(id, events, kernel, items, out);
                 if let Some(table) = self.tables.get_mut(&id) {
-                    table.revealed = false;
+                    table.held = false;
                 }
             }
             Stage::Seed {
@@ -891,16 +962,17 @@ impl Tables {
         }
     }
 
-    /// What every house seat of a table sends at `at`, handed to the engine. Their actions are
-    /// not folded into the actions' hash: they are the chain's own, computed from what the leaf
-    /// already holds, and no transaction carries them.
-    fn house_moves(table: &mut Table, at: i64) -> Vec<HeatEvent> {
+    /// What every house seat of a table sends at `at`, the phase's last instant, handed to the
+    /// engine. Their actions are not folded into the actions' hash: they are the chain's own,
+    /// computed from what the leaf holds and the seed of the stage's target view, and no
+    /// transaction carries them.
+    fn house_moves(table: &mut Table, at: i64, draw: &Hash) -> Vec<HeatEvent> {
         let mut events = Vec::new();
         for seat in 0..table.seats.len() {
             if !table.seats[seat].house {
                 continue;
             }
-            for action in table.heat.house(seat, at, &table.house_seed) {
+            for action in table.heat.house(seat, at, draw) {
                 events.extend(table.heat.act(seat, &action, at).1);
             }
         }
@@ -994,8 +1066,8 @@ impl Tables {
                 HeatEvent::Closed { at, round } => {
                     table.round = round;
                     table.opened_now = vec![None; table.seats.len()];
-                    // After a reveal window the links' window opens now, not at the phase's end.
-                    let from = if table.revealed { clock.max(at) } else { at };
+                    // After a held close the links' window opens now, not at the phase's end.
+                    let from = if table.held { clock.max(at) } else { at };
                     table.stage = Stage::Opening {
                         round,
                         until: from + window,
@@ -1128,7 +1200,7 @@ impl Tables {
             actions_root: [0; 32],
             house_seed: keccak256(&house_seed),
             seals: Vec::new(),
-            revealed: false,
+            held: false,
             heat,
         };
         self.next_table += 1;
@@ -1737,7 +1809,13 @@ impl Tables {
         let ids: Vec<u64> = self.tables.keys().copied().collect();
         for id in ids {
             let table = self.tables.get_mut(&id).expect("the table exists");
-            if let Stage::Reveal { round, until, end } = table.stage {
+            if let Stage::Reveal {
+                round,
+                until,
+                end,
+                target,
+            } = table.stage
+            {
                 if clock >= until {
                     // A seat that sealed and did not reveal has withheld its move: like a missed
                     // link, it is given the worst result the round allows.
@@ -1755,7 +1833,7 @@ impl Tables {
                             });
                         }
                     }
-                    table.stage = Stage::Revealed { round, end };
+                    table.stage = Stage::Revealed { round, end, target };
                     self.dirty.insert(table_key(id));
                 }
                 continue;

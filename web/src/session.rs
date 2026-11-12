@@ -190,6 +190,9 @@ pub enum Error {
     BadAction,
     /// The chain has no such tier.
     NoSuchTier,
+    /// The game seals some of its phases, and no proven leaf of the latest final block shows the
+    /// phase in play taking actions: the move is not sent, in the clear or at all.
+    NotOpen,
 }
 
 impl Error {
@@ -203,6 +206,7 @@ impl Error {
             Error::NotSeated => "no proven seat at a table".into(),
             Error::BadAction => "the action is not well formed".into(),
             Error::NoSuchTier => "the chain has no such tier".into(),
+            Error::NotOpen => "not taking actions now".into(),
         }
     }
 }
@@ -662,12 +666,17 @@ impl Session {
         keccak256(&input)
     }
 
-    /// The engine's phase index, if the followed table's last proven leaf shows this seat
-    /// seated and a sealed act phase taking seals.
-    fn sealed_phase(&self) -> Option<u64> {
+    /// The phase in play, as the followed table's leaf proven under the **latest** final block
+    /// shows it: the engine's phase index and whether the phase is sealed. None if there is no
+    /// such leaf, if it is older than the newest block this session holds final, or if the
+    /// table is not taking actions.
+    fn phase_now(&self) -> Option<(u64, bool)> {
         let table = self.table.as_ref()?;
         table.seat?;
-        let (_, leaf) = table.leaf.as_ref()?;
+        let (height, leaf) = table.leaf.as_ref()?;
+        if Some(*height) != self.light.height() {
+            return None;
+        }
         let summary = leaf.get("summary")?;
         if text(summary.get("stage")?, "t") != "play"
             || summary.get("acting")?.as_bool() != Some(true)
@@ -676,10 +685,20 @@ impl Session {
         }
         let heat = leaf.get("heat")?;
         let game = mine_table::games::game(GameId(u32::try_from(int(summary, "game")).ok()?))?;
-        if !(game.sealed_now)(heat) {
-            return None;
-        }
-        u64::try_from(heat.get("phaseIndex")?.as_int()?).ok()
+        let phase = u64::try_from(heat.get("phaseIndex")?.as_int()?).ok()?;
+        Some((phase, (game.sealed_now)(heat)))
+    }
+
+    /// Whether the followed table's game seals any of its phases, by its last proven leaf. A
+    /// table with no proven leaf yet counts as one that does.
+    fn seals_phases(&self) -> bool {
+        self.table
+            .as_ref()
+            .and_then(|t| t.leaf.as_ref())
+            .and_then(|(_, leaf)| leaf.get("summary"))
+            .and_then(|s| u32::try_from(int(s, "game")).ok())
+            .and_then(|g| mine_table::games::game(GameId(g)))
+            .is_none_or(|g| g.sealed_phases)
     }
 
     /// What this account has sealed and not yet seen revealed, for the device to keep.
@@ -800,9 +819,16 @@ impl Session {
             .and_then(|j| mine_core::Action::from_json(&j).ok())
             .ok_or(Error::BadAction)?;
         let (id, seat) = (table.id, table.seat.ok_or(Error::NotSeated)?);
+        // Fail closed. In a game that seals phases, an action goes out in the clear only when the
+        // leaf of the latest final block proves the phase in play open; without such a leaf it
+        // is not sent at all, because a phase that is sealed by now would show it to everyone.
+        let now = self.phase_now();
+        if now.is_none() && self.seals_phases() {
+            return Err(Error::NotOpen);
+        }
         // In a sealed phase the action does not go out: a seal of every action of the phase so
         // far does, and replaces the last one. The actions are revealed when the window opens.
-        if let Some(phase) = self.sealed_phase() {
+        if let Some((phase, true)) = now {
             let mut actions = match &self.sealing {
                 Some(s) if s.table == id && s.phase == phase => s.actions.clone(),
                 _ => Vec::new(),
