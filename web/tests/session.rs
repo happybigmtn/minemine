@@ -669,3 +669,60 @@ fn a_seat_is_not_talked_off_its_table_and_keeps_its_secret() {
         "the secret went with the session to the table its leaf seats it at"
     );
 }
+
+#[test]
+fn a_release_is_believed_only_from_the_hold_and_the_balance_both_proven() {
+    // One buy-in at the lowest tier with nobody else: it waits, and is released after three
+    // waits of a minute. A gateway that says "released" early changes nothing.
+    let mut world = World::new(local());
+    let player = world.sim.local.player_key(0);
+    let me = hex(&key_of(&player.public_key()));
+    let mut page = Page::new(&world.anchor(), &key_hex(&player)).unwrap();
+    page.describe(&world.description().canonical()).unwrap();
+    let enter = Json::parse(&page.enter(0, 0)).unwrap();
+    let mut txs =
+        vec![Tx::decode(&parse_hex(field(&enter, &["tx"]).as_str().unwrap()).unwrap()).unwrap()];
+    let mut released_at = None;
+    for step in 0..2_000 {
+        let outcome = world.sim.block(1_000, std::mem::take(&mut txs));
+        let block = world.sim.last.clone().unwrap();
+        let published = mine_node::app::Published {
+            digest: block.digest(),
+            certificate: Some(world.certify(&block)),
+            chain: std::sync::Arc::new(world.sim.chain.clone()),
+            outcome: std::sync::Arc::new(outcome),
+            block: std::sync::Arc::new(block),
+        };
+        let sub = Subscription {
+            on: true,
+            full: true,
+            watch: page.0.watch(),
+            ..Subscription::default()
+        };
+        let mut message = block_message(&published, &sub);
+        let truly = field(&message, &["events"])
+            .as_arr()
+            .unwrap()
+            .iter()
+            .any(|e| field(&e.as_arr().unwrap()[1], &["t"]).as_str() == Some("released"));
+        if step == 3 {
+            // The lie: the event, with nothing in the state behind it.
+            let lie = Json::arr([
+                Json::Int(-1),
+                Json::obj([
+                    ("t", Json::from("released")),
+                    ("key", Json::from(me.as_str())),
+                ]),
+            ]);
+            set(&mut message, &["events"], Json::Arr(vec![lie]));
+        }
+        let taken = blocks(&page.block(&message.canonical()));
+        let said = field(&taken[0], &["released"]).as_bool().unwrap();
+        assert_eq!(said, truly, "block {step}");
+        if said {
+            released_at = Some(step);
+            break;
+        }
+    }
+    assert!(released_at.unwrap() > 100, "three waits of a minute");
+}

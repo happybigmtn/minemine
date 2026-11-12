@@ -231,6 +231,8 @@ struct Rake {
 struct Entering {
     lobby: Lobby,
     secret: Hash,
+    /// The account's MINE, bound and not, at the last block that proved the buy-in held.
+    held_at: Option<u128>,
 }
 
 /// The table this session follows.
@@ -272,6 +274,11 @@ pub struct Checked {
     /// The table layer's events as the gateway told them. Not proven: they drive what is shown
     /// between proven states, never what is believed about money or rounds.
     pub events: Vec<Json>,
+    /// The sequence number of this seat's last action the table has counted, from the leaf.
+    pub last_seq: Option<u64>,
+    /// A buy-in that waited for a seat was released: the hold is proven gone and the account
+    /// is proven to hold the buy-in again. Never set on a gateway's word.
+    pub released: bool,
     /// The heat's end, when the table is proven gone.
     pub settled: Option<Json>,
     /// Transactions the session wants sent now: the opening of the round the leaf proves open.
@@ -318,6 +325,13 @@ impl Checked {
                 },
             ),
             ("seat", self.seat.map(Json::from).unwrap_or(Json::Null)),
+            (
+                "lastSeq",
+                self.last_seq
+                    .map(|s| Json::Int(s as i64))
+                    .unwrap_or(Json::Null),
+            ),
+            ("released", Json::Bool(self.released)),
             ("view", self.view.clone().unwrap_or(Json::Null)),
             (
                 "viewRefused",
@@ -586,7 +600,11 @@ impl Session {
     pub fn enter(&mut self, tier: u8, nonce: u64) -> Signed {
         let secret = self.secret(nonce);
         let lobby = Lobby { tier, room: 0 };
-        self.entering = Some(Entering { lobby, secret });
+        self.entering = Some(Entering {
+            lobby,
+            secret,
+            held_at: None,
+        });
         self.table = None;
         self.seq = 0;
         let commit = Commit {
@@ -606,6 +624,7 @@ impl Session {
         self.entering = Some(Entering {
             lobby: Lobby { tier, room: 0 },
             secret: self.secret(heat),
+            held_at: None,
         });
     }
 
@@ -832,6 +851,23 @@ impl Session {
             }
         });
 
+        // A buy-in that was proven held and is proven held no longer, with the account proven
+        // to hold it again, was released. A buy-in that was seated leaves the hold too, but
+        // the MINE does not come back.
+        if let (Some(e), Some(held), Some(account)) = (self.entering.as_mut(), hold, out.account) {
+            let total = account.mine + account.bound;
+            if held {
+                e.held_at = Some(total);
+            } else if let (Some(was), Some(buy_in)) =
+                (e.held_at, self.tiers.get(e.lobby.tier as usize))
+            {
+                if total >= was + buy_in {
+                    out.released = true;
+                    self.entering = None;
+                }
+            }
+        }
+
         // The table, proven. The key is computed from the table's number and the height is the
         // block's own (`proven_leaf`).
         let previous = self.table.as_ref().and_then(|t| t.leaf.clone());
@@ -862,6 +898,7 @@ impl Session {
                     .and_then(|s| text(s, "lastSeq").parse::<u64>().ok())
                     .unwrap_or(0);
                 self.seq = self.seq.max(last_seq);
+                out.last_seq = Some(last_seq);
             }
         }
 
