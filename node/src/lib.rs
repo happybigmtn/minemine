@@ -6,6 +6,9 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+// The consensus application and the validator need a runtime and a network; a client compiled to
+// WebAssembly (chain/web) takes only the bytes, the execution and the proofs.
+#[cfg(not(target_arch = "wasm32"))]
 pub mod app;
 pub mod ceremony;
 pub mod codec;
@@ -17,4 +20,5 @@ pub mod local;
 pub mod sim;
 pub mod tree;
 pub mod types;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod validator;

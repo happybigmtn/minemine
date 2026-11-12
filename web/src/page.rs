@@ -1,0 +1,149 @@
+//! The session as a page calls it: every argument is text or a small number, every answer is
+//! JSON as text. `wasm.rs` exports exactly this, so the native tests of this file are tests of
+//! what the browser runs.
+use crate::session::{Error, Session, Signed, Taken};
+use mine_core::{hex, parse_hex, Json};
+use mine_node::types::Key;
+
+/// A session behind text.
+pub struct Page(pub Session);
+
+fn key(text: &str) -> Result<Key, String> {
+    parse_hex(text)
+        .and_then(|b| b.try_into().ok())
+        .ok_or_else(|| "not 32 bytes of hex".to_string())
+}
+
+fn signed(tx: Signed) -> String {
+    tx.to_json().canonical()
+}
+
+impl Page {
+    /// A session from the anchor and the account's key, both hex.
+    pub fn new(anchor: &str, secret_key: &str) -> Result<Page, String> {
+        let anchor = parse_hex(anchor).ok_or_else(|| Error::BadAnchor.text())?;
+        let secret_key = parse_hex(secret_key).ok_or_else(|| Error::BadKey.text())?;
+        Session::new(&anchor, &secret_key)
+            .map(Page)
+            .map_err(|e| e.text())
+    }
+
+    /// The account's address: its ed25519 public key, hex.
+    pub fn address(&self) -> String {
+        hex(&self.0.address())
+    }
+
+    /// The chain's id, hex.
+    pub fn chain_id(&self) -> String {
+        hex(&self.0.light().chain_id())
+    }
+
+    /// The leaves a subscription should watch, as a JSON array of hex keys.
+    pub fn watch(&self) -> String {
+        Json::Arr(self.0.watch().iter().map(|k| Json::from(hex(k))).collect()).canonical()
+    }
+
+    /// Check a gateway's description. Returns the rules it proves, as JSON.
+    pub fn describe(&mut self, description: &str) -> Result<String, String> {
+        let description = Json::parse(description).map_err(|_| "not JSON".to_string())?;
+        self.0
+            .describe(&description)
+            .map(Json::canonical)
+            .map_err(|e| e.text())
+    }
+
+    /// Take a gateway's `handoffs` answer. Returns the term the client now holds the key of.
+    pub fn handoffs(&mut self, reply: &str) -> Result<u64, String> {
+        let reply = Json::parse(reply).map_err(|_| "not JSON".to_string())?;
+        let mut term = self.0.light().term();
+        for h in reply.get("list").and_then(Json::as_arr).unwrap_or(&[]) {
+            let bytes = h
+                .as_str()
+                .and_then(parse_hex)
+                .ok_or_else(|| "a handoff is not hex".to_string())?;
+            term = self.0.handoff(&bytes).map_err(|e| e.text())?;
+        }
+        Ok(term)
+    }
+
+    /// The buy-in of a tier in the smallest unit, as a decimal, once the description is checked.
+    pub fn buy_in(&self, tier: u8) -> Option<String> {
+        self.0.buy_in(tier).map(|b| b.to_string())
+    }
+
+    /// A signed buy-in.
+    pub fn enter(&mut self, tier: u8, nonce: u64) -> String {
+        signed(self.0.enter(tier, nonce))
+    }
+
+    /// Take up a heat bought into before the page loaded.
+    pub fn resume(&mut self, tier: u8, heat: u64) {
+        self.0.resume(tier, heat)
+    }
+
+    /// A signed leaving of a lobby.
+    pub fn leave(&mut self, tier: u8, nonce: u64) -> String {
+        signed(self.0.leave(tier, nonce))
+    }
+
+    /// A signed transfer of MINE: `to` is hex, `amount` a decimal in the smallest unit.
+    pub fn transfer(&mut self, to: &str, amount: &str, nonce: u64) -> Result<String, String> {
+        let amount = amount.parse().map_err(|_| "not an amount".to_string())?;
+        Ok(signed(self.0.transfer(key(to)?, amount, nonce)))
+    }
+
+    /// Follow a table, named by its number as a decimal. False: the session is proven seated
+    /// at another table whose heat has not ended, and stays there.
+    pub fn follow(&mut self, table: &str) -> Result<bool, String> {
+        Ok(self.0.follow(
+            table
+                .parse()
+                .map_err(|_| "not a table's number".to_string())?,
+        ))
+    }
+
+    /// How the pool is split by place at a table of `seats`, in basis points, as JSON.
+    pub fn payout_bps(seats: usize) -> String {
+        Json::arr(mine_core::default_payout(seats)).canonical()
+    }
+
+    /// A signed action at the followed table.
+    pub fn act(&mut self, action: &str) -> Result<String, String> {
+        self.0.act(action).map(signed).map_err(|e| e.text())
+    }
+
+    /// Take a block message. The answer's `status` is `final` with `blocks`, `held`, or `bad`
+    /// with `error`.
+    pub fn block(&mut self, message: &str) -> String {
+        let status = |s: &str| ("status", Json::from(s));
+        let taken = Json::parse(message)
+            .map_err(|_| "not JSON".to_string())
+            .and_then(|m| self.0.block(&m).map_err(|e| e.text()));
+        match taken {
+            Ok(Taken::Held) => Json::obj([status("held")]),
+            Ok(Taken::Final(blocks)) => Json::obj([
+                status("final"),
+                (
+                    "blocks",
+                    Json::Arr(blocks.iter().map(|b| b.to_json()).collect()),
+                ),
+            ]),
+            Err(error) => Json::obj([status("bad"), ("error", Json::from(error))]),
+        }
+        .canonical()
+    }
+
+    /// What the session has checked so far.
+    pub fn stats(&self) -> String {
+        let light = self.0.light();
+        let n = |v: u64| Json::Int(v as i64);
+        Json::obj([
+            ("certificates", n(light.certificates)),
+            ("proofs", n(self.0.proofs)),
+            ("bad", n(self.0.bad)),
+            ("term", n(light.term())),
+            ("height", light.height().map(n).unwrap_or(Json::Null)),
+        ])
+        .canonical()
+    }
+}

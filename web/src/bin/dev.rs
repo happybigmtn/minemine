@@ -1,0 +1,180 @@
+//! Tools for the browser client's tests and its end-to-end run against a local network.
+//!
+//! `anchor` prints what a phone is built with for a local network. `grant` has the faucet give
+//! an address its first MINE. `house` keeps project bots waiting at the lowest tier and playing.
+//! `account` asks one gateway for an account. `transcript` plays a heat in one process and
+//! writes what the gateway streamed, for the client's tests to replay.
+//!
+//! The flags before the command are a local network's, as `chain/node/scripts/net.sh` writes
+//! them to `<run-dir>/flags`.
+#![forbid(unsafe_code)]
+
+#[cfg(target_arch = "wasm32")]
+fn main() {}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn main() {
+    native::main()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+mod native {
+    use clap::{Parser, Subcommand};
+    use mine_core::{hex, parse_hex, Json};
+    use mine_gateway::{
+        agent::{Agent, Conn},
+        light::Light,
+    };
+    use mine_kernel::{AccountId, TxBody};
+    use mine_node::local::Local;
+    use mine_web::harness;
+    use std::{
+        net::{Ipv4Addr, SocketAddr},
+        sync::Arc,
+        thread,
+    };
+
+    #[derive(Parser)]
+    struct Cli {
+        #[arg(long, default_value_t = 4)]
+        validators: usize,
+        #[arg(long, default_value_t = 256)]
+        players: usize,
+        #[arg(long, default_value_t = 4300)]
+        base_port: u16,
+        #[arg(long, default_value_t = 0)]
+        start_ms: u64,
+        #[arg(long, default_value_t = 60_000)]
+        tick_ms: i64,
+        #[arg(long, default_value_t = 200_000)]
+        delay_steps: u32,
+        #[arg(long, default_value_t = 100)]
+        ceremony_blocks: u64,
+        #[arg(long, default_value_t = 40)]
+        takeover_blocks: u64,
+        #[command(subcommand)]
+        command: Command,
+    }
+
+    #[derive(Subcommand)]
+    enum Command {
+        /// Print the anchor a phone is built with for this network, hex.
+        Anchor,
+        /// The faucet's first grant of bound MINE to an address.
+        Grant {
+            /// The address, hex.
+            #[arg(long)]
+            to: String,
+        },
+        /// Project bots that wait at the lowest tier and play every heat they are seated in.
+        House {
+            #[arg(long, default_value_t = 7)]
+            seats: usize,
+            /// Heats each bot plays; 0 is until stopped.
+            #[arg(long, default_value_t = 0)]
+            heats: u64,
+        },
+        /// One gateway's word on an account, as JSON.
+        Account {
+            /// The address, hex.
+            #[arg(long)]
+            address: String,
+            /// The validator whose gateway is asked.
+            #[arg(long, default_value_t = 0)]
+            index: usize,
+        },
+        /// Play a heat in one process and write what a replay needs.
+        Transcript {
+            #[arg(long)]
+            out: String,
+        },
+    }
+
+    fn gateways(local: &Local) -> Vec<SocketAddr> {
+        (0..local.validators)
+            .map(|i| SocketAddr::from((Ipv4Addr::LOCALHOST, local.gateway_port(i))))
+            .collect()
+    }
+
+    fn address(text: &str) -> AccountId {
+        let bytes = parse_hex(text)
+            .and_then(|b| b.try_into().ok())
+            .expect("an address is 32 bytes of hex");
+        AccountId(bytes)
+    }
+
+    pub fn main() {
+        let cli = Cli::parse();
+        let local = Local {
+            validators: cli.validators,
+            players: cli.players,
+            base_port: cli.base_port,
+            start_ms: cli.start_ms,
+            tick_ms: cli.tick_ms,
+            delay_steps: cli.delay_steps,
+            ceremony_blocks: cli.ceremony_blocks,
+            takeover_blocks: cli.takeover_blocks,
+        };
+        match cli.command {
+            Command::Anchor => {
+                let anchor = Light::anchor_of(&local.genesis()).expect("the genesis builds");
+                println!("{}", hex(&anchor.encode()));
+            }
+            Command::Grant { to } => {
+                let granted = Agent::new(
+                    &local.genesis(),
+                    gateways(&local),
+                    0,
+                    local.faucet_key(),
+                    false,
+                )
+                .kernel(TxBody::FaucetGrant {
+                    to: address(&to),
+                    daily: false,
+                });
+                println!("{}", if granted { "granted" } else { "refused" });
+                if !granted {
+                    std::process::exit(1);
+                }
+            }
+            Command::House { seats, heats } => {
+                let genesis = Arc::new(local.genesis());
+                let threads: Vec<_> = (0..seats)
+                    .map(|i| {
+                        let (local, genesis) = (local.clone(), genesis.clone());
+                        thread::spawn(move || {
+                            let mut agent =
+                                Agent::new(&genesis, gateways(&local), i, local.bot_key(i), false);
+                            let mut heat = 0;
+                            while heats == 0 || heat < heats {
+                                let report = agent.play_heat(0, heat, i);
+                                eprintln!(
+                                    "bot {i} heat {heat}: table {} {}",
+                                    report.table, report.ended
+                                );
+                                heat += 1;
+                            }
+                        })
+                    })
+                    .collect();
+                for t in threads {
+                    let _ = t.join();
+                }
+            }
+            Command::Account { address, index } => {
+                let mut conn = Conn::open(&gateways(&local)[index..=index], 0);
+                conn.send(Json::obj([
+                    ("t", Json::from("account")),
+                    ("address", Json::from(address.as_str())),
+                ]));
+                let reply = conn.until("account").expect("the gateway answers");
+                println!("{}", reply.canonical());
+            }
+            Command::Transcript { out } => {
+                let played = harness::play_heat(5);
+                let text = Json::Arr(played.script).canonical();
+                std::fs::write(&out, text).expect("the transcript is written");
+            }
+        }
+    }
+}

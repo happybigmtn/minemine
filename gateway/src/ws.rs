@@ -1,0 +1,611 @@
+//! The gateway for a browser: the hub's own messages over WebSocket, and over plain HTTP for a
+//! page that wants one answer and no stream.
+//!
+//! A browser cannot open the hub's TCP lines, so this is a second front on the same [`Hub`]:
+//! every request goes through [`Hub::answer`] and every block through [`block_message`], so the
+//! two fronts cannot say different things, and the quotas are the same rules.
+//!
+//! - **WebSocket** (`GET` with `Upgrade: websocket`): one JSON message per text frame, both ways.
+//!   A request may carry an `id`; its answer then carries the same `id`, and a request the hub
+//!   has no answer for is answered `refused` with `gateway/bad-request`, so that a page can pair
+//!   every answer with its question. `sub` is answered `subscribed`. Block messages carry no id.
+//! - **HTTP**: `GET /describe` is the chain's description; `POST` with one JSON request as the
+//!   body is that request's answer; `OPTIONS` is the preflight. Every answer allows any origin:
+//!   everything served is public chain state, and nothing here reads a cookie.
+//!
+//! Every value is JSON a browser reads without loss: bytes are hex, amounts are decimal strings,
+//! and the integers (heights, times, counts) are below 2^53.
+//!
+//! No TLS here: a public gateway sits behind a proxy that terminates it (`docs/build/CLIENT.md`).
+use crate::hub::{block_message, Allowance, Hub, Subscription};
+use mine_core::Json;
+use std::{
+    io::{BufRead, BufReader, Read, Write},
+    net::{TcpListener, TcpStream},
+    sync::{atomic::Ordering, Arc, Mutex},
+    thread,
+    time::{Duration, Instant},
+};
+
+/// The most bytes of one request's head.
+const MAX_HEAD: usize = 8 * 1024;
+/// The most bytes of one message from a client: a transaction is a few hundred.
+pub const MAX_MESSAGE: usize = 64 * 1024;
+/// How long a client has to send its request's head.
+const HEAD_TIMEOUT: Duration = Duration::from_secs(10);
+
+const CORS: &str = "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: content-type\r\nAccess-Control-Max-Age: 86400\r\n";
+
+/// SHA-1, which the WebSocket handshake is defined with (RFC 6455, section 4.2.2). It guards
+/// nothing here: it only shows the server read the client's key.
+pub fn sha1(data: &[u8]) -> [u8; 20] {
+    let mut h: [u32; 5] = [
+        0x6745_2301,
+        0xEFCD_AB89,
+        0x98BA_DCFE,
+        0x1032_5476,
+        0xC3D2_E1F0,
+    ];
+    let mut message = data.to_vec();
+    message.push(0x80);
+    while message.len() % 64 != 56 {
+        message.push(0);
+    }
+    message.extend_from_slice(&((data.len() as u64) * 8).to_be_bytes());
+    for chunk in message.chunks_exact(64) {
+        let mut w = [0u32; 80];
+        for (i, word) in chunk.chunks_exact(4).enumerate() {
+            w[i] = u32::from_be_bytes(word.try_into().expect("four bytes"));
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e] = h;
+        for (i, word) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | (!b & d), 0x5A82_7999),
+                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC),
+                _ => (b ^ c ^ d, 0xCA62_C1D6),
+            };
+            let next = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(*word);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = next;
+        }
+        for (slot, value) in h.iter_mut().zip([a, b, c, d, e]) {
+            *slot = slot.wrapping_add(value);
+        }
+    }
+    let mut out = [0u8; 20];
+    for (i, word) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+/// Base64 with padding, for the handshake's answer.
+pub fn base64(data: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in data.chunks(3) {
+        let n = (u32::from(chunk[0]) << 16)
+            | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8)
+            | u32::from(*chunk.get(2).unwrap_or(&0));
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(ALPHABET[((n >> (18 - 6 * i)) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+/// What a server answers a client's `Sec-WebSocket-Key` with.
+pub fn accept_key(key: &str) -> String {
+    let mut data = key.trim().as_bytes().to_vec();
+    data.extend_from_slice(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+    base64(&sha1(&data))
+}
+
+/// One frame from the server: unmasked, final, of the given opcode.
+pub fn frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
+    let mut out = vec![0x80 | opcode];
+    match payload.len() {
+        n if n < 126 => out.push(n as u8),
+        n if n <= 0xFFFF => {
+            out.push(126);
+            out.extend_from_slice(&(n as u16).to_be_bytes());
+        }
+        n => {
+            out.push(127);
+            out.extend_from_slice(&(n as u64).to_be_bytes());
+        }
+    }
+    out.extend_from_slice(payload);
+    out
+}
+
+/// What a client sent.
+#[derive(Debug, PartialEq, Eq)]
+enum Incoming {
+    /// A whole text message, its fragments joined.
+    Text(Vec<u8>),
+    /// A ping, to answer with its payload.
+    Ping(Vec<u8>),
+    /// Something to pass over: a pong.
+    Nothing,
+    /// The client closed, or broke the protocol: the connection ends.
+    Close,
+}
+
+/// Read one frame, joining fragments into `partial`. A client's frames must be masked, a control
+/// frame must be whole and short, and no message may pass [`MAX_MESSAGE`].
+fn read_frame(reader: &mut impl Read, partial: &mut Option<Vec<u8>>) -> Incoming {
+    let mut head = [0u8; 2];
+    if reader.read_exact(&mut head).is_err() {
+        return Incoming::Close;
+    }
+    let (fin, opcode) = (head[0] & 0x80 != 0, head[0] & 0x0F);
+    let masked = head[1] & 0x80 != 0;
+    if head[0] & 0x70 != 0 || !masked {
+        return Incoming::Close;
+    }
+    let mut len = u64::from(head[1] & 0x7F);
+    if len == 126 {
+        let mut ext = [0u8; 2];
+        if reader.read_exact(&mut ext).is_err() {
+            return Incoming::Close;
+        }
+        len = u64::from(u16::from_be_bytes(ext));
+    } else if len == 127 {
+        let mut ext = [0u8; 8];
+        if reader.read_exact(&mut ext).is_err() {
+            return Incoming::Close;
+        }
+        len = u64::from_be_bytes(ext);
+    }
+    let control = opcode >= 8;
+    let carried = partial.as_ref().map_or(0, Vec::len) as u64;
+    if len + carried > MAX_MESSAGE as u64 || (control && (len > 125 || !fin)) {
+        return Incoming::Close;
+    }
+    let mut mask = [0u8; 4];
+    let mut payload = vec![0u8; len as usize];
+    if reader.read_exact(&mut mask).is_err() || reader.read_exact(&mut payload).is_err() {
+        return Incoming::Close;
+    }
+    for (i, byte) in payload.iter_mut().enumerate() {
+        *byte ^= mask[i % 4];
+    }
+    match opcode {
+        // Text, or binary holding the same JSON.
+        1 | 2 if partial.is_none() => {
+            if fin {
+                Incoming::Text(payload)
+            } else {
+                *partial = Some(payload);
+                Incoming::Nothing
+            }
+        }
+        0 => {
+            let Some(mut whole) = partial.take() else {
+                return Incoming::Close;
+            };
+            whole.extend_from_slice(&payload);
+            if fin {
+                Incoming::Text(whole)
+            } else {
+                *partial = Some(whole);
+                Incoming::Nothing
+            }
+        }
+        9 => Incoming::Ping(payload),
+        10 => Incoming::Nothing,
+        _ => Incoming::Close,
+    }
+}
+
+/// A request's head: its first line and its headers, names in lower case.
+struct Head {
+    method: String,
+    path: String,
+    headers: Vec<(String, String)>,
+}
+
+impl Head {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+fn read_head(reader: &mut BufReader<TcpStream>) -> Option<Head> {
+    let mut used = 0;
+    let mut line = String::new();
+    let mut next = |line: &mut String| -> Option<()> {
+        line.clear();
+        let n = reader
+            .by_ref()
+            .take((MAX_HEAD - used) as u64 + 1)
+            .read_line(line)
+            .ok()?;
+        used += n;
+        (n > 0 && used <= MAX_HEAD && line.ends_with('\n')).then_some(())
+    };
+    next(&mut line)?;
+    let mut parts = line.split_whitespace();
+    let (method, path) = (parts.next()?.to_string(), parts.next()?.to_string());
+    let mut headers = Vec::new();
+    loop {
+        next(&mut line)?;
+        let trimmed = line.trim_end();
+        if trimmed.is_empty() {
+            break;
+        }
+        let (name, value) = trimmed.split_once(':')?;
+        headers.push((name.trim().to_ascii_lowercase(), value.trim().to_string()));
+    }
+    Some(Head {
+        method,
+        path,
+        headers,
+    })
+}
+
+fn respond(stream: &mut TcpStream, status: &str, body: &str) {
+    let _ = stream.write_all(
+        format!(
+            "HTTP/1.1 {status}\r\n{CORS}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .as_bytes(),
+    );
+}
+
+fn refused(code: &str) -> Json {
+    Json::obj([("t", Json::from("refused")), ("code", Json::from(code))])
+}
+
+/// Put a request's `id` on its answer.
+fn with_id(mut reply: Json, id: Option<&Json>) -> Json {
+    if let (Json::Obj(map), Some(id)) = (&mut reply, id) {
+        map.insert("id".into(), id.clone());
+    }
+    reply
+}
+
+fn send(out: &Mutex<TcpStream>, bytes: &[u8]) -> bool {
+    out.lock().unwrap().write_all(bytes).is_ok()
+}
+
+impl Hub {
+    /// Serve browsers on `listener`: WebSocket and plain HTTP, each connection on threads of its
+    /// own, as [`Hub::serve`] does for TCP lines.
+    pub fn serve_web(self: &Arc<Self>, listener: TcpListener) {
+        let hub = self.clone();
+        thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let hub = hub.clone();
+                let _ = thread::Builder::new()
+                    .stack_size(256 * 1024)
+                    .spawn(move || hub.web_connection(stream));
+            }
+        });
+    }
+
+    fn web_connection(self: Arc<Self>, mut stream: TcpStream) {
+        let _ = stream.set_nodelay(true);
+        let _ = stream.set_read_timeout(Some(HEAD_TIMEOUT));
+        let Ok(read) = stream.try_clone() else { return };
+        let mut reader = BufReader::new(read);
+        let Some(head) = read_head(&mut reader) else {
+            return respond(
+                &mut stream,
+                "400 Bad Request",
+                &refused("gateway/bad-request").canonical(),
+            );
+        };
+        let upgrade = head
+            .header("upgrade")
+            .is_some_and(|u| u.eq_ignore_ascii_case("websocket"));
+        match (head.method.as_str(), upgrade) {
+            ("GET", true) => {
+                let Some(key) = head.header("sec-websocket-key") else {
+                    return respond(
+                        &mut stream,
+                        "400 Bad Request",
+                        &refused("gateway/bad-request").canonical(),
+                    );
+                };
+                let accepted = stream
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n",
+                            accept_key(key)
+                        )
+                        .as_bytes(),
+                    )
+                    .is_ok();
+                if accepted {
+                    let _ = stream.set_read_timeout(None);
+                    self.web_socket(stream, reader);
+                }
+            }
+            ("OPTIONS", _) => {
+                let _ = stream.write_all(
+                    format!("HTTP/1.1 204 No Content\r\n{CORS}Content-Length: 0\r\nConnection: close\r\n\r\n")
+                        .as_bytes(),
+                );
+            }
+            ("GET", false) if head.path == "/describe" || head.path == "/" => {
+                let now = Instant::now();
+                let ask = Json::obj([("t", Json::from("describe"))]);
+                let body = self
+                    .answer(
+                        &ask,
+                        &Mutex::new(Subscription::default()),
+                        &mut Allowance::new(now),
+                        now,
+                    )
+                    .unwrap_or_else(|| refused("gateway/bad-request"));
+                respond(&mut stream, "200 OK", &body.canonical());
+            }
+            ("POST", _) => {
+                let len = head
+                    .header("content-length")
+                    .and_then(|l| l.parse::<usize>().ok())
+                    .unwrap_or(0);
+                let mut body = vec![0u8; len.min(MAX_MESSAGE + 1)];
+                let request = (len <= MAX_MESSAGE && reader.read_exact(&mut body).is_ok())
+                    .then(|| String::from_utf8(body).ok())
+                    .flatten()
+                    .and_then(|text| Json::parse(&text).ok());
+                let Some(request) = request else {
+                    return respond(
+                        &mut stream,
+                        "400 Bad Request",
+                        &refused("gateway/bad-request").canonical(),
+                    );
+                };
+                // One request, one answer: a stream needs a socket that stays open.
+                let now = Instant::now();
+                let mut reads = Allowance::new(now);
+                let reply = self
+                    .answer(
+                        &request,
+                        &Mutex::new(Subscription::default()),
+                        &mut reads,
+                        now,
+                    )
+                    .unwrap_or_else(|| refused("gateway/bad-request"));
+                respond(
+                    &mut stream,
+                    "200 OK",
+                    &with_id(reply, request.get("id")).canonical(),
+                );
+            }
+            _ => respond(
+                &mut stream,
+                "404 Not Found",
+                &refused("gateway/bad-request").canonical(),
+            ),
+        }
+    }
+
+    fn web_socket(self: Arc<Self>, stream: TcpStream, mut reader: BufReader<TcpStream>) {
+        let out = Arc::new(Mutex::new(stream));
+        let subscription = Arc::new(Mutex::new(Subscription::default()));
+        let receiver = self.subscribe();
+        {
+            let (out, subscription, hub) = (out.clone(), subscription.clone(), self.clone());
+            let _ = thread::Builder::new()
+                .stack_size(256 * 1024)
+                .spawn(move || {
+                    for published in receiver {
+                        let sub = subscription.lock().unwrap().clone();
+                        if !sub.on {
+                            continue;
+                        }
+                        let text = block_message(&published, &sub).canonical();
+                        hub.counters.streamed.fetch_add(1, Ordering::Relaxed);
+                        hub.counters
+                            .streamed_bytes
+                            .fetch_add(text.len() as u64, Ordering::Relaxed);
+                        if !send(&out, &frame(1, text.as_bytes())) {
+                            break;
+                        }
+                    }
+                });
+        }
+        let mut reads = Allowance::new(Instant::now());
+        let mut partial = None;
+        loop {
+            let text = match read_frame(&mut reader, &mut partial) {
+                Incoming::Text(text) => text,
+                Incoming::Ping(payload) => {
+                    if !send(&out, &frame(10, &payload)) {
+                        break;
+                    }
+                    continue;
+                }
+                Incoming::Nothing => continue,
+                Incoming::Close => break,
+            };
+            let request = String::from_utf8(text)
+                .ok()
+                .and_then(|text| Json::parse(&text).ok());
+            let Some(request) = request else {
+                if !send(
+                    &out,
+                    &frame(1, refused("gateway/bad-request").canonical().as_bytes()),
+                ) {
+                    break;
+                }
+                continue;
+            };
+            let id = request.get("id");
+            let subscribing = request.get("t").and_then(Json::as_str) == Some("sub");
+            let reply = match self.answer(&request, &subscription, &mut reads, Instant::now()) {
+                Some(reply) => reply,
+                None if subscribing => Json::obj([("t", Json::from("subscribed"))]),
+                None => refused("gateway/bad-request"),
+            };
+            if !send(&out, &frame(1, with_id(reply, id).canonical().as_bytes())) {
+                break;
+            }
+        }
+        // The closing frame; the stream's thread ends at its next block, when its write fails.
+        let _ = send(&out, &frame(8, &[]));
+        let _ = out.lock().unwrap().shutdown(std::net::Shutdown::Both);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hex20(bytes: [u8; 20]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    #[test]
+    fn sha1_gives_the_standards_own_answers() {
+        // FIPS 180-1, appendix A and B, and the empty message.
+        assert_eq!(
+            hex20(sha1(b"abc")),
+            "a9993e364706816aba3e25717850c26c9cd0d89d"
+        );
+        assert_eq!(
+            hex20(sha1(
+                b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+            )),
+            "84983e441c3bd26ebaae4aa1f95129e5e54670f1"
+        );
+        assert_eq!(hex20(sha1(b"")), "da39a3ee5e6b4b0d3255bfef95601890afd80709");
+        assert_eq!(
+            hex20(sha1(&[b'a'; 1000])),
+            "291e9a6c66994949b57ba5e650361e98fc36b1ba"
+        );
+    }
+
+    #[test]
+    fn base64_pads_as_the_standard_says() {
+        // RFC 4648, section 10.
+        for (plain, coded) in [
+            ("", ""),
+            ("f", "Zg=="),
+            ("fo", "Zm8="),
+            ("foo", "Zm9v"),
+            ("foob", "Zm9vYg=="),
+            ("fooba", "Zm9vYmE="),
+            ("foobar", "Zm9vYmFy"),
+        ] {
+            assert_eq!(base64(plain.as_bytes()), coded);
+        }
+    }
+
+    #[test]
+    fn the_handshake_answers_the_standards_example() {
+        // RFC 6455, section 1.3.
+        assert_eq!(
+            accept_key("dGhlIHNhbXBsZSBub25jZQ=="),
+            "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+        );
+    }
+
+    fn masked(fin: bool, opcode: u8, payload: &[u8]) -> Vec<u8> {
+        let mask = [7u8, 11, 13, 17];
+        let mut out = vec![if fin { 0x80 } else { 0 } | opcode];
+        match payload.len() {
+            n if n < 126 => out.push(0x80 | n as u8),
+            n if n <= 0xFFFF => {
+                out.push(0x80 | 126);
+                out.extend_from_slice(&(n as u16).to_be_bytes());
+            }
+            n => {
+                out.push(0x80 | 127);
+                out.extend_from_slice(&(n as u64).to_be_bytes());
+            }
+        }
+        out.extend_from_slice(&mask);
+        out.extend(payload.iter().enumerate().map(|(i, b)| b ^ mask[i % 4]));
+        out
+    }
+
+    #[test]
+    fn a_clients_frames_are_unmasked_joined_and_bounded() {
+        let mut partial = None;
+        let read = |bytes: Vec<u8>, partial: &mut Option<Vec<u8>>| {
+            read_frame(&mut bytes.as_slice(), partial)
+        };
+        assert_eq!(
+            read(masked(true, 1, b"{\"t\":\"describe\"}"), &mut partial),
+            Incoming::Text(b"{\"t\":\"describe\"}".to_vec())
+        );
+        // A long one, with the 16-bit length.
+        let long = vec![b'x'; 300];
+        assert_eq!(
+            read(masked(true, 1, &long), &mut partial),
+            Incoming::Text(long)
+        );
+        // Three fragments make one message.
+        assert_eq!(
+            read(masked(false, 1, b"{\"t\":"), &mut partial),
+            Incoming::Nothing
+        );
+        assert_eq!(
+            read(masked(false, 0, b"\"sub\""), &mut partial),
+            Incoming::Nothing
+        );
+        assert_eq!(
+            read(masked(true, 0, b"}"), &mut partial),
+            Incoming::Text(b"{\"t\":\"sub\"}".to_vec())
+        );
+        assert_eq!(
+            read(masked(true, 9, b"hi"), &mut partial),
+            Incoming::Ping(b"hi".to_vec())
+        );
+        assert_eq!(read(masked(true, 8, b""), &mut partial), Incoming::Close);
+        // A continuation of nothing, a frame that is not masked, a reserved bit, a message past
+        // the limit, a length that claims more than was sent: each ends the connection.
+        assert_eq!(read(masked(true, 0, b"x"), &mut partial), Incoming::Close);
+        assert_eq!(read(frame(1, b"x"), &mut partial), Incoming::Close);
+        let mut reserved = masked(true, 1, b"x");
+        reserved[0] |= 0x40;
+        assert_eq!(read(reserved, &mut partial), Incoming::Close);
+        assert_eq!(
+            read(masked(true, 1, &vec![0; MAX_MESSAGE + 1]), &mut partial),
+            Incoming::Close
+        );
+        let mut huge = vec![0x81, 0x80 | 127];
+        huge.extend_from_slice(&u64::MAX.to_be_bytes());
+        assert_eq!(read(huge, &mut partial), Incoming::Close);
+        let mut short = masked(true, 1, b"hello");
+        short.truncate(short.len() - 2);
+        assert_eq!(read(short, &mut partial), Incoming::Close);
+        // Fragments together may not pass the limit either.
+        let mut partial = Some(vec![0; MAX_MESSAGE]);
+        assert_eq!(read(masked(true, 0, b"x"), &mut partial), Incoming::Close);
+    }
+
+    #[test]
+    fn a_servers_frame_carries_its_length_in_the_three_forms() {
+        assert_eq!(frame(1, b"hi"), vec![0x81, 2, b'h', b'i']);
+        assert_eq!(frame(1, &[0; 200])[..4], [0x81, 126, 0, 200]);
+        let big = frame(1, &vec![0; 70_000]);
+        assert_eq!(big[..2], [0x81, 127]);
+        assert_eq!(u64::from_be_bytes(big[2..10].try_into().unwrap()), 70_000);
+    }
+}

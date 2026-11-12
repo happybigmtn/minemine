@@ -1,0 +1,34 @@
+[package]
+name = "mine-web"
+description = "What a phone runs: an account's key, signed transactions and the light client as one session, compiled to WebAssembly for the browser client in client/ and to native code for its tests and tools."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+mine-core.workspace = true
+mine-kernel.workspace = true
+mine-table.workspace = true
+mine-node.workspace = true
+mine-gateway.workspace = true
+commonware-cryptography.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+# The same release as the wasm-bindgen command that client/scripts/build-wasm.sh runs.
+wasm-bindgen = "=0.2.130"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+mine-bots.workspace = true
+commonware-codec.workspace = true
+commonware-consensus.workspace = true
+commonware-parallel.workspace = true
+commonware-utils.workspace = true
+clap = { version = "4.6", features = ["derive"] }
+
+[[bin]]
+name = "mine-web-dev"
+path = "src/bin/dev.rs"
