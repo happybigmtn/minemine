@@ -318,6 +318,118 @@ fn strongest_ends_alone(params: Params, data: &[u8], noise: &[u8]) -> Option<(Ac
     None
 }
 
+/// One passkey against one other owner that is awake. From the state a script leaves, for each
+/// account with a passkey among two or more owners, the passkey's holder signs whatever `noise`
+/// makes of it (owners of its own added, the others removed, cancellings, grants), several
+/// transactions a block, and nothing else is signed but the defence of one other owner, last
+/// in each block: it cancels what waits if it may, and otherwise asks for the passkey's
+/// removal, which takes the waiting change's place if it is the stronger.
+///
+/// "Sole control" is every owner of the account being the passkey or an owner it added during
+/// the attack. Returns a breach: sole control sooner than the wait after the attack began, or
+/// at any time in four waits when the defender is the stronger of the two.
+fn one_passkey_takes_over(params: Params, data: &[u8], noise: &[u8]) -> Option<String> {
+    use mine_kernel::testkit::{passkey, play};
+    use mine_kernel::Tx;
+    let wait = params.owner_wait_blocks;
+    let (start, _) = play(params, data, 400, |_, _, _, _| {}).unwrap_or_else(|f| panic!("{f:?}"));
+    let accounts: Vec<AccountId> = start.keys.keys().copied().collect();
+    for account in accounts {
+        let Some(set) = start.owner_set(&account) else {
+            continue;
+        };
+        let began = start.height;
+        let now = set.at(began + 1);
+        // Begin from rest: a change that already waits was not the attack's.
+        if now.len() < 2 || set.pending.is_some_and(|p| p.lands > began + 1) {
+            continue;
+        }
+        for thief in now
+            .iter()
+            .copied()
+            .filter(|o| matches!(o, Owner::Passkey(_)))
+        {
+            for defender in now.iter().copied().filter(|o| *o != thief) {
+                let stronger = set.rank(&defender) < set.rank(&thief);
+                let mut state = start.clone();
+                let mut g = Script::new(noise);
+                // The thief's own: itself and whatever it adds.
+                let mut theirs = vec![thief];
+                for _ in 0..4 * wait {
+                    let height = state.height + 1;
+                    let mut nonce = state.accounts.get(&account).map_or(0, |a| a.nonce);
+                    let mut items = Vec::new();
+                    let mut sign = |by: Owner, body: TxBody, items: &mut Vec<Item>| {
+                        items.push(Item::Owner {
+                            by,
+                            home: home_of(&by),
+                            tx: Tx {
+                                signer: account,
+                                nonce,
+                                body,
+                            },
+                        });
+                        nonce += 1;
+                    };
+                    for _ in 0..g.below(4) {
+                        let body = match g.below(6) {
+                            0 | 1 => {
+                                let own = if g.below(2) == 0 {
+                                    Owner::Key([150 + g.below(3) as u8; 32])
+                                } else {
+                                    passkey(160 + g.below(3) as u8)
+                                };
+                                if !theirs.contains(&own) {
+                                    theirs.push(own);
+                                }
+                                TxBody::AddOwner { owner: own }
+                            }
+                            2 | 3 => TxBody::RemoveOwner {
+                                owner: now[g.below(now.len())],
+                            },
+                            4 => TxBody::RemoveOwner { owner: defender },
+                            _ => TxBody::CancelOwnerChange,
+                        };
+                        sign(thief, body, &mut items);
+                    }
+                    // The defender, after everything the thief signed in this block. It reads
+                    // the state before the block, so it answers a block late.
+                    let waiting = state
+                        .owner_set(&account)
+                        .and_then(|set| set.pending)
+                        .filter(|p| p.lands > height && p.by != defender);
+                    if waiting.is_some() {
+                        sign(defender, TxBody::CancelOwnerChange, &mut items);
+                        sign(defender, TxBody::RemoveOwner { owner: thief }, &mut items);
+                    }
+                    let inputs = BlockInputs {
+                        height,
+                        time_ms: state.time_ms + 1_000,
+                        beacon: None,
+                        items,
+                    };
+                    let (next, effects) = apply(&state, &inputs);
+                    check_block(&state, &next, &effects)
+                        .unwrap_or_else(|breach| panic!("{breach:?} at {}", inputs.height));
+                    state = next;
+                    let owners = owners(&state, &account, state.height + 1);
+                    let sole = owners.iter().all(|o| theirs.contains(o));
+                    if sole && (stronger || state.height < began + wait) {
+                        return Some(format!(
+                            "{account:?}: {thief:?} alone at {} (began {began}, stronger defender: {stronger})",
+                            state.height
+                        ));
+                    }
+                    if sole || !owners.contains(&thief) {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 fn scripts(most: usize) -> impl Strategy<Value = Vec<u8>> {
     vec(any::<u8>(), 0..most)
 }
@@ -363,6 +475,20 @@ proptest! {
     ) {
         let stuck = strongest_ends_alone(quick_params(), &data, &noise);
         prop_assert!(stuck.is_none(), "{:?}", stuck);
+    }
+
+    /// No sequence of transactions signed by one passkey alone gives its holder sole control of
+    /// an account sooner than the wait while another owner is awake; and none ever does while
+    /// that other owner is the stronger and defends: it cancels what it may, and otherwise asks
+    /// for the passkey's removal. This holds when the passkey asks to add a plain key of its
+    /// own, which would outrank every passkey once it held: it never comes to hold.
+    #[test]
+    fn one_passkey_never_takes_an_account_from_an_owner_that_is_awake(
+        data in scripts(12_000),
+        noise in scripts(4_000),
+    ) {
+        let breach = one_passkey_takes_over(quick_params(), &data, &noise);
+        prop_assert!(breach.is_none(), "{:?}", breach);
     }
 }
 

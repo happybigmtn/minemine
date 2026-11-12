@@ -161,7 +161,12 @@ pub fn description(chain: &Chain) -> Json {
         .map(|p| p.map(|k| Json::from(hex(&k))).unwrap_or(Json::Null));
     let (halt_ops, halt_hosts) = registry.smallest_halting_group();
     let (sign_ops, sign_hosts) = registry.smallest_signing_group();
-    let rules = describe::rules(chain.params(), &chain.tables.rules, chain.config.node);
+    let rules = describe::rules(
+        chain.params(),
+        &chain.tables.rules,
+        chain.config.node,
+        &chain.config.wallet,
+    );
     Json::obj([
         ("t", Json::from("describe")),
         ("chainId", Json::from(hex(&chain.config.chain_id))),
@@ -264,17 +269,30 @@ impl Hub {
     /// and be within its signer's allowance. Returns its id, or the refusal's code.
     pub fn accept(&self, bytes: Vec<u8>, now: Instant) -> Result<String, &'static str> {
         let chain = self.chain();
-        let tx = Tx::decode(&bytes)
-            .filter(|tx| tx.verify(&chain.config.chain_id))
-            .ok_or("gateway/bad-transaction")?;
+        let tx = Tx::decode(&bytes).ok_or("gateway/bad-transaction")?;
+        // A proof that fails is answered with the reason (`wallet/...`), so that a page can say
+        // what was wrong with a passkey's assertion.
+        tx.check(&chain.config.chain_id, &chain.config.wallet)
+            .map_err(|why| match why {
+                "node/bad-signature" => "gateway/bad-transaction",
+                why => why,
+            })?;
         // Anybody can make a key and name any account as the one it signs for. A session key
         // the state does not say is that account's, or that may not sign this, is dropped here
         // as a bad signature is, before anything is counted. One the state does authorise is
         // counted against the session key itself and never against the account: a stolen
         // session key cannot use up the quota its account needs to revoke it.
-        if tx.session.is_some() && chain.may_sign(&tx).is_err() {
-            return Err("gateway/not-a-session-key");
+        // The same holds of an owner's proof: its key verifies, and only the state says whether
+        // it is an owner of the account it names. Each owner is counted by itself, so that no
+        // owner of an account can use up the quota another needs to remove it.
+        if chain.may_sign(&tx).is_err() {
+            return Err(if tx.session.is_some() {
+                "gateway/not-a-session-key"
+            } else {
+                "gateway/not-an-owner"
+            });
         }
+        let counted = tx.proved().map_or(*tx.signed_by(), |(_, home)| home.0);
         let limit = chain.config.node.submits_per_ten_seconds;
         {
             let mut submits = self.submits.lock().unwrap();
@@ -282,7 +300,7 @@ impl Hub {
                 submits.retain(|_, a| now.duration_since(a.started) < QUOTA_WINDOW);
             }
             if !submits
-                .entry(*tx.signed_by())
+                .entry(counted)
                 .or_insert_with(|| Allowance::new(now))
                 .take(limit, now)
             {

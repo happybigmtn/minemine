@@ -116,6 +116,17 @@ impl Tuning {
 }
 
 static TUNING: std::sync::OnceLock<Tuning> = std::sync::OnceLock::new();
+static WALLET: std::sync::OnceLock<crate::wallet::WalletRules> = std::sync::OnceLock::new();
+static OWNER_WAIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+
+/// Sets which sites' passkeys this process's local network takes, where it is not served from
+/// the settled site, and how many blocks a change of owners waits there, if not the settled
+/// day. Like [`tune`]: once, before anything builds a genesis, and the same in every process.
+pub fn set_wallet(rules: Option<crate::wallet::WalletRules>, owner_wait: Option<u64>) -> bool {
+    let a = rules.is_none_or(|rules| WALLET.set(rules).is_ok());
+    let b = owner_wait.is_none_or(|wait| OWNER_WAIT.set(wait).is_ok());
+    a && b
+}
 
 /// Sets this process's figures for mining on a local network. Call it once, before anything
 /// builds a genesis; a second call changes nothing and returns false.
@@ -212,6 +223,9 @@ impl Local {
             p.epoch_ms = t.hour_ms.unwrap_or(p.epoch_ms);
             p.genesis_ms = self.start_ms - 5 * p.epoch_ms;
             p.minutes = t.minutes.unwrap_or(p.minutes);
+        }
+        if let Some(wait) = OWNER_WAIT.get() {
+            p.owner_wait_blocks = *wait;
         }
         p
     }
@@ -318,6 +332,10 @@ impl Local {
             params,
             table_rules: self.table_rules(),
             node,
+            wallet: WALLET
+                .get()
+                .cloned()
+                .unwrap_or_else(crate::wallet::WalletRules::settled),
             operators,
             output: output.encode().to_vec(),
             bootstrap,

@@ -19,6 +19,7 @@
 //! 8. the state root is brought up to date, by rehashing only the leaves that changed.
 //!
 //! Nothing here reads a clock or draws a random number.
+use crate::wallet::WalletRules;
 use crate::{
     codec::{Reader, Writer},
     describe::{self, NodeRules},
@@ -63,6 +64,8 @@ pub struct Config {
     pub frozen_hash: Hash,
     /// The node's own rules.
     pub node: NodeRules,
+    /// Which sites' passkeys may own an account.
+    pub wallet: WalletRules,
 }
 
 /// Where the chain stands.
@@ -264,6 +267,8 @@ pub struct Genesis {
     pub table_rules: Rules,
     /// The node's rules.
     pub node: NodeRules,
+    /// Which sites' passkeys may own an account (`wallet.rs`).
+    pub wallet: WalletRules,
     /// The project's operators, seven at launch.
     pub operators: Vec<(Key, OperatorInfo)>,
     /// The output of the key ceremony that made the first term's key, encoded.
@@ -489,6 +494,7 @@ impl Genesis {
             &self.params,
             &self.table_rules,
             self.node,
+            &self.wallet,
         ));
         w.count(self.operators.len());
         for (key, info) in &self.operators {
@@ -506,6 +512,7 @@ impl Genesis {
     /// The state before the first block of consensus.
     pub fn build(&self) -> Result<Chain, String> {
         let chain_id = self.chain_id();
+        self.wallet.check()?;
         let output =
             dkg::decode_output(&self.output).ok_or("the first term's output does not decode")?;
         let registry = Registry::genesis_local(
@@ -552,9 +559,15 @@ impl Genesis {
         }
         let config = Config {
             chain_id,
-            rules_hash: describe::rules_hash(&self.params, &self.table_rules, self.node),
+            rules_hash: describe::rules_hash(
+                &self.params,
+                &self.table_rules,
+                self.node,
+                &self.wallet,
+            ),
             frozen_hash: describe::frozen_hash(&self.params),
             node: self.node,
+            wallet: self.wallet.clone(),
         };
         let mut tables = Tables::new(self.table_rules.clone());
         tables.take_dirty();
@@ -710,18 +723,45 @@ impl Chain {
     }
 
     /// Whether the key that signed a transaction may sign it at all on this state, in the
-    /// block after this one. The account's or operator's own key always may. A session key
-    /// may sign a kernel transaction or a buy-in if the account has it and it has not expired
-    /// (the kernel then holds it to its scope and its limits); play, if its scope has play; a
-    /// mining claim, an answer or a beacon, if its scope has mining; and nothing else.
+    /// block after this one.
+    ///
+    /// - **An owner's proof** may carry a kernel transaction or a buy-in, and nothing else, and
+    ///   its owner must be one of the account's (the kernel then holds a passkey to what a
+    ///   passkey may sign).
+    /// - **A session key** may sign a kernel transaction or a buy-in if the account has it and
+    ///   it has not expired (the kernel then holds it to its scope and its limits); play, if
+    ///   its scope has play; a mining claim, an answer or a beacon, if its scope has mining; and
+    ///   nothing else.
+    /// - **The key a transaction's signer is named by** signs anything, except that play and a
+    ///   mining claim are an account's, and an account whose owners no longer include that key
+    ///   is not its to play or mine for.
     ///
     /// A validator asks this before it takes a transaction into its mempool, and a gateway
-    /// before it counts one against the account's quota: anybody can make a key and sign
-    /// for an account that never authorised it, and such a transaction must cost the account
-    /// nothing.
+    /// before it counts one against anybody's quota: anybody can make a key and sign for an
+    /// account that never authorised it, and such a transaction must cost the account nothing.
     pub fn may_sign(&self, tx: &Tx) -> Result<(), String> {
+        let (account, height) = (AccountId(tx.signer), self.head.height + 1);
+        let not_owner = || format!("kernel/{:?}", mine_kernel::Refusal::NotOwner);
+        if let Some((owner, home)) = tx.proved() {
+            if !matches!(tx.call, Call::Kernel(_) | Call::Enter { .. }) {
+                return Err("node/owner-form".into());
+            }
+            return if self.kernel.accounts.contains_key(&account)
+                && self.kernel.owns(&account, &owner, &home, height)
+            {
+                Ok(())
+            } else {
+                Err(not_owner())
+            };
+        }
         let Some(key) = tx.session else {
-            return Ok(());
+            let accounts = matches!(tx.call, Call::Play(_) | Call::Claim { .. });
+            let own = mine_kernel::Owner::Key(tx.signer);
+            return if accounts && !self.kernel.owns(&account, &own, &account, height) {
+                Err(not_owner())
+            } else {
+                Ok(())
+            };
         };
         let scope = match &tx.call {
             Call::Kernel(_) | Call::Enter { .. } => 0,
@@ -732,13 +772,20 @@ impl Chain {
             _ => return Err("node/owner-only".into()),
         };
         self.kernel
-            .key_may(
-                &AccountId(tx.signer),
-                &AccountId(key),
-                scope,
-                self.head.height + 1,
-            )
+            .key_may(&account, &AccountId(key), scope, height)
             .map_err(|why| format!("kernel/{why:?}"))
+    }
+
+    /// How strong the owner that signed a transaction is among its account's owners, lower
+    /// being stronger (the kernel's `OwnerSet::rank`). A proposer takes an account's
+    /// transactions from its strongest owner first.
+    pub fn owner_rank(&self, tx: &Tx) -> (u8, usize) {
+        let owner = tx
+            .proved()
+            .map_or(mine_kernel::Owner::Key(tx.signer), |(owner, _)| owner);
+        self.kernel
+            .owner_set(&AccountId(tx.signer))
+            .map_or((0, 0), |set| set.rank(&owner))
     }
 
     /// The public polynomial of a term's key, if the state still holds its ceremony output.
@@ -1369,9 +1416,11 @@ impl Chain {
             // judged here on the state the block builds on: so a key authorised in this block
             // plays and mines from the next, and one revoked in this block until its end.
             let kernels = matches!(tx.call, Call::Kernel(_) | Call::Enter { .. });
-            let by = |tx: mine_kernel::Tx| match tx_session {
-                Some(key) => Item::Session { key, tx },
-                None => Item::Tx(tx),
+            let proved = tx.proved();
+            let by = |tx: mine_kernel::Tx| match (tx_session, proved) {
+                (Some(key), _) => Item::Session { key, tx },
+                (None, Some((by, home))) => Item::Owner { by, home, tx },
+                (None, None) => Item::Tx(tx),
             };
             let verdict: Result<Option<usize>, String> = if !tx.call.counted() && tx.nonce != 0 {
                 Err("node/nonce-not-zero".into())

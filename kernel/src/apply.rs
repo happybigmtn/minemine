@@ -344,10 +344,9 @@ fn transact(
         return Err(Refusal::BadNonce);
     }
     let play = matches!(tx.body, TxBody::Enter { .. } | TxBody::Leave { .. });
-    // The strongest owner's removals and cancellings are never refused for the allowance the
-    // account's owners share (`owners::strongest_changes`). They are counted in it, and the
-    // block's lane still holds them.
-    let free = owners::strongest_changes(s, &who, &by, &tx.body);
+    // Once the allowance the account's owners share is spent, the strongest owner's removals
+    // and cancellings are paid for from a small allowance of its own (`owners::spare`).
+    let mut from_spare = false;
     if play {
         if lanes.play >= s.params.play_lane {
             return Err(Refusal::LaneFull);
@@ -361,8 +360,11 @@ fn transact(
         } else {
             0
         };
-        if used >= s.params.general_allowance && !free {
-            return Err(Refusal::AllowanceSpent);
+        if used >= s.params.general_allowance {
+            if !owners::spare(s, &who, &by, &tx.body) {
+                return Err(Refusal::AllowanceSpent);
+            }
+            from_spare = true;
         }
     }
     let epoch = s.epoch;
@@ -370,6 +372,9 @@ fn transact(
     account.nonce += 1;
     if play {
         lanes.play += 1;
+    } else if from_spare {
+        lanes.general += 1;
+        owners::spend_spare(s, who);
     } else {
         lanes.general += 1;
         if account.lane.general_epoch != epoch {

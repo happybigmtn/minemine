@@ -2,10 +2,12 @@
 //!
 //! A transaction is signed by an ed25519 key. An account's key signs kernel transactions, buy-ins
 //! and play; an operator's identity key signs what the registry and the key ceremony take. Both
-//! are 32 bytes and share one transaction format.
+//! are 32 bytes and share one transaction format. A transaction may instead carry the proof of
+//! one of its account's owners, a plain key's or a passkey's (`wallet.rs`).
 use crate::{
     codec::{Reader, Writer},
     kcodec,
+    wallet::{self, Proof, WalletRules, OWNER_MARK, OWNER_NAMESPACE, PROOF_KEY, PROOF_PASSKEY},
 };
 use bytes::Bytes;
 use commonware_codec::{DecodeExt, Encode};
@@ -16,7 +18,7 @@ use commonware_cryptography::{
 };
 use draupnir_mining::{entropy::vdf::Elem, minute::Proven};
 use mine_core::Hash;
-use mine_kernel::{Change, GameId, Lobby, TxBody};
+use mine_kernel::{AccountId, Change, GameId, Lobby, Owner, TxBody};
 use mine_registry::{Motion, OperatorInfo};
 use mine_table::{Commit, PlayCall, SeedId};
 
@@ -41,7 +43,8 @@ pub const MAX_BLOCK_BYTES: usize = 1024 * 1024;
 pub const CHAIN_LANE: usize = 64;
 
 /// The byte that says a transaction was signed by a session key, where a call's tag would be.
-/// The key's 32 bytes follow, and then the call. No call has this tag.
+/// The key's 32 bytes follow, and then the call. No call has this tag, nor the tag an owner's
+/// proof is marked by (`wallet::OWNER_MARK`).
 pub const SESSION_MARK: u8 = 0x20;
 
 /// The fewest bytes a transaction is: signer, nonce, a one-byte call and the signature.
@@ -435,11 +438,14 @@ pub struct Tx {
     /// The session key that signed for `signer`, if its own key did not (GDD 11, "Keys";
     /// `docs/build/KEYS.md`). The kernel decides whether that key may.
     pub session: Option<Key>,
+    /// The proof of an owner of `signer` that signed, if one did (`docs/build/WALLET.md`). The
+    /// kernel decides whether it is an owner. Never beside a session key.
+    pub owner: Option<Proof>,
     /// The signer's nonce for a counted call, or the session key's own; 0 otherwise.
     pub nonce: u64,
     /// What it asks for.
     pub call: Call,
-    /// The ed25519 signature, 64 bytes.
+    /// The signature, 64 bytes: ed25519, or for a passkey's proof ECDSA over P-256 as `r ‖ s`.
     pub signature: Vec<u8>,
 }
 
@@ -477,10 +483,60 @@ impl Tx {
         Tx {
             signer,
             session: None,
+            owner: None,
             nonce,
             call,
             signature: signature.encode().to_vec(),
         }
+    }
+
+    /// The bytes an owner's signature is over: the chain, the account, the account's nonce and
+    /// the call. They are an ordinary transaction's, signed under another namespace
+    /// (`DRAUPNIR_OWNER`), so an owner's signature is never an ordinary transaction's. A plain
+    /// key signs them; a passkey signs the WebAuthn challenge that is their hash.
+    pub fn owner_bytes(chain_id: &Hash, account: &Key, nonce: u64, call: &Call) -> Vec<u8> {
+        Self::signed_bytes(chain_id, account, None, nonce, call)
+    }
+
+    /// The WebAuthn challenge a passkey signs to send `call` for `account`.
+    pub fn owner_challenge(chain_id: &Hash, account: &Key, nonce: u64, call: &Call) -> [u8; 32] {
+        wallet::challenge(&Self::owner_bytes(chain_id, account, nonce, call))
+    }
+
+    /// Sign a call for `account` as an owner that is a plain key. `nonce` is the account's.
+    pub fn sign_owner(
+        chain_id: &Hash,
+        account: Key,
+        key: &ed25519::PrivateKey,
+        nonce: u64,
+        call: Call,
+    ) -> Tx {
+        let signature = key.sign(
+            OWNER_NAMESPACE,
+            &Self::owner_bytes(chain_id, &account, nonce, &call),
+        );
+        Tx {
+            signer: account,
+            session: None,
+            owner: Some(Proof::Key {
+                pk: key_of(&key.public_key()),
+            }),
+            nonce,
+            call,
+            signature: signature.encode().to_vec(),
+        }
+    }
+
+    /// The owner whose proof the transaction carries, with the account that owner names by
+    /// itself: a plain key's own bytes, a passkey's hash (`wallet::passkey_account`).
+    pub fn proved(&self) -> Option<(Owner, AccountId)> {
+        Some(match self.owner.as_ref()? {
+            Proof::Key { pk } => (Owner::Key(*pk), AccountId(*pk)),
+            Proof::Passkey { pk, .. } => (
+                Owner::Passkey(*pk),
+                AccountId(wallet::passkey_account(pk)),
+            ),
+        })
     }
 
     /// Sign a call for `account` with a session key. `nonce` is the session key's.
@@ -499,6 +555,7 @@ impl Tx {
         Tx {
             signer: account,
             session: Some(session),
+            owner: None,
             nonce,
             call,
             signature: signature.encode().to_vec(),
@@ -510,29 +567,59 @@ impl Tx {
         self.session.as_ref().unwrap_or(&self.signer)
     }
 
-    /// Whether the signature is the signing key's, on this chain. Whether a session key may
-    /// sign for the account is not decided here: the state decides it.
-    pub fn verify(&self, chain_id: &Hash) -> bool {
-        if self.session == Some(self.signer) {
-            return false;
+    /// Whether the signature is the signing key's, on this chain, or why not. Whether a session
+    /// key may sign for the account, and whether an owner is the account's, are not decided
+    /// here: the state decides them.
+    pub fn check(&self, chain_id: &Hash, rules: &WalletRules) -> Result<(), &'static str> {
+        const BAD: &str = "node/bad-signature";
+        match &self.owner {
+            Some(proof) => {
+                if self.session.is_some() {
+                    return Err(BAD);
+                }
+                let bytes = Self::owner_bytes(chain_id, &self.signer, self.nonce, &self.call);
+                match proof {
+                    Proof::Key { pk } => wallet::check_key(pk, &bytes, &self.signature),
+                    Proof::Passkey {
+                        pk,
+                        auth_data,
+                        client_data,
+                    } => wallet::check_assertion(
+                        rules,
+                        pk,
+                        &wallet::challenge(&bytes),
+                        auth_data,
+                        client_data,
+                        &self.signature,
+                    ),
+                }
+                .map_err(wallet::Refused::code)
+            }
+            None => {
+                if self.session == Some(self.signer) {
+                    return Err(BAD);
+                }
+                let key = dec::<ed25519::PublicKey>(self.signed_by()).ok_or(BAD)?;
+                let signature = dec::<ed25519::Signature>(&self.signature).ok_or(BAD)?;
+                let bytes = Self::signed_bytes(
+                    chain_id,
+                    &self.signer,
+                    self.session.as_ref(),
+                    self.nonce,
+                    &self.call,
+                );
+                if key.verify(TX_NAMESPACE, &bytes, &signature) {
+                    Ok(())
+                } else {
+                    Err(BAD)
+                }
+            }
         }
-        let Some(key) = dec::<ed25519::PublicKey>(self.signed_by()) else {
-            return false;
-        };
-        let Some(signature) = dec::<ed25519::Signature>(&self.signature) else {
-            return false;
-        };
-        key.verify(
-            TX_NAMESPACE,
-            &Self::signed_bytes(
-                chain_id,
-                &self.signer,
-                self.session.as_ref(),
-                self.nonce,
-                &self.call,
-            ),
-            &signature,
-        )
+    }
+
+    /// Whether the signature is the signing key's, on this chain ([`Tx::check`]).
+    pub fn verify(&self, chain_id: &Hash, rules: &WalletRules) -> bool {
+        self.check(chain_id, rules).is_ok()
     }
 
     /// Append the transaction's bytes.
@@ -542,6 +629,25 @@ impl Tx {
         if let Some(key) = &self.session {
             w.u8(SESSION_MARK);
             w.fixed(key);
+        }
+        match &self.owner {
+            None => {}
+            Some(Proof::Key { pk }) => {
+                w.u8(OWNER_MARK);
+                w.u8(PROOF_KEY);
+                w.fixed(pk);
+            }
+            Some(Proof::Passkey {
+                pk,
+                auth_data,
+                client_data,
+            }) => {
+                w.u8(OWNER_MARK);
+                w.u8(PROOF_PASSKEY);
+                w.fixed(pk);
+                w.bytes(auth_data);
+                w.bytes(client_data);
+            }
         }
         self.call.write(w);
         w.fixed(&self.signature);
@@ -562,11 +668,39 @@ impl Tx {
         } else {
             None
         };
+        // An owner's proof stands where the session key's mark would: a transaction has one
+        // or the other, or neither. Its sizes are held here, so that nothing longer is read.
+        let owner = if session.is_none() && r.peek()? == OWNER_MARK {
+            r.u8()?;
+            Some(match r.u8()? {
+                PROOF_KEY => Proof::Key { pk: r.arr()? },
+                PROOF_PASSKEY => {
+                    let pk = r.arr()?;
+                    let auth_data = r.bytes()?;
+                    let client_data = r.bytes()?;
+                    if !(wallet::AUTH_DATA_MIN..=wallet::AUTH_DATA_MAX).contains(&auth_data.len())
+                        || client_data.is_empty()
+                        || client_data.len() > wallet::CLIENT_DATA_MAX
+                    {
+                        return None;
+                    }
+                    Proof::Passkey {
+                        pk,
+                        auth_data: auth_data.to_vec(),
+                        client_data: client_data.to_vec(),
+                    }
+                }
+                _ => return None,
+            })
+        } else {
+            None
+        };
         let call = Call::read(r)?;
         let signature = r.fixed(64)?.to_vec();
         Some(Tx {
             signer,
             session,
+            owner,
             nonce,
             call,
             signature,

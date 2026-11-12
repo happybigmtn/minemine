@@ -725,7 +725,7 @@ fn a_weaker_owner_neither_cancels_nor_displaces_a_strongers_change() {
 }
 
 #[test]
-fn the_strongest_owners_removals_are_outside_the_allowance_the_owners_share() {
+fn the_strongest_owner_has_a_small_allowance_of_its_own_for_removals_and_no_more() {
     let mut c = chain();
     let (first, thief) = (own(u(1)), plain(1));
     c.run(u(1), add(thief.0));
@@ -735,15 +735,62 @@ fn the_strongest_owners_removals_are_outside_the_allowance_the_owners_share() {
     while c.s.accounts.get(&u(1)).unwrap().lane.general < most {
         c.run_by(u(1), thief, transfer(u(2), 1));
     }
-    let spent = c.by(u(1), first, transfer(u(2), 1));
-    c.refuse_item(spent, Refusal::AllowanceSpent);
-    // The strongest still removes it, and cancels; the weaker can do neither.
-    let weak = c.by(u(1), thief, remove(first.0));
-    c.refuse_item(weak, Refusal::AllowanceSpent);
+    // Nothing else is sent for the account this epoch, by any owner, whatever it asks.
+    for owner in [first, thief] {
+        for body in [transfer(u(2), 1), add(plain(2).0)] {
+            let item = c.by(u(1), owner, body);
+            c.refuse_item(item, Refusal::AllowanceSpent);
+        }
+    }
+    // The weaker owner's removals and cancellings are refused like the rest.
+    for body in [remove(first.0), TxBody::CancelOwnerChange] {
+        let item = c.by(u(1), thief, body);
+        c.refuse_item(item, Refusal::AllowanceSpent);
+    }
+    // The strongest still removes it and cancels, from its spare allowance, which counts every
+    // such transaction: one that changes something, and one that is refused and changes nothing.
+    let spare = c.s.params.owner_spare_allowance;
+    assert_eq!(spare, 8);
+    let used = |c: &Chain| c.s.owner_set(&u(1)).unwrap().spare;
     c.run_by(u(1), first, remove(thief.0));
     c.run_by(u(1), first, TxBody::CancelOwnerChange);
+    assert_eq!(used(&c), 2);
+    let general = c.s.accounts.get(&u(1)).unwrap().lane.general;
+    while used(&c) < spare - 1 {
+        // Nothing waits: refused, and counted.
+        let before = used(&c);
+        let item = c.by(u(1), first, TxBody::CancelOwnerChange);
+        let effects = c.block(vec![item]);
+        assert_eq!(
+            effects,
+            vec![Effect::Refused {
+                item: 0,
+                why: Refusal::NothingPending
+            }]
+        );
+        assert_eq!(used(&c), before + 1);
+    }
     c.run_by(u(1), first, remove(thief.0));
+    assert_eq!(used(&c), spare);
+    // The general count did not move, and the spare one is a cap: past it the strongest owner
+    // is refused as anyone is, and nothing changes.
+    assert_eq!(c.s.accounts.get(&u(1)).unwrap().lane.general, general);
+    for body in [TxBody::CancelOwnerChange, remove(thief.0)] {
+        let item = c.by(u(1), first, body);
+        c.refuse_item(item, Refusal::AllowanceSpent);
+    }
+    // The removal that waits still comes to hold.
     c.skip(WAIT);
-    let gone = c.by(u(1), thief, transfer(u(2), 1));
-    c.refuse_item(gone, Refusal::NotOwner);
+    assert!(!c.s.owns(&u(1), &thief.0, &thief.1, c.s.height + 1));
+    // A new epoch begins both counts again.
+    c.after(HOUR, vec![]);
+    c.run_by(u(1), first, transfer(u(2), 1));
+    // An account with one owner has no spare allowance at all.
+    while c.s.accounts.get(&u(2)).unwrap().lane.general < most {
+        c.run(u(2), transfer(u(3), 1));
+    }
+    for body in [TxBody::CancelOwnerChange, remove(Owner::Key(u(2).0))] {
+        let item = c.tx(u(2), body);
+        c.refuse_item(item, Refusal::AllowanceSpent);
+    }
 }

@@ -317,6 +317,9 @@ pub struct Params {
     /// The blocks a change of owners, or a grant over a prompt's ceilings, waits before it
     /// holds. Any owner may cancel it until then.
     pub owner_wait_blocks: u64,
+    /// Removals and cancellings an account's strongest owner may still send in a mining epoch
+    /// once the account's allowance of general transactions is spent.
+    pub owner_spare_allowance: u32,
     /// The most a session key's daily limit may be when a passkey grants it at once, in lowest
     /// buy-ins as the ladder stands.
     pub prompt_limit_buy_ins: u32,
@@ -430,6 +433,8 @@ impl Params {
             // lowest buy-ins a day, 2 of tips, for seven days.
             owners_most: 6,
             owner_wait_blocks: 432_000,
+            // Enough to remove every other owner and cancel what waits, once an hour.
+            owner_spare_allowance: 8,
             prompt_limit_buy_ins: 100,
             prompt_tips_buy_ins: 2,
             prompt_life_blocks: 7 * 432_000,
@@ -540,7 +545,11 @@ impl Params {
         if self.keys_most == 0 || self.key_day_blocks == 0 || self.key_life_blocks == 0 {
             return Err("an account may have no session key, or a key's day or life is nothing");
         }
-        if self.owners_most == 0 || self.owner_wait_blocks == 0 || self.prompt_life_blocks == 0 {
+        if self.owners_most == 0
+            || self.owner_wait_blocks == 0
+            || self.prompt_life_blocks == 0
+            || self.owner_spare_allowance < u32::from(self.owners_most)
+        {
             return Err("an account may have no owner, a change of owners does not wait, or a prompt grants no time");
         }
         if self.fleet_faucet_parts + self.fleet_bots_parts == 0 {

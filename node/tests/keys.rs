@@ -259,41 +259,41 @@ fn a_session_keys_signature_names_the_chain_the_account_and_the_key() {
     let k = key(9_201);
     let chain = sim.chain.config.chain_id;
     let tx = Tx::sign_for(&chain, public(&a), &k, 4, swap(MINE));
-    assert!(tx.verify(&chain));
+    assert!(tx.verify(&chain, &mine_node::wallet::WalletRules::settled()));
     assert_eq!(Tx::decode(&tx.encode()), Some(tx.clone()));
     // The same bytes are not a transaction of another chain.
     let mut other = chain;
     other[0] ^= 1;
-    assert!(!tx.verify(&other));
+    assert!(!tx.verify(&other, &mine_node::wallet::WalletRules::settled()));
     // The signature does not carry to another account the key might also sign for.
     let mut moved = tx.clone();
     moved.signer = public(&b);
-    assert!(!moved.verify(&chain));
+    assert!(!moved.verify(&chain, &mine_node::wallet::WalletRules::settled()));
     // Nor to another session key, nor to no session key at all: it is not the signature of
     // the key's own account, and an account's signature is not a session key's.
     let mut renamed = tx.clone();
     renamed.session = Some(public(&key(9_202)));
-    assert!(!renamed.verify(&chain));
+    assert!(!renamed.verify(&chain, &mine_node::wallet::WalletRules::settled()));
     let mut own = tx.clone();
     own.signer = public(&k);
     own.session = None;
-    assert!(!own.verify(&chain));
+    assert!(!own.verify(&chain, &mine_node::wallet::WalletRules::settled()));
     let mut lifted = Tx::sign(&chain, &k, 4, swap(MINE));
-    assert!(lifted.verify(&chain));
+    assert!(lifted.verify(&chain, &mine_node::wallet::WalletRules::settled()));
     lifted.signer = public(&a);
     lifted.session = Some(public(&k));
-    assert!(!lifted.verify(&chain));
+    assert!(!lifted.verify(&chain, &mine_node::wallet::WalletRules::settled()));
     // Nor to another nonce or another call.
     let mut again = tx.clone();
     again.nonce = 5;
-    assert!(!again.verify(&chain));
+    assert!(!again.verify(&chain, &mine_node::wallet::WalletRules::settled()));
     let mut more = tx.clone();
     more.call = swap(2 * MINE);
-    assert!(!more.verify(&chain));
+    assert!(!more.verify(&chain, &mine_node::wallet::WalletRules::settled()));
     // An account is never its own session key: such bytes are no transaction.
     let mut same = Tx::sign(&chain, &a, 0, swap(MINE));
     same.session = Some(public(&a));
-    assert!(!same.verify(&chain));
+    assert!(!same.verify(&chain, &mine_node::wallet::WalletRules::settled()));
     assert_eq!(Tx::decode(&same.encode()), None);
     // The mark is a tag no call has, so the two forms cannot be read as one another.
     let bytes = tx.encode();
@@ -322,7 +322,7 @@ fn a_key_nobody_authorised_takes_nothing_of_the_accounts_in_a_mempool_or_a_block
     assert_eq!(whys(&mut sim, txs), ["ok"]);
     assert_eq!(sim.chain.may_sign(&by(&sim, &a, &k, 0, swap(1))), Ok(()));
     let forged = by(&sim, &a, &stranger, 0, swap(1));
-    assert!(forged.verify(&sim.chain.config.chain_id));
+    assert!(forged.verify(&sim.chain.config.chain_id, &mine_node::wallet::WalletRules::settled()));
     assert_eq!(sim.chain.may_sign(&forged), Err("kernel/NoSuchKey".into()));
     // The account's own key always may.
     let own = sim.sign(vec![(&a, swap(1))]).remove(0);
@@ -397,7 +397,7 @@ fn a_session_keys_claim_and_answer_are_the_bytes_the_android_miner_is_held_to() 
             }],
         },
     );
-    assert!(claim.verify(&chain) && answer.verify(&chain));
+    assert!(claim.verify(&chain, &mine_node::wallet::WalletRules::settled()) && answer.verify(&chain, &mine_node::wallet::WalletRules::settled()));
     assert_eq!(Tx::decode(&claim.encode()), Some(claim.clone()));
     if std::env::var("PRINT_VECTORS").is_ok() {
         println!("claim {}", mine_core::hex(&claim.encode()));

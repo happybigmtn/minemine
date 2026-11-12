@@ -1983,6 +1983,7 @@ dependencies = [
  "mine-kernel",
  "mine-registry",
  "mine-table",
+ "p256",
  "proptest",
  "rand 0.10.3",
  "rand_core 0.10.1",

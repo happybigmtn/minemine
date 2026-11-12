@@ -398,7 +398,7 @@ fn what_an_account_and_a_connection_may_ask_is_a_rule() {
         )
     };
     for n in 0..2 * limit as u64 {
-        assert!(forged(n).verify(&chain_id));
+        assert!(forged(n).verify(&chain_id, &mine_node::wallet::WalletRules::settled()));
         assert_eq!(
             hub.accept(forged(n).encode(), now),
             Err("gateway/not-a-session-key")

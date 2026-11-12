@@ -770,6 +770,7 @@ impl Session {
         let tx = Tx {
             signer: self.address,
             session,
+            owner: None,
             nonce,
             call,
             signature: signature.to_vec(),

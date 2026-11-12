@@ -43,7 +43,7 @@ fn a_session_with_an_outside_signer_signs_what_the_key_signs() {
         "the buy-in, its commitment to the secret and its signature"
     );
     let chain = parse_hex(&inside.chain_id()).unwrap().try_into().unwrap();
-    assert!(a.verify(&chain));
+    assert!(a.verify(&chain, &mine_node::wallet::WalletRules::settled()));
     let names: Vec<_> = asked.borrow().clone();
     assert!(names.contains(&b"DRAUPNIR_TX".to_vec()));
     assert!(names.contains(&b"DRAUPNIR_SEAT_SECRET".to_vec()));
@@ -63,6 +63,6 @@ fn a_refusing_signer_signs_nothing_a_gateway_takes() {
     page.describe(&world.description().canonical()).unwrap();
     let tx = tx_of(&page.enter(0, 0));
     let chain = parse_hex(&page.chain_id()).unwrap().try_into().unwrap();
-    assert!(!tx.verify(&chain));
+    assert!(!tx.verify(&chain, &mine_node::wallet::WalletRules::settled()));
     assert!(Page::external(&world.anchor(), "0x12", Box::new(|_: &[u8], _: &[u8]| None)).is_err());
 }

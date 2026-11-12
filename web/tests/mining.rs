@@ -47,7 +47,7 @@ fn a_claim_and_an_answer_are_signed_in_the_chains_bytes() {
             commitment: [7; 32]
         }
     );
-    assert!(claim.verify(&chain));
+    assert!(claim.verify(&chain, &mine_node::wallet::WalletRules::settled()));
     assert_eq!(claim.encode().len(), 145, "MINING-CHAIN.md 1");
     assert!(page.claim(42, "00").is_err());
 
@@ -73,7 +73,7 @@ fn a_claim_and_an_answer_are_signed_in_the_chains_bytes() {
     assert_eq!((proven[0].minute, proven[1].minute), (3, 9));
     assert_eq!(proven[0].output, proved.y);
     assert_eq!(proven[0].proof, proved.proof);
-    assert!(answer.verify(&chain));
+    assert!(answer.verify(&chain, &mine_node::wallet::WalletRules::settled()));
     assert!(
         page.answer(5, "0x03", &format!("0x{outputs}"), &format!("0x{proofs}"))
             .is_err(),

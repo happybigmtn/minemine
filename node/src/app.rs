@@ -76,7 +76,10 @@ fn admissible_uncounted(state: &Chain, tx: &Tx, held: usize) -> bool {
 /// The queue a counted transaction waits in: its signer, the session key that signed if one
 /// did, and whether its nonce is an account's or an operator's. A session key has a nonce of
 /// its own, and so a queue of its own: nothing it sends takes room from the account's key.
-type Queue = (Key, Option<Key>, bool);
+/// An owner that signs by its proof has a queue of its own too, named by the account that
+/// owner names by itself, though it counts on the account's nonce: so no owner of an account
+/// can take another's place in a queue, and the strongest is picked first ([`Actor::pick`]).
+type Queue = (Key, Option<Key>, Option<Key>, bool);
 /// Blocks an uncounted transaction stays in the mempool before it is dropped.
 const UNCOUNTED_LIFE: u64 = 100;
 /// A block asked for is sent with this many of its ancestors, so that a validator catching up
@@ -300,7 +303,7 @@ struct Executed {
 }
 
 struct AppChecks<'a> {
-    chain_id: [u8; 32],
+    config: &'a crate::exec::Config,
     seeds: &'a BTreeMap<SeedId, Seed>,
     schemes: &'a BTreeMap<u64, Scheme>,
     verified: &'a BTreeSet<Digest>,
@@ -318,7 +321,7 @@ impl Checks for AppChecks<'_> {
     }
 
     fn tx(&self, tx: &Tx) -> bool {
-        self.verified.contains(&tx.id()) || tx.verify(&self.chain_id)
+        self.verified.contains(&tx.id()) || tx.verify(&self.config.chain_id, &self.config.wallet)
     }
 }
 
@@ -921,12 +924,14 @@ impl<
 
     fn admit(&mut self, tx: Tx) -> bool {
         let id = tx.id();
-        if self.verified.contains(&id) || !tx.verify(&self.genesis.config.chain_id) {
+        let config = &self.genesis.config;
+        if self.verified.contains(&id) || !tx.verify(&config.chain_id, &config.wallet) {
             return false;
         }
         // A session key the account does not have, or one that may not sign this, takes no room:
-        // anybody can make a key and sign for an account that never authorised it.
-        if tx.session.is_some() && self.finalized_state().may_sign(&tx).is_err() {
+        // anybody can make a key and sign for an account that never authorised it. Nor does a
+        // proof by an owner that is not the account's.
+        if self.finalized_state().may_sign(&tx).is_err() {
             return false;
         }
         if tx.call.counted() {
@@ -937,7 +942,7 @@ impl<
             let account = matches!(tx.call, Call::Kernel(_) | Call::Enter { .. });
             let queue = self
                 .counted
-                .entry((tx.signer, tx.session, account))
+                .entry((tx.signer, tx.session, tx.proved().map(|(_, home)| home.0), account))
                 .or_default();
             if queue.len() >= MAX_MEMPOOL_PER_SIGNER || queue.contains_key(&tx.nonce) {
                 return false;
@@ -1106,7 +1111,7 @@ impl<
             self.ensure_scheme(term, parent);
         }
         let checks = AppChecks {
-            chain_id: parent.config.chain_id,
+            config: &parent.config,
             seeds: &self.seeds,
             schemes: &self.schemes,
             verified: &self.verified,
@@ -1260,17 +1265,39 @@ impl<
             true
         };
         let mut txs = Vec::new();
-        for ((signer, session, _), queue) in &self.counted {
+        // The owners of one account count on one nonce, each from a queue of its own. The
+        // strongest owner's queue is taken first and the next goes on from where it stopped, so
+        // that no owner's transactions can keep a stronger owner's out of a block.
+        let mut queues: Vec<(&Queue, &BTreeMap<u64, Tx>, (u8, usize))> = self
+            .counted
+            .iter()
+            .filter_map(|(key, queue)| {
+                let first = queue.values().next()?;
+                Some((key, queue, parent.owner_rank(first)))
+            })
+            .collect();
+        queues.sort_by_key(|((signer, session, _, account), _, rank)| {
+            (*signer, *session, *account, *rank)
+        });
+        let mut reached: BTreeMap<Key, u64> = BTreeMap::new();
+        for ((signer, session, _, account), queue, _) in queues {
             let Some(first) = queue.values().next() else {
                 continue;
             };
+            let shared = session.is_none() && *account;
             let mut nonce = parent.next_nonce(signer, session.as_ref(), &first.call);
+            if shared {
+                nonce = nonce.max(reached.get(signer).copied().unwrap_or(0));
+            }
             while let Some(tx) = queue.get(&nonce) {
                 if !room(tx) {
                     break;
                 }
                 txs.push(tx.clone());
                 nonce += 1;
+            }
+            if shared {
+                reached.insert(*signer, nonce);
             }
         }
         // A seat's actions carry a sequence number the table layer wants rising, so they go in
@@ -1508,7 +1535,7 @@ impl<
 
     fn prune(&mut self) {
         let state = self.finalized_state();
-        self.counted.retain(|(signer, session, _), queue| {
+        self.counted.retain(|(signer, session, _, _), queue| {
             let next = queue
                 .values()
                 .next()

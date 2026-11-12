@@ -5,6 +5,7 @@
 //! 10.6 freezes from the first block.
 use mine_core::{hex, keccak256, Hash, Json};
 use mine_kernel::{AccountId, Params};
+use crate::wallet::WalletRules;
 use mine_table::{games, Rules};
 
 fn amount(v: u128) -> Json {
@@ -125,6 +126,21 @@ pub fn params(p: &Params) -> Json {
         ("keysMost", Json::from(u32::from(p.keys_most))),
         ("keyDayBlocks", Json::from(p.key_day_blocks.to_string())),
         ("keyLifeBlocks", Json::from(p.key_life_blocks.to_string())),
+        ("ownersMost", Json::from(u32::from(p.owners_most))),
+        (
+            "ownerWaitBlocks",
+            Json::from(p.owner_wait_blocks.to_string()),
+        ),
+        (
+            "ownerSpareAllowance",
+            Json::from(p.owner_spare_allowance),
+        ),
+        ("promptLimitBuyIns", Json::from(p.prompt_limit_buy_ins)),
+        ("promptTipsBuyIns", Json::from(p.prompt_tips_buy_ins)),
+        (
+            "promptLifeBlocks",
+            Json::from(p.prompt_life_blocks.to_string()),
+        ),
     ])
 }
 
@@ -255,21 +271,47 @@ impl NodeRules {
     }
 }
 
-/// The rules a buy-in pins: the kernel's parameters, the table layer's rules, the node's rules
-/// and the catalogue. The engine's source hash is part of it.
-pub fn rules(p: &Params, table: &Rules, node: NodeRules) -> Json {
+/// Which sites' passkeys may own an account (`wallet.rs`).
+pub fn wallet(w: &WalletRules) -> Json {
+    Json::obj([
+        (
+            "rpIds",
+            Json::Arr(w.rp_ids.iter().map(|rp| Json::from(rp.as_str())).collect()),
+        ),
+        (
+            "origins",
+            Json::Arr(
+                w.origins
+                    .iter()
+                    .map(|(rp, origin)| {
+                        Json::obj([
+                            ("rp", Json::from(u32::from(*rp))),
+                            ("origin", Json::from(origin.as_str())),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
+        ("uvRequired", Json::Bool(w.uv_required)),
+    ])
+}
+
+/// The rules a buy-in pins: the kernel's parameters, the table layer's rules, the node's rules,
+/// the wallet's and the catalogue. The engine's source hash is part of it.
+pub fn rules(p: &Params, table: &Rules, node: NodeRules, w: &WalletRules) -> Json {
     Json::obj([
         ("params", params(p)),
         ("tables", table.to_json()),
         ("node", node.to_json()),
+        ("wallet", wallet(w)),
         ("games", catalogue()),
         ("engineHash", Json::from(games::ENGINE_SOURCE_HASH)),
     ])
 }
 
 /// The hash a buy-in pins.
-pub fn rules_hash(p: &Params, table: &Rules, node: NodeRules) -> Hash {
-    keccak256(rules(p, table, node).canonical().as_bytes())
+pub fn rules_hash(p: &Params, table: &Rules, node: NodeRules, w: &WalletRules) -> Hash {
+    keccak256(rules(p, table, node, w).canonical().as_bytes())
 }
 
 /// The hash of the frozen rules.
@@ -293,6 +335,10 @@ pub fn schema() -> Json {
         ("signed", Json::from("ed25519 under namespace DRAUPNIR_TX over chainId:32 signer:32 nonce:u64 call")),
         ("sessionTx", Json::from("signer:32 nonce:u64 0x20 sessionKey:32 call signature:64; signer is the account acted for, nonce the session key's own, and the signature the session key's")),
         ("sessionSigned", Json::from("ed25519 under namespace DRAUPNIR_TX over chainId:32 signer:32 nonce:u64 0x20 sessionKey:32 call")),
+        ("ownerTx", Json::from("signer:32 nonce:u64 0x21 proof call signature:64; signer is the account acted for and nonce the account's own. proof is 0x01 key:32 (a plain ed25519 key; the signature is its) or 0x02 key:33 authData:bytes clientData:bytes (a passkey: its compressed P-256 key and a WebAuthn assertion; the signature is r:32 s:32 with s in the lower half)")),
+        ("ownerSigned", Json::from("a plain key: ed25519 under namespace DRAUPNIR_OWNER over chainId:32 signer:32 nonce:u64 call. A passkey: an assertion whose challenge is sha256(0x0E \"DRAUPNIR_OWNER\" chainId:32 signer:32 nonce:u64 call); ECDSA P-256 with SHA-256 over authData sha256(clientData)")),
+        ("passkeyAccount", Json::from("sha256(0x10 \"DRAUPNIR_PASSKEY\" key:33): the account a passkey names by itself")),
+        ("clientData", Json::from("exactly {\"type\":\"webauthn.get\",\"challenge\":\"<43 characters of base64url>\",\"origin\":\"<a listed origin>\" followed by } or by ,\"crossOrigin\":false and then } or , and anything that does not begin \"topOrigin\" and ends in }")),
         ("scopes", Json::from("bits: 1 play (enter and leave a public lobby, act, open, a round's delay), 2 mine (claim, answer, beacon), 4 trade (swap, a waiting swap that does not stake, cancel), 8 tip (a transfer of MINE inside the daily tip allowance)")),
         ("block", Json::from("parent:32 height:u64 term:u64 view:u64 parentView:u64 timestamp:u64 leader:32 seeds:count*bytes stateRoot:32 txs:count*tx")),
         ("digest", Json::from("sha256 of the bytes")),
@@ -336,8 +382,12 @@ pub fn schema() -> Json {
                     "12 setWaiting sell:u8 amount:u128 minOut:u128 thenStake:bool",
                     "13 cancelWaiting",
                     "14 instruct miningStakeBps:u16 miningSwapBps:u16 winStakeBps:u16 winSwapBps:u16 winSendBps:u16 winSendTo:opt32 embers:u8 embersThenStake:bool embersLevel:u128 stakeMonths:u8",
-                    "15 authorise by:u8 (0: the signature of the account's own key on this transaction) key:32 scope:u8 limit:u128 tips:u128 expires:u64; only the account's own key",
-                    "16 revokeKey by:u8 (0, as in authorise) key:32; only the account's own key",
+                    "15 authorise by:u8 (0: the signature of an owner of the account on this transaction) key:32 scope:u8 limit:u128 tips:u128 expires:u64; only an owner; from a passkey the limit, the tips and the expiry are held to the prompt's ceilings",
+                    "16 revokeKey by:u8 (0, as in authorise) key:32; only an owner",
+                    "17 addOwner owner:(kind:u8 key) where kind 1 is a plain ed25519 key:32 and kind 2 a passkey's compressed P-256 key:33; only an owner; holds after ownerWaitBlocks",
+                    "18 removeOwner owner:(kind:u8 key); only an owner; holds after ownerWaitBlocks; never the last owner",
+                    "19 cancelOwnerChange; only an owner; drops the waiting change, unless it removes this owner or a stronger owner asked for it",
+                    "20 authoriseLater key:32 scope:u8 limit:u128 tips:u128 expires:u64; only an owner; authorised after ownerWaitBlocks, on any terms a key may have",
                 ]
                 .into_iter()
                 .map(Json::from)
@@ -353,6 +403,7 @@ pub fn schema() -> Json {
                     "kh+tier:u8+room:u64+key:32 -> a held buy-in",
                     "kt+table:u64 -> a seated table's pool and payees",
                     "ke+key:32 -> a delegation",
+                    "kk+account:32 -> version:u8 (1) authoriser:u8 (0: the owner the account is named by; 2: its written owners, which follow as count:u8 owners, then waiting:u8 (0 nothing, 1 add owner, 2 remove owner, 3 grant key:32 scope:u8 limit:u128 tips:u128 expires:u64) and, if something waits, lands:u64 by:owner; then spareEpoch:u64 spare:u32) floor:u64 keys:count*(key:32 scope:u8 limit:u128 tips:u128 expires:u64 nonce:u64 day:u64 spent:u128 tipped:u128 generalEpoch:u64 general:u32)",
                     "kw+account:32 -> a waiting swap",
                     "kr+kind:u8+account:32 -> a day's rake by account",
                     "kg -> the kernel's globals",
@@ -384,6 +435,12 @@ pub fn refusals() -> Json {
         all.push(Json::obj([
             ("code", Json::from(*code)),
             ("means", Json::from(*means)),
+        ]));
+    }
+    for (refused, means) in crate::wallet::Refused::ALL {
+        all.push(Json::obj([
+            ("code", Json::from(refused.code())),
+            ("means", Json::from(means)),
         ]));
     }
     all.push(Json::obj([
@@ -438,6 +495,18 @@ pub const NODE_REFUSALS: &[(&str, &str)] = &[
     (
         "node/owner-only",
         "A session key signed a call that only the signer's own key may send.",
+    ),
+    (
+        "node/owner-form",
+        "An owner's proof came with a call that is not a kernel transaction or a buy-in.",
+    ),
+    (
+        "node/bad-signature",
+        "The signature is not the signing key's on this chain.",
+    ),
+    (
+        "gateway/not-an-owner",
+        "The owner whose proof the transaction carries is not an owner of the account.",
     ),
     (
         "gateway/not-a-session-key",

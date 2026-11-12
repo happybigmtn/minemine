@@ -21,12 +21,32 @@ use std::collections::BTreeMap;
 /// Checks transactions and takes every seed.
 pub struct TxOnly(pub Hash);
 
+/// Checks transactions, owners' proofs among them, and takes every seed.
+pub struct TxAll<'a>(pub &'a crate::exec::Config);
+
+impl Checks for TxAll<'_> {
+    fn seed(&self, _: &Seed) -> bool {
+        true
+    }
+    fn tx(&self, tx: &Tx) -> bool {
+        tx.verify(&self.0.chain_id, &self.0.wallet)
+    }
+}
+
 impl Checks for TxOnly {
     fn seed(&self, _: &Seed) -> bool {
         true
     }
     fn tx(&self, tx: &Tx) -> bool {
-        tx.verify(&self.0)
+        // No test network of this kind lists a site: a passkey's proof never verifies here.
+        tx.verify(
+            &self.0,
+            &crate::wallet::WalletRules {
+                rp_ids: Vec::new(),
+                origins: Vec::new(),
+                uv_required: true,
+            },
+        )
     }
 }
 

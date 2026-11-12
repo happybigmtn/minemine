@@ -7,15 +7,126 @@ use crate::codec::{Reader, Writer};
 use mine_kernel::{
     state::{Hold, LaneUse, Notice, Seat, Session, Share, Table, Waiting},
     Account, AccountId, Asset, Authoriser, Authority, Change, EmberRule, GameId, Instructions,
-    KeyGrant, KeyRing, Lobby, Payee, PlaceHolder, SessionKey, Stake, State, TableKind, TxBody,
+    KeyGrant, KeyRing, Lobby, Owner, OwnerChange, OwnerSet, Payee, Pending, PlaceHolder,
+    SessionKey, Stake, State, TableKind, TxBody,
 };
 
 /// The version of the leaf that holds an account's session keys. A leaf that begins with
 /// another byte is not read.
 const KEYS_VERSION: u8 = 1;
-/// The tag of the one kind of authoriser there is: the account's own key. A second kind takes
-/// the next tag, and whatever it needs follows the tag (`docs/build/KEYS.md`).
+/// The tag of the authoriser an account begins with: the one owner it is named by. Another
+/// kind takes a tag of its own, and whatever it needs follows the tag (`docs/build/KEYS.md`).
 const BY_ACCOUNT_KEY: u8 = 0;
+/// The tag of an authoriser that is the owners the account has written down, which follow it
+/// (`docs/build/WALLET.md`).
+const BY_OWNERS: u8 = 2;
+/// The tag of an owner that is a plain ed25519 key: 32 bytes follow.
+pub const OWNER_KEY: u8 = 1;
+/// The tag of an owner that is a passkey: its compressed P-256 key, 33 bytes, follows.
+pub const OWNER_PASSKEY: u8 = 2;
+
+/// An owner: its kind and its key.
+pub fn owner(w: &mut Writer, o: &Owner) {
+    match o {
+        Owner::Key(key) => {
+            w.u8(OWNER_KEY);
+            w.fixed(key);
+        }
+        Owner::Passkey(key) => {
+            w.u8(OWNER_PASSKEY);
+            w.fixed(key);
+        }
+    }
+}
+
+/// An owner from its bytes. Whether a passkey's 33 bytes are a point is the proof's matter:
+/// one that is not can never sign.
+pub fn read_owner(r: &mut Reader<'_>) -> Option<Owner> {
+    match r.u8()? {
+        OWNER_KEY => Some(Owner::Key(r.arr()?)),
+        OWNER_PASSKEY => Some(Owner::Passkey(r.arr()?)),
+        _ => None,
+    }
+}
+
+fn grant(w: &mut Writer, g: &KeyGrant) {
+    w.fixed(&g.key.0);
+    w.u8(g.scope);
+    w.u128(g.limit);
+    w.u128(g.tips);
+    w.u64(g.expires);
+}
+
+fn read_grant(r: &mut Reader<'_>) -> Option<KeyGrant> {
+    Some(KeyGrant {
+        key: AccountId(r.arr()?),
+        scope: r.u8()?,
+        limit: r.u128()?,
+        tips: r.u128()?,
+        expires: r.u64()?,
+    })
+}
+
+/// An account's written owners: a count and each owner, then what waits (0 nothing; 1 an
+/// owner to add; 2 an owner to remove; 3 a session key's grant) with the height it holds from and
+/// the owner that asked.
+fn owner_set(w: &mut Writer, set: &OwnerSet) {
+    w.u8(set.owners.len() as u8);
+    for o in &set.owners {
+        owner(w, o);
+    }
+    match &set.pending {
+        None => w.u8(0),
+        Some(Pending { change, lands, by }) => {
+            match change {
+                OwnerChange::Add(o) => {
+                    w.u8(1);
+                    owner(w, o);
+                }
+                OwnerChange::Remove(o) => {
+                    w.u8(2);
+                    owner(w, o);
+                }
+                OwnerChange::Grant(g) => {
+                    w.u8(3);
+                    grant(w, g);
+                }
+            }
+            w.u64(*lands);
+            owner(w, by);
+        }
+    }
+    w.u64(set.spare_epoch);
+    w.u32(set.spare);
+}
+
+fn read_owner_set(r: &mut Reader<'_>) -> Option<OwnerSet> {
+    let mut owners = Vec::new();
+    for _ in 0..r.u8()? {
+        owners.push(read_owner(r)?);
+    }
+    let change = match r.u8()? {
+        0 => None,
+        1 => Some(OwnerChange::Add(read_owner(r)?)),
+        2 => Some(OwnerChange::Remove(read_owner(r)?)),
+        3 => Some(OwnerChange::Grant(read_grant(r)?)),
+        _ => return None,
+    };
+    let pending = match change {
+        None => None,
+        Some(change) => Some(Pending {
+            change,
+            lands: r.u64()?,
+            by: read_owner(r)?,
+        }),
+    };
+    Some(OwnerSet {
+        owners,
+        pending,
+        spare_epoch: r.u64()?,
+        spare: r.u32()?,
+    })
+}
 
 fn authority(w: &mut Writer, by: &Authority) {
     match by {
@@ -35,8 +146,12 @@ fn read_authority(r: &mut Reader<'_>) -> Option<Authority> {
 pub fn keys(ring: &KeyRing) -> Vec<u8> {
     let mut w = Writer::default();
     w.u8(KEYS_VERSION);
-    match ring.authoriser {
+    match &ring.authoriser {
         Authoriser::AccountKey => w.u8(BY_ACCOUNT_KEY),
+        Authoriser::Owners(set) => {
+            w.u8(BY_OWNERS);
+            owner_set(&mut w, set);
+        }
     }
     w.u64(ring.floor);
     w.count(ring.keys.len());
@@ -67,6 +182,7 @@ pub fn read_keys(leaf: &[u8]) -> Option<KeyRing> {
     }
     let authoriser = match r.u8()? {
         BY_ACCOUNT_KEY => Authoriser::AccountKey,
+        BY_OWNERS => Authoriser::Owners(read_owner_set(&mut r)?),
         _ => return None,
     };
     let floor = r.u64()?;
@@ -272,19 +388,28 @@ pub fn tx_body(w: &mut Writer, body: &TxBody) {
         }
         // Both begin with the tag of the right presented, so that another kind of authoriser
         // is another tag and what it carries, and the grant after it is unchanged.
-        TxBody::Authorise { by, grant } => {
+        TxBody::Authorise { by, grant: g } => {
             w.u8(15);
             authority(w, by);
-            w.fixed(&grant.key.0);
-            w.u8(grant.scope);
-            w.u128(grant.limit);
-            w.u128(grant.tips);
-            w.u64(grant.expires);
+            grant(w, g);
         }
         TxBody::RevokeKey { by, key } => {
             w.u8(16);
             authority(w, by);
             w.fixed(&key.0);
+        }
+        TxBody::AddOwner { owner: o } => {
+            w.u8(17);
+            owner(w, o);
+        }
+        TxBody::RemoveOwner { owner: o } => {
+            w.u8(18);
+            owner(w, o);
+        }
+        TxBody::CancelOwnerChange => w.u8(19),
+        TxBody::AuthoriseLater { grant: g } => {
+            w.u8(20);
+            grant(w, g);
         }
     }
 }
@@ -343,17 +468,21 @@ pub fn read_tx_body(r: &mut Reader<'_>) -> Option<TxBody> {
         14 => TxBody::Instruct(read_instructions(r)?),
         15 => TxBody::Authorise {
             by: read_authority(r)?,
-            grant: KeyGrant {
-                key: AccountId(r.arr()?),
-                scope: r.u8()?,
-                limit: r.u128()?,
-                tips: r.u128()?,
-                expires: r.u64()?,
-            },
+            grant: read_grant(r)?,
         },
         16 => TxBody::RevokeKey {
             by: read_authority(r)?,
             key: AccountId(r.arr()?),
+        },
+        17 => TxBody::AddOwner {
+            owner: read_owner(r)?,
+        },
+        18 => TxBody::RemoveOwner {
+            owner: read_owner(r)?,
+        },
+        19 => TxBody::CancelOwnerChange,
+        20 => TxBody::AuthoriseLater {
+            grant: read_grant(r)?,
         },
         _ => return None,
     })
