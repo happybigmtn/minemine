@@ -337,12 +337,9 @@ pub fn play_heat(uncertified: u64) -> Played {
                 .is_some_and(|l| !l.is_empty());
             if act && open && round.is_some() && bet_round != round {
                 bet_round = round;
-                for (target, amount) in [("dozen-2", 600), ("low", 400)] {
-                    let action = Json::obj([
-                        ("type", Json::from("bet")),
-                        ("target", Json::from(target)),
-                        ("amount", Json::Int(amount)),
-                    ]);
+                // Two taps a round: a chip on 13-24 and a chip on 1-18.
+                for target in ["dozen-2", "low"] {
+                    let action = Json::obj([("type", Json::from(target))]);
                     script.push(entry("tap", "action", action.clone()));
                     let signed = page.act(&action.canonical()).expect("a seated page acts");
                     let (tx, json) = tx_of(&signed);

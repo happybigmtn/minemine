@@ -28,7 +28,7 @@ fn at_first_opening(tier: u8) -> (Sim, u64) {
     };
     let mut sends = Vec::new();
     for spot in ["dozen-1", "dozen-2", "dozen-3"] {
-        sends.push(sim.bet(user(0), table, spot, 200));
+        sends.push(sim.bet(user(0), table, spot));
     }
     let seats: Vec<_> = sim
         .tables
@@ -40,7 +40,7 @@ fn at_first_opening(tier: u8) -> (Sim, u64) {
         .collect();
     for (i, key) in seats.iter().enumerate() {
         if *key != user(0) {
-            sends.push(sim.bet(*key, table, ["low", "high", "even", "odd"][i % 4], 600));
+            sends.push(sim.bet(*key, table, ["low", "high", "even", "odd"][i % 4]));
         }
     }
     sim.block(200, sends);

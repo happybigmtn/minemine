@@ -485,14 +485,15 @@ fn agents_play_a_heat_through_the_gateway_and_one_of_them_checks_everything() {
     // The light client verified certificates all the way, and every proof of its table's state.
     let light = &reports[0];
     assert!(
-        light.certificates > 250 && light.certificates_bad == 0,
+        light.certificates > 150 && light.certificates_bad == 0,
         "{light:?}"
     );
-    assert!(light.proofs > 250 && light.proofs_bad == 0, "{light:?}");
+    assert!(light.proofs > 150 && light.proofs_bad == 0, "{light:?}");
     assert_eq!(results[0].1, Some(light.certificates));
-    // The heat ran its designed length on the table's clock, and the pool went through the kernel.
+    // The heat ran no longer than its designed length on the table's clock (84 s), and shorter:
+    // betting ends once every seat has placed its five chips. The pool went through the kernel.
     assert!(
-        (84_000..=85_000).contains(&light.clock_ms),
+        (40_000..=85_000).contains(&light.clock_ms),
         "{}",
         light.clock_ms
     );

@@ -347,7 +347,7 @@ fn the_gate_moves_one_round_at_a_time_and_stops_at_the_games_count() {
 fn a_receipt_the_proven_state_does_not_bear_out_is_not_believed() {
     let mut s = seated();
     let bet = |page: &mut Page, target: &str| {
-        let action = format!("{{\"type\":\"bet\",\"target\":\"{target}\",\"amount\":200}}");
+        let action = format!("{{\"type\":\"{target}\"}}");
         let signed = Json::parse(&page.act(&action).unwrap()).unwrap();
         Tx::decode(&parse_hex(field(&signed, &["tx"]).as_str().unwrap()).unwrap()).unwrap()
     };
@@ -358,9 +358,9 @@ fn a_receipt_the_proven_state_does_not_bear_out_is_not_believed() {
     let verdict = &field(&taken[0], &["mine"]).as_arr().unwrap()[0];
     assert_eq!(field(verdict, &["ok"]).as_bool(), Some(true));
     assert_eq!(field(verdict, &["proven"]).as_bool(), Some(true));
-    // A bet the game refuses: more than a spot may hold. The refusal is proven too, with the
-    // chain's reason.
-    let action = "{\"type\":\"bet\",\"target\":\"low\",\"amount\":5000}";
+    // A bet the game refuses: a spot the board does not have. The refusal is proven too, with
+    // the chain's reason.
+    let action = "{\"type\":\"nowhere\"}";
     let signed = Json::parse(&s.page.act(action).unwrap()).unwrap();
     let over = Tx::decode(&parse_hex(field(&signed, &["tx"]).as_str().unwrap()).unwrap()).unwrap();
     let message = s.next(vec![over]);

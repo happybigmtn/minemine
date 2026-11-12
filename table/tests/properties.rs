@@ -7,7 +7,7 @@ use mine_kernel::{Lobby, TxBody, MINE};
 use mine_table::{Delay, Event, PlayCall};
 use proptest::prelude::*;
 
-const SPOTS: [&str; 6] = ["low", "high", "dozen-1", "dozen-2", "column-3", "nowhere"];
+const SPOTS: [&str; 6] = ["low", "high", "dozen-1", "dozen-2", "dozen-3", "nowhere"];
 
 proptest! {
     #![proptest_config(ProptestConfig { cases: 24, .. ProptestConfig::default() })]
@@ -33,7 +33,7 @@ proptest! {
                     4..=6 => {
                         if let Some(table) = sim.tables.table_of(&key) {
                             sim.seq += 1;
-                            let action = Action::new("bet").with_str("target", SPOTS[arg as usize % 6]).with_int("amount", 200 * (1 + arg as i64 % 4));
+                            let action = Action::new(SPOTS[arg as usize % 6]);
                             sends.push(Send::Play(key, PlayCall::Act { table, seq: sim.seq, action: action.to_json().canonical() }));
                         }
                     }

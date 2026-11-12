@@ -14,7 +14,7 @@ fn eight_ordinary_seats_play_a_whole_heat_of_roulette_and_the_pool_is_divided() 
     let start = sim.tables.clock;
     let all = sim.play_out(
         table,
-        |_, seat| Some((["dozen-1", "dozen-2", "dozen-3", "low"][seat % 4], 600)),
+        |_, seat| Some((["dozen-1", "dozen-2", "dozen-3", "low"][seat % 4], 3)),
         |_, _| true,
     );
     let (scores, penalties, split) = settled(&all, table).expect("the heat settled");

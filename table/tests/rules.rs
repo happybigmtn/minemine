@@ -276,7 +276,7 @@ fn sixteen_entrants_are_split_into_two_bands_by_rating() {
     let seats = tables[0].1.clone();
     let all = sim.play_out(
         table,
-        |_, seat| (seat < 3).then_some(("dozen-1", 600)),
+        |_, seat| (seat < 3).then_some(("dozen-1", 3)),
         |_, _| true,
     );
     let (_, _, split) = settled(&all, table).unwrap();
@@ -330,7 +330,7 @@ fn a_heat_at_a_delay_tier_runs_ninety_one_and_a_half_seconds_and_waits_for_the_d
     let begun = sim.tables.clock;
     let all = sim.play_out(
         table,
-        |_, seat| Some((["dozen-1", "dozen-2"][seat % 2], 400)),
+        |_, seat| Some((["dozen-1", "dozen-2"][seat % 2], 2)),
         |_, _| true,
     );
     assert_eq!(
@@ -422,8 +422,8 @@ fn a_stalled_chain_pauses_the_heat_and_a_gap_of_more_than_an_hour_returns_every_
 #[test]
 fn an_action_is_refused_for_no_table_no_seat_a_stale_sequence_a_bad_form_and_by_the_game() {
     let (mut sim, table) = one_table(|_| {});
-    let a = sim.bet(user(0), table + 5, "low", 200);
-    let b = sim.bet(id(77_777), table, "low", 200);
+    let a = sim.bet(user(0), table + 5, "low");
+    let b = sim.bet(id(77_777), table, "low");
     sim.block(200, vec![a, b]);
     assert_eq!(
         sim.results,
@@ -432,7 +432,7 @@ fn an_action_is_refused_for_no_table_no_seat_a_stale_sequence_a_bad_form_and_by_
             Err("table/not-seated".to_string())
         ]
     );
-    let good = sim.bet(user(0), table, "low", 200);
+    let good = sim.bet(user(0), table, "low");
     sim.block(200, vec![good]);
     assert_eq!(sim.results[0], Ok(()));
     // The same sequence number again, and a lower one.
@@ -440,7 +440,7 @@ fn an_action_is_refused_for_no_table_no_seat_a_stale_sequence_a_bad_form_and_by_
     let again = PlayCall::Act {
         table,
         seq,
-        action: r#"{"amount":200,"target":"low","type":"bet"}"#.into(),
+        action: r#"{"type":"low"}"#.into(),
     };
     sim.block(
         200,
@@ -476,12 +476,15 @@ fn an_action_is_refused_for_no_table_no_seat_a_stale_sequence_a_bad_form_and_by_
     );
     assert_eq!(sim.results[0], Err("table/bad-action".to_string()));
     sim.seq += 20;
-    let over = sim.bet(user(0), table, "low", 5_000);
-    let nowhere = sim.bet(user(0), table, "nowhere", 200);
-    sim.block(200, vec![over, nowhere]);
+    // With the chip on 1-18 above, a third more is a fourth on one spot: over the cap of three.
+    let chips: Vec<Send> = (0..3).map(|_| sim.bet(user(0), table, "low")).collect();
+    let nowhere = sim.bet(user(0), table, "nowhere");
+    sim.block(200, chips.into_iter().chain([nowhere]).collect());
     assert_eq!(
         sim.results,
         vec![
+            Ok(()),
+            Ok(()),
             Err("table/game-refused".to_string()),
             Err("table/game-refused".to_string())
         ]
@@ -492,7 +495,7 @@ fn an_action_is_refused_for_no_table_no_seat_a_stale_sequence_a_bad_form_and_by_
 fn an_action_after_betting_closed_is_refused() {
     let (mut sim, table) = one_table(|_| {});
     until_stage(&mut sim, table, "opening");
-    let late = sim.bet(user(0), table, "low", 200);
+    let late = sim.bet(user(0), table, "low");
     sim.block(200, vec![late]);
     assert_eq!(sim.results[0], Err("table/closed".to_string()));
 }
@@ -569,9 +572,9 @@ fn a_missed_opening_scores_the_worst_the_round_allows_and_two_put_the_seat_idle(
         until_stage(&mut sim, table, "acting");
         let mut sends = Vec::new();
         for spot in ["dozen-1", "dozen-2", "dozen-3"] {
-            sends.push(sim.bet(user(0), table, spot, 200));
+            sends.push(sim.bet(user(0), table, spot));
         }
-        sends.push(sim.bet(user(1), table, "low", 200));
+        sends.push(sim.bet(user(1), table, "low"));
         events.extend(sim.block(200, sends));
         if round >= 2 {
             assert!(

@@ -185,12 +185,10 @@ impl Sim {
         }
     }
 
-    /// A bet at roulette.
-    pub fn bet(&mut self, table: u64, spot: &str, amount: i64) -> Call {
+    /// A chip on a spot at roulette, one a tap. `_points` is not used: a tap places one chip.
+    pub fn bet(&mut self, table: u64, spot: &str, _points: i64) -> Call {
         self.seq += 1;
-        let action = Action::new("bet")
-            .with_str("target", spot)
-            .with_int("amount", amount);
+        let action = Action::new(spot);
         Call::Play(PlayCall::Act {
             table,
             seq: self.seq,

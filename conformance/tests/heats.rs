@@ -214,12 +214,7 @@ fn play_game<G: GameModule + Clone>(v: &Json, game: G) -> Result<Counts, String>
             tag @ ("a" | "b") => {
                 let (seat, at) = (int(&input[1]) as usize, int(&input[2]));
                 let (action, want) = if tag == "b" {
-                    (
-                        Action::new("bet")
-                            .with_str("target", text(&input[3]))
-                            .with_int("amount", int(&input[4])),
-                        Json::Null,
-                    )
+                    (Action::new(text(&input[3])), Json::Null)
                 } else {
                     (
                         Action::from_json(&input[3]).map_err(|r| fail(r.refused))?,

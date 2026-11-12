@@ -306,11 +306,10 @@ impl Sim {
         Send::Enter(who, Lobby { tier, room: 0 }, commit_of(&who, 0))
     }
 
-    pub fn bet(&mut self, who: AccountId, table: u64, spot: &str, amount: i64) -> Send {
+    /// One chip on a spot: a tap at Roulette.
+    pub fn bet(&mut self, who: AccountId, table: u64, spot: &str) -> Send {
         self.seq += 1;
-        let action = Action::new("bet")
-            .with_str("target", spot)
-            .with_int("amount", amount);
+        let action = Action::new(spot);
         Send::Play(
             who,
             PlayCall::Act {
@@ -342,7 +341,7 @@ impl Sim {
     }
 
     /// Play the heat at `table` to its end with every seat opening every round, betting as
-    /// `bets` says for (round, seat). Returns every event of the heat.
+    /// `bets` says for (round, seat): a spot and a number of chips. Returns every event of the heat.
     pub fn play_out(
         &mut self,
         table: u64,
@@ -369,8 +368,10 @@ impl Sim {
             if stage == "play" && bet_round != Some(round) {
                 bet_round = Some(round);
                 for (seat, key) in keys.iter().enumerate() {
-                    if let Some((spot, amount)) = bets(round, seat) {
-                        sends.push(self.bet(*key, table, spot, amount));
+                    if let Some((spot, chips)) = bets(round, seat) {
+                        for _ in 0..chips {
+                            sends.push(self.bet(*key, table, spot));
+                        }
                     }
                 }
             }

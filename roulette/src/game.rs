@@ -1,11 +1,14 @@
-//! Social Roulette as a GameModule. A spin is three phases: `bet` takes bets, its end draws the
-//! pocket and `spin` plays the wheel while the view still hides the result, `pay` shows it and
-//! adds the scores.
-use crate::board::{covers, pocket_label, pocket_name, pocket_tone, SpotKind, POCKETS, SPOTS};
-use crate::rules::{configure, place, settle, FeltRow, RouletteOptions, SpinResult};
+//! Social Roulette as a GameModule: a score race of six spins on nine spots. Every seat gets the
+//! same five chips each spin, one action puts one chip down, bets are open, and a shared spot
+//! splits its win by stake.
+//!
+//! A spin is three phases. `bet` takes chips. Its end draws the pocket, and `spin` plays the
+//! wheel while the view still hides the result. `pay` shows it and adds the scores.
+use crate::board::{covers, pocket_name, pocket_tone, SpotKind, POCKETS, SPOTS};
+use crate::rules::{blocked, configure, ints, place, settle, FeltRow, RouletteOptions, SpinResult};
 use mine_core::{
-    Action, ActionSpec, Cue, GameModule, HeatConfig, Json, ParamKind, ParamSpec, PhaseKind,
-    PhaseSpec, Refusal, Rng, Seat, SeatRange,
+    Action, ActionSpec, Cue, GameModule, HeatConfig, Json, PhaseKind, PhaseSpec, Refusal, Rng,
+    Seat, SeatRange,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,6 +27,16 @@ impl Stage {
             Stage::Pay => "pay",
             Stage::Done => "done",
         }
+    }
+
+    pub fn parse(s: &str) -> Option<Stage> {
+        Some(match s {
+            "bet" => Stage::Bet,
+            "spin" => Stage::Spin,
+            "pay" => Stage::Pay,
+            "done" => Stage::Done,
+            _ => return None,
+        })
     }
 }
 
@@ -44,23 +57,14 @@ pub struct RouletteState {
     pub pockets: Vec<i64>,
 }
 
-pub const PITCH: &str = "Share a spot, split the win.";
+pub const PITCH: &str = "Tap a spot to bet a chip. Share a spot and you split its win.";
 
 /// When the ball lands, in ms into the spin phase. The rest of the phase holds the result.
 pub fn land_ms(o: &RouletteOptions) -> i64 {
     (o.spin_ms - 700).max(0)
 }
 
-// Basis points as a percentage the way JavaScript prints `bps / 100`.
-fn percent(bps: i64) -> String {
-    match (bps / 100, bps % 100) {
-        (whole, 0) => whole.to_string(),
-        (whole, frac) if frac % 10 == 0 => format!("{whole}.{}", frac / 10),
-        (whole, frac) => format!("{whole}.{frac:02}"),
-    }
-}
-
-/// The cues of a bet phase: the deal, a multiplier that just rose, the last spin, the tax window.
+/// The cues of a bet phase: the deal, a multiplier that just rose, the last spin.
 fn bet_cues(o: &RouletteOptions, round: i64) -> Vec<Cue> {
     let mut cues = vec![Cue::new("deal", 0, 300).amount(o.allowance)];
     let m = o.mult[round as usize];
@@ -76,16 +80,6 @@ fn bet_cues(o: &RouletteOptions, round: i64) -> Vec<Cue> {
     }
     if round == o.spins - 1 && o.spins > 1 {
         cues.push(Cue::new("callout", at, 900).text("LAST SPIN"));
-    }
-    if o.tax_ms > 0 && o.tax_bps > 0 {
-        cues.push(
-            Cue::new("tax", o.bet_ms - o.tax_ms, o.tax_ms)
-                .amount(o.tax_bps)
-                .text(format!(
-                    "LATE: JOINING A SPOT COSTS {}%",
-                    percent(o.tax_bps)
-                )),
-        );
     }
     cues
 }
@@ -122,24 +116,10 @@ fn close_bets(s: &RouletteState, rng: &mut Rng) -> (RouletteState, Vec<Cue>) {
     ]);
     cues.push(
         Cue::new("draw", land, s.o.spin_ms - land)
-            .target(format!("n{}", pocket_label(pocket)))
             .amount(pocket)
             .text(pocket_name(pocket))
             .data(data),
     );
-    for sp in SPOTS
-        .iter()
-        .filter(|sp| s.felt.iter().any(|r| r.spot == sp.id))
-    {
-        cues.push(
-            Cue::new(
-                if won.contains(&sp.id) { "win" } else { "lose" },
-                land + 100,
-                600,
-            )
-            .target(sp.id),
-        );
-    }
     let mut pockets = s.pockets.clone();
     pockets.push(pocket);
     // Chips not bet by the close are gone.
@@ -156,43 +136,27 @@ fn close_bets(s: &RouletteState, rng: &mut Rng) -> (RouletteState, Vec<Cue>) {
 }
 
 fn pay(s: &RouletteState) -> (RouletteState, Vec<Cue>) {
-    let Some(spin) = &s.spin else {
-        return (
-            RouletteState {
-                stage: Stage::Pay,
-                ..s.clone()
-            },
-            Vec::new(),
-        );
-    };
+    let gains = s.spin.as_ref().map_or_else(Vec::new, |spin| spin.gains.clone());
     let scores: Vec<i64> = s
         .scores
         .iter()
-        .zip(&spin.gains)
-        .map(|(score, gain)| score + gain)
+        .enumerate()
+        .map(|(seat, score)| score + gains.get(seat).copied().unwrap_or(0))
         .collect();
     let mut cues = Vec::new();
-    let mut split: Vec<&str> = Vec::new();
-    for row in &spin.rows {
-        if row.back == 0 || row.sharers < 2 || split.contains(&row.spot.as_str()) {
-            continue;
-        }
-        split.push(&row.spot);
-        cues.push(
-            Cue::new("split", 0, 900)
-                .target(&row.spot)
-                .amount(row.sharers as i64)
-                .text(format!("SPLIT {}", row.sharers)),
-        );
-    }
-    for (seat, &gain) in spin.gains.iter().enumerate() {
-        cues.push(if gain > 0 {
-            Cue::new("score", 150 + seat as i64 * 60, 700)
-                .seat(seat)
-                .amount(gain)
+    // A seat's result, said once: what it won, or that it won nothing. The table shows the
+    // viewer's own as a banner.
+    for (seat, &gain) in gains.iter().enumerate() {
+        if gain > 0 {
+            cues.push(Cue::new("win", 0, 1200).seat(seat).amount(gain));
+            cues.push(
+                Cue::new("score", 150 + seat as i64 * 60, 700)
+                    .seat(seat)
+                    .amount(gain),
+            );
         } else {
-            Cue::new("lose", 150, 400).seat(seat)
-        });
+            cues.push(Cue::new("lose", 0, 900).seat(seat));
+        }
     }
     let mut order: Vec<Seat> = (0..scores.len()).collect();
     order.sort_by(|&a, &b| scores[b].cmp(&scores[a]).then(a.cmp(&b)));
@@ -231,11 +195,38 @@ fn next_spin(s: &RouletteState) -> (RouletteState, Vec<Cue>) {
     (state, bet_cues(&s.o, round))
 }
 
-fn spent(s: &RouletteState, seat: Seat, spot: &str) -> i64 {
-    s.felt
-        .iter()
-        .find(|r| r.seat == seat && r.spot == spot)
-        .map_or(0, |r| r.spent)
+/// The state as `state_json` writes it, read back: a light client runs the game's own `view` on
+/// the state the leaf commits to, and compares what it is shown with that.
+pub fn state_from_json(j: &Json) -> Option<RouletteState> {
+    let o = configure(j.get("o")?).ok()?;
+    let spin = match j.get("spin")? {
+        Json::Null => None,
+        s => Some(SpinResult::from_json(s)?),
+    };
+    let state = RouletteState {
+        seats: usize::try_from(j.get("seats")?.as_int()?).ok()?,
+        round: j.get("round")?.as_int()?,
+        stage: Stage::parse(j.get("stage")?.as_str()?)?,
+        hands: ints(j.get("hands")?)?,
+        felt: j
+            .get("felt")?
+            .as_arr()?
+            .iter()
+            .map(FeltRow::from_json)
+            .collect::<Option<Vec<_>>>()?,
+        last_spot: j
+            .get("lastSpot")?
+            .as_arr()?
+            .iter()
+            .map(|s| s.as_str().map(str::to_string))
+            .collect::<Option<Vec<_>>>()?,
+        scores: ints(j.get("scores")?)?,
+        spin,
+        pockets: ints(j.get("pockets")?)?,
+        o,
+    };
+    // Read back, it must write the same: nothing was dropped or invented.
+    (Roulette.state_json(&state) == *j).then_some(state)
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -293,7 +284,12 @@ impl GameModule for Roulette {
 
     fn phase(&self, s: &RouletteState) -> PhaseSpec {
         let (id, kind, line, ms) = match s.stage {
-            Stage::Bet => ("bet", PhaseKind::Act, "PLACE BETS".to_string(), s.o.bet_ms),
+            Stage::Bet => (
+                "bet",
+                PhaseKind::Act,
+                "PLACE YOUR CHIPS".to_string(),
+                s.o.bet_ms,
+            ),
             Stage::Spin => (
                 "spin",
                 PhaseKind::Show,
@@ -321,42 +317,27 @@ impl GameModule for Roulette {
         }
     }
 
+    // One action for each spot a chip can still go on, with a key of its own. A full spot and an
+    // empty hand are left out, not greyed out.
     fn legal(&self, s: &RouletteState, seat: Seat) -> Vec<ActionSpec> {
         if s.stage != Stage::Bet {
             return Vec::new();
         }
         let hand = s.hands.get(seat).copied().unwrap_or(0);
-        let open: Vec<String> = SPOTS
+        SPOTS
             .iter()
-            .filter(|sp| spent(s, seat, sp.id) < s.o.cap)
-            .map(|sp| sp.id.to_string())
-            .collect();
-        let blocked = (hand <= 0).then(|| "your hand is empty".to_string());
-        let target = ParamSpec::new("target", ParamKind::Target);
-        let amount = ParamSpec {
-            min: Some(s.o.chip),
-            max: Some(s.o.chip.max(hand.min(s.o.cap))),
-            ..ParamSpec::new("amount", ParamKind::Amount)
-        };
-        let spec = |kind: &str, label: &str, keys: &str, params: Vec<ParamSpec>| ActionSpec {
-            kind: kind.into(),
-            label: label.into(),
-            keys: keys.into(),
-            group: "Bet".into(),
-            params,
-            targets: Some(open.clone()),
-            target_labels: None,
-            blocked: blocked.clone(),
-        };
-        vec![
-            spec(
-                "bet",
-                "Bet chips on a spot",
-                "b",
-                vec![target.clone(), amount],
-            ),
-            spec("max", "Fill a spot", "m", vec![target]),
-        ]
+            .filter(|sp| blocked(&s.o, &s.felt, hand, seat, sp.id).is_none())
+            .map(|sp| ActionSpec {
+                kind: sp.id.into(),
+                label: format!("Chip on {}", sp.label),
+                keys: sp.key.into(),
+                group: "Bet".into(),
+                params: Vec::new(),
+                targets: Some(vec![sp.id.to_string()]),
+                target_labels: None,
+                blocked: None,
+            })
+            .collect()
     }
 
     fn apply(
@@ -369,40 +350,12 @@ impl GameModule for Roulette {
         if s.stage != Stage::Bet {
             return Err(Refusal::new("bets are closed"));
         }
-        if action.kind != "bet" && action.kind != "max" {
-            return Err(Refusal::new("unknown action"));
-        }
-        let Some(spot) = action.str("target") else {
-            return Err(Refusal::new("no such spot"));
-        };
+        let spot = action.kind.as_str();
         let Some(&hand) = s.hands.get(seat) else {
             return Err(Refusal::new("no such seat"));
         };
-        let amount = if action.kind == "max" {
-            let amount = hand.min(s.o.cap - spent(s, seat, spot));
-            if amount <= 0 {
-                return Err(Refusal::new(if hand <= 0 {
-                    "not enough chips".to_string()
-                } else {
-                    format!("max {} on a spot", s.o.cap)
-                }));
-            }
-            amount
-        } else {
-            match action.int("amount") {
-                Some(amount) => amount,
-                None => {
-                    return Err(Refusal::new(format!(
-                        "bets are whole chips of {}",
-                        s.o.chip
-                    )))
-                }
-            }
-        };
         // The engine plays an idle seat's move at exactly the phase's length, a time no seat can send.
-        let auto = ms_in >= s.o.bet_ms;
-        let late = !auto && ms_in >= s.o.bet_ms - s.o.tax_ms;
-        let placed = place(&s.o, &s.felt, hand, seat, spot, amount, late, auto)?;
+        let placed = place(&s.o, &s.felt, hand, seat, spot, ms_in >= s.o.bet_ms)?;
         let mut next = s.clone();
         next.felt = placed.felt;
         next.hands[seat] = placed.hand;
@@ -412,11 +365,14 @@ impl GameModule for Roulette {
 
     fn idle(&self, s: &RouletteState, seat: Seat) -> Vec<Action> {
         match (s.stage, s.last_spot.get(seat)) {
-            (Stage::Bet, Some(spot)) => vec![Action::new("bet")
-                .with_str("target", spot)
-                .with_int("amount", s.o.chip)],
+            (Stage::Bet, Some(spot)) => vec![Action::new(spot)],
             _ => Vec::new(),
         }
+    }
+
+    // Chips cannot be moved, so a seat with nowhere left to put one has nothing more to say.
+    fn ready(&self, s: &RouletteState, seat: Seat) -> Option<bool> {
+        Some(s.stage == Stage::Bet && self.legal(s, seat).is_empty())
     }
 
     fn advance(&self, s: &RouletteState, rng: &mut Rng) -> (RouletteState, Vec<Cue>) {
@@ -442,11 +398,6 @@ impl GameModule for Roulette {
             ("cap", Json::Int(s.o.cap)),
             ("allowance", Json::Int(s.o.allowance)),
             ("mult", Json::arr(s.o.mult.iter().copied())),
-            ("taxFromMs", Json::Int(s.o.bet_ms - s.o.tax_ms)),
-            (
-                "taxBps",
-                Json::Int(if s.o.tax_ms > 0 { s.o.tax_bps } else { 0 }),
-            ),
             ("share", Json::from(s.o.share.as_str())),
             (
                 "spots",

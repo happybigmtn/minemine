@@ -2,18 +2,18 @@
 // inputs to each heat and a digest of everything the heat showed after each one.
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { keccak_256 } from '@noble/hashes/sha3.js';
-import type { Action, AnyGame, HeatConfig, Rng, StrategyDoc } from '../../../platform/core/src/api.ts';
-import { type BotTiming, Bots } from '../../../platform/core/src/bots.ts';
-import { bytesToHex, keccak } from '../../../platform/core/src/hash.ts';
-import { Heat, type HeatEvent, type SeatInit, actionCue } from '../../../platform/core/src/heat.ts';
-import { canonical, decodeLog, encodeLog, replay } from '../../../platform/core/src/log.ts';
-import { payoutFor, payoutShares, payouts, rank, scoresHash, settleScores, settleScoresHash } from '../../../platform/core/src/rank.ts';
-import { type SeedSource, deriveRoundSeed, localSeeds, rngFromSeed, seededRng } from '../../../platform/core/src/rng.ts';
-import { playHeat } from '../../../platform/core/src/sim.ts';
-import { highCard } from '../../../platform/core/test/high-card.ts';
-import { SPOTS } from '../../../games/roulette/src/board.ts';
-import { roulette } from '../../../games/roulette/src/game.ts';
-import { HOUSE_MIX, HOUSE_TIMING, PRESETS } from '../../../games/roulette/src/strategies.ts';
+import type { Action, AnyGame, HeatConfig, Rng, StrategyDoc } from '../../../app/platform/core/src/api.ts';
+import { type BotTiming, Bots } from '../../../app/platform/core/src/bots.ts';
+import { bytesToHex, keccak } from '../../../app/platform/core/src/hash.ts';
+import { Heat, type HeatEvent, type SeatInit, actionCue } from '../../../app/platform/core/src/heat.ts';
+import { canonical, decodeLog, encodeLog, replay } from '../../../app/platform/core/src/log.ts';
+import { payoutFor, payoutShares, payouts, rank, scoresHash, settleScores, settleScoresHash } from '../../../app/platform/core/src/rank.ts';
+import { type SeedSource, deriveRoundSeed, localSeeds, rngFromSeed, seededRng } from '../../../app/platform/core/src/rng.ts';
+import { playHeat } from '../../../app/platform/core/src/sim.ts';
+import { highCard } from '../../../app/platform/core/test/high-card.ts';
+import { SPOTS } from '../../../app/games/roulette/src/board.ts';
+import { roulette } from '../../../app/games/roulette/src/game.ts';
+import { HOUSE_MIX, HOUSE_TIMING, PRESETS } from '../../../app/games/roulette/src/strategies.ts';
 
 import { pathToFileURL } from 'node:url';
 
@@ -115,12 +115,12 @@ function specFor(index: number): Spec {
     const roll = rng.int(10);
     if (roll === 0) Object.assign(options, { spins: 3, mult: [1, 2, 5] });
     if (roll === 1) options.share = 'none';
-    if (roll === 2) Object.assign(options, { taxMs: 0 });
-    if (roll === 3) Object.assign(options, { taxBps: 3333, taxMs: 5000 });
-    if (roll === 4) Object.assign(options, { cap: 1000 });
+    if (roll === 2) Object.assign(options, { cap: 100 });
+    if (roll === 3) Object.assign(options, { allowance: 900, chip: 300 });
+    if (roll === 4) Object.assign(options, { cap: 500 });
     if (roll === 5) Object.assign(options, { betMs: 2500, spinMs: 0, payMs: 0, spins: 4, mult: [1, 1, 1, 7] });
     if (roll === 6) Object.assign(options, { chip: 50, allowance: 1500 });
-    if (roll === 7) Object.assign(options, { spins: 1, mult: [4], taxBps: 10000 });
+    if (roll === 7) Object.assign(options, { spins: 1, mult: [4] });
     if (roll === 8) Object.assign(options, { allowance: 2000, chip: 100, cap: 300, betMs: 6000 });
   }
   const joined = index % 37 === 5 && seats > 2 ? 2 + rng.int(seats - 2) : seats;
@@ -157,26 +157,17 @@ function injected(heat: Heat<any, any>, rng: Rng, seats: number): { seat: number
       default: return { seat, action: { type: 'pick', n: 1 + rng.int(max) } };
     }
   }
-  const o = heat.config.options as { chip: number; cap: number };
   const spot = pickOf(SPOTS, rng).id;
   const seat = rng.int(seats);
-  const bet = (extra: Record<string, string | number | boolean>): Action => ({ type: 'bet', target: spot, amount: o.chip, ...extra });
-  switch (rng.int(16)) {
-    case 0: return { seat, action: bet({ target: 'nowhere' }) };
-    case 1: return { seat, action: bet({ amount: o.cap + o.chip }) };
-    case 2: return { seat, action: bet({ amount: o.chip + 1 }) };
-    case 3: return { seat, action: { type: 'fold' } };
-    case 4: return { seat, action: bet({ extra: true }) };
-    case 5: return { seat, action: { type: 'bet', target: spot } };
-    case 6: return { seat: 99, action: bet({}) };
-    case 7: return { seat, action: { type: 'max', target: spot } };
-    case 8: return { seat, action: bet({ amount: '200' }) };
-    case 9: return { seat, action: bet({ target: 5 }) };
-    case 10: return { seat, action: bet({ amount: 0 }) };
-    case 11: return { seat, action: bet({ amount: -o.chip }) };
-    case 12: return { seat, action: { type: 'max', target: spot, amount: o.chip } };
-    case 13: return { seat, action: { type: 'max' } };
-    default: return { seat, action: bet({ amount: o.chip * (1 + rng.int(3)) }) };
+  switch (rng.int(12)) {
+    case 0: return { seat, action: { type: 'nowhere' } };
+    case 1: return { seat, action: { type: 'bet', target: spot, amount: 100 } };
+    case 2: return { seat, action: { type: 'fold' } };
+    case 3: return { seat, action: { type: spot, extra: true } };
+    case 4: return { seat, action: { type: spot, amount: 5 } };
+    case 5: return { seat: 99, action: { type: spot } };
+    case 6: return { seat, action: { type: 'undo' } };
+    default: return { seat, action: { type: spot } };
   }
 }
 
@@ -190,7 +181,7 @@ function playRecorded(spec: Spec) {
     ...(spec.scheme ? { scheme: spec.scheme } : {}),
   };
   const heat = new Heat(spec.game, { id, config, seeds });
-  const anyAction: Action = spec.game.id === 'roulette' ? { type: 'bet', target: 'day', amount: 200 } : { type: 'pick', n: 1 };
+  const anyAction: Action = spec.game.id === 'roulette' ? { type: 'day' } : { type: 'pick', n: 1 };
   const bots = new Bots(heat, spec.timing);
   const rng = seededRng(spec.seed ^ 0x1234567);
   const inputs: unknown[][] = [];
@@ -268,9 +259,9 @@ function playRecorded(spec: Spec) {
     const refusal = act0(seat, action, now);
     depth--;
     if (refusal) counts.refusals++;
-    // The common input, an accepted bet, in a short form: the vectors are mostly these.
-    const plainBet = !refusal && action.type === 'bet' && Object.keys(action).length === 3 && typeof action.target === 'string' && typeof action.amount === 'number';
-    record(plainBet ? ['b', seat, now, action.target, action.amount] : ['a', seat, now, action, refusal ? refusal.refused : null], now);
+    // The common input, an accepted chip on a spot, in a short form: the vectors are mostly these.
+    const plainBet = !refusal && heat.game.id === 'roulette' && Object.keys(action).length === 1;
+    record(plainBet ? ['b', seat, now, action.type] : ['a', seat, now, action, refusal ? refusal.refused : null], now);
     return refusal;
   };
   heat.tick = (now) => {
@@ -401,10 +392,10 @@ function directVectors(sampleLog: string) {
   };
   const lastPhase = base.actions[base.actions.length - 1]![0];
   const tampered = [
-    edit((l) => l.actions.push([lastPhase + 50, 0, 10, { type: 'bet', target: 'day', amount: 200 }])),
-    edit((l) => l.actions.splice(1, 0, [0, 0, 20, { type: 'bet', target: 'day', amount: 4000 }])),
+    edit((l) => l.actions.push([lastPhase + 50, 0, 10, { type: 'day' }])),
+    edit((l) => l.actions.splice(1, 0, [0, 0, 20, { type: 'nowhere' }])),
     edit((l) => { l.actions[1][2] = 0; l.actions[0][2] = 5000; }),
-    edit((l) => { l.actions.unshift([1, 0, 10, { type: 'bet', target: 'day', amount: 200 }]); }),
+    edit((l) => { l.actions.unshift([1, 0, 10, { type: 'day' }]); }),
     edit((l) => { l.rounds[1] = null; }),
     edit((l) => l.rounds.push(l.init)),
     edit((l) => { delete l.config.options.cap; }),
@@ -416,7 +407,7 @@ function directVectors(sampleLog: string) {
     edit((l) => { l.extra = 1; }),
     `${sampleLog} `,
     'not json',
-    edit((l) => { l.actions[0][3] = { target: 'day' }; }),
+    edit((l) => { l.actions[0][3] = { spot: 'day' }; }),
     edit((l) => { l.config.scheme = 'winnerTakesAll'; }),
   ].map((log) => {
     try {
@@ -437,7 +428,7 @@ function botVectors() {
     const seats = i < 100 ? 8 : 2 + rng.int(7);
     const field = i % 3 === 0 ? [...HOUSE_MIX] : i % 3 === 1 ? [...PRESETS] : Array.from({ length: seats }, () => pickOf(PRESETS, rng));
     const timing = i % 3 === 0 || rng.int(2) === 0 ? HOUSE_TIMING : undefined;
-    const options = i % 5 === 3 ? { betMs: 4000, taxMs: 1500 } : i % 5 === 4 ? { share: 'none', spins: 3, mult: [1, 2, 3] } : {};
+    const options = i % 5 === 3 ? { betMs: 4000, cap: 500 } : i % 5 === 4 ? { share: 'none', spins: 3, mult: [1, 2, 3] } : {};
     const seed = (Math.imul(i, 0xc2b2ae35) + 3) | 0;
     const config: HeatConfig = { game: 'roulette', seats, buyIn: '0', payoutBps: payoutFor(roulette, seats), room: null, options };
     const played = playHeat(roulette, { seed, config, field, timing });

@@ -1,6 +1,6 @@
 # Conformance: the Rust core against the TypeScript engine
 
-The Rust port in `chain/core`, `chain/roulette` and `chain/bots` is held to the TypeScript engine in `platform/core` and `games/roulette` by vectors. The TypeScript plays heats and records them. The Rust plays the same inputs and must show the same things.
+The Rust port in `chain/core`, `chain/roulette` and `chain/bots` is held to the TypeScript engine in `app/platform/core` and `app/games/roulette` by vectors. The TypeScript plays heats and records them. The Rust plays the same inputs and must show the same things.
 
 ## Run the check
 
@@ -19,9 +19,9 @@ npm install          # @noble/hashes only, inside this directory
 npm run gen          # about 4 minutes, writes ../vectors/
 ```
 
-The generator imports `platform/core/src` and `games/roulette/src` directly and runs on plain Node 22.18 or later. The repository root needs no install: `hooks.mjs` resolves `@noble/hashes` from this directory. `OUT=<dir>` writes somewhere else, and `MINE_VECTORS=<dir>` points the Rust tests at it. `HEATS`, `HIGH_CARD_HEATS` and `BOT_HEATS` set the counts.
+The generator imports `app/platform/core/src` and `app/games/roulette/src` directly and runs on plain Node 22.18 or later. The repository root needs no install: `hooks.mjs` resolves `@noble/hashes` from this directory. `OUT=<dir>` writes somewhere else, and `MINE_VECTORS=<dir>` points the Rust tests at it. `HEATS`, `HIGH_CARD_HEATS` and `BOT_HEATS` set the counts.
 
-Regenerate when `platform/core` or `games/roulette` change their rules. A changed vector file is then the review: it shows the Rust must change too.
+Regenerate when `app/platform/core` or `app/games/roulette` change their rules (a new import of the app). A changed vector file is then the review: it shows the Rust must change too.
 
 ## What is compared
 
@@ -30,34 +30,37 @@ Regenerate when `platform/core` or `games/roulette` change their rules. A change
 - The inputs are every call made on the TypeScript `Heat`, in order: joins (with refusals), `trim`, `start`, each `act` with its refusal, each `tick` that caused an event, `setLive`, and each seed handed in late.
 - After every input the Rust heat must give the same events (cues included), the same game state, the same scores, the same view for every seat and for a spectator, and the same action cue for every viewer. Each is canonical JSON. For most heats the vector holds a hash of them, 3 bytes per input and a 32-byte rolling digest per heat. Six small heats hold the full text, so a mismatch can be read.
 - At the end: scores, ranks, places, shares, the log hash, the scores hash, the settlement scores, and the payouts from a pool of the buy-ins less a 2% rake. Then the Rust replays its own log and must get the same round scores as the TypeScript replay.
-- The heats vary seats (2 to 8), strategy fields (the house mix with the house timing, all ten presets, random mixes), options (spins, multipliers, `share: none`, tax off, tax 33.33%, caps, short phases, zero-length show phases), payout splits and schemes, staked heats with paid bot receipts and their refusals, trimmed tables, seats set away, seeds that arrive late, a clock that steps back, and injected illegal actions.
+- The heats vary seats (2 to 8), strategy fields (the house mix with the house timing, all twelve presets, random mixes), options (spins, multipliers, `share: none`, caps of one chip and of the whole hand, a 300-point chip, a 50-point chip, short phases, zero-length show phases), payout splits and schemes, staked heats with paid bot receipts and their refusals, trimmed tables, seats set away, seeds that arrive late, a clock that steps back, and injected illegal actions.
 - High Card is the engine's own reference game (`platform/core/test/high-card.ts`), ported in `src/high_card.rs` as a fixture. It covers what Roulette does not: sealed phases, and phases that end early once every live seat is ready.
 
 `tests/direct.rs`, against `vectors/direct.json`: the generator's draws (seeded, from a seed, `int(n)` for twelve values of n), canonical JSON and keccak, 200 cases of ranking, shares, payouts and settlement hashes with ties and negative scores, local and derived seeds, and 17 tampered logs that the replay must refuse with the TypeScript's own reason.
 
 `tests/bots.rs`, against `vectors/bots.json`: 300 heats where the Rust bots play from only a seed, a field and a timing, and must produce the TypeScript `playHeat`'s log hash, scores and length.
 
-## Counts (2026-11-11)
+## Counts (2026-11-12, Roulette as the app draws it at 60919e6)
 
 | What | Count |
 |---|---|
-| Heats driven input by input | 800 |
-| Inputs compared | 66,255 |
-| Events compared | 59,829 |
-| Refusals compared | 5,792 (17 distinct reasons, and 5 more for refused joins) |
-| Views compared | 452,844 |
+| Heats driven input by input | 800 (640 Roulette, 160 High Card) |
+| Inputs compared | 149,276 |
+| Events compared | 146,055 |
+| Refusals compared | 4,921 |
+| Views compared | 1,034,833 |
 | Heats played by Rust bots from a seed | 300 |
 | Heats that differ | 0 |
+
+The generator took 9 min 17 s on a fleet build host (one core of a shared 12-core host); the Rust check
+40 s. Re-checked on that run: a shared spot's split rounded up instead of down fails 313 of 640
+Roulette heats and 167 of 300 bot heats.
 
 Time on a 12-core machine at `opt-level = 1`: 12 to 17 s for the heats, 7.4 s for the bots, under 0.1 s for the rest.
 
 ## The check bites
 
-Each change below was made to the Rust alone, the tests run, and the change undone.
+Each change below was made to the Rust alone, the tests run, and the change undone. The rows other than the split are from the earlier Roulette (2026-11-11); the split was re-checked on 2026-11-12 (above).
 
 | Change | Result |
 |---|---|
-| The late tax rounds up instead of down | 67 of 800 heats fail |
 | A shared spot's split rounds to nearest instead of down | the heat test fails, and 129 of 300 bot heats differ |
 | Tied seats are ordered by the higher seat first | the ranking test fails |
 | No clamp when the clock steps back | 30 heats fail |

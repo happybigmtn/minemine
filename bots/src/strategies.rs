@@ -60,6 +60,8 @@ pub enum Seek {
     Random,
     Open,
     Leader,
+    /// Copies the nearest seat behind it while it holds a paid place, and plays `Open` otherwise.
+    Cover,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,9 +73,11 @@ pub enum Timing {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StrategyParams {
-    /// Which spots it plays: the even-money six, the dozens and rows, or all twelve.
+    /// Which spots it plays: the even-money six, the dozens, or all of them.
     pub kinds: Kinds,
-    /// `Random` ignores the table. `Open` takes the spots with the fewest other seats. `Leader` copies the score leader.
+    /// `Random` ignores the table. `Open` takes the spots with the fewest other seats. `Leader`
+    /// copies the score leader. `Cover` copies the nearest seat behind it while it holds a paid
+    /// place, and plays `Open` otherwise.
     pub seek: Seek,
     pub timing: Timing,
     /// How many spots to split the hand over. 0 is as few as the cap allows.
@@ -108,29 +112,25 @@ fn doc(preset: &str, changes: &[(&str, Json)]) -> StrategyDoc {
 
 pub fn presets() -> Vec<StrategyDoc> {
     let s = Json::from;
+    let open = |kinds: &'static str, timing: &'static str| {
+        [
+            ("kinds", Json::from(kinds)),
+            ("seek", Json::from("open")),
+            ("timing", Json::from(timing)),
+        ]
+    };
     vec![
+        // The dull ones a player tries first.
         doc("day", &[("first", s("day"))]),
         doc("even-money", &[]),
         doc("long-shot", &[("kinds", s("long"))]),
         doc("spread", &[("spread", Json::Int(5))]),
-        doc("safe-ground", &[("seek", s("open")), ("timing", s("mid"))]),
-        doc(
-            "open-ground",
-            &[
-                ("kinds", s("long")),
-                ("seek", s("open")),
-                ("timing", s("mid")),
-            ],
-        ),
-        doc("late-safe", &[("seek", s("open")), ("timing", s("late"))]),
-        doc(
-            "late-ground",
-            &[
-                ("kinds", s("long")),
-                ("seek", s("open")),
-                ("timing", s("late")),
-            ],
-        ),
+        // The ones that read the other seats.
+        doc("safe-ground", &open("even", "mid")),
+        doc("open-ground", &open("long", "mid")),
+        doc("any-ground", &open("any", "mid")),
+        doc("late-safe", &open("even", "late")),
+        doc("late-ground", &open("long", "late")),
         doc("shadow", &[("seek", s("leader")), ("timing", s("late"))]),
         doc(
             "chaser",
@@ -140,6 +140,14 @@ pub fn presets() -> Vec<StrategyDoc> {
                 ("behind", s("long")),
             ],
         ),
+        doc(
+            "cover",
+            &[
+                ("kinds", s("any")),
+                ("seek", s("cover")),
+                ("timing", s("late")),
+            ],
+        ),
     ]
 }
 
@@ -147,12 +155,23 @@ pub fn preset(name: &str) -> Option<StrategyDoc> {
     presets().into_iter().find(|p| p.preset == name)
 }
 
-/// The house bots: the four strategies best response settles on.
+/// The house bots, one seat each: the table best response settles on from two different starts.
+/// Three seats on the six spots that pay double, two on the three that pay triple, two that go
+/// wherever the fewest seats are, and one that spreads.
 pub fn house_mix() -> Vec<StrategyDoc> {
-    ["open-ground", "safe-ground", "long-shot", "even-money"]
-        .iter()
-        .filter_map(|n| preset(n))
-        .collect()
+    [
+        "any-ground",
+        "any-ground",
+        "even-money",
+        "even-money",
+        "even-money",
+        "long-shot",
+        "long-shot",
+        "spread",
+    ]
+    .iter()
+    .filter_map(|n| preset(n))
+    .collect()
 }
 
 /// How the house bots are timed: every bot looks from the first moment and keeps looking.
@@ -216,7 +235,8 @@ fn read(d: &StrategyDoc) -> Result<StrategyParams, String> {
             "random" => Seek::Random,
             "open" => Seek::Open,
             "leader" => Seek::Leader,
-            _ => return Err("seek is one of random, open, leader".into()),
+            "cover" => Seek::Cover,
+            _ => return Err("seek is one of random, open, leader, cover".into()),
         },
         timing: match one("timing")? {
             "early" => Timing::Early,
@@ -233,11 +253,9 @@ fn read(d: &StrategyDoc) -> Result<StrategyParams, String> {
     })
 }
 
-// A bot looks again within about 720 ms and sends its second bet within about 300 ms more, and
-// sends nothing in the last 120 ms. A look this close to the end is the last with room for both.
-const LAST_LOOK_MS: i64 = 1200;
-/// How long before the tax window a mid strategy must have decided, so that both its bets land ahead of it.
-const CLEAR_OF_TAX_MS: i64 = 1200;
+// A bot looks again within about 720 ms and then sends a chip about every 200 ms, at worst every
+// 300, and nothing in the last 120 ms. A look this close to the end is the last with room for five.
+const LAST_LOOK_MS: i64 = 2100;
 /// A leader's bets have usually shown by now.
 const SHADOW_FROM_MS: i64 = 2500;
 
@@ -245,7 +263,6 @@ struct Row {
     seat: usize,
     spot: String,
     amount: i64,
-    spent: i64,
 }
 
 /// What the strategy reads of the table.
@@ -254,8 +271,6 @@ struct Table {
     hand: i64,
     chip: i64,
     cap: i64,
-    tax_from_ms: i64,
-    tax_bps: i64,
     /// Each spot's id and whether it pays even money.
     spots: Vec<(String, bool)>,
     felt: Vec<Row>,
@@ -274,7 +289,6 @@ fn table(t: &Json) -> Option<Table> {
             seat: r.get("seat")?.as_int()? as usize,
             spot: r.get("spot")?.as_str()?.to_string(),
             amount: r.get("amount")?.as_int()?,
-            spent: r.get("spent")?.as_int()?,
         })
     });
     Some(Table {
@@ -282,39 +296,36 @@ fn table(t: &Json) -> Option<Table> {
         hand: int("hand")?,
         chip: int("chip")?,
         cap: int("cap")?,
-        tax_from_ms: int("taxFromMs")?,
-        tax_bps: int("taxBps")?,
         spots: spots.collect::<Option<_>>()?,
         felt: felt.collect::<Option<_>>()?,
     })
 }
 
-/// The whole hand over these spots in order: equal parts over `parts` of them, the remainder on the first with room.
+/// The whole hand over these spots in order, a chip an action: equal parts over `parts` of them,
+/// the remainder on the first with room.
 fn fill(t: &Table, me: usize, order: &[String], spread: i64) -> Vec<Action> {
     if t.chip <= 0 || t.cap <= 0 {
         return Vec::new();
     }
     let room = |id: &str| {
-        t.cap
+        (t.cap
             - t.felt
                 .iter()
                 .find(|r| r.seat == me && r.spot == id)
-                .map_or(0, |r| r.spent)
+                .map_or(0, |r| r.amount))
+        .div_euclid(t.chip)
     };
-    let open: Vec<&String> = order.iter().filter(|id| room(id) >= t.chip).collect();
-    let ceil = (t.hand + t.cap - 1) / t.cap;
-    let parts = spread
-        .max(ceil)
-        .min(t.hand / t.chip)
-        .min(open.len() as i64)
-        .max(1);
-    let each = t.hand / t.chip / parts * t.chip;
+    let open: Vec<&String> = order.iter().filter(|id| room(id) >= 1).collect();
+    let chips = t.hand.div_euclid(t.chip);
+    let ceil = (t.hand + t.cap - 1).div_euclid(t.cap);
+    let parts = spread.max(ceil).min(chips).min(open.len() as i64).max(1);
+    let each = chips / parts;
     let mut bets: Vec<(&String, i64)> = Vec::new();
-    let mut left = t.hand;
+    let mut left = chips;
     for id in open.iter().take(parts as usize) {
-        let amount = each.min(room(id)).min(left);
-        bets.push((id, amount));
-        left -= amount;
+        let n = each.min(room(id)).min(left);
+        bets.push((id, n));
+        left -= n;
     }
     for id in &open {
         if left <= 0 {
@@ -332,12 +343,7 @@ fn fill(t: &Table, me: usize, order: &[String], spread: i64) -> Vec<Action> {
         left -= more;
     }
     bets.into_iter()
-        .filter(|(_, amount)| *amount > 0)
-        .map(|(target, amount)| {
-            Action::new("bet")
-                .with_str("target", target)
-                .with_int("amount", amount)
-        })
+        .flat_map(|(spot, n)| (0..n.max(0)).map(move |_| Action::new(spot)))
         .collect()
 }
 
@@ -358,14 +364,11 @@ impl Strategy {
         })
     }
 
-    fn ready(&self, view: &View, t: &Table) -> bool {
+    fn ready(&self, view: &View) -> bool {
         match self.p.timing {
             Timing::Early => view.ms_in as f64 >= 300.0 + self.jitter * 1700.0,
-            // After the early seats have shown and before the tax window opens.
-            Timing::Mid => {
-                view.ms_in as f64
-                    >= (4000.0 + self.jitter * 1500.0).min((t.tax_from_ms - CLEAR_OF_TAX_MS) as f64)
-            }
+            // After the early seats have shown, and with every chip down before a late window opens.
+            Timing::Mid => view.ms_in as f64 >= 3000.0 + self.jitter * 1500.0,
             Timing::Late => view.ms_left <= LAST_LOOK_MS,
         }
     }
@@ -375,12 +378,7 @@ impl Strategy {
         let (Some(me), Some(t)) = (view.me, table(&view.table)) else {
             return Vec::new();
         };
-        if t.hand <= 0
-            || !view
-                .legal
-                .iter()
-                .any(|a| a.kind == "bet" && a.blocked.is_none())
-        {
+        if t.hand < t.chip || view.legal.is_empty() {
             return Vec::new();
         }
         if t.round != self.round {
@@ -388,15 +386,16 @@ impl Strategy {
             self.jitter = next_f64(rng);
         }
         let p = &self.p;
-        let behind = p.behind.is_some() && view.seats.get(me).map_or(1, |s| s.rank) > view.paid;
+        let rank = view.seats.get(me).map_or(1, |s| s.rank);
+        let behind = p.behind.is_some() && rank > view.paid;
         let kinds = if behind {
             p.behind.unwrap_or(p.kinds)
         } else {
             p.kinds
         };
-        // Inside the tax window joining a taken spot costs chips, so even a strategy that ignores the table goes round the taken ones.
-        let reads = p.seek != Seek::Random || (t.tax_bps > 0 && view.ms_in >= t.tax_from_ms);
-        // Fewest other seats first, then fewest chips. `tie` settles the rest, so two bots reading the same table part ways.
+        let reads = p.seek != Seek::Random;
+        // Fewest other seats first, then fewest chips. `tie` settles the rest, so two bots reading
+        // the same table part ways.
         let mut ranked: Vec<(&String, f64, f64)> = t
             .spots
             .iter()
@@ -418,8 +417,15 @@ impl Strategy {
         ranked.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.2.total_cmp(&b.2)));
         let ranked: Vec<String> = ranked.into_iter().map(|(id, _, _)| id.clone()).collect();
 
-        if p.seek == Seek::Leader {
-            let mut rivals: Vec<_> = view.seats.iter().filter(|s| s.seat != me).collect();
+        let covering = p.seek == Seek::Cover
+            && rank <= view.paid
+            && view.seats.iter().any(|s| s.score > 0);
+        if p.seek == Seek::Leader || covering {
+            let mut rivals: Vec<_> = view
+                .seats
+                .iter()
+                .filter(|s| s.seat != me && (!covering || s.rank > rank))
+                .collect();
             rivals.sort_by(|a, b| a.rank.cmp(&b.rank).then(a.seat.cmp(&b.seat)));
             let mut theirs: Vec<&Row> = t
                 .felt
@@ -429,11 +435,13 @@ impl Strategy {
             theirs.sort_by_key(|r| std::cmp::Reverse(r.amount));
             let theirs: Vec<String> = theirs.into_iter().map(|r| r.spot.clone()).collect();
             let last = view.ms_left <= LAST_LOOK_MS;
-            if if theirs.is_empty() {
+            // A cover waits for the last look, when the seat it copies can no longer move away.
+            let wait = if covering || theirs.is_empty() {
                 !last
             } else {
-                view.ms_in < SHADOW_FROM_MS && !last
-            } {
+                view.ms_in < SHADOW_FROM_MS
+            };
+            if wait {
                 return Vec::new();
             }
             let rest: Vec<String> = ranked
@@ -442,7 +450,7 @@ impl Strategy {
                 .collect();
             return fill(&t, me, &[theirs, rest].concat(), p.spread);
         }
-        if !self.ready(view, &t) {
+        if !self.ready(view) {
             return Vec::new();
         }
         let order = if !p.first.is_empty() && ranked.contains(&p.first) {
