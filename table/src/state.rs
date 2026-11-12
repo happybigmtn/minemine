@@ -1100,7 +1100,8 @@ impl Tables {
         self.touch_table(id);
         let window = self.rules.window_ms;
         let height = self.height;
-        let unit = self.rules.unit.max(1);
+        // A rating is counted in lowest buy-ins as the ladder stands.
+        let unit = kernel.buy_in(0).unwrap_or(self.rules.unit).max(1);
         let rake = {
             let p = &kernel.params;
             |pool| {
@@ -1206,7 +1207,8 @@ impl Tables {
         let Some(tier) = self.rules.tiers.get(lobby.tier as usize) else {
             return false;
         };
-        let Some(buy_in) = kernel.params.tiers.get(lobby.tier as usize).copied() else {
+        // The buy-in as the ladder stands, which is what the kernel held (GDD 9.3).
+        let Some(buy_in) = kernel.buy_in(lobby.tier) else {
             return false;
         };
         let state = &self.lobbies[&lobby];

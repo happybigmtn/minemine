@@ -17,7 +17,9 @@ use commonware_cryptography::{
     ed25519, Signer as _,
 };
 use commonware_utils::{ordered::Set, N3f1, TryCollect};
-use mine_kernel::{AccountId, Item, MinerShare, MiningClose, Params, ProjectKeys, MINE};
+use mine_kernel::{
+    AccountId, Asset, Item, MinerShare, MiningClose, Params, ProjectKeys, TxBody, MINE,
+};
 use mine_registry::OperatorInfo;
 use mine_table::Rules;
 use rand::{rngs::StdRng, SeedableRng};
@@ -49,6 +51,11 @@ pub struct Local {
 }
 
 const HOUR: u64 = 3_600_000;
+
+/// How many of a local network's players hold ordinary MINE sent by the treasury. The rest hold
+/// mined MINE. It is under the kernel's allowance of general transactions an account may send in
+/// an hour (120), which the treasury's transfers are counted against like anyone's.
+pub const FUNDED: usize = 100;
 
 impl Local {
     /// Validator `index`'s identity key.
@@ -147,8 +154,16 @@ impl Local {
     /// The genesis every process builds.
     pub fn genesis(&self) -> Genesis {
         let params = self.params();
-        let mut miners: Vec<AccountId> = (0..self.players)
-            .map(|i| AccountId(key_of(&self.player_key(i).public_key())))
+        // Mined MINE arrives bound (GDD 9.1; decision 67): it can be a buy-in at a public table
+        // and cannot be sent. So the network has both kinds of account a real chain has. Players
+        // from `FUNDED` on mine the bootstrap's hours beside the fleet and hold mined MINE. The
+        // first `FUNDED` do not mine: the treasury, which is credited one for one with what is
+        // mined and keeps half as ordinary MINE, sends each of them ordinary MINE by a transfer,
+        // inside its allowance of transactions for the hour.
+        let player = |i: usize| AccountId(key_of(&self.player_key(i).public_key()));
+        let funded = self.players.min(FUNDED);
+        let mut miners: Vec<AccountId> = (funded..self.players)
+            .map(player)
             .chain(params.keys.fleet.iter().copied())
             .collect();
         miners.sort();
@@ -159,7 +174,7 @@ impl Local {
                 minutes: (1 << 60) - 1,
             })
             .collect();
-        let bootstrap = (0..3)
+        let mut bootstrap: Vec<Item> = (0..3)
             .map(|epoch| {
                 Item::Mining(MiningClose {
                     epoch,
@@ -167,6 +182,28 @@ impl Local {
                 })
             })
             .collect();
+        if funded > 0 {
+            // Three hours of the first era, of which the treasury keeps what its fixed shares
+            // leave: the kernel refuses a transfer the treasury cannot cover, and the bootstrap
+            // with it.
+            // A minute's pool is divided equally and its remainder is not minted, so a hundredth
+            // is left aside.
+            let minted = 3 * 60 * params.minute_pool(0) / 100 * 99;
+            let kept = minted * (10_000 - params.treasury_shares.total() as u128) / 10_000;
+            let each = (kept / funded as u128 / MINE * MINE).min(2_500 * MINE);
+            bootstrap.extend((0..funded).map(|i| {
+                Item::Tx(mine_kernel::Tx {
+                    signer: params.keys.treasury,
+                    nonce: i as u64,
+                    body: TxBody::Transfer {
+                        to: player(i),
+                        asset: Asset::Mine,
+                        amount: each,
+                        tag: 0,
+                    },
+                })
+            }));
+        }
         let operators = (0..self.validators)
             .map(|i| {
                 let key: Key = key_of(&self.validator_key(i).public_key());

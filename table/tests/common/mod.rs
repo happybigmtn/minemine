@@ -99,8 +99,14 @@ pub fn params() -> Params {
 }
 
 impl Sim {
-    /// A chain where `users` accounts and the fleet have mined two hours, so that tables and the
-    /// faucet are open and every user holds a few thousand MINE.
+    /// A chain where the fleet has mined three hours, so that tables and the faucet are open,
+    /// and the treasury has sent each of `users` accounts ordinary MINE.
+    ///
+    /// Mined MINE arrives bound (GDD 9.1; decision 67): it can be a buy-in at a public table and
+    /// cannot be sent. An account holds ordinary MINE when a public table has paid it or when
+    /// someone who holds ordinary MINE sends it some. The treasury is credited one for one with
+    /// what is mined and keeps half as ordinary MINE, so it is the first account that can send:
+    /// each user is funded by a signed transfer from it, through the kernel.
     pub fn new(users: u32, rules: impl FnOnce(&mut Rules)) -> Sim {
         let p = params();
         let mut table_rules = Rules::settled(p.tiers[0]);
@@ -123,7 +129,7 @@ impl Sim {
             restore: false,
             restored_in: BTreeSet::new(),
         };
-        let mut miners: Vec<AccountId> = (0..users).map(user).chain((0..10).map(fleet)).collect();
+        let mut miners: Vec<AccountId> = (0..10).map(fleet).collect();
         miners.sort();
         let shares: Vec<MinerShare> = miners
             .iter()
@@ -132,7 +138,8 @@ impl Sim {
                 minutes: (1 << 60) - 1,
             })
             .collect();
-        sim.time_ms += 4 * HOUR;
+        // An hour is final three hours after it.
+        sim.time_ms += 5 * HOUR;
         sim.raw_block(vec![
             Item::Mining(MiningClose {
                 epoch: 0,
@@ -146,6 +153,35 @@ impl Sim {
         ]);
         assert!(sim.kernel.opened.tables_day > 0, "tables are open");
         assert!(sim.kernel.opened.faucet, "the faucet is open");
+        if users > 0 {
+            let held = sim.mine_of(&treasury());
+            let each = (held / users as u128 / MINE * MINE).min(2_500 * MINE);
+            assert!(each >= 100 * MINE, "the treasury can fund {users} accounts");
+            let sends = (0..users)
+                .map(|i| {
+                    Item::Tx(Tx {
+                        signer: treasury(),
+                        nonce: i as u64,
+                        body: TxBody::Transfer {
+                            to: user(i),
+                            asset: mine_kernel::Asset::Mine,
+                            amount: each,
+                            tag: 0,
+                        },
+                    })
+                })
+                .collect();
+            sim.time_ms += 200;
+            sim.raw_block(sends);
+            assert!(
+                !sim.effects
+                    .iter()
+                    .any(|e| matches!(e, Effect::Refused { .. })),
+                "the treasury's transfers were taken: {:?}",
+                sim.effects
+            );
+            assert!((0..users).all(|i| sim.mine_of(&user(i)) == each));
+        }
         sim
     }
 

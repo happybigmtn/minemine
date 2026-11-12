@@ -34,15 +34,11 @@ use commonware_utils::{
     non_empty, N3f1,
 };
 use mine_core::Hash;
-use mine_kernel::{
-    state::{Hold, Session, Waiting},
-    AccountId, Asset, GameId, Lobby, Payee, PlaceHolder, Stake, State, TableId, TxBody, MINE,
-};
+use mine_kernel::{AccountId, Asset, Lobby, TxBody, MINE};
 use mine_node::{
     app::{self, App, Durable, Mailbox, Msg, Published, Sink, Switch},
     exec::Chain,
     keystore::{read_key_file, KeyStore},
-    kstate::KernelBytes,
     local::Local,
     sim::{commit_of, secret_of, Sim, TxOnly},
     snapshot::{Snapshot, SnapshotError},
@@ -232,145 +228,6 @@ fn the_state_read_back_from_its_bytes_runs_every_block_of_a_heat_to_the_same_roo
 }
 
 #[test]
-fn the_kernels_state_is_its_bytes_whatever_it_holds() {
-    let local = local(4);
-    let mut state = local.chain().kernel;
-    let a = |n: u8| AccountId([n; 32]);
-    // Something in every collection and every latch, so that no field is left at its default.
-    state
-        .accounts
-        .get_mut(&AccountId(key_of(&local.player_key(0).public_key())))
-        .unwrap()
-        .inviter = Some(a(1));
-    let first = *state.accounts.keys().next().unwrap();
-    {
-        let account = state.accounts.get_mut(&first).unwrap();
-        account.instructions.win_send_to = Some(a(2));
-        account.instructions.embers = mine_kernel::EmberRule::SwapAt;
-        account.instructions.embers_level = 7;
-        account.lane.enters = 3;
-        account.granted = true;
-        account.bound = 5;
-    }
-    state.stakes.insert(
-        a(3),
-        Stake {
-            staked: 9,
-            leaving: 1,
-            leave_day: 4,
-            months: 6,
-            lock_end_day: 200,
-        },
-    );
-    let lobby = Lobby { tier: 2, room: 77 };
-    state.holds.insert(
-        (lobby, a(4)),
-        Hold {
-            payee: Payee::Session(a(5)),
-            amount: MINE,
-            bound: 3,
-        },
-    );
-    state.holds.insert(
-        (lobby, a(6)),
-        Hold {
-            payee: Payee::Bots,
-            amount: MINE,
-            bound: 0,
-        },
-    );
-    state.tables.insert(
-        TableId(12),
-        mine_kernel::state::Table {
-            game: GameId(1),
-            lobby,
-            kind: mine_kernel::TableKind::Room,
-            buy_in: MINE,
-            seats: vec![
-                mine_kernel::state::Seat {
-                    key: a(7),
-                    payee: Payee::Mandate(a(8)),
-                    bound: 1,
-                },
-                mine_kernel::state::Seat {
-                    key: a(9),
-                    payee: Payee::Account(a(9)),
-                    bound: 0,
-                },
-            ],
-            pool: 2 * MINE,
-            opened_ms: 1_234,
-        },
-    );
-    state.next_table = 13;
-    state.suspended.insert(GameId(44));
-    state.sessions.insert(
-        a(10),
-        Session {
-            owner: a(11),
-            escrow: 5,
-            funded: 6,
-            expires_epoch: 7,
-            agent_bps: 8,
-            open: 9,
-        },
-    );
-    for (id, sell, price) in [(a(12), Asset::Ember, 10u128), (a(13), Asset::Mine, 20)] {
-        state.waiting.insert(
-            id,
-            Waiting {
-                sell,
-                amount: 3,
-                min_out: 2,
-                then_stake: true,
-                price_key: price,
-            },
-        );
-        match sell {
-            Asset::Ember => state.waiting_sell_embers.insert((price, id)),
-            Asset::Mine => state.waiting_sell_mine.insert((price, id)),
-        };
-    }
-    state.revenue.play_today.insert(a(14), 1);
-    state.revenue.play_closed.insert(a(15), 2);
-    state.revenue.invite_today.insert(a(16), 3);
-    state.revenue.invite_closed.insert(a(17), 4);
-    state.revenue.pending = true;
-    state.revenue.pay_epoch = 99;
-    state.rule[9] = 123;
-    state.mining.fleet_stopped = true;
-    state.opened.staking = true;
-    state.budgets.bots_back = 17;
-    state.bank.busy = true;
-    state.ending.crossing_day = 365;
-    state.places[0] = PlaceHolder::Outsider(a(18));
-    state.barred.insert(a(19));
-
-    let bytes = state.to_bytes();
-    let back = State::from_bytes(state.params.clone(), &bytes).expect("the bytes are a state");
-    assert_eq!(back, state);
-    assert_eq!(back.to_bytes(), bytes);
-    // Bytes that are cut short, or go on, are no state.
-    assert!(State::from_bytes(state.params.clone(), &bytes[..bytes.len() - 1]).is_none());
-    let mut longer = bytes.clone();
-    longer.push(0);
-    assert!(State::from_bytes(state.params.clone(), &longer).is_none());
-    // A block's batch is empty between blocks; a state with one is not written as a snapshot.
-    state.batch.push(mine_kernel::state::Order {
-        owner: mine_kernel::state::OrderOwner::Bank,
-        sell: Asset::Mine,
-        amount: 1,
-        min_out: 0,
-        then_stake: false,
-    });
-    assert!(State::from_bytes(state.params.clone(), &state.to_bytes()).is_none());
-    let _ = TxBody::FaucetGrant {
-        to: a(1),
-        daily: false,
-    };
-}
-
-#[test]
 fn a_snapshot_is_believed_only_with_a_certificate_of_its_block_and_the_root_that_block_carries() {
     let mut sim = Sim::new(local(4));
     let genesis = sim.chain.clone();
@@ -406,7 +263,8 @@ fn a_snapshot_is_believed_only_with_a_certificate_of_its_block_and_the_root_that
 
     // One unit of MINE more in one account: the state is not the one the block's root names.
     let mut richer = sim.chain.clone();
-    richer.kernel.accounts.values_mut().next().unwrap().mine += 1;
+    let first = *richer.kernel.accounts.keys().next().unwrap();
+    richer.kernel.accounts.get_mut(&first).unwrap().mine += 1;
     let mut lie = honest.clone();
     lie.state = richer.state_bytes();
     assert_eq!(refused(lie), Some(SnapshotError::WrongRoot));

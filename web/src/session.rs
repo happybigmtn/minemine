@@ -994,15 +994,22 @@ impl Session {
         let before = self.account;
         match self.watched(height, &account_key(&self.address), message) {
             Some(Ok(leaf)) => {
-                let head = match leaf.as_deref().map(kcodec::read_account_head) {
-                    None => Some(AccountHead::default()),
-                    Some(Some((nonce, mine, bound, ..))) => Some(AccountHead {
+                // "Bound" is all the MINE the account can buy in with and cannot send: a grant's
+                // bound MINE and mined MINE that has not been through a public table, checked
+                // or not (GDD 9.1; decision 67).
+                let read = |leaf: &[u8]| {
+                    let (nonce, mine, bound, ..) = kcodec::read_account_head(leaf)?;
+                    let (mined, fresh) = kcodec::read_account_mined(leaf)?;
+                    Some(AccountHead {
                         exists: true,
                         nonce,
                         mine,
-                        bound,
-                    }),
-                    Some(None) => None,
+                        bound: bound + mined + fresh,
+                    })
+                };
+                let head = match leaf.as_deref().map(read) {
+                    None => Some(AccountHead::default()),
+                    Some(head) => head,
                 };
                 match head {
                     Some(head) => {

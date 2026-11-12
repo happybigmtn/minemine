@@ -1,0 +1,515 @@
+//! Every field of the money kernel's state is under the state root, and comes back from a
+//! snapshot's bytes.
+//!
+//! The kernel has no byte form of its own, so the node writes each leaf field by field
+//! (`kcodec.rs`). A field the node does not write is not under the root: two validators could
+//! disagree on it and sign the same block, and a validator that restarts or syncs would lose it.
+//! This test changes one field at a time and requires two things of each change: the state root
+//! is another root, and the state read back from `Chain::state_bytes` is the changed state.
+//!
+//! The list cannot fall behind the kernel. Each struct of the kernel's state is taken apart
+//! here with every field named and no `..`, so a field the kernel gains does not compile until
+//! it is given a change below, or is named as not a leaf with the reason.
+use mine_kernel::{
+    state::{
+        Bank, DayBudgets, Ending, Hold, Ladder, LaneUse, Mining, Notice, Opened, Pool, Revenue,
+        Seat, Session, Share, Supply, Table, Waiting,
+    },
+    Account, AccountId, Asset, Change, EmberRule, GameId, Instructions, Lobby, Payee, PlaceHolder,
+    Stake, State, TableId, TableKind, MINE,
+};
+use mine_node::{exec::Chain, kstate::KernelBytes, local::Local};
+
+type Mutation = (&'static str, Box<dyn Fn(&mut State)>);
+
+/// The changes of one struct's fields, one for each field named before `;`. Fields after
+/// `not leaves:` are named and not changed: each is a function of leaves, or is never set
+/// between blocks.
+macro_rules! fields {
+    ($ty:ident { $($field:ident => |$s:ident| $change:expr),* $(,)? } $(not leaves: $($derived:ident),*)?) => {{
+        // Every field of the struct, by name: a new one stops this compiling.
+        let _ = |x: &$ty| {
+            let $ty { $($field: _,)* $($($derived: _,)*)? } = x;
+        };
+        let list: Vec<Mutation> = vec![$((
+            concat!(stringify!($ty), "::", stringify!($field)),
+            Box::new(|$s: &mut State| $change) as Box<dyn Fn(&mut State)>,
+        )),*];
+        list
+    }};
+}
+
+fn a(n: u8) -> AccountId {
+    AccountId([n; 32])
+}
+
+const LOBBY: Lobby = Lobby { tier: 1, room: 0 };
+
+fn account(s: &mut State) -> &mut Account {
+    s.accounts.get_mut(&a(1)).unwrap()
+}
+fn stake(s: &mut State) -> &mut Stake {
+    s.stakes.get_mut(&a(3)).unwrap()
+}
+fn hold(s: &mut State) -> &mut Hold {
+    s.holds.get_mut(&(LOBBY, a(5))).unwrap()
+}
+fn table(s: &mut State) -> &mut Table {
+    s.tables.get_mut(&TableId(12)).unwrap()
+}
+fn session(s: &mut State) -> &mut Session {
+    s.sessions.get_mut(&a(10)).unwrap()
+}
+fn waiting(s: &mut State) -> &mut Waiting {
+    s.waiting.get_mut(&a(12)).unwrap()
+}
+fn share(s: &mut State) -> &mut Share {
+    s.shares.get_mut(&(7, a(1))).unwrap()
+}
+
+/// A local network's first state with something in every collection, so that every field has
+/// an entry to be changed in.
+fn populated() -> Chain {
+    let local = Local {
+        validators: 4,
+        players: 8,
+        base_port: 0,
+        start_ms: 1_800_000_000_000,
+        tick_ms: 60_000,
+        delay_steps: 300,
+        ceremony_blocks: 30,
+        takeover_blocks: 10,
+        hosts: Vec::new(),
+    };
+    let mut chain = local.chain();
+    let s = &mut chain.kernel;
+    s.accounts.insert(
+        a(1),
+        Account {
+            inviter: Some(a(2)),
+            ..Account::default()
+        },
+    );
+    s.born.insert((0, a(1)));
+    s.stakes.insert(a(3), Stake::default());
+    s.shares.insert((7, a(1)), Share::default());
+    s.holds.insert(
+        (LOBBY, a(5)),
+        Hold {
+            payee: Payee::Session(a(5)),
+            amount: MINE,
+            bound: 0,
+            mined: 0,
+            fresh: 0,
+        },
+    );
+    s.tables.insert(
+        TableId(12),
+        Table {
+            game: GameId(1),
+            lobby: LOBBY,
+            kind: TableKind::Batched,
+            buy_in: MINE,
+            seats: vec![Seat {
+                key: a(8),
+                payee: Payee::Mandate(a(8)),
+                bound: 0,
+                mined: 0,
+                fresh: 0,
+            }],
+            pool: MINE,
+            opened_ms: 1,
+        },
+    );
+    s.sessions.insert(
+        a(10),
+        Session {
+            owner: a(11),
+            escrow: 5,
+            funded: 6,
+            expires_epoch: 7,
+            agent_bps: 8,
+            open: 9,
+        },
+    );
+    for (id, sell, price) in [(a(12), Asset::Ember, 10u128), (a(13), Asset::Mine, 20)] {
+        s.waiting.insert(
+            id,
+            Waiting {
+                sell,
+                amount: 3,
+                min_out: 2,
+                then_stake: false,
+                price_key: price,
+            },
+        );
+        match sell {
+            Asset::Ember => s.waiting_sell_embers.insert((price, id)),
+            Asset::Mine => s.waiting_sell_mine.insert((price, id)),
+        };
+    }
+    s.revenue.played_today.insert(a(14), 1);
+    s.revenue.played_closed.insert(a(15), 2);
+    s.mining.landed.push((7, 0b101));
+    s.notices.push(Notice {
+        change: Change::FirstGrantsADay(9),
+        epoch: 400,
+    });
+    s.suspended.insert(GameId(44));
+    s.barred.insert(a(19));
+    chain
+}
+
+fn mutations() -> Vec<Mutation> {
+    let mut all = Vec::new();
+    all.extend(fields!(State {
+        // Only the parameters a notice can change are state; each is changed below.
+        params => |s| s.params.bots_daily_budget += 1,
+        height => |s| s.height += 1,
+        time_ms => |s| s.time_ms += 1,
+        epoch => |s| s.epoch += 1,
+        day => |s| s.day += 1,
+        supply => |s| s.supply.owed += 1,
+        accounts => |s| {
+            s.accounts.remove(&a(1));
+            s.born.remove(&(0, a(1)));
+        },
+        shares => |s| {
+            s.shares.remove(&(7, a(1)));
+        },
+        rule => |s| s.rule[0] += 1,
+        mining => |s| s.mining.pending += 1,
+        opened => |s| s.opened.staking = !s.opened.staking,
+        budgets => |s| s.budgets.lights += 1,
+        holds => |s| {
+            s.holds.remove(&(LOBBY, a(5)));
+        },
+        tables => |s| {
+            s.tables.remove(&TableId(12));
+        },
+        next_table => |s| s.next_table += 1,
+        suspended => |s| {
+            s.suspended.insert(GameId(45));
+        },
+        sessions => |s| {
+            s.sessions.remove(&a(10));
+        },
+        stakes => |s| {
+            s.stakes.remove(&a(3));
+        },
+        pool => |s| s.pool.mine += 1,
+        bank => |s| s.bank.mine += 1,
+        incentives => |s| s.incentives += 1,
+        revenue => |s| s.revenue.mine_today += 1,
+        waiting => |s| {
+            s.waiting.remove(&a(13));
+            s.waiting_sell_mine.remove(&(20, a(13)));
+        },
+        ending => |s| s.ending.done = !s.ending.done,
+        places => |s| s.places[1] = PlaceHolder::Outsider(a(18)),
+        barred => |s| {
+            s.barred.insert(a(20));
+        },
+        ladder => |s| s.ladder.moves += 1,
+        notices => |s| {
+            s.notices.pop();
+        },
+    } not leaves: waiting_sell_embers, waiting_sell_mine, born, batch));
+    // The two indexes of waiting swaps are a function of the waiting swaps, and the index of
+    // young accounts of the accounts: each is built again from leaves. The batch is empty
+    // between blocks, and a state with one is no snapshot.
+    for (name, change) in [
+        (
+            "Params::first_grants_a_day",
+            Box::new(|s: &mut State| s.params.first_grants_a_day += 1) as Box<dyn Fn(&mut State)>,
+        ),
+        (
+            "Params::daily_lights_a_day",
+            Box::new(|s: &mut State| s.params.daily_lights_a_day += 1),
+        ),
+        (
+            "Params::bots_daily_budget",
+            Box::new(|s: &mut State| s.params.bots_daily_budget += 1),
+        ),
+        (
+            "Params::rake_places_bps",
+            Box::new(|s: &mut State| s.params.rake_places_bps += 1),
+        ),
+        (
+            "Params::rake_stakers_bps",
+            Box::new(|s: &mut State| s.params.rake_stakers_bps += 1),
+        ),
+        (
+            "Params::credit_keep_ppb",
+            Box::new(|s: &mut State| s.params.credit_keep_ppb -= 1),
+        ),
+        (
+            "Params::boost_extra_bps",
+            Box::new(|s: &mut State| s.params.boost_extra_bps += 1),
+        ),
+    ] {
+        all.push((name, change));
+    }
+    for i in 0..9 {
+        all.push((
+            "State::rule[i]",
+            Box::new(move |s: &mut State| s.rule[i] += 1),
+        ));
+    }
+    all.extend(fields!(Account {
+        nonce => |s| account(s).nonce += 1,
+        mine => |s| account(s).mine += 1,
+        bound => |s| account(s).bound += 1,
+        mined => |s| account(s).mined += 1,
+        fresh => |s| account(s).fresh += 1,
+        in_play => |s| account(s).in_play += 1,
+        checked => |s| account(s).checked += 1,
+        debt => |s| account(s).debt += 1,
+        open_shares => |s| account(s).open_shares += 1,
+        embers => |s| account(s).embers += 1,
+        credits => |s| account(s).credits += 1,
+        inviter => |s| account(s).inviter = None,
+        born_day => |s| {
+            account(s).born_day = 1;
+            s.born.remove(&(0, a(1)));
+            s.born.insert((1, a(1)));
+        },
+        granted => |s| account(s).granted = true,
+        light_day => |s| account(s).light_day += 1,
+        instructions => |s| account(s).instructions.stake_months += 1,
+        lane => |s| account(s).lane.leaves += 1,
+        play_week => |s| account(s).play_week += 1,
+        play_weeks => |s| account(s).play_weeks += 1,
+        week_heats => |s| account(s).week_heats += 1,
+        rake_paid => |s| account(s).rake_paid += 1,
+        newcomer_drawn => |s| account(s).newcomer_drawn += 1,
+        active_day => |s| account(s).active_day += 1,
+        lost_to_pool => |s| account(s).lost_to_pool += 1,
+        won_from_pool => |s| account(s).won_from_pool += 1,
+        repaid => |s| account(s).repaid += 1,
+    }));
+    all.extend(fields!(Instructions {
+        mining_stake_bps => |s| account(s).instructions.mining_stake_bps += 1,
+        mining_swap_bps => |s| account(s).instructions.mining_swap_bps += 1,
+        win_stake_bps => |s| account(s).instructions.win_stake_bps += 1,
+        win_swap_bps => |s| account(s).instructions.win_swap_bps += 1,
+        win_send_bps => |s| account(s).instructions.win_send_bps += 1,
+        win_send_to => |s| account(s).instructions.win_send_to = Some(a(2)),
+        embers => |s| account(s).instructions.embers = EmberRule::SwapAt,
+        embers_then_stake => |s| account(s).instructions.embers_then_stake = true,
+        embers_level => |s| account(s).instructions.embers_level += 1,
+        stake_months => |s| account(s).instructions.stake_months += 1,
+    }));
+    all.extend(fields!(LaneUse {
+        general_epoch => |s| account(s).lane.general_epoch += 1,
+        general => |s| account(s).lane.general += 1,
+        enter_minute => |s| account(s).lane.enter_minute += 1,
+        enters => |s| account(s).lane.enters += 1,
+        leave_window => |s| account(s).lane.leave_window += 1,
+        leaves => |s| account(s).lane.leaves += 1,
+    }));
+    all.extend(fields!(Stake {
+        staked => |s| stake(s).staked += 1,
+        leaving => |s| stake(s).leaving += 1,
+        leave_day => |s| stake(s).leave_day += 1,
+        months => |s| stake(s).months += 1,
+        lock_end_day => |s| stake(s).lock_end_day += 1,
+        bound => |s| stake(s).bound += 1,
+    }));
+    all.extend(fields!(Hold {
+        payee => |s| hold(s).payee = Payee::Bots,
+        amount => |s| hold(s).amount += 1,
+        bound => |s| hold(s).bound += 1,
+        mined => |s| hold(s).mined += 1,
+        fresh => |s| hold(s).fresh += 1,
+    }));
+    all.extend(fields!(Table {
+        game => |s| table(s).game = GameId(2),
+        lobby => |s| table(s).lobby.room += 1,
+        kind => |s| table(s).kind = TableKind::Room,
+        buy_in => |s| table(s).buy_in += 1,
+        seats => |s| {
+            table(s).seats.pop();
+        },
+        pool => |s| table(s).pool += 1,
+        opened_ms => |s| table(s).opened_ms += 1,
+    }));
+    all.extend(fields!(Seat {
+        key => |s| table(s).seats[0].key = a(9),
+        payee => |s| table(s).seats[0].payee = Payee::Account(a(8)),
+        bound => |s| table(s).seats[0].bound += 1,
+        mined => |s| table(s).seats[0].mined += 1,
+        fresh => |s| table(s).seats[0].fresh += 1,
+    }));
+    all.extend(fields!(Session {
+        owner => |s| session(s).owner = a(9),
+        escrow => |s| session(s).escrow += 1,
+        funded => |s| session(s).funded += 1,
+        expires_epoch => |s| session(s).expires_epoch += 1,
+        agent_bps => |s| session(s).agent_bps += 1,
+        open => |s| session(s).open += 1,
+    }));
+    all.extend(fields!(Waiting {
+        sell => |s| {
+            waiting(s).sell = Asset::Mine;
+            s.waiting_sell_embers.remove(&(10, a(12)));
+            s.waiting_sell_mine.insert((10, a(12)));
+        },
+        amount => |s| waiting(s).amount += 1,
+        min_out => |s| waiting(s).min_out += 1,
+        then_stake => |s| waiting(s).then_stake = true,
+        price_key => |s| {
+            waiting(s).price_key = 11;
+            s.waiting_sell_embers.remove(&(10, a(12)));
+            s.waiting_sell_embers.insert((11, a(12)));
+        },
+    }));
+    all.extend(fields!(Share {
+        minutes => |s| share(s).minutes += 1,
+        landed => |s| share(s).landed += 1,
+        waiting => |s| share(s).waiting += 1,
+        withheld => |s| share(s).withheld += 1,
+        held => |s| share(s).held += 1,
+    }));
+    all.extend(fields!(Supply {
+        genesis => |s| s.supply.genesis += 1,
+        mined => |s| s.supply.mined += 1,
+        treasury_credit => |s| s.supply.treasury_credit += 1,
+        unchecked => |s| s.supply.unchecked += 1,
+        owed => |s| s.supply.owed += 1,
+        burned => |s| s.supply.burned += 1,
+        embers => |s| s.supply.embers += 1,
+        embers_destroyed => |s| s.supply.embers_destroyed += 1,
+    }));
+    all.extend(fields!(Mining {
+        next_epoch => |s| s.mining.next_epoch += 1,
+        landed => |s| s.mining.landed[0].1 |= 2,
+        pending => |s| s.mining.pending += 1,
+        fleet_low_epochs => |s| s.mining.fleet_low_epochs += 1,
+        fleet_stopped => |s| s.mining.fleet_stopped = true,
+    }));
+    all.extend(fields!(Opened {
+        faucet => |s| s.opened.faucet = !s.opened.faucet,
+        tables_day => |s| s.opened.tables_day += 1,
+        staking => |s| s.opened.staking = !s.opened.staking,
+    }));
+    all.extend(fields!(DayBudgets {
+        first_grants => |s| s.budgets.first_grants += 1,
+        lights => |s| s.budgets.lights += 1,
+        bots_spent => |s| s.budgets.bots_spent += 1,
+        bots_back => |s| s.budgets.bots_back += 1,
+    }));
+    all.extend(fields!(Pool {
+        embers => |s| s.pool.embers += 1,
+        mine => |s| s.pool.mine += 1,
+    }));
+    all.extend(fields!(Bank {
+        embers => |s| s.bank.embers += 1,
+        mine => |s| s.bank.mine += 1,
+        busy => |s| s.bank.busy = !s.bank.busy,
+        traded_epoch => |s| s.bank.traded_epoch += 1,
+    }));
+    all.extend(fields!(Revenue {
+        mine_today => |s| s.revenue.mine_today += 1,
+        embers_today => |s| s.revenue.embers_today += 1,
+        mine_closed => |s| s.revenue.mine_closed += 1,
+        embers_closed => |s| s.revenue.embers_closed += 1,
+        price_mine_today => |s| s.revenue.price_mine_today += 1,
+        price_embers_today => |s| s.revenue.price_embers_today += 1,
+        price_mine_closed => |s| s.revenue.price_mine_closed += 1,
+        price_embers_closed => |s| s.revenue.price_embers_closed += 1,
+        played_today => |s| *s.revenue.played_today.get_mut(&a(14)).unwrap() += 1,
+        played_closed => |s| {
+            s.revenue.played_closed.remove(&a(15));
+        },
+        pending => |s| s.revenue.pending = !s.revenue.pending,
+        pay_epoch => |s| s.revenue.pay_epoch += 1,
+    }));
+    all.extend(fields!(Ending {
+        announced => |s| s.ending.announced += 1,
+        done => |s| s.ending.done = !s.ending.done,
+        crossing_day => |s| s.ending.crossing_day += 1,
+    }));
+    all.extend(fields!(Ladder {
+        moves => |s| s.ladder.moves += 1,
+        since_day => |s| s.ladder.since_day += 1,
+        share_sum => |s| s.ladder.share_sum += 1,
+        minutes => |s| s.ladder.minutes += 1,
+    }));
+    all.extend(fields!(Notice {
+        change => |s| s.notices[0].change = Change::FirstGrantsADay(10),
+        epoch => |s| s.notices[0].epoch += 1,
+    }));
+    // Every kind of change a notice can wait with.
+    for change in [
+        Change::DailyLightsADay(3),
+        Change::BotsDailyBudget(4),
+        Change::RakeSplit {
+            places_bps: 60,
+            stakers_bps: 40,
+        },
+        Change::CreditKeepPpb(5),
+        Change::BoostExtraBps(6),
+    ] {
+        all.push((
+            "Notice::change, each kind",
+            Box::new(move |s: &mut State| s.notices[0].change = change),
+        ));
+    }
+    all
+}
+
+#[test]
+fn every_field_of_the_kernels_state_changes_the_root_and_comes_back_from_the_bytes() {
+    let base = populated();
+    let root = base.rebuilt_root();
+    // What is populated is itself a state that reads back, and every leaf listed is the leaf
+    // a proof is asked for by its key.
+    let back = base.restore(&base.state_bytes()).expect("a state");
+    assert_eq!(back.kernel, base.kernel);
+    assert_eq!(back.root(), root);
+    for (key, value) in base.leaves() {
+        assert_eq!(base.leaf(&key), Some(value), "leaf {key:?}");
+    }
+    let list = mutations();
+    assert!(list.len() > 150, "{}", list.len());
+    for (name, change) in list {
+        let mut changed = base.clone();
+        change(&mut changed.kernel);
+        assert_ne!(changed.kernel, base.kernel, "{name}: the change changes");
+        assert_ne!(
+            changed.rebuilt_root(),
+            root,
+            "{name} is not under the state root"
+        );
+        let back = base
+            .restore(&changed.state_bytes())
+            .unwrap_or_else(|| panic!("{name}: the changed state is not read back"));
+        assert_eq!(back.kernel, changed.kernel, "{name} does not come back");
+        assert_eq!(back.root(), changed.rebuilt_root(), "{name}");
+    }
+}
+
+#[test]
+fn bytes_that_are_cut_short_go_on_or_hold_a_blocks_batch_are_no_state() {
+    let state = populated().kernel;
+    let bytes = state.to_bytes();
+    assert_eq!(
+        State::from_bytes(state.params.clone(), &bytes).as_ref(),
+        Some(&state)
+    );
+    assert!(State::from_bytes(state.params.clone(), &bytes[..bytes.len() - 1]).is_none());
+    let mut longer = bytes.clone();
+    longer.push(0);
+    assert!(State::from_bytes(state.params.clone(), &longer).is_none());
+    // A block's batch is empty between blocks; a state with one is not written as a snapshot.
+    let mut state = state;
+    state.batch.push(mine_kernel::state::Order {
+        owner: mine_kernel::state::OrderOwner::Bank,
+        sell: Asset::Mine,
+        amount: 1,
+        min_out: 0,
+        then_stake: false,
+    });
+    assert!(State::from_bytes(state.params.clone(), &state.to_bytes()).is_none());
+}
