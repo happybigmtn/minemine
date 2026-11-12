@@ -1930,6 +1930,7 @@ dependencies = [
  "mine-bots",
  "mine-core",
  "mine-kernel",
+ "mine-light",
  "mine-node",
  "mine-registry",
  "mine-roulette",
@@ -1947,6 +1948,19 @@ dependencies = [
 [[package]]
 name = "mine-kernel"
 version = "0.1.0"
+
+[[package]]
+name = "mine-light"
+version = "0.1.0"
+dependencies = [
+ "commonware-consensus",
+ "commonware-cryptography",
+ "commonware-parallel",
+ "mine-core",
+ "mine-node",
+ "mine-registry",
+ "rand 0.10.3",
+]
 
 [[package]]
 name = "mine-node"
@@ -2041,6 +2055,7 @@ dependencies = [
  "mine-core",
  "mine-gateway",
  "mine-kernel",
+ "mine-light",
  "mine-node",
  "mine-table",
  "wasm-bindgen",

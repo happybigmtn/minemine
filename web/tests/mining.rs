@@ -149,9 +149,25 @@ fn a_mining_read_is_believed_only_under_a_verified_root() {
     );
 
     // A read at a height the session has not verified yet is asked again later.
-    world.step(Vec::new(), true);
+    let pending = block_message(&world.step(Vec::new(), true), &sub);
+    let early = reply(&world, &opened, None);
+    assert_eq!(status(&page.read_mining("opened", minute, &early)), "later");
+    page.block(&pending.canonical());
+    assert_eq!(
+        status(&page.read_mining("opened", minute, &early)),
+        "proven"
+    );
+
+    // The same true proof, once the session has verified more than 50 blocks past it, is stale:
+    // true of an old state, so not believed (`mine_light::mining::STALE_BLOCKS`).
+    for _ in 0..=mine_light::mining::STALE_BLOCKS {
+        let message = block_message(&world.step(Vec::new(), true), &sub);
+        page.block(&message.canonical());
+    }
+    let answer = page.read_mining("opened", minute, &early);
+    assert_eq!(status(&answer), "stale", "{answer}");
     assert_eq!(
         status(&page.read_mining("opened", minute, &reply(&world, &opened, None))),
-        "later"
+        "proven"
     );
 }
