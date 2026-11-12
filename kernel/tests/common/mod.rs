@@ -71,8 +71,17 @@ pub fn fleet(n: u8) -> AccountId {
     id(120 + n)
 }
 
-/// The parameters exactly as the design settles them.
+/// The parameters as the design settles them, with the bot pool's band switched off: at the
+/// proposed band the pool is under its floor for the whole of a short test, and every MINE of
+/// staking revenue would go to it. The tests of the band (`rules_pool.rs`) use `banded`.
 pub fn settled() -> Params {
+    let mut p = banded();
+    p.pool_top_bps = 0;
+    p
+}
+
+/// The parameters exactly as the design settles them, the proposed band included.
+pub fn banded() -> Params {
     Params::settled(keys(), GENESIS_MS)
 }
 
@@ -452,15 +461,23 @@ impl Chain {
             shares.push((account, minutes(from, count)));
             from += count;
         }
-        self.mine(&shares)
+        let effects = self.mine(&shares);
+        // Mined MINE arrives bound, and only play at a public table frees it (GDD 9.1). The tests
+        // of other rules need ordinary MINE to begin with, so this frees what was just mined by
+        // hand: it moves it from one field of the account to the other and changes no sum.
+        for &(account, _) in who {
+            let account = self.s.accounts.get_mut(&account).expect("it was credited");
+            account.mine += core::mem::take(&mut account.mined);
+        }
+        effects
     }
 
-    /// Mines with one fleet account, every minute, until tables open. What the fleet mines goes
-    /// to the faucet's and the bots' accounts 2 : 1, which is what opens both. On the settled
-    /// parameters this takes ten epochs and both open in the same block.
+    /// Mines with one fleet account, every minute, until tables and the faucet are open. What the
+    /// fleet mines goes to the faucet's account and the bot pool 2 : 1, which is what opens both.
+    /// On the settled parameters tables open in the twelfth epoch and the faucet in the fourteenth.
     pub fn open_tables(&mut self) {
         let mut epochs = 0;
-        while self.s.opened.tables_day == 0 {
+        while self.s.opened.tables_day == 0 || !self.s.opened.faucet {
             self.mine(&[(fleet(0), ALL_MINUTES)]);
             epochs += 1;
             assert!(epochs < 1_000, "tables never opened");
@@ -499,6 +516,20 @@ impl Chain {
     /// An account's ordinary MINE.
     pub fn mine_of(&self, who: AccountId) -> Amount {
         self.s.accounts.get(&who).map_or(0, |a| a.mine)
+    }
+
+    /// An account's mined MINE that is still bound: checked, and not yet checked.
+    pub fn mined_of(&self, who: AccountId) -> (Amount, Amount) {
+        self.s
+            .accounts
+            .get(&who)
+            .map_or((0, 0), |a| (a.mined, a.fresh))
+    }
+
+    /// All the MINE an account holds that mining could have credited: ordinary and mined.
+    pub fn credited_of(&self, who: AccountId) -> Amount {
+        let (mined, fresh) = self.mined_of(who);
+        self.mine_of(who) + mined + fresh
     }
 
     /// An account's bound MINE.

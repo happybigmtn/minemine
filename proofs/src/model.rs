@@ -32,3 +32,12 @@ pub fn ratio(a: u128, b: u128, d: u128) -> u128 {
     }
     r
 }
+
+/// Any result `checked_mul_div` could give: nothing when there is no denominator, and otherwise
+/// either nothing (the ratio did not fit) or any value a rounded-down ratio could take.
+pub fn checked_ratio(a: u128, b: u128, d: u128) -> Option<u128> {
+    if d == 0 || kani::any() {
+        return None;
+    }
+    Some(ratio(a, b, d))
+}

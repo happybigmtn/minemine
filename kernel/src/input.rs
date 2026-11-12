@@ -180,6 +180,30 @@ pub struct MiningClose {
     pub shares: Vec<MinerShare>,
 }
 
+/// A minute closed: the accounts that did its piece of work, as the mining layer has them. Each is
+/// credited one equal share of the minute's pool, provisional until the hour's check
+/// (GDD 9.1, "Crediting"; decisions 68 and 71).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MinuteShares {
+    /// The epoch the minute belongs to: not yet final, and not in the future.
+    pub epoch: u64,
+    /// The minute of the epoch, from zero. It has closed, and has not landed before.
+    pub minute: u8,
+    /// The accounts, in strictly rising order: one share an account a minute.
+    pub accounts: Vec<AccountId>,
+}
+
+/// The hour's check, as the mining layer found it: the hour is made final. Every account credited
+/// in the hour and not named here is void, whether its check failed or never arrived
+/// (GDD 9.1, "The claim and the check"; 10.7, invariant 3).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HourCheck {
+    /// The epoch checked: the close of the second hour after it has come.
+    pub epoch: u64,
+    /// The accounts whose check passed, in strictly rising order.
+    pub passed: Vec<AccountId>,
+}
+
 /// What the chain's own rules ask of the kernel. The node raises these; no account can.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ChainInput {
@@ -205,6 +229,39 @@ pub enum ChainInput {
         /// The game.
         game: GameId,
     },
+    /// A parameter that may change on notice is announced to change (GDD 10.6). The node raises it
+    /// from a release of the binary; the kernel holds it to the notice and to what may change.
+    Notice {
+        /// What changes.
+        change: Change,
+        /// The epoch from which it holds, at least the change's notice ahead.
+        epoch: u64,
+    },
+}
+
+/// The parameters that can change on notice, and nothing else can (GDD 10.6). The swap fee is not
+/// here: it is fixed through incubation. The ladder, the grants, the bank's trade and the day's
+/// Embers move by formula and are not here either.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Change {
+    /// First grants in a day. Seven days' notice.
+    FirstGrantsADay(u32),
+    /// Daily lights in a day. Seven days' notice.
+    DailyLightsADay(u32),
+    /// What the house seats may lose in a day, in the first era. Seven days' notice.
+    BotsDailyBudget(Amount),
+    /// The split of the unburned rake between validators' places and stakers, in basis points of
+    /// the pool. The two must add up to what they did: the rake and its burn are frozen. Thirty days.
+    RakeSplit {
+        /// To validators' places.
+        places_bps: u32,
+        /// To stakers.
+        stakers_bps: u32,
+    },
+    /// What a rake credit keeps each day, in parts per billion. Thirty days.
+    CreditKeepPpb(u64),
+    /// The most the play boost adds, in basis points of the stake. Thirty days.
+    BoostExtraBps(u32),
 }
 
 /// One item of a block, in the order the block gives.
@@ -214,8 +271,13 @@ pub enum Item {
     Tx(Tx),
     /// A decision of the table layer.
     Table(TableInput),
-    /// The closing of a mining epoch.
+    /// A whole mining epoch in one item: every minute's accounts, with every check passed. It is
+    /// `Minute` for each minute followed by `Check`, for an hour none of whose minutes has landed.
     Mining(MiningClose),
+    /// A minute closed: its shares land.
+    Minute(MinuteShares),
+    /// The hour's check: the hour is made final.
+    Check(HourCheck),
     /// A decision of the chain's own rules.
     Chain(ChainInput),
 }

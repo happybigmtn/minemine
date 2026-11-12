@@ -1,8 +1,10 @@
 //! Proof harnesses for the money kernel, checked with the Kani model checker.
 //!
 //! `docs/build/PROOF-TRIAL.md` defines the trial these belong to; `README.md` here records what
-//! each harness proved, under what bounds, and how long it took. Every harness calls the kernel
-//! crate as the validators compile it: nothing in `chain/kernel` is rewritten for the proofs.
+//! each harness proved, under what bounds, and how long it took. Every harness calls the kernel's
+//! own functions. One thing differs from what validators compile: under `cfg(kani)` the kernel's
+//! state sits on a sorted vector and not on the standard library's B-tree, behind the same
+//! interface (`mine_kernel::store`), and the record of what a block changed is left out.
 #![forbid(unsafe_code)]
 
 #[cfg(kani)]

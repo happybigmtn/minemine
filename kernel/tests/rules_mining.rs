@@ -8,7 +8,7 @@ use mine_kernel::{
 };
 
 /// The ten rule-bound balances, in `RuleAccount::ALL` order.
-fn rules(c: &Chain) -> [Amount; 10] {
+fn rules(c: &Chain) -> [Amount; 9] {
     RuleAccount::ALL.map(|account| c.rule(account))
 }
 
@@ -27,19 +27,19 @@ fn one_account_alone_in_a_minute_is_credited_250_mine_and_the_treasury_the_same_
             shares: 1,
         }]
     );
-    assert_eq!(c.mine_of(u(1)), 250 * MINE);
+    assert_eq!(c.credited_of(u(1)), 250 * MINE);
     // 20 / 4 / 8 / 5 / 3 / 4 / 2 / 4 % of 250 MINE, and half to the treasury's key.
     assert_eq!(c.rule(RuleAccount::Places), 50 * MINE);
     assert_eq!(c.rule(RuleAccount::Bench), 10 * MINE);
-    assert_eq!(c.rule(RuleAccount::FundedSeats), 20 * MINE);
     assert_eq!(c.rule(RuleAccount::Evidence), 125 * MINE / 10);
     assert_eq!(c.rule(RuleAccount::HeldBack), 75 * MINE / 10);
     assert_eq!(c.rule(RuleAccount::Faucet), 10 * MINE);
-    assert_eq!(c.rule(RuleAccount::Bots), 5 * MINE);
+    // The bot pool: the 8% for funded seats and the 2% for project bots (GDD 9.9).
+    assert_eq!(c.rule(RuleAccount::Bots), 25 * MINE);
     assert_eq!(c.rule(RuleAccount::MarketReserve), 10 * MINE);
     assert_eq!(c.rule(RuleAccount::PlacesStore), 0);
     assert_eq!(c.rule(RuleAccount::Liquidity), 0);
-    assert_eq!(c.mine_of(treasury()), 125 * MINE);
+    assert_eq!(c.credited_of(treasury()), 125 * MINE);
     assert_eq!(
         (c.s.supply.mined, c.s.supply.treasury_credit),
         (250 * MINE, 250 * MINE)
@@ -63,8 +63,8 @@ fn a_whole_hour_by_one_account_is_15_000_mine() {
             shares: 60,
         }]
     );
-    assert_eq!(c.mine_of(u(1)), 15_000 * MINE);
-    assert_eq!(c.mine_of(treasury()), 7_500 * MINE);
+    assert_eq!(c.credited_of(u(1)), 15_000 * MINE);
+    assert_eq!(c.credited_of(treasury()), 7_500 * MINE);
 }
 
 #[test]
@@ -87,10 +87,10 @@ fn accounts_that_did_the_same_minute_share_it_equally() {
             shares: 7,
         }]
     );
-    assert_eq!(c.mine_of(u(1)), (625 + 1_250 + 2_500) * MINE / 10);
-    assert_eq!(c.mine_of(u(2)), (625 + 1_250) * MINE / 10);
-    assert_eq!(c.mine_of(u(3)), 625 * MINE / 10);
-    assert_eq!(c.mine_of(u(4)), 625 * MINE / 10);
+    assert_eq!(c.credited_of(u(1)), (625 + 1_250 + 2_500) * MINE / 10);
+    assert_eq!(c.credited_of(u(2)), (625 + 1_250) * MINE / 10);
+    assert_eq!(c.credited_of(u(3)), 625 * MINE / 10);
+    assert_eq!(c.credited_of(u(4)), 625 * MINE / 10);
 }
 
 #[test]
@@ -107,7 +107,7 @@ fn a_share_that_does_not_divide_is_rounded_down_and_the_treasury_is_credited_exa
     let total = 3 * each;
     assert_eq!(total, 250 * MINE - 1);
     for n in 1..=3 {
-        assert_eq!(c.mine_of(u(n)), each);
+        assert_eq!(c.credited_of(u(n)), each);
     }
     assert_eq!(
         (c.s.supply.mined, c.s.supply.treasury_credit),
@@ -116,7 +116,7 @@ fn a_share_that_does_not_divide_is_rounded_down_and_the_treasury_is_credited_exa
     // The eight shares are each rounded down; what is left is the builders'.
     let pieces = [2_000u128, 400, 800, 500, 300, 400, 200, 400].map(|bps| total * bps / 10_000);
     let builders = total - pieces.iter().sum::<u128>();
-    assert_eq!(c.mine_of(treasury()), builders);
+    assert_eq!(c.credited_of(treasury()), builders);
     assert_eq!(c.rule(RuleAccount::Places), pieces[0]);
     assert_eq!(c.rule(RuleAccount::MarketReserve), pieces[7]);
     assert_eq!(
@@ -148,7 +148,7 @@ fn a_minute_nobody_mined_mints_nothing_for_miners_or_the_treasury() {
     );
     assert_eq!(c.s.supply, before.supply);
     assert_eq!(c.s.accounts, before.accounts);
-    assert_eq!(rules(&c), [0; 10]);
+    assert_eq!(rules(&c), [0; 9]);
     // The hour is passed over all the same: it cannot be closed again.
     assert_eq!(c.s.mining.next_epoch, 1);
     // An hour with 59 empty minutes mints one minute's pool, not the hour's.
@@ -170,14 +170,14 @@ fn what_a_fleet_account_mines_goes_two_to_one_to_the_faucet_and_the_bots() {
             shares: 1,
         }]
     );
-    // The share: 166.66... to the faucet (rounded down), the rest to the bots. The treasury's
-    // credit adds its 4% and 2% of 250.
+    // The share: 166.66... to the faucet (rounded down), the rest to the bot pool. The treasury's
+    // credit adds its 4% to the faucet, and its 8% and 2% of 250 to the pool.
     let faucet = 166_666_666_666_666_666_666;
     let bots = 250 * MINE - faucet;
     assert_eq!(c.rule(RuleAccount::Faucet), faucet + 10 * MINE);
-    assert_eq!(c.rule(RuleAccount::Bots), bots + 5 * MINE);
+    assert_eq!(c.rule(RuleAccount::Bots), bots + 25 * MINE);
     // The fleet's own key holds nothing: its MINE is rule-bound.
-    assert_eq!(c.mine_of(fleet(0)), 0);
+    assert_eq!(c.credited_of(fleet(0)), 0);
     assert_eq!(c.bound_of(fleet(0)), 0);
 }
 
@@ -192,7 +192,7 @@ fn the_fleet_shares_a_minute_equally_with_everyone_else() {
     // Three minutes in three: 250 MINE each account (83.33 a minute, rounded down, three times).
     let each = 3 * 83_333_333_333_333_333_333u128;
     let total = 3 * each;
-    assert_eq!(c.mine_of(u(1)), each);
+    assert_eq!(c.credited_of(u(1)), each);
     let faucet_part = each * 2 / 3;
     assert_eq!(
         c.rule(RuleAccount::Faucet),
@@ -200,25 +200,27 @@ fn the_fleet_shares_a_minute_equally_with_everyone_else() {
     );
     assert_eq!(
         c.rule(RuleAccount::Bots),
-        2 * (each - faucet_part) + total * 200 / 10_000
+        2 * (each - faucet_part) + total * 800 / 10_000 + total * 200 / 10_000
     );
 }
 
 #[test]
-fn an_epoch_is_credited_only_two_epochs_later_and_only_once() {
+fn an_epoch_is_made_final_at_the_close_of_the_second_hour_after_it_and_only_once() {
     let mut c = Chain::settled();
     let shares = [(u(1), minutes(0, 1))];
-    // In epoch 0 and in epoch 1, epoch 0 is not yet creditable.
+    // In epochs 0, 1 and 2, epoch 0 cannot yet be made final (GDD 9.1, "Crediting"; decision 55).
     c.refuse_item(close(0, &shares), Refusal::BadMiningClose);
     c.after(HOUR, vec![]);
     assert_eq!(c.s.epoch, 1);
     c.refuse_item(close(0, &shares), Refusal::BadMiningClose);
-    // One millisecond before epoch 2 is still epoch 1.
+    c.after(HOUR, vec![]);
+    c.refuse_item(close(0, &shares), Refusal::BadMiningClose);
+    // One millisecond before epoch 3 is still epoch 2.
     c.after(HOUR - 1, vec![]);
     c.refuse_item(close(0, &shares), Refusal::BadMiningClose);
     c.after(1, vec![]);
-    assert_eq!(c.s.epoch, 2);
-    // Epoch 1 is not creditable in epoch 2.
+    assert_eq!(c.s.epoch, 3);
+    // Epoch 1 cannot be made final in epoch 3.
     c.refuse_item(close(1, &shares), Refusal::BadMiningClose);
     let effects = c.ok(vec![close(0, &shares)]);
     assert_eq!(
@@ -233,7 +235,7 @@ fn an_epoch_is_credited_only_two_epochs_later_and_only_once() {
     );
     // Once.
     c.refuse_item(close(0, &shares), Refusal::BadMiningClose);
-    assert_eq!(c.mine_of(u(1)), 250 * MINE);
+    assert_eq!(c.credited_of(u(1)), 250 * MINE);
     // An epoch far ahead of the clock is refused, and so is the largest number.
     c.refuse_item(close(u64::MAX, &shares), Refusal::BadMiningClose);
 }
@@ -241,7 +243,7 @@ fn an_epoch_is_credited_only_two_epochs_later_and_only_once() {
 #[test]
 fn malformed_shares_are_refused_and_credit_nothing() {
     let mut c = Chain::settled();
-    c.after(2 * HOUR, vec![]);
+    c.after(3 * HOUR, vec![]);
     let bad = |shares: Vec<MinerShare>| Item::Mining(MiningClose { epoch: 0, shares });
     let share = |n: u8, minutes: u64| MinerShare {
         account: u(n),
@@ -259,7 +261,7 @@ fn malformed_shares_are_refused_and_credit_nothing() {
     assert_eq!(c.s.supply.mined, 0);
     // Minute 59 is the last valid one.
     c.ok(vec![bad(vec![share(1, 1 << 59)])]);
-    assert_eq!(c.mine_of(u(1)), 250 * MINE);
+    assert_eq!(c.credited_of(u(1)), 250 * MINE);
 }
 
 #[test]
@@ -270,10 +272,10 @@ fn the_pool_halves_after_each_era() {
     c.after(10 * HOUR, vec![]);
     // Epochs 0 to 2 are the first era: 250 MINE a minute.
     c.ok(vec![close(2, &[(u(1), minutes(0, 1))])]);
-    assert_eq!(c.mine_of(u(1)), 250 * MINE);
+    assert_eq!(c.credited_of(u(1)), 250 * MINE);
     // Epochs 3 to 5 the second: 125.
     let effects = c.ok(vec![close(3, &[(u(2), minutes(0, 1))])]);
-    assert_eq!(c.mine_of(u(2)), 125 * MINE);
+    assert_eq!(c.credited_of(u(2)), 125 * MINE);
     assert_eq!(
         effects,
         vec![Effect::Mined {
@@ -285,10 +287,10 @@ fn the_pool_halves_after_each_era() {
         }]
     );
     c.ok(vec![close(5, &[(u(3), minutes(0, 1))])]);
-    assert_eq!(c.mine_of(u(3)), 125 * MINE);
+    assert_eq!(c.credited_of(u(3)), 125 * MINE);
     // Epoch 6 opens the third: 62.5.
     c.ok(vec![close(6, &[(u(4), minutes(0, 1))])]);
-    assert_eq!(c.mine_of(u(4)), 625 * MINE / 10);
+    assert_eq!(c.credited_of(u(4)), 625 * MINE / 10);
     assert_eq!(c.s.supply.mined, (250 + 125 + 125) * MINE + 625 * MINE / 10);
     assert_eq!(c.s.supply.treasury_credit, c.s.supply.mined);
 }
@@ -324,8 +326,8 @@ fn the_projects_other_keys_mine_nothing() {
             shares: 1,
         }]
     );
-    assert_eq!(c.mine_of(u(1)), 250 * MINE);
-    assert_eq!(c.mine_of(treasury()), 125 * MINE);
+    assert_eq!(c.credited_of(u(1)), 250 * MINE);
+    assert_eq!(c.credited_of(treasury()), 125 * MINE);
 }
 
 #[test]
@@ -362,41 +364,45 @@ fn the_fleet_stops_for_good_after_its_share_was_under_five_percent_for_the_state
         (c.rule(RuleAccount::Faucet), c.rule(RuleAccount::Bots)),
         (faucet, bots)
     );
-    let before = c.mine_of(u(2));
+    let before = c.credited_of(u(2));
     c.mine(&[(fleet(0), minutes(0, 1)), (u(2), minutes(0, 1))]);
-    assert_eq!(c.mine_of(u(2)) - before, 250 * MINE);
+    assert_eq!(c.credited_of(u(2)) - before, 250 * MINE);
 }
 
 #[test]
-fn on_the_settled_numbers_the_faucet_and_tables_open_at_the_fleets_tenth_hour() {
+fn on_the_settled_numbers_tables_open_at_the_fleets_twelfth_hour_and_the_faucet_at_its_fourteenth()
+{
     let mut c = Chain::settled();
-    for _ in 0..9 {
+    for _ in 0..11 {
         let effects = c.mine(&[(fleet(0), ALL_MINUTES)]);
         assert_eq!(count(&effects, |e| matches!(e, Effect::Opened(_))), 0);
     }
-    // Each hour: 10,000 + 600 to the faucet, 5,000 + 300 to the bots.
-    assert_eq!(c.rule(RuleAccount::Faucet), 95_400 * MINE);
-    assert_eq!(c.rule(RuleAccount::Bots), 47_700 * MINE);
+    // Each hour: 10,000 + 600 to the faucet, 5,000 + 1,500 to the bot pool.
+    assert_eq!(c.rule(RuleAccount::Faucet), 116_600 * MINE);
+    assert_eq!(c.rule(RuleAccount::Bots), 71_500 * MINE);
     assert!(!c.s.opened.faucet && c.s.opened.tables_day == 0);
     let effects = c.mine(&[(fleet(0), ALL_MINUTES)]);
     assert_eq!(
         effects,
         vec![
             Effect::Mined {
-                epoch: 9,
+                epoch: 11,
                 miners: 15_000 * MINE,
                 treasury: 15_000 * MINE,
                 builders: 7_500 * MINE,
                 shares: 60,
             },
-            Effect::Opened(1),
             Effect::Opened(2),
         ]
     );
-    assert_eq!(c.rule(RuleAccount::Faucet), 106_000 * MINE);
-    assert_eq!(c.rule(RuleAccount::Bots), 53_000 * MINE);
-    assert!(c.s.opened.faucet);
+    assert_eq!(c.rule(RuleAccount::Bots), 78_000 * MINE);
     assert_eq!(c.s.opened.tables_day, c.s.day + 1);
+    let effects = c.mine(&[(fleet(0), ALL_MINUTES)]);
+    assert_eq!(count(&effects, |e| matches!(e, Effect::Opened(_))), 0);
+    let effects = c.mine(&[(fleet(0), ALL_MINUTES)]);
+    assert_eq!(count(&effects, |e| *e == Effect::Opened(1)), 1);
+    assert_eq!(c.rule(RuleAccount::Faucet), 148_400 * MINE);
+    assert!(c.s.opened.faucet);
     assert!(!c.s.opened.staking);
     // A latch opens once: the next hour reports no opening.
     let effects = c.mine(&[(fleet(0), ALL_MINUTES)]);
@@ -437,10 +443,10 @@ fn a_block_takes_at_most_its_mining_lane_of_closings() {
     assert_eq!(count(&effects, |e| matches!(e, Effect::Mined { .. })), 4);
     // The fifth was not credited and can still be: nothing of it was spent.
     assert_eq!(c.s.mining.next_epoch, 4);
-    assert_eq!(c.mine_of(u(1)), 4 * 250 * MINE);
+    assert_eq!(c.credited_of(u(1)), 4 * 250 * MINE);
     assert_eq!(c.s.supply.mined, before.supply.mined + 1_000 * MINE);
     c.ok(vec![close(4, &[(u(1), minutes(0, 1))])]);
-    assert_eq!(c.mine_of(u(1)), 5 * 250 * MINE);
+    assert_eq!(c.credited_of(u(1)), 5 * 250 * MINE);
 }
 
 #[test]
@@ -451,11 +457,11 @@ fn a_mining_share_makes_the_account_it_is_credited_to() {
     c.mine(&[(u(9), minutes(0, 1))]);
     let account = &c.s.accounts[&u(9)];
     assert_eq!(
-        (account.mine, account.nonce, account.born_day),
+        (account.mined, account.nonce, account.born_day),
         (250 * MINE, 0, 1)
     );
-    // And it can sign at once.
-    c.run(
+    // And it can sign at once. What it mined is bound: it cannot be sent (GDD 9.1, decision 67).
+    c.refuse_tx(
         u(9),
         TxBody::Transfer {
             to: u(8),
@@ -463,6 +469,7 @@ fn a_mining_share_makes_the_account_it_is_credited_to() {
             amount: MINE,
             tag: 7,
         },
+        Refusal::Insufficient,
     );
-    assert_eq!(c.mine_of(u(8)), MINE);
+    assert_eq!(c.nonce_of(u(9)), 1);
 }

@@ -358,6 +358,40 @@ fn chain_input(w: &mut Writer, input: &ChainInput) {
             w.u8(3);
             w.u32(game.0);
         }
+        ChainInput::Notice { change, epoch } => {
+            w.u8(4);
+            match change {
+                Change::FirstGrantsADay(n) => {
+                    w.u8(0);
+                    w.u32(*n);
+                }
+                Change::DailyLightsADay(n) => {
+                    w.u8(1);
+                    w.u32(*n);
+                }
+                Change::BotsDailyBudget(amount) => {
+                    w.u8(2);
+                    w.u128(*amount);
+                }
+                Change::RakeSplit {
+                    places_bps,
+                    stakers_bps,
+                } => {
+                    w.u8(3);
+                    w.u32(*places_bps);
+                    w.u32(*stakers_bps);
+                }
+                Change::CreditKeepPpb(ppb) => {
+                    w.u8(4);
+                    w.u64(*ppb);
+                }
+                Change::BoostExtraBps(bps) => {
+                    w.u8(5);
+                    w.u32(*bps);
+                }
+            }
+            w.u64(*epoch);
+        }
     }
 }
 
@@ -732,15 +766,7 @@ impl Chain {
                 .map(|(id, x)| (key2(b"kw", &id.0), kcodec::waiting(x))),
         );
         let r = &k.revenue;
-        for (kind, map) in [
-            &r.play_today,
-            &r.play_closed,
-            &r.invite_today,
-            &r.invite_closed,
-        ]
-        .into_iter()
-        .enumerate()
-        {
+        for (kind, map) in [&r.played_today, &r.played_closed].into_iter().enumerate() {
             out.extend(
                 map.iter()
                     .map(|(id, v)| (revenue_key(kind as u8, id), v.to_be_bytes().to_vec())),
@@ -805,10 +831,8 @@ impl Chain {
             [b'k', b'r', kind, rest @ ..] => {
                 let r = &k.revenue;
                 let map = match kind {
-                    0 => &r.play_today,
-                    1 => &r.play_closed,
-                    2 => &r.invite_today,
-                    3 => &r.invite_closed,
+                    0 => &r.played_today,
+                    1 => &r.played_closed,
                     _ => return None,
                 };
                 map.get(&account(rest)?).map(|v| v.to_be_bytes().to_vec())
@@ -865,10 +889,8 @@ impl Chain {
         });
         let (ro, rn) = (&old.revenue, &new.revenue);
         for (kind, (a, b)) in [
-            (&ro.play_today, &rn.play_today),
-            (&ro.play_closed, &rn.play_closed),
-            (&ro.invite_today, &rn.invite_today),
-            (&ro.invite_closed, &rn.invite_closed),
+            (&ro.played_today, &rn.played_today),
+            (&ro.played_closed, &rn.played_closed),
         ]
         .into_iter()
         .enumerate()

@@ -45,8 +45,10 @@ pub(crate) fn mine_arrived(
         return;
     };
     let i = account.instructions;
+    // A mining share arrives bound: it can be staked and cannot be traded (GDD 9.1, decision
+    // 67), so the part an instruction would swap stays in the account.
     let (stake_bps, swap_bps, send_bps) = if mining {
-        (i.mining_stake_bps, i.mining_swap_bps, 0)
+        (i.mining_stake_bps, 0, 0)
     } else {
         (i.win_stake_bps, i.win_swap_bps, i.win_send_bps)
     };

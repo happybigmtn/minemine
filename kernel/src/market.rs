@@ -12,7 +12,7 @@ use crate::effect::{Effect, Refusal};
 use crate::input::Beacon;
 use crate::num::{add, checked_mul_div, mul_div, part, sub, Amount};
 use crate::params::{EMBER, PRICE_ONE};
-use crate::rules::quote;
+use crate::rules::{bank_size, quote};
 use crate::staking;
 use crate::state::{Order, OrderOwner, State, Waiting};
 use crate::types::{AccountId, Asset, RuleAccount};
@@ -175,14 +175,17 @@ pub(crate) fn beacon(s: &mut State, b: &Beacon, effects: &mut Vec<Effect>) -> Re
     if b.value[0].is_multiple_of(s.params.bank_flip_one_in) {
         s.bank.busy = !s.bank.busy;
     }
-    let size = part(
-        s.pool.embers,
-        if s.bank.busy {
-            s.params.bank_busy_bps
-        } else {
-            s.params.bank_calm_bps
-        },
+    // Lines 4 and 5: a share of the pool's Embers, and never more than a share of what the bank
+    // itself holds, counted in Embers at the pool's price. So its trades shrink as its holdings do.
+    let own_worth = s.bank.embers.saturating_add(
+        checked_mul_div(s.bank.mine, s.pool.embers, s.pool.mine).unwrap_or(Amount::MAX),
     );
+    let (pool_bps, own_bps) = if s.bank.busy {
+        (s.params.bank_busy_bps, s.params.bank_own_busy_bps)
+    } else {
+        (s.params.bank_calm_bps, s.params.bank_own_calm_bps)
+    };
+    let size = bank_size(s.pool.embers, own_worth, pool_bps, own_bps);
     // It sells Embers for MINE with a chance equal to the share of its holdings that is Embers, at
     // the pool's price (bytes 1 to 16).
     let embers_worth =
@@ -234,17 +237,11 @@ pub(crate) fn clear(s: &mut State, effects: &mut Vec<Effect>) {
         let most = s.params.waiting_per_block as usize;
         let sellers = s
             .waiting_sell_embers
-            .range(..=(spot, AccountId([0xff; 32])))
-            .take(most)
-            .map(|&(_, id)| id);
+            .first_up_to(&(spot, AccountId([0xff; 32])), most);
         let buyers = s
             .waiting_sell_mine
-            .range((spot, AccountId([0; 32]))..)
-            .rev()
-            .take(most)
-            .map(|&(_, id)| id);
-        let joined: Vec<AccountId> = sellers.chain(buyers).collect();
-        for id in joined {
+            .last_from(&(spot, AccountId([0; 32])), most);
+        for (_, id) in sellers.into_iter().chain(buyers) {
             if let Some(w) = s.waiting.get(&id) {
                 s.batch.push(Order {
                     owner: OrderOwner::Waiting(id),
@@ -391,14 +388,14 @@ pub(crate) fn last_batch(s: &mut State, effects: &mut Vec<Effect>) {
     let mut paid: Amount = 0;
     if held > 0 {
         let pool_mine = s.pool.mine;
-        for account in s.accounts.values_mut() {
+        s.accounts.for_each_mut(|_, account| {
             if account.embers > 0 {
                 let out = mul_div(account.embers, pool_mine, denominator);
                 account.mine = add(account.mine, out);
                 account.embers = 0;
                 paid = add(paid, out);
             }
-        }
+        });
     }
     let liquidity = add(sub(s.pool.mine, paid), s.bank.mine);
     let destroyed = add(
@@ -412,10 +409,6 @@ pub(crate) fn last_batch(s: &mut State, effects: &mut Vec<Effect>) {
     s.incentives = 0;
     s.revenue.embers_today = 0;
     s.revenue.embers_closed = 0;
-    s.revenue.play_today.clear();
-    s.revenue.play_closed.clear();
-    s.revenue.invite_today.clear();
-    s.revenue.invite_closed.clear();
     s.rule_add(RuleAccount::Liquidity, liquidity);
     s.supply.embers_destroyed = add(s.supply.embers_destroyed, destroyed);
     s.ending.done = true;

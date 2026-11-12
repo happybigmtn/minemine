@@ -109,6 +109,34 @@ pub fn divide_pool(
     )
 }
 
+/// The weeks in which an account paid rake at a batched tier, as bits, seen from `week`: bit 0 is
+/// `week` itself and bit 3 three weeks before. `weeks` was last written in `last` (GDD 9.5, "A
+/// kept newcomer": three of the last four weeks).
+pub fn weeks_played(weeks: u8, last: u64, week: u64) -> u8 {
+    let gone = week.saturating_sub(last);
+    if gone >= 4 {
+        0
+    } else {
+        (weeks << gone) & 0b1111
+    }
+}
+
+/// `whole * part / of`, rounded down, and nothing where there is nothing to share.
+pub fn share_of(whole: Amount, part: Amount, of: Amount) -> Amount {
+    if whole == 0 || part == 0 || of == 0 {
+        0
+    } else {
+        crate::num::mul_div(whole, part.min(of), of)
+    }
+}
+
+/// The size of the bank's trade, in Embers (GDD 9.5, the bank's lines 4 and 5): a share of the
+/// pool's Embers, and never more than a share of what the bank itself holds, counted in Embers at
+/// the pool's price. `own_worth` is that count.
+pub fn bank_size(pool_embers: Amount, own_worth: Amount, pool_bps: u32, own_bps: u32) -> Amount {
+    part(pool_embers, pool_bps).min(part(own_worth, own_bps))
+}
+
 /// What a sale of `net` receives in a batch that leaves `x1` Embers and `y1` MINE to divide
 /// (GDD 9.8): a rounded-down share at the batch's one price, `(y1 / x1)` MINE for an Ember.
 pub fn quote(sell: Asset, net: Amount, x1: Amount, y1: Amount) -> Amount {

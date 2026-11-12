@@ -126,7 +126,7 @@ impl Local {
                 .collect(),
             fleet: (0..10).map(|i| self.fixed_key(9100 + i)).collect(),
         };
-        let mut p = Params::settled(keys, self.start_ms - 4 * HOUR);
+        let mut p = Params::settled(keys, self.start_ms - 5 * HOUR);
         p.faucet_opens_at = 100 * MINE;
         p.tables_open_at = 50 * MINE;
         p

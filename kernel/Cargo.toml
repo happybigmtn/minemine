@@ -13,6 +13,9 @@ publish = false
 [features]
 # The byte-driven generator of block inputs that the property tests and the fuzz target share.
 testkit = []
+# The whole kernel over the sorted store that the model checker walks, so that every test can be
+# run on it (`cargo test --features sorted-store`). Validators do not build with it.
+sorted-store = []
 
 [dev-dependencies]
 mine-kernel = { path = ".", features = ["testkit"] }

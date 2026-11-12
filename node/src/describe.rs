@@ -105,7 +105,7 @@ pub fn params(p: &Params) -> Json {
         ("bankBusyBps", Json::from(p.bank_busy_bps)),
         ("bankFlipOneIn", Json::from(p.bank_flip_one_in as u32)),
         ("incentiveDays", Json::from(p.incentive_days.to_string())),
-        ("playRewardBps", Json::from(p.play_reward_bps)),
+        ("newcomerCapBuyIns", Json::from(p.newcomer_cap_buy_ins)),
         ("inviteRewardBps", Json::from(p.invite_reward_bps)),
         ("inviteFromDay", Json::from(p.invite_from_day.to_string())),
         ("inviteToDay", Json::from(p.invite_to_day.to_string())),

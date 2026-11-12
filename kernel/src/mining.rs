@@ -1,11 +1,23 @@
-//! The mint rule (GDD 9.1, 9.2, 9.9; invariants 2 and 15). The mining layer says who did which
-//! minutes' work; the kernel credits equal shares on the schedule, and the treasury one for one.
+//! The mint rule (GDD 9.1, 9.2, 9.9; invariants 2, 3 and 15; decisions 66 to 68, 70 and 71).
+//!
+//! The mining layer (`chain/mining`) decides who did the work. The kernel takes two things from
+//! it as inputs and nothing else:
+//!
+//! - `MinuteShares`: a minute closed, and these accounts did its piece. Each is credited one
+//!   equal share of the minute's pool. The share lands at once as bound MINE if the account has
+//!   passed a check before, and is provisional; otherwise it waits for the hour's check.
+//! - `HourCheck`: the hour's check, with the accounts that passed. The hour is made final: what
+//!   passed is mined by work and the treasury is credited one for one; what did not is void, and
+//!   what had landed is taken back from the account's bound MINE and its later shares.
+//!
+//! `MiningClose` is the two together for an hour none of whose minutes has landed.
+//! `docs/build/KERNEL.md`, "The interface with the mining layer", writes the contract down.
 
 use crate::effect::{Effect, Refusal};
-use crate::input::MiningClose;
+use crate::input::{HourCheck, MiningClose, MinuteShares};
 use crate::instruct;
 use crate::num::{add, mul_div, part, sub, Amount};
-use crate::state::State;
+use crate::state::{Share, State};
 use crate::types::{AccountId, RuleAccount};
 
 /// Whether a key's shares count. The project mines only with its fleet (a pledge the kernel can
@@ -18,23 +30,159 @@ fn counts(s: &State, key: &AccountId) -> bool {
     !(s.mining.fleet_stopped && keys.fleet.contains(key))
 }
 
-/// Credits one closed mining epoch.
+/// Whether accounts are in strictly rising order, so that none is named twice: one share an
+/// account a minute (invariant 3).
+fn rising(accounts: &[AccountId]) -> bool {
+    accounts.windows(2).all(|pair| pair[0] < pair[1])
+}
+
+/// The minutes of an epoch that have landed, as bits.
+fn landed(s: &State, epoch: u64) -> u64 {
+    s.mining
+        .landed
+        .iter()
+        .find(|(e, _)| *e == epoch)
+        .map_or(0, |(_, bits)| *bits)
+}
+
+/// Marks a minute of an epoch as landed. The list stays in order of epoch.
+fn mark(s: &mut State, epoch: u64, minute: u8) {
+    let list = &mut s.mining.landed;
+    match list.iter().position(|(e, _)| *e >= epoch) {
+        Some(i) if list[i].0 == epoch => list[i].1 |= 1 << minute,
+        Some(i) => list.insert(i, (epoch, 1 << minute)),
+        None => list.push((epoch, 1 << minute)),
+    }
+}
+
+/// A minute closed and its shares land (GDD 9.1, "Crediting": no wait; decision 68).
+pub(crate) fn minute(
+    s: &mut State,
+    m: &MinuteShares,
+    effects: &mut Vec<Effect>,
+) -> Result<(), Refusal> {
+    let p = &s.params;
+    // Of an hour not yet final, and not of the future.
+    if m.epoch < s.mining.next_epoch || m.epoch > s.epoch || m.minute as u32 >= p.minutes {
+        return Err(Refusal::BadMinute);
+    }
+    // A share lands when its minute has closed, and once.
+    let into_epoch = (s.time_ms - p.genesis_ms.min(s.time_ms)) % p.epoch_ms;
+    let minute_now = into_epoch / (p.epoch_ms / p.minutes as u64).max(1);
+    if (m.epoch == s.epoch && m.minute as u64 >= minute_now)
+        || landed(s, m.epoch) >> m.minute & 1 == 1
+        || !rising(&m.accounts)
+    {
+        return Err(Refusal::BadMinute);
+    }
+    land(s, m.epoch, m.minute, &m.accounts, effects);
+    Ok(())
+}
+
+/// Credits one minute's pool in equal shares to the accounts that did its work.
 ///
-/// Each minute's pool is a sixtieth of the epoch's, divided equally among the accounts that did
-/// that minute's work. A minute nobody mined mints nothing, and neither does the remainder of a
-/// division, so supply can only fall short. The treasury is credited exactly what miners were.
+/// A minute nobody mined mints nothing, and neither does the remainder of the division, so supply
+/// can only fall short (invariant 2). An account that has passed a check is credited at once, in
+/// provisional bound MINE; one that has not, and a fleet account, waits for the hour's check
+/// (decision 71). A share of an account in debt for a voided hour is kept back first (decision 68,
+/// "taken back from ... its later shares").
+fn land(s: &mut State, epoch: u64, minute: u8, accounts: &[AccountId], effects: &mut Vec<Effect>) {
+    mark(s, epoch, minute);
+    let n = accounts.iter().filter(|id| counts(s, id)).count() as Amount;
+    if n == 0 {
+        return;
+    }
+    let each = s.params.minute_pool(epoch) / n;
+    // The mined total never passes its cap. Each minute's pool is credited once and the schedule's
+    // own sum is under the cap (`Params::check`), so this never binds; it is here so that the
+    // bound does not rest on that sum.
+    let so_far = add(
+        add(s.supply.mined, s.supply.unchecked),
+        add(s.supply.owed, s.mining.pending),
+    );
+    if each == 0 || each * n > s.params.mined_cap.saturating_sub(so_far) {
+        return;
+    }
+    // What one account was credited for a minute, toward "a person's day" (GDD 9.3).
+    s.ladder.share_sum = add(s.ladder.share_sum, each);
+    s.ladder.minutes += 1;
+    let (mut landed, mut waiting) = (0, 0);
+    for id in accounts {
+        if !counts(s, id) {
+            continue;
+        }
+        let fleet = s.params.keys.fleet.contains(id);
+        let proven = !fleet && s.accounts.get(id).is_some_and(|a| a.checked > 0);
+        let mut share = s.shares.get(&(epoch, *id)).copied().unwrap_or_default();
+        share.minutes += 1;
+        if !proven {
+            share.waiting = add(share.waiting, each);
+            s.mining.pending = add(s.mining.pending, each);
+            waiting = add(waiting, each);
+            s.shares.insert((epoch, *id), share);
+            continue;
+        }
+        let account = s.account(*id);
+        let kept_back = each.min(account.debt);
+        account.debt -= kept_back;
+        share.withheld = add(share.withheld, kept_back);
+        waiting = add(waiting, kept_back);
+        let rest = each - kept_back;
+        if rest > 0 {
+            if share.landed == 0 {
+                account.open_shares += 1;
+            }
+            account.fresh = add(account.fresh, rest);
+            share.landed = add(share.landed, rest);
+            s.supply.unchecked = add(s.supply.unchecked, rest);
+            landed = add(landed, rest);
+        }
+        s.shares.insert((epoch, *id), share);
+        if rest > 0 {
+            instruct::mine_arrived(s, *id, rest, true, effects);
+        }
+    }
+    effects.push(Effect::MinuteLanded {
+        epoch,
+        minute,
+        each,
+        shares: n as u32,
+        landed,
+        waiting,
+    });
+}
+
+/// The hour's check: the hour is made final (GDD 9.1, "Crediting"; invariant 3).
+pub(crate) fn check(
+    s: &mut State,
+    c: &HourCheck,
+    effects: &mut Vec<Effect>,
+) -> Result<(), Refusal> {
+    // At the close of the second hour after the one mined, once, and in order (decision 55).
+    let ready = c
+        .epoch
+        .checked_add(s.params.credit_after_epochs)
+        .is_some_and(|e| e <= s.epoch);
+    if c.epoch < s.mining.next_epoch || !ready || !rising(&c.passed) {
+        return Err(Refusal::BadCheck);
+    }
+    finalize(s, c.epoch, Some(&c.passed), effects);
+    Ok(())
+}
+
+/// A whole mining epoch in one item: who did which minutes' work, with every check passed.
 pub(crate) fn close(
     s: &mut State,
     c: &MiningClose,
     effects: &mut Vec<Effect>,
 ) -> Result<(), Refusal> {
     let minutes = s.params.minutes;
-    // Credited at the close of the following hour, once, and in order.
     let ready = c
         .epoch
         .checked_add(s.params.credit_after_epochs)
         .is_some_and(|e| e <= s.epoch);
-    if c.epoch < s.mining.next_epoch || !ready {
+    // An hour whose minutes have begun to land is closed by its check, not by this.
+    if c.epoch < s.mining.next_epoch || !ready || landed(s, c.epoch) != 0 {
         return Err(Refusal::BadMiningClose);
     }
     let mask = if minutes >= 64 {
@@ -51,95 +199,219 @@ pub(crate) fn close(
             return Err(Refusal::BadMiningClose);
         }
     }
-    let mut miners = [0u64; 64];
-    let (mut all_shares, mut fleet_shares) = (0u64, 0u64);
-    for share in &c.shares {
-        if !counts(s, &share.account) {
+    let mut landings = Vec::new();
+    for m in 0..minutes.min(64) as u8 {
+        let accounts: Vec<AccountId> = c
+            .shares
+            .iter()
+            .filter(|share| share.minutes >> m & 1 == 1)
+            .map(|share| share.account)
+            .collect();
+        if !accounts.is_empty() {
+            land(s, c.epoch, m, &accounts, &mut landings);
+        }
+    }
+    // The hour is reported once, by `Mined`, and what an account's instruction did with its
+    // shares of the hour once for the account.
+    let from = effects.len();
+    for effect in landings {
+        let Effect::Instructed {
+            account,
+            arrived,
+            staked,
+            swapped,
+            sent,
+            kept,
+        } = effect
+        else {
             continue;
-        }
-        let n = share.minutes.count_ones() as u64;
-        all_shares += n;
-        if s.params.keys.fleet.contains(&share.account) {
-            fleet_shares += n;
-        }
-        for (m, count) in miners.iter_mut().enumerate().take(minutes as usize) {
-            if share.minutes >> m & 1 == 1 {
-                *count += 1;
-            }
-        }
-    }
-    let minute_pool = s.params.minute_pool(c.epoch);
-    let mut each = [0 as Amount; 64];
-    let mut total: Amount = 0;
-    for m in 0..minutes as usize {
-        if miners[m] > 0 {
-            each[m] = minute_pool / miners[m] as Amount;
-            total = add(total, each[m] * miners[m] as Amount);
-        }
-    }
-    s.mining.next_epoch = c.epoch + 1;
-    // The mined total never passes its cap. The schedule's own sum is under it (`Params::check`),
-    // so this never binds; it is here so that the bound does not rest on that sum.
-    if total > sub(s.params.mined_cap, s.supply.mined) {
-        total = 0;
-    }
-    if total == 0 {
-        effects.push(Effect::Mined {
-            epoch: c.epoch,
-            miners: 0,
-            treasury: 0,
-            builders: 0,
-            shares: 0,
+        };
+        let merged = effects[from..].iter_mut().find_map(|e| match e {
+            Effect::Instructed {
+                account: a,
+                arrived,
+                staked,
+                swapped,
+                sent,
+                kept,
+            } if *a == account => Some((arrived, staked, swapped, sent, kept)),
+            _ => None,
         });
-        return Ok(());
+        match merged {
+            Some(sums) => {
+                *sums.0 = add(*sums.0, arrived);
+                *sums.1 = add(*sums.1, staked);
+                *sums.2 = add(*sums.2, swapped);
+                *sums.3 = add(*sums.3, sent);
+                *sums.4 = add(*sums.4, kept);
+            }
+            None => effects.push(Effect::Instructed {
+                account,
+                arrived,
+                staked,
+                swapped,
+                sent,
+                kept,
+            }),
+        }
     }
-    let (faucet_parts, bots_parts) = (
-        s.params.fleet_faucet_parts as Amount,
-        s.params.fleet_bots_parts as Amount,
-    );
-    for share in &c.shares {
-        if !counts(s, &share.account) {
+    finalize(s, c.epoch, None, effects);
+    Ok(())
+}
+
+/// What making an hour final added up to.
+#[derive(Default)]
+struct Final {
+    minted: Amount,
+    shares: u64,
+    fleet_shares: u64,
+    voided: u64,
+    taken: Amount,
+    owed: Amount,
+}
+
+/// Makes `epoch` final, and voids every earlier hour that never had its check: a check that
+/// never arrives voids the hour (invariant 3). `passed` names the accounts whose check passed, in
+/// rising order; `None` is every account credited in the hour.
+fn finalize(s: &mut State, epoch: u64, passed: Option<&[AccountId]>, effects: &mut Vec<Effect>) {
+    let due: Vec<(u64, AccountId)> = s
+        .shares
+        .keys()
+        .take_while(|(e, _)| *e <= epoch)
+        .copied()
+        .collect();
+    let mut sum = Final::default();
+    for (e, id) in due {
+        let Some(share) = s.shares.remove(&(e, id)) else {
             continue;
-        }
-        let mut amount: Amount = 0;
-        for (m, one) in each.iter().enumerate().take(minutes as usize) {
-            if share.minutes >> m & 1 == 1 {
-                amount = add(amount, *one);
-            }
-        }
-        if s.params.keys.fleet.contains(&share.account) {
-            // What the fleet mines is rule-bound: two parts to the faucet, one to the bots (GDD 9.2).
-            let faucet = mul_div(amount, faucet_parts, faucet_parts + bots_parts);
-            s.rule_add(RuleAccount::Faucet, faucet);
-            s.rule_add(RuleAccount::Bots, amount - faucet);
-        } else {
-            s.credit(share.account, amount);
-            instruct::mine_arrived(s, share.account, amount, true, effects);
-        }
+        };
+        let pass = e == epoch && passed.is_none_or(|list| list.binary_search(&id).is_ok());
+        settle(s, id, share, pass, &mut sum, effects);
     }
-    s.supply.mined = add(s.supply.mined, total);
-    let builders = credit_treasury(s, total);
-    if !s.mining.fleet_stopped && !s.params.keys.fleet.is_empty() {
-        // Under 5% of an epoch's valid shares for 30 days running, and the fleet stops for good.
-        if (fleet_shares as u128) * 10_000 < (all_shares as u128) * s.params.fleet_stop_bps as u128
-        {
-            s.mining.fleet_low_epochs += 1;
-            if s.mining.fleet_low_epochs >= s.params.fleet_stop_epochs {
-                s.mining.fleet_stopped = true;
-                effects.push(Effect::FleetStopped);
+    s.mining.next_epoch = epoch + 1;
+    s.mining.landed.retain(|(e, _)| *e > epoch);
+    // What passed is mined by work, and the treasury is credited exactly that, at this moment
+    // (invariant 15; "treasury is credited only against MINE mined by work").
+    let mut builders = 0;
+    if sum.minted > 0 {
+        s.supply.mined = add(s.supply.mined, sum.minted);
+        builders = credit_treasury(s, sum.minted);
+        if !s.mining.fleet_stopped && !s.params.keys.fleet.is_empty() {
+            // Under 5% of an epoch's valid shares for 30 days running, and the fleet stops for good.
+            if (sum.fleet_shares as u128) * 10_000
+                < (sum.shares as u128) * s.params.fleet_stop_bps as u128
+            {
+                s.mining.fleet_low_epochs += 1;
+                if s.mining.fleet_low_epochs >= s.params.fleet_stop_epochs {
+                    s.mining.fleet_stopped = true;
+                    effects.push(Effect::FleetStopped);
+                }
+            } else {
+                s.mining.fleet_low_epochs = 0;
             }
-        } else {
-            s.mining.fleet_low_epochs = 0;
         }
     }
     effects.push(Effect::Mined {
-        epoch: c.epoch,
-        miners: total,
-        treasury: total,
+        epoch,
+        miners: sum.minted,
+        treasury: sum.minted,
         builders,
-        shares: all_shares,
+        shares: if sum.minted > 0 { sum.shares } else { 0 },
     });
-    Ok(())
+    if sum.voided > 0 {
+        effects.push(Effect::Voided {
+            epoch,
+            accounts: sum.voided,
+            taken: sum.taken,
+            owed: sum.owed,
+        });
+    }
+}
+
+/// One account's shares of an hour, as the hour is made final.
+fn settle(
+    s: &mut State,
+    id: AccountId,
+    mut share: Share,
+    pass: bool,
+    sum: &mut Final,
+    effects: &mut Vec<Effect>,
+) {
+    let fleet = s.params.keys.fleet.contains(&id);
+    s.mining.pending = sub(s.mining.pending, share.waiting);
+    s.supply.unchecked = sub(s.supply.unchecked, share.landed);
+    if pass {
+        let all = add(add(share.landed, share.withheld), share.waiting);
+        sum.minted = add(sum.minted, all);
+        sum.shares += share.minutes as u64;
+        // What was kept back was honest work: it pays for what got away.
+        s.supply.owed = sub(s.supply.owed, share.withheld);
+        if fleet {
+            sum.fleet_shares += share.minutes as u64;
+            // What the fleet mines is rule-bound: two parts to the faucet, one to the bot pool
+            // (GDD 9.2).
+            let (faucet_parts, bots_parts) = (
+                s.params.fleet_faucet_parts as Amount,
+                s.params.fleet_bots_parts as Amount,
+            );
+            let faucet = mul_div(share.waiting, faucet_parts, faucet_parts + bots_parts);
+            s.rule_add(RuleAccount::Faucet, faucet);
+            s.rule_add(RuleAccount::Bots, share.waiting - faucet);
+        } else if all > 0 {
+            let account = s.account(id);
+            // What landed is no longer provisional. What is not in the account any more was
+            // played or staked, and is no longer unchecked MINE in play.
+            let here = share.landed.min(account.fresh);
+            account.fresh -= here;
+            account.mined = add(account.mined, here);
+            account.in_play -= account.in_play.min(share.landed - here);
+            account.checked = add(account.checked, all);
+            if share.waiting > 0 {
+                s.credit_mined(id, share.waiting);
+                instruct::mine_arrived(s, id, share.waiting, true, effects);
+            }
+        }
+    } else if share.minutes > 0 {
+        // Void: what landed is taken back from the account's bound MINE, then from what it won
+        // with unchecked MINE this hour; the rest is owed, and its later shares pay it.
+        sum.voided += 1;
+        if share.landed > 0 || share.withheld > 0 {
+            let account = s.account(id);
+            let from_fresh = share.landed.min(account.fresh);
+            account.fresh -= from_fresh;
+            let from_mined = (share.landed - from_fresh).min(account.mined);
+            account.mined -= from_mined;
+            let from_held = (share.landed - from_fresh - from_mined).min(share.held);
+            share.held -= from_held;
+            let short = share.landed - from_fresh - from_mined - from_held;
+            account.in_play -= account.in_play.min(share.landed - from_fresh);
+            // What was kept back against an older debt was not earned: the debt stands.
+            account.debt = add(account.debt, add(short, share.withheld));
+            s.supply.owed = add(s.supply.owed, short);
+            sum.taken = add(sum.taken, share.landed - short);
+            sum.owed = add(sum.owed, short);
+            s.collect_debt(id);
+        }
+    }
+    if share.landed > 0 {
+        let account = s.account(id);
+        account.open_shares -= 1;
+        if account.open_shares == 0 {
+            // No hour of this account is open: nothing it holds is provisional.
+            let fresh = core::mem::take(&mut account.fresh);
+            account.in_play = 0;
+            s.credit_mined(id, fresh);
+        }
+    }
+    if share.held > 0 {
+        // What was won with unchecked MINE in this hour: every hour that could have funded it is
+        // final now. A debt is paid from it first; the rest is the account's, as ordinary MINE.
+        let account = s.account(id);
+        let paid = share.held.min(account.debt);
+        account.debt -= paid;
+        account.mine = add(account.mine, share.held - paid);
+        s.supply.owed = sub(s.supply.owed, paid);
+    }
 }
 
 /// Credits the treasury one for one with what was mined: the fixed shares pass to the rule-bound
@@ -148,15 +420,25 @@ pub(crate) fn close(
 fn credit_treasury(s: &mut State, amount: Amount) -> Amount {
     s.supply.treasury_credit = add(s.supply.treasury_credit, amount);
     let shares = s.params.treasury_shares.clone();
+    // The shares for funded seats and for project bots are the bot pool's, until it is inside its
+    // band: while it is at or over its floor the credit stops and is stored with what is held
+    // back (GDD 9.3, 9.9; decision 69; where it is stored is proposed).
+    let pool = if crate::payout::band(s)
+        .is_some_and(|(floor, _)| s.rule_balance(RuleAccount::Bots) >= floor)
+    {
+        RuleAccount::HeldBack
+    } else {
+        RuleAccount::Bots
+    };
     let mut left = amount;
     for (account, bps) in [
         (RuleAccount::Places, shares.places),
         (RuleAccount::Bench, shares.bench),
-        (RuleAccount::FundedSeats, shares.funded_seats),
+        (pool, shares.funded_seats),
         (RuleAccount::Evidence, shares.evidence),
         (RuleAccount::HeldBack, shares.held_back),
         (RuleAccount::Faucet, shares.faucet),
-        (RuleAccount::Bots, shares.bots),
+        (pool, shares.bots),
         (RuleAccount::MarketReserve, shares.market_reserve),
     ] {
         let piece = part(amount, bps);

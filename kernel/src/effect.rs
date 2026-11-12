@@ -88,6 +88,13 @@ pub enum Refusal {
     EvidenceShort,
     /// The beacon is for an epoch already used or not yet begun.
     BadBeacon,
+    /// The minute is not closed, has landed already, belongs to an hour that is final, or its
+    /// accounts are out of order.
+    BadMinute,
+    /// The hour is already final or cannot yet be, or the accounts that passed are out of order.
+    BadCheck,
+    /// A change announced with too little notice, out of range, or with too many already waiting.
+    BadNotice,
 }
 
 /// Why a table's buy-ins went back in full.
@@ -127,6 +134,33 @@ pub enum Effect {
         builders: Amount,
         /// Shares counted.
         shares: u64,
+    },
+    /// A minute's shares landed.
+    MinuteLanded {
+        /// The epoch.
+        epoch: u64,
+        /// The minute.
+        minute: u8,
+        /// One account's share.
+        each: Amount,
+        /// The accounts that shared the minute.
+        shares: u32,
+        /// What landed in accounts as provisional MINE.
+        landed: Amount,
+        /// What waits for the hour's check without having landed, with what was kept back
+        /// against debts.
+        waiting: Amount,
+    },
+    /// An hour's check voided shares.
+    Voided {
+        /// The epoch the shares were of.
+        epoch: u64,
+        /// Accounts whose shares of that epoch were void.
+        accounts: u64,
+        /// Provisional MINE taken back and destroyed.
+        taken: Amount,
+        /// Provisional MINE that could not be taken back, and is now owed.
+        owed: Amount,
     },
     /// The fleet stopped for good.
     FleetStopped,
@@ -224,13 +258,15 @@ pub enum Effect {
         mine_treasury: Amount,
         /// MINE carried to the next day: dust, and what nobody was there to receive.
         mine_carried: Amount,
+        /// MINE the bot pool's band took first (GDD 9.3, 9.6; decision 65).
+        mine_pool: Amount,
         /// The day's Embers: one part in 365 of those not yet paid.
         embers_budget: Amount,
-        /// Embers paid for play.
-        embers_play: Amount,
+        /// Embers paid to kept newcomers.
+        embers_newcomers: Amount,
         /// Embers paid to inviters.
         embers_invites: Amount,
-        /// Embers paid to stakers: what play and invitations left, and the swap fees paid in Embers.
+        /// Embers paid to stakers: what newcomers and inviters left, and the swap fees paid in Embers.
         embers_stakers: Amount,
     },
     /// Validators' places were paid for the day.
@@ -242,6 +278,26 @@ pub enum Effect {
         /// What was stored for unfilled places.
         stored: Amount,
     },
+    /// The bot pool paid what it held above its band's top to players (decision 69).
+    PoolPaid {
+        /// What the pool held above the top.
+        excess: Amount,
+        /// What was paid out of it.
+        paid: Amount,
+        /// The accounts paid.
+        accounts: u32,
+        /// Whether it was paid as a grant of bound MINE.
+        bound: bool,
+    },
+    /// The ladder moved down by a power of ten, and every buy-in held in a lobby went back.
+    LadderMoved {
+        /// How many times it has now moved.
+        moves: u8,
+        /// The lowest buy-in from now on.
+        lowest: Amount,
+    },
+    /// An announced change of a parameter came into force.
+    Changed(crate::input::Change),
     /// The last batch ran and the Ember ceased to exist.
     LastBatch {
         /// Embers held by accounts and sold.

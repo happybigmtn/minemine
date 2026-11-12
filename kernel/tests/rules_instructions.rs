@@ -153,7 +153,7 @@ fn accounts_that_earn_no_embers_have_nothing_to_set() {
 // ---- A mining share ----
 
 #[test]
-fn of_a_mining_share_the_parts_set_are_staked_and_swapped_and_the_rest_is_kept() {
+fn of_a_mining_share_the_part_set_is_staked_and_none_is_swapped_because_it_arrives_bound() {
     let mut c = staking();
     c.run(
         u(1),
@@ -165,10 +165,8 @@ fn of_a_mining_share_the_parts_set_are_staked_and_swapped_and_the_rest_is_kept()
     );
     let epoch = c.s.mining.next_epoch;
     let effects = c.mine(&[(u(1), minutes(0, 4))]);
-    // 1,000 MINE arrive: 500 staked, 250 into the block's batch, 250 kept. The swap pays the fee.
-    let fee = 250 * MINE / 400;
-    let net = 250 * MINE - fee;
-    let bought = ratio(net, X0, Y0 + net);
+    // 1,000 MINE arrive, bound: 500 staked, and the part set to be swapped stays, since mined
+    // MINE cannot be traded before it has been through a public table (GDD 9.1, decision 67).
     assert_eq!(
         effects,
         vec![
@@ -176,9 +174,9 @@ fn of_a_mining_share_the_parts_set_are_staked_and_swapped_and_the_rest_is_kept()
                 account: u(1),
                 arrived: 1_000 * MINE,
                 staked: 500 * MINE,
-                swapped: 250 * MINE,
+                swapped: 0,
                 sent: 0,
-                kept: 250 * MINE,
+                kept: 500 * MINE,
             },
             Effect::Mined {
                 epoch,
@@ -187,22 +185,15 @@ fn of_a_mining_share_the_parts_set_are_staked_and_swapped_and_the_rest_is_kept()
                 builders: 500 * MINE,
                 shares: 4,
             },
-            Effect::BatchCleared {
-                mine_in: net,
-                embers_in: 0,
-                mine_out: 0,
-                embers_out: bought,
-                fee_mine: fee,
-                fee_embers: 0,
-                cleared: 1,
-                unmet: 0,
-            },
         ]
     );
     // What the account already held is not touched: only what arrived is divided.
-    assert_eq!(c.mine_of(u(1)), 1_000 * MINE + 250 * MINE);
+    assert_eq!(c.mine_of(u(1)), 1_000 * MINE);
+    assert_eq!(c.mined_of(u(1)), (500 * MINE, 0));
     assert_eq!(c.staked_of(u(1)), 500 * MINE);
-    assert_eq!(c.embers_of(u(1)), bought);
+    // The stake remembers that it is mined MINE: a stake earns but does not free.
+    assert_eq!(c.s.stakes[&u(1)].bound, 500 * MINE);
+    assert_eq!(c.embers_of(u(1)), 0);
     // It costs no transaction: the nonce is where the one instruction left it.
     assert_eq!(c.nonce_of(u(1)), 1);
 }
@@ -226,14 +217,15 @@ fn the_part_to_be_staked_is_kept_while_staking_is_shut() {
             account: u(1),
             arrived: 1_000 * MINE,
             staked: 0,
-            swapped: 250 * MINE,
+            swapped: 0,
             sent: 0,
-            kept: 750 * MINE,
+            kept: 1_000 * MINE,
         }
     );
-    assert_eq!(c.mine_of(u(1)), 250 * MINE + 750 * MINE);
+    assert_eq!(c.mine_of(u(1)), 250 * MINE);
+    assert_eq!(c.mined_of(u(1)), (1_000 * MINE, 0));
     assert!(c.s.stakes.is_empty());
-    assert!(c.embers_of(u(1)) > 0);
+    assert_eq!(c.embers_of(u(1)), 0);
 }
 
 #[test]
@@ -494,6 +486,7 @@ fn mine_bought_with_embers_is_then_staked_when_the_account_says_so() {
             leave_day: 0,
             months: 0,
             lock_end_day: 0,
+            bound: 0,
         }
     );
 }
@@ -670,6 +663,7 @@ fn a_stake_made_by_instruction_carries_no_term_before_the_window_and_the_instruc
             leave_day: 0,
             months: 0,
             lock_end_day: 0,
+            bound: 250 * MINE,
         }
     );
     c.goto(1_430, 0, vec![]);
@@ -682,6 +676,7 @@ fn a_stake_made_by_instruction_carries_no_term_before_the_window_and_the_instruc
             leave_day: 0,
             months: 12,
             lock_end_day: 0,
+            bound: 500 * MINE,
         }
     );
 }
@@ -727,6 +722,7 @@ fn after_the_crossing_an_instruction_to_stake_carries_its_term_and_without_one_t
             leave_day: 0,
             months: 6,
             lock_end_day: 1_460 + 180,
+            bound: 250 * MINE,
         }
     );
     // No term to carry, and no Ember left to buy: all of it is kept.
@@ -739,7 +735,7 @@ fn after_the_crossing_an_instruction_to_stake_carries_its_term_and_without_one_t
         kept: 250 * MINE,
     }));
     assert!(!c.s.stakes.contains_key(&u(2)));
-    assert_eq!(c.mine_of(u(2)), 1_250 * MINE);
+    assert_eq!(c.credited_of(u(2)), 1_250 * MINE);
     assert_eq!(
         count(&effects, |e| matches!(e, Effect::BatchCleared { .. })),
         0
