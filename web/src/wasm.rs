@@ -127,6 +127,12 @@ impl WebSession {
         js(self.0.use_session_key(secret))
     }
 
+    /// The account's own key signs everything again. False if no session key was in use.
+    #[wasm_bindgen(js_name = useAccountKey)]
+    pub fn use_account_key(&mut self) -> bool {
+        self.0.use_account_key()
+    }
+
     /// The session key that signs play, hex; empty if the account's own key does.
     #[wasm_bindgen(js_name = sessionKey)]
     pub fn session_key(&self) -> String {
@@ -190,6 +196,12 @@ impl WebSession {
     pub fn stats(&self) -> String {
         self.0.stats()
     }
+}
+
+/// The public half of an ed25519 key's 32 bytes, both hex: a session key's name.
+#[wasm_bindgen(js_name = publicKeyOf)]
+pub fn public_key_of(secret: &str) -> Result<String, JsError> {
+    js(Page::public_of(secret))
 }
 
 /// How the pool is split by place at a table of `game` with `seats`, in basis points, as JSON:

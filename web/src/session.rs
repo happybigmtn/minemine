@@ -610,6 +610,15 @@ pub fn check_view(leaf: &Json, view: &Json, seat: Option<usize>) -> Result<(), S
     Ok(())
 }
 
+/// The public half of an ed25519 key's 32 bytes: the address of the account it is, or the name
+/// a session key is authorised by.
+pub fn public_of(secret: &[u8]) -> Option<Key> {
+    let key = (secret.len() == 32)
+        .then(|| dec::<ed25519::PrivateKey>(secret))
+        .flatten()?;
+    Some(key_of(&key.public_key()))
+}
+
 impl Session {
     /// A session for the account whose key is `key`, on the chain `anchor` names.
     pub fn new(anchor: &[u8], key: &[u8]) -> Result<Session, Error> {
@@ -793,6 +802,19 @@ impl Session {
         }
         self.session = Some(public);
         Ok(public)
+    }
+
+    /// The account's own key signs everything again: the session key is put down, as when the
+    /// chain says it has expired or been revoked. False if no session key was in use.
+    pub fn use_account_key(&mut self) -> bool {
+        match self.owner.take() {
+            Some(owner) => {
+                self.key = owner;
+                self.session = None;
+                true
+            }
+            None => false,
+        }
     }
 
     /// The session key that signs play, if one does.

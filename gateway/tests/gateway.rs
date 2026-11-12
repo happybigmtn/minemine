@@ -351,7 +351,23 @@ fn the_chain_describes_itself_and_the_client_checks_the_hashes() {
 
 #[test]
 fn what_an_account_and_a_connection_may_ask_is_a_rule() {
-    let w = world();
+    let mut w = world();
+    // A third account authorises a session key before the gateway reads the state.
+    let c = w.sim.local.player_key(2);
+    let session = ed25519::PrivateKey::from_seed(77_002);
+    let height = w.sim.chain.head.height;
+    let grant = Call::Kernel(TxBody::Authorise {
+        by: mine_kernel::Authority::AccountKey,
+        grant: mine_kernel::KeyGrant {
+            key: mine_kernel::AccountId(key_of(&session.public_key())),
+            scope: mine_kernel::keys::EVERY_SCOPE,
+            limit: MINE,
+            tips: 0,
+            expires: height + 1_000,
+        },
+    });
+    let txs = w.sim.sign(vec![(&c, grant)]);
+    assert!(w.sim.block(200, txs).receipts.iter().all(|r| r.ok));
     let hub = Hub::new(w.sim.chain.clone());
     let limit = w.sim.chain.config.node.submits_per_ten_seconds;
     let a = w.sim.local.player_key(0);
@@ -392,6 +408,29 @@ fn what_an_account_and_a_connection_may_ask_is_a_rule() {
         assert!(hub.accept(tx(&b, n), now).is_ok());
     }
     assert_eq!(hub.accept(tx(&b, 999), now), Err("gateway/quota"));
+    // A session key the account did authorise is counted by itself: when it has used its
+    // allowance up, the account's own key still has all of its own, so the account can
+    // always reach the chain to revoke it.
+    let named = key_of(&c.public_key());
+    let by_session = |n: u64| {
+        Tx::sign_for(
+            &chain_id,
+            named,
+            &session,
+            n,
+            Call::Kernel(TxBody::CancelWaiting),
+        )
+    };
+    for n in 0..limit as u64 {
+        assert!(hub.accept(by_session(n).encode(), now).is_ok());
+    }
+    assert_eq!(
+        hub.accept(by_session(999).encode(), now),
+        Err("gateway/quota")
+    );
+    for n in 0..limit as u64 {
+        assert!(hub.accept(tx(&c, n), now).is_ok());
+    }
     // Bytes that are not a transaction, or not signed for this chain, are refused.
     assert_eq!(
         hub.accept(vec![1, 2, 3], now),
@@ -425,7 +464,7 @@ fn what_an_account_and_a_connection_may_ask_is_a_rule() {
         hub.counters
             .throttled
             .load(std::sync::atomic::Ordering::Relaxed),
-        2
+        4
     );
 }
 

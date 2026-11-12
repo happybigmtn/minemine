@@ -146,6 +146,19 @@ impl Page {
             .map_err(|e| e.text())
     }
 
+    /// The account's own key signs everything again. False if no session key was in use.
+    pub fn use_account_key(&mut self) -> bool {
+        self.0.use_account_key()
+    }
+
+    /// The public half of a key's 32 bytes, both hex.
+    pub fn public_of(secret: &str) -> Result<String, String> {
+        parse_hex(secret)
+            .and_then(|s| crate::session::public_of(&s))
+            .map(|k| hex(&k))
+            .ok_or_else(|| Error::BadKey.text())
+    }
+
     /// The session key that signs play, hex; empty if the account's own key does.
     pub fn session_key(&self) -> String {
         self.0.session_key().map(|k| hex(&k)).unwrap_or_default()

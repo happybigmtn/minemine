@@ -273,7 +273,6 @@ impl Hub {
         // counted against the session key itself and never against the account: a stolen
         // session key cannot use up the quota its account needs to revoke it.
         if tx.session.is_some() && chain.may_sign(&tx).is_err() {
-            self.counters.throttled.fetch_add(1, Ordering::Relaxed);
             return Err("gateway/not-a-session-key");
         }
         let limit = chain.config.node.submits_per_ten_seconds;
