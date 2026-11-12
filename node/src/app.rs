@@ -615,7 +615,18 @@ impl<
             schemes: &self.schemes,
             verified: &self.verified,
         };
-        parent.execute(block, &checks)
+        let began = std::time::Instant::now();
+        let result = parent.execute(block, &checks);
+        let took = began.elapsed();
+        if took > Duration::from_millis(100) {
+            warn!(
+                height = block.height,
+                txs = block.txs.len(),
+                ms = took.as_millis() as u64,
+                "a block was slow to execute"
+            );
+        }
+        result
     }
 
     /// The state after `digest`, executing its ancestors if they are here. None while a block is missing.

@@ -132,8 +132,13 @@ fn write(out: Option<String>, report: Json) {
 
 fn main() {
     let cli = Cli::parse();
+    // MINE_LOG=debug shows why a validator did not propose or vote.
+    let level = match std::env::var("MINE_LOG").as_deref() {
+        Ok("debug") => tracing::Level::DEBUG,
+        _ => tracing::Level::INFO,
+    };
     tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::INFO)
+        .with_max_level(level)
         .with_writer(std::io::stderr)
         .init();
     let local = Local {

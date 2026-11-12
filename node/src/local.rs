@@ -54,7 +54,7 @@ impl Local {
 
     /// Player `index`'s key.
     pub fn player_key(&self, index: usize) -> ed25519::PrivateKey {
-        ed25519::PrivateKey::from_seed(5000 + index as u64)
+        ed25519::PrivateKey::from_seed(1_000_000 + index as u64)
     }
 
     /// Project bot `index`'s key: one of the sixteen the kernel knows.
