@@ -16,7 +16,7 @@ use mine_node::{
 };
 use mine_registry::{registry::Event as RegEvent, Stage};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io::{BufRead, BufReader, Write},
     net::{TcpListener, TcpStream},
     sync::{
@@ -110,12 +110,112 @@ pub struct Hub {
     pub counters: Counters,
     /// The standing and the pool's path (`island`).
     island: crate::island::Island,
+    /// Which accounts each owner is written down for (`OwnerIndex`).
+    owners: Mutex<OwnerIndex>,
 }
+
+/// The gateway's own index from an owner to the accounts whose written owners name it, or
+/// are waiting to: what answers "which accounts is this key or passkey an owner of" with one
+/// map read, however many accounts the chain has. It is no part of consensus and proves
+/// nothing: whoever asks proves each account's owners from the account's ring. It is built once
+/// from the state the gateway starts on and kept up from each block's transactions, because an
+/// account's written owners change only by a transaction of that account. An owner whose
+/// removal has come to hold and is not written down yet may still be listed; the proof says so.
+#[derive(Default)]
+pub struct OwnerIndex {
+    by_owner: BTreeMap<Vec<u8>, BTreeSet<Key>>,
+    of: BTreeMap<Key, Vec<Vec<u8>>>,
+    /// The height of the state it is true of.
+    height: u64,
+}
+
+impl OwnerIndex {
+    fn bytes(owner: &mine_kernel::Owner) -> Vec<u8> {
+        match owner {
+            mine_kernel::Owner::Key(key) => key.to_vec(),
+            mine_kernel::Owner::Passkey(key) => key.to_vec(),
+        }
+    }
+
+    /// The index of a whole state.
+    pub fn of(chain: &Chain) -> OwnerIndex {
+        let mut index = OwnerIndex::default();
+        for account in chain.kernel.keys.keys() {
+            index.note(chain, account.0);
+        }
+        index.height = chain.head.height;
+        index
+    }
+
+    /// Bring one account's entries up to what the state says.
+    fn note(&mut self, chain: &Chain, account: Key) {
+        let now: Vec<Vec<u8>> = chain
+            .kernel
+            .owner_set(&AccountId(account))
+            .map(|set| {
+                let waiting = match set.pending.map(|p| p.change) {
+                    Some(mine_kernel::OwnerChange::Add(owner)) => Some(owner),
+                    _ => None,
+                };
+                set.owners
+                    .iter()
+                    .chain(waiting.iter())
+                    .map(Self::bytes)
+                    .collect()
+            })
+            .unwrap_or_default();
+        for owner in self.of.remove(&account).unwrap_or_default() {
+            if let Some(accounts) = self.by_owner.get_mut(&owner) {
+                accounts.remove(&account);
+                if accounts.is_empty() {
+                    self.by_owner.remove(&owner);
+                }
+            }
+        }
+        for owner in &now {
+            self.by_owner
+                .entry(owner.clone())
+                .or_default()
+                .insert(account);
+        }
+        if !now.is_empty() {
+            self.of.insert(account, now);
+        }
+    }
+
+    /// Take a block: the accounts its transactions acted for are looked at again. A block that
+    /// is not the next one means blocks were missed, and the index is built again.
+    pub fn observe(&mut self, block: &mine_node::types::Block, chain: &Chain) {
+        if block.height != self.height + 1 {
+            *self = OwnerIndex::of(chain);
+            return;
+        }
+        for tx in &block.txs {
+            self.note(chain, tx.signer);
+        }
+        self.height = block.height;
+    }
+
+    /// At most `most` accounts an owner is written down for: one map read.
+    pub fn accounts(&self, owner: &mine_kernel::Owner, most: usize) -> Vec<Key> {
+        self.by_owner
+            .get(&Self::bytes(owner))
+            .map(|accounts| accounts.iter().take(most).copied().collect())
+            .unwrap_or_default()
+    }
+}
+
+/// The most accounts an `owned` request is answered with.
+pub const OWNED_MOST: usize = 8;
 
 impl Sink for Hub {
     fn publish(&self, published: Published) {
         let published = Arc::new(published);
         self.island.observe(&published);
+        self.owners
+            .lock()
+            .unwrap()
+            .observe(&published.block, &published.chain);
         *self.latest.lock().unwrap() = Some(published.clone());
         self.subscribers
             .lock()
@@ -222,6 +322,7 @@ impl Hub {
         Arc::new(Hub {
             subscribers: Mutex::new(Vec::new()),
             latest: Mutex::new(None),
+            owners: Mutex::new(OwnerIndex::of(&genesis)),
             genesis: Arc::new(genesis),
             submit: Mutex::new(None),
             submits: Mutex::new(BTreeMap::new()),
@@ -465,30 +566,21 @@ impl Hub {
                     ("height", num(chain.head.height)),
                 ]))
             }
-            // The accounts an owner is written down for, by this gateway's word: an index of
-            // its own and no part of consensus. It can hide an account and cannot forge one: the
-            // asker proves each answer from the account's ring (`read`). An owner's own
-            // account, the one it names by itself, is not looked for here.
+            // The accounts an owner is written down for, by this gateway's word: one read of an
+            // index of its own (`OwnerIndex`), counted against the connection's reads like any
+            // other and answered with at most `OWNED_MOST`. It can hide an account and cannot
+            // forge one: the asker proves each answer from the account's ring (`read`). An
+            // owner's own account, the one it names by itself, is not looked for here.
             "owned" => {
                 let owner =
                     mine_node::wallet::owner_of(&parse_hex(request.get("owner")?.as_str()?)?)?;
-                let height = chain.head.height + 1;
-                let accounts: Vec<Json> = chain
-                    .kernel
-                    .keys
-                    .iter()
-                    .filter(|(account, _)| {
-                        chain
-                            .kernel
-                            .owner_set(account)
-                            .is_some_and(|set| set.at(height).contains(&owner))
-                    })
-                    .take(8)
-                    .map(|(account, _)| Json::from(hex(&account.0)))
-                    .collect();
+                let accounts = self.owners.lock().unwrap().accounts(&owner, OWNED_MOST);
                 Some(Json::obj([
                     ("t", Json::from("owned")),
-                    ("accounts", Json::Arr(accounts)),
+                    (
+                        "accounts",
+                        Json::Arr(accounts.iter().map(|a| Json::from(hex(a))).collect()),
+                    ),
                     ("height", num(chain.head.height)),
                 ]))
             }

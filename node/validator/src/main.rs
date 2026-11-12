@@ -75,6 +75,15 @@ struct Cli {
     /// of the chain, so every process of a network is given the same.
     #[arg(long)]
     mining: Option<String>,
+    /// The sites whose passkeys this network takes, as `rpId=origin` separated by commas
+    /// (`mine_node::wallet::WalletRules::parse`), if not the settled `prrp.fun=https://prrp.fun`.
+    /// A rule of the chain: every process of a network is given the same.
+    #[arg(long)]
+    passkey: Option<String>,
+    /// The blocks a change of owners waits on this network, if not the settled day. A rule of
+    /// the chain: every process of a network is given the same.
+    #[arg(long)]
+    owner_wait: Option<u64>,
     #[command(subcommand)]
     command: Command,
 }
@@ -239,6 +248,10 @@ fn main() {
         let tuning = mine_node::local::Tuning::parse(text).expect("--mining names figures");
         mine_node::local::tune(tuning);
     }
+    let sites = cli.passkey.as_deref().map(|text| {
+        mine_node::wallet::WalletRules::parse(text).expect("--passkey names rpId=origin pairs")
+    });
+    mine_node::local::set_wallet(sites, cli.owner_wait);
     let local = Local {
         validators: cli.validators,
         players: cli.players,

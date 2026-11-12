@@ -964,3 +964,113 @@ fn an_owners_proof_is_answered_with_its_reason_and_counted_by_the_owner() {
     );
     let _ = Owner::Passkey(passkey.public());
 }
+
+#[test]
+fn which_accounts_an_owner_has_is_one_read_however_many_accounts_there_are() {
+    use mine_gateway::hub::{OwnerIndex, OWNED_MOST};
+    use mine_kernel::{AccountId, Authoriser, KeyRing, Owner, OwnerChange, OwnerSet, Pending};
+    let mut w = world();
+    let shared = Owner::Key([0xaa; 32]);
+    let waiting = Owner::Passkey([0xbb; 33]);
+    let id = |n: u32| {
+        let mut key = [0x77u8; 32];
+        key[..4].copy_from_slice(&n.to_be_bytes());
+        key
+    };
+    // A state with `accounts` rings, each with an owner of its own; twelve of them also have
+    // the shared owner, and one is waiting to have the passkey added.
+    let state = |accounts: u32| {
+        let mut chain = w.sim.chain.clone();
+        for n in 0..accounts {
+            let mut owners = vec![Owner::Key(id(n))];
+            if n % (accounts / 12) == 0 {
+                owners.push(shared);
+            }
+            let pending = (n == 5).then_some(Pending {
+                change: OwnerChange::Add(waiting),
+                lands: 9,
+                by: owners[0],
+            });
+            chain.kernel.keys.insert(
+                AccountId(id(n)),
+                KeyRing {
+                    authoriser: Authoriser::Owners(OwnerSet {
+                        owners,
+                        pending,
+                        spare_epoch: 0,
+                        spare: 0,
+                    }),
+                    floor: 0,
+                    keys: Vec::new(),
+                },
+            );
+        }
+        chain
+    };
+    let cost = |accounts: u32| {
+        let index = OwnerIndex::of(&state(accounts));
+        // The answer is bounded, and names accounts that do have the owner.
+        let found = index.accounts(&shared, OWNED_MOST);
+        assert_eq!(found.len(), OWNED_MOST);
+        assert_eq!(index.accounts(&waiting, OWNED_MOST), vec![id(5)]);
+        assert_eq!(index.accounts(&Owner::Key(id(7)), OWNED_MOST), vec![id(7)]);
+        assert!(index.accounts(&Owner::Key([1; 32]), OWNED_MOST).is_empty());
+        let began = Instant::now();
+        for n in 0..20_000u32 {
+            let owner = Owner::Key(id(n % accounts));
+            assert_eq!(index.accounts(&owner, OWNED_MOST).len(), 1);
+        }
+        began.elapsed()
+    };
+    // A scan would cost fifty times more on the larger state. A map read costs about the same:
+    // within a few times, to allow for a machine that is busy.
+    let (small, large) = (cost(2_000), cost(100_000));
+    assert!(
+        large < small * 8 + Duration::from_millis(50),
+        "20,000 reads took {small:?} on 2,000 accounts and {large:?} on 100,000"
+    );
+    // The hub answers from the index, and keeps it up with each block.
+    let hub = Hub::new(w.sim.chain.clone());
+    let player = w.sim.local.player_key(0);
+    let account = key_of(&player.public_key());
+    let add = Call::Kernel(TxBody::AddOwner { owner: shared });
+    let txs = w.sim.sign(vec![(&player, add)]);
+    let outcome = w.sim.block(200, txs);
+    assert!(outcome.receipts.iter().all(|r| r.ok));
+    let now = Instant::now();
+    let mut reads = Allowance::new(now);
+    let ask = Json::parse(&format!(
+        r#"{{"t":"owned","owner":"{}"}}"#,
+        hex(&[0xaa; 32])
+    ))
+    .unwrap();
+    let before = hub.answer(&ask, &subscription(), &mut reads, now).unwrap();
+    assert_eq!(
+        before
+            .get("accounts")
+            .and_then(Json::as_arr)
+            .map(<[Json]>::len),
+        Some(0)
+    );
+    let block = w.sim.last.clone().unwrap();
+    hub.publish(Published {
+        block: Arc::new(block.clone()),
+        digest: block.digest(),
+        certificate: None,
+        chain: Arc::new(w.sim.chain.clone()),
+        outcome: Arc::new(outcome),
+    });
+    let after = hub.answer(&ask, &subscription(), &mut reads, now).unwrap();
+    assert_eq!(
+        after.get("accounts").and_then(Json::as_arr),
+        Some(&[Json::from(hex(&account))][..])
+    );
+    // It is a read like any other: past the connection's allowance it is refused.
+    let limit = w.sim.chain.config.node.reads_per_ten_seconds;
+    let mut refused = false;
+    for _ in 0..=limit {
+        let reply = hub.answer(&ask, &subscription(), &mut reads, now).unwrap();
+        refused |= reply.get("code").and_then(Json::as_str) == Some("gateway/quota");
+    }
+    assert!(refused);
+}
