@@ -601,6 +601,20 @@ function botVectors() {
 }
 
 mkdirSync(OUT, { recursive: true });
+/**
+ * Each game's split of the pool by place at every seat count it allows, as the TypeScript module
+ * declares it (`paid`, through `payoutFor`). The table layer pays by these (`tests/paid.rs`).
+ */
+function paidVectors(): Record<string, Record<string, number[]>> {
+  const out: Record<string, Record<string, number[]>> = {};
+  for (const game of [roulette, highlow, craps, dragonTiger, dreamCatcher] as AnyGame[]) {
+    const bySeats: Record<string, number[]> = {};
+    for (let seats = game.seats.min; seats <= game.seats.max; seats++) bySeats[String(seats)] = payoutFor(game, seats);
+    out[game.id] = bySeats;
+  }
+  return out;
+}
+writeFileSync(new URL('paid.json', OUT), `${JSON.stringify(paidVectors(), null, 1)}\n`);
 /** `FROM=<index>` writes only the heats from that index on, to iterate on one game's port; the full run writes everything. */
 const FROM = Number(process.env.FROM ?? 0);
 const lines: string[] = [];

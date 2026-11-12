@@ -24,7 +24,7 @@
 //! Nothing here reads a clock or draws a random number. The key's 32 bytes come from the device.
 use commonware_cryptography::{ed25519, Signer as _};
 use mine_core::Action;
-use mine_core::{default_payout, hex, keccak256, parse_hex, payouts, rank, Hash, Json};
+use mine_core::{hex, keccak256, parse_hex, payouts, rank, Hash, Json};
 use mine_gateway::{
     agent::{proven_leaf, receipt},
     light::{Anchor, Light, LightError, Seen},
@@ -1472,7 +1472,8 @@ fn settlement(leaf: &Json, rake: Option<Rake>) -> Option<(Vec<i64>, Vec<i64>, Ve
     if penalties.len() != n || base.len() != n || missed.len() != n {
         return None;
     }
-    let worst = mine_table::games::game(GameId(int(summary, "game") as u32))?.worst_round;
+    let play = mine_table::games::game(GameId(int(summary, "game") as u32))?;
+    let worst = play.worst_round;
     for seat in 0..n {
         let gain = scores[seat] - base[seat];
         if missed[seat] && gain > worst {
@@ -1483,6 +1484,6 @@ fn settlement(leaf: &Json, rake: Option<Rake>) -> Option<(Vec<i64>, Vec<i64>, Ve
     let pool: u128 = text(summary, "pool").parse().ok()?;
     let taken = rake_of(pool, rake.burn, rake.places, rake.stakers);
     let net = pool - (taken.burned + taken.places + taken.stakers);
-    let split = payouts(&rank(&adjusted).places, &default_payout(n), net);
+    let split = payouts(&rank(&adjusted).places, &(play.payout)(n).ok()?, net);
     Some((scores, penalties, split))
 }

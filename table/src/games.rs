@@ -7,7 +7,7 @@
 //! what the validators run.
 use mine_core::heat::over_phase;
 use mine_core::{
-    default_payout, keccak256, paid_places, rank, Action, GameModule, Hash, Heat, HeatConfig,
+    keccak256, paid_places, payout_for, rank, Action, GameModule, Hash, Heat, HeatConfig,
     HeatEvent, HeatStatus, Json, Refusal as GameRefusal, Rng, Seat, SeatInit, SeedSource,
 };
 use mine_craps::Craps;
@@ -70,6 +70,9 @@ pub trait Play: Send + Sync {
     fn digest(&self) -> Json;
     /// The log of the heat so far, from which anyone replays it.
     fn log(&self) -> Option<String>;
+    /// How the pool is split by place, in basis points: the game's own split for the seats
+    /// the heat was made with ([`Game::payout`]).
+    fn payout_bps(&self) -> Vec<u32>;
 }
 
 /// What the table layer needs of a game crate beyond `GameModule`: the state read back from the
@@ -359,6 +362,10 @@ where
     fn log(&self) -> Option<String> {
         Heat::log(self).map(|l| mine_core::encode_log(&l))
     }
+
+    fn payout_bps(&self) -> Vec<u32> {
+        self.config().payout_bps.clone()
+    }
 }
 
 /// Check what a gateway says one seat (or a spectator) sees against the heat a proven leaf
@@ -440,7 +447,8 @@ where
             return Err(format!("seat {i} is not shown as proven"));
         }
     }
-    if field("paid")?.as_int() != Some(paid_places(&default_payout(scores.len())) as i64) {
+    let split = payout_for(&game, scores.len())?;
+    if field("paid")?.as_int() != Some(paid_places(&split) as i64) {
         return Err("the view pays another number of places".into());
     }
     Ok(())
@@ -493,6 +501,8 @@ pub struct Game {
     pub sealed_now: fn(&Json) -> bool,
     /// A seat's own view of a sealed phase: [`preview`] for this game.
     pub preview: Preview,
+    /// How a table of this many seats splits the pool by place: [`payout`] for this game.
+    pub payout: Payout,
     make: Make,
 }
 
@@ -502,9 +512,34 @@ pub type CheckView = fn(&Json, &Json, Option<Seat>) -> Result<(), String>;
 /// A game's [`preview`].
 pub type Preview = fn(&Json, Seat, &[Action], &[Seat]) -> Option<(Json, Json)>;
 
+/// A game's [`payout`].
+pub type Payout = fn(usize) -> Result<Vec<u32>, String>;
+
+/// How a table of `seats` of this game splits the pool by place, in basis points: the game's own
+/// count of paid places (`GameModule::paid`, the TypeScript module's `paid`) split as the
+/// framework splits that many (`mine_core::place_split`), or the framework's default where the
+/// game declares none. Refused for a seat count the game does not allow.
+pub fn payout<G: Port>(seats: usize) -> Result<Vec<u32>, String>
+where
+    G::State: Clone + Send + Sync,
+{
+    let game = G::default();
+    let range = game.seats();
+    if seats < range.min || seats > range.max {
+        return Err(format!(
+            "{} seats {} to {}",
+            game.id(),
+            range.min,
+            range.max
+        ));
+    }
+    payout_for(&game, seats)
+}
+
 impl Game {
-    /// A heat of this game for a table. The config's split of the pool is the default for the
-    /// number of seats: the best three share it (GDD section 1).
+    /// A heat of this game for a table. The config's split of the pool is the game's own for the
+    /// number of seats ([`payout`]): Craps and Dream Catcher pay two places, Dragon Tiger by seat
+    /// count, Roulette and High or Low the framework's default (three at eight seats).
     pub fn heat(
         &self,
         table: u64,
@@ -517,7 +552,7 @@ impl Game {
             game: self.name.to_string(),
             seats,
             buy_in: buy_in.to_string(),
-            payout_bps: default_payout(seats),
+            payout_bps: (self.payout)(seats)?,
             scheme: None,
             heats: None,
             tally: None,
@@ -626,6 +661,7 @@ static CATALOGUE: &[Game] = &[
         sealed_phases: false,
         sealed_now: sealed_now::<Roulette>,
         preview: preview::<Roulette>,
+        payout: payout::<Roulette>,
         make: make::<Roulette>,
     },
     Game {
@@ -643,6 +679,7 @@ static CATALOGUE: &[Game] = &[
         sealed_phases: true,
         sealed_now: sealed_now::<HighLow>,
         preview: preview::<HighLow>,
+        payout: payout::<HighLow>,
         make: make::<HighLow>,
     },
     Game {
@@ -660,6 +697,7 @@ static CATALOGUE: &[Game] = &[
         sealed_phases: false,
         sealed_now: sealed_now::<Craps>,
         preview: preview::<Craps>,
+        payout: payout::<Craps>,
         make: make::<Craps>,
     },
     Game {
@@ -677,6 +715,7 @@ static CATALOGUE: &[Game] = &[
         sealed_phases: true,
         sealed_now: sealed_now::<DragonTiger>,
         preview: preview::<DragonTiger>,
+        payout: payout::<DragonTiger>,
         make: make::<DragonTiger>,
     },
     Game {
@@ -694,6 +733,7 @@ static CATALOGUE: &[Game] = &[
         sealed_phases: true,
         sealed_now: sealed_now::<DreamCatcher>,
         preview: preview::<DreamCatcher>,
+        payout: payout::<DreamCatcher>,
         make: make::<DreamCatcher>,
     },
     #[cfg(feature = "testgames")]
@@ -712,6 +752,7 @@ static CATALOGUE: &[Game] = &[
         sealed_phases: false,
         sealed_now: sealed_now::<testgame::Breaks>,
         preview: preview::<testgame::Breaks>,
+        payout: payout::<testgame::Breaks>,
         make: make::<testgame::Breaks>,
     },
 ];

@@ -1,0 +1,91 @@
+//! The table layer pays each game by the game's own paid places and split, as its TypeScript
+//! module declares them (`paid`, through `payoutFor`), at every seat count the game allows.
+//! `vectors/paid.json` is written by the TypeScript; the catalogue's split and a heat the table
+//! layer makes must equal it.
+use mine_conformance::{field, int, list, read_json};
+use mine_core::{paid_places, Json};
+use mine_table::games::{self, Timing};
+
+const TIMING: Timing = Timing {
+    act_ms: 9_000,
+    show_ms: 3_000,
+    pay_ms: 1_250,
+};
+
+/// Check one game's split at every seat count against the TypeScript's, and return the number of
+/// places it pays at each seat count from its fewest to its most.
+fn check(name: &str) -> Vec<usize> {
+    let vectors = read_json("paid.json");
+    let by_seats = field(&vectors, name)
+        .as_obj()
+        .unwrap_or_else(|| panic!("{name}: not an object"));
+    let game = games::catalogue()
+        .iter()
+        .find(|g| g.name == name)
+        .unwrap_or_else(|| panic!("{name} is not in the catalogue"));
+    let (min, max) = game.seats;
+    let mut want_seats: Vec<usize> = by_seats.keys().map(|k| k.parse().unwrap()).collect();
+    want_seats.sort_unstable();
+    assert_eq!(
+        want_seats,
+        (min..=max).collect::<Vec<_>>(),
+        "{name}: the catalogue seats another range than the TypeScript"
+    );
+    let mut places = Vec::new();
+    for seats in min..=max {
+        let want: Vec<u32> = list(&by_seats[&seats.to_string()])
+            .iter()
+            .map(|b| int(b) as u32)
+            .collect();
+        let split = (game.payout)(seats).expect("a split");
+        assert_eq!(split, want, "{name} at {seats} seats");
+        let heat = game.heat(1, seats, 1_000, TIMING, [7; 32]).expect("a heat");
+        assert_eq!(heat.payout_bps(), want, "{name}'s heat at {seats} seats");
+        places.push(paid_places(&want));
+    }
+    assert!((game.payout)(max + 1).is_err() && (game.payout)(min - 1).is_err());
+    places
+}
+
+#[test]
+fn roulette_pays_the_frameworks_default_three_at_eight() {
+    assert_eq!(check("roulette"), [1, 1, 2, 2, 3, 3, 3]);
+}
+
+#[test]
+fn high_or_low_pays_the_frameworks_default_as_its_module_declares_none() {
+    assert_eq!(check("highlow"), [1, 1, 2, 2, 3, 3, 3]);
+}
+
+#[test]
+fn craps_pays_two_at_every_seat_count() {
+    assert_eq!(check("craps"), [2; 7]);
+}
+
+#[test]
+fn dragon_tiger_pays_by_seat_count() {
+    assert_eq!(check("dragon-tiger"), [1, 1, 2, 2, 3, 3, 3]);
+}
+
+#[test]
+fn dream_catcher_pays_two_at_every_seat_count() {
+    assert_eq!(check("dream-catcher"), [2; 7]);
+}
+
+#[test]
+fn every_game_in_the_catalogue_is_in_the_vectors() {
+    let vectors = read_json("paid.json");
+    let named: Vec<&str> = games::catalogue()
+        .iter()
+        .map(|g| g.name)
+        .filter(|n| *n != "breaks")
+        .collect();
+    let Json::Obj(fields) = &vectors else {
+        panic!("paid.json is not an object")
+    };
+    let mut have: Vec<&str> = fields.keys().map(String::as_str).collect();
+    let mut want = named.clone();
+    have.sort_unstable();
+    want.sort_unstable();
+    assert_eq!(have, want);
+}

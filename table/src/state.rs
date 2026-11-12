@@ -1112,7 +1112,7 @@ impl Tables {
         let clock = self.clock;
         let table = self.tables.get_mut(&id).expect("the table exists");
         let worst = game(table.game).map_or(0, |g| g.worst_round);
-        let payout = mine_core::default_payout(table.seats.len());
+        let payout = table.heat.payout_bps();
         let mut closed = None;
         for event in events {
             out.push(Event::Heat {
