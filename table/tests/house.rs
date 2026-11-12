@@ -201,6 +201,23 @@ fn house_chips(events: &[Event], house: &[bool]) -> Vec<(usize, String)> {
         .collect()
 }
 
+/// The seats a split pays, and the seats of the best `places` places as the adjusted scores rank
+/// them: the two must be the same, so the table paid the game's own number of places.
+fn assert_pays_places(scores: &[i64], penalties: &[i64], split: &[u128], places: usize) {
+    let adjusted: Vec<i64> = scores.iter().zip(penalties).map(|(s, p)| s - p).collect();
+    let mut want = Vec::new();
+    let mut place = 0;
+    for group in mine_core::rank(&adjusted).places {
+        if place < places {
+            want.extend(group.iter().copied());
+        }
+        place += group.len();
+    }
+    want.sort_unstable();
+    let paid: Vec<usize> = (0..split.len()).filter(|&s| split[s] > 0).collect();
+    assert_eq!(paid, want, "{adjusted:?} {split:?}");
+}
+
 #[test]
 fn a_lowest_tier_craps_table_keeps_three_house_seats() {
     let mut sim = with_house(8);
@@ -243,7 +260,9 @@ fn a_lone_newcomers_craps_table_is_seated_at_once_and_plays_to_settlement_with_h
         |_, seat| (!house[seat]).then_some(("n7", 1)),
         |_, seat| !house[seat],
     );
-    let (scores, _, split) = settled(&all, table).expect("the heat settled");
+    let (scores, penalties, split) = settled(&all, table).expect("the heat settled");
+    // Craps pays two places (its module's `paid`), not the three a table of eight would by default.
+    assert_pays_places(&scores, &penalties, &split, 2);
     // Every house seat put its one chip down at every one of the eight rolls, at the close.
     let chips = house_chips(&all, &house);
     assert_eq!(chips.len(), 7 * 8, "{chips:?}");
@@ -313,7 +332,9 @@ fn a_lone_newcomers_dream_catcher_table_is_seated_at_once_and_plays_to_settlemen
         .collect();
     // The newcomer picks nothing (its picks would be sealed) and stays on the lowest number.
     let all = sim.play_out(table, |_, _| None, |_, seat| !house[seat]);
-    let (_, _, split) = settled(&all, table).expect("the heat settled");
+    let (scores, penalties, split) = settled(&all, table).expect("the heat settled");
+    // Dream Catcher pays two places (its module's `paid`).
+    assert_pays_places(&scores, &penalties, &split, 2);
     // Every house seat picked at every one of the eight spins, when the picks were opened.
     let picks = house_chips(&all, &house);
     assert_eq!(picks.len(), 7 * 8, "{picks:?}");

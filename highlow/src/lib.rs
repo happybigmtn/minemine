@@ -215,7 +215,79 @@ fn spec(kind: &str, label: &str, keys: &str, group: &str) -> ActionSpec {
     }
 }
 
-/// The house's play: the app's `contrarian` preset (`games/highlow/game.ts`, `below` 0.9). When
+/// The parts of one a house seat's chance of the likely side is counted in.
+pub const MIX_PARTS: i128 = 1024;
+
+/// The one-round equilibrium of the split: the chance, in [`MIX_PARTS`], that a seat calls the
+/// likely side when every seat of `seats` does so with that chance and none gains by changing it.
+/// `likely` and `other` are each side's ranks out of the twelve the next card can be.
+///
+/// With the others on the likely side each with chance q, a seat there expects the pot over one
+/// more than a binomial count, (1 - (1 - q)^n) / (n q), and on the other side (1 - q^n) / (n (1 -
+/// q)). The edge `likely (1 - (1 - q)^n) / q - other (1 - q^n) / (1 - q)` falls as q rises; the
+/// chance is where it crosses zero, found by halving in whole numbers: with q = x / P the edge
+/// times x (P - x) P^(n - 1) is `likely (P^n - (P - x)^n) (P - x) - other (P^n - x^n) x`, exact in
+/// i128 at every seat count. Dragon Tiger's house (`mine_dragon_tiger::equilibrium`) is the same
+/// rule with each side's pot multiplied.
+pub fn equilibrium(likely: i64, other: i64, seats: usize) -> i128 {
+    let n = seats.clamp(1, 8) as u32;
+    let (wl, wo) = (i128::from(likely), i128::from(other));
+    // At the ends the edge is wl n - wo (nobody else on the likely side) and wl - wo n (everyone).
+    if wl - wo * i128::from(n) >= 0 {
+        return MIX_PARTS;
+    }
+    if wl * i128::from(n) - wo <= 0 {
+        return 0;
+    }
+    let p = MIX_PARTS;
+    let edge =
+        |x: i128| wl * (p.pow(n) - (p - x).pow(n)) * (p - x) - wo * (p.pow(n) - x.pow(n)) * x;
+    let (mut lo, mut hi) = (0, p);
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2;
+        if edge(mid) > 0 {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    hi
+}
+
+/// The house's play since `lane/fair`: the one-round equilibrium mix ([`equilibrium`]), drawn by
+/// each house seat on its own from the chain's seed when the calls open, and a double in the last
+/// round, as before. A seat that knows it knows the chance and not the draw, and at that chance
+/// either call is worth the same to it: there is nothing to read. `contrarian`, its play until
+/// then, was a fixed mix far from it (three in ten on the likely side where the equilibrium is
+/// about three in four), and a seat that knew it called the likely side and was paid for it
+/// (`docs/build/GAMES.md`, section 7). It is the chain's own strategy, pinned by this crate's
+/// tests, not by the TypeScript. Integer only: the draw is `rng.int(MIX_PARTS) < chance`.
+pub fn house(s: &HighLowState, seat: Seat, rng: &mut Rng) -> Vec<Action> {
+    if s.over || s.stage != Stage::Pick || s.picks.get(seat).copied().flatten().is_some() {
+        return Vec::new();
+    }
+    let high = high_odds(s.card);
+    let low = RANKS - 1 - high;
+    let (likely, other, odds) = if high * 2 >= RANKS - 1 {
+        (Side::High, Side::Low, (high, low))
+    } else {
+        (Side::Low, Side::High, (low, high))
+    };
+    let x = equilibrium(odds.0, odds.1, s.seats);
+    let side = if (rng.int(MIX_PARTS as u64) as i128) < x {
+        likely
+    } else {
+        other
+    };
+    let mut actions = vec![Action::new(side.as_str())];
+    if s.doubles_left.get(seat).copied().unwrap_or(0) > 0 && multiplier(s) > 1 {
+        actions.push(Action::new("double"));
+    }
+    actions
+}
+
+/// The app's `contrarian` preset (`games/highlow/game.ts`, `below` 0.9), the house's play until
+/// `lane/fair`, kept as a person's strategy for the measurement (`chain/fair`). When
 /// the likely side's chance is under nine in ten it calls the other side seven times in ten;
 /// otherwise the likely side; and it doubles in the last round. A call that is a function of the
 /// card alone (the `odds` preset) is read by every seat before it seals its own, whatever the
@@ -224,7 +296,7 @@ fn spec(kind: &str, label: &str, keys: &str, group: &str) -> ActionSpec {
 /// likely side it is also the better call: at 9 in 12 with seven others on the likely side, the
 /// likely side is worth 0.75 x 120 / 8 = 11 points, the other side alone 0.25 x 120 = 30.
 /// Integer only: the roll is `rng.int(10) < 7` where the app draws a fraction under 0.7.
-pub fn house(s: &HighLowState, seat: Seat, rng: &mut Rng) -> Vec<Action> {
+pub fn contrarian(s: &HighLowState, seat: Seat, rng: &mut Rng) -> Vec<Action> {
     if s.over || s.stage != Stage::Pick || s.picks.get(seat).copied().flatten().is_some() {
         return Vec::new();
     }

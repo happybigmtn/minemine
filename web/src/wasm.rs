@@ -139,8 +139,9 @@ impl WebSession {
     }
 }
 
-/// How the pool is split by place at a table of `seats`, in basis points, as JSON.
+/// How the pool is split by place at a table of `game` with `seats`, in basis points, as JSON:
+/// the game's own split.
 #[wasm_bindgen(js_name = payoutBps)]
-pub fn payout_bps(seats: u32) -> String {
-    Page::payout_bps(seats as usize)
+pub fn payout_bps(game: u32, seats: u32) -> String {
+    Page::payout_bps(game, seats as usize)
 }

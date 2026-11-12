@@ -147,9 +147,14 @@ impl Page {
         ))
     }
 
-    /// How the pool is split by place at a table of `seats`, in basis points, as JSON.
-    pub fn payout_bps(seats: usize) -> String {
-        Json::arr(mine_core::default_payout(seats)).canonical()
+    /// How the pool is split by place at a table of `game` (its number in the catalogue) with
+    /// `seats`, in basis points, as JSON: the game's own split. Empty for a game this binary does
+    /// not have or a seat count it does not allow.
+    pub fn payout_bps(game: u32, seats: usize) -> String {
+        let split = mine_table::games::game(mine_kernel::GameId(game))
+            .and_then(|g| (g.payout)(seats).ok())
+            .unwrap_or_default();
+        Json::arr(split).canonical()
     }
 
     /// A signed action at the followed table.
