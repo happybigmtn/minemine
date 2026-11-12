@@ -1,8 +1,10 @@
 [workspace]
 resolver = "2"
-exclude = ["kernel", "proofs"]
+exclude = ["kernel", "proofs", "entropy", "mining", "bench"]
 members = ["core", "roulette", "highlow", "bots", "conformance", "registry", "table", "node", "gateway", "node/validator", "web"]
 # The kernel keeps its own workspace (chain/kernel/LANE-REPORT.md); the node lane depends on it by path.
+# So do the delay function and mining (chain/entropy is their workspace's root); the node depends on
+# the mining crate by path for the feed from its results to the kernel's inputs (node/src/mining.rs).
 
 [workspace.package]
 version = "0.1.0"
@@ -43,3 +45,7 @@ opt-level = 1
 [profile.test]
 debug = 0
 opt-level = 1
+
+# The delay function is big-integer arithmetic: unoptimized, a test's few pieces of work take minutes.
+[profile.dev.package.draupnir-entropy]
+opt-level = 3

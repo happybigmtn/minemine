@@ -1204,16 +1204,18 @@ impl<
     /// its next nonce, then the uncounted, each lane up to its space.
     fn pick(&self, parent: &Chain) -> Vec<Tx> {
         let params = parent.params();
-        let (mut general, mut play, mut chain) = (
+        let (mut general, mut play, mut chain, mut mining) = (
             params.general_lane as usize,
             params.play_lane as usize,
             CHAIN_LANE,
+            params.mining_lane as usize,
         );
         let mut room = |tx: &Tx| {
             let left = match tx.call.lane() {
                 Lane::General => &mut general,
                 Lane::Play => &mut play,
                 Lane::Chain => &mut chain,
+                Lane::Mining => &mut mining,
             };
             if *left == 0 {
                 return false;

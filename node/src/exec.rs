@@ -22,7 +22,10 @@ use crate::{
     dkg, kcodec,
     kstate::KernelBytes,
     tree::{Proof, Tree},
-    types::{seed_id, Block, Call, Digest, Key, Lane, Seed, Tx, CHAIN_LANE, MAX_BLOCK_BYTES},
+    types::{
+        seed_id, Block, Call, Digest, Key, Lane, Seed, Tx, CHAIN_LANE, MAX_BLOCK_BYTES,
+        MAX_MINUTE_ACCOUNTS,
+    },
 };
 use commonware_codec::Encode;
 use commonware_cryptography::bls12381::primitives::{sharing::Sharing, variant::MinSig};
@@ -32,7 +35,7 @@ use mine_kernel::{
     Lobby, Params, PlaceHolder, State as Kernel, TableId, TxBody,
 };
 use mine_registry::{
-    registry::{Ctx as RegCtx, Event as RegEvent, Input, Kind, Outcome as CeremonyOutcome},
+    registry::{Ctx as RegCtx, Event as RegEvent, Input, Kind, Outcome as CeremonyOutcome, Stage},
     Handoff, Holder, OperatorInfo, Registry,
 };
 use mine_table::{
@@ -1106,6 +1109,7 @@ impl Chain {
         if lanes(Lane::General) > params.general_lane as usize
             || lanes(Lane::Play) > params.play_lane as usize
             || lanes(Lane::Chain) > CHAIN_LANE
+            || lanes(Lane::Mining) > params.mining_lane as usize
             || block.encode().len() > MAX_BLOCK_BYTES
         {
             return Err("a lane of the block is over its space".into());
@@ -1287,6 +1291,48 @@ impl Chain {
                                 Ok(None)
                             }
                             Err(r) => Err(format!("registry/{r:?}")),
+                        }
+                    }
+                    // What the mining layer decided, and a notice of a parameter: each is
+                    // taken from an operator that holds a place and handed to the kernel, which
+                    // holds it to its own rules (a minute once, an hour's check in order and
+                    // not early, a notice far enough ahead). A second copy is refused there.
+                    Call::Minute(_) | Call::Check(_) | Call::Notice { .. }
+                        if next.place_of(&tx.signer).is_none() =>
+                    {
+                        Err("node/not-seated".into())
+                    }
+                    Call::Minute(shares) => {
+                        if shares.accounts.len() > MAX_MINUTE_ACCOUNTS {
+                            Err("node/minute-too-long".into())
+                        } else {
+                            items.push(Item::Minute(shares.clone()));
+                            Ok(Some(items.len() - 1))
+                        }
+                    }
+                    Call::Check(check) => {
+                        items.push(Item::Check(check.clone()));
+                        Ok(Some(items.len() - 1))
+                    }
+                    Call::Notice { change, epoch } => {
+                        let stage = next.registry.stage;
+                        let waits = next
+                            .kernel
+                            .notices
+                            .iter()
+                            .any(|n| n.change == *change && n.epoch == *epoch);
+                        if !matches!(stage, Stage::Home | Stage::Spread) {
+                            // From the shared key on, the project cannot decide alone, and a
+                            // notice needs the places' vote, which is not built.
+                            Err("node/notice-needs-a-vote".into())
+                        } else if waits {
+                            Err("node/notice-already-waiting".into())
+                        } else {
+                            items.push(Item::Chain(ChainInput::Notice {
+                                change: *change,
+                                epoch: *epoch,
+                            }));
+                            Ok(Some(items.len() - 1))
                         }
                     }
                     Call::DealerLog { round, log } => next

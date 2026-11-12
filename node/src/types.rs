@@ -15,7 +15,7 @@ use commonware_cryptography::{
     Verifier as _,
 };
 use mine_core::Hash;
-use mine_kernel::{GameId, Lobby, TxBody};
+use mine_kernel::{AccountId, Change, GameId, HourCheck, Lobby, MinuteShares, TxBody};
 use mine_registry::{Motion, OperatorInfo};
 use mine_table::{Commit, PlayCall, SeedId};
 
@@ -120,7 +120,26 @@ pub enum Call {
     },
     /// The handoff into the latest term, with its signatures gathered (GDD 10.4).
     Handoff(Vec<u8>),
+    /// A minute of mining closed: the accounts that did its piece of work (GDD 9.1; decision
+    /// 68). The kernel divides the minute's pool among them and their shares land, provisional
+    /// until the hour's check. Sent by a seated operator from what the mining layer decided.
+    Minute(MinuteShares),
+    /// An hour's check: the accounts whose check was accepted. The kernel makes the hour final:
+    /// what passed is mined by work and what did not is void. Sent as a minute is.
+    Check(HourCheck),
+    /// A change of one of the parameters a notice can change, announced for an epoch (GDD 10.6).
+    /// Sent by a seated operator; the kernel holds it to the notice the parameter needs.
+    Notice {
+        /// What changes.
+        change: Change,
+        /// The epoch from which it holds.
+        epoch: u64,
+    },
 }
+
+/// The most accounts one minute's item may name. A minute with more is sent in none: the lane
+/// then needs the lot for turns the mining layer describes (`docs/build/MINING.md`, 8.6).
+pub const MAX_MINUTE_ACCOUNTS: usize = 20_000;
 
 /// The lane of block space a call belongs to (GDD 10.2; `docs/build/KERNEL.md`, section 6).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -129,8 +148,10 @@ pub enum Lane {
     General,
     /// Buy-ins, leavings and play.
     Play,
-    /// The chain's own business: the registry, the ceremony, delay results.
+    /// The chain's own business: the registry, the ceremony, delay results, notices.
     Chain,
+    /// What the mining layer decided: a minute's shares, an hour's check.
+    Mining,
 }
 
 impl Call {
@@ -140,6 +161,7 @@ impl Call {
             Call::Kernel(TxBody::Enter { .. } | TxBody::Leave { .. }) => Lane::Play,
             Call::Kernel(_) => Lane::General,
             Call::Enter { .. } | Call::Play(_) => Lane::Play,
+            Call::Minute(_) | Call::Check(_) => Lane::Mining,
             _ => Lane::Chain,
         }
     }
@@ -149,7 +171,13 @@ impl Call {
     pub fn counted(&self) -> bool {
         !matches!(
             self,
-            Call::Play(_) | Call::Delay { .. } | Call::DealerLog { .. } | Call::Handoff(_)
+            Call::Play(_)
+                | Call::Delay { .. }
+                | Call::DealerLog { .. }
+                | Call::Handoff(_)
+                | Call::Minute(_)
+                | Call::Check(_)
+                | Call::Notice { .. }
         )
     }
 
@@ -238,6 +266,32 @@ impl Call {
                 w.u8(10);
                 w.bytes(bytes);
             }
+            Call::Minute(MinuteShares {
+                epoch,
+                minute,
+                accounts,
+            }) => {
+                w.u8(12);
+                w.u64(*epoch);
+                w.u8(*minute);
+                w.count(accounts.len());
+                for account in accounts {
+                    w.fixed(&account.0);
+                }
+            }
+            Call::Check(HourCheck { epoch, passed }) => {
+                w.u8(13);
+                w.u64(*epoch);
+                w.count(passed.len());
+                for account in passed {
+                    w.fixed(&account.0);
+                }
+            }
+            Call::Notice { change, epoch } => {
+                w.u8(14);
+                kcodec::write_change(w, change);
+                w.u64(*epoch);
+            }
         }
     }
 
@@ -295,6 +349,30 @@ impl Call {
                 log: r.bytes()?.to_vec(),
             },
             10 => Call::Handoff(r.bytes()?.to_vec()),
+            12 => {
+                let (epoch, minute) = (r.u64()?, r.u8()?);
+                let mut accounts = Vec::new();
+                for _ in 0..r.count_of(32)? {
+                    accounts.push(AccountId(r.arr()?));
+                }
+                Call::Minute(MinuteShares {
+                    epoch,
+                    minute,
+                    accounts,
+                })
+            }
+            13 => {
+                let epoch = r.u64()?;
+                let mut passed = Vec::new();
+                for _ in 0..r.count_of(32)? {
+                    passed.push(AccountId(r.arr()?));
+                }
+                Call::Check(HourCheck { epoch, passed })
+            }
+            14 => Call::Notice {
+                change: kcodec::read_change(r)?,
+                epoch: r.u64()?,
+            },
             _ => return None,
         })
     }
