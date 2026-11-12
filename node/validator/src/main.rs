@@ -89,6 +89,22 @@ enum Command {
         /// A peer that offers a longer one is passed over.
         #[arg(long, default_value_t = mine_node::sync::MAX_SNAPSHOT_BYTES / (1024 * 1024))]
         max_snapshot_mb: u64,
+        /// The address the browser gateway listens on (its port is the gateway's plus 100):
+        /// loopback by default; a private interface's address for a proxy on another host.
+        #[arg(long, default_value_t = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))]
+        web_bind: IpAddr,
+        /// The most browser connections open at once; 0 is no limit.
+        #[arg(long, default_value_t = 0)]
+        web_connections: usize,
+        /// The most browser connections open at once from one address; 0 is no limit.
+        #[arg(long, default_value_t = 0)]
+        web_per_address: usize,
+        /// The most browser connections one address may open in ten seconds; 0 is no limit.
+        #[arg(long, default_value_t = 0)]
+        web_opens_per_ten_seconds: u32,
+        /// Proxies, separated by commas, whose X-Forwarded-For names a browser's address.
+        #[arg(long, value_delimiter = ',')]
+        web_forwarded_by: Vec<IpAddr>,
     },
     /// Agents that buy in and play whole heats through the gateways.
     Bots {
@@ -191,19 +207,30 @@ fn main() {
             share_key,
             snapshot_blocks,
             max_snapshot_mb,
+            web_bind,
+            web_connections,
+            web_per_address,
+            web_opens_per_ten_seconds,
+            web_forwarded_by,
         } => {
             let hub = Hub::new(local.chain());
             let listener =
                 TcpListener::bind(local.gateway_addr(index)).expect("the gateway port is free");
             hub.serve(listener);
             // The same gateway for a browser, a hundred ports up: WebSocket and plain HTTP
-            // (`mine_gateway::ws`; docs/build/CLIENT.md).
-            let web = TcpListener::bind((
-                std::net::Ipv4Addr::LOCALHOST,
-                local.gateway_port(index) + 100,
-            ))
-            .expect("the browser gateway's port is free");
-            hub.serve_web(web);
+            // (`mine_gateway::ws`; docs/build/CLIENT.md), under the limits of a public one
+            // (docs/build/PHONE.md).
+            let web = TcpListener::bind((web_bind, local.gateway_port(index) + 100))
+                .expect("the browser gateway's port is free");
+            hub.serve_web_with(
+                web,
+                mine_gateway::ws::WebLimits {
+                    connections: web_connections,
+                    per_address: web_per_address,
+                    opens_per_ten_seconds: web_opens_per_ten_seconds,
+                    forwarded_by: web_forwarded_by,
+                },
+            );
             let connect = hub.clone();
             validator::run(validator::Args {
                 local,

@@ -17,11 +17,13 @@
 //! and the integers (heights, times, counts) are below 2^53.
 //!
 //! No TLS here: a public gateway sits behind a proxy that terminates it (`docs/build/CLIENT.md`).
+//! [`WebLimits`] is what such a gateway takes from the open internet (`docs/build/PHONE.md`).
 use crate::hub::{block_message, Allowance, Hub, Subscription};
 use mine_core::Json;
 use std::{
+    collections::HashMap,
     io::{BufRead, BufReader, Read, Write},
-    net::{TcpListener, TcpStream},
+    net::{IpAddr, TcpListener, TcpStream},
     sync::{atomic::Ordering, Arc, Mutex},
     thread,
     time::{Duration, Instant},
@@ -35,6 +37,98 @@ pub const MAX_MESSAGE: usize = 64 * 1024;
 const HEAD_TIMEOUT: Duration = Duration::from_secs(10);
 
 const CORS: &str = "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: content-type\r\nAccess-Control-Max-Age: 86400\r\n";
+
+/// What a gateway on a public address takes from the internet. The default takes everything, as
+/// a gateway on loopback for one machine's tests does. Every request on a connection is still
+/// under the hub's own quotas: reads per connection and submissions per account, from the rules.
+#[derive(Clone, Debug, Default)]
+pub struct WebLimits {
+    /// The most connections open at once; 0 is no limit.
+    pub connections: usize,
+    /// The most connections open at once from one address; 0 is no limit.
+    pub per_address: usize,
+    /// The most connections one address may open in ten seconds; 0 is no limit.
+    pub opens_per_ten_seconds: u32,
+    /// Proxies whose `X-Forwarded-For` names the client (its last entry). From any other peer
+    /// the header is ignored and the peer's own address is the client's.
+    pub forwarded_by: Vec<IpAddr>,
+}
+
+/// The connections open now, in all and by address.
+#[derive(Default)]
+struct Open {
+    all: usize,
+    by_address: HashMap<IpAddr, (usize, Allowance)>,
+}
+
+struct Doors {
+    limits: WebLimits,
+    open: Mutex<Open>,
+}
+
+/// One connection's place in [`Open`], given back when the connection ends.
+struct Ticket {
+    doors: Arc<Doors>,
+    address: Option<IpAddr>,
+}
+
+impl Drop for Ticket {
+    fn drop(&mut self) {
+        let mut open = self.doors.open.lock().unwrap();
+        open.all -= 1;
+        if let Some(entry) = self.address.and_then(|a| open.by_address.get_mut(&a)) {
+            entry.0 -= 1;
+        }
+    }
+}
+
+impl Doors {
+    /// A place for a connection just accepted, unless as many are open as the limit allows.
+    fn enter(self: &Arc<Self>) -> Option<Ticket> {
+        let mut open = self.open.lock().unwrap();
+        if self.limits.connections > 0 && open.all >= self.limits.connections {
+            return None;
+        }
+        open.all += 1;
+        Some(Ticket {
+            doors: self.clone(),
+            address: None,
+        })
+    }
+
+    /// Count the connection against its client's address: false if that address has as many
+    /// open as it may, or has opened as many as it may in this window.
+    fn admit(&self, ticket: &mut Ticket, address: IpAddr, now: Instant) -> bool {
+        let mut open = self.open.lock().unwrap();
+        if open.by_address.len() > 10_000 {
+            open.by_address.retain(|_, (n, _)| *n > 0);
+        }
+        let (n, opens) = open
+            .by_address
+            .entry(address)
+            .or_insert_with(|| (0, Allowance::new(now)));
+        if (self.limits.per_address > 0 && *n >= self.limits.per_address)
+            || (self.limits.opens_per_ten_seconds > 0
+                && !opens.take(self.limits.opens_per_ten_seconds, now))
+        {
+            return false;
+        }
+        *n += 1;
+        ticket.address = Some(address);
+        true
+    }
+
+    /// The client's address: the peer's, or the last a trusted proxy forwarded.
+    fn client(&self, peer: IpAddr, head: &Head) -> IpAddr {
+        if !self.limits.forwarded_by.contains(&peer) {
+            return peer;
+        }
+        head.header("x-forwarded-for")
+            .and_then(|v| v.rsplit(',').next())
+            .and_then(|a| a.trim().parse().ok())
+            .unwrap_or(peer)
+    }
+}
 
 /// SHA-1, which the WebSocket handshake is defined with (RFC 6455, section 4.2.2). It guards
 /// nothing here: it only shows the server read the client's key.
@@ -294,18 +388,37 @@ impl Hub {
     /// Serve browsers on `listener`: WebSocket and plain HTTP, each connection on threads of its
     /// own, as [`Hub::serve`] does for TCP lines.
     pub fn serve_web(self: &Arc<Self>, listener: TcpListener) {
+        self.serve_web_with(listener, WebLimits::default());
+    }
+
+    /// [`Hub::serve_web`] under `limits`. A connection past a limit is answered `429` with
+    /// `gateway/busy` and closed.
+    pub fn serve_web_with(self: &Arc<Self>, listener: TcpListener, limits: WebLimits) {
         let hub = self.clone();
+        let doors = Arc::new(Doors {
+            limits,
+            open: Mutex::new(Open::default()),
+        });
         thread::spawn(move || {
-            for stream in listener.incoming().flatten() {
+            for mut stream in listener.incoming().flatten() {
+                let Some(ticket) = doors.enter() else {
+                    let _ = stream.set_write_timeout(Some(HEAD_TIMEOUT));
+                    respond(
+                        &mut stream,
+                        "429 Too Many Requests",
+                        &refused("gateway/busy").canonical(),
+                    );
+                    continue;
+                };
                 let hub = hub.clone();
                 let _ = thread::Builder::new()
                     .stack_size(256 * 1024)
-                    .spawn(move || hub.web_connection(stream));
+                    .spawn(move || hub.web_connection(stream, ticket));
             }
         });
     }
 
-    fn web_connection(self: Arc<Self>, mut stream: TcpStream) {
+    fn web_connection(self: Arc<Self>, mut stream: TcpStream, mut ticket: Ticket) {
         let _ = stream.set_nodelay(true);
         let _ = stream.set_read_timeout(Some(HEAD_TIMEOUT));
         let Ok(read) = stream.try_clone() else { return };
@@ -317,6 +430,15 @@ impl Hub {
                 &refused("gateway/bad-request").canonical(),
             );
         };
+        let Ok(peer) = stream.peer_addr() else { return };
+        let doors = ticket.doors.clone();
+        if !doors.admit(&mut ticket, doors.client(peer.ip(), &head), Instant::now()) {
+            return respond(
+                &mut stream,
+                "429 Too Many Requests",
+                &refused("gateway/busy").canonical(),
+            );
+        }
         let upgrade = head
             .header("upgrade")
             .is_some_and(|u| u.eq_ignore_ascii_case("websocket"));
@@ -598,6 +720,51 @@ mod tests {
         // Fragments together may not pass the limit either.
         let mut partial = Some(vec![0; MAX_MESSAGE]);
         assert_eq!(read(masked(true, 0, b"x"), &mut partial), Incoming::Close);
+    }
+
+    #[test]
+    fn a_public_gateway_counts_connections_by_the_address_its_proxy_forwards() {
+        let proxy: IpAddr = "100.80.38.4".parse().unwrap();
+        let doors = Arc::new(Doors {
+            limits: WebLimits {
+                connections: 3,
+                per_address: 2,
+                opens_per_ten_seconds: 3,
+                forwarded_by: vec![proxy],
+            },
+            open: Mutex::new(Open::default()),
+        });
+        let head = |xff: Option<&str>| Head {
+            method: "GET".into(),
+            path: "/".into(),
+            headers: xff
+                .map(|v| vec![("x-forwarded-for".to_string(), v.to_string())])
+                .unwrap_or_default(),
+        };
+        let phone: IpAddr = "203.0.113.7".parse().unwrap();
+        // Through the proxy the forwarded address counts; from anyone else the header is ignored.
+        assert_eq!(doors.client(proxy, &head(Some("1.2.3.4, 203.0.113.7"))), phone);
+        assert_eq!(doors.client(proxy, &head(None)), proxy);
+        assert_eq!(doors.client(phone, &head(Some("9.9.9.9"))), phone);
+        let now = Instant::now();
+        let mut first = doors.enter().unwrap();
+        let mut second = doors.enter().unwrap();
+        let mut third = doors.enter().unwrap();
+        assert!(doors.enter().is_none(), "three in all");
+        assert!(doors.admit(&mut first, phone, now));
+        assert!(doors.admit(&mut second, phone, now));
+        assert!(!doors.admit(&mut third, phone, now), "two from one address");
+        drop(second);
+        // A place is given back when a connection ends, but the opens in the window are not.
+        let mut fourth = doors.enter().unwrap();
+        assert!(doors.admit(&mut fourth, phone, now));
+        drop(fourth);
+        let mut fifth = doors.enter().unwrap();
+        assert!(!doors.admit(&mut fifth, phone, now), "three opens in ten seconds");
+        let other: IpAddr = "198.51.100.1".parse().unwrap();
+        assert!(doors.admit(&mut fifth, other, now));
+        drop((first, third, fifth));
+        assert_eq!(doors.open.lock().unwrap().all, 0);
     }
 
     #[test]

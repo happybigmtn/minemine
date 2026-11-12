@@ -1,7 +1,9 @@
 //! Tools for the browser client's tests and its end-to-end run against a local network.
 //!
 //! `anchor` prints what a phone is built with for a local network. `grant` has the faucet give
-//! an address its first MINE. `house` keeps project bots waiting at the lowest tier and playing.
+//! an address its first MINE, signed with the operator's key from a file when `--key-file` names
+//! one (`faucet-key` writes that file, mode 600; the faucet service, docs/build/PHONE.md, uses
+//! it). `house` keeps project bots waiting at the lowest tier and playing.
 //! `account` asks one gateway for an account. `transcript` plays a heat in one process and
 //! writes what the gateway streamed, for the client's tests to replay.
 //!
@@ -26,7 +28,8 @@ mod native {
         light::Light,
     };
     use mine_kernel::{AccountId, TxBody};
-    use mine_node::local::Local;
+    use commonware_codec::Encode as _;
+    use mine_node::{local::Local, types::dec};
     use mine_web::harness;
     use std::{
         net::{Ipv4Addr, SocketAddr},
@@ -65,6 +68,19 @@ mod native {
             /// The address, hex.
             #[arg(long)]
             to: String,
+            /// A file holding the faucet operator's key, 64 hex digits; by default the local
+            /// network's own.
+            #[arg(long)]
+            key_file: Option<std::path::PathBuf>,
+            /// The validator whose gateway is tried first.
+            #[arg(long, default_value_t = 0)]
+            index: usize,
+        },
+        /// Write the local network's faucet operator key to a new file, mode 600. Nothing is
+        /// printed but the path.
+        FaucetKey {
+            #[arg(long)]
+            out: std::path::PathBuf,
         },
         /// Project bots that wait at the lowest tier and play every heat they are seated in.
         House {
@@ -121,14 +137,17 @@ mod native {
                 let anchor = Light::anchor_of(&local.genesis()).expect("the genesis builds");
                 println!("{}", hex(&anchor.encode()));
             }
-            Command::Grant { to } => {
-                let granted = Agent::new(
-                    &local.genesis(),
-                    gateways(&local),
-                    0,
-                    local.faucet_key(),
-                    false,
-                )
+            Command::Grant { to, key_file, index } => {
+                let key = match key_file {
+                    Some(path) => {
+                        let text = std::fs::read_to_string(&path).expect("the key file is read");
+                        parse_hex(text.trim())
+                            .and_then(|bytes| dec(&bytes))
+                            .expect("the key file holds 32 bytes of hex")
+                    }
+                    None => local.faucet_key(),
+                };
+                let granted = Agent::new(&local.genesis(), gateways(&local), index, key, false)
                 .kernel(TxBody::FaucetGrant {
                     to: address(&to),
                     daily: false,
@@ -137,6 +156,17 @@ mod native {
                 if !granted {
                     std::process::exit(1);
                 }
+            }
+            Command::FaucetKey { out } => {
+                use std::{io::Write as _, os::unix::fs::OpenOptionsExt as _};
+                let mut file = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&out)
+                    .expect("the key file is new");
+                writeln!(file, "{}", hex(&local.faucet_key().encode())).expect("the key is written");
+                println!("{}", out.display());
             }
             Command::House { seats, heats } => {
                 let genesis = Arc::new(local.genesis());
