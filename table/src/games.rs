@@ -124,7 +124,7 @@ impl Port for Craps {
     }
 
     fn house(s: &Self::State, seat: Seat, _: i64, rng: &mut Rng) -> Vec<Action> {
-        mine_craps::house::cover(s, seat, rng)
+        mine_craps::house::house(s, seat, rng)
     }
 }
 
