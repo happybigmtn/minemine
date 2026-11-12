@@ -40,7 +40,12 @@ struct World {
 fn world() -> World {
     let local = local();
     let keys: Vec<_> = (0..7).map(|i| local.validator_key(i)).collect();
-    let shares = local.deal().1.into_iter().map(|(k, s)| (key_of(&k), s)).collect();
+    let shares = local
+        .deal()
+        .1
+        .into_iter()
+        .map(|(k, s)| (key_of(&k), s))
+        .collect();
     let mut sim = Sim::new(local);
     sim.check_root = true;
     World { sim, keys, shares }
@@ -60,10 +65,17 @@ fn registry_events(notes: &[Note]) -> Vec<RegEvent> {
 fn vote(w: &mut World) -> u64 {
     let motion = Motion::Advance { to: Stage::Spread };
     // Five of seven is the quorum; the motion passes on the fifth vote.
-    let calls = w.keys[..5].iter().map(|k| (k, Call::Vote(motion))).collect();
+    let calls = w.keys[..5]
+        .iter()
+        .map(|k| (k, Call::Vote(motion)))
+        .collect();
     let txs = w.sim.sign(calls);
     let outcome = w.sim.block(200, txs);
-    assert!(outcome.receipts.iter().all(|r| r.ok), "{:?}", outcome.receipts);
+    assert!(
+        outcome.receipts.iter().all(|r| r.ok),
+        "{:?}",
+        outcome.receipts
+    );
     assert!(registry_events(&outcome.notes).contains(&RegEvent::MotionPassed { motion }));
     let opened = outcome.notes.iter().find_map(|n| match n {
         Note::CeremonyOpened { round, .. } => Some(*round),
@@ -82,7 +94,17 @@ fn deal(w: &World, absent: &[usize]) -> Vec<Party> {
     let mut parties: Vec<Party> = w
         .keys
         .iter()
-        .map(|k| Party::join(&chain_id, c.round, info.clone(), k, None, &c.dealers, &c.players))
+        .map(|k| {
+            Party::join(
+                &chain_id,
+                c.round,
+                info.clone(),
+                k,
+                None,
+                &c.dealers,
+                &c.players,
+            )
+        })
         .collect();
     let ids: Vec<Key> = w.keys.iter().map(|k| key_of(&k.public_key())).collect();
     for from in 0..parties.len() {
@@ -96,20 +118,33 @@ fn deal(w: &World, absent: &[usize]) -> Vec<Party> {
             if absent.contains(&to_index) {
                 continue;
             }
-            let ack = parties[to_index].receive(&ids[from], &wire).expect("a dealing is acknowledged");
+            let ack = parties[to_index]
+                .receive(&ids[from], &wire)
+                .expect("a dealing is acknowledged");
             assert!(parties[from].receive(&to, &ack).is_none());
         }
     }
     parties
 }
 
-fn logs_tx(w: &World, parties: &mut [Party], round: u64, absent: &[usize]) -> Vec<mine_node::types::Tx> {
+fn logs_tx(
+    w: &World,
+    parties: &mut [Party],
+    round: u64,
+    absent: &[usize],
+) -> Vec<mine_node::types::Tx> {
     let mut calls = Vec::new();
     for (i, party) in parties.iter_mut().enumerate() {
         if absent.contains(&i) {
             continue;
         }
-        calls.push((&w.keys[i], Call::DealerLog { round, log: party.log().expect("a dealer has a log") }));
+        calls.push((
+            &w.keys[i],
+            Call::DealerLog {
+                round,
+                log: party.log().expect("a dealer has a log"),
+            },
+        ));
     }
     w.sim.sign(calls)
 }
@@ -126,7 +161,10 @@ fn the_seven_rekey_into_spread_and_a_client_follows_the_handoff_from_genesis() {
     // No ceremony runs without a cause (GDD 10.4: "No routine reshare, at any stage").
     for _ in 0..50 {
         let outcome = w.sim.block(200, Vec::new());
-        assert!(!outcome.notes.iter().any(|n| matches!(n, Note::CeremonyOpened { .. })));
+        assert!(!outcome
+            .notes
+            .iter()
+            .any(|n| matches!(n, Note::CeremonyOpened { .. })));
     }
     assert!(w.sim.chain.ceremony.is_none());
 
@@ -137,14 +175,28 @@ fn the_seven_rekey_into_spread_and_a_client_follows_the_handoff_from_genesis() {
     // The logs go into a block; with every dealer's log in, the ceremony concludes there.
     let txs = logs_tx(&w, &mut parties, round, &[]);
     let outcome = w.sim.block(200, txs);
-    assert!(outcome.receipts.iter().all(|r| r.ok), "{:?}", outcome.receipts);
-    assert!(outcome.notes.contains(&Note::CeremonyClosed { round, ok: true, logs: 7 }));
+    assert!(
+        outcome.receipts.iter().all(|r| r.ok),
+        "{:?}",
+        outcome.receipts
+    );
+    assert!(outcome.notes.contains(&Note::CeremonyClosed {
+        round,
+        ok: true,
+        logs: 7
+    }));
     let concluded = w.sim.chain.head.height;
     let began = registry_events(&outcome.notes);
-    assert!(began.contains(&RegEvent::StageBegan { stage: Stage::Spread }));
+    assert!(began.contains(&RegEvent::StageBegan {
+        stage: Stage::Spread
+    }));
     let takeover = w.sim.chain.takeover().expect("a term waits to begin");
     assert_eq!(takeover, concluded + 12);
-    assert!(began.contains(&RegEvent::TermBegan { number: 1, start_height: takeover + 1, kind: Kind::Rekey }));
+    assert!(began.contains(&RegEvent::TermBegan {
+        number: 1,
+        start_height: takeover + 1,
+        kind: Kind::Rekey
+    }));
 
     // Every player computes its share from the finalized logs, and all see one public key,
     // which is not the old one and is the one the chain recorded.
@@ -160,18 +212,36 @@ fn the_seven_rekey_into_spread_and_a_client_follows_the_handoff_from_genesis() {
             _ => None,
         })
         .collect();
-    let finished: Vec<_> = parties.into_iter().map(|p| p.finish(&logs).expect("a player gets its share")).collect();
+    let finished: Vec<_> = parties
+        .into_iter()
+        .map(|p| p.finish(&logs).expect("a player gets its share"))
+        .collect();
     let new_key = dkg::group_key(finished[0].0.public());
-    assert!(finished.iter().all(|(o, _)| dkg::group_key(o.public()) == new_key));
+    assert!(finished
+        .iter()
+        .all(|(o, _)| dkg::group_key(o.public()) == new_key));
     assert_ne!(new_key, genesis_key, "a rekey makes a new key");
     assert_eq!(w.sim.chain.registry.term().key, new_key);
-    assert_eq!(w.sim.chain.sharing(1).unwrap().encode(), finished[0].0.public().encode());
-    assert!(finished[0].0.revealed().is_empty(), "no share was published");
+    assert_eq!(
+        w.sim.chain.sharing(1).unwrap().encode(),
+        finished[0].0.public().encode()
+    );
+    assert!(
+        finished[0].0.revealed().is_empty(),
+        "no share was published"
+    );
 
     // The handoff: the old term's shares sign it, and so does the new set.
     let latest = w.sim.chain.registry.term().clone();
     let old = w.sim.chain.sharing(0).unwrap();
-    let mut book = HandoffBook::new(chain_id, 1, takeover, latest.key.clone(), latest.set.clone(), old);
+    let mut book = HandoffBook::new(
+        chain_id,
+        1,
+        takeover,
+        latest.key.clone(),
+        latest.set.clone(),
+        old,
+    );
     assert!(book.assemble(0, &genesis_key).is_none());
     for (i, key) in w.keys.iter().enumerate() {
         let id = key_of(&key.public_key());
@@ -194,9 +264,15 @@ fn the_seven_rekey_into_spread_and_a_client_follows_the_handoff_from_genesis() {
     while w.sim.chain.head.height < takeover - 1 {
         w.sim.block(200, Vec::new());
     }
-    let refused = w.sim.build(200, 1, Vec::new()).err().expect("no handoff, no last block");
+    let refused = w
+        .sim
+        .build(200, 1, Vec::new())
+        .err()
+        .expect("no handoff, no last block");
     assert!(refused.contains("handoff"), "{refused}");
-    let txs = w.sim.sign(vec![(&w.keys[2], Call::Handoff(handoff.encode()))]);
+    let txs = w
+        .sim
+        .sign(vec![(&w.keys[2], Call::Handoff(handoff.encode()))]);
     let outcome = w.sim.block(200, txs);
     assert!(outcome.receipts[0].ok, "{:?}", outcome.receipts);
     assert_eq!(w.sim.chain.head.height, takeover);
@@ -206,14 +282,21 @@ fn the_seven_rekey_into_spread_and_a_client_follows_the_handoff_from_genesis() {
     w.sim.block(200, Vec::new());
     let first = w.sim.last.clone().unwrap();
     assert_eq!((first.term, first.view, first.parent_view), (1, 1, 0));
-    assert_eq!(first.seeds.len(), 1, "it carries the seed of the old term's last view");
+    assert_eq!(
+        first.seeds.len(),
+        1,
+        "it carries the seed of the old term's last view"
+    );
     assert_eq!(w.sim.chain.takeover(), None);
     assert_eq!(w.sim.chain.registry.stage, Stage::Spread);
     // The old term's output is still held, for whoever must check the last old seeds.
     assert!(w.sim.chain.sharing(0).is_some() && w.sim.chain.sharing(1).is_some());
 
     // The heat plays on across the change and settles through the kernel.
-    assert!(w.sim.chain.tables.table(table).is_some(), "the heat is still in play");
+    assert!(
+        w.sim.chain.tables.table(table).is_some(),
+        "the heat is still in play"
+    );
     let seats: Vec<_> = players.iter().map(|k| (k, 0)).collect();
     w.sim.play_out(table, &seats);
     assert_eq!(w.sim.chain.tables.stats.settled, 1);
@@ -221,21 +304,37 @@ fn the_seven_rekey_into_spread_and_a_client_follows_the_handoff_from_genesis() {
 
     // A client that holds only the first block's key reaches the new key by the handoff the
     // chain stored, and by no other.
-    let stored = w.sim.chain.registry.term().handoff.clone().expect("the handoff is in the registry");
+    let stored = w
+        .sim
+        .chain
+        .registry
+        .term()
+        .handoff
+        .clone()
+        .expect("the handoff is in the registry");
     let mut client = KeyChain::new(chain_id, genesis_key.clone(), genesis_set);
-    client.accept(&stored).expect("the handoff checks from genesis");
+    client
+        .accept(&stored)
+        .expect("the handoff checks from genesis");
     assert_eq!(client.key(), &new_key[..]);
     assert_eq!(client.key_at(takeover).unwrap().1, &genesis_key[..]);
     assert_eq!(client.key_at(takeover + 1).unwrap().1, &new_key[..]);
     let mut forged = stored.clone();
     forged.takeover_height += 1;
-    let mut other = KeyChain::new(chain_id, genesis_key, w.sim.chain.registry.terms[0].set.clone());
+    let mut other = KeyChain::new(
+        chain_id,
+        genesis_key,
+        w.sim.chain.registry.terms[0].set.clone(),
+    );
     assert!(other.accept(&forged).is_err());
 
     // No second ceremony follows: the cause is spent.
     for _ in 0..40 {
         let outcome = w.sim.block(200, Vec::new());
-        assert!(!outcome.notes.iter().any(|n| matches!(n, Note::CeremonyOpened { .. })));
+        assert!(!outcome
+            .notes
+            .iter()
+            .any(|n| matches!(n, Note::CeremonyOpened { .. })));
     }
 }
 
@@ -251,7 +350,11 @@ fn a_ceremony_in_which_a_share_is_published_does_not_count_and_is_run_again() {
     let mut parties = deal(&w, &[6]);
     let txs = logs_tx(&w, &mut parties, round, &[6]);
     let outcome = w.sim.block(200, txs);
-    assert!(outcome.receipts.iter().all(|r| r.ok), "{:?}", outcome.receipts);
+    assert!(
+        outcome.receipts.iter().all(|r| r.ok),
+        "{:?}",
+        outcome.receipts
+    );
     // Six logs are not seven, so the ceremony waits for its deadline.
     assert!(w.sim.chain.ceremony.is_some());
     let mut closed = None;
@@ -267,7 +370,10 @@ fn a_ceremony_in_which_a_share_is_published_does_not_count_and_is_run_again() {
         }
         let events = registry_events(&outcome.notes);
         if closed.is_some() && reopened.is_none() {
-            assert!(events.contains(&RegEvent::CeremonyVoid { round }), "{events:?}");
+            assert!(
+                events.contains(&RegEvent::CeremonyVoid { round }),
+                "{events:?}"
+            );
         }
     }
     assert_eq!(closed, Some((round, true, 6)), "the logs give a key");
@@ -291,16 +397,64 @@ fn a_dealer_that_signs_two_logs_for_one_round_is_removed_by_rule() {
     let second_log = second[3].log().unwrap();
     assert_ne!(first_log, second_log);
     let txs = w.sim.sign(vec![
-        (&w.keys[3], Call::DealerLog { round, log: first_log.clone() }),
-        (&w.keys[3], Call::DealerLog { round, log: first_log }),
-        (&w.keys[3], Call::DealerLog { round, log: second_log }),
-        (&w.keys[1], Call::DealerLog { round, log: vec![1, 2, 3] }),
-        (&w.keys[1], Call::DealerLog { round: round + 9, log: Vec::new() }),
-        (&w.sim.local.player_key(0), Call::DealerLog { round, log: Vec::new() }),
+        (
+            &w.keys[3],
+            Call::DealerLog {
+                round,
+                log: first_log.clone(),
+            },
+        ),
+        (
+            &w.keys[3],
+            Call::DealerLog {
+                round,
+                log: first_log,
+            },
+        ),
+        (
+            &w.keys[3],
+            Call::DealerLog {
+                round,
+                log: second_log,
+            },
+        ),
+        (
+            &w.keys[1],
+            Call::DealerLog {
+                round,
+                log: vec![1, 2, 3],
+            },
+        ),
+        (
+            &w.keys[1],
+            Call::DealerLog {
+                round: round + 9,
+                log: Vec::new(),
+            },
+        ),
+        (
+            &w.sim.local.player_key(0),
+            Call::DealerLog {
+                round,
+                log: Vec::new(),
+            },
+        ),
     ]);
     let outcome = w.sim.block(200, txs);
     let whys: Vec<&str> = outcome.receipts.iter().map(|r| r.why.as_str()).collect();
-    assert_eq!(whys, ["", "node/log-already-in", "node/log-already-in", "node/bad-dealer-log", "node/no-ceremony", "node/not-a-dealer"]);
+    assert_eq!(
+        whys,
+        [
+            "",
+            "node/log-already-in",
+            "node/log-already-in",
+            "node/bad-dealer-log",
+            "node/no-ceremony",
+            "node/not-a-dealer"
+        ]
+    );
     let id = key_of(&w.keys[3].public_key());
-    assert!(registry_events(&outcome.notes).iter().any(|e| matches!(e, RegEvent::Removed { operator, .. } if *operator == id)));
+    assert!(registry_events(&outcome.notes)
+        .iter()
+        .any(|e| matches!(e, RegEvent::Removed { operator, .. } if *operator == id)));
 }

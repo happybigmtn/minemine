@@ -1,9 +1,24 @@
 [package]
 name = "mine-gateway"
-description = "placeholder"
+description = "Draupnir's gateway: signed transactions in, a table's state out with its finality certificate, reads with proofs, the chain described as data, and a light client that checks all of it against the key reached from genesis."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
 [dependencies]
+mine-core.workspace = true
+mine-kernel.workspace = true
+mine-table.workspace = true
+mine-registry.workspace = true
+mine-node.workspace = true
+mine-bots.workspace = true
+mine-roulette.workspace = true
+commonware-codec.workspace = true
+commonware-consensus.workspace = true
+commonware-cryptography.workspace = true
+commonware-parallel.workspace = true
+rand.workspace = true
+
+[dev-dependencies]
+commonware-utils.workspace = true

@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+pub mod app;
 pub mod ceremony;
 pub mod codec;
 pub mod describe;
@@ -16,3 +17,4 @@ pub mod local;
 pub mod sim;
 pub mod tree;
 pub mod types;
+pub mod validator;

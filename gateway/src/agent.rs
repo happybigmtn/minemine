@@ -1,0 +1,640 @@
+//! An agent that plays through a gateway the way any agent would (GDD section 11): a key, signed
+//! transactions in, a stream of its table's state out. It trusts the genesis it was given and
+//! not the gateway. With `light` set it is also a light client: it checks every block's
+//! certificate, follows handoffs, and checks its table's state against each certified root.
+use crate::light::{Light, Seen};
+use commonware_cryptography::{ed25519, Signer as _};
+use mine_bots::strategies::{house_mix, Strategy};
+use mine_core::{
+    hex, keccak256, parse_hex, Action, ActionSpec, Hash, Json, PhaseKind, PhaseSpec, Rng, SeatView,
+    View,
+};
+use mine_kernel::{Lobby, TxBody};
+use mine_node::{
+    exec::Genesis,
+    types::{key_of, Call, Key, Tx},
+};
+use mine_table::{chain_root, link_at, Commit, PlayCall};
+use std::{
+    collections::BTreeMap,
+    io::{BufRead, BufReader, Write},
+    net::{SocketAddr, TcpStream},
+    thread,
+    time::{Duration, Instant},
+};
+
+/// One connection to a gateway.
+pub struct Conn {
+    out: TcpStream,
+    lines: std::io::Lines<BufReader<TcpStream>>,
+}
+
+impl Conn {
+    /// Connect to the first of `addrs` that answers, starting at `start`, trying for a while.
+    pub fn open(addrs: &[SocketAddr], start: usize) -> Conn {
+        for attempt in 0.. {
+            let addr = addrs[(start + attempt) % addrs.len()];
+            if let Ok(stream) = TcpStream::connect_timeout(&addr, Duration::from_secs(2)) {
+                let _ = stream.set_nodelay(true);
+                let read = stream.try_clone().expect("a socket clones");
+                return Conn {
+                    out: stream,
+                    lines: BufReader::new(read).lines(),
+                };
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        unreachable!()
+    }
+
+    /// Send one message.
+    pub fn send(&mut self, message: Json) -> bool {
+        let mut line = message.canonical();
+        line.push('\n');
+        self.out.write_all(line.as_bytes()).is_ok()
+    }
+
+    /// The next message, or none if the connection is gone.
+    pub fn recv(&mut self) -> Option<Json> {
+        loop {
+            let line = self.lines.next()?.ok()?;
+            if let Ok(json) = Json::parse(&line) {
+                return Some(json);
+            }
+        }
+    }
+
+    /// The next message of a kind, passing over the others.
+    pub fn until(&mut self, kind: &str) -> Option<Json> {
+        loop {
+            let message = self.recv()?;
+            if message.get("t").and_then(Json::as_str) == Some(kind) {
+                return Some(message);
+            }
+        }
+    }
+}
+
+fn str_field<'a>(json: &'a Json, key: &str) -> &'a str {
+    json.get(key).and_then(Json::as_str).unwrap_or("")
+}
+
+fn int_field(json: &Json, key: &str) -> i64 {
+    json.get(key).and_then(Json::as_int).unwrap_or(0)
+}
+
+/// The engine's view as a strategy reads it. Only what a strategy needs is filled in.
+fn parse_view(json: &Json) -> Option<View> {
+    let phase = json.get("phase")?;
+    let seats = json.get("seats")?.as_arr()?.iter().map(|s| SeatView {
+        seat: int_field(s, "seat") as usize,
+        name: str_field(s, "name").to_string(),
+        bot: s.get("bot").and_then(Json::as_bool).unwrap_or(false),
+        score: int_field(s, "score"),
+        rank: int_field(s, "rank") as usize,
+        live: s.get("live").and_then(Json::as_bool).unwrap_or(true),
+    });
+    let legal = json.get("legal")?.as_arr()?.iter().map(|a| ActionSpec {
+        kind: str_field(a, "type").to_string(),
+        label: String::new(),
+        keys: String::new(),
+        group: String::new(),
+        params: Vec::new(),
+        targets: a.get("targets").and_then(Json::as_arr).map(|t| {
+            t.iter()
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect()
+        }),
+        target_labels: None,
+        blocked: a.get("blocked").and_then(Json::as_str).map(String::from),
+    });
+    Some(View {
+        game: str_field(json, "game").to_string(),
+        heat: str_field(json, "heat").to_string(),
+        me: json.get("me").and_then(Json::as_int).map(|s| s as usize),
+        phase: PhaseSpec {
+            id: str_field(phase, "id").to_string(),
+            kind: if str_field(phase, "kind") == "act" {
+                PhaseKind::Act
+            } else {
+                PhaseKind::Show
+            },
+            line: String::new(),
+            ms: int_field(phase, "ms"),
+            sealed: false,
+            round: int_field(phase, "round") as u32,
+            rounds: int_field(phase, "rounds") as u32,
+            multiplier: int_field(phase, "multiplier"),
+        },
+        ms_in: int_field(json, "msIn"),
+        ms_left: int_field(json, "msLeft"),
+        seats: seats.collect(),
+        paid: int_field(json, "paid") as usize,
+        legal: legal.collect(),
+        table: json.get("table")?.clone(),
+    })
+}
+
+/// What one agent saw of one heat.
+#[derive(Clone, Debug, Default)]
+pub struct HeatReport {
+    /// The table.
+    pub table: u64,
+    /// The agent's seat.
+    pub seat: usize,
+    /// Milliseconds from sending each transaction to seeing it in a finalized block.
+    pub latencies: Vec<u64>,
+    /// The codes of its transactions that were refused.
+    pub refused: Vec<String>,
+    /// Milliseconds from sending the buy-in to the first round's start.
+    pub join_to_round_ms: u64,
+    /// The heat's length on the wall clock, first phase to over.
+    pub wall_ms: u64,
+    /// The heat's length on the table's clock.
+    pub clock_ms: i64,
+    /// Transactions sent, and their bytes.
+    pub txs: u64,
+    /// Bytes of the transactions sent.
+    pub tx_bytes: u64,
+    /// Blocks seen from the first round to the settlement, and their bytes.
+    pub blocks: u64,
+    /// Bytes of those blocks.
+    pub block_bytes: u64,
+    /// Certificates that verified, and that did not.
+    pub certificates: u64,
+    /// Certificates or blocks that did not verify.
+    pub certificates_bad: u64,
+    /// Proofs of the table's state that held, and that did not.
+    pub proofs: u64,
+    /// Proofs that did not hold.
+    pub proofs_bad: u64,
+    /// Openings of its own the chain counted as missed.
+    pub misses: u64,
+    /// How the heat ended: "settled", "faulted", "returned" or "released".
+    pub ended: String,
+    /// The handoffs the light client followed during the heat.
+    pub handoffs: u64,
+}
+
+/// An agent.
+pub struct Agent {
+    key: ed25519::PrivateKey,
+    /// The agent's account.
+    pub address: Key,
+    addrs: Vec<SocketAddr>,
+    at: usize,
+    conn: Conn,
+    light: Option<Light>,
+    chain_id: Hash,
+    rules_hash: Hash,
+    nonce: u64,
+    seq: u64,
+    pending: BTreeMap<String, Instant>,
+}
+
+impl Agent {
+    /// An agent for `key` that trusts `genesis`, talking to the gateways at `addrs`.
+    pub fn new(
+        genesis: &Genesis,
+        addrs: Vec<SocketAddr>,
+        start: usize,
+        key: ed25519::PrivateKey,
+        light: bool,
+    ) -> Agent {
+        let trusted = Light::new(genesis).expect("the genesis builds");
+        let (chain_id, rules_hash) = (trusted.chain_id(), trusted.rules_hash());
+        let conn = Conn::open(&addrs, start);
+        let mut agent = Agent {
+            address: key_of(&key.public_key()),
+            key,
+            addrs,
+            at: start,
+            conn,
+            light: light.then_some(trusted),
+            chain_id,
+            rules_hash,
+            nonce: 0,
+            seq: 0,
+            pending: BTreeMap::new(),
+        };
+        agent.catch_up();
+        agent
+    }
+
+    /// The light client, if this agent is one.
+    pub fn light(&self) -> Option<&Light> {
+        self.light.as_ref()
+    }
+
+    fn reconnect(&mut self) {
+        thread::sleep(Duration::from_millis(200));
+        self.at += 1;
+        self.conn = Conn::open(&self.addrs, self.at);
+        self.catch_up();
+    }
+
+    /// Ask for the handoffs since the last term the light client holds, and take them in order.
+    fn catch_up(&mut self) {
+        let Some(light) = self.light.as_mut() else {
+            return;
+        };
+        self.conn.send(Json::obj([
+            ("t", Json::from("handoffs")),
+            ("from", Json::Int(light.term() as i64 + 1)),
+        ]));
+        if let Some(reply) = self.conn.until("handoffs") {
+            for h in reply.get("list").and_then(Json::as_arr).unwrap_or(&[]) {
+                if let Some(bytes) = h.as_str().and_then(parse_hex) {
+                    let _ = light.handoff(&bytes);
+                }
+            }
+        }
+    }
+
+    /// Read the account's nonce from the gateway. A wrong answer costs a refused transaction.
+    pub fn sync_nonce(&mut self) {
+        loop {
+            self.conn.send(Json::obj([
+                ("t", Json::from("account")),
+                ("address", Json::from(hex(&self.address))),
+            ]));
+            match self.conn.until("account") {
+                Some(account) => {
+                    self.nonce = int_field(&account, "nonce") as u64;
+                    return;
+                }
+                None => self.reconnect(),
+            }
+        }
+    }
+
+    /// Sign a call and send it. Returns its bytes' length.
+    pub fn submit(&mut self, call: Call) -> usize {
+        let nonce = if call.counted() {
+            self.nonce += 1;
+            self.nonce - 1
+        } else {
+            0
+        };
+        let tx = Tx::sign(&self.chain_id, &self.key, nonce, call);
+        let bytes = tx.encode();
+        self.pending.insert(hex(tx.id().as_ref()), Instant::now());
+        self.conn.send(Json::obj([
+            ("t", Json::from("submit")),
+            ("tx", Json::from(hex(&bytes))),
+        ]));
+        bytes.len()
+    }
+
+    /// Send a kernel transaction and wait until a finalized block carries it. Returns whether
+    /// it was carried out.
+    pub fn kernel(&mut self, body: TxBody) -> bool {
+        self.sync_nonce();
+        self.conn.send(Json::obj([("t", Json::from("sub"))]));
+        let tx = Tx::sign(&self.chain_id, &self.key, self.nonce, Call::Kernel(body));
+        let id = hex(tx.id().as_ref());
+        self.conn.send(Json::obj([
+            ("t", Json::from("submit")),
+            ("tx", Json::from(hex(&tx.encode()))),
+        ]));
+        loop {
+            let Some(message) = self.conn.until("block") else {
+                return false;
+            };
+            for tx in message.get("txs").and_then(Json::as_arr).unwrap_or(&[]) {
+                if let Some([got, ok, _]) = tx.as_arr() {
+                    if got.as_str() == Some(&id) {
+                        return ok.as_bool() == Some(true);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Check a block message as a light client does. None if this agent is not one.
+    fn verify(&mut self, message: &Json, report: &mut HeatReport) -> Option<Seen> {
+        let light = self.light.as_mut()?;
+        if let Some(handoff) = message
+            .get("handoff")
+            .and_then(Json::as_str)
+            .and_then(parse_hex)
+        {
+            if light.handoff(&handoff).is_ok() {
+                report.handoffs += 1;
+            }
+        }
+        let block = parse_hex(str_field(message, "block"))?;
+        let certificate = message
+            .get("certificate")
+            .and_then(Json::as_str)
+            .and_then(parse_hex);
+        match light.block(&block, certificate.as_deref()) {
+            Ok(seen) => {
+                if matches!(seen, Seen::Final(_)) {
+                    report.certificates += 1;
+                    // The table's state, as the certified root commits to it.
+                    if let Some(proof) = message
+                        .get("proof")
+                        .and_then(Json::as_str)
+                        .and_then(parse_hex)
+                    {
+                        let key = parse_hex(str_field(message, "leafKey")).unwrap_or_default();
+                        let leaf = message
+                            .get("leaf")
+                            .and_then(Json::as_str)
+                            .and_then(parse_hex);
+                        match light.read(
+                            int_field(message, "height") as u64,
+                            &key,
+                            leaf.as_deref(),
+                            &proof,
+                        ) {
+                            Ok(()) => report.proofs += 1,
+                            Err(_) => report.proofs_bad += 1,
+                        }
+                    }
+                }
+                Some(seen)
+            }
+            Err(_) => {
+                report.certificates_bad += 1;
+                None
+            }
+        }
+    }
+
+    /// Buy in at a tier's public lobby and play the heat to its end. `heat` numbers the secret
+    /// the seat commits under; `style` picks one of the house strategies.
+    pub fn play_heat(&mut self, tier: u8, heat: u64, style: usize) -> HeatReport {
+        let mut report = HeatReport::default();
+        let mine = hex(&self.address);
+        let mut secret_input = self
+            .key
+            .sign(b"DRAUPNIR_SEAT_SECRET", &heat.to_be_bytes())
+            .as_ref()
+            .to_vec();
+        secret_input.extend_from_slice(&self.address);
+        let secret = keccak256(&secret_input);
+        let commit = Commit {
+            rounds: chain_root(&secret),
+            cards: chain_root(&keccak256(&secret)),
+        };
+        let light = self.light.is_some();
+        let subscribe = |agent: &mut Agent, table: Option<u64>, seat: Option<usize>| {
+            let mut pairs = vec![
+                ("t", Json::from("sub")),
+                ("full", Json::Bool(light)),
+                ("proofs", Json::Bool(light)),
+            ];
+            if let Some(table) = table {
+                pairs.push(("table", Json::Int(table as i64)));
+            }
+            if let Some(seat) = seat {
+                pairs.push(("seat", Json::Int(seat as i64)));
+            }
+            agent.conn.send(Json::obj(pairs));
+        };
+        self.sync_nonce();
+        self.pending.clear();
+        subscribe(self, None, None);
+        let joined = Instant::now();
+        let enter = Call::Enter {
+            lobby: Lobby { tier, room: 0 },
+            commit,
+            pinned: self.rules_hash,
+        };
+        report.tx_bytes += self.submit(enter) as u64;
+        report.txs += 1;
+
+        let mix = house_mix();
+        let mut strategy = Strategy::new(&mix[style % mix.len()]).expect("a house strategy");
+        let mut choice = Rng::seeded((heat as i32).wrapping_mul(7919).wrapping_add(style as i32));
+        let mut table: Option<u64> = None;
+        let mut seat: Option<usize> = None;
+        let mut started: Option<(Instant, i64)> = None;
+        let mut acting = 0usize;
+        let mut opened: Option<u32> = None;
+        loop {
+            let Some(message) = self.conn.until("block") else {
+                // What was sent to a gateway that died may never have reached a block.
+                self.reconnect();
+                self.pending.clear();
+                acting = 0;
+                subscribe(self, table, seat);
+                continue;
+            };
+            let now = Instant::now();
+            let seen = self.verify(&message, &mut report);
+            if started.is_some() {
+                report.blocks += 1;
+                report.block_bytes += int_field(&message, "size") as u64;
+            }
+            for tx in message.get("txs").and_then(Json::as_arr).unwrap_or(&[]) {
+                let Some(tx) = tx.as_arr() else { continue };
+                if let Some(at) = self.pending.remove(tx[0].as_str().unwrap_or("")) {
+                    report
+                        .latencies
+                        .push(now.duration_since(at).as_millis() as u64);
+                    if tx[1].as_bool() == Some(false) {
+                        report
+                            .refused
+                            .push(tx[2].as_str().unwrap_or("").to_string());
+                    }
+                    acting = acting.saturating_sub(1);
+                }
+            }
+            for event in message.get("events").and_then(Json::as_arr).unwrap_or(&[]) {
+                let Some([at, what]) = event.as_arr() else {
+                    continue;
+                };
+                let kind = str_field(what, "t");
+                if table.is_none() {
+                    match kind {
+                        "seated" => {
+                            let seats = what.get("seats").and_then(Json::as_arr).unwrap_or(&[]);
+                            if let Some(index) =
+                                seats.iter().position(|s| s.as_str() == Some(&mine))
+                            {
+                                table = at.as_int().map(|t| t as u64);
+                                seat = Some(index);
+                                report.table = table.unwrap_or(0);
+                                report.seat = index;
+                                subscribe(self, table, seat);
+                            }
+                        }
+                        "released" if str_field(what, "key") == mine => {
+                            report.ended = "released".into();
+                            return report;
+                        }
+                        _ => {}
+                    }
+                }
+                if table.is_none() || at.as_int() != table.map(|t| t as i64) {
+                    continue;
+                }
+                match kind {
+                    "heat" => {
+                        let inner = what.get("what").unwrap_or(&Json::Null);
+                        match str_field(inner, "t") {
+                            "phase" if started.is_none() => {
+                                started = Some((now, int_field(inner, "at")));
+                                report.join_to_round_ms =
+                                    now.duration_since(joined).as_millis() as u64;
+                            }
+                            "over" => {
+                                if let Some((at, clock)) = started {
+                                    report.wall_ms = now.duration_since(at).as_millis() as u64;
+                                    report.clock_ms = int_field(inner, "at") - clock;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    "missed"
+                        if what.get("seat").and_then(Json::as_int) == seat.map(|s| s as i64) =>
+                    {
+                        report.misses += 1
+                    }
+                    "settled" | "faulted" | "returned" => {
+                        report.ended = kind.to_string();
+                        return report;
+                    }
+                    _ => {}
+                }
+            }
+            let (Some(id), Some(my_seat)) = (table, seat) else {
+                continue;
+            };
+            // Blocks sent before the subscription named the table carry no view of it.
+            let Some(table_view) = message.get("table") else {
+                continue;
+            };
+            let summary = table_view.get("summary").unwrap_or(&Json::Null);
+            if str_field(summary, "table") != id.to_string() {
+                continue;
+            }
+            let stage = summary.get("stage").unwrap_or(&Json::Null);
+            match str_field(stage, "t") {
+                "opening" => {
+                    // The device opens only once it holds the certificate of the block in which
+                    // betting closed (GDD 10.5, step 3). A light client has just checked it; a
+                    // block that is final only through a descendant is waited out.
+                    let round = int_field(stage, "round") as u32;
+                    let certified = self.light.is_none() || matches!(seen, Some(Seen::Final(_)));
+                    if opened != Some(round) && certified {
+                        opened = Some(round);
+                        if let Some(link) = link_at(&secret, round) {
+                            report.tx_bytes += self.submit(Call::Play(PlayCall::Open {
+                                table: id,
+                                round,
+                                link,
+                            })) as u64;
+                            report.txs += 1;
+                        }
+                    }
+                }
+                "play" if acting == 0 => {
+                    let Some(view) = table_view.get("view").and_then(parse_view) else {
+                        continue;
+                    };
+                    if view.me != Some(my_seat) || view.phase.kind != PhaseKind::Act {
+                        continue;
+                    }
+                    let actions: Vec<Action> = strategy.decide(&view, &mut choice);
+                    if actions.is_empty() {
+                        continue;
+                    }
+                    for action in actions {
+                        self.seq += 1;
+                        let call = Call::Play(PlayCall::Act {
+                            table: id,
+                            seq: self.seq,
+                            action: action.to_json().canonical(),
+                        });
+                        report.tx_bytes += self.submit(call) as u64;
+                        report.txs += 1;
+                        acting += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// The value at a percentile of a sorted list.
+pub fn percentile(sorted: &[u64], p: usize) -> u64 {
+    if sorted.is_empty() {
+        0
+    } else {
+        sorted[(sorted.len() - 1) * p / 100]
+    }
+}
+
+/// Several agents' reports of their heats as one JSON report.
+pub fn summarize(reports: &[HeatReport], elapsed: Duration) -> Json {
+    let num = |v: u64| Json::Int(v as i64);
+    let mut all: Vec<u64> = reports
+        .iter()
+        .flat_map(|r| r.latencies.iter().copied())
+        .collect();
+    all.sort_unstable();
+    let mut by_table: BTreeMap<u64, Vec<&HeatReport>> = BTreeMap::new();
+    for r in reports {
+        by_table.entry(r.table).or_default().push(r);
+    }
+    let heats = by_table.iter().map(|(table, seats)| {
+        let mut joins: Vec<u64> = seats.iter().map(|r| r.join_to_round_ms).collect();
+        joins.sort_unstable();
+        let mut refused: BTreeMap<&str, i64> = BTreeMap::new();
+        for why in seats.iter().flat_map(|r| r.refused.iter()) {
+            *refused.entry(why).or_default() += 1;
+        }
+        let watcher = seats
+            .iter()
+            .max_by_key(|r| r.certificates)
+            .expect("a table has a seat");
+        Json::obj([
+            ("table", num(*table)),
+            ("seats", num(seats.len() as u64)),
+            ("ended", Json::from(watcher.ended.as_str())),
+            ("txs", num(seats.iter().map(|r| r.txs).sum())),
+            ("txBytes", num(seats.iter().map(|r| r.tx_bytes).sum())),
+            ("blocks", num(watcher.blocks)),
+            ("blockBytes", num(watcher.block_bytes)),
+            ("wallMs", num(watcher.wall_ms)),
+            ("clockMs", Json::Int(watcher.clock_ms)),
+            (
+                "joinToRoundMs",
+                Json::Arr(joins.iter().map(|j| num(*j)).collect()),
+            ),
+            ("misses", num(seats.iter().map(|r| r.misses).sum())),
+            (
+                "refused",
+                Json::Obj(
+                    refused
+                        .into_iter()
+                        .map(|(k, v)| (k.to_string(), Json::Int(v)))
+                        .collect(),
+                ),
+            ),
+            ("certificates", num(watcher.certificates)),
+            (
+                "certificatesBad",
+                num(seats.iter().map(|r| r.certificates_bad).sum()),
+            ),
+            ("proofs", num(watcher.proofs)),
+            ("proofsBad", num(seats.iter().map(|r| r.proofs_bad).sum())),
+            ("handoffs", num(watcher.handoffs)),
+        ])
+    });
+    Json::obj([
+        ("elapsedMs", num(elapsed.as_millis() as u64)),
+        ("actions", num(all.len() as u64)),
+        ("latencyP50", num(percentile(&all, 50))),
+        ("latencyP95", num(percentile(&all, 95))),
+        ("latencyP99", num(percentile(&all, 99))),
+        ("latencyMax", num(percentile(&all, 100))),
+        ("heats", Json::Arr(heats.collect())),
+    ])
+}
