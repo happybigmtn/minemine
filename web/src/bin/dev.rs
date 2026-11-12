@@ -110,6 +110,7 @@ mod native {
             players: cli.players,
             base_port: cli.base_port,
             hosts: Vec::new(),
+            house_min: true,
             start_ms: cli.start_ms,
             tick_ms: cli.tick_ms,
             delay_steps: cli.delay_steps,

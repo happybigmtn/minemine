@@ -48,6 +48,11 @@ pub struct Local {
     /// The address of each validator's host, in the order of the validators. Empty when every
     /// validator runs on this machine, which is then 127.0.0.1 for all of them.
     pub hosts: Vec<IpAddr>,
+    /// Whether every public table keeps its game's minimum of house seats (GDD section 7,
+    /// decision 62), which is the settled rule: four people and four house seats at Roulette.
+    /// Off, eight people fill a table alone and only a newcomer's waiting table has house
+    /// seats; the tests written for eight people at a table run on such a chain.
+    pub house_min: bool,
 }
 
 const HOUR: u64 = 3_600_000;
@@ -143,6 +148,7 @@ impl Local {
     /// local network's.
     pub fn table_rules(&self) -> Rules {
         let mut rules = Rules::settled(MINE);
+        rules.house_floor = self.house_min;
         if self.tick_ms > 0 {
             for tier in rules.tiers.iter_mut().skip(1) {
                 tier.tick_ms = self.tick_ms;

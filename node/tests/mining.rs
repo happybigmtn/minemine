@@ -17,6 +17,7 @@ use mine_node::{
     sim::Sim,
     types::{key_of, Call, Key},
 };
+use mine_registry::registry::Stage;
 
 const MINUTE: u64 = 60_000;
 /// Squarings in a test's piece and beacon: more than 127, below which a proof proves nothing.
@@ -34,6 +35,7 @@ fn sim() -> Sim {
         ceremony_blocks: 30,
         takeover_blocks: 10,
         hosts: Vec::new(),
+        house_min: false,
     });
     sim.check_root = true;
     sim
@@ -446,4 +448,76 @@ fn a_notice_changes_a_parameter_at_its_epoch_and_no_sooner() {
     let back = w.sim.chain.restore(&w.sim.chain.state_bytes()).unwrap();
     assert_eq!(back.kernel.params.first_grants_a_day, 7);
     assert_eq!(back.root(), w.sim.chain.root());
+}
+
+#[test]
+fn mining_results_and_notices_are_taken_only_from_a_project_place_while_the_project_runs_alone() {
+    // A minute's list and an hour's check mint MINE, and the chain does not yet verify the
+    // claims, the lot and the proofs behind them: it takes an operator's word. That trust is
+    // allowed only where the design already says the project alone could do anything (GDD 10.6:
+    // the stages Home and Spread), and only to the project's own places.
+    let mut w = World::new();
+    let hour = w.epoch();
+    w.block(MINUTE);
+    w.block(MINUTE);
+    let operator = w.sim.local.validator_key(0);
+    let account = AccountId(key(&w.sim.local.player_key(150)));
+    let calls = |minute: u8| {
+        vec![
+            Call::Minute(MinuteShares {
+                epoch: hour,
+                minute,
+                accounts: vec![account],
+            }),
+            Call::Check(HourCheck {
+                epoch: hour,
+                passed: vec![account],
+            }),
+            Call::Notice {
+                change: Change::FirstGrantsADay(7),
+                epoch: hour + 1_000,
+            },
+        ]
+    };
+    let send = |w: &mut World, minute: u8| -> Vec<String> {
+        let signed: Vec<_> = calls(minute).into_iter().map(|c| (&operator, c)).collect();
+        let txs = w.sim.sign(signed);
+        let outcome = w.sim.block(1_000, txs);
+        outcome.receipts.iter().map(|r| r.why.clone()).collect()
+    };
+    let before = w.sim.chain.kernel.clone();
+
+    // A place an outside operator holds: one operator's word is not the project's.
+    let id = key(&operator);
+    w.sim.chain.registry.operators.get_mut(&id).unwrap().project = false;
+    assert_eq!(send(&mut w, 0), ["node/not-a-project-place"; 3]);
+    w.sim.chain.registry.operators.get_mut(&id).unwrap().project = true;
+
+    // From the shared key on the project cannot decide alone, and neither can its place.
+    for stage in [Stage::SharedKey, Stage::Minority, Stage::Open] {
+        w.sim.chain.registry.stage = stage;
+        assert_eq!(
+            send(&mut w, 0),
+            [
+                "node/mining-not-verified",
+                "node/mining-not-verified",
+                "node/notice-needs-a-vote"
+            ],
+            "{stage:?}"
+        );
+    }
+    let k = &w.sim.chain.kernel;
+    assert_eq!(k.supply.unchecked, before.supply.unchecked);
+    assert_eq!(k.mining, before.mining);
+    assert_eq!(k.notices, before.notices);
+    assert_eq!(k.accounts[&account], before.accounts[&account]);
+
+    // At the first two stages a project place is taken at its word, and the kernel holds what
+    // it says to its own rules (the check is early).
+    for (minute, stage) in [(0, Stage::Home), (1, Stage::Spread)] {
+        w.sim.chain.registry.stage = stage;
+        let why = send(&mut w, minute);
+        assert_eq!(why[..2], ["", "kernel/BadCheck"], "{stage:?}");
+    }
+    assert_eq!(w.sim.chain.kernel.supply.unchecked, 2 * 250 * MINE);
 }

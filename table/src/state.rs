@@ -15,7 +15,7 @@
 use crate::entropy::{mix, round_seed, Commit, Delay, DelayOutput, Links};
 use crate::games::{catalogue, game, Game, Play};
 use crate::rules::{Event, FaultKind, Refusal, Rules};
-use crate::seating::{seat, Entrant as TickEntrant};
+use crate::seating::{seat, Entrant as TickEntrant, SeatingRules};
 use crate::snapshot::Fed;
 use mine_core::{
     hash_log, hex, keccak256, payouts, rank, Action, Hash, HeatEvent, HeatStatus, Json,
@@ -1151,7 +1151,11 @@ impl Tables {
                     });
                     if table.lobby.kind() == TableKind::Batched {
                         let buy_in = table.pool / table.seats.len() as u128;
+                        // A house seat has no rating: it is never banded.
                         for (seat, paid) in table.seats.iter().zip(&split) {
+                            if seat.house {
+                                continue;
+                            }
                             let change = (*paid as i128 - buy_in as i128) / unit as i128;
                             *self.ratings.entry(seat.key).or_insert(0) += change as i64;
                             self.dirty.insert(rating_key(&seat.key));
@@ -1487,9 +1491,23 @@ impl Tables {
             .filter(|(_, e)| matches!(e, Emitted::House(l, _, g) if *l == lobby && *g == play.id))
             .count();
         let need = want.saturating_sub(bots + asked);
-        if need == 0 {
+        self.buy_house(lobby, play, need, kernel, items);
+    }
+
+    /// Hand the kernel a buy-in for each of `need` house seats of a game in a lobby, from the
+    /// project bots' keys that hold none there.
+    fn buy_house(
+        &mut self,
+        lobby: Lobby,
+        play: &'static Game,
+        need: usize,
+        kernel: &Kernel,
+        items: &mut Vec<Item>,
+    ) {
+        if need == 0 || self.clock < self.house_wait {
             return;
         }
+        let state = &self.lobbies[&lobby];
         let busy: BTreeSet<AccountId> = self
             .emitted
             .iter()
@@ -1567,6 +1585,17 @@ impl Tables {
         }
     }
 
+    /// How many house seats a table of `play` keeps at a batched tier: the game's minimum, where
+    /// the chain seats house seats and public tables keep the minimum, and never so many that
+    /// fewer than two seats are left for people.
+    fn house_at_batched(&self, play: &Game) -> usize {
+        if !(self.rules.house_seats && self.rules.house_floor) {
+            return 0;
+        }
+        play.house_min
+            .min(self.rules.seating.max_seats.saturating_sub(2))
+    }
+
     /// A batched tier (GDD section 11): on a tick the entrants are frozen; when the seed of the
     /// view after that block arrives they are split into bands and shuffled across tables.
     fn batched(
@@ -1634,9 +1663,35 @@ impl Tables {
                     // A game other than the rotation's is shuffled under its own tag.
                     tagged.extend_from_slice(&play.id.0.to_be_bytes());
                 }
-                let seating = seat(&frozen, &keccak256(&tagged), &self.rules.seating);
+                // Every table keeps its game's minimum of house seats (GDD section 7; decision
+                // 62): the people of a tick are seated at tables that many seats smaller, and
+                // each table is then given house seats the chain bought in when the tick froze.
+                let house = self.house_at_batched(play);
+                let rules = SeatingRules {
+                    min_seats: self.rules.seating.min_seats.saturating_sub(house).max(1),
+                    max_seats: self.rules.seating.max_seats.saturating_sub(house).max(1),
+                    ..self.rules.seating
+                };
+                let seating = seat(&frozen, &keccak256(&tagged), &rules);
                 rolled.extend(seating.rolled);
-                for keys in seating.tables {
+                let mut spare: Vec<AccountId> = {
+                    let mut list: Vec<(&AccountId, &Entrant)> = self.lobbies[&lobby]
+                        .entrants
+                        .iter()
+                        .filter(|(_, e)| e.house && e.game == Some(play.id))
+                        .collect();
+                    list.sort_by_key(|(_, e)| e.order);
+                    list.into_iter().map(|(k, _)| *k).collect()
+                };
+                for mut keys in seating.tables {
+                    // A table the bot pool could not give its house seats is not seated: its
+                    // people wait for the next tick.
+                    if spare.len() < house {
+                        rolled.extend(keys);
+                        continue;
+                    }
+                    let people = keys.len();
+                    keys.extend(spare.drain(..house));
                     if !self.open(
                         lobby,
                         play,
@@ -1647,9 +1702,19 @@ impl Tables {
                         items,
                         out,
                     ) {
-                        rolled.extend(keys);
+                        rolled.extend(keys.into_iter().take(people));
                     }
                 }
+            }
+            // House seats no table took are released in full; the next tick buys its own.
+            let idle: Vec<AccountId> = self.lobbies[&lobby]
+                .entrants
+                .iter()
+                .filter(|(_, e)| e.house)
+                .map(|(k, _)| *k)
+                .collect();
+            for key in idle {
+                self.release(lobby, key, items, out);
             }
             if !rolled.is_empty() {
                 out.push(Event::Rolled {
@@ -1682,8 +1747,36 @@ impl Tables {
                 state.pending = Some(PendingTick {
                     tick: now_tick,
                     target: ctx.next,
-                    frozen,
+                    frozen: frozen.clone(),
                 });
+                // The house seats the tick's tables will need are bought in now, one block
+                // before the seed that seats them: as many tables as the people of each game
+                // can make, counted without the bands, which can only make fewer.
+                let mut games: Vec<(&'static Game, usize)> = Vec::new();
+                for key in &frozen {
+                    let Some(e) = self.lobbies[&lobby].entrants.get(key) else {
+                        continue;
+                    };
+                    let play = match e.game {
+                        Some(id) => game(id).filter(|_| !kernel.suspended.contains(&id)),
+                        None => self.game_for(lobby.tier, now_tick, kernel),
+                    };
+                    let Some(play) = play else {
+                        continue;
+                    };
+                    match games.iter_mut().find(|(g, _)| g.id == play.id) {
+                        Some((_, n)) => *n += 1,
+                        None => games.push((play, 1)),
+                    }
+                }
+                for (play, people) in games {
+                    let house = self.house_at_batched(play);
+                    if house == 0 {
+                        continue;
+                    }
+                    let least = self.rules.seating.min_seats.saturating_sub(house).max(1);
+                    self.buy_house(lobby, play, (people / least) * house, kernel, items);
+                }
             }
             self.touch_lobby(&lobby);
         }

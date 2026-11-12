@@ -80,6 +80,7 @@ fn populated() -> Chain {
         ceremony_blocks: 30,
         takeover_blocks: 10,
         hosts: Vec::new(),
+        house_min: false,
     };
     let mut chain = local.chain();
     let s = &mut chain.kernel;

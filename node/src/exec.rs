@@ -926,6 +926,40 @@ impl Chain {
         self.root = self.tree.root();
     }
 
+    /// Whether `signer` may send a call that only an operator may send: a minute's shares, an
+    /// hour's check or a notice. Other calls are not this rule's and pass.
+    ///
+    /// **A minute's shares and an hour's check mint MINE, and the chain does not yet verify
+    /// them.** In the design they follow from mining state under the state root (each account's
+    /// claim finalized in the mining lane, the lot drawn from the hour's beacon, the answers
+    /// finalized), so every validator recomputes them and none can assert them. Until that is
+    /// built they are an operator's word, and the chain takes that word only where the design
+    /// already says the project alone could break any rule (GDD 10.6: the stages Home and
+    /// Spread), and only from a place the project holds. From the shared key on they are
+    /// refused: this trust must not survive those stages. A notice is held to the same two
+    /// conditions; from the shared key on it needs the places' vote, which is not built.
+    pub fn operator_call(&self, signer: &Key, call: &Call) -> Result<(), &'static str> {
+        let mining = match call {
+            Call::Minute(_) | Call::Check(_) => true,
+            Call::Notice { .. } => false,
+            _ => return Ok(()),
+        };
+        let Some(place) = self.place_of(signer) else {
+            return Err("node/not-seated");
+        };
+        if self.registry.holder(place) != Holder::Project {
+            return Err("node/not-a-project-place");
+        }
+        if !matches!(self.registry.stage, Stage::Home | Stage::Spread) {
+            return Err(if mining {
+                "node/mining-not-verified"
+            } else {
+                "node/notice-needs-a-vote"
+            });
+        }
+        Ok(())
+    }
+
     fn place_of(&self, operator: &Key) -> Option<u8> {
         self.registry
             .places
@@ -1293,14 +1327,18 @@ impl Chain {
                             Err(r) => Err(format!("registry/{r:?}")),
                         }
                     }
-                    // What the mining layer decided, and a notice of a parameter: each is
-                    // taken from an operator that holds a place and handed to the kernel, which
-                    // holds it to its own rules (a minute once, an hour's check in order and
-                    // not early, a notice far enough ahead). A second copy is refused there.
+                    // What the mining layer decided, and a notice of a parameter. Each can
+                    // mint or move MINE, so who may send one is a rule of its own
+                    // (`Chain::operator_call`); the kernel then holds it to its rules (a minute
+                    // once, an hour's check in order and not early, a notice far enough ahead).
                     Call::Minute(_) | Call::Check(_) | Call::Notice { .. }
-                        if next.place_of(&tx.signer).is_none() =>
+                        if next.operator_call(&tx.signer, &tx.call).is_err() =>
                     {
-                        Err("node/not-seated".into())
+                        Err(next
+                            .operator_call(&tx.signer, &tx.call)
+                            .err()
+                            .unwrap_or_default()
+                            .into())
                     }
                     Call::Minute(shares) => {
                         if shares.accounts.len() > MAX_MINUTE_ACCOUNTS {
@@ -1315,17 +1353,12 @@ impl Chain {
                         Ok(Some(items.len() - 1))
                     }
                     Call::Notice { change, epoch } => {
-                        let stage = next.registry.stage;
                         let waits = next
                             .kernel
                             .notices
                             .iter()
                             .any(|n| n.change == *change && n.epoch == *epoch);
-                        if !matches!(stage, Stage::Home | Stage::Spread) {
-                            // From the shared key on, the project cannot decide alone, and a
-                            // notice needs the places' vote, which is not built.
-                            Err("node/notice-needs-a-vote".into())
-                        } else if waits {
+                        if waits {
                             Err("node/notice-already-waiting".into())
                         } else {
                             items.push(Item::Chain(ChainInput::Notice {

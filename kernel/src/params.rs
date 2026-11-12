@@ -160,8 +160,11 @@ pub struct Params {
     /// points: 4,000, two fifths (GDD 9.3, the table of rules).
     pub net_loss_repaid_bps: u32,
     /// A table with more house seats than this is a table kept waiting: allowed only at the
-    /// lowest tier, and only beside buy-ins of a grant's bound MINE (10.7, invariant 6). 3, the
-    /// largest minimum of house seats that section 7 gives a game [H; this lane's reading].
+    /// lowest tier, and only beside buy-ins of a grant's bound MINE (10.7, invariant 6). 5, the
+    /// largest minimum of house seats that section 7 gives a game with a public table: Lightning
+    /// Roulette's. Roulette, Doubt, Hold the Line and Dream Catcher keep four; Promise's six
+    /// leaves it no public table. It was 3 until the join lane switched the minimums on per
+    /// game and Roulette's four were refused [H].
     pub house_seats_most: u8,
 
     // ---- Accounts ----
@@ -346,7 +349,7 @@ impl Params {
             pool_top_bps: 100,
             pool_payout: PoolPayout::Faucet,
             net_loss_repaid_bps: 4_000,
-            house_seats_most: 3,
+            house_seats_most: 5,
             min_new_account: MINE,
             evidence_bounty: 1_000 * MINE,
             tiers: vec![MINE, 10 * MINE, 100 * MINE, 1_000 * MINE],
