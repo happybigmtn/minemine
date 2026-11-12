@@ -71,7 +71,12 @@ pub fn run(args: Args) {
     let listen = local.p2p_addr(index);
     let bootstrappers = (0..local.validators)
         .filter(|&i| i != index)
-        .map(|i| (local.validator_key(i).public_key(), local.p2p_addr(i).into()))
+        .map(|i| {
+            (
+                local.validator_key(i).public_key(),
+                local.p2p_addr(i).into(),
+            )
+        })
         .collect();
     let payload = simplex::max_payload_size::<Scheme, Digest>(dkg::MAX_PLAYERS);
     let p2p = authenticated::discovery::Config::local(

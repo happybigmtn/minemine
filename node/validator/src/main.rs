@@ -125,7 +125,9 @@ enum Command {
 }
 
 fn gateways(local: &Local) -> Vec<SocketAddr> {
-    (0..local.validators).map(|i| local.gateway_addr(i)).collect()
+    (0..local.validators)
+        .map(|i| local.gateway_addr(i))
+        .collect()
 }
 
 fn write(out: Option<String>, report: Json) {
