@@ -28,6 +28,7 @@ pub mod effect;
 pub mod input;
 mod instruct;
 pub mod invariants;
+pub mod keys;
 mod ledger;
 mod market;
 mod mining;
@@ -46,9 +47,10 @@ pub mod types;
 pub use apply::{apply, apply_in_place, apply_tracked, Key};
 pub use effect::{Effect, Refusal, Returned};
 pub use input::{
-    Beacon, BlockInputs, ChainInput, Change, HourCheck, Item, MinerShare, MiningClose,
-    MinuteShares, TableInput, Tx, TxBody,
+    Authority, Beacon, BlockInputs, ChainInput, Change, HourCheck, Item, KeyGrant, MinerShare,
+    MiningClose, MinuteShares, Signed, TableInput, Tx, TxBody,
 };
+pub use keys::{Authoriser, KeyRing, SessionKey};
 pub use num::Amount;
 pub use params::{Params, PoolPayout, ProjectKeys, TreasuryShares, EMBER, MINE};
 pub use staking::weight;

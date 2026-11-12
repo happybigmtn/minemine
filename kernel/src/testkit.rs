@@ -8,8 +8,8 @@
 
 use crate::effect::Effect;
 use crate::input::{
-    Beacon, BlockInputs, ChainInput, Change, HourCheck, Item, MinerShare, MiningClose,
-    MinuteShares, TableInput, Tx, TxBody,
+    Authority, Beacon, BlockInputs, ChainInput, Change, HourCheck, Item, KeyGrant, MinerShare,
+    MiningClose, MinuteShares, TableInput, Tx, TxBody,
 };
 use crate::invariants::{check_block, Breach};
 use crate::num::{part, Amount};
@@ -70,6 +70,33 @@ pub const USERS: u8 = 8;
 /// The keys the generator delegates to.
 pub const SESSION_KEYS: [u8; 3] = [50, 51, 52];
 
+/// The keys the generator authorises as session keys of the ordinary accounts: one more than
+/// an account may have, so that a full ring is reached.
+pub const SIGNING_KEYS: [u8; 5] = [60, 61, 62, 63, 64];
+
+/// The daily limit the generator always gives a session key, so that a property can be stated
+/// on it whatever the script re-authorises.
+pub fn limit_of(key: AccountId) -> Amount {
+    match key.0[0] {
+        60 => 5 * MINE,
+        61 => 40 * MINE,
+        62 => 400 * MINE,
+        63 => 0,
+        _ => 2_000 * MINE,
+    }
+}
+
+/// The daily tip allowance the generator always gives a session key.
+pub fn tips_of(key: AccountId) -> Amount {
+    match key.0[0] {
+        60 => MINE,
+        61 => 3 * MINE,
+        62 => 0,
+        63 => 50 * MINE,
+        _ => 10 * MINE,
+    }
+}
+
 /// The project's keys in every generated chain.
 pub fn keys() -> ProjectKeys {
     ProjectKeys {
@@ -109,6 +136,9 @@ pub fn quick_params() -> Params {
     p.pool_top_bps = 2;
     p.notice_short_days = 1;
     p.notice_long_days = 3;
+    // A session key's day and life are a few dozen blocks, so that a script crosses both.
+    p.key_day_blocks = 40;
+    p.key_life_blocks = 300;
     p
 }
 
@@ -160,7 +190,7 @@ fn tx(g: &mut Script, s: &State) -> Tx {
     if g.below(40) == 0 {
         nonce += 1;
     }
-    let body = match g.below(22) {
+    let body = match g.below(25) {
         0 | 1 => TxBody::Transfer {
             to: anyone(g),
             asset: Asset::Mine,
@@ -264,6 +294,32 @@ fn tx(g: &mut Script, s: &State) -> Tx {
             }
         }
         20 => TxBody::CancelWaiting,
+        21 | 22 => {
+            let key = id(SIGNING_KEYS[g.below(5)]);
+            TxBody::Authorise {
+                by: Authority::AccountKey,
+                grant: KeyGrant {
+                    // Now and then the account itself, which is refused.
+                    key: if g.below(30) == 0 { signer } else { key },
+                    // Mostly every scope; sometimes a part, none, or one that does not exist.
+                    scope: match g.below(6) {
+                        0 => g.byte() & 31,
+                        _ => crate::keys::EVERY_SCOPE,
+                    },
+                    limit: limit_of(key),
+                    tips: tips_of(key),
+                    expires: match g.below(8) {
+                        0 => s.height,
+                        1 => s.height + s.params.key_life_blocks + 2,
+                        _ => s.height + 2 + g.below(s.params.key_life_blocks as usize) as u64,
+                    },
+                },
+            }
+        }
+        23 => TxBody::RevokeKey {
+            by: Authority::AccountKey,
+            key: id(SIGNING_KEYS[g.below(5)]),
+        },
         _ => {
             let bps = |g: &mut Script| g.below(6) as u16 * 2_500;
             TxBody::Instruct(Instructions {
@@ -292,6 +348,67 @@ fn tx(g: &mut Script, s: &State) -> Tx {
         signer,
         nonce,
         body,
+    }
+}
+
+/// Something a session key is likely to be allowed: a buy-in at a low public tier, a leaving,
+/// a small sale or a small tip.
+fn small(g: &mut Script, s: &State) -> TxBody {
+    let tier = g.below(2) as u8;
+    match g.below(8) {
+        0..=2 => TxBody::Enter {
+            lobby: Lobby { tier, room: 0 },
+        },
+        3 => TxBody::Leave {
+            lobby: Lobby { tier, room: 0 },
+        },
+        4 | 5 => TxBody::Swap {
+            sell: if g.below(4) == 0 {
+                Asset::Ember
+            } else {
+                Asset::Mine
+            },
+            amount: (1 + g.below(40) as Amount) * MINE / 8,
+            min_out: 0,
+        },
+        _ => TxBody::Transfer {
+            to: anyone(g),
+            asset: Asset::Mine,
+            amount: (1 + g.below(24) as Amount) * MINE / 8,
+            tag: s.next_table,
+        },
+    }
+}
+
+/// A transaction as an item: signed by its account's key, or, half the time for an account
+/// that has session keys, by one of them with that key's nonce, and then mostly asking for
+/// something a session key may do. Now and then by a key the account never authorised.
+fn signed(g: &mut Script, s: &State) -> Item {
+    let mut tx = tx(g, s);
+    let ring = s.keys.get(&tx.signer).filter(|ring| !ring.keys.is_empty());
+    match (g.below(2), ring) {
+        (0, Some(ring)) => {
+            let live = ring.keys[g.below(ring.keys.len())];
+            tx.nonce = if g.below(40) == 0 {
+                live.nonce + 1
+            } else {
+                live.nonce
+            };
+            if g.below(4) != 0 {
+                tx.body = small(g, s);
+            }
+            let key = if g.below(40) == 0 {
+                id(SIGNING_KEYS[g.below(5)])
+            } else {
+                live.key
+            };
+            Item::Session { key, tx }
+        }
+        (0, None) if g.below(20) == 0 => Item::Session {
+            key: id(SIGNING_KEYS[g.below(5)]),
+            tx,
+        },
+        _ => Item::Tx(tx),
     }
 }
 
@@ -538,7 +655,7 @@ pub fn block(g: &mut Script, s: &State) -> BlockInputs {
     let mut items = Vec::new();
     for _ in 0..g.below(7) {
         items.push(match g.below(16) {
-            0..=8 => Item::Tx(tx(g, s)),
+            0..=8 => signed(g, s),
             9..=11 => Item::Table(table_input(g, s)),
             12 => Item::Mining(mining(g, s)),
             13 => Item::Minute(minute(g, s)),
@@ -595,6 +712,10 @@ pub struct Reached {
     pub ladder_moves: u64,
     /// Days on which the bot pool paid its excess to players.
     pub pool_paid: u64,
+    /// Transactions of session keys carried out.
+    pub session_txs: u64,
+    /// Transactions of session keys refused.
+    pub session_refused: u64,
 }
 
 /// A script failed an invariant.
@@ -631,6 +752,20 @@ pub fn play(
             }));
         }
         watch(&state, &inputs, &next, &effects);
+        if !matches!(effects.as_slice(), [Effect::BlockRefused(_)]) {
+            for (i, item) in inputs.items.iter().enumerate() {
+                if matches!(item, Item::Session { .. }) {
+                    let refused = effects
+                        .iter()
+                        .any(|e| matches!(e, Effect::Refused { item, .. } if *item as usize == i));
+                    if refused {
+                        reached.session_refused += 1;
+                    } else {
+                        reached.session_txs += 1;
+                    }
+                }
+            }
+        }
         for effect in &effects {
             match effect {
                 Effect::Refused { .. } | Effect::BlockRefused(_) | Effect::BeaconRefused(_) => {

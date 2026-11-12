@@ -44,6 +44,7 @@ fn leaves_that_differ(before: &State, after: &State) -> BTreeSet<Key> {
     );
     differing(&before.tables, &after.tables, Key::Table, &mut keys);
     differing(&before.sessions, &after.sessions, Key::Session, &mut keys);
+    differing(&before.keys, &after.keys, Key::Keys, &mut keys);
     differing(&before.stakes, &after.stakes, Key::Stake, &mut keys);
     differing(&before.waiting, &after.waiting, Key::Waiting, &mut keys);
     differing(

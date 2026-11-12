@@ -72,6 +72,10 @@ impl<'a> Reader<'a> {
     pub fn arr<const N: usize>(&mut self) -> Option<[u8; N]> {
         self.fixed(N)?.try_into().ok()
     }
+    /// The next byte, without taking it.
+    pub fn peek(&self) -> Option<u8> {
+        self.data.get(self.at).copied()
+    }
     /// One byte.
     pub fn u8(&mut self) -> Option<u8> {
         Some(self.fixed(1)?[0])

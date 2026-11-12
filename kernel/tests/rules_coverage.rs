@@ -20,6 +20,7 @@ fn covered_by(why: Refusal) -> (&'static str, &'static str) {
     const INSTRUCTIONS: &str = "rules_instructions.rs";
     const LADDER: &str = "rules_ladder.rs";
     const CREDITS: &str = "rules_credits.rs";
+    const KEYS: &str = "rules_keys.rs";
     match why {
         Refusal::WrongHeight => (ACCOUNTS, "a_block_with_the_wrong_height_is_refused_whole"),
         Refusal::TimeWentBack => (ACCOUNTS, "a_block_whose_time_went_back_is_refused_whole"),
@@ -157,12 +158,38 @@ fn covered_by(why: Refusal) -> (&'static str, &'static str) {
             INSTRUCTIONS,
             "instructions_whose_parts_pass_the_whole_or_that_name_the_account_itself_are_refused",
         ),
+        Refusal::NoSuchKey => (
+            KEYS,
+            "a_key_the_account_never_authorised_or_has_revoked_signs_nothing",
+        ),
+        Refusal::KeyExpired => (
+            KEYS,
+            "a_session_key_signs_up_to_its_last_height_and_not_after",
+        ),
+        Refusal::OutOfScope => (KEYS, "a_session_key_does_only_what_its_scope_names"),
+        Refusal::OverLimit => (
+            KEYS,
+            "a_session_key_spends_up_to_its_daily_limit_and_not_a_unit_more",
+        ),
+        Refusal::OverTips => (
+            KEYS,
+            "a_session_key_tips_up_to_its_daily_allowance_and_not_a_unit_more",
+        ),
+        Refusal::NotOwner => (KEYS, "a_session_key_can_neither_authorise_nor_revoke_a_key"),
+        Refusal::KeysFull => (
+            KEYS,
+            "an_account_has_at_most_four_session_keys_and_an_expired_one_makes_room",
+        ),
+        Refusal::BadKey => (
+            KEYS,
+            "a_grant_that_names_the_account_no_scope_or_a_bad_expiry_is_refused",
+        ),
     }
 }
 
 /// Every refusal. `covered_by` keeps this honest: a variant missing here is still a compile error
 /// there, and the count below is checked against the kernel's own source.
-const ALL: [Refusal; 43] = [
+const ALL: [Refusal; 51] = [
     Refusal::WrongHeight,
     Refusal::TimeWentBack,
     Refusal::NoAccount,
@@ -206,6 +233,14 @@ const ALL: [Refusal; 43] = [
     Refusal::BadNotice,
     Refusal::BadMinute,
     Refusal::BadCheck,
+    Refusal::NoSuchKey,
+    Refusal::KeyExpired,
+    Refusal::OutOfScope,
+    Refusal::OverLimit,
+    Refusal::OverTips,
+    Refusal::NotOwner,
+    Refusal::KeysFull,
+    Refusal::BadKey,
 ];
 
 /// The text of one test function in a test file: from its `fn` line to the next line that is a

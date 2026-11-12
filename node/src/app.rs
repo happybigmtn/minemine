@@ -72,6 +72,11 @@ const MAX_UNCOUNTED_PER_SIGNER: usize = 64;
 fn admissible_uncounted(state: &Chain, tx: &Tx, held: usize) -> bool {
     tx.nonce == 0 && held < MAX_UNCOUNTED_PER_SIGNER && state.admits(&tx.signer, &tx.call).is_ok()
 }
+
+/// The queue a counted transaction waits in: its signer, the session key that signed if one
+/// did, and whether its nonce is an account's or an operator's. A session key has a nonce of
+/// its own, and so a queue of its own: nothing it sends takes room from the account's key.
+type Queue = (Key, Option<Key>, bool);
 /// Blocks an uncounted transaction stays in the mempool before it is dropped.
 const UNCOUNTED_LIFE: u64 = 100;
 /// A block asked for is sent with this many of its ancestors, so that a validator catching up
@@ -347,7 +352,7 @@ pub struct App<
     schemes: BTreeMap<u64, Scheme>,
     shares: BTreeMap<u64, Share>,
     /// Counted transactions by signer and kind of nonce, then by nonce.
-    counted: BTreeMap<(Key, bool), BTreeMap<u64, Tx>>,
+    counted: BTreeMap<Queue, BTreeMap<u64, Tx>>,
     /// Uncounted transactions by id, with the finalized height they arrived at.
     uncounted: BTreeMap<Digest, (Tx, u64)>,
     verified: BTreeSet<Digest>,
@@ -919,13 +924,21 @@ impl<
         if self.verified.contains(&id) || !tx.verify(&self.genesis.config.chain_id) {
             return false;
         }
+        // A session key the account does not have, or one that may not sign this, takes no room:
+        // anybody can make a key and sign for an account that never authorised it.
+        if tx.session.is_some() && self.finalized_state().may_sign(&tx).is_err() {
+            return false;
+        }
         if tx.call.counted() {
             let state = self.finalized_state();
-            if tx.nonce < state.next_nonce(&tx.signer, &tx.call) {
+            if tx.nonce < state.next_nonce(&tx.signer, tx.session.as_ref(), &tx.call) {
                 return false;
             }
             let account = matches!(tx.call, Call::Kernel(_) | Call::Enter { .. });
-            let queue = self.counted.entry((tx.signer, account)).or_default();
+            let queue = self
+                .counted
+                .entry((tx.signer, tx.session, account))
+                .or_default();
             if queue.len() >= MAX_MEMPOOL_PER_SIGNER || queue.contains_key(&tx.nonce) {
                 return false;
             }
@@ -934,7 +947,7 @@ impl<
             let held = self
                 .uncounted
                 .values()
-                .filter(|(held, _)| held.signer == tx.signer)
+                .filter(|(held, _)| held.signer == tx.signer && held.session == tx.session)
                 .count();
             if !admissible_uncounted(&self.finalized_state(), &tx, held) {
                 return false;
@@ -952,7 +965,7 @@ impl<
     fn send_own(&mut self, call: Call) {
         let state = self.finalized_state();
         let nonce = if call.counted() {
-            state.next_nonce(&self.me, &call)
+            state.next_nonce(&self.me, None, &call)
         } else {
             0
         };
@@ -1247,11 +1260,11 @@ impl<
             true
         };
         let mut txs = Vec::new();
-        for ((signer, _), queue) in &self.counted {
+        for ((signer, session, _), queue) in &self.counted {
             let Some(first) = queue.values().next() else {
                 continue;
             };
-            let mut nonce = parent.next_nonce(signer, &first.call);
+            let mut nonce = parent.next_nonce(signer, session.as_ref(), &first.call);
             while let Some(tx) = queue.get(&nonce) {
                 if !room(tx) {
                     break;
@@ -1271,7 +1284,10 @@ impl<
             // A call that is not always in order is picked only if it is in order on the state
             // the block builds on: execution would refuse it, and it would have taken a place
             // in its lane from one that counts.
-            if parent.sendable(&tx.signer, &tx.call).is_ok() && room(tx) {
+            if parent.sendable(&tx.signer, &tx.call).is_ok()
+                && parent.may_sign(tx).is_ok()
+                && room(tx)
+            {
                 txs.push(tx.clone());
             }
         }
@@ -1492,11 +1508,11 @@ impl<
 
     fn prune(&mut self) {
         let state = self.finalized_state();
-        self.counted.retain(|(signer, _), queue| {
+        self.counted.retain(|(signer, session, _), queue| {
             let next = queue
                 .values()
                 .next()
-                .map(|tx| state.next_nonce(signer, &tx.call));
+                .map(|tx| state.next_nonce(signer, session.as_ref(), &tx.call));
             if let Some(next) = next {
                 queue.retain(|nonce, _| *nonce >= next);
             }

@@ -108,7 +108,7 @@ impl Sim {
                     let account = matches!(call, Call::Kernel(_) | Call::Enter { .. });
                     let n = used
                         .entry((signer, account))
-                        .or_insert_with(|| self.chain.next_nonce(&signer, &call));
+                        .or_insert_with(|| self.chain.next_nonce(&signer, None, &call));
                     *n += 1;
                     *n - 1
                 } else {

@@ -89,7 +89,9 @@ proptest! {
 fn the_generator_reaches_every_rule() {
     let mut all = Reached::default();
     let mut seed = 0x9e3779b97f4a7c15u64;
-    for _ in 0..300 {
+    // 400 scripts: with session keys among the generator's transactions each script plays a
+    // little less of everything else, and 300 left the bot pool's payout under its hundred.
+    for _ in 0..400 {
         let data: Vec<u8> = (0..90_000)
             .map(|_| {
                 seed ^= seed << 13;
@@ -115,6 +117,8 @@ fn the_generator_reaches_every_rule() {
         all.voided += reached.voided;
         all.ladder_moves += reached.ladder_moves;
         all.pool_paid += reached.pool_paid;
+        all.session_txs += reached.session_txs;
+        all.session_refused += reached.session_refused;
     }
     println!("{all:?}");
     assert!(
@@ -134,6 +138,10 @@ fn the_generator_reaches_every_rule() {
     );
     assert!(
         all.instructed > 300 && all.last_batches > 100 && all.refused > 10_000,
+        "{all:?}"
+    );
+    assert!(
+        all.session_txs > 1_000 && all.session_refused > 1_000,
         "{all:?}"
     );
 }

@@ -72,6 +72,10 @@ pub enum Breach {
     Ladder,
     /// The height did not rise by one, time went back, or a refused block changed the state.
     Clock,
+    /// Session keys (`keys.rs`). An account has more than it may, one twice, itself, or a scope
+    /// that does not exist; a key has spent past its limit or tipped past its allowance in a
+    /// day; a nonce went back or began under the ring's floor; or a project key has a ring.
+    Keys(AccountId),
 }
 
 /// All MINE the state holds, wherever it is.
@@ -334,6 +338,74 @@ pub fn check_state(s: &State) -> Result<(), Breach> {
             return Err(Breach::Batch);
         }
     }
+    check_keys(s)
+}
+
+/// Session keys: what holds of one state.
+fn check_keys(s: &State) -> Result<(), Breach> {
+    for (account, ring) in s.keys.iter() {
+        let bad = Err(Breach::Keys(*account));
+        if ring.keys.len() > s.params.keys_most as usize
+            || (s.is_project_key(account) && !ring.keys.is_empty())
+            || !s.accounts.contains_key(account)
+        {
+            return bad;
+        }
+        for (i, k) in ring.keys.iter().enumerate() {
+            if k.key == *account
+                || k.scope == 0
+                || k.scope & !crate::keys::EVERY_SCOPE != 0
+                || ring.keys[..i].iter().any(|other| other.key == k.key)
+            {
+                return bad;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Session keys: what holds across a block. A key's nonce never goes back, a ring's floor never
+/// falls, a key that was not there begins at or over the floor the ring had, and what a
+/// block adds to a key's counts leaves them within its terms.
+fn check_keys_block(before: &State, after: &State) -> Result<(), Breach> {
+    for (account, now) in after.keys.iter() {
+        let bad = Err(Breach::Keys(*account));
+        let was = before.keys.get(account);
+        let floor = was.map_or(0, |ring| ring.floor);
+        if now.floor < floor {
+            return bad;
+        }
+        for k in &now.keys {
+            match was.and_then(|ring| ring.get(&k.key)) {
+                Some(old) => {
+                    if k.nonce < old.nonce {
+                        return bad;
+                    }
+                    // What a block added to a count left it within the terms, unless the block
+                    // also changed the terms. (New terms may be under what was already spent.)
+                    let same_terms = k.limit == old.limit && k.tips == old.tips;
+                    let spent = k.spent != old.spent && k.spent > k.limit;
+                    let tipped = k.tipped != old.tipped && k.tipped > k.tips;
+                    if same_terms && (spent || tipped) {
+                        return bad;
+                    }
+                    // Within a day what is counted only rises.
+                    if k.day == old.day && (k.spent < old.spent || k.tipped < old.tipped) {
+                        return bad;
+                    }
+                }
+                None => {
+                    if k.nonce < floor || k.spent != 0 || k.tipped != 0 {
+                        return bad;
+                    }
+                }
+            }
+        }
+    }
+    // A ring is never removed: its floor must outlive its keys.
+    if let Some(gone) = before.keys.keys().find(|a| !after.keys.contains_key(a)) {
+        return Err(Breach::Keys(*gone));
+    }
     Ok(())
 }
 
@@ -353,6 +425,7 @@ pub fn check_block(before: &State, after: &State, effects: &[Effect]) -> Result<
         return Err(Breach::Clock);
     }
     check_state(after)?;
+    check_keys_block(before, after)?;
     let p = &after.params;
 
     // 1, 2, 12, 15. Nothing but the rules makes or destroys MINE or Embers: every change in what

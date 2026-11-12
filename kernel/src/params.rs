@@ -306,6 +306,12 @@ pub struct Params {
     pub leaves_in_ten_minutes: u32,
     /// The most swaps that waiting instructions add to one block's batch.
     pub waiting_per_block: u32,
+    /// The most session keys an account may have at once (`keys.rs`).
+    pub keys_most: u8,
+    /// The blocks in a session key's day: its limit and its tip allowance count within one.
+    pub key_day_blocks: u64,
+    /// The most blocks ahead a session key's expiry may be set.
+    pub key_life_blocks: u64,
 }
 
 impl Params {
@@ -402,6 +408,11 @@ impl Params {
             enters_a_minute: 6,
             leaves_in_ten_minutes: 3,
             waiting_per_block: 64,
+            // This lane's [H]: four keys (a phone, a browser, a paired computer and one spare);
+            // a day and thirty days at five blocks a second.
+            keys_most: 4,
+            key_day_blocks: 432_000,
+            key_life_blocks: 30 * 432_000,
         }
     }
 
@@ -505,6 +516,9 @@ impl Params {
         }
         if self.keys.fleet.len() > 10 {
             return Err("the fleet has at most ten accounts");
+        }
+        if self.keys_most == 0 || self.key_day_blocks == 0 || self.key_life_blocks == 0 {
+            return Err("an account may have no session key, or a key's day or life is nothing");
         }
         if self.fleet_faucet_parts + self.fleet_bots_parts == 0 {
             return Err("the fleet's division needs a part");

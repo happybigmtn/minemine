@@ -40,6 +40,10 @@ pub const MAX_BLOCK_BYTES: usize = 1024 * 1024;
 /// The most transactions of the chain's own lane (registry, ceremony, delay results) in a block.
 pub const CHAIN_LANE: usize = 64;
 
+/// The byte that says a transaction was signed by a session key, where a call's tag would be.
+/// The key's 32 bytes follow, and then the call. No call has this tag.
+pub const SESSION_MARK: u8 = 0x20;
+
 /// The fewest bytes a transaction is: signer, nonce, a one-byte call and the signature.
 pub const MIN_TX_BYTES: usize = 32 + 8 + 1 + 64;
 /// The fewest bytes a seed takes in a block: its length and one byte.
@@ -425,9 +429,13 @@ fn elem(r: &mut Reader<'_>) -> Option<Elem> {
 /// A signed transaction.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Tx {
-    /// The key that signed it.
+    /// The account or the operator the transaction acts for. Its own key signed, unless
+    /// `session` names another.
     pub signer: Key,
-    /// The signer's nonce, for a counted call; 0 otherwise.
+    /// The session key that signed for `signer`, if its own key did not (GDD 11, "Keys";
+    /// `docs/build/KEYS.md`). The kernel decides whether that key may.
+    pub session: Option<Key>,
+    /// The signer's nonce for a counted call, or the session key's own; 0 otherwise.
     pub nonce: u64,
     /// What it asks for.
     pub call: Call,
@@ -436,35 +444,79 @@ pub struct Tx {
 }
 
 impl Tx {
-    /// The bytes a signature is over: the chain, the signer, the nonce and the call. Naming the
-    /// chain means a transaction cannot be replayed on another one.
-    pub fn signed_bytes(chain_id: &Hash, signer: &Key, nonce: u64, call: &Call) -> Vec<u8> {
+    /// The bytes a signature is over: the chain, the account acted for, the nonce, the session
+    /// key if one signs, and the call. Naming the chain means a transaction cannot be replayed
+    /// on another one; naming the account means a key that signs for two accounts signs for
+    /// each apart; naming the session key means its signature is never an account key's.
+    pub fn signed_bytes(
+        chain_id: &Hash,
+        signer: &Key,
+        session: Option<&Key>,
+        nonce: u64,
+        call: &Call,
+    ) -> Vec<u8> {
         let mut w = Writer::default();
         w.fixed(chain_id);
         w.fixed(signer);
         w.u64(nonce);
+        if let Some(key) = session {
+            w.u8(SESSION_MARK);
+            w.fixed(key);
+        }
         call.write(&mut w);
         w.0
     }
 
-    /// Sign a call.
+    /// Sign a call with the account's or the operator's own key.
     pub fn sign(chain_id: &Hash, key: &ed25519::PrivateKey, nonce: u64, call: Call) -> Tx {
         let signer = key_of(&key.public_key());
         let signature = key.sign(
             TX_NAMESPACE,
-            &Self::signed_bytes(chain_id, &signer, nonce, &call),
+            &Self::signed_bytes(chain_id, &signer, None, nonce, &call),
         );
         Tx {
             signer,
+            session: None,
             nonce,
             call,
             signature: signature.encode().to_vec(),
         }
     }
 
-    /// Whether the signature is the signer's, on this chain.
+    /// Sign a call for `account` with a session key. `nonce` is the session key's.
+    pub fn sign_for(
+        chain_id: &Hash,
+        account: Key,
+        key: &ed25519::PrivateKey,
+        nonce: u64,
+        call: Call,
+    ) -> Tx {
+        let session = key_of(&key.public_key());
+        let signature = key.sign(
+            TX_NAMESPACE,
+            &Self::signed_bytes(chain_id, &account, Some(&session), nonce, &call),
+        );
+        Tx {
+            signer: account,
+            session: Some(session),
+            nonce,
+            call,
+            signature: signature.encode().to_vec(),
+        }
+    }
+
+    /// The key whose signature the transaction carries.
+    pub fn signed_by(&self) -> &Key {
+        self.session.as_ref().unwrap_or(&self.signer)
+    }
+
+    /// Whether the signature is the signing key's, on this chain. Whether a session key may
+    /// sign for the account is not decided here: the state decides it.
     pub fn verify(&self, chain_id: &Hash) -> bool {
-        let Some(key) = dec::<ed25519::PublicKey>(&self.signer) else {
+        if self.session == Some(self.signer) {
+            return false;
+        }
+        let Some(key) = dec::<ed25519::PublicKey>(self.signed_by()) else {
             return false;
         };
         let Some(signature) = dec::<ed25519::Signature>(&self.signature) else {
@@ -472,7 +524,13 @@ impl Tx {
         };
         key.verify(
             TX_NAMESPACE,
-            &Self::signed_bytes(chain_id, &self.signer, self.nonce, &self.call),
+            &Self::signed_bytes(
+                chain_id,
+                &self.signer,
+                self.session.as_ref(),
+                self.nonce,
+                &self.call,
+            ),
             &signature,
         )
     }
@@ -481,18 +539,34 @@ impl Tx {
     pub fn write(&self, w: &mut Writer) {
         w.fixed(&self.signer);
         w.u64(self.nonce);
+        if let Some(key) = &self.session {
+            w.u8(SESSION_MARK);
+            w.fixed(key);
+        }
         self.call.write(w);
         w.fixed(&self.signature);
     }
 
-    /// Read one transaction.
+    /// Read one transaction. A session key that is the account itself is not a form a
+    /// transaction has: the account's own key signs without the mark.
     pub fn read(r: &mut Reader<'_>) -> Option<Tx> {
         let signer = r.arr()?;
         let nonce = r.u64()?;
+        let session = if r.peek()? == SESSION_MARK {
+            r.u8()?;
+            let key: Key = r.arr()?;
+            if key == signer {
+                return None;
+            }
+            Some(key)
+        } else {
+            None
+        };
         let call = Call::read(r)?;
         let signature = r.fixed(64)?.to_vec();
         Some(Tx {
             signer,
+            session,
             nonce,
             call,
             signature,

@@ -95,6 +95,23 @@ pub enum Refusal {
     BadCheck,
     /// A change announced with too little notice, out of range, or with too many already waiting.
     BadNotice,
+    /// The key that signed is not a session key of the account, or the key to revoke is not one.
+    NoSuchKey,
+    /// The session key's last height has passed.
+    KeyExpired,
+    /// The session key's scope does not cover this, or no session key may do it.
+    OutOfScope,
+    /// The session key would pass its daily limit.
+    OverLimit,
+    /// The session key would pass its daily tip allowance.
+    OverTips,
+    /// Only the account's authoriser may add or remove its session keys.
+    NotOwner,
+    /// The account already has as many session keys as an account may.
+    KeysFull,
+    /// The grant names the account itself, no scope or an unknown one, or an expiry that has
+    /// passed or is further ahead than a key may live.
+    BadKey,
 }
 
 /// Why a table's buy-ins went back in full.

@@ -5,14 +5,52 @@ use crate::num::Amount;
 use crate::state::Instructions;
 use crate::types::{AccountId, Asset, GameId, Lobby, PlaceHolder, TableId};
 
+/// Which key the node found a transaction signed by. The kernel checks no signature: the node
+/// verifies it over bytes that name the chain, the account and, for a session key, the key, and
+/// says here which of the two it was.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Signed {
+    /// The account's own key.
+    Account,
+    /// A session key, which must be in the account's ring (`keys.rs`).
+    Session(AccountId),
+}
+
+/// What a transaction that changes an account's session keys presents as its right to. Today
+/// there is one kind, and it carries nothing: the transaction is signed by the account's own
+/// key. A credential checked by the node would be a second variant with its verified claims
+/// (`docs/build/KEYS.md`, "Where another authoriser plugs in").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Authority {
+    /// The signature of the account's own key on this transaction.
+    AccountKey,
+}
+
+/// The terms a session key is given (GDD 11, "Session keys").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeyGrant {
+    /// The key.
+    pub key: AccountId,
+    /// What it may sign, as bits of `keys::EVERY_SCOPE`.
+    pub scope: u8,
+    /// The most it may spend in a day of `Params::key_day_blocks` blocks.
+    pub limit: Amount,
+    /// The most it may tip in such a day.
+    pub tips: Amount,
+    /// The last height at which it may sign: after this block's, and at most
+    /// `Params::key_life_blocks` ahead.
+    pub expires: u64,
+}
+
 /// A transaction. The kernel does not check signatures and depends on no cryptography: the node
 /// verifies the signer's signature over the transaction's bytes before it orders it, and hands the
 /// kernel only transactions that passed. The kernel checks the nonce, so none can be replayed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Tx {
-    /// The key that signed.
+    /// The account the transaction acts for. As `Item::Tx` its own key signed; as
+    /// `Item::Session` a session key of its ring did.
     pub signer: AccountId,
-    /// Must equal the signer's nonce in the state.
+    /// Must equal the next nonce in the state: the account's, or the session key's own.
     pub nonce: u64,
     /// What it asks for.
     pub body: TxBody,
@@ -119,6 +157,21 @@ pub enum TxBody {
     CancelWaiting,
     /// Set the account's standing instructions.
     Instruct(Instructions),
+    /// Give a key the right to sign for this account on terms, or replace the terms of one that
+    /// has it. Only the account's authoriser may.
+    Authorise {
+        /// The right presented.
+        by: Authority,
+        /// The key and its terms.
+        grant: KeyGrant,
+    },
+    /// Take a session key's right away. Only the account's authoriser may.
+    RevokeKey {
+        /// The right presented.
+        by: Authority,
+        /// The session key.
+        key: AccountId,
+    },
 }
 
 /// What the table layer asks of the kernel. It can name a lobby, a seat key and a table, and it can
@@ -267,8 +320,15 @@ pub enum Change {
 /// One item of a block, in the order the block gives.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Item {
-    /// A signed transaction.
+    /// A transaction signed by its account's own key.
     Tx(Tx),
+    /// A transaction signed by a session key of the account it acts for.
+    Session {
+        /// The session key.
+        key: AccountId,
+        /// The transaction. Its nonce is the session key's.
+        tx: Tx,
+    },
     /// A decision of the table layer.
     Table(TableInput),
     /// A whole mining epoch in one item: every minute's accounts, with every check passed. It is

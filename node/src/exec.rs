@@ -344,6 +344,7 @@ fn kernel_key(key: &KernelKey) -> Vec<u8> {
         KernelKey::Hold(lobby, id) => hold_key(lobby, id),
         KernelKey::Table(id) => key2(b"kt", &id.0.to_be_bytes()),
         KernelKey::Session(id) => key2(b"ke", &id.0),
+        KernelKey::Keys(id) => key2(b"kk", &id.0),
         KernelKey::Stake(id) => key2(b"ks", &id.0),
         KernelKey::Waiting(id) => key2(b"kw", &id.0),
         KernelKey::PlayedToday(id) => revenue_key(0, id),
@@ -360,6 +361,7 @@ fn kernel_leaf(k: &Kernel, key: &KernelKey) -> Option<Vec<u8>> {
         KernelKey::Hold(lobby, id) => k.holds.get(&(*lobby, *id)).map(kcodec::hold),
         KernelKey::Table(id) => k.tables.get(id).map(kcodec::table),
         KernelKey::Session(id) => k.sessions.get(id).map(kcodec::session),
+        KernelKey::Keys(id) => k.keys.get(id).map(kcodec::keys),
         KernelKey::Stake(id) => k.stakes.get(id).map(kcodec::stake),
         KernelKey::Waiting(id) => k.waiting.get(id).map(kcodec::waiting),
         KernelKey::PlayedToday(id) => k
@@ -379,6 +381,11 @@ fn kernel_leaf(k: &Kernel, key: &KernelKey) -> Option<Vec<u8>> {
 /// The key of an account's leaf.
 pub fn account_key(account: &Key) -> Vec<u8> {
     key2(b"ka", account)
+}
+
+/// The key of the leaf that holds an account's session keys.
+pub fn keys_key(account: &Key) -> Vec<u8> {
+    key2(b"kk", account)
 }
 
 /// The key of an account's stake's leaf.
@@ -683,16 +690,55 @@ impl Chain {
     }
 
     /// The nonce a counted call of this signer must carry next: the account's for a kernel
-    /// transaction or a buy-in, the operator's for a registry input.
-    pub fn next_nonce(&self, signer: &Key, call: &Call) -> u64 {
-        match call {
-            Call::Kernel(_) | Call::Enter { .. } => self
+    /// transaction or a buy-in, or the session key's own if one signs; the operator's for a
+    /// registry input.
+    pub fn next_nonce(&self, signer: &Key, session: Option<&Key>, call: &Call) -> u64 {
+        match (call, session) {
+            (Call::Kernel(_) | Call::Enter { .. }, None) => self
                 .kernel
                 .accounts
                 .get(&AccountId(*signer))
                 .map_or(0, |a| a.nonce),
+            (Call::Kernel(_) | Call::Enter { .. }, Some(key)) => self
+                .kernel
+                .keys
+                .get(&AccountId(*signer))
+                .and_then(|ring| ring.get(&AccountId(*key)))
+                .map_or(0, |live| live.nonce),
             _ => self.registry.nonce_of(signer),
         }
+    }
+
+    /// Whether the key that signed a transaction may sign it at all on this state, in the
+    /// block after this one. The account's or operator's own key always may. A session key
+    /// may sign a kernel transaction or a buy-in if the account has it and it has not expired
+    /// (the kernel then holds it to its scope and its limits); play, if its scope has play; a
+    /// mining claim, an answer or a beacon, if its scope has mining; and nothing else.
+    ///
+    /// A validator asks this before it takes a transaction into its mempool, and a gateway
+    /// before it counts one against the account's quota: anybody can make a key and sign
+    /// for an account that never authorised it, and such a transaction must cost the account
+    /// nothing.
+    pub fn may_sign(&self, tx: &Tx) -> Result<(), String> {
+        let Some(key) = tx.session else {
+            return Ok(());
+        };
+        let scope = match &tx.call {
+            Call::Kernel(_) | Call::Enter { .. } => 0,
+            Call::Play(_) | Call::Delay { .. } => mine_kernel::keys::PLAY,
+            Call::Claim { .. } | Call::Answer { .. } | Call::Beacon { .. } => {
+                mine_kernel::keys::MINE
+            }
+            _ => return Err("node/owner-only".into()),
+        };
+        self.kernel
+            .key_may(
+                &AccountId(tx.signer),
+                &AccountId(key),
+                scope,
+                self.head.height + 1,
+            )
+            .map_err(|why| format!("kernel/{why:?}"))
     }
 
     /// The public polynomial of a term's key, if the state still holds its ceremony output.
@@ -816,6 +862,11 @@ impl Chain {
                 .iter()
                 .map(|(id, x)| (key2(b"kw", &id.0), kcodec::waiting(x))),
         );
+        out.extend(
+            k.keys
+                .iter()
+                .map(|(id, ring)| (key2(b"kk", &id.0), kcodec::keys(ring))),
+        );
         let r = &k.revenue;
         for (kind, map) in [&r.played_today, &r.played_closed].into_iter().enumerate() {
             out.extend(
@@ -886,6 +937,7 @@ impl Chain {
                 .map(kcodec::table),
             [b'k', b'e', rest @ ..] => k.sessions.get(&account(rest)?).map(kcodec::session),
             [b'k', b'w', rest @ ..] => k.waiting.get(&account(rest)?).map(kcodec::waiting),
+            [b'k', b'k', rest @ ..] => k.keys.get(&account(rest)?).map(kcodec::keys),
             [b'k', b'r', kind, rest @ ..] => {
                 let r = &k.revenue;
                 let map = match kind {
@@ -1311,13 +1363,25 @@ impl Chain {
         let mut beacon: Option<Beacon> = None;
         for tx in &block.txs {
             let signer = AccountId(tx.signer);
+            let tx_session = tx.session.map(AccountId);
+            // A kernel transaction or a buy-in of a session key is the kernel's to judge, at its
+            // place in the block. Anything else a session key signs moves no money, and is
+            // judged here on the state the block builds on: so a key authorised in this block
+            // plays and mines from the next, and one revoked in this block until its end.
+            let kernels = matches!(tx.call, Call::Kernel(_) | Call::Enter { .. });
+            let by = |tx: mine_kernel::Tx| match tx_session {
+                Some(key) => Item::Session { key, tx },
+                None => Item::Tx(tx),
+            };
             let verdict: Result<Option<usize>, String> = if !tx.call.counted() && tx.nonce != 0 {
                 Err("node/nonce-not-zero".into())
+            } else if let (false, Err(why)) = (kernels, self.may_sign(tx)) {
+                Err(why)
             } else {
                 match &tx.call {
                     Call::Kernel(TxBody::Enter { .. }) => Err("node/bare-enter".into()),
                     Call::Kernel(body) => {
-                        items.push(Item::Tx(mine_kernel::Tx {
+                        items.push(by(mine_kernel::Tx {
                             signer,
                             nonce: tx.nonce,
                             body: body.clone(),
@@ -1334,7 +1398,7 @@ impl Chain {
                             Err("node/pinned-other-rules".into())
                         } else {
                             let body = TxBody::Enter { lobby: *lobby };
-                            items.push(Item::Tx(mine_kernel::Tx {
+                            items.push(by(mine_kernel::Tx {
                                 signer,
                                 nonce: tx.nonce,
                                 body,

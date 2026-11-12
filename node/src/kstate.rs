@@ -86,6 +86,11 @@ impl KernelBytes for State {
         }
         amounts(&mut w, &self.revenue.played_today);
         amounts(&mut w, &self.revenue.played_closed);
+        w.count(self.keys.len());
+        for (id, ring) in &self.keys {
+            w.fixed(&id.0);
+            w.bytes(&kcodec::keys(ring));
+        }
         w.0
     }
 
@@ -148,6 +153,10 @@ impl KernelBytes for State {
         }
         s.revenue.played_today = read_amounts(&mut r)?;
         s.revenue.played_closed = read_amounts(&mut r)?;
+        for _ in 0..r.count_of(36)? {
+            s.keys
+                .insert(AccountId(r.arr()?), kcodec::read_keys(r.bytes()?)?);
+        }
         r.done().then_some(s)
     }
 }

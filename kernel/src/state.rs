@@ -477,6 +477,8 @@ pub struct State {
     pub suspended: Set<GameId>,
     /// Session keys and mandates, by key.
     pub sessions: Map<AccountId, Session>,
+    /// Session keys, by the account they sign for (`keys.rs`).
+    pub keys: Map<AccountId, crate::keys::KeyRing>,
     /// Stakes, by account.
     pub stakes: Map<AccountId, Stake>,
     /// The Ember's pool.
@@ -556,6 +558,7 @@ impl State {
             next_table: 0,
             suspended: Set::new(),
             sessions: Map::new(),
+            keys: Map::new(),
             stakes: Map::new(),
             pool: Pool {
                 embers: params.pool_embers,

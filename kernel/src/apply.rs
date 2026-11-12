@@ -2,7 +2,8 @@
 //! block's time, no randomness but the block's beacon, no I/O.
 
 use crate::effect::{Effect, Refusal};
-use crate::input::{BlockInputs, ChainInput, Change, Item, TableInput, Tx, TxBody};
+use crate::input::{BlockInputs, ChainInput, Change, Item, Signed, TableInput, Tx, TxBody};
+use crate::keys::{self, Cost};
 use crate::num::{add, Amount};
 use crate::state::{Instructions, Notice, State};
 use crate::types::{AccountId, Asset, Lobby, PlaceHolder, RuleAccount, TableId};
@@ -53,6 +54,8 @@ pub enum Key {
     Table(TableId),
     /// A delegation, in `State::sessions`.
     Session(AccountId),
+    /// An account's session keys, in `State::keys`.
+    Keys(AccountId),
     /// A stake, in `State::stakes`.
     Stake(AccountId),
     /// A waiting swap, in `State::waiting`.
@@ -80,6 +83,7 @@ pub fn apply_tracked(s: &mut State, inputs: &BlockInputs) -> (Vec<Effect>, Vec<K
     s.holds.record();
     s.tables.record();
     s.sessions.record();
+    s.keys.record();
     s.stakes.record();
     s.waiting.record();
     s.revenue.played_today.record();
@@ -101,6 +105,7 @@ pub fn apply_tracked(s: &mut State, inputs: &BlockInputs) -> (Vec<Effect>, Vec<K
     );
     changed.extend(s.tables.changed().into_iter().map(Key::Table));
     changed.extend(s.sessions.changed().into_iter().map(Key::Session));
+    changed.extend(s.keys.changed().into_iter().map(Key::Keys));
     changed.extend(s.stakes.changed().into_iter().map(Key::Stake));
     changed.extend(s.waiting.changed().into_iter().map(Key::Waiting));
     changed.extend(
@@ -183,6 +188,7 @@ pub(crate) fn step(s: &mut State, inputs: &BlockInputs) -> Vec<Effect> {
     for (i, item) in inputs.items.iter().enumerate() {
         let done = match item {
             Item::Tx(tx) => transact(s, tx, &mut lanes),
+            Item::Session { key, tx } => transact_for(s, *key, tx, &mut lanes),
             Item::Table(input) => table(s, input, &mut fx),
             Item::Mining(close) => {
                 if lanes.mining >= s.params.mining_lane {
@@ -348,6 +354,117 @@ fn transact(s: &mut State, tx: &Tx, lanes: &mut Lanes) -> Result<(), Refusal> {
         }
         account.lane.general += 1;
     }
+    carry_out(s, tx, Signed::Account)
+}
+
+/// One transaction signed by a session key of the account it acts for (`keys.rs`).
+///
+/// A key the account does not have, or one that has expired, changes nothing at all. Past the
+/// key's own nonce, its nonce and its own allowance are spent whether or not the transaction is
+/// then refused, as an account's are; the account's nonce and allowance are never touched, so a
+/// session key cannot delay what the account's own key sends.
+fn transact_for(s: &mut State, key: AccountId, tx: &Tx, lanes: &mut Lanes) -> Result<(), Refusal> {
+    let who = tx.signer;
+    if !s.accounts.contains_key(&who) {
+        return Err(Refusal::NoAccount);
+    }
+    let live = s
+        .keys
+        .get(&who)
+        .and_then(|ring| ring.get(&key))
+        .copied()
+        .ok_or(Refusal::NoSuchKey)?;
+    if s.height > live.expires {
+        return Err(Refusal::KeyExpired);
+    }
+    if live.nonce != tx.nonce || live.nonce == u64::MAX {
+        return Err(Refusal::BadNonce);
+    }
+    let play = matches!(tx.body, TxBody::Enter { .. } | TxBody::Leave { .. });
+    if play {
+        if lanes.play >= s.params.play_lane {
+            return Err(Refusal::LaneFull);
+        }
+    } else {
+        if lanes.general >= s.params.general_lane {
+            return Err(Refusal::LaneFull);
+        }
+        let used = if live.general_epoch == s.epoch {
+            live.general
+        } else {
+            0
+        };
+        if used >= s.params.general_allowance {
+            return Err(Refusal::AllowanceSpent);
+        }
+    }
+    let (epoch, day) = (s.epoch, s.key_day());
+    let (limit, tips, scope) = (live.limit, live.tips, live.scope);
+    // The key's nonce, its allowance and its day move here, in the one place a session key's
+    // record changes outside `keys::authorise` and `keys::revoke`.
+    let (spent, tipped) = {
+        let live = session_key(s, who, key)?;
+        live.nonce += 1;
+        if play {
+            lanes.play += 1;
+        } else {
+            lanes.general += 1;
+            if live.general_epoch != epoch {
+                live.general_epoch = epoch;
+                live.general = 0;
+            }
+            live.general += 1;
+        }
+        if live.day != day {
+            live.day = day;
+            live.spent = 0;
+            live.tipped = 0;
+        }
+        (live.spent, live.tipped)
+    };
+    let (needs, cost) = keys::price(s, &tx.body)?;
+    if scope & needs != needs {
+        return Err(Refusal::OutOfScope);
+    }
+    match cost {
+        Cost::Free => {}
+        Cost::Spend(amount) => {
+            if spent.checked_add(amount).is_none_or(|all| all > limit) {
+                return Err(Refusal::OverLimit);
+            }
+        }
+        Cost::Tip(amount) => {
+            if tipped.checked_add(amount).is_none_or(|all| all > tips) {
+                return Err(Refusal::OverTips);
+            }
+        }
+    }
+    carry_out(s, tx, Signed::Session(key))?;
+    // Counted only once the transaction's own rule has carried it out: a refusal moved nothing.
+    let live = session_key(s, who, key)?;
+    match cost {
+        Cost::Free => {}
+        Cost::Spend(amount) => live.spent = add(live.spent, amount),
+        Cost::Tip(amount) => live.tipped = add(live.tipped, amount),
+    }
+    Ok(())
+}
+
+/// The record of a session key that is known to be in its account's ring.
+fn session_key(
+    s: &mut State,
+    account: AccountId,
+    key: AccountId,
+) -> Result<&mut keys::SessionKey, Refusal> {
+    s.keys
+        .get_mut(&account)
+        .and_then(|ring| ring.keys.iter_mut().find(|k| k.key == key))
+        .ok_or(Refusal::NoSuchKey)
+}
+
+/// A transaction's own rule, for the account it acts for.
+fn carry_out(s: &mut State, tx: &Tx, signed: Signed) -> Result<(), Refusal> {
+    let who = tx.signer;
     match &tx.body {
         TxBody::Transfer {
             to,
@@ -383,6 +500,8 @@ fn transact(s: &mut State, tx: &Tx, lanes: &mut Lanes) -> Result<(), Refusal> {
         } => market::set_waiting(s, who, *sell, *amount, *min_out, *then_stake),
         TxBody::CancelWaiting => market::cancel_waiting(s, who),
         TxBody::Instruct(i) => instruct::set(s, who, *i),
+        TxBody::Authorise { by, grant } => keys::authorise(s, who, signed, *by, grant),
+        TxBody::RevokeKey { by, key } => keys::revoke(s, who, signed, *by, *key),
     }
 }
 

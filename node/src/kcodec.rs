@@ -6,9 +6,92 @@
 use crate::codec::{Reader, Writer};
 use mine_kernel::{
     state::{Hold, LaneUse, Notice, Seat, Session, Share, Table, Waiting},
-    Account, AccountId, Asset, Change, EmberRule, GameId, Instructions, Lobby, Payee, PlaceHolder,
-    Stake, State, TableKind, TxBody,
+    Account, AccountId, Asset, Authoriser, Authority, Change, EmberRule, GameId, Instructions,
+    KeyGrant, KeyRing, Lobby, Payee, PlaceHolder, SessionKey, Stake, State, TableKind, TxBody,
 };
+
+/// The version of the leaf that holds an account's session keys. A leaf that begins with
+/// another byte is not read.
+const KEYS_VERSION: u8 = 1;
+/// The tag of the one kind of authoriser there is: the account's own key. A second kind takes
+/// the next tag, and whatever it needs follows the tag (`docs/build/KEYS.md`).
+const BY_ACCOUNT_KEY: u8 = 0;
+
+fn authority(w: &mut Writer, by: &Authority) {
+    match by {
+        Authority::AccountKey => w.u8(BY_ACCOUNT_KEY),
+    }
+}
+
+fn read_authority(r: &mut Reader<'_>) -> Option<Authority> {
+    match r.u8()? {
+        BY_ACCOUNT_KEY => Some(Authority::AccountKey),
+        _ => None,
+    }
+}
+
+/// The leaf of an account's session keys: a version, who may change them, the floor under a
+/// new key's nonce, and each key with its terms and its counts.
+pub fn keys(ring: &KeyRing) -> Vec<u8> {
+    let mut w = Writer::default();
+    w.u8(KEYS_VERSION);
+    match ring.authoriser {
+        Authoriser::AccountKey => w.u8(BY_ACCOUNT_KEY),
+    }
+    w.u64(ring.floor);
+    w.count(ring.keys.len());
+    for k in &ring.keys {
+        w.fixed(&k.key.0);
+        w.u8(k.scope);
+        w.u128(k.limit);
+        w.u128(k.tips);
+        w.u64(k.expires);
+        w.u64(k.nonce);
+        w.u64(k.day);
+        w.u128(k.spent);
+        w.u128(k.tipped);
+        w.u64(k.general_epoch);
+        w.u32(k.general);
+    }
+    w.0
+}
+
+/// The bytes one session key takes in its account's leaf.
+pub const SESSION_KEY_BYTES: usize = 32 + 1 + 16 + 16 + 8 + 8 + 8 + 16 + 16 + 8 + 4;
+
+/// An account's session keys from their leaf.
+pub fn read_keys(leaf: &[u8]) -> Option<KeyRing> {
+    let mut r = Reader::new(leaf);
+    if r.u8()? != KEYS_VERSION {
+        return None;
+    }
+    let authoriser = match r.u8()? {
+        BY_ACCOUNT_KEY => Authoriser::AccountKey,
+        _ => return None,
+    };
+    let floor = r.u64()?;
+    let mut keys = Vec::new();
+    for _ in 0..r.count_of(SESSION_KEY_BYTES)? {
+        keys.push(SessionKey {
+            key: AccountId(r.arr()?),
+            scope: r.u8()?,
+            limit: r.u128()?,
+            tips: r.u128()?,
+            expires: r.u64()?,
+            nonce: r.u64()?,
+            day: r.u64()?,
+            spent: r.u128()?,
+            tipped: r.u128()?,
+            general_epoch: r.u64()?,
+            general: r.u32()?,
+        });
+    }
+    r.done().then_some(KeyRing {
+        authoriser,
+        floor,
+        keys,
+    })
+}
 
 fn asset(w: &mut Writer, a: Asset) {
     w.u8(match a {
@@ -187,6 +270,22 @@ pub fn tx_body(w: &mut Writer, body: &TxBody) {
             w.u8(14);
             instructions(w, i);
         }
+        // Both begin with the tag of the right presented, so that another kind of authoriser
+        // is another tag and what it carries, and the grant after it is unchanged.
+        TxBody::Authorise { by, grant } => {
+            w.u8(15);
+            authority(w, by);
+            w.fixed(&grant.key.0);
+            w.u8(grant.scope);
+            w.u128(grant.limit);
+            w.u128(grant.tips);
+            w.u64(grant.expires);
+        }
+        TxBody::RevokeKey { by, key } => {
+            w.u8(16);
+            authority(w, by);
+            w.fixed(&key.0);
+        }
     }
 }
 
@@ -242,6 +341,20 @@ pub fn read_tx_body(r: &mut Reader<'_>) -> Option<TxBody> {
         },
         13 => TxBody::CancelWaiting,
         14 => TxBody::Instruct(read_instructions(r)?),
+        15 => TxBody::Authorise {
+            by: read_authority(r)?,
+            grant: KeyGrant {
+                key: AccountId(r.arr()?),
+                scope: r.u8()?,
+                limit: r.u128()?,
+                tips: r.u128()?,
+                expires: r.u64()?,
+            },
+        },
+        16 => TxBody::RevokeKey {
+            by: read_authority(r)?,
+            key: AccountId(r.arr()?),
+        },
         _ => return None,
     })
 }
@@ -680,6 +793,7 @@ pub fn globals(s: &State) -> Vec<u8> {
         ladder,
         notices,
         born: _,
+        keys: _,
     } = s;
     let mut w = Writer::default();
     w.u64(*height);
