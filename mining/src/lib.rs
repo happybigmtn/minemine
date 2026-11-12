@@ -5,6 +5,9 @@
 //! - [`piece`]: a minute's input, fixed when the minute opens, and the work on it.
 //! - [`claim`]: the hourly claim, the lot that picks which pieces must be proven, and the
 //!   check that proves them.
+//! - [`minute`]: the same by the minute, as the chain carries it: a claim a minute with a
+//!   commitment to the piece's output, the lot over an account's claimed minutes, and the
+//!   check of a proven minute.
 //! - [`schedule`]: how much MINE an hour and a minute may mint.
 //! - [`lane`]: the room the mining lane has, and the part kept for accounts that have
 //!   never claimed.
@@ -24,6 +27,7 @@
 pub mod claim;
 pub mod lane;
 pub mod miner;
+pub mod minute;
 pub mod odds;
 pub mod params;
 pub mod piece;

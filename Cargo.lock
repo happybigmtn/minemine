@@ -2002,6 +2002,7 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "commonware-cryptography",
+ "draupnir-mining",
  "mine-core",
  "mine-gateway",
  "mine-kernel",

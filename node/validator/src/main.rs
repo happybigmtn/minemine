@@ -3,8 +3,11 @@
 //! `validator` runs one validator with its gateway. `bots` plays whole heats through the
 //! gateways as agents. `standing` measures the lowest tier's standing start. `advance` casts
 //! the validators' votes to move from Home to Spread, which makes a rekey due. `load` opens
-//! many subscribers on one gateway and measures what it carries.
+//! many subscribers on one gateway and measures what it carries. `miners` mines with many
+//! scripted accounts through one gateway and reports what the chain did with them.
 #![forbid(unsafe_code)]
+
+mod miners;
 
 use clap::{Parser, Subcommand};
 use commonware_cryptography::Signer as _;
@@ -66,6 +69,12 @@ struct Cli {
     /// the chain: every process of a network is given the same.
     #[arg(long)]
     window_ms: Option<i64>,
+    /// A test network's own figures for mining, as `name=value` separated by commas:
+    /// `hour_ms`, `minutes`, `piece`, `beacon`, `grace_ms`, `proving_ms`, `claims_per_block`,
+    /// `claims_per_minute`, `answers_per_block` (`mine_node::local::Tuning`). They are rules
+    /// of the chain, so every process of a network is given the same.
+    #[arg(long)]
+    mining: Option<String>,
     #[command(subcommand)]
     command: Command,
 }
@@ -162,6 +171,43 @@ enum Command {
         #[arg(long)]
         out: Option<String>,
     },
+    /// Scripted miners: accounts that do each minute's piece, claim it, and answer their lot.
+    Miners {
+        /// Accounts that mine honestly, from the genesis's players.
+        #[arg(long, default_value_t = 100)]
+        accounts: usize,
+        /// The first player used. Players below 100 hold no mined MINE and are newcomers to
+        /// mining; from 100 on they have passed a check.
+        #[arg(long, default_value_t = 100)]
+        first_player: usize,
+        /// New accounts that mine honestly.
+        #[arg(long, default_value_t = 2)]
+        newcomers: usize,
+        /// Accounts that claim every minute and do no work.
+        #[arg(long, default_value_t = 1)]
+        cheats: usize,
+        /// Accounts that work and never answer their lot.
+        #[arg(long, default_value_t = 1)]
+        silent: usize,
+        /// Hours of the network to mine.
+        #[arg(long, default_value_t = 2)]
+        hours: u64,
+        #[arg(long, default_value_t = 8)]
+        threads: usize,
+        /// The validator whose gateway is used.
+        #[arg(long, default_value_t = 0)]
+        gateway: usize,
+        /// The earliest a claim is sent after its minute opened, in milliseconds.
+        #[arg(long, default_value_t = 45_000)]
+        send_from_ms: u64,
+        /// The latest.
+        #[arg(long, default_value_t = 58_000)]
+        send_to_ms: u64,
+        #[arg(long, default_value_t = 60)]
+        answers_a_second: u64,
+        #[arg(long)]
+        out: Option<String>,
+    },
 }
 
 fn gateways(local: &Local) -> Vec<SocketAddr> {
@@ -189,6 +235,10 @@ fn main() {
         .with_max_level(level)
         .with_writer(std::io::stderr)
         .init();
+    if let Some(text) = &cli.mining {
+        let tuning = mine_node::local::Tuning::parse(text).expect("--mining names figures");
+        mine_node::local::tune(tuning);
+    }
     let local = Local {
         validators: cli.validators,
         players: cli.players,
@@ -447,6 +497,38 @@ fn main() {
                     ("lagMaxMs", num(percentile(&lags, 100))),
                 ]),
             );
+        }
+        Command::Miners {
+            accounts,
+            first_player,
+            newcomers,
+            cheats,
+            silent,
+            hours,
+            threads,
+            gateway,
+            send_from_ms,
+            send_to_ms,
+            answers_a_second,
+            out,
+        } => {
+            let report = miners::run(
+                &local,
+                miners::Args {
+                    accounts,
+                    first_player,
+                    newcomers,
+                    cheats,
+                    silent,
+                    hours,
+                    threads,
+                    gateway,
+                    send_from_ms,
+                    send_to_ms,
+                    answers_a_second,
+                },
+            );
+            write(out, report);
         }
     }
 }

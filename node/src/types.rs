@@ -14,8 +14,9 @@ use commonware_cryptography::{
     bls12381::primitives::variant::MinSig, ed25519, sha256, Hasher, Sha256, Signer as _,
     Verifier as _,
 };
+use draupnir_mining::{entropy::vdf::Elem, minute::Proven};
 use mine_core::Hash;
-use mine_kernel::{AccountId, Change, GameId, HourCheck, Lobby, MinuteShares, TxBody};
+use mine_kernel::{Change, GameId, Lobby, TxBody};
 use mine_registry::{Motion, OperatorInfo};
 use mine_table::{Commit, PlayCall, SeedId};
 
@@ -120,13 +121,37 @@ pub enum Call {
     },
     /// The handoff into the latest term, with its signatures gathered (GDD 10.4).
     Handoff(Vec<u8>),
-    /// A minute of mining closed: the accounts that did its piece of work (GDD 9.1; decision
-    /// 68). The kernel divides the minute's pool among them and their shares land, provisional
-    /// until the hour's check. Sent by a seated operator from what the mining layer decided.
-    Minute(MinuteShares),
-    /// An hour's check: the accounts whose check was accepted. The kernel makes the hour final:
-    /// what passed is mined by work and what did not is void. Sent as a minute is.
-    Check(HourCheck),
+    /// An account's claim that it did a minute's piece of mining work (GDD 9.1;
+    /// `docs/build/MINING-CHAIN.md`). The signer is the account. It is the only thing a
+    /// transaction can say about who mined: a minute's list is made by execution from the
+    /// claims finalized before the minute's closing block.
+    Claim {
+        /// The minute, counted from genesis.
+        minute: u64,
+        /// The hash of the piece's result (`draupnir_mining::minute::commitment`).
+        commitment: Hash,
+    },
+    /// The answer to an account's lot for an hour: the results of the minutes the hour's
+    /// beacon picked, each with its proof. Anyone may send it for any account: a result is
+    /// bound to the account by the piece's input, and a refused answer changes nothing.
+    Answer {
+        /// The hour.
+        hour: u64,
+        /// The account answered for.
+        account: Key,
+        /// The picked minutes, in the lot's order.
+        proven: Vec<Proven>,
+    },
+    /// An hour's beacon: the result of the delay on the seed the state holds for the hour,
+    /// and its proof. Anyone may send it; the first that verifies is the beacon.
+    Beacon {
+        /// The hour.
+        hour: u64,
+        /// The delay's result.
+        output: Box<Elem>,
+        /// Its proof.
+        proof: Box<Elem>,
+    },
     /// A change of one of the parameters a notice can change, announced for an epoch (GDD 10.6).
     /// Sent by a seated operator; the kernel holds it to the notice the parameter needs.
     Notice {
@@ -137,10 +162,6 @@ pub enum Call {
     },
 }
 
-/// The most accounts one minute's item may name. A minute with more is sent in none: the lane
-/// then needs the lot for turns the mining layer describes (`docs/build/MINING.md`, 8.6).
-pub const MAX_MINUTE_ACCOUNTS: usize = 20_000;
-
 /// The lane of block space a call belongs to (GDD 10.2; `docs/build/KERNEL.md`, section 6).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lane {
@@ -150,8 +171,10 @@ pub enum Lane {
     Play,
     /// The chain's own business: the registry, the ceremony, delay results, notices.
     Chain,
-    /// What the mining layer decided: a minute's shares, an hour's check.
+    /// Claims of a minute's mining work.
     Mining,
+    /// Answers to the hour's lot: each is a few proofs to check.
+    Answers,
 }
 
 impl Call {
@@ -161,7 +184,8 @@ impl Call {
             Call::Kernel(TxBody::Enter { .. } | TxBody::Leave { .. }) => Lane::Play,
             Call::Kernel(_) => Lane::General,
             Call::Enter { .. } | Call::Play(_) => Lane::Play,
-            Call::Minute(_) | Call::Check(_) => Lane::Mining,
+            Call::Claim { .. } => Lane::Mining,
+            Call::Answer { .. } => Lane::Answers,
             _ => Lane::Chain,
         }
     }
@@ -175,8 +199,9 @@ impl Call {
                 | Call::Delay { .. }
                 | Call::DealerLog { .. }
                 | Call::Handoff(_)
-                | Call::Minute(_)
-                | Call::Check(_)
+                | Call::Claim { .. }
+                | Call::Answer { .. }
+                | Call::Beacon { .. }
                 | Call::Notice { .. }
         )
     }
@@ -266,26 +291,35 @@ impl Call {
                 w.u8(10);
                 w.bytes(bytes);
             }
-            Call::Minute(MinuteShares {
-                epoch,
-                minute,
-                accounts,
-            }) => {
-                w.u8(12);
-                w.u64(*epoch);
-                w.u8(*minute);
-                w.count(accounts.len());
-                for account in accounts {
-                    w.fixed(&account.0);
+            Call::Claim { minute, commitment } => {
+                w.u8(15);
+                w.u64(*minute);
+                w.fixed(commitment);
+            }
+            Call::Answer {
+                hour,
+                account,
+                proven,
+            } => {
+                w.u8(16);
+                w.u64(*hour);
+                w.fixed(account);
+                w.count(proven.len());
+                for p in proven {
+                    w.u8(p.minute);
+                    w.fixed(p.output.as_bytes());
+                    w.fixed(p.proof.as_bytes());
                 }
             }
-            Call::Check(HourCheck { epoch, passed }) => {
-                w.u8(13);
-                w.u64(*epoch);
-                w.count(passed.len());
-                for account in passed {
-                    w.fixed(&account.0);
-                }
+            Call::Beacon {
+                hour,
+                output,
+                proof,
+            } => {
+                w.u8(17);
+                w.u64(*hour);
+                w.fixed(output.as_bytes());
+                w.fixed(proof.as_bytes());
             }
             Call::Notice { change, epoch } => {
                 w.u8(14);
@@ -349,26 +383,31 @@ impl Call {
                 log: r.bytes()?.to_vec(),
             },
             10 => Call::Handoff(r.bytes()?.to_vec()),
-            12 => {
-                let (epoch, minute) = (r.u64()?, r.u8()?);
-                let mut accounts = Vec::new();
-                for _ in 0..r.count_of(32)? {
-                    accounts.push(AccountId(r.arr()?));
+            15 => Call::Claim {
+                minute: r.u64()?,
+                commitment: r.arr()?,
+            },
+            16 => {
+                let (hour, account) = (r.u64()?, r.arr()?);
+                let mut proven = Vec::new();
+                for _ in 0..r.count_of(Proven::BYTES)? {
+                    proven.push(Proven {
+                        minute: r.u8()?,
+                        output: elem(r)?,
+                        proof: elem(r)?,
+                    });
                 }
-                Call::Minute(MinuteShares {
-                    epoch,
-                    minute,
-                    accounts,
-                })
-            }
-            13 => {
-                let epoch = r.u64()?;
-                let mut passed = Vec::new();
-                for _ in 0..r.count_of(32)? {
-                    passed.push(AccountId(r.arr()?));
+                Call::Answer {
+                    hour,
+                    account,
+                    proven,
                 }
-                Call::Check(HourCheck { epoch, passed })
             }
+            17 => Call::Beacon {
+                hour: r.u64()?,
+                output: Box::new(elem(r)?),
+                proof: Box::new(elem(r)?),
+            },
             14 => Call::Notice {
                 change: kcodec::read_change(r)?,
                 epoch: r.u64()?,
@@ -376,6 +415,11 @@ impl Call {
             _ => return None,
         })
     }
+}
+
+/// A group element of the delay function in its one encoding: 256 bytes, refused otherwise.
+fn elem(r: &mut Reader<'_>) -> Option<Elem> {
+    Elem::from_slice(r.fixed(256)?).ok()
 }
 
 /// A signed transaction.

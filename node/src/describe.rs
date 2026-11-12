@@ -163,6 +163,29 @@ pub struct NodeRules {
     pub takeover_blocks: u64,
     /// The steps of the stand-in delay.
     pub delay_steps: u32,
+    /// Squarings in a minute's piece of mining work (GDD 9.1: sized for most of a phone's
+    /// minute; waits on a real phone).
+    pub piece_squarings: u64,
+    /// Squarings in the hourly beacon's delay.
+    pub beacon_squarings: u64,
+    /// How many of an account's claimed minutes of an hour the lot picks to be proven.
+    pub checks: u32,
+    /// How long after a minute's end its claims are still taken: the first block at least
+    /// this long after the end fixes the minute's list (`docs/build/MINING-CHAIN.md`, 2).
+    pub claim_grace_ms: u64,
+    /// The least time between an hour's beacon landing and the hour's check: the time
+    /// accounts have to answer their lot.
+    pub proving_ms: u64,
+    /// The mining lane: claims in one block. A block with more is invalid.
+    pub claims_per_block: u32,
+    /// Claims taken for one minute: 10,000, the most that was measured. The block that fixes a
+    /// minute's list costs the kernel about 19 microseconds an account, so at this many it
+    /// takes about as long as a block's interval (`docs/build/MINING-CHAIN.md`, 6).
+    pub claims_per_minute: u32,
+    /// Of those, claims from accounts that have not yet passed a check.
+    pub newcomer_claims_per_minute: u32,
+    /// Answers to the lot in one block: each is a few proofs to check.
+    pub answers_per_block: u32,
 }
 
 impl NodeRules {
@@ -175,6 +198,15 @@ impl NodeRules {
             ceremony_blocks: 100,
             takeover_blocks: 40,
             delay_steps: 200_000,
+            piece_squarings: 4_950_000,
+            beacon_squarings: 36_000_000,
+            checks: 3,
+            claim_grace_ms: 5_000,
+            proving_ms: 30 * 60_000,
+            claims_per_block: 2_000,
+            claims_per_minute: 10_000,
+            newcomer_claims_per_minute: 500,
+            answers_per_block: 16,
         }
     }
 
@@ -198,6 +230,24 @@ impl NodeRules {
                 Json::from(self.takeover_blocks.to_string()),
             ),
             ("delaySteps", Json::from(self.delay_steps)),
+            (
+                "pieceSquarings",
+                Json::from(self.piece_squarings.to_string()),
+            ),
+            (
+                "beaconSquarings",
+                Json::from(self.beacon_squarings.to_string()),
+            ),
+            ("checks", Json::from(self.checks)),
+            ("claimGraceMs", Json::from(self.claim_grace_ms.to_string())),
+            ("provingMs", Json::from(self.proving_ms.to_string())),
+            ("claimsPerBlock", Json::from(self.claims_per_block)),
+            ("claimsPerMinute", Json::from(self.claims_per_minute)),
+            (
+                "newcomerClaimsPerMinute",
+                Json::from(self.newcomer_claims_per_minute),
+            ),
+            ("answersPerBlock", Json::from(self.answers_per_block)),
         ])
     }
 }
@@ -254,8 +304,9 @@ pub fn schema() -> Json {
                 call(7, "probe", "chain", "target:32 upBps:u16 rttMs:u32"),
                 call(8, "vote", "chain", "motion:bytes"),
                 call(9, "dealerLog", "chain", "round:u64 log:bytes"),
-                call(12, "minute", "mining", "epoch:u64 minute:u8 accounts:count*32, ascending; from a seated operator"),
-                call(13, "check", "mining", "epoch:u64 passed:count*32, ascending; from a seated operator"),
+                call(15, "claim", "mining", "minute:u64 commitment:32; the signer is the account; nonce 0"),
+                call(16, "answer", "answers", "hour:u64 account:32 proven:count*(minute:u8 output:256 proof:256), in the lot's order; from anyone; nonce 0"),
+                call(17, "beacon", "chain", "hour:u64 output:256 proof:256; from anyone; nonce 0"),
                 call(14, "notice", "chain", "change:(tag:u8 value) epoch:u64; from a seated operator. Tags: 0 firstGrantsADay:u32, 1 dailyLightsADay:u32, 2 botsDailyBudget:u128, 3 rakeSplit placesBps:u32 stakersBps:u32, 4 creditKeepPpb:u64, 5 boostExtraBps:u32"),
                 call(10, "handoff", "chain", "handoff:bytes"),
             ]),
