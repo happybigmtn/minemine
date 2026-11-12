@@ -92,14 +92,19 @@ impl Page {
         Ok(signed(self.0.transfer(key(to)?, amount, nonce)))
     }
 
-    /// Follow a table, named by its number as a decimal.
-    pub fn follow(&mut self, table: &str) -> Result<(), String> {
-        self.0.follow(
+    /// Follow a table, named by its number as a decimal. False: the session is proven seated
+    /// at another table whose heat has not ended, and stays there.
+    pub fn follow(&mut self, table: &str) -> Result<bool, String> {
+        Ok(self.0.follow(
             table
                 .parse()
                 .map_err(|_| "not a table's number".to_string())?,
-        );
-        Ok(())
+        ))
+    }
+
+    /// How the pool is split by place at a table of `seats`, in basis points, as JSON.
+    pub fn payout_bps(seats: usize) -> String {
+        Json::arr(mine_core::default_payout(seats)).canonical()
     }
 
     /// A signed action at the followed table.

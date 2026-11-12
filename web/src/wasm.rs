@@ -76,7 +76,7 @@ impl WebSession {
     }
 
     /// Follow a table.
-    pub fn follow(&mut self, table: &str) -> Result<(), JsError> {
+    pub fn follow(&mut self, table: &str) -> Result<bool, JsError> {
         self.0.follow(table).map_err(|e| JsError::new(&e))
     }
 
@@ -94,4 +94,10 @@ impl WebSession {
     pub fn stats(&self) -> String {
         self.0.stats()
     }
+}
+
+/// How the pool is split by place at a table of `seats`, in basis points, as JSON.
+#[wasm_bindgen(js_name = payoutBps)]
+pub fn payout_bps(seats: u32) -> String {
+    Page::payout_bps(seats as usize)
 }

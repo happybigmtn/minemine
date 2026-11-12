@@ -607,3 +607,65 @@ fn a_page_starts_only_from_an_anchor_and_a_key() {
         .act("{\"type\":\"bet\",\"target\":\"low\",\"amount\":200}")
         .is_err());
 }
+
+#[test]
+fn a_seat_is_not_talked_off_its_table_and_keeps_its_secret() {
+    // A gateway names another table for a seat in the middle of a heat. The session stays where
+    // its proven leaf seats it, and opens the round when it comes.
+    let mut s = seated();
+    assert_eq!(s.page.follow(&(s.table + 7).to_string()), Ok(false));
+    assert_eq!(s.page.0.table(), Some(s.table));
+    let message = until_opening(&mut s);
+    let taken = blocks(&s.page.block(&message.canonical()));
+    let submit = field(&taken[0], &["submit"]).as_arr().unwrap();
+    assert_eq!(
+        submit.len(),
+        1,
+        "the seat still holds its secret and its place"
+    );
+    assert_eq!(field(&submit[0], &["kind"]).as_str(), Some("open"));
+
+    // Before any leaf has seated it, a session may be pointed at the wrong table and then at
+    // the right one: the secret of its buy-in goes with it each time.
+    let mut world = World::new(local());
+    let player = world.sim.local.player_key(0);
+    let mut page = Page::new(&world.anchor(), &key_hex(&player)).unwrap();
+    page.describe(&world.description().canonical()).unwrap();
+    let mut others = Others::new((1..8).map(|i| (world.sim.local.player_key(i), 0)).collect());
+    let enter = Json::parse(&page.enter(0, 0)).unwrap();
+    let mut txs =
+        vec![Tx::decode(&parse_hex(field(&enter, &["tx"]).as_str().unwrap()).unwrap()).unwrap()];
+    txs.extend(others.enter(&world.sim));
+    world.step(txs, true);
+    world.step(Vec::new(), true);
+    let table = world.sim.table_of(&player).unwrap();
+    assert_eq!(page.follow(&(table + 7).to_string()), Ok(true));
+    assert_eq!(page.follow(&table.to_string()), Ok(true));
+    let mut opened = false;
+    for _ in 0..200 {
+        let txs = others.play(&mut world.sim, table);
+        let published = world.step(txs, true);
+        let sub = Subscription {
+            on: true,
+            table: Some(table),
+            seat: None,
+            full: true,
+            proofs: true,
+            watch: page.0.watch(),
+        };
+        let answer =
+            Json::parse(&page.block(&block_message(&published, &sub).canonical())).unwrap();
+        // The first block the page sees is not the chain's first, so it is final by its own
+        // certificate alone.
+        for block in field(&answer, &["blocks"]).as_arr().unwrap_or(&[]) {
+            opened |= !field(block, &["submit"]).as_arr().unwrap().is_empty();
+        }
+        if opened {
+            break;
+        }
+    }
+    assert!(
+        opened,
+        "the secret went with the session to the table its leaf seats it at"
+    );
+}

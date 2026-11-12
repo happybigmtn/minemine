@@ -627,20 +627,29 @@ impl Session {
     }
 
     /// Follow table `id`: the session then expects every block message to prove that table's
-    /// leaf. The number may come from a gateway's word; the seat is taken only from the leaf.
-    pub fn follow(&mut self, id: u64) {
-        if self.table.as_ref().is_some_and(|t| t.id == id) {
-            return;
-        }
+    /// leaf. The number may come from a gateway's word, so it decides little: the seat is taken
+    /// only from the leaf, and while a proven leaf seats this account at a table whose heat has
+    /// not ended, the session stays there whatever it is told. Leaving would drop the seat's
+    /// secret and its place in the rounds, and the seat would miss every opening left.
+    /// A secret the session holds is never dropped by a change of table: it goes with it.
+    /// Returns whether the session now follows `id`.
+    pub fn follow(&mut self, id: u64) -> bool {
+        let held = match &self.table {
+            Some(t) if t.id == id => return true,
+            Some(t) if t.seat.is_some() && !t.settled => return false,
+            Some(t) => t.secret,
+            None => None,
+        };
         self.table = Some(Following {
             id,
-            secret: self.entering.map(|e| e.secret),
+            secret: self.entering.map(|e| e.secret).or(held),
             gate: Gate::default(),
             seat: None,
             leaf: None,
             opened: BTreeMap::new(),
             settled: false,
         });
+        true
     }
 
     /// An action at the table, as the game's JSON. Refused unless a proven leaf seats this
