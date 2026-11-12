@@ -258,6 +258,8 @@ pub enum Effect {
         mine_treasury: Amount,
         /// MINE carried to the next day: dust, and what nobody was there to receive.
         mine_carried: Amount,
+        /// MINE the bot pool's band took first (GDD 9.3, 9.6; decision 65).
+        mine_pool: Amount,
         /// The day's Embers: one part in 365 of those not yet paid.
         embers_budget: Amount,
         /// Embers paid to kept newcomers.
@@ -275,6 +277,17 @@ pub enum Effect {
         project: Amount,
         /// What was stored for unfilled places.
         stored: Amount,
+    },
+    /// The bot pool paid what it held above its band's top to players (decision 69).
+    PoolPaid {
+        /// What the pool held above the top.
+        excess: Amount,
+        /// What was paid out of it.
+        paid: Amount,
+        /// The accounts paid.
+        accounts: u32,
+        /// Whether it was paid as a grant of bound MINE.
+        bound: bool,
     },
     /// The ladder moved down by a power of ten, and every buy-in held in a lobby went back.
     LadderMoved {

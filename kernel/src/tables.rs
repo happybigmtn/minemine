@@ -52,8 +52,11 @@ pub(crate) fn enter(s: &mut State, signer: AccountId, lobby: Lobby) -> Result<()
     }
     let kind = lobby.kind();
     let hold = if s.params.keys.bots.contains(&signer) {
-        // Project bots sit only at the lowest tier, and lose at most the day's budget (GDD 9.3).
-        if kind != TableKind::Lowest {
+        // A house seat sits at a staked public table of any tier, never in a private room
+        // (GDD 9.3, "House seats, and the bot pool"; decisions 62 and 64; invariant 6). What the
+        // seats may lose in a day is still bounded by the day's budget: the design leaves that
+        // bound open (9.3, "What a house seat may lose in a day"), and it is a parameter.
+        if kind == TableKind::Room {
             return Err(Refusal::BotsOut);
         }
         let lost = s.budgets.bots_spent.saturating_sub(s.budgets.bots_back);
@@ -259,6 +262,22 @@ pub(crate) fn open(
             return Err(Refusal::BadSeats);
         }
     }
+    // A table kept waiting, which fills more of its seats with house seats so that it can start,
+    // sits only at the lowest tier and only beside buy-ins of a grant's bound MINE (invariant 6).
+    let (mut house, mut granted) = (0usize, true);
+    for key in seats {
+        if let Some(hold) = s.holds.get(&(lobby, *key)) {
+            if hold.payee == Payee::Bots {
+                house += 1;
+            } else if hold.bound == 0 {
+                granted = false;
+            }
+        }
+    }
+    if house > s.params.house_seats_most as usize && (lobby.kind() != TableKind::Lowest || !granted)
+    {
+        return Err(Refusal::BadSeats);
+    }
     let mut seated = Vec::with_capacity(seats.len());
     let mut pool = 0;
     for key in seats {
@@ -425,10 +444,29 @@ pub(crate) fn settle(
     let (week, today) = (s.day / 7, s.day + 1);
     let enough = s.params.newcomer_week_heats.max(1);
     let seat_rake = add(add(burned, places), stakers) / table.seats.len() as Amount;
-    for seat in &table.seats {
+    let house = table
+        .seats
+        .iter()
+        .filter(|seat| seat.payee == Payee::Bots)
+        .count();
+    let counts_as_loss = house >= s.params.net_loss_house_seats as usize;
+    for (seat, paid) in table.seats.iter().zip(split) {
         let Some(who) = earner(s, seat.payee) else {
             continue;
         };
+        if !fault && table.kind != TableKind::Room {
+            // Who played today, and what each has put in and taken out at public tables: what the
+            // rule that pays the bot pool's excess to players reads (GDD 9.3; decision 69).
+            let played = s.revenue.played_today.get(&who).copied().unwrap_or(0);
+            s.revenue
+                .played_today
+                .insert(who, add(played, table.buy_in));
+            if counts_as_loss {
+                let account = s.account(who);
+                account.table_in = add(account.table_in, table.buy_in);
+                account.table_out = add(account.table_out, *paid);
+            }
+        }
         let account = s.account(who);
         if !fault && table.kind != TableKind::Room && account.active_day == 0 {
             account.active_day = today;

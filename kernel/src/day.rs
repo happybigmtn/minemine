@@ -6,6 +6,7 @@
 use crate::effect::Effect;
 use crate::instruct;
 use crate::num::{add, checked_mul_div, mul_div, part, sub, Amount};
+use crate::payout;
 use crate::staking;
 use crate::state::{DayBudgets, State};
 use crate::types::{AccountId, PlaceHolder, RuleAccount};
@@ -27,6 +28,11 @@ pub(crate) fn roll(s: &mut State, passed: u64, effects: &mut Vec<Effect>) {
     r.price_embers_closed = r
         .price_embers_closed
         .saturating_add(core::mem::take(&mut r.price_embers_today));
+    let played = core::mem::take(&mut r.played_today);
+    for (id, amount) in played {
+        let closed = r.played_closed.get(&id).copied().unwrap_or(0);
+        r.played_closed.insert(id, add(closed, amount));
+    }
     r.pending = true;
     r.pay_epoch = 0;
     // Rake credits lose half their value every 365 days: each day they keep a fixed part.
@@ -175,18 +181,36 @@ pub(crate) fn pay(s: &mut State, effects: &mut Vec<Effect>) {
         }
     }
 
+    // The bot pool's band has first call on the day's staking revenue in MINE: all of it under
+    // the floor, a falling part inside the band, none over the top (GDD 9.3, 9.6; decision 65).
+    // Embers are not revenue for this rule.
+    let band = payout::band(s);
+    let mine_pool = band.map_or(0, |(floor, top)| {
+        payout::first_call(s.rule_balance(RuleAccount::Bots), floor, top, mine_taken)
+    });
+    s.rule_add(RuleAccount::Bots, mine_pool);
+    let for_stakers = mine_taken - mine_pool;
+    // What the pool holds above its top is paid to players, by the rule the parameters name, and
+    // not to stakers by weight (decision 69).
+    let players: Vec<(AccountId, Amount)> = core::mem::take(&mut s.revenue.played_closed)
+        .into_iter()
+        .collect();
+    if let Some((_, top)) = band {
+        pay_excess(s, top, &players, effects);
+    }
+
     // MINE: the treasury's stake first, under its cap; the rest by weight among the others.
     let mut mine_treasury = 0;
     if weight_treasury > 0 {
         let by_weight = mul_div(
-            mine_taken,
+            for_stakers,
             weight_treasury,
             add(weight_treasury, weight_others),
         );
-        mine_treasury = by_weight.min(part(mine_taken, s.params.treasury_cap_bps));
+        mine_treasury = by_weight.min(part(for_stakers, s.params.treasury_cap_bps));
         s.credit(treasury, mine_treasury);
     }
-    let for_others = mine_taken - mine_treasury;
+    let for_others = for_stakers - mine_treasury;
     let mut mine_paid = 0;
     if weight_others > 0 {
         for (id, w) in &weights {
@@ -346,10 +370,52 @@ pub(crate) fn pay(s: &mut State, effects: &mut Vec<Effect>) {
         mine_paid,
         mine_treasury,
         mine_carried,
+        mine_pool,
         embers_budget,
         embers_newcomers,
         embers_invites,
         embers_stakers,
+    });
+}
+
+/// Pays what the bot pool holds above its band's top to players (GDD 9.3; decision 69). The rule
+/// decides who and how much; this checks that it never pays more than the excess, and moves it.
+fn pay_excess(
+    s: &mut State,
+    top: Amount,
+    players: &[(AccountId, Amount)],
+    effects: &mut Vec<Effect>,
+) {
+    let excess = s.rule_balance(RuleAccount::Bots).saturating_sub(top);
+    if excess == 0 {
+        return;
+    }
+    let rule = payout::rule(s.params.pool_payout);
+    let shares = rule.divide(s, players, excess);
+    let bound = rule.pays_bound();
+    let (mut paid, mut accounts) = (0 as Amount, 0u32);
+    for share in shares {
+        // Whatever the rule returned: never more than the excess, and never to a project key.
+        let amount = share.amount.min(excess - paid);
+        if amount == 0 || s.is_project_key(&share.account) {
+            continue;
+        }
+        let account = s.account(share.account);
+        if bound {
+            account.bound = add(account.bound, amount);
+        } else {
+            account.mine = add(account.mine, amount);
+            account.repaid = add(account.repaid, amount);
+        }
+        paid = add(paid, amount);
+        accounts += 1;
+    }
+    s.rule_sub(RuleAccount::Bots, paid);
+    effects.push(Effect::PoolPaid {
+        excess,
+        paid,
+        accounts,
+        bound,
     });
 }
 

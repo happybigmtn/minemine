@@ -111,15 +111,16 @@ pub enum RuleAccount {
     PlacesStore,
     /// The bench's 4%, stored.
     Bench,
-    /// The 8% for funded seats, stored.
-    FundedSeats,
     /// The 5% for evidence.
     Evidence,
-    /// The 3% held back, with no use assigned.
+    /// The 3% held back, with no use assigned; and what the treasury would have credited to the
+    /// bot pool while the pool is inside its band (GDD 9.3, 9.9; proposed).
     HeldBack,
     /// The faucet and the daily light.
     Faucet,
-    /// The project bots' account.
+    /// The bot pool: the one account that funds the house seats at every staked public table and
+    /// receives what they win (GDD 9.3, "House seats, and the bot pool"; decisions 62, 64, 65
+    /// and 69). It is credited the treasury's shares for funded seats and for project bots.
     Bots,
     /// The market's reserve, stored for the crossing.
     MarketReserve,
@@ -129,11 +130,10 @@ pub enum RuleAccount {
 
 impl RuleAccount {
     /// Every rule-bound account, in the order their balances are stored.
-    pub const ALL: [RuleAccount; 10] = [
+    pub const ALL: [RuleAccount; 9] = [
         RuleAccount::Places,
         RuleAccount::PlacesStore,
         RuleAccount::Bench,
-        RuleAccount::FundedSeats,
         RuleAccount::Evidence,
         RuleAccount::HeldBack,
         RuleAccount::Faucet,
@@ -148,13 +148,12 @@ impl RuleAccount {
             RuleAccount::Places => 0,
             RuleAccount::PlacesStore => 1,
             RuleAccount::Bench => 2,
-            RuleAccount::FundedSeats => 3,
-            RuleAccount::Evidence => 4,
-            RuleAccount::HeldBack => 5,
-            RuleAccount::Faucet => 6,
-            RuleAccount::Bots => 7,
-            RuleAccount::MarketReserve => 8,
-            RuleAccount::Liquidity => 9,
+            RuleAccount::Evidence => 3,
+            RuleAccount::HeldBack => 4,
+            RuleAccount::Faucet => 5,
+            RuleAccount::Bots => 6,
+            RuleAccount::MarketReserve => 7,
+            RuleAccount::Liquidity => 8,
         }
     }
 }
@@ -164,7 +163,7 @@ impl RuleAccount {
 pub enum Payee {
     /// An ordinary account, playing for itself.
     Account(AccountId),
-    /// The project bots' account.
+    /// A house seat: its buy-in came from the bot pool and what it is paid goes back there.
     Bots,
     /// A session key, named by the key: a release returns to its budget, a payout goes to its owner.
     Session(AccountId),

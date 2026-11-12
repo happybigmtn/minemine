@@ -420,15 +420,25 @@ fn settle(
 fn credit_treasury(s: &mut State, amount: Amount) -> Amount {
     s.supply.treasury_credit = add(s.supply.treasury_credit, amount);
     let shares = s.params.treasury_shares.clone();
+    // The shares for funded seats and for project bots are the bot pool's, until it is inside its
+    // band: while it is at or over its floor the credit stops and is stored with what is held
+    // back (GDD 9.3, 9.9; decision 69; where it is stored is proposed).
+    let pool = if crate::payout::band(s)
+        .is_some_and(|(floor, _)| s.rule_balance(RuleAccount::Bots) >= floor)
+    {
+        RuleAccount::HeldBack
+    } else {
+        RuleAccount::Bots
+    };
     let mut left = amount;
     for (account, bps) in [
         (RuleAccount::Places, shares.places),
         (RuleAccount::Bench, shares.bench),
-        (RuleAccount::FundedSeats, shares.funded_seats),
+        (pool, shares.funded_seats),
         (RuleAccount::Evidence, shares.evidence),
         (RuleAccount::HeldBack, shares.held_back),
         (RuleAccount::Faucet, shares.faucet),
-        (RuleAccount::Bots, shares.bots),
+        (pool, shares.bots),
         (RuleAccount::MarketReserve, shares.market_reserve),
     ] {
         let piece = part(amount, bps);

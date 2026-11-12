@@ -114,10 +114,14 @@ fn the_generator_reaches_every_rule() {
         all.minutes_landed += reached.minutes_landed;
         all.voided += reached.voided;
         all.ladder_moves += reached.ladder_moves;
+        all.pool_paid += reached.pool_paid;
     }
     println!("{all:?}");
     assert!(
-        all.minutes_landed > 1_000 && all.voided > 100 && all.ladder_moves > 100,
+        all.minutes_landed > 1_000
+            && all.voided > 100
+            && all.ladder_moves > 100
+            && all.pool_paid > 100,
         "{all:?}"
     );
     assert!(

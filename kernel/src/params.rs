@@ -36,7 +36,7 @@ pub struct TreasuryShares {
     pub places: u32,
     /// The bench: 4%.
     pub bench: u32,
-    /// Funded seats: 8%.
+    /// Funded seats: 8%, credited to the bot pool (GDD 9.9).
     pub funded_seats: u32,
     /// Evidence: 5%.
     pub evidence: u32,
@@ -44,7 +44,7 @@ pub struct TreasuryShares {
     pub held_back: u32,
     /// The faucet and the daily light: 4%.
     pub faucet: u32,
-    /// The project bots: 2%.
+    /// The project bots: 2%, credited to the bot pool.
     pub bots: u32,
     /// The market's reserve: 4%.
     pub market_reserve: u32,
@@ -62,6 +62,19 @@ impl TreasuryShares {
             + self.bots
             + self.market_reserve
     }
+}
+
+/// Which rule pays the bot pool's excess to players. The owner has not chosen (decision 69): the
+/// island model proposes the faucet's rule, and names repaying net losers as the rule that needs
+/// no check of device. `payout::rule` gives the implementation of each.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PoolPayout {
+    /// Divided equally, as a grant of bound MINE, among the accounts the faucet's check has
+    /// passed and that played a heat that day.
+    Faucet,
+    /// Paid back to accounts that have lost net at public tables since they began, up to a part
+    /// of the loss.
+    NetLosers,
 }
 
 /// Every parameter of genesis.
@@ -131,6 +144,30 @@ pub struct Params {
     pub daily_lights_a_day: u32,
     /// What the project bots may lose in a day in the first era: 7,200 MINE. Halves with each era.
     pub bots_daily_budget: Amount,
+
+    // ---- The bot pool's band (GDD 9.3, "The bot pool's band"; decisions 65 and 69). The owner
+    // settled the band and that its excess reaches players; its numbers and the rule that pays
+    // are PROPOSED by the island model and wait for the owner. ----
+    /// The band's floor, in basis points of MINE in existence: 50, 0.5% [Proposed]. Under it, all
+    /// of a day's staking revenue in MINE refills the pool and the treasury's credit reaches it.
+    pub pool_floor_bps: u32,
+    /// The band's top: 100, 1% [Proposed]. What the pool holds above it is paid to players. Zero
+    /// switches the band off: the pool takes no revenue, pays nothing out, and is always credited.
+    pub pool_top_bps: u32,
+    /// The rule that pays the pool's excess to players: the faucet's [Proposed].
+    pub pool_payout: PoolPayout,
+    /// For the rule that pays net losers back: the most of a net loss that is repaid, in basis
+    /// points: 4,000, two fifths (GDD 9.3, the table of rules).
+    pub net_loss_repaid_bps: u32,
+    /// For the same rule: a heat counts toward a net loss only if at least this many house seats
+    /// sat at its table: 1. Two accounts of one owner alone at a table could otherwise pass MINE
+    /// from one to the other and be repaid two fifths of it. Zero counts every public heat.
+    /// [Proposed by the kernel lane]
+    pub net_loss_house_seats: u8,
+    /// A table with more house seats than this is a table kept waiting: allowed only at the
+    /// lowest tier, and only beside buy-ins of a grant's bound MINE (10.7, invariant 6). 3, the
+    /// largest minimum of house seats that section 7 gives a game [H; this lane's reading].
+    pub house_seats_most: u8,
 
     // ---- Accounts ----
     /// The least a transfer must leave in an account it creates: 1 MINE (Economics, "Each kind of action").
@@ -310,6 +347,12 @@ impl Params {
             first_grants_a_day: 500,
             daily_lights_a_day: 2_200,
             bots_daily_budget: 7_200 * MINE,
+            pool_floor_bps: 50,
+            pool_top_bps: 100,
+            pool_payout: PoolPayout::Faucet,
+            net_loss_repaid_bps: 4_000,
+            net_loss_house_seats: 1,
+            house_seats_most: 3,
             min_new_account: MINE,
             evidence_bounty: 1_000 * MINE,
             tiers: vec![MINE, 10 * MINE, 100 * MINE, 1_000 * MINE],
@@ -375,6 +418,14 @@ impl Params {
         {
             return Err(
                 "time and the schedule need non-zero periods and at most 64 minutes an epoch",
+            );
+        }
+        if self.pool_top_bps > 10_000
+            || (self.pool_top_bps != 0 && self.pool_floor_bps >= self.pool_top_bps)
+            || self.net_loss_repaid_bps > 10_000
+        {
+            return Err(
+                "the bot pool's band needs a floor under its top, and both under the whole",
             );
         }
         if self.treasury_shares.total() > 10_000 {

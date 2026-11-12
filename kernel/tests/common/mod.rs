@@ -71,8 +71,17 @@ pub fn fleet(n: u8) -> AccountId {
     id(120 + n)
 }
 
-/// The parameters exactly as the design settles them.
+/// The parameters as the design settles them, with the bot pool's band switched off: at the
+/// proposed band the pool is under its floor for the whole of a short test, and every MINE of
+/// staking revenue would go to it. The tests of the band (`rules_pool.rs`) use `banded`.
 pub fn settled() -> Params {
+    let mut p = banded();
+    p.pool_top_bps = 0;
+    p
+}
+
+/// The parameters exactly as the design settles them, the proposed band included.
+pub fn banded() -> Params {
     Params::settled(keys(), GENESIS_MS)
 }
 
@@ -463,12 +472,12 @@ impl Chain {
         effects
     }
 
-    /// Mines with one fleet account, every minute, until tables open. What the fleet mines goes
-    /// to the faucet's and the bots' accounts 2 : 1, which is what opens both. On the settled
-    /// parameters this takes ten epochs and both open in the same block.
+    /// Mines with one fleet account, every minute, until tables and the faucet are open. What the
+    /// fleet mines goes to the faucet's account and the bot pool 2 : 1, which is what opens both.
+    /// On the settled parameters tables open in the twelfth epoch and the faucet in the fourteenth.
     pub fn open_tables(&mut self) {
         let mut epochs = 0;
-        while self.s.opened.tables_day == 0 {
+        while self.s.opened.tables_day == 0 || !self.s.opened.faucet {
             self.mine(&[(fleet(0), ALL_MINUTES)]);
             epochs += 1;
             assert!(epochs < 1_000, "tables never opened");

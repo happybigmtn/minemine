@@ -82,7 +82,10 @@ fn covered_by(why: Refusal) -> (&'static str, &'static str) {
             TABLES,
             "there_is_nothing_to_leave_or_release_where_no_buy_in_is_held",
         ),
-        Refusal::BotsOut => (TABLES, "bots_sit_only_at_the_lowest_tiers_public_tables"),
+        Refusal::BotsOut => (
+            TABLES,
+            "house_seats_sit_at_a_public_table_of_any_tier_and_never_in_a_private_room",
+        ),
         Refusal::SessionRefused => (
             TABLES,
             "a_session_key_spends_at_most_its_budget_and_only_on_buy_ins",

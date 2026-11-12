@@ -104,6 +104,9 @@ pub fn quick_params() -> Params {
     p.ladder_days = 12;
     p.ladder_floor_buy_ins = 20_000;
     p.newcomer_weeks = 1;
+    // A band the pool crosses inside one script: 10,000 and 20,000 MINE at the first block.
+    p.pool_floor_bps = 1;
+    p.pool_top_bps = 2;
     p.notice_short_days = 1;
     p.notice_long_days = 3;
     p
@@ -590,6 +593,8 @@ pub struct Reached {
     pub voided: u64,
     /// Times the ladder moved.
     pub ladder_moves: u64,
+    /// Days on which the bot pool paid its excess to players.
+    pub pool_paid: u64,
 }
 
 /// A script failed an invariant.
@@ -644,6 +649,7 @@ pub fn play(
                 Effect::MinuteLanded { .. } => reached.minutes_landed += 1,
                 Effect::Voided { .. } => reached.voided += 1,
                 Effect::LadderMoved { .. } => reached.ladder_moves += 1,
+                Effect::PoolPaid { paid, .. } if *paid > 0 => reached.pool_paid += 1,
                 _ => {}
             }
         }

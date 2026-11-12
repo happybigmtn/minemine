@@ -124,6 +124,14 @@ pub struct Account {
     pub newcomer_drawn: Amount,
     /// The day it first finished a heat at a public table or staked, plus one; zero if never.
     pub active_day: u64,
+    /// All it has bought in for, in heats finished at public tables that count toward a
+    /// repayment (`Params::net_loss_house_seats`).
+    pub table_in: Amount,
+    /// All those heats paid it.
+    pub table_out: Amount,
+    /// What the bot pool has paid it back of its net loss (GDD 9.3, "Paid back to accounts that
+    /// have lost net since they began").
+    pub repaid: Amount,
 }
 
 /// A stake (GDD 9.6).
@@ -372,6 +380,11 @@ pub struct Revenue {
     pub price_mine_closed: Amount,
     /// The denominator for closed days.
     pub price_embers_closed: Amount,
+    /// What each account bought in for, in heats it finished today at public tables: who played
+    /// today, for the rule that pays the bot pool's excess to players (GDD 9.3; decision 69).
+    pub played_today: BTreeMap<AccountId, Amount>,
+    /// The same for closed days not yet paid.
+    pub played_closed: BTreeMap<AccountId, Amount>,
     /// Whether a closed day waits for its payment.
     pub pending: bool,
     /// The epoch at which it is paid, plus one, once a beacon has drawn it; zero until then.
@@ -444,7 +457,7 @@ pub struct State {
     /// Mining shares of hours not yet final, by epoch and account.
     pub shares: BTreeMap<(u64, AccountId), Share>,
     /// The balances of the rule-bound accounts, by `RuleAccount::index`.
-    pub rule: [Amount; 10],
+    pub rule: [Amount; 9],
     /// Mining.
     pub mining: Mining,
     /// The prologue's latches.
@@ -531,7 +544,7 @@ impl State {
             supply,
             accounts,
             shares: BTreeMap::new(),
-            rule: [0; 10],
+            rule: [0; 9],
             mining: Mining::default(),
             opened: Opened::default(),
             budgets: DayBudgets::default(),
@@ -606,6 +619,11 @@ impl State {
                 .epoch
                 .saturating_add(self.params.window_days * self.params.day_epochs)
                 >= self.ending_epoch()
+    }
+
+    /// Whether a key is one of the project's named keys, the treasury among them.
+    pub fn is_project_key(&self, key: &AccountId) -> bool {
+        *key == self.params.keys.treasury || self.is_service_key(key)
     }
 
     /// Whether a key is one of the project's named keys other than the treasury: the faucet's

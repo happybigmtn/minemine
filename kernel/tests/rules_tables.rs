@@ -52,14 +52,14 @@ fn tables_are_shut_until_the_bots_account_first_holds_its_opening_balance() {
     let mut c = Chain::settled();
     c.fund(&[(u(1), 1)]);
     c.refuse_tx(u(1), enter(LOWEST), Refusal::TablesShut);
-    for _ in 0..12 {
+    for _ in 0..10 {
         c.mine(&[(fleet(0), ALL_MINUTES)]);
     }
-    // 12 fleet hours and 2% of the 250 MINE above: 63,605 MINE, short of 72,000 (GDD 9.2).
-    assert_eq!(c.rule(RuleAccount::Bots), 63_605 * MINE);
+    // 10 fleet hours of 6,500 and 10% of the 250 MINE above: 65,025 MINE, short of 72,000 (GDD 9.2).
+    assert_eq!(c.rule(RuleAccount::Bots), 65_025 * MINE);
     c.refuse_tx(u(1), enter(LOWEST), Refusal::TablesShut);
     c.mine(&[(fleet(0), ALL_MINUTES)]);
-    assert_eq!(c.rule(RuleAccount::Bots), 68_905 * MINE);
+    assert_eq!(c.rule(RuleAccount::Bots), 71_525 * MINE);
     c.refuse_tx(u(1), enter(LOWEST), Refusal::TablesShut);
     c.mine(&[(fleet(0), ALL_MINUTES)]);
     c.run(u(1), enter(LOWEST));
@@ -677,11 +677,16 @@ fn a_bot_buys_in_from_the_bots_account_and_is_paid_back_into_it() {
 }
 
 #[test]
-fn bots_sit_only_at_the_lowest_tiers_public_tables() {
+fn house_seats_sit_at_a_public_table_of_any_tier_and_never_in_a_private_room() {
     let mut c = tables();
-    c.refuse_tx(bot(0), enter(batched(1)), Refusal::BotsOut);
-    c.refuse_tx(bot(0), enter(batched(3)), Refusal::BotsOut);
-    c.refuse_tx(bot(0), enter(room(0, 1)), Refusal::BotsOut);
+    let pool = c.rule(RuleAccount::Bots);
+    c.run(bot(0), enter(LOWEST));
+    c.run(bot(0), enter(batched(1)));
+    c.run(bot(0), enter(batched(3)));
+    // Each buy-in comes from the bot pool (GDD 9.3; decisions 62 and 64).
+    assert_eq!(c.rule(RuleAccount::Bots), pool - 1_011 * MINE);
+    c.refuse_tx(bot(1), enter(room(0, 1)), Refusal::BotsOut);
+    c.refuse_tx(bot(1), enter(room(2, 9)), Refusal::BotsOut);
 }
 
 #[test]

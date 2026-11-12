@@ -8,7 +8,7 @@ use mine_kernel::{
 };
 
 /// The ten rule-bound balances, in `RuleAccount::ALL` order.
-fn rules(c: &Chain) -> [Amount; 10] {
+fn rules(c: &Chain) -> [Amount; 9] {
     RuleAccount::ALL.map(|account| c.rule(account))
 }
 
@@ -31,11 +31,11 @@ fn one_account_alone_in_a_minute_is_credited_250_mine_and_the_treasury_the_same_
     // 20 / 4 / 8 / 5 / 3 / 4 / 2 / 4 % of 250 MINE, and half to the treasury's key.
     assert_eq!(c.rule(RuleAccount::Places), 50 * MINE);
     assert_eq!(c.rule(RuleAccount::Bench), 10 * MINE);
-    assert_eq!(c.rule(RuleAccount::FundedSeats), 20 * MINE);
     assert_eq!(c.rule(RuleAccount::Evidence), 125 * MINE / 10);
     assert_eq!(c.rule(RuleAccount::HeldBack), 75 * MINE / 10);
     assert_eq!(c.rule(RuleAccount::Faucet), 10 * MINE);
-    assert_eq!(c.rule(RuleAccount::Bots), 5 * MINE);
+    // The bot pool: the 8% for funded seats and the 2% for project bots (GDD 9.9).
+    assert_eq!(c.rule(RuleAccount::Bots), 25 * MINE);
     assert_eq!(c.rule(RuleAccount::MarketReserve), 10 * MINE);
     assert_eq!(c.rule(RuleAccount::PlacesStore), 0);
     assert_eq!(c.rule(RuleAccount::Liquidity), 0);
@@ -148,7 +148,7 @@ fn a_minute_nobody_mined_mints_nothing_for_miners_or_the_treasury() {
     );
     assert_eq!(c.s.supply, before.supply);
     assert_eq!(c.s.accounts, before.accounts);
-    assert_eq!(rules(&c), [0; 10]);
+    assert_eq!(rules(&c), [0; 9]);
     // The hour is passed over all the same: it cannot be closed again.
     assert_eq!(c.s.mining.next_epoch, 1);
     // An hour with 59 empty minutes mints one minute's pool, not the hour's.
@@ -170,12 +170,12 @@ fn what_a_fleet_account_mines_goes_two_to_one_to_the_faucet_and_the_bots() {
             shares: 1,
         }]
     );
-    // The share: 166.66... to the faucet (rounded down), the rest to the bots. The treasury's
-    // credit adds its 4% and 2% of 250.
+    // The share: 166.66... to the faucet (rounded down), the rest to the bot pool. The treasury's
+    // credit adds its 4% to the faucet, and its 8% and 2% of 250 to the pool.
     let faucet = 166_666_666_666_666_666_666;
     let bots = 250 * MINE - faucet;
     assert_eq!(c.rule(RuleAccount::Faucet), faucet + 10 * MINE);
-    assert_eq!(c.rule(RuleAccount::Bots), bots + 5 * MINE);
+    assert_eq!(c.rule(RuleAccount::Bots), bots + 25 * MINE);
     // The fleet's own key holds nothing: its MINE is rule-bound.
     assert_eq!(c.credited_of(fleet(0)), 0);
     assert_eq!(c.bound_of(fleet(0)), 0);
@@ -200,7 +200,7 @@ fn the_fleet_shares_a_minute_equally_with_everyone_else() {
     );
     assert_eq!(
         c.rule(RuleAccount::Bots),
-        2 * (each - faucet_part) + total * 200 / 10_000
+        2 * (each - faucet_part) + total * 800 / 10_000 + total * 200 / 10_000
     );
 }
 
@@ -370,35 +370,39 @@ fn the_fleet_stops_for_good_after_its_share_was_under_five_percent_for_the_state
 }
 
 #[test]
-fn on_the_settled_numbers_the_faucet_and_tables_open_at_the_fleets_fourteenth_hour() {
+fn on_the_settled_numbers_tables_open_at_the_fleets_twelfth_hour_and_the_faucet_at_its_fourteenth()
+{
     let mut c = Chain::settled();
-    for _ in 0..13 {
+    for _ in 0..11 {
         let effects = c.mine(&[(fleet(0), ALL_MINUTES)]);
         assert_eq!(count(&effects, |e| matches!(e, Effect::Opened(_))), 0);
     }
-    // Each hour: 10,000 + 600 to the faucet, 5,000 + 300 to the bots.
-    assert_eq!(c.rule(RuleAccount::Faucet), 137_800 * MINE);
-    assert_eq!(c.rule(RuleAccount::Bots), 68_900 * MINE);
+    // Each hour: 10,000 + 600 to the faucet, 5,000 + 1,500 to the bot pool.
+    assert_eq!(c.rule(RuleAccount::Faucet), 116_600 * MINE);
+    assert_eq!(c.rule(RuleAccount::Bots), 71_500 * MINE);
     assert!(!c.s.opened.faucet && c.s.opened.tables_day == 0);
     let effects = c.mine(&[(fleet(0), ALL_MINUTES)]);
     assert_eq!(
         effects,
         vec![
             Effect::Mined {
-                epoch: 13,
+                epoch: 11,
                 miners: 15_000 * MINE,
                 treasury: 15_000 * MINE,
                 builders: 7_500 * MINE,
                 shares: 60,
             },
-            Effect::Opened(1),
             Effect::Opened(2),
         ]
     );
-    assert_eq!(c.rule(RuleAccount::Faucet), 148_400 * MINE);
-    assert_eq!(c.rule(RuleAccount::Bots), 74_200 * MINE);
-    assert!(c.s.opened.faucet);
+    assert_eq!(c.rule(RuleAccount::Bots), 78_000 * MINE);
     assert_eq!(c.s.opened.tables_day, c.s.day + 1);
+    let effects = c.mine(&[(fleet(0), ALL_MINUTES)]);
+    assert_eq!(count(&effects, |e| matches!(e, Effect::Opened(_))), 0);
+    let effects = c.mine(&[(fleet(0), ALL_MINUTES)]);
+    assert_eq!(count(&effects, |e| *e == Effect::Opened(1)), 1);
+    assert_eq!(c.rule(RuleAccount::Faucet), 148_400 * MINE);
+    assert!(c.s.opened.faucet);
     assert!(!c.s.opened.staking);
     // A latch opens once: the next hour reports no opening.
     let effects = c.mine(&[(fleet(0), ALL_MINUTES)]);

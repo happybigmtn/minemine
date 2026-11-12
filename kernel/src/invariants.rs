@@ -270,6 +270,23 @@ pub fn check_state(s: &State) -> Result<(), Breach> {
         {
             return Err(Breach::Held);
         }
+        // 6. A house seat never sits in a private room, and a table with more house seats than a
+        // game's minimum is a waiting table: at the lowest tier, beside a grant's bound MINE.
+        let house = table
+            .seats
+            .iter()
+            .filter(|seat| seat.payee == Payee::Bots)
+            .count();
+        let waiting_ok = table.kind == TableKind::Lowest
+            && table
+                .seats
+                .iter()
+                .all(|seat| seat.payee == Payee::Bots || seat.bound > 0);
+        if (house > 0 && table.kind == TableKind::Room)
+            || (house > p.house_seats_most as usize && !waiting_ok)
+        {
+            return Err(Breach::Held);
+        }
         for seat in &table.seats {
             let mined_ok = (seat.mined == 0 && seat.fresh == 0)
                 || (table.lobby.room == 0 && matches!(seat.payee, Payee::Account(_)));
@@ -416,14 +433,18 @@ pub fn check_block(before: &State, after: &State, effects: &[Effect]) -> Result<
                 mine_paid,
                 mine_treasury,
                 mine_carried,
+                mine_pool,
                 embers_budget,
                 embers_newcomers,
                 embers_invites,
                 ..
             } => {
                 // 11. Paid out equals taken in; the treasury's stake takes at most its cap.
-                if add(add(*mine_paid, *mine_treasury), *mine_carried) != *mine_taken
-                    || *mine_treasury > part(*mine_taken, p.treasury_cap_bps)
+                if add(
+                    add(*mine_paid, *mine_treasury),
+                    add(*mine_carried, *mine_pool),
+                ) != *mine_taken
+                    || *mine_treasury > part(*mine_taken - *mine_pool, p.treasury_cap_bps)
                 {
                     return Err(Breach::DayPayment);
                 }
@@ -432,6 +453,12 @@ pub fn check_block(before: &State, after: &State, effects: &[Effect]) -> Result<
                     || *embers_budget > before.incentives / p.incentive_days as Amount
                 {
                     return Err(Breach::EmberRule);
+                }
+            }
+            Effect::PoolPaid { excess, paid, .. } => {
+                // The pool pays players no more than it held above its top, out of itself.
+                if paid > excess {
+                    return Err(Breach::DayPayment);
                 }
             }
             Effect::BankTraded { sell, amount, .. } => {

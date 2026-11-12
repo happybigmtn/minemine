@@ -33,6 +33,7 @@ mod market;
 mod mining;
 pub mod num;
 pub mod params;
+pub mod payout;
 pub mod rules;
 mod staking;
 pub mod state;
@@ -48,7 +49,7 @@ pub use input::{
     MinuteShares, TableInput, Tx, TxBody,
 };
 pub use num::Amount;
-pub use params::{Params, ProjectKeys, TreasuryShares, EMBER, MINE};
+pub use params::{Params, PoolPayout, ProjectKeys, TreasuryShares, EMBER, MINE};
 pub use staking::weight;
 pub use state::{Account, EmberRule, Instructions, Stake, State};
 pub use types::{

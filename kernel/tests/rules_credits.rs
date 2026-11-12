@@ -434,6 +434,6 @@ fn a_fleet_accounts_shares_wait_for_the_check_and_go_to_the_faucet_and_the_bots(
     );
     assert_eq!(
         c.rule(mine_kernel::RuleAccount::Bots) - bots,
-        250 * MINE - ratio(250 * MINE, 2, 3) + 5 * MINE
+        250 * MINE - ratio(250 * MINE, 2, 3) + 25 * MINE
     );
 }
