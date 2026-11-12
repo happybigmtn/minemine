@@ -66,13 +66,11 @@ const MAX_UNCOUNTED_PER_SIGNER: usize = 64;
 
 /// Whether an uncounted transaction is taken into the mempool on the finalized state `state`,
 /// when its signer already has `held` there. Its nonce is zero; its signer is under the limit;
-/// and a call only an operator may send (a minute's shares, an hour's check, a notice) comes
-/// from a signer that may send it, so that nobody else can fill those calls' lanes with
-/// transactions execution will refuse.
+/// and a call that is not always in order (a notice, a mining claim, an answer to the lot, a
+/// beacon) is one execution would carry out on that state, proofs included (`Chain::admits`),
+/// so that nobody can fill those calls' lanes with transactions execution will refuse.
 fn admissible_uncounted(state: &Chain, tx: &Tx, held: usize) -> bool {
-    tx.nonce == 0
-        && held < MAX_UNCOUNTED_PER_SIGNER
-        && state.operator_call(&tx.signer, &tx.call).is_ok()
+    tx.nonce == 0 && held < MAX_UNCOUNTED_PER_SIGNER && state.admits(&tx.signer, &tx.call).is_ok()
 }
 /// Blocks an uncounted transaction stays in the mempool before it is dropped.
 const UNCOUNTED_LIFE: u64 = 100;
@@ -369,6 +367,9 @@ pub struct App<
     handoff_sent: bool,
     /// Rounds waiting for the delay, with the height they were first seen at.
     delays: BTreeMap<(u64, u32), (u64, bool)>,
+    /// The hour whose beacon is due: the height it was first seen due at, and whether this
+    /// validator has begun its delay (`mining::beacon_job`).
+    beacon: Option<(u64, u64, bool)>,
     switched: u64,
     store: Option<Store>,
     keys: Option<KeyStore>,
@@ -513,6 +514,7 @@ impl<
             book: None,
             handoff_sent: false,
             delays: BTreeMap::new(),
+            beacon: None,
             switched: 0,
             store: durable.store,
             keys: durable.keys,
@@ -1223,11 +1225,12 @@ impl<
     /// its next nonce, then the uncounted, each lane up to its space.
     fn pick(&self, parent: &Chain) -> Vec<Tx> {
         let params = parent.params();
-        let (mut general, mut play, mut chain, mut mining) = (
+        let (mut general, mut play, mut chain, mut mining, mut answers) = (
             params.general_lane as usize,
             params.play_lane as usize,
             CHAIN_LANE,
-            params.mining_lane as usize,
+            parent.config.node.claims_per_block as usize,
+            parent.config.node.answers_per_block as usize,
         );
         let mut room = |tx: &Tx| {
             let left = match tx.call.lane() {
@@ -1235,6 +1238,7 @@ impl<
                 Lane::Play => &mut play,
                 Lane::Chain => &mut chain,
                 Lane::Mining => &mut mining,
+                Lane::Answers => &mut answers,
             };
             if *left == 0 {
                 return false;
@@ -1264,10 +1268,10 @@ impl<
             _ => (tx.signer, 0),
         });
         for tx in uncounted {
-            // A call only an operator may send is picked only if its signer may send it on the
-            // state the block builds on: execution would refuse it, and it would have taken a
-            // place in its lane from one that counts.
-            if parent.operator_call(&tx.signer, &tx.call).is_ok() && room(tx) {
+            // A call that is not always in order is picked only if it is in order on the state
+            // the block builds on: execution would refuse it, and it would have taken a place
+            // in its lane from one that counts.
+            if parent.sendable(&tx.signer, &tx.call).is_ok() && room(tx) {
                 txs.push(tx.clone());
             }
         }
@@ -1540,6 +1544,7 @@ impl<
             }
         }
         self.delay_duty(state);
+        self.beacon_duty(state);
         self.ceremony_duty(before, block, state, outcome);
         self.handoff_duty(state);
         // The block that ends a term: the next term's engine starts on it.
@@ -1606,6 +1611,24 @@ impl<
                 mailbox.submit(tx.encode());
             });
         }
+    }
+
+    /// Compute the hour's beacon when one is due (`docs/build/MINING-CHAIN.md`, 4). The
+    /// validator the hour falls to computes at once; the others if it is still due later.
+    fn beacon_duty(&mut self, state: &Chain) {
+        let Some(due) = crate::mining::beacon_job(state, &self.me, &mut self.beacon) else {
+            return;
+        };
+        let squarings = state.config.node.beacon_squarings;
+        let (key, chain_id, mailbox) = (
+            self.config.key.clone(),
+            state.config.chain_id,
+            self.mailbox.clone(),
+        );
+        std::thread::spawn(move || {
+            let call = crate::mining::compute_beacon(&due, squarings);
+            mailbox.submit(Tx::sign(&chain_id, &key, 0, call).encode());
+        });
     }
 
     fn send_ceremony(&mut self, to: Option<&Key>, wire: &Wire) {
@@ -1821,14 +1844,13 @@ mod tests {
         local::Local,
         types::{Call, Tx},
     };
-    use mine_kernel::{HourCheck, MinuteShares};
     use mine_registry::registry::Stage;
     use mine_table::PlayCall;
 
     #[test]
     fn the_mempool_takes_an_operators_call_only_from_one_that_may_send_it_and_bounds_a_signer() {
-        // Before this rule any key could fill the mining lane, four calls a block, with calls
-        // execution refuses, and a real minute or check would wait behind them.
+        // A notice is taken only from one that may send it. (A minute's shares and an hour's
+        // check were calls of this kind once; they are no longer transactions at all.)
         let local = Local {
             validators: 4,
             players: 8,
@@ -1843,21 +1865,10 @@ mod tests {
         };
         let mut chain = local.chain();
         let id = chain.config.chain_id;
-        let calls = [
-            Call::Minute(MinuteShares {
-                epoch: 5,
-                minute: 0,
-                accounts: Vec::new(),
-            }),
-            Call::Check(HourCheck {
-                epoch: 2,
-                passed: Vec::new(),
-            }),
-            Call::Notice {
-                change: mine_kernel::Change::FirstGrantsADay(1),
-                epoch: 900,
-            },
-        ];
+        let calls = [Call::Notice {
+            change: mine_kernel::Change::FirstGrantsADay(1),
+            epoch: 900,
+        }];
         let (operator, player) = (local.validator_key(1), local.player_key(0));
         for call in calls {
             let from_player = Tx::sign(&id, &player, 0, call.clone());

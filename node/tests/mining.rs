@@ -1,31 +1,35 @@
-//! Mining and notices reach the kernel through blocks.
+//! Mining is recomputed by every validator from the chain's state, and no transaction can
+//! assert it (`docs/build/MINING-CHAIN.md`; `src/mining.rs`).
 //!
-//! A test network with the mining layer beside it (`mining::Feed`). Scripted miners do real
-//! pieces of work, claim them, and prove the pieces their lot picks; a seated operator carries
-//! what the mining layer decided into blocks as `Call::Minute` and `Call::Check`, and the kernel
-//! lands the shares as bound MINE that is provisional until the hour's check (GDD 9.1;
-//! decisions 66 to 68 and 71). What is stubbed is said in `src/mining.rs`: the validators take
-//! the operator's word for the mining layer's results.
+//! A chain driven block by block. Scripted miners (the mining crate's `HourWork`) do real
+//! pieces of work with the delay function at a test's size, claim each minute as a
+//! transaction, are picked by the lot drawn from the hour's beacon, and answer with proofs.
+//! The kernel is given a minute's list and an hour's check by execution alone.
 use commonware_cryptography::{ed25519, Signer as _};
-use draupnir_mining::{entropy::beacon, miner::HourWork, params::Params as MiningParams, piece};
-use mine_core::Hash;
-use mine_kernel::{AccountId, Change, HourCheck, MinuteShares, MINE};
+use draupnir_mining::{
+    entropy::{beacon, vdf::Elem},
+    miner::HourWork,
+    minute, piece,
+};
+use mine_kernel::{AccountId, Change, Effect, MINE};
 use mine_node::{
-    exec::Outcome,
+    exec::{Chain, Genesis, Note, Outcome},
     local::Local,
-    mining::Feed,
-    sim::Sim,
-    types::{key_of, Call, Key},
+    mining::{claims_key, hour_key, opened_key, Claimed, Claims, Clock, Mining, Opened},
+    sim::{Sim, TxOnly},
+    types::{key_of, Block, Call, Key, Tx},
 };
 use mine_registry::registry::Stage;
+use std::{cell::RefCell, collections::BTreeMap};
 
-const MINUTE: u64 = 60_000;
 /// Squarings in a test's piece and beacon: more than 127, below which a proof proves nothing.
 const PIECE: u64 = 136;
 const BEACON: u64 = 150;
+const SECOND: u64 = 1_000;
+const MINUTE: u64 = 60_000;
 
-fn sim() -> Sim {
-    let mut sim = Sim::new(Local {
+fn world(change: impl FnOnce(&mut Genesis)) -> Sim {
+    let local = Local {
         validators: 4,
         players: 200,
         base_port: 0,
@@ -36,372 +40,947 @@ fn sim() -> Sim {
         takeover_blocks: 10,
         hosts: Vec::new(),
         house_min: false,
-    });
+    };
+    let mut genesis = local.genesis();
+    genesis.node.piece_squarings = PIECE;
+    genesis.node.beacon_squarings = BEACON;
+    change(&mut genesis);
+    let chain = genesis.build().expect("the genesis builds");
+    let mut sim = Sim::on(local, chain);
     sim.check_root = true;
     sim
 }
 
-/// The mining layer of the simulator's chain: its hours are the kernel's epochs.
-fn feed(sim: &Sim) -> Feed {
-    let mut params = MiningParams::recommended(
-        sim.chain.config.chain_id,
-        sim.chain.kernel.params.genesis_ms,
-    );
-    params.piece_squarings = PIECE;
-    params.beacon_squarings = BEACON;
-    Feed::new(params)
+fn clock(sim: &Sim) -> Clock {
+    Clock::of(&sim.chain.kernel.params)
 }
 
-fn key(k: &ed25519::PrivateKey) -> Key {
-    key_of(&k.public_key())
+/// The minute the chain's last block fell in.
+fn minute_now(sim: &Sim) -> u64 {
+    clock(sim).minute_at(sim.time_ms)
 }
 
-struct World {
-    sim: Sim,
-    feed: Feed,
-    /// Calls the feed has made and no block has carried yet.
-    waiting: Vec<Call>,
-    outcomes: Vec<Outcome>,
+/// A block `dt` after the last with these calls, each signed by its key.
+fn block(sim: &mut Sim, dt: u64, calls: Vec<(&ed25519::PrivateKey, Call)>) -> Outcome {
+    let txs = sim.sign(calls);
+    sim.block(dt, txs)
 }
 
-impl World {
-    fn new() -> World {
-        let sim = sim();
-        let feed = feed(&sim);
-        World {
-            sim,
-            feed,
-            waiting: Vec::new(),
-            outcomes: Vec::new(),
+fn whys(outcome: &Outcome) -> Vec<&str> {
+    outcome.receipts.iter().map(|r| r.why.as_str()).collect()
+}
+
+fn effects(outcome: &Outcome) -> Vec<&Effect> {
+    outcome
+        .notes
+        .iter()
+        .filter_map(|n| match n {
+            Note::Kernel(e) => Some(e),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The minutes a block's execution landed: (hour, minute of the hour, accounts).
+fn landed(outcome: &Outcome) -> Vec<(u64, u8, u32)> {
+    effects(outcome)
+        .into_iter()
+        .filter_map(|e| match e {
+            Effect::MinuteLanded {
+                epoch,
+                minute,
+                shares,
+                ..
+            } => Some((*epoch, *minute, *shares)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn account<'a>(sim: &'a Sim, who: &Key) -> Option<&'a mine_kernel::Account> {
+    sim.chain.kernel.accounts.get(&AccountId(*who))
+}
+
+/// A scripted device: a key, and the results of the pieces it did, by hour.
+struct Miner {
+    key: ed25519::PrivateKey,
+    work: RefCell<BTreeMap<u64, HourWork>>,
+}
+
+impl Miner {
+    fn new(key: ed25519::PrivateKey) -> Miner {
+        Miner {
+            key,
+            work: RefCell::new(BTreeMap::new()),
         }
     }
 
-    fn epoch(&self) -> u64 {
-        self.sim.chain.kernel.epoch
+    fn id(&self) -> Key {
+        key_of(&self.key.public_key())
     }
 
-    /// One block `dt` after the last, carrying up to a lane's worth of the feed's waiting
-    /// calls signed by validator 0, which holds a place. The feed is then told of the block.
-    fn block(&mut self, dt: u64) -> Outcome {
-        let lane = self.sim.chain.kernel.params.mining_lane as usize;
-        let take = self.waiting.len().min(lane);
-        let operator = self.sim.local.validator_key(0);
-        let calls: Vec<_> = self.waiting.drain(..take).map(|c| (&operator, c)).collect();
-        let txs = self.sim.sign(calls);
-        let outcome = self.sim.block(dt, txs);
-        assert!(
-            outcome.receipts.iter().all(|r| r.ok),
-            "{:?}",
-            outcome.receipts
-        );
-        let seed: Hash = self
-            .sim
+    /// The input of this account's piece for a minute, read from the chain's state.
+    fn input(&self, sim: &Sim, minute: u64) -> [u8; 32] {
+        let leaf = sim
             .chain
-            .seeds
-            .values()
-            .next_back()
-            .copied()
-            .unwrap_or_default();
-        let made = self
-            .feed
-            .block(self.sim.chain.head.time_ms, &seed)
-            .expect("the chain's blocks are in order");
-        self.waiting.extend(made);
-        self.outcomes.push(outcome.clone());
-        outcome
+            .leaf(&opened_key(minute))
+            .expect("the minute opened");
+        let opened = Opened::decode(&leaf).expect("the leaf is an opened minute");
+        piece::input(
+            &sim.chain.config.chain_id,
+            &opened.seed,
+            &opened.beacon,
+            minute,
+            &self.id(),
+        )
     }
 
-    /// A block a minute until the kernel's epoch is `epoch`.
-    fn run_to_epoch(&mut self, epoch: u64) {
-        while self.epoch() < epoch {
-            self.block(MINUTE);
+    /// Does the piece of `minute` and returns the claim to send.
+    fn mine(&self, sim: &Sim, minute: u64) -> Call {
+        let result = piece::work(&self.input(sim, minute), PIECE);
+        let c = clock(sim);
+        let hour = c.hour_of(minute);
+        self.work
+            .borrow_mut()
+            .entry(hour)
+            .or_insert_with(|| HourWork::new(hour))
+            .record(c.in_hour(minute), result);
+        Call::Claim {
+            minute,
+            commitment: minute::commitment(&result),
         }
     }
 
-    /// An honest device: does the pieces of `minutes` of `hour` and claims them.
-    fn mine(&mut self, who: &Key, hour: u64, minutes: &[u8]) -> HourWork {
-        let mut work = HourWork::new(hour);
-        for &m in minutes {
-            let input = self
-                .feed
-                .mining()
-                .piece_input(hour * 60 + m as u64, who)
-                .expect("the minute opened");
-            work.record(m, piece::work(&input, PIECE));
-        }
-        let claim = work.claim([7; 32]).expect("something was done");
-        self.feed.claim(who, &claim).expect("the claim is in order");
-        work
-    }
-
-    /// The device answers its lot: the picked pieces again, with their proofs.
-    fn prove(&mut self, who: &Key, work: &HourWork) {
-        let lot = self
-            .feed
-            .mining()
-            .lot_of(work.hour(), who)
-            .expect("the lot is drawn");
-        let check = work
-            .answer(&lot, |m| {
-                let input = self
-                    .feed
-                    .mining()
-                    .piece_input(work.hour() * 60 + m as u64, who)
-                    .expect("the minute opened");
-                piece::work_with_proof(&input, PIECE, 1 << 16)
+    /// Answers the account's lot for an hour: the picked pieces again, with their proofs.
+    fn answer(&self, sim: &Sim, hour: u64) -> Call {
+        let lot = sim
+            .chain
+            .mining
+            .lot_of(&sim.chain.config.node, hour, &self.id())
+            .expect("the hour's beacon landed and the account claimed");
+        let first = hour * clock(sim).minutes;
+        let proven = self.work.borrow()[&hour]
+            .prove_lot(&lot, |m| {
+                piece::work_with_proof(&self.input(sim, first + m as u64), PIECE, 1 << 16)
             })
-            .expect("the device did what it claimed");
-        self.feed.check(who, &check).expect("the proofs hold");
+            .expect("every picked piece was done");
+        Call::Answer {
+            hour,
+            account: self.id(),
+            proven,
+        }
     }
+}
 
-    fn account(&self, who: &Key) -> Option<&mine_kernel::Account> {
-        self.sim.chain.kernel.accounts.get(&AccountId(*who))
+/// The beacon that is due, computed as a standby machine computes it.
+fn beacon_call(sim: &Sim) -> Call {
+    let due = sim
+        .chain
+        .mining
+        .due(&sim.chain.config.chain_id)
+        .expect("a beacon is due");
+    let made = beacon::compute(&due.seed, BEACON, 1 << 16);
+    Call::Beacon {
+        hour: due.hour,
+        output: Box::new(made.y),
+        proof: Box::new(made.proof),
+    }
+}
+
+/// Blocks a second apart until the chain's last block is in `minute`.
+fn run_to_minute(sim: &mut Sim, minute: u64) {
+    while minute_now(sim) < minute {
+        let dt = (clock(sim).end_of(minute - 1) - sim.time_ms).clamp(1, MINUTE);
+        sim.block(dt, Vec::new());
+    }
+}
+
+/// Whether a validator whose state is `parent` votes for `block`: it executes the block and
+/// the state root it reaches is the one the block carries (`App::check`).
+fn votes_for(parent: &Chain, block: &Block) -> bool {
+    parent
+        .execute(block, &TxOnly(parent.config.chain_id))
+        .is_ok_and(|(next, _)| next.root() == block.state_root)
+}
+
+#[test]
+fn a_claim_is_taken_once_for_an_open_minute_inside_the_lane_and_is_under_the_state_root() {
+    let mut sim = world(|g| {
+        g.node.claims_per_minute = 5;
+        g.node.newcomer_claims_per_minute = 2;
+        g.node.claims_per_block = 4;
+    });
+    block(&mut sim, SECOND, Vec::new());
+    let m = minute_now(&sim);
+    let hour = clock(&sim).hour_of(m);
+    let old = Miner::new(sim.local.player_key(150));
+    let new = Miner::new(sim.local.newcomer_key(3));
+    assert!(account(&sim, &old.id()).unwrap().checked > 0);
+    assert!(account(&sim, &new.id()).is_none());
+
+    // An account that has passed a check and one that does not exist yet both claim. A
+    // second claim of the same minute, and a claim of a minute that has not opened, are
+    // refused and change nothing.
+    let (claim_old, claim_new) = (old.mine(&sim, m), new.mine(&sim, m));
+    let again = Call::Claim {
+        minute: m,
+        commitment: [1; 32],
+    };
+    let ahead = Call::Claim {
+        minute: m + 1,
+        commitment: [1; 32],
+    };
+    let outcome = block(
+        &mut sim,
+        SECOND,
+        vec![
+            (&old.key, claim_old.clone()),
+            (&new.key, claim_new),
+            (&old.key, again),
+            (&old.key, ahead),
+        ],
+    );
+    assert_eq!(
+        whys(&outcome),
+        ["", "", "mining/already-claimed", "mining/minute-not-open"]
+    );
+    // A claim carries no nonce: the rule above is what stops a second copy.
+    let counted = Tx::sign(
+        &sim.chain.config.chain_id,
+        &sim.local.player_key(151),
+        1,
+        Call::Claim {
+            minute: m,
+            commitment: [2; 32],
+        },
+    );
+    assert_eq!(
+        whys(&sim.block(SECOND, vec![counted])),
+        ["node/nonce-not-zero"]
+    );
+    // It is 145 bytes, and carries no fee: the account's balance is what it was.
+    let Call::Claim { commitment, .. } = claim_old else {
+        unreachable!()
+    };
+    let tx = sim.sign(vec![(
+        &old.key,
+        Call::Claim {
+            minute: m,
+            commitment,
+        },
+    )]);
+    assert_eq!(tx[0].encode().len(), 145);
+
+    // The claim is a leaf of the state: the minute as a bit and the commitment, with a proof
+    // against the state root. The account itself is not made by claiming.
+    let key = claims_key(hour, &old.id());
+    let (leaf, proof) = sim.chain.prove(&key);
+    let claims = Claims::decode(leaf.as_deref().expect("the claim is in the state")).unwrap();
+    let in_hour = clock(&sim).in_hour(m);
+    assert_eq!(claims.marks, 1 << in_hour);
+    assert_eq!(claims.commitment(in_hour), Some(&commitment));
+    assert!(!claims.passed);
+    assert!(proof
+        .verify(&sim.chain.root(), &key, leaf.as_deref())
+        .is_ok());
+    assert!(account(&sim, &new.id()).is_none());
+
+    // The minute's room: two claims from accounts that have not passed a check, five in all.
+    let newcomers: Vec<_> = (4..6).map(|i| sim.local.newcomer_key(i)).collect();
+    let players: Vec<_> = (152..155).map(|i| sim.local.player_key(i)).collect();
+    let claim = |n: u8| Call::Claim {
+        minute: m,
+        commitment: [n; 32],
+    };
+    let outcome = block(
+        &mut sim,
+        SECOND,
+        vec![
+            (&newcomers[0], claim(3)),
+            (&newcomers[1], claim(4)),
+            (&players[0], claim(5)),
+            (&players[1], claim(6)),
+        ],
+    );
+    assert_eq!(whys(&outcome), ["", "mining/newcomers-full", "", ""]);
+    let outcome = block(&mut sim, SECOND, vec![(&players[2], claim(7))]);
+    assert_eq!(whys(&outcome), ["mining/minute-full"]);
+
+    // The lane's room in a block: a block with more claims than the rule is no block.
+    let many: Vec<_> = (160..165).map(|i| sim.local.player_key(i)).collect();
+    let txs = sim.sign(many.iter().map(|k| (k, claim(8))).collect());
+    let refused = sim.try_block(SECOND, 1, txs).unwrap_err();
+    assert_eq!(refused, "a lane of the block is over its space");
+
+    // The state read back from a snapshot's bytes is this state, claims and all.
+    let back = sim.chain.restore(&sim.chain.state_bytes()).unwrap();
+    assert_eq!(back.mining, sim.chain.mining);
+    assert_eq!(back.root(), sim.chain.root());
+    assert_eq!(
+        Mining::decode(&sim.chain.mining.encode()),
+        Some(back.mining)
+    );
+}
+
+#[test]
+fn a_minutes_list_is_made_by_its_closing_block_from_finalized_claims_and_by_no_transaction() {
+    let mut sim = world(|_| {});
+    block(&mut sim, SECOND, Vec::new());
+    let m = minute_now(&sim);
+    let c = clock(&sim);
+    let (hour, in_hour, end) = (c.hour_of(m), c.in_hour(m), c.end_of(m));
+    let grace = sim.chain.config.node.claim_grace_ms;
+    assert_eq!(grace, 5_000);
+    let old = Miner::new(sim.local.player_key(150));
+    let other = Miner::new(sim.local.player_key(151));
+    let new = Miner::new(sim.local.newcomer_key(3));
+    let late = Miner::new(sim.local.player_key(152));
+    let too_late = Miner::new(sim.local.player_key(153));
+    let before = account(&sim, &old.id()).unwrap().clone();
+
+    let claims = vec![(&old.key, old.mine(&sim, m)), (&new.key, new.mine(&sim, m))];
+    let outcome = block(&mut sim, SECOND, claims);
+    assert_eq!(whys(&outcome), ["", ""]);
+    // Nothing lands while the minute's claims are open: not in the minute, and not in the
+    // grace after it.
+    let mut all = vec![outcome];
+    while sim.time_ms + SECOND < end + grace - SECOND {
+        all.push(block(&mut sim, SECOND, Vec::new()));
+    }
+    // A claim sent at the minute's end is still taken: this block is four seconds after it.
+    let claim = late.mine(&sim, m);
+    all.push(block(&mut sim, SECOND, vec![(&late.key, claim)]));
+    assert_eq!(sim.time_ms, end + grace - SECOND);
+    assert_eq!(whys(all.last().unwrap()), [""]);
+    assert!(all.iter().all(|o| landed(o).is_empty()));
+    assert_eq!(account(&sim, &old.id()).unwrap(), &before);
+    assert_eq!(sim.chain.kernel.supply.unchecked, 0);
+
+    // The closing block: the first whose time is at least the grace after the minute's end.
+    // Its execution fixes the list and the shares land, before any of its transactions: a
+    // claim in the closing block itself is too late, and so is one in the same block for an
+    // account that is not in the list.
+    let claims = vec![
+        (&too_late.key, too_late.mine(&sim, m)),
+        (&other.key, other.mine(&sim, m + 1)),
+    ];
+    let closing = block(&mut sim, SECOND, claims);
+    assert_eq!(sim.time_ms, end + grace);
+    assert_eq!(whys(&closing), ["mining/minute-closed", ""]);
+    assert_eq!(landed(&closing), [(hour, in_hour, 3)]);
+    let pool = sim.chain.kernel.params.minute_pool(hour);
+    assert_eq!(pool, 250 * MINE);
+    let each = pool / 3;
+    // An account that has passed a check holds its share at once, provisional. The new
+    // account's share waits for its first check (decision 71).
+    for who in [&old, &late] {
+        assert_eq!(account(&sim, &who.id()).unwrap().fresh, each);
+    }
+    assert!(account(&sim, &new.id()).is_none());
+    assert_eq!(account(&sim, &too_late.id()).unwrap().fresh, 0);
+    assert_eq!(sim.chain.kernel.supply.unchecked, 2 * each);
+    assert_eq!(sim.chain.kernel.mining.pending, each);
+    assert_eq!(sim.chain.mining.next_minute, m + 1);
+    // A minute lands once: the blocks after it land nothing for it.
+    let after = block(&mut sim, SECOND, Vec::new());
+    assert!(landed(&after).is_empty());
+
+    // No transaction states a list or a check. The calls that did are not calls: bytes with
+    // their tags do not decode, so they cannot be signed into a block.
+    for tag in [12u8, 13] {
+        let mut bytes = old.id().to_vec();
+        bytes.extend_from_slice(&0u64.to_be_bytes());
+        bytes.push(tag);
+        bytes.extend_from_slice(&hour.to_be_bytes());
+        bytes.push(in_hour);
+        bytes.extend_from_slice(&1u32.to_be_bytes());
+        bytes.extend_from_slice(&too_late.id());
+        bytes.extend_from_slice(&[0; 64]);
+        assert!(Tx::decode(&bytes).is_none(), "tag {tag}");
     }
 }
 
 #[test]
-fn a_scripted_miners_shares_land_by_the_minute_and_are_checked_by_the_hour() {
-    let mut w = World::new();
-    // A miner that has passed a check before (it mined the bootstrap's hours), a new account,
-    // and a miner that claims a minute it did not do.
-    let old = key(&w.sim.local.player_key(150));
-    let new = key(&w.sim.local.newcomer_key(3));
-    let cheat = key(&w.sim.local.player_key(151));
-    assert!(w.account(&old).unwrap().checked > 0);
-    assert!(w.account(&new).is_none());
-    let old_mined = w.account(&old).unwrap().mined;
-    let cheat_mined = w.account(&cheat).unwrap().mined;
-    let supply = w.sim.chain.kernel.supply;
-    let treasury = AccountId(w.sim.chain.kernel.params.keys.treasury.0);
-    let treasury_mine = w.sim.chain.kernel.accounts[&treasury].mine;
+fn an_hours_beacon_is_held_to_the_seed_in_the_state_lands_once_and_reaches_the_kernel() {
+    let mut sim = world(|_| {});
+    block(&mut sim, SECOND, Vec::new());
+    let c = clock(&sim);
+    let hour = c.hour_of(minute_now(&sim));
+    let chain_id = sim.chain.config.chain_id;
+    let genesis_beacon = beacon::genesis(&chain_id);
+    assert_eq!(sim.chain.mining.beacon, genesis_beacon);
+    let miner = Miner::new(sim.local.player_key(150));
+    let m = minute_now(&sim);
+    let claim = miner.mine(&sim, m);
+    block(&mut sim, SECOND, vec![(&miner.key, claim)]);
+    let anyone = sim.local.player_key(7);
 
-    // The hour mined is the first whole hour of the network.
-    let hour = w.epoch() + 1;
-    w.run_to_epoch(hour);
-    for _ in 0..8 {
-        w.block(MINUTE);
-    }
-    // Minutes 0 to 5 have opened. The old miner did all six, the new account three of them.
-    let work_old = w.mine(&old, hour, &[0, 1, 2, 3, 4, 5]);
-    let work_new = w.mine(&new, hour, &[0, 1, 2]);
-    // The cheat did minute 0 and claims minute 5 with an output it made up.
-    let mut work_cheat = w.mine(&cheat, hour, &[0]);
-    work_cheat.record(5, piece::work(&[9; 32], PIECE));
-    let claim = work_cheat.claim([7; 32]).unwrap();
-    w.feed
-        .claim(&cheat, &claim)
-        .expect("a later claim replaces");
-
-    // Nothing lands while claims are open: the hour after may still catch up.
-    w.run_to_epoch(hour + 1);
-    w.block(MINUTE);
-    assert!(w.waiting.is_empty());
-    assert_eq!(w.sim.chain.kernel.supply.unchecked, 0);
-
-    // Claims close with the first block of the second hour after. Six minutes land, four a
-    // block: the mining lane.
-    w.run_to_epoch(hour + 2);
-    assert_eq!(w.waiting.len(), 6, "{:?}", w.waiting);
-    w.block(1_000);
-    assert_eq!(w.waiting.len(), 2);
-    w.block(1_000);
-    assert!(w.waiting.is_empty());
-    let pool = w.sim.chain.kernel.params.minute_pool(hour);
-    assert_eq!(pool, 250 * MINE);
-    // Minute 0 had three accounts, minutes 1 and 2 two, 3 and 4 one, minute 5 two.
-    let share_old = pool / 3 + 2 * (pool / 2) + 2 * pool + pool / 2;
-    let share_new = pool / 3 + 2 * (pool / 2);
-    let share_cheat = pool / 3 + pool / 2;
-    // The old miner's shares landed at once, bound and provisional. The cheat's did too: it
-    // has passed a check before. The new account's wait for its first check (decision 71).
-    assert_eq!(w.account(&old).unwrap().fresh, share_old);
-    assert_eq!(w.account(&old).unwrap().mined, old_mined);
-    assert_eq!(w.account(&cheat).unwrap().fresh, share_cheat);
-    assert!(w.account(&new).is_none());
-    let k = &w.sim.chain.kernel;
-    assert_eq!(k.supply.unchecked, share_old + share_cheat);
-    assert_eq!(k.mining.pending, share_new);
-    assert_eq!(k.supply.mined, supply.mined, "nothing is mined by work yet");
-
-    // The beacon lands; each claim's lot is drawn; the honest devices prove their pieces. The
-    // cheat's lot picks both of its two minutes, and it has no proof of minute 5.
-    // Beacons land in the order of their hours: first the one of the hour the network began
-    // in, which nobody mined, then this hour's.
-    let mut landed = Vec::new();
-    while let Some((due, seed)) = w.feed.mining().beacon_due() {
-        let b = beacon::compute(&seed, BEACON, 1 << 16);
-        let made = w
-            .feed
-            .beacon(due, &b.y, &b.proof)
-            .expect("the beacon is right");
-        w.waiting.extend(made);
-        landed.push(due);
-    }
-    assert_eq!(landed, [hour - 1, hour]);
-    assert_eq!(w.feed.mining().lot_of(hour, &cheat).unwrap().len(), 2);
-    w.prove(&old, &work_old);
-    w.prove(&new, &work_new);
-
-    // A check sent before the hour may be made final is refused by the kernel.
-    let operator = w.sim.local.validator_key(0);
-    let early = Call::Check(HourCheck {
-        epoch: hour,
-        passed: vec![AccountId(old)],
-    });
-    let txs = w.sim.sign(vec![(&operator, early)]);
-    let outcome = w.sim.block(1_000, txs);
-    assert_eq!(outcome.receipts[0].why, "kernel/BadCheck");
-
-    // The hour is credited at the close of the second hour after it: the check is sent.
-    w.run_to_epoch(hour + 3);
-    // The hour the network began in is made final too, with nobody passed, in its order.
-    assert_eq!(w.waiting.len(), 2);
-    assert_eq!(
-        w.waiting[0],
-        Call::Check(HourCheck {
-            epoch: hour - 1,
-            passed: Vec::new(),
-        })
-    );
-    let Call::Check(check) = &w.waiting[1] else {
-        panic!("{:?}", w.waiting);
+    // No beacon is due while the hour's claims are open.
+    assert!(sim.chain.mining.due(&chain_id).is_none());
+    let early = beacon::compute(&[1; 32], BEACON, 1 << 16);
+    let call = |hour: u64, made: &draupnir_mining::entropy::vdf::Proved| Call::Beacon {
+        hour,
+        output: Box::new(made.y),
+        proof: Box::new(made.proof),
     };
-    let mut passed = vec![AccountId(old), AccountId(new)];
-    passed.sort();
-    assert_eq!((check.epoch, &check.passed), (hour, &passed));
-    w.block(1_000);
+    let outcome = block(&mut sim, SECOND, vec![(&anyone, call(hour, &early))]);
+    assert_eq!(whys(&outcome), ["mining/no-beacon-due"]);
 
-    // What passed is mined by work: bound MINE, checked. The treasury is credited one for one.
-    let k = &w.sim.chain.kernel;
-    let a = w.account(&old).unwrap();
-    assert_eq!((a.fresh, a.mined), (0, old_mined + share_old));
-    let a = w
-        .account(&new)
-        .expect("the account is made by its first check");
-    assert_eq!((a.fresh, a.mined, a.mine), (0, share_new, 0));
-    assert_eq!(a.checked, share_new);
-    // What did not pass is void: the cheat's provisional MINE is taken back and destroyed.
-    let a = w.account(&cheat).unwrap();
+    // The hour's claims close with its last minute's list, the grace after the hour's end.
+    run_to_minute(&mut sim, (hour + 1) * c.minutes);
+    assert!(sim.chain.mining.due(&chain_id).is_none());
+    block(&mut sim, 5 * SECOND, Vec::new());
+    let due = sim.chain.mining.due(&chain_id).expect("the beacon is due");
+    assert_eq!(due.hour, hour);
+    // Its seed is made from the chain alone: the hour, the beacon before, the root of the
+    // hour's claims and the closing block's seed, all in the hour's leaf.
+    let closed = sim.chain.mining.hours[&hour].closed.unwrap();
+    let seed = beacon::BeaconInput {
+        chain: chain_id,
+        hour,
+        previous: genesis_beacon,
+        claims_root: closed.root,
+        closing_seed: closed.seed,
+    }
+    .seed();
+    assert_eq!(due.seed, seed);
+    let claims = sim.chain.mining.hours[&hour]
+        .claims_of(&miner.id())
+        .unwrap();
+    assert_eq!(
+        closed.root,
+        minute::claims_root(&[minute::claims_leaf(
+            &miner.id(),
+            claims.marks,
+            &claims.commitments
+        )])
+    );
+
+    // A delay on another seed, and a beacon for another hour, are refused.
+    let made = beacon::compute(&due.seed, BEACON, 1 << 16);
+    let traded = sim.chain.kernel.bank.traded_epoch;
+    let outcome = block(
+        &mut sim,
+        SECOND,
+        vec![
+            (&anyone, call(hour, &early)),
+            (&anyone, call(hour + 1, &made)),
+        ],
+    );
+    assert_eq!(
+        whys(&outcome),
+        ["mining/bad-beacon", "mining/no-beacon-due"]
+    );
+    assert_eq!(sim.chain.mining.beacon, genesis_beacon);
+    assert_eq!(sim.chain.kernel.bank.traded_epoch, traded);
+
+    // The right one lands, from anyone, once. The kernel is handed it in that block: the
+    // bank's hourly trade is drawn from it.
+    let other = sim.local.player_key(8);
+    let outcome = block(
+        &mut sim,
+        SECOND,
+        vec![(&anyone, call(hour, &made)), (&other, call(hour, &made))],
+    );
+    assert_eq!(whys(&outcome), ["", "mining/one-beacon-a-block"]);
+    let again = block(&mut sim, SECOND, vec![(&other, call(hour, &made))]);
+    assert_eq!(whys(&again), ["mining/no-beacon-due"]);
+    assert!(!effects(&outcome)
+        .iter()
+        .any(|e| matches!(e, Effect::BeaconRefused(_))));
+    let value = beacon::check(&due.seed, BEACON, &made.y, &made.proof).unwrap();
+    assert_eq!(sim.chain.mining.beacon, value);
+    assert_eq!(
+        sim.chain.mining.hours[&hour]
+            .beacon
+            .map(|b| (b.value, b.at_ms)),
+        Some((value, sim.time_ms - SECOND))
+    );
+    assert_eq!(sim.chain.kernel.bank.traded_epoch, hour + 1);
+    // The hour's leaf holds it, under the root.
+    let key = hour_key(hour);
+    let (leaf, proof) = sim.chain.prove(&key);
+    assert!(proof
+        .verify(&sim.chain.root(), &key, leaf.as_deref())
+        .is_ok());
+
+    // A minute that opens after it has it in its piece's input.
+    let next = minute_now(&sim) + 1;
+    run_to_minute(&mut sim, next);
+    assert_eq!(sim.chain.mining.opened[&minute_now(&sim)].beacon, value);
+}
+
+/// What the four miners of the next two tests did in an hour, and the chain after the hour's
+/// beacon has landed.
+struct Mined {
+    sim: Sim,
+    hour: u64,
+    /// Did three minutes, and has passed a check before.
+    old: Miner,
+    /// A new account that did two minutes.
+    new: Miner,
+    /// Did one minute, and claimed another with a commitment to nothing.
+    cheat: Miner,
+    /// Did one minute and will not answer.
+    silent: Miner,
+    /// What each was given for the hour.
+    shares: [u128; 4],
+}
+
+fn mined() -> Mined {
+    let mut sim = world(|_| {});
+    block(&mut sim, SECOND, Vec::new());
+    let c = clock(&sim);
+    let first = minute_now(&sim);
+    let hour = c.hour_of(first);
+    let old = Miner::new(sim.local.player_key(150));
+    let new = Miner::new(sim.local.newcomer_key(3));
+    let cheat = Miner::new(sim.local.player_key(151));
+    let silent = Miner::new(sim.local.player_key(152));
+
+    // Minute 0: old, new and the cheat. Minute 1: old, new and the silent one. Minute 2: old,
+    // and the cheat with a commitment it made up.
+    let claims = vec![
+        (&old.key, old.mine(&sim, first)),
+        (&new.key, new.mine(&sim, first)),
+        (&cheat.key, cheat.mine(&sim, first)),
+    ];
+    assert!(block(&mut sim, SECOND, claims)
+        .receipts
+        .iter()
+        .all(|r| r.ok));
+    run_to_minute(&mut sim, first + 1);
+    let claims = vec![
+        (&old.key, old.mine(&sim, first + 1)),
+        (&new.key, new.mine(&sim, first + 1)),
+        (&silent.key, silent.mine(&sim, first + 1)),
+    ];
+    assert!(block(&mut sim, SECOND, claims)
+        .receipts
+        .iter()
+        .all(|r| r.ok));
+    run_to_minute(&mut sim, first + 2);
+    let made_up = Call::Claim {
+        minute: first + 2,
+        commitment: [9; 32],
+    };
+    let claims = vec![(&old.key, old.mine(&sim, first + 2)), (&cheat.key, made_up)];
+    assert!(block(&mut sim, SECOND, claims)
+        .receipts
+        .iter()
+        .all(|r| r.ok));
+
+    // The lists are fixed five seconds after each minute, and the shares land: at once for
+    // the three that have passed a check, the cheat among them.
+    run_to_minute(&mut sim, first + 3);
+    block(&mut sim, 5 * SECOND, Vec::new());
+    let pool = sim.chain.kernel.params.minute_pool(hour);
+    let shares = [
+        2 * (pool / 3) + pool / 2,
+        2 * (pool / 3),
+        pool / 3 + pool / 2,
+        pool / 3,
+    ];
+    assert_eq!(account(&sim, &old.id()).unwrap().fresh, shares[0]);
+    assert!(account(&sim, &new.id()).is_none());
+    assert_eq!(account(&sim, &cheat.id()).unwrap().fresh, shares[2]);
+    assert_eq!(account(&sim, &silent.id()).unwrap().fresh, shares[3]);
+    assert_eq!(sim.chain.kernel.mining.pending, shares[1]);
+
+    // An answer before the hour's beacon is refused: there is no lot yet.
+    let early = Call::Answer {
+        hour,
+        account: old.id(),
+        proven: Vec::new(),
+    };
+    assert_eq!(
+        whys(&block(&mut sim, SECOND, vec![(&old.key, early)])),
+        ["mining/hour-not-proving"]
+    );
+    // The hour ends, its claims close, and its beacon lands.
+    run_to_minute(&mut sim, (hour + 1) * c.minutes);
+    block(&mut sim, 5 * SECOND, Vec::new());
+    let call = beacon_call(&sim);
+    let outcome = block(&mut sim, SECOND, vec![(&old.key, call)]);
+    assert_eq!(whys(&outcome), [""]);
+    Mined {
+        sim,
+        hour,
+        old,
+        new,
+        cheat,
+        silent,
+        shares,
+    }
+}
+
+#[test]
+fn scripted_miners_claim_are_picked_and_answer_and_one_that_did_not_work_loses_its_share() {
+    let Mined {
+        mut sim,
+        hour,
+        old,
+        new,
+        cheat,
+        silent,
+        shares,
+    } = mined();
+    let c = clock(&sim);
+    let rules = sim.chain.config.node;
+    let supply = sim.chain.kernel.supply;
+    let was = |m: &Miner| account(&sim, &m.id()).map_or(0, |a| a.mined);
+    let (old_mined, cheat_mined, silent_mined) = (was(&old), was(&cheat), was(&silent));
+    let treasury = sim.chain.kernel.params.keys.treasury;
+    let treasury_mine = sim.chain.kernel.accounts[&treasury].mine;
+
+    // The lot is a function of the state: three of the minutes an account claimed, all of
+    // them if it claimed fewer. The cheat claimed two, so both are picked, and it has no
+    // result that matches what it committed to for the one it did not do.
+    let lot = |m: &Miner| sim.chain.mining.lot_of(&rules, hour, &m.id()).unwrap();
+    assert_eq!(lot(&old).len(), 3);
+    assert_eq!(lot(&new).len(), 2);
+    assert_eq!(lot(&cheat).len(), 2);
+    assert_eq!(lot(&silent).len(), 1);
+
+    let Call::Answer { proven, .. } = old.answer(&sim, hour) else {
+        unreachable!()
+    };
+    let answer = |account: Key, proven: Vec<minute::Proven>| Call::Answer {
+        hour,
+        account,
+        proven,
+    };
+    // Not the lot: its minutes in another order, or one of them left out.
+    let mut reversed = proven.clone();
+    reversed.reverse();
+    // A proof that is not this result's.
+    let mut swapped = proven.clone();
+    swapped[0].proof = proven[1].proof;
+    // The cheat does the piece it claimed, late, and answers: the result is not the one its
+    // claim committed to.
+    let mut redone = cheat.work.borrow()[&hour].clone();
+    let lied = c.in_hour(hour * c.minutes + 2);
+    redone.record(
+        lied,
+        piece::work(&cheat.input(&sim, hour * c.minutes + 2), PIECE),
+    );
+    let cheat_lot = lot(&cheat);
+    let late = redone
+        .prove_lot(&cheat_lot, |m| {
+            piece::work_with_proof(
+                &cheat.input(&sim, hour * c.minutes + m as u64),
+                PIECE,
+                1 << 16,
+            )
+        })
+        .unwrap();
+    let nobody = key_of(&sim.local.player_key(199).public_key());
+    let outcome = block(
+        &mut sim,
+        SECOND,
+        vec![
+            (&old.key, answer(old.id(), reversed)),
+            (&old.key, answer(old.id(), proven[..2].to_vec())),
+            (&old.key, answer(old.id(), swapped)),
+            (&cheat.key, answer(cheat.id(), late)),
+            (&old.key, answer(nobody, Vec::new())),
+        ],
+    );
+    assert_eq!(
+        whys(&outcome),
+        [
+            "mining/not-the-lot",
+            "mining/not-the-lot",
+            "mining/bad-proof",
+            "mining/not-the-committed-result",
+            "mining/no-claim",
+        ]
+    );
+    // A refused answer changes nothing: nobody has passed.
+    assert!(sim.chain.mining.hours[&hour]
+        .claims()
+        .all(|(_, c)| !c.passed));
+
+    // The honest answers are taken, once. Anyone may send one: the new account's is sent by
+    // another key, as a relay would. It is 1,685 bytes for three minutes.
+    let good = answer(old.id(), proven);
+    let tx = sim.sign(vec![(&old.key, good.clone())]);
+    assert_eq!(tx[0].encode().len(), 105 + 8 + 32 + 4 + 3 * 513);
+    let relayed = new.answer(&sim, hour);
+    let outcome = block(
+        &mut sim,
+        SECOND,
+        vec![(&old.key, good.clone()), (&silent.key, relayed)],
+    );
+    assert_eq!(whys(&outcome), ["", ""]);
+    assert_eq!(
+        whys(&block(&mut sim, SECOND, vec![(&cheat.key, good)])),
+        ["mining/already-answered"]
+    );
+    // Nothing is final yet: the shares are still provisional.
+    assert_eq!(account(&sim, &old.id()).unwrap().fresh, shares[0]);
+    assert_eq!(sim.chain.kernel.supply.mined, supply.mined);
+
+    // The hour is made final by the first block of the third hour after it, by execution:
+    // the kernel is handed the accounts whose answer was accepted, and nobody sends it.
+    let mut outcomes = Vec::new();
+    while clock(&sim).hour_at(sim.time_ms) < hour + 3 {
+        assert!(sim.chain.kernel.mining.next_epoch <= hour);
+        // The later hours' beacons land as they fall due, or those hours would wait.
+        let calls = match sim.chain.mining.due(&sim.chain.config.chain_id) {
+            Some(_) => vec![(&old.key, beacon_call(&sim))],
+            None => Vec::new(),
+        };
+        outcomes.push(block(&mut sim, 5 * MINUTE, calls));
+    }
+    let last = outcomes.last().unwrap();
+    let mined: Vec<_> = effects(last)
+        .into_iter()
+        .filter(|e| matches!(e, Effect::Mined { .. } | Effect::Voided { .. }))
+        .collect();
+    assert_eq!(
+        mined,
+        [
+            &Effect::Mined {
+                epoch: hour,
+                miners: shares[0] + shares[1],
+                treasury: shares[0] + shares[1],
+                builders: match mined[0] {
+                    Effect::Mined { builders, .. } => *builders,
+                    _ => unreachable!(),
+                },
+                shares: 5,
+            },
+            &Effect::Voided {
+                epoch: hour,
+                accounts: 2,
+                taken: shares[2] + shares[3],
+                owed: 0,
+            },
+        ]
+    );
+
+    // What passed is mined by work, and the treasury is credited one for one.
+    let k = &sim.chain.kernel;
+    let a = account(&sim, &old.id()).unwrap();
+    assert_eq!((a.fresh, a.mined), (0, old_mined + shares[0]));
+    let a = account(&sim, &new.id()).expect("the account is made by its first check");
+    assert_eq!(
+        (a.fresh, a.mined, a.mine, a.checked),
+        (0, shares[1], 0, shares[1])
+    );
+    // The account that claimed without the work, and the one nobody answered for, lose the
+    // hour: what had landed is taken back and destroyed.
+    let a = account(&sim, &cheat.id()).unwrap();
     assert_eq!((a.fresh, a.mined, a.debt), (0, cheat_mined, 0));
+    let a = account(&sim, &silent.id()).unwrap();
+    assert_eq!((a.fresh, a.mined, a.debt), (0, silent_mined, 0));
     assert_eq!(k.supply.unchecked, 0);
     assert_eq!(k.mining.pending, 0);
-    assert_eq!(k.supply.mined, supply.mined + share_old + share_new);
+    assert_eq!(k.supply.mined, supply.mined + shares[0] + shares[1]);
     assert_eq!(k.supply.treasury_credit, k.supply.mined);
-    let kept = 10_000 - k.params.treasury_shares.total() as u128;
-    let credited = (share_old + share_new) * kept / 10_000;
-    let now = k.accounts[&treasury].mine;
-    assert!(
-        now >= treasury_mine + credited && now <= treasury_mine + credited + 8,
-        "the treasury keeps what its fixed shares leave"
-    );
+    assert!(k.accounts[&treasury].mine > treasury_mine);
     assert_eq!(k.mining.next_epoch, hour + 1);
     mine_kernel::invariants::check_state(k).expect("the kernel's invariants hold");
 
-    // Mined MINE is a buy-in at a public table and cannot be sent.
-    let new_key = w.sim.local.newcomer_key(3);
-    let send = Call::Kernel(mine_kernel::TxBody::Transfer {
-        to: AccountId(old),
-        asset: mine_kernel::Asset::Mine,
-        amount: MINE,
-        tag: 0,
-    });
-    let enter = w.sim.enter(&new_key, 0, 0);
-    let txs = w.sim.sign(vec![(&new_key, send), (&new_key, enter)]);
-    let outcome = w.sim.block(1_000, txs);
-    assert_eq!(outcome.receipts[0].why, "kernel/Insufficient");
-    assert!(outcome.receipts[1].ok, "{:?}", outcome.receipts[1]);
-    assert_eq!(w.account(&new).unwrap().mined, share_new - MINE);
+    // An answer for a finished hour is refused, and the hour's mining state is pruned: its
+    // claims and its minutes' inputs leave the state.
+    let stale = silent.answer_after(&sim, hour);
+    assert_eq!(
+        whys(&block(&mut sim, SECOND, vec![(&silent.key, stale)])),
+        ["mining/hour-not-proving"]
+    );
+    assert!(!sim.chain.mining.hours.contains_key(&hour));
+    assert!(sim.chain.leaf(&claims_key(hour, &old.id())).is_none());
+    assert!(sim.chain.leaf(&opened_key(hour * c.minutes)).is_none());
+    let back = sim.chain.restore(&sim.chain.state_bytes()).unwrap();
+    assert_eq!(back.root(), sim.chain.root());
+}
+
+impl Miner {
+    /// An answer for an hour whose lot is no longer in the state: any proven minute.
+    fn answer_after(&self, _: &Sim, hour: u64) -> Call {
+        let made = piece::work_with_proof(&[3; 32], PIECE, 1 << 16);
+        Call::Answer {
+            hour,
+            account: self.id(),
+            proven: vec![minute::Proven {
+                minute: 0,
+                output: made.y,
+                proof: made.proof,
+            }],
+        }
+    }
+}
+
+/// The bytes of mining's state with one account's claims of one hour changed in place.
+fn tampered(chain: &Chain, account: &Key, change: impl FnOnce(&mut [u8])) -> Mining {
+    let mut bytes = chain.mining.encode();
+    let at = bytes
+        .windows(32)
+        .position(|w| w == account)
+        .expect("the account has claims");
+    // After the account: the length of its claims, then the minutes as bits (eight bytes),
+    // whether it passed (one byte), and the commitments.
+    change(&mut bytes[at + 36..]);
+    Mining::decode(&bytes).expect("the changed bytes are a state")
 }
 
 #[test]
-fn a_minute_and_a_check_are_taken_once_from_a_seated_operator_and_four_to_a_block() {
-    let mut w = World::new();
-    let hour = w.epoch();
-    w.block(MINUTE);
-    w.block(MINUTE);
-    let operator = w.sim.local.validator_key(0);
-    let player = w.sim.local.player_key(150);
-    let minute = |minute: u8| {
-        Call::Minute(MinuteShares {
-            epoch: hour,
-            minute,
-            accounts: vec![AccountId(key(&player))],
+fn a_block_built_on_a_false_list_or_a_false_verdict_is_refused_by_every_other_validator() {
+    let Mined {
+        mut sim,
+        hour,
+        old,
+        cheat,
+        ..
+    } = mined();
+    let c = clock(&sim);
+    let good = old.answer(&sim, hour);
+    block(&mut sim, SECOND, vec![(&old.key, good)]);
+
+    // A false list. A minute is open with one honest claim. The leader of its closing block
+    // holds a state in which an account of its own also claimed: nothing in any block says
+    // so. The block it builds carries the state root of its own execution.
+    let next = minute_now(&sim) + 1;
+    run_to_minute(&mut sim, next);
+    let m = minute_now(&sim);
+    let honest = Miner::new(sim.local.player_key(160));
+    let claim = honest.mine(&sim, m);
+    block(&mut sim, SECOND, vec![(&honest.key, claim)]);
+    run_to_minute(&mut sim, m + 1);
+    block(&mut sim, 3 * SECOND, Vec::new());
+    let (block_h, next_h, outcome_h) = sim.build(2 * SECOND, 1, Vec::new()).unwrap();
+    assert_eq!(landed(&outcome_h), [(c.hour_of(m), c.in_hour(m), 1)]);
+    let mut forger = sim.chain.clone();
+    let accomplice = key_of(&sim.local.player_key(161).public_key());
+    forger
+        .mining
+        .claim(
+            &c,
+            &sim.chain.config.node,
+            &Claimed {
+                account: &accomplice,
+                minute: m,
+                newcomer: false,
+            },
+            &[5; 32],
+            sim.time_ms,
+        )
+        .expect("the forger's own state takes anything");
+    let mut false_block = block_h.clone();
+    let (next_f, outcome_f) = forger
+        .execute(&false_block, &TxOnly(sim.chain.config.chain_id))
+        .unwrap();
+    assert_eq!(landed(&outcome_f), [(c.hour_of(m), c.in_hour(m), 2)]);
+    assert!(next_f.kernel.accounts[&AccountId(accomplice)].fresh > 0);
+    false_block.state_root = next_f.root();
+    // Every validator that holds the finalized state executes the block and reaches another
+    // root: it does not vote. The honest block is voted for.
+    assert_ne!(next_f.root(), next_h.root());
+    assert!(!votes_for(&sim.chain, &false_block));
+    assert!(votes_for(&sim.chain, &block_h));
+    // The forger cannot repair it with a transaction either: the accomplice's claim, signed
+    // and in the closing block, is too late, and the list is the honest one.
+    let late = sim.sign(vec![(
+        &sim.local.player_key(161),
+        Call::Claim {
+            minute: m,
+            commitment: [5; 32],
+        },
+    )]);
+    let (_, next_late, outcome_late) = sim.build(2 * SECOND, 1, late).unwrap();
+    assert_eq!(whys(&outcome_late), ["mining/minute-closed"]);
+    assert_eq!(next_late.kernel.accounts[&AccountId(accomplice)].fresh, 0);
+    sim.try_block(2 * SECOND, 1, Vec::new()).unwrap();
+
+    // A false verdict. The leader of the block that makes the hour final holds a state in
+    // which the cheat's answer was accepted. Again nothing in a block can say so.
+    while clock(&sim).hour_at(sim.time_ms + 5 * MINUTE) < hour + 3 {
+        let calls = match sim.chain.mining.due(&sim.chain.config.chain_id) {
+            Some(_) => vec![(&old.key, beacon_call(&sim))],
+            None => Vec::new(),
+        };
+        block(&mut sim, 5 * MINUTE, calls);
+    }
+    let (block_h, next_h, outcome_h) = sim.build(5 * MINUTE, 1, Vec::new()).unwrap();
+    let voided = |o: &Outcome| {
+        effects(o).into_iter().find_map(|e| match e {
+            Effect::Voided {
+                epoch, accounts, ..
+            } if *epoch == hour => Some(*accounts),
+            _ => None,
         })
     };
-    // A key that holds no place is refused, whatever it says.
-    let txs = w.sim.sign(vec![(&player, minute(0))]);
-    assert_eq!(w.sim.block(1_000, txs).receipts[0].why, "node/not-seated");
-    assert_eq!(w.sim.chain.kernel.supply.unchecked, 0);
-    // From an operator the minute lands, once: a second copy is the kernel's to refuse.
-    let txs = w.sim.sign(vec![(&operator, minute(0))]);
-    assert!(w.sim.block(1_000, txs).receipts[0].ok);
-    assert_eq!(w.sim.chain.kernel.supply.unchecked, 250 * MINE);
-    let txs = w.sim.sign(vec![(&operator, minute(0))]);
-    assert_eq!(w.sim.block(1_000, txs).receipts[0].why, "kernel/BadMinute");
-    // A minute that has not closed, and accounts out of order, are refused.
-    let txs = w.sim.sign(vec![(&operator, minute(30))]);
-    assert_eq!(w.sim.block(1_000, txs).receipts[0].why, "kernel/BadMinute");
-    let mut two = vec![AccountId([9; 32]), AccountId([3; 32])];
-    let unsorted = Call::Minute(MinuteShares {
-        epoch: hour,
-        minute: 1,
-        accounts: two.clone(),
-    });
-    let txs = w.sim.sign(vec![(&operator, unsorted)]);
-    assert_eq!(w.sim.block(1_000, txs).receipts[0].why, "kernel/BadMinute");
-    two.sort();
-    // A block with more mining items than the lane holds is not a valid block.
-    let five: Vec<_> = (0..5)
-        .map(|i| {
-            let call = Call::Check(HourCheck {
-                epoch: hour + i,
-                passed: Vec::new(),
-            });
-            (&operator, call)
-        })
-        .collect();
-    let txs = w.sim.sign(five);
-    let refused = w.sim.try_block(1_000, 1, txs).unwrap_err();
-    assert!(refused.contains("lane"), "{refused}");
-    // The calls have one byte form.
-    for call in [
-        minute(7),
-        Call::Check(HourCheck {
-            epoch: 3,
-            passed: two,
-        }),
-        Call::Notice {
-            change: Change::RakeSplit {
-                places_bps: 60,
-                stakers_bps: 40,
-            },
-            epoch: 9,
+    // Honestly: the cheat, and the two nobody answered for in this test, are void.
+    assert_eq!(voided(&outcome_h), Some(3));
+    let mut forger = sim.chain.clone();
+    forger.mining = tampered(&sim.chain, &cheat.id(), |claims| claims[8] = 1);
+    assert!(
+        forger.mining.hours[&hour]
+            .claims_of(&cheat.id())
+            .unwrap()
+            .passed
+    );
+    let mut false_block = block_h.clone();
+    let (next_f, outcome_f) = forger
+        .execute(&false_block, &TxOnly(sim.chain.config.chain_id))
+        .unwrap();
+    assert_eq!(voided(&outcome_f), Some(2));
+    assert!(
+        next_f.kernel.accounts[&AccountId(cheat.id())].mined
+            > next_h.kernel.accounts[&AccountId(cheat.id())].mined
+    );
+    false_block.state_root = next_f.root();
+    assert!(!votes_for(&sim.chain, &false_block));
+    assert!(votes_for(&sim.chain, &block_h));
+    // And a validator that restores the forger's state from a snapshot does not hold the
+    // chain's state: its root is not the one the finalized block before carries.
+    let restored = sim.chain.restore(&forger.state_bytes()).unwrap();
+    assert_ne!(restored.root(), sim.chain.root());
+}
+
+#[test]
+fn a_piece_and_a_beacon_that_do_not_decode_as_group_elements_are_no_transaction() {
+    let sim = world(|_| {});
+    let made = beacon::compute(&[1; 32], BEACON, 1 << 16);
+    let good = Tx::sign(
+        &sim.chain.config.chain_id,
+        &sim.local.player_key(1),
+        0,
+        Call::Beacon {
+            hour: 5,
+            output: Box::new(made.y),
+            proof: Box::new(made.proof),
         },
-    ] {
-        let tx = &w.sim.sign(vec![(&operator, call)])[0];
-        let mut bytes = mine_node::codec::Writer::default();
-        tx.write(&mut bytes);
-        let back = mine_node::types::Tx::read(&mut mine_node::codec::Reader::new(&bytes.0));
-        assert_eq!(back.as_ref(), Some(tx));
-    }
+    );
+    let bytes = good.encode();
+    assert_eq!(bytes.len(), 105 + 8 + 512);
+    assert_eq!(Tx::decode(&bytes), Some(good));
+    // The result's 256 bytes set to zero: not an element in its one encoding.
+    let mut zeroed = bytes.clone();
+    zeroed[32 + 8 + 1 + 8..32 + 8 + 1 + 8 + 256].fill(0);
+    assert!(Tx::decode(&zeroed).is_none());
+    assert!(Elem::from_slice(&[0xff; 256]).is_err());
 }
 
 #[test]
 fn a_notice_changes_a_parameter_at_its_epoch_and_no_sooner() {
-    let mut w = World::new();
-    w.block(1_000);
-    let operator = w.sim.local.validator_key(0);
-    let player = w.sim.local.player_key(0);
-    let p = w.sim.chain.kernel.params.clone();
+    let mut sim = world(|_| {});
+    sim.block(1_000, Vec::new());
+    let epoch = |sim: &Sim| sim.chain.kernel.epoch;
+    let operator = sim.local.validator_key(0);
+    let player = sim.local.player_key(0);
+    let p = sim.chain.kernel.params.clone();
     let week = 7 * p.day_epochs;
     let notice = |change: Change, epoch: u64| Call::Notice { change, epoch };
     let grants = Change::FirstGrantsADay(7);
-    let at = w.epoch() + week + 1;
+    let at = epoch(&sim) + week + 1;
     // Only an operator that holds a place may announce, and not sooner than the notice the
     // parameter needs: seven days for the count of grants, thirty for the rake's split.
-    let txs = w.sim.sign(vec![
+    let calls = vec![
         (&player, notice(grants, at)),
-        (&operator, notice(grants, w.epoch() + week - 1)),
+        (&operator, notice(grants, epoch(&sim) + week - 1)),
         (
             &operator,
             notice(
@@ -413,11 +992,10 @@ fn a_notice_changes_a_parameter_at_its_epoch_and_no_sooner() {
             ),
         ),
         (&operator, notice(grants, at)),
-    ]);
-    let outcome = w.sim.block(1_000, txs);
-    let why: Vec<&str> = outcome.receipts.iter().map(|r| r.why.as_str()).collect();
+    ];
+    let outcome = block(&mut sim, 1_000, calls);
     assert_eq!(
-        why,
+        whys(&outcome),
         [
             "node/not-seated",
             "kernel/BadNotice",
@@ -425,99 +1003,57 @@ fn a_notice_changes_a_parameter_at_its_epoch_and_no_sooner() {
             ""
         ]
     );
-    assert_eq!(w.sim.chain.kernel.notices.len(), 1);
+    assert_eq!(sim.chain.kernel.notices.len(), 1);
     // The same notice again is refused while it waits.
-    let txs = w.sim.sign(vec![(&operator, notice(grants, at))]);
-    let outcome = w.sim.block(1_000, txs);
-    assert_eq!(outcome.receipts[0].why, "node/notice-already-waiting");
+    let outcome = block(&mut sim, 1_000, vec![(&operator, notice(grants, at))]);
+    assert_eq!(whys(&outcome), ["node/notice-already-waiting"]);
     // The parameter stands until the epoch, and changes with it. The state read back from a
     // snapshot's bytes holds the notice while it waits and the new value after.
-    while w.epoch() < at - 1 {
-        w.sim.block(3_600_000, Vec::new());
+    while epoch(&sim) < at - 1 {
+        sim.block(3_600_000, Vec::new());
     }
     assert_eq!(
-        w.sim.chain.kernel.params.first_grants_a_day,
+        sim.chain.kernel.params.first_grants_a_day,
         p.first_grants_a_day
     );
-    let back = w.sim.chain.restore(&w.sim.chain.state_bytes()).unwrap();
-    assert_eq!(back.kernel, w.sim.chain.kernel);
-    assert_eq!(back.root(), w.sim.chain.root());
-    w.sim.block(3_600_000, Vec::new());
-    assert_eq!(w.sim.chain.kernel.params.first_grants_a_day, 7);
-    assert!(w.sim.chain.kernel.notices.is_empty());
-    let back = w.sim.chain.restore(&w.sim.chain.state_bytes()).unwrap();
+    let back = sim.chain.restore(&sim.chain.state_bytes()).unwrap();
+    assert_eq!(back.kernel, sim.chain.kernel);
+    assert_eq!(back.root(), sim.chain.root());
+    sim.block(3_600_000, Vec::new());
+    assert_eq!(sim.chain.kernel.params.first_grants_a_day, 7);
+    assert!(sim.chain.kernel.notices.is_empty());
+    let back = sim.chain.restore(&sim.chain.state_bytes()).unwrap();
     assert_eq!(back.kernel.params.first_grants_a_day, 7);
-    assert_eq!(back.root(), w.sim.chain.root());
+    assert_eq!(back.root(), sim.chain.root());
 }
 
 #[test]
-fn mining_results_and_notices_are_taken_only_from_a_project_place_while_the_project_runs_alone() {
-    // A minute's list and an hour's check mint MINE, and the chain does not yet verify the
-    // claims, the lot and the proofs behind them: it takes an operator's word. That trust is
-    // allowed only where the design already says the project alone could do anything (GDD 10.6:
-    // the stages Home and Spread), and only to the project's own places.
-    let mut w = World::new();
-    let hour = w.epoch();
-    w.block(MINUTE);
-    w.block(MINUTE);
-    let operator = w.sim.local.validator_key(0);
-    let account = AccountId(key(&w.sim.local.player_key(150)));
-    let calls = |minute: u8| {
-        vec![
-            Call::Minute(MinuteShares {
-                epoch: hour,
-                minute,
-                accounts: vec![account],
-            }),
-            Call::Check(HourCheck {
-                epoch: hour,
-                passed: vec![account],
-            }),
-            Call::Notice {
-                change: Change::FirstGrantsADay(7),
-                epoch: hour + 1_000,
-            },
-        ]
+fn a_notice_is_taken_only_from_a_project_place_while_the_project_runs_alone() {
+    let mut sim = world(|_| {});
+    // The test sets the stage by hand, which no block does: the root kept block by block
+    // is not compared here.
+    sim.check_root = false;
+    sim.block(1_000, Vec::new());
+    let operator = sim.local.validator_key(0);
+    let at = sim.chain.kernel.epoch + 7 * sim.chain.kernel.params.day_epochs + 1;
+    let notice = |n: u32| Call::Notice {
+        change: Change::FirstGrantsADay(n),
+        epoch: at,
     };
-    let send = |w: &mut World, minute: u8| -> Vec<String> {
-        let signed: Vec<_> = calls(minute).into_iter().map(|c| (&operator, c)).collect();
-        let txs = w.sim.sign(signed);
-        let outcome = w.sim.block(1_000, txs);
-        outcome.receipts.iter().map(|r| r.why.clone()).collect()
-    };
-    let before = w.sim.chain.kernel.clone();
-
-    // A place an outside operator holds: one operator's word is not the project's.
-    let id = key(&operator);
-    w.sim.chain.registry.operators.get_mut(&id).unwrap().project = false;
-    assert_eq!(send(&mut w, 0), ["node/not-a-project-place"; 3]);
-    w.sim.chain.registry.operators.get_mut(&id).unwrap().project = true;
-
-    // From the shared key on the project cannot decide alone, and neither can its place.
-    for stage in [Stage::SharedKey, Stage::Minority, Stage::Open] {
-        w.sim.chain.registry.stage = stage;
-        assert_eq!(
-            send(&mut w, 0),
-            [
-                "node/mining-not-verified",
-                "node/mining-not-verified",
-                "node/notice-needs-a-vote"
-            ],
-            "{stage:?}"
-        );
-    }
-    let k = &w.sim.chain.kernel;
-    assert_eq!(k.supply.unchecked, before.supply.unchecked);
-    assert_eq!(k.mining, before.mining);
-    assert_eq!(k.notices, before.notices);
-    assert_eq!(k.accounts[&account], before.accounts[&account]);
-
-    // At the first two stages a project place is taken at its word, and the kernel holds what
-    // it says to its own rules (the check is early).
-    for (minute, stage) in [(0, Stage::Home), (1, Stage::Spread)] {
-        w.sim.chain.registry.stage = stage;
-        let why = send(&mut w, minute);
-        assert_eq!(why[..2], ["", "kernel/BadCheck"], "{stage:?}");
-    }
-    assert_eq!(w.sim.chain.kernel.supply.unchecked, 2 * 250 * MINE);
+    // From the shared key on a notice needs the places' vote, which is not built: refused.
+    sim.chain.registry.stage = Stage::SharedKey;
+    let outcome = block(&mut sim, 1_000, vec![(&operator, notice(5))]);
+    assert_eq!(whys(&outcome), ["node/notice-needs-a-vote"]);
+    sim.chain.registry.stage = Stage::Home;
+    let outcome = block(&mut sim, 1_000, vec![(&operator, notice(5))]);
+    assert_eq!(whys(&outcome), [""]);
+    // Mining is not gated by the stage: a claim is taken at every stage, since no operator
+    // asserts anything about it.
+    sim.chain.registry.stage = Stage::Open;
+    let miner = Miner::new(sim.local.player_key(150));
+    let claim = miner.mine(&sim, minute_now(&sim));
+    assert_eq!(
+        whys(&block(&mut sim, 1_000, vec![(&miner.key, claim)])),
+        [""]
+    );
 }

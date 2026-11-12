@@ -12,6 +12,7 @@ mine-kernel.workspace = true
 mine-node.workspace = true
 mine-gateway.workspace = true
 mine-registry.workspace = true
+draupnir-mining = { path = "../../mining" }
 commonware-cryptography.workspace = true
 clap = { version = "4.6", features = ["derive"] }
 tracing = "0.1"

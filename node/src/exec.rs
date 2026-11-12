@@ -6,14 +6,17 @@
 //!
 //! 1. the block's header and its seeds are checked against the state it builds on;
 //! 2. the table layer moves with the clock ([`Tables::begin`]);
-//! 3. each transaction is routed: a kernel transaction or a buy-in becomes an item for the
+//! 3. mining moves with the clock ([`Mining::begin`]): the lists of the minutes this block
+//!    closes, and an hour's check when its time has come, become items for the kernel. No
+//!    transaction can state either;
+//! 4. each transaction is routed: a kernel transaction or a buy-in becomes an item for the
 //!    kernel, play goes to the table layer, an operator's input goes to the registry or the
-//!    ceremony;
-//! 4. opening windows close ([`Tables::end`]);
-//! 5. the kernel applies the block's items: its `apply` is the only thing that moves money;
-//! 6. the table layer is told what the kernel refused, the registry closes a day, counts leader
+//!    ceremony, a claim, an answer or a beacon goes to mining;
+//! 5. opening windows close ([`Tables::end`]);
+//! 6. the kernel applies the block's items: its `apply` is the only thing that moves money;
+//! 7. the table layer is told what the kernel refused, the registry closes a day, counts leader
 //!    turns, and a key ceremony opens or concludes;
-//! 7. the state root is brought up to date, by rehashing only the leaves that changed.
+//! 8. the state root is brought up to date, by rehashing only the leaves that changed.
 //!
 //! Nothing here reads a clock or draws a random number.
 use crate::{
@@ -21,18 +24,16 @@ use crate::{
     describe::{self, NodeRules},
     dkg, kcodec,
     kstate::KernelBytes,
+    mining::{Claimed, Clock, Mining},
     tree::{Proof, Tree},
-    types::{
-        seed_id, Block, Call, Digest, Key, Lane, Seed, Tx, CHAIN_LANE, MAX_BLOCK_BYTES,
-        MAX_MINUTE_ACCOUNTS,
-    },
+    types::{seed_id, Block, Call, Digest, Key, Lane, Seed, Tx, CHAIN_LANE, MAX_BLOCK_BYTES},
 };
 use commonware_codec::Encode;
 use commonware_cryptography::bls12381::primitives::{sharing::Sharing, variant::MinSig};
 use mine_core::{keccak256, Hash};
 use mine_kernel::{
-    apply_tracked, AccountId, BlockInputs, ChainInput, Effect, GameId, Item, Key as KernelKey,
-    Lobby, Params, PlaceHolder, State as Kernel, TableId, TxBody,
+    apply_tracked, AccountId, Beacon, BlockInputs, ChainInput, Effect, GameId, Item,
+    Key as KernelKey, Lobby, Params, PlaceHolder, State as Kernel, TableId, TxBody,
 };
 use mine_registry::{
     registry::{Ctx as RegCtx, Event as RegEvent, Input, Kind, Outcome as CeremonyOutcome, Stage},
@@ -245,6 +246,9 @@ pub struct Chain {
     pub seeds: BTreeMap<SeedId, Hash>,
     /// Decisions of the chain's own rules that the kernel takes in the next block.
     pub queued: Vec<ChainInput>,
+    /// Mining: the claims, the hours' beacons and the answers to the lot, from which a
+    /// minute's list and an hour's check are made (`mining.rs`).
+    pub mining: Mining,
     tree: Tree,
     root: Hash,
 }
@@ -536,6 +540,7 @@ impl Genesis {
         };
         let mut tables = Tables::new(self.table_rules.clone());
         tables.take_dirty();
+        let mining = Mining::genesis(&chain_id, &Clock::of(&self.params), head.time_ms);
         let mut chain = Chain {
             config: Arc::new(config),
             head,
@@ -546,6 +551,7 @@ impl Genesis {
             outputs: BTreeMap::from([(0, self.output.clone())]),
             seeds: BTreeMap::new(),
             queued: Vec::new(),
+            mining,
             tree: Tree::new(),
             root: [0; 32],
         };
@@ -587,6 +593,7 @@ impl Chain {
             w.bytes(output);
         }
         w.bytes(&self.seeds_leaf());
+        w.bytes(&self.mining.encode());
         w.0
     }
 
@@ -632,6 +639,7 @@ impl Chain {
             };
             seeds.insert(id, s.arr()?);
         }
+        let mining = Mining::decode(r.bytes()?)?;
         if !s.done() || !r.done() {
             return None;
         }
@@ -645,6 +653,7 @@ impl Chain {
             outputs,
             seeds,
             queued,
+            mining,
             tree: Tree::new(),
             root: [0; 32],
         };
@@ -820,6 +829,7 @@ impl Chain {
                 .iter()
                 .map(|(term, o)| (key2(b"O", &term.to_be_bytes()), o.clone())),
         );
+        out.extend(self.mining.leaves());
         out
     }
 
@@ -884,6 +894,7 @@ impl Chain {
                 .outputs
                 .get(&u64::from_be_bytes(rest.try_into().ok()?))
                 .cloned(),
+            [b'M', ..] => self.mining.leaf(key),
             _ => None,
         }
     }
@@ -907,6 +918,9 @@ impl Chain {
         for key in self.tables.take_dirty() {
             tree.set(&key2(b"T", &key), self.tables.leaf(&key).as_deref());
         }
+        for key in self.mining.take_dirty() {
+            tree.set(&key, self.mining.leaf(&key).as_deref());
+        }
         if self.registry != before.registry {
             tree.set(b"R", Some(&self.registry.encode()));
         }
@@ -926,38 +940,102 @@ impl Chain {
         self.root = self.tree.root();
     }
 
-    /// Whether `signer` may send a call that only an operator may send: a minute's shares, an
-    /// hour's check or a notice. Other calls are not this rule's and pass.
+    /// Whether an account has yet to pass an hour's check: the mining lane keeps a part of
+    /// each minute's room for such accounts, and the kernel holds their shares until they do.
+    fn newcomer(&self, account: &Key) -> bool {
+        !self
+            .kernel
+            .accounts
+            .get(&AccountId(*account))
+            .is_some_and(|a| a.checked > 0)
+    }
+
+    /// Whether a call that is not always in order could be carried out on this state, by
+    /// everything that is cheap to check. Other calls are not this rule's and pass. A
+    /// validator asks it before it takes such a transaction into its mempool and again
+    /// before it puts one in a block, so that nobody fills a lane with transactions
+    /// execution will refuse.
     ///
-    /// **A minute's shares and an hour's check mint MINE, and the chain does not yet verify
-    /// them.** In the design they follow from mining state under the state root (each account's
-    /// claim finalized in the mining lane, the lot drawn from the hour's beacon, the answers
-    /// finalized), so every validator recomputes them and none can assert them. Until that is
-    /// built they are an operator's word, and the chain takes that word only where the design
-    /// already says the project alone could break any rule (GDD 10.6: the stages Home and
-    /// Spread), and only from a place the project holds. From the shared key on they are
-    /// refused: this trust must not survive those stages. A notice is held to the same two
-    /// conditions; from the shared key on it needs the places' vote, which is not built.
-    pub fn operator_call(&self, signer: &Key, call: &Call) -> Result<(), &'static str> {
-        let mining = match call {
-            Call::Minute(_) | Call::Check(_) => true,
-            Call::Notice { .. } => false,
-            _ => return Ok(()),
-        };
-        let Some(place) = self.place_of(signer) else {
-            return Err("node/not-seated");
-        };
-        if self.registry.holder(place) != Holder::Project {
-            return Err("node/not-a-project-place");
+    /// - **A notice** comes from a place the project holds, at the stages Home and Spread.
+    ///   From the shared key on it needs the places' vote, which is not built.
+    /// - **A claim** is for a minute that is open, from an account that has not claimed it,
+    ///   inside the minute's room.
+    /// - **An answer** is for an hour being proven and an account not yet answered for, names
+    ///   exactly the account's lot, and each result is the one the claim committed to.
+    /// - **A beacon** is for the hour whose beacon is due.
+    ///
+    /// The proofs of an answer and of a beacon are not checked here: [`Chain::admits`] does.
+    /// No transaction states who mined or who passed a check: those follow from the claims
+    /// and the answers, and execution makes them (`mining.rs`).
+    pub fn sendable(&self, signer: &Key, call: &Call) -> Result<(), &'static str> {
+        let rules = &self.config.node;
+        match call {
+            Call::Notice { .. } => {
+                let Some(place) = self.place_of(signer) else {
+                    return Err("node/not-seated");
+                };
+                if self.registry.holder(place) != Holder::Project {
+                    return Err("node/not-a-project-place");
+                }
+                if !matches!(self.registry.stage, Stage::Home | Stage::Spread) {
+                    return Err("node/notice-needs-a-vote");
+                }
+                Ok(())
+            }
+            Call::Claim { minute, .. } => self.mining.claimable(
+                &Clock::of(&self.kernel.params),
+                rules,
+                &Claimed {
+                    account: signer,
+                    minute: *minute,
+                    newcomer: self.newcomer(signer),
+                },
+                self.head.time_ms,
+            ),
+            Call::Answer {
+                hour,
+                account,
+                proven,
+            } => self.mining.answerable(rules, *hour, account, proven),
+            Call::Beacon { hour, .. } => self
+                .mining
+                .due(&self.config.chain_id)
+                .filter(|due| due.hour == *hour)
+                .map(|_| ())
+                .ok_or("mining/no-beacon-due"),
+            _ => Ok(()),
         }
-        if !matches!(self.registry.stage, Stage::Home | Stage::Spread) {
-            return Err(if mining {
-                "node/mining-not-verified"
-            } else {
-                "node/notice-needs-a-vote"
-            });
+    }
+
+    /// Whether a validator takes an uncounted transaction into its mempool on this state:
+    /// [`Chain::sendable`], and the proofs an answer or a beacon carries. A proof is checked
+    /// here once, so that a transaction whose proof fails never takes room in a block.
+    pub fn admits(&self, signer: &Key, call: &Call) -> Result<(), &'static str> {
+        self.sendable(signer, call)?;
+        let (chain, rules) = (&self.config.chain_id, &self.config.node);
+        match call {
+            Call::Answer {
+                hour,
+                account,
+                proven,
+            } => self.mining.verify_answer(
+                chain,
+                &Clock::of(&self.kernel.params),
+                rules,
+                *hour,
+                account,
+                proven,
+            ),
+            Call::Beacon {
+                hour,
+                output,
+                proof,
+            } => self
+                .mining
+                .beacon_of(chain, rules, *hour, output, proof)
+                .map(|_| ()),
+            _ => Ok(()),
         }
-        Ok(())
     }
 
     fn place_of(&self, operator: &Key) -> Option<u8> {
@@ -1143,7 +1221,8 @@ impl Chain {
         if lanes(Lane::General) > params.general_lane as usize
             || lanes(Lane::Play) > params.play_lane as usize
             || lanes(Lane::Chain) > CHAIN_LANE
-            || lanes(Lane::Mining) > params.mining_lane as usize
+            || lanes(Lane::Mining) > self.config.node.claims_per_block as usize
+            || lanes(Lane::Answers) > self.config.node.answers_per_block as usize
             || block.encode().len() > MAX_BLOCK_BYTES
         {
             return Err("a lane of the block is over its space".into());
@@ -1210,6 +1289,15 @@ impl Chain {
             };
             next.tables.begin(&next.kernel, &ctx, &mut items, &mut out);
         }
+        // Mining: the lists of the minutes this block closes and an hour's check whose time
+        // has come, made from the claims and answers of earlier blocks. They go to the kernel
+        // before any of this block's transactions, and no transaction can add to them.
+        let clock = Clock::of(params);
+        let newest = next.seeds.values().next_back().copied().unwrap_or_default();
+        next.mining
+            .begin(&clock, &rules, block.timestamp, &newest, &mut items);
+        // The hour's beacon, if a transaction of this block lands it.
+        let mut beacon: Option<Beacon> = None;
         for tx in &block.txs {
             let signer = AccountId(tx.signer);
             let verdict: Result<Option<usize>, String> = if !tx.call.counted() && tx.nonce != 0 {
@@ -1327,30 +1415,73 @@ impl Chain {
                             Err(r) => Err(format!("registry/{r:?}")),
                         }
                     }
-                    // What the mining layer decided, and a notice of a parameter. Each can
-                    // mint or move MINE, so who may send one is a rule of its own
-                    // (`Chain::operator_call`); the kernel then holds it to its rules (a minute
-                    // once, an hour's check in order and not early, a notice far enough ahead).
-                    Call::Minute(_) | Call::Check(_) | Call::Notice { .. }
-                        if next.operator_call(&tx.signer, &tx.call).is_err() =>
-                    {
+                    // A claim that the signer did a minute's piece of work.
+                    Call::Claim { minute, commitment } => next
+                        .mining
+                        .claim(
+                            &clock,
+                            &rules,
+                            &Claimed {
+                                account: &tx.signer,
+                                minute: *minute,
+                                newcomer: next.newcomer(&tx.signer),
+                            },
+                            commitment,
+                            block.timestamp,
+                        )
+                        .map(|()| None)
+                        .map_err(Into::into),
+                    // The answer to an account's lot: its proofs are checked here.
+                    Call::Answer {
+                        hour,
+                        account,
+                        proven,
+                    } => next
+                        .mining
+                        .answer(
+                            &next.config.chain_id,
+                            &clock,
+                            &rules,
+                            *hour,
+                            account,
+                            proven,
+                        )
+                        .map(|()| None)
+                        .map_err(Into::into),
+                    // An hour's beacon. The kernel takes one a block.
+                    Call::Beacon { .. } if beacon.is_some() => {
+                        Err("mining/one-beacon-a-block".into())
+                    }
+                    Call::Beacon {
+                        hour,
+                        output,
+                        proof,
+                    } => next
+                        .mining
+                        .land(
+                            &next.config.chain_id,
+                            &rules,
+                            *hour,
+                            output,
+                            proof,
+                            block.timestamp,
+                        )
+                        .map(|value| {
+                            beacon = Some(Beacon {
+                                epoch: *hour,
+                                value,
+                            });
+                            None
+                        })
+                        .map_err(Into::into),
+                    // A notice of a parameter can move MINE, so who may send one is a rule of
+                    // its own (`Chain::sendable`); the kernel then holds it to its notice.
+                    Call::Notice { .. } if next.sendable(&tx.signer, &tx.call).is_err() => {
                         Err(next
-                            .operator_call(&tx.signer, &tx.call)
+                            .sendable(&tx.signer, &tx.call)
                             .err()
                             .unwrap_or_default()
                             .into())
-                    }
-                    Call::Minute(shares) => {
-                        if shares.accounts.len() > MAX_MINUTE_ACCOUNTS {
-                            Err("node/minute-too-long".into())
-                        } else {
-                            items.push(Item::Minute(shares.clone()));
-                            Ok(Some(items.len() - 1))
-                        }
-                    }
-                    Call::Check(check) => {
-                        items.push(Item::Check(check.clone()));
-                        Ok(Some(items.len() - 1))
                     }
                     Call::Notice { change, epoch } => {
                         let waits = next
@@ -1399,7 +1530,7 @@ impl Chain {
         let inputs = BlockInputs {
             height: block.height,
             time_ms: block.timestamp,
-            beacon: None,
+            beacon,
             items,
         };
         let (effects, changed) = apply_tracked(&mut next.kernel, &inputs);
