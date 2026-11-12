@@ -2,6 +2,8 @@
 use crate::page::Page;
 use wasm_bindgen::prelude::*;
 
+mod island;
+
 /// One account's session with a chain.
 #[wasm_bindgen]
 pub struct WebSession(Page);

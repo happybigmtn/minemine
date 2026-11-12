@@ -40,6 +40,8 @@ use mine_table::{
 };
 use std::collections::BTreeMap;
 
+pub mod island;
+
 /// The namespace a seat's secret is derived under: the key signs the heat's number, and the
 /// signature with the address is hashed. The agent in `mine-gateway` derives its secret the same
 /// way, so a key and a heat's number give one secret on every device.
@@ -218,7 +220,7 @@ pub struct Signed {
     pub bytes: Vec<u8>,
     /// Its id: the hash of its bytes.
     pub id: String,
-    /// What it is: `enter`, `act`, `open`, `leave` or `transfer`.
+    /// What it is: `enter`, `act`, `open`, `leave`, `transfer`, `swap`, `stake` or `unstake`.
     pub kind: &'static str,
     /// An action's sequence number, or an opening's round.
     pub number: u64,
@@ -281,6 +283,14 @@ pub struct AccountHead {
     pub mine: u128,
     /// Its bound MINE.
     pub bound: u128,
+    /// The part of `bound` that is a grant's: it buys a seat at the lowest tier and nothing else.
+    pub grant: u128,
+    /// The part of `bound` that was mined and has not been through a public table.
+    pub mined: u128,
+    /// Its Embers.
+    pub embers: u128,
+    /// Its rake credits.
+    pub credits: u128,
 }
 
 impl AccountHead {
@@ -291,6 +301,10 @@ impl AccountHead {
             ("nonce", Json::Int(self.nonce as i64)),
             ("mine", Json::from(self.mine.to_string())),
             ("bound", Json::from(self.bound.to_string())),
+            ("grant", Json::from(self.grant.to_string())),
+            ("mined", Json::from(self.mined.to_string())),
+            ("embers", Json::from(self.embers.to_string())),
+            ("credits", Json::from(self.credits.to_string())),
         ])
     }
 }
@@ -368,6 +382,9 @@ pub struct Checked {
     /// What in the message did not hold: a proof that failed, receipts that do not match the
     /// block. Empty when all of it did.
     pub faults: Vec<String>,
+    /// The market and the account's stake as proven under this block's root, when the message
+    /// proved them (`island`).
+    pub island: Option<Json>,
 }
 
 impl Checked {
@@ -441,6 +458,7 @@ impl Checked {
                 "faults",
                 Json::Arr(self.faults.iter().map(|f| Json::from(f.as_str())).collect()),
             ),
+            ("island", self.island.clone().unwrap_or(Json::Null)),
         ])
     }
 }
@@ -473,6 +491,8 @@ pub struct Session {
     pub proofs: u64,
     /// Proofs that did not hold, and blocks or certificates that did not verify.
     pub bad: u64,
+    /// The market and the stake (`island`).
+    island: island::Island,
 }
 
 fn text<'a>(json: &'a Json, key: &str) -> &'a str {
@@ -576,6 +596,7 @@ impl Session {
             sealing: None,
             proofs: 0,
             bad: 0,
+            island: island::Island::default(),
         })
     }
 
@@ -607,6 +628,7 @@ impl Session {
             keys.push(hold_key(&e.lobby, &self.address));
             keys.push(TABLE_COUNTERS.to_vec());
         }
+        keys.extend(self.island_keys());
         keys
     }
 
@@ -626,6 +648,7 @@ impl Session {
             places: bps(params, "rakePlacesBps").ok_or(Error::BadMessage("description"))?,
             stakers: bps(params, "rakeStakersBps").ok_or(Error::BadMessage("description"))?,
         });
+        self.island.fee_bps = bps(frozen, "swapFeeBps");
         self.tiers = params
             .get("tiers")
             .and_then(Json::as_arr)
@@ -998,13 +1021,17 @@ impl Session {
                 // bound MINE and mined MINE that has not been through a public table, checked
                 // or not (GDD 9.1; decision 67).
                 let read = |leaf: &[u8]| {
-                    let (nonce, mine, bound, ..) = kcodec::read_account_head(leaf)?;
+                    let (nonce, mine, bound, embers, credits) = kcodec::read_account_head(leaf)?;
                     let (mined, fresh) = kcodec::read_account_mined(leaf)?;
                     Some(AccountHead {
                         exists: true,
                         nonce,
                         mine,
                         bound: bound + mined + fresh,
+                        grant: bound,
+                        mined: mined + fresh,
+                        embers,
+                        credits,
                     })
                 };
                 let head = match leaf.as_deref().map(read) {
@@ -1022,6 +1049,20 @@ impl Session {
             Some(Err(())) => out.faults.push("the account's proof does not hold".into()),
             None => {}
         }
+
+        // The market and the stake, proven; and both as the block before proved them.
+        let stake_before = self.island_check(height, message, &mut out);
+        let account_moved = before
+            .filter(|(h, _)| h + 1 == height)
+            .map(|(_, a)| a)
+            .zip(out.account);
+        let stake_moved = stake_before.zip(self.island_stake_at(height));
+        let alone = block
+            .txs
+            .iter()
+            .filter(|t| t.signer == self.address)
+            .count()
+            == 1;
 
         // The hold of a buy-in that waits for a seat, proven.
         let hold = self.entering.and_then(|e| {
@@ -1140,6 +1181,13 @@ impl Session {
                     let kind = if is_reveal(action) { "reveal" } else { "act" };
                     (kind, said.as_ref().map(|s| s.0), acts_proven)
                 }
+                Call::Kernel(body) => island::verdict(
+                    body,
+                    alone,
+                    account_moved,
+                    stake_moved,
+                    said.as_ref().map(|s| s.0),
+                ),
                 _ => ("transfer", said.as_ref().map(|s| s.0), false),
             };
             out.mine.push(Verdict {
@@ -1148,6 +1196,9 @@ impl Session {
                 ok,
                 why: match (ok, said) {
                     (Some(false), Some((false, why))) => why,
+                    // The chain took the swap into its batch and nothing moved: the batch's
+                    // price gave less than the least the swap named.
+                    (Some(false), _) if kind == "swap" && proven => "market/least-not-met".into(),
                     _ => String::new(),
                 },
                 proven,
