@@ -1,30 +1,10 @@
-//! The house seats' strategy is the chain's own (`lane/fair`): a draw over the settled table's
-//! plays. These tests pin it; the TypeScript does not.
-use mine_core::{GameModule, HeatConfig, Json, PhaseKind, Rng};
-use mine_craps::house::{draw, house, playing, Play, MIX};
-use mine_craps::Craps;
+//! The house seats' strategy is the chain's own (`lane/fair`): `cover` with its worths drawn.
+//! These tests pin it; the TypeScript does not.
+use mine_core::{Action, GameModule, HeatConfig, Json, PhaseKind, Rng};
+use mine_craps::house::{cover, house};
+use mine_craps::{Craps, CrapsState};
 
-#[test]
-fn the_plays_are_drawn_by_the_settled_tables_weights() {
-    let mut rng = Rng::seeded(11);
-    let n = 8_000;
-    let mut counts = [0usize; 4];
-    for _ in 0..n {
-        let play = draw(&mut rng);
-        let i = MIX.iter().position(|(p, _)| *p == play).unwrap();
-        counts[i] += 1;
-    }
-    for (i, (_, w)) in MIX.iter().enumerate() {
-        let want = n as f64 * *w as f64 / 8.0;
-        assert!(
-            (counts[i] as f64 - want).abs() < 4.0 * want.sqrt(),
-            "{counts:?}"
-        );
-    }
-}
-
-#[test]
-fn every_play_places_every_chip_and_seven_house_seats_spread() {
+fn at_bet(seed: i32) -> CrapsState {
     let config = HeatConfig {
         game: "craps".into(),
         seats: 8,
@@ -36,23 +16,45 @@ fn every_play_places_every_chip_and_seven_house_seats_spread() {
         room: None,
         options: Json::Obj(Default::default()),
     };
-    let mut rng = Rng::seeded(5);
+    let mut rng = Rng::seeded(seed);
     let mut s = Craps.init(&config, &mut rng).unwrap();
     while Craps.phase(&s).kind != PhaseKind::Act {
         s = Craps.advance(&s, &mut rng).0;
     }
-    for play in [Play::Cover, Play::Value, Play::Shark, Play::Sixes] {
-        let actions = playing(&s, 0, play, &mut Rng::seeded(1));
-        assert_eq!(actions.len() as i64, s.left[0], "{play:?}");
+    s
+}
+
+#[test]
+fn the_house_places_every_chip_and_its_answer_to_a_chip_is_a_draw() {
+    let s = at_bet(5);
+    // A seat has put its chip on the 7. cover answers on the 6 or the 8, a tie it draws; the
+    // house's drawn worths also put it on the 5 or the 9 now and then.
+    let seven = s.spots.iter().position(|sp| sp.totals == [7]).unwrap();
+    let s = Craps
+        .apply(&s, 0, &Action::new(&s.spots[seven].id), 0)
+        .unwrap();
+    let mut by_cover = std::collections::BTreeSet::new();
+    let mut by_house = std::collections::BTreeSet::new();
+    for seed in 0..2_000 {
+        let c = cover(&s, 1, &mut Rng::seeded(seed));
+        let h = house(&s, 1, &mut Rng::seeded(seed));
+        assert_eq!(h.len() as i64, s.left[1]);
+        by_cover.insert(c[0].kind.clone());
+        by_house.insert(h[0].kind.clone());
     }
-    // Seven house seats in turn, each seeing the ones before: they do not all stand together.
+    assert_eq!(by_cover.len(), 2, "{by_cover:?}");
+    assert!(by_house.len() > 2 && by_house.is_superset(&by_cover), "{by_house:?}");
+}
+
+#[test]
+fn seven_house_seats_spread_over_the_spots() {
+    let mut state = at_bet(9);
     let mut spots = std::collections::BTreeSet::new();
-    let mut state = s.clone();
     for seat in 1..8 {
         for a in house(&state, seat, &mut Rng::seeded(seat as i32)) {
             state = Craps.apply(&state, seat, &a, 0).unwrap();
             spots.insert(a.kind);
         }
     }
-    assert!(spots.len() >= 4, "{spots:?}");
+    assert!(spots.len() >= 5, "{spots:?}");
 }
