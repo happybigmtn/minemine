@@ -46,11 +46,7 @@ pub(crate) fn enter(s: &mut State, signer: AccountId, lobby: Lobby) -> Result<()
     if s.opened.tables_day == 0 {
         return Err(Refusal::TablesShut);
     }
-    let buy_in = *s
-        .params
-        .tiers
-        .get(lobby.tier as usize)
-        .ok_or(Refusal::NoSuchTier)?;
+    let buy_in = s.buy_in(lobby.tier).ok_or(Refusal::NoSuchTier)?;
     if s.holds.contains_key(&(lobby, signer)) {
         return Err(Refusal::AlreadyHeld);
     }
@@ -148,6 +144,17 @@ fn give_back(s: &mut State, payee: Payee, amount: Amount, bound: Amount) {
     }
 }
 
+/// Returns every buy-in held in a lobby, in full: the ladder moved, and each was held at the old
+/// price (GDD 9.3).
+pub(crate) fn release_all(s: &mut State) {
+    let held: Vec<(Lobby, AccountId)> = s.holds.keys().copied().collect();
+    for key in held {
+        if let Some(hold) = s.holds.remove(&key) {
+            give_back(s, hold.payee, hold.amount, hold.bound);
+        }
+    }
+}
+
 /// A key leaves a lobby before it was seated.
 pub(crate) fn leave(s: &mut State, signer: AccountId, lobby: Lobby) -> Result<(), Refusal> {
     let hold = *s.holds.get(&(lobby, signer)).ok_or(Refusal::NotHeld)?;
@@ -185,11 +192,7 @@ pub(crate) fn open(
     if s.suspended.contains(&game) {
         return Err(Refusal::GameSuspended);
     }
-    let buy_in = *s
-        .params
-        .tiers
-        .get(lobby.tier as usize)
-        .ok_or(Refusal::NoSuchTier)?;
+    let buy_in = s.buy_in(lobby.tier).ok_or(Refusal::NoSuchTier)?;
     if seats.len() < s.params.min_seats as usize || seats.len() > s.params.max_seats as usize {
         return Err(Refusal::BadSeats);
     }
@@ -319,32 +322,20 @@ pub(crate) fn settle(
         Some(table) => table,
         None => return Err(Refusal::NoSuchTable),
     };
-    // Rake credits and the day's measure of play: only for a heat played to the end at a batched
-    // tier, where the chain chose the table (GDD 9.7, 9.5).
+    // Rake credits, and the week counted toward a kept newcomer: only for a heat played to the
+    // end at a batched tier, where the chain chose the table (GDD 9.7; 9.5, "A kept newcomer").
+    // Nothing is paid back for rake.
     if !fault && table.kind == TableKind::Batched {
-        let rake = add(add(burned, places), stakers) / table.seats.len() as Amount;
+        let week = s.day / 7;
         for seat in &table.seats {
             let Some(who) = earner(s, seat.payee) else {
                 continue;
             };
-            let today = s.day;
             let account = s.account(who);
             account.credits = add(account.credits, table.buy_in);
-            let (inviter, age) = (account.inviter, today.saturating_sub(account.born_day));
-            if s.is_barred(&who) {
-                continue;
-            }
-            let entry = s.revenue.play_today.entry(who).or_insert(0);
-            *entry = add(*entry, rake);
-            if let Some(inviter) = inviter {
-                if age >= s.params.invite_from_day
-                    && age < s.params.invite_to_day
-                    && !s.is_barred(&inviter)
-                {
-                    let entry = s.revenue.invite_today.entry(inviter).or_insert(0);
-                    *entry = add(*entry, rake);
-                }
-            }
+            account.play_weeks =
+                crate::rules::weeks_played(account.play_weeks, account.play_week, week) | 1;
+            account.play_week = week;
         }
     }
     for (seat, amount) in table.seats.iter().zip(split) {

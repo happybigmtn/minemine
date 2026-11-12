@@ -89,8 +89,10 @@ pub struct Params {
     pub halving_epochs: u64,
     /// Share periods in an epoch: 60, one a minute.
     pub minutes: u32,
-    /// How many epochs must have closed after an epoch before it is credited: 2, "at the close of
-    /// the following hour".
+    /// How many epochs must have begun after an epoch before its check makes it final: 3, which is
+    /// the close of the second hour after the one mined (GDD 9.1, "Crediting"; decision 55; Mining
+    /// build, 4.2). The beacon can pick only once claims have closed, at the close of the following
+    /// hour, and the proofs can only follow the pick.
     pub credit_after_epochs: u64,
     /// The treasury's rule-bound shares [H].
     pub treasury_shares: TreasuryShares,
@@ -105,17 +107,19 @@ pub struct Params {
     pub fleet_bots_parts: u32,
 
     // ---- The prologue (GDD 9.2; balances [H]) ----
-    /// The faucet opens when its account first holds this: 100,000 MINE [H].
+    /// The faucet opens when its account first holds this: 144,000 MINE [H] (GDD 9.2, order 1).
     pub faucet_opens_at: Amount,
-    /// Tables open when the project bots' account first holds this: 50,000 MINE [H].
+    /// Tables open when the bot pool first holds this: 72,000 MINE [H] (GDD 9.2, order 2).
     pub tables_open_at: Amount,
     /// Staking opens this many days after tables: 7 [H].
     pub staking_after_days: u64,
 
     // ---- The faucet (GDD 9.3; [H]) ----
-    /// A first grant in the first era: 20 MINE. Halves with each era.
+    /// A first grant on the opening ladder: 20 MINE, which is 20 buy-ins of the lowest tier. A grant
+    /// is that fixed number of lowest buy-ins and moves with the ladder (GDD 9.3, "The faucet";
+    /// 10.7, invariant 16), so genesis requires a whole number of them.
     pub first_grant: Amount,
-    /// A daily light in the first era: 2 MINE. Halves with each era.
+    /// A daily light on the opening ladder: 2 MINE, which is 2 lowest buy-ins. It moves with the ladder.
     pub daily_light: Amount,
     /// First grants in a day: 500.
     pub first_grants_a_day: u32,
@@ -131,8 +135,17 @@ pub struct Params {
     pub evidence_bounty: Amount,
 
     // ---- Tables (GDD 9.3, 11; tiers and seats changeable on notice) ----
-    /// The buy-in of each tier, lowest first: 1, 10, 100 and 1,000 MINE.
+    /// The buy-in of each tier on the opening ladder, lowest first: 1, 10, 100 and 1,000 MINE. Each
+    /// is ten times the one below (10.7, invariant 16). The ladder moves down by formula
+    /// (`ladder_*` below); `State::buy_in` gives the buy-in in force.
     pub tiers: Vec<Amount>,
+    /// The ladder is looked at every this many days: 30 (GDD 9.3, "The ladder of tiers moves by formula").
+    pub ladder_days: u64,
+    /// The minutes a day of the account whose mining share is "a person's day": 100 [H].
+    pub ladder_minutes: u32,
+    /// The ladder moves down by a power of ten when a person's day is under this many lowest
+    /// buy-ins: 3 [H].
+    pub ladder_floor_buy_ins: u32,
     /// The fewest seats a table may have. Two, for private rooms; the table layer holds public
     /// tiers to six.
     pub min_seats: u8,
@@ -175,30 +188,46 @@ pub struct Params {
     pub bank_embers: Amount,
     /// Embers to be paid out for growth: 80,000.
     pub incentive_embers: Amount,
-    /// The swap fee, in basis points of what is sold: 25 [H, the owner's figure].
+    /// The swap fee, in basis points of what is sold: 25, the owner's figure. Fixed through
+    /// incubation (GDD 9.5, "The fee"; 10.6): no `Change` names it, and the pool ends with incubation.
     pub swap_fee_bps: u32,
-    /// A calm trade of the bank, in basis points of the pool's Embers: 10 [H].
+    /// A calm trade of the bank, in basis points of the pool's Embers: 10 [H] (GDD 9.5, the bank's line 4).
     pub bank_calm_bps: u32,
     /// A busy trade: 40 [H].
     pub bank_busy_bps: u32,
+    /// No calm trade is larger than this many basis points of what the bank itself holds, counted
+    /// in Embers at the pool's price: 50 [H] (GDD 9.5, the bank's line 5).
+    pub bank_own_calm_bps: u32,
+    /// Nor a busy trade than this: 200, four times the calm one [H].
+    pub bank_own_busy_bps: u32,
     /// The bank's mood flips with one chance in this many each hour: 8.
     pub bank_flip_one_in: u8,
     /// A day's Embers are one part in this many of those not yet paid: 365 [H].
     pub incentive_days: u64,
-    /// Embers paid for play are worth this many basis points of the rake an account paid: 5,000.
-    pub play_reward_bps: u32,
-    /// Embers paid to an inviter are worth this many basis points of the newcomer's rake: 2,500.
+    /// A kept newcomer is paid Embers worth up to this many lowest buy-ins a day: 50 [H]
+    /// (GDD 9.5, "The rule"). Nothing is paid for rake.
+    pub newcomer_cap_buy_ins: u32,
+    /// Its inviter is paid this many basis points as much again: 2,500, a quarter.
     pub invite_reward_bps: u32,
-    /// An invited account counts from this day of its life: 30.
+    /// An account is a newcomer from this day of its life: 30.
     pub invite_from_day: u64,
     /// And until this day: 120.
     pub invite_to_day: u64,
+    /// It is kept if it paid rake at a batched tier in at least this many of the last four weeks: 3.
+    pub newcomer_weeks: u8,
     /// The backstop: the epoch at which the last batch runs if no Big Bang was announced: 35,040.
     pub backstop_epoch: u64,
     /// Days of notice before the Big Bang, which is also the length of the staking window: 30.
     pub window_days: u64,
     /// The Big Bang may not be set earlier than this many days after the first block: 180 (GDD 9.10).
     pub big_bang_min_days: u64,
+
+    // ---- Notice (GDD 10.6) ----
+    /// Days of notice for the counts of grants a day and the daily budgets: 7.
+    pub notice_short_days: u64,
+    /// Days of notice for what a staker has to price (the split of the unburned rake, the
+    /// rake-credit half-life and cap): 30.
+    pub notice_long_days: u64,
 
     // ---- Validators' places (GDD 9.9) ----
     /// The target number of places: 31.
@@ -222,7 +251,7 @@ pub struct Params {
 }
 
 impl Params {
-    /// The parameters as `GDD.md` version 0.5 settles them.
+    /// The parameters as `GDD.md` settles them (decisions 1 to 71).
     pub fn settled(keys: ProjectKeys, genesis_ms: u64) -> Params {
         Params {
             keys,
@@ -234,7 +263,7 @@ impl Params {
             epoch_pool: 15_000 * MINE,
             halving_epochs: 15_000,
             minutes: 60,
-            credit_after_epochs: 2,
+            credit_after_epochs: 3,
             treasury_shares: TreasuryShares {
                 places: 2_000,
                 bench: 400,
@@ -249,8 +278,8 @@ impl Params {
             fleet_stop_epochs: 720,
             fleet_faucet_parts: 2,
             fleet_bots_parts: 1,
-            faucet_opens_at: 100_000 * MINE,
-            tables_open_at: 50_000 * MINE,
+            faucet_opens_at: 144_000 * MINE,
+            tables_open_at: 72_000 * MINE,
             staking_after_days: 7,
             first_grant: 20 * MINE,
             daily_light: 2 * MINE,
@@ -260,6 +289,9 @@ impl Params {
             min_new_account: MINE,
             evidence_bounty: 1_000 * MINE,
             tiers: vec![MINE, 10 * MINE, 100 * MINE, 1_000 * MINE],
+            ladder_days: 30,
+            ladder_minutes: 100,
+            ladder_floor_buy_ins: 3,
             min_seats: 2,
             max_seats: 8,
             rake_burn_bps: 100,
@@ -280,15 +312,20 @@ impl Params {
             swap_fee_bps: 25,
             bank_calm_bps: 10,
             bank_busy_bps: 40,
+            bank_own_calm_bps: 50,
+            bank_own_busy_bps: 200,
             bank_flip_one_in: 8,
             incentive_days: 365,
-            play_reward_bps: 5_000,
+            newcomer_cap_buy_ins: 50,
             invite_reward_bps: 2_500,
             invite_from_day: 30,
             invite_to_day: 120,
+            newcomer_weeks: 3,
             backstop_epoch: 35_040,
             window_days: 30,
             big_bang_min_days: 180,
+            notice_short_days: 7,
+            notice_long_days: 30,
             target_places: 31,
             general_lane: 2_000,
             play_lane: 2_000,
@@ -345,6 +382,23 @@ impl Params {
         {
             return Err("tiers need buy-ins above zero");
         }
+        // Invariant 16: the buy-ins are always in the ratio 1 : 10 : 100 : 1,000, and a grant is a
+        // fixed number of lowest buy-ins.
+        if self
+            .tiers
+            .windows(2)
+            .any(|w| w[0].checked_mul(10) != Some(w[1]))
+        {
+            return Err("each tier's buy-in is ten times the one below");
+        }
+        if !self.first_grant.is_multiple_of(self.tiers[0])
+            || !self.daily_light.is_multiple_of(self.tiers[0])
+            || self.ladder_days == 0
+        {
+            return Err(
+                "a grant is a whole number of lowest buy-ins, and the ladder needs a period",
+            );
+        }
         if self.min_seats < 2 || self.max_seats < self.min_seats {
             return Err("a table needs two seats or more");
         }
@@ -361,14 +415,13 @@ impl Params {
             || self.bank_flip_one_in == 0
             || self.bank_calm_bps > 10_000
             || self.bank_busy_bps > 10_000
+            || self.bank_own_calm_bps > 10_000
+            || self.bank_own_busy_bps > 10_000
         {
             return Err("the Ember's daily part or the bank's sizes are out of range");
         }
-        if self.play_reward_bps > 10_000
-            || self.invite_reward_bps > 10_000
-            || self.target_places == 0
-        {
-            return Err("a reward passes the rake it rewards, or there are no places");
+        if self.invite_reward_bps > 10_000 || self.newcomer_weeks > 4 || self.target_places == 0 {
+            return Err("an inviter's part passes the newcomer's, or there are no places");
         }
         if self.keys.fleet.len() > 10 {
             return Err("the fleet has at most ten accounts");

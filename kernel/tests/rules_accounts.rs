@@ -310,10 +310,11 @@ fn grant(to: mine_kernel::AccountId, daily: bool) -> TxBody {
 #[test]
 fn the_faucet_is_shut_until_its_account_first_holds_its_opening_balance() {
     let mut c = Chain::settled();
-    for _ in 0..9 {
+    for _ in 0..13 {
         c.mine(&[(fleet(0), ALL_MINUTES)]);
     }
-    assert_eq!(c.rule(RuleAccount::Faucet), 95_400 * MINE);
+    // Thirteen fleet hours of 10,000 + 600 MINE: short of 144,000 (GDD 9.2).
+    assert_eq!(c.rule(RuleAccount::Faucet), 137_800 * MINE);
     c.refuse_tx(faucet_operator(), grant(u(9), false), Refusal::FaucetShut);
     c.mine(&[(fleet(0), ALL_MINUTES)]);
     c.run(faucet_operator(), grant(u(9), false));
@@ -328,7 +329,7 @@ fn a_first_grant_is_twenty_bound_mine_from_the_faucets_account_once_an_account()
     assert_eq!(effects, vec![]);
     let made = &c.s.accounts[&u(9)];
     assert_eq!((made.mine, made.bound, made.granted), (0, 20 * MINE, true));
-    assert_eq!(c.rule(RuleAccount::Faucet), 106_000 * MINE - 20 * MINE);
+    assert_eq!(c.rule(RuleAccount::Faucet), 148_400 * MINE - 20 * MINE);
     assert_eq!(c.s.budgets.first_grants, 1);
     c.refuse_tx(
         faucet_operator(),
@@ -412,23 +413,6 @@ fn the_faucet_is_shut_for_the_day_once_the_days_grants_are_made() {
         (c.bound_of(u(7)), c.bound_of(u(8)), c.bound_of(u(9))),
         (22 * MINE, 22 * MINE, 20 * MINE)
     );
-}
-
-#[test]
-fn grants_halve_with_each_era() {
-    let mut p = settled();
-    p.halving_epochs = 20;
-    let mut c = Chain::new(p);
-    c.open_tables();
-    assert!(c.s.epoch < 20);
-    c.run(faucet_operator(), grant(u(7), false));
-    assert_eq!(c.bound_of(u(7)), 20 * MINE);
-    c.goto(0, 20, vec![]);
-    c.ok(c.txs(&[
-        (faucet_operator(), grant(u(8), false)),
-        (faucet_operator(), grant(u(8), true)),
-    ]));
-    assert_eq!(c.bound_of(u(8)), 10 * MINE + MINE);
 }
 
 #[test]
@@ -520,24 +504,29 @@ fn what_a_bound_buy_in_wins_is_ordinary_mine() {
 
 #[test]
 fn a_buy_in_takes_bound_mine_first_and_ordinary_mine_for_the_rest() {
-    let mut p = settled();
-    // A light of half a MINE, so that an account can hold less bound MINE than one buy-in.
-    p.daily_light = MINE / 2;
-    p.first_grant = MINE / 2;
-    let mut c = Chain::new(p);
+    let mut c = Chain::settled();
     c.open_tables();
     c.fund(&[(u(1), 1)]);
-    c.run(faucet_operator(), grant(u(1), false));
-    assert_eq!((c.mine_of(u(1)), c.bound_of(u(1))), (250 * MINE, MINE / 2));
-    c.run(u(1), enter(LOWEST));
+    // A grant is whole buy-ins, so an account holds less bound MINE than one buy-in only by
+    // other roads. The test makes half a MINE of the account's own MINE bound, by hand.
+    let account = c.s.accounts.get_mut(&u(1)).unwrap();
+    account.mine -= MINE / 2;
+    account.bound += MINE / 2;
+    c.run(u(1), transfer(u(2), MINE / 2 + MINE));
+    c.run(u(2), transfer(u(1), MINE / 2 + MINE));
     assert_eq!(
         (c.mine_of(u(1)), c.bound_of(u(1))),
-        (250 * MINE - MINE / 2, 0)
+        (250 * MINE - MINE / 2, MINE / 2)
     );
+    c.run(u(1), enter(LOWEST));
+    assert_eq!((c.mine_of(u(1)), c.bound_of(u(1))), (250 * MINE - MINE, 0));
     assert_eq!(c.s.holds[&(LOWEST, u(1))].bound, MINE / 2);
     // Released, each part goes back as what it was.
     c.run(u(1), TxBody::Leave { lobby: LOWEST });
-    assert_eq!((c.mine_of(u(1)), c.bound_of(u(1))), (250 * MINE, MINE / 2));
+    assert_eq!(
+        (c.mine_of(u(1)), c.bound_of(u(1))),
+        (250 * MINE - MINE / 2, MINE / 2)
+    );
 }
 
 // ---- Lanes and allowances ----
@@ -766,8 +755,8 @@ fn set_place(index: u8, holder: PlaceHolder) -> Item {
 fn the_places_pot_is_divided_equally_by_place_at_each_days_close() {
     let mut c = Chain::settled();
     c.open_tables();
-    // Ten fleet hours: 20% of 15,000 MINE each.
-    assert_eq!(c.rule(RuleAccount::Places), 30_000 * MINE);
+    // Fourteen fleet hours: 20% of 15,000 MINE each.
+    assert_eq!(c.rule(RuleAccount::Places), 42_000 * MINE);
     let treasury_before = c.mine_of(treasury());
     let effects = c.ok(vec![
         set_place(0, PlaceHolder::Outsider(u(60))),
@@ -781,14 +770,14 @@ fn the_places_pot_is_divided_equally_by_place_at_each_days_close() {
     assert_eq!(c.s.places[30], PlaceHolder::Outsider(u(61)));
     assert_eq!(
         c.rule(RuleAccount::Places),
-        30_000 * MINE,
+        42_000 * MINE,
         "nothing is paid before the day closes"
     );
 
     let effects = c.goto(1, 0, vec![]);
-    // 30,000 MINE in 31 places, rounded down; the remainder stays in the pot.
-    let each = 967_741_935_483_870_967_741u128;
-    assert_eq!(each, 30_000 * MINE / 31);
+    // 42,000 MINE in 31 places, rounded down; the remainder stays in the pot.
+    let each = 1_354_838_709_677_419_354_838u128;
+    assert_eq!(each, 42_000 * MINE / 31);
     assert_eq!(
         effects,
         vec![Effect::PlacesPaid {
@@ -801,7 +790,7 @@ fn the_places_pot_is_divided_equally_by_place_at_each_days_close() {
     assert_eq!((c.mine_of(u(60)), c.mine_of(u(61))), (each, each));
     assert_eq!(c.mine_of(treasury()), treasury_before + each);
     assert_eq!(c.rule(RuleAccount::PlacesStore), 28 * each);
-    assert_eq!(c.rule(RuleAccount::Places), 30_000 * MINE - 31 * each);
+    assert_eq!(c.rule(RuleAccount::Places), 42_000 * MINE - 31 * each);
     // The next day there is only that remainder, under one unit a place: nothing is paid.
     let effects = c.goto(2, 0, vec![]);
     assert_eq!(effects, vec![]);

@@ -12,7 +12,7 @@ use crate::effect::{Effect, Refusal};
 use crate::input::Beacon;
 use crate::num::{add, checked_mul_div, mul_div, part, sub, Amount};
 use crate::params::{EMBER, PRICE_ONE};
-use crate::rules::quote;
+use crate::rules::{bank_size, quote};
 use crate::staking;
 use crate::state::{Order, OrderOwner, State, Waiting};
 use crate::types::{AccountId, Asset, RuleAccount};
@@ -175,14 +175,17 @@ pub(crate) fn beacon(s: &mut State, b: &Beacon, effects: &mut Vec<Effect>) -> Re
     if b.value[0].is_multiple_of(s.params.bank_flip_one_in) {
         s.bank.busy = !s.bank.busy;
     }
-    let size = part(
-        s.pool.embers,
-        if s.bank.busy {
-            s.params.bank_busy_bps
-        } else {
-            s.params.bank_calm_bps
-        },
+    // Lines 4 and 5: a share of the pool's Embers, and never more than a share of what the bank
+    // itself holds, counted in Embers at the pool's price. So its trades shrink as its holdings do.
+    let own_worth = s.bank.embers.saturating_add(
+        checked_mul_div(s.bank.mine, s.pool.embers, s.pool.mine).unwrap_or(Amount::MAX),
     );
+    let (pool_bps, own_bps) = if s.bank.busy {
+        (s.params.bank_busy_bps, s.params.bank_own_busy_bps)
+    } else {
+        (s.params.bank_calm_bps, s.params.bank_own_calm_bps)
+    };
+    let size = bank_size(s.pool.embers, own_worth, pool_bps, own_bps);
     // It sells Embers for MINE with a chance equal to the share of its holdings that is Embers, at
     // the pool's price (bytes 1 to 16).
     let embers_worth =
@@ -412,10 +415,6 @@ pub(crate) fn last_batch(s: &mut State, effects: &mut Vec<Effect>) {
     s.incentives = 0;
     s.revenue.embers_today = 0;
     s.revenue.embers_closed = 0;
-    s.revenue.play_today.clear();
-    s.revenue.play_closed.clear();
-    s.revenue.invite_today.clear();
-    s.revenue.invite_closed.clear();
     s.rule_add(RuleAccount::Liquidity, liquidity);
     s.supply.embers_destroyed = add(s.supply.embers_destroyed, destroyed);
     s.ending.done = true;

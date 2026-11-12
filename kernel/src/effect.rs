@@ -88,6 +88,8 @@ pub enum Refusal {
     EvidenceShort,
     /// The beacon is for an epoch already used or not yet begun.
     BadBeacon,
+    /// A change announced with too little notice, out of range, or with too many already waiting.
+    BadNotice,
 }
 
 /// Why a table's buy-ins went back in full.
@@ -226,11 +228,11 @@ pub enum Effect {
         mine_carried: Amount,
         /// The day's Embers: one part in 365 of those not yet paid.
         embers_budget: Amount,
-        /// Embers paid for play.
-        embers_play: Amount,
+        /// Embers paid to kept newcomers.
+        embers_newcomers: Amount,
         /// Embers paid to inviters.
         embers_invites: Amount,
-        /// Embers paid to stakers: what play and invitations left, and the swap fees paid in Embers.
+        /// Embers paid to stakers: what newcomers and inviters left, and the swap fees paid in Embers.
         embers_stakers: Amount,
     },
     /// Validators' places were paid for the day.
@@ -242,6 +244,15 @@ pub enum Effect {
         /// What was stored for unfilled places.
         stored: Amount,
     },
+    /// The ladder moved down by a power of ten, and every buy-in held in a lobby went back.
+    LadderMoved {
+        /// How many times it has now moved.
+        moves: u8,
+        /// The lowest buy-in from now on.
+        lowest: Amount,
+    },
+    /// An announced change of a parameter came into force.
+    Changed(crate::input::Change),
     /// The last batch ran and the Ember ceased to exist.
     LastBatch {
         /// Embers held by accounts and sold.

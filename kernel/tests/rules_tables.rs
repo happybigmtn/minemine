@@ -52,14 +52,14 @@ fn tables_are_shut_until_the_bots_account_first_holds_its_opening_balance() {
     let mut c = Chain::settled();
     c.fund(&[(u(1), 1)]);
     c.refuse_tx(u(1), enter(LOWEST), Refusal::TablesShut);
-    for _ in 0..8 {
+    for _ in 0..12 {
         c.mine(&[(fleet(0), ALL_MINUTES)]);
     }
-    // 8 fleet hours and 2% of the 250 MINE above: 42,405 MINE, short of 50,000.
-    assert_eq!(c.rule(RuleAccount::Bots), 42_405 * MINE);
+    // 12 fleet hours and 2% of the 250 MINE above: 63,605 MINE, short of 72,000 (GDD 9.2).
+    assert_eq!(c.rule(RuleAccount::Bots), 63_605 * MINE);
     c.refuse_tx(u(1), enter(LOWEST), Refusal::TablesShut);
     c.mine(&[(fleet(0), ALL_MINUTES)]);
-    assert_eq!(c.rule(RuleAccount::Bots), 47_705 * MINE);
+    assert_eq!(c.rule(RuleAccount::Bots), 68_905 * MINE);
     c.refuse_tx(u(1), enter(LOWEST), Refusal::TablesShut);
     c.mine(&[(fleet(0), ALL_MINUTES)]);
     c.run(u(1), enter(LOWEST));
@@ -414,9 +414,9 @@ fn a_fault_with_standings_pays_like_a_settle_gives_no_rake_credits_and_suspends_
     );
     assert_eq!(c.mine_of(u(1)), 252 * MINE);
     assert_eq!(c.mine_of(u(2)), 240 * MINE + 76 * MINE / 10);
-    // No rake credits and no measure of play, though the tier is a batched one.
+    // No rake credits and no week of play counted, though the tier is a batched one.
     assert_eq!((c.credits_of(u(1)), c.credits_of(u(2))), (0, 0));
-    assert!(c.s.revenue.play_today.is_empty());
+    assert_eq!(c.s.accounts[&u(1)].play_weeks, 0);
     assert!(c.s.suspended.contains(&GameId(42)));
     assert_eq!(c.s.revenue.mine_today, MINE / 10);
 }
@@ -579,10 +579,10 @@ fn a_heat_settled_at_a_batched_tier_earns_each_seat_its_buy_in_in_rake_credits()
     assert_eq!(c.credits_of(u(2)), 10 * MINE);
     assert_eq!(c.credits_of(u(3)), 110 * MINE);
     assert_eq!(c.credits_of(u(4)), 100 * MINE);
-    // The day's measure of play is the rake each seat paid: 2% of its buy-in.
-    assert_eq!(c.s.revenue.play_today[&u(1)], 2 * MINE / 10);
-    assert_eq!(c.s.revenue.play_today[&u(3)], 2 * MINE / 10 + 2 * MINE);
-    assert_eq!(c.s.revenue.play_today[&u(4)], 2 * MINE);
+    // The week counts toward a kept newcomer for every seat (GDD 9.5); nothing is kept of the rake.
+    for n in 1..=4 {
+        assert_eq!(c.s.accounts[&u(n)].play_weeks, 1);
+    }
 }
 
 #[test]
@@ -598,8 +598,8 @@ fn nothing_is_earned_at_the_lowest_tier_or_in_a_private_room() {
     ]);
     for n in 1..=6 {
         assert_eq!(c.credits_of(u(n)), 0);
+        assert_eq!(c.s.accounts[&u(n)].play_weeks, 0);
     }
-    assert!(c.s.revenue.play_today.is_empty());
 }
 
 #[test]
@@ -775,10 +775,15 @@ fn a_session_keys_winnings_go_to_its_owner_and_never_back_to_the_key() {
     assert_eq!(c.mine_of(u(50)), 0);
     let session = c.s.sessions[&u(50)];
     assert_eq!((session.escrow, session.open), (10 * MINE, 0));
-    // The play is the owner's: its rake credits and its measure of play.
+    // The play is the owner's: its rake credits and its week of play.
     assert_eq!((c.credits_of(u(1)), c.credits_of(u(50))), (10 * MINE, 0));
-    assert_eq!(c.s.revenue.play_today[&u(1)], 2 * MINE / 10);
-    assert!(!c.s.revenue.play_today.contains_key(&u(50)));
+    assert_eq!(
+        (
+            c.s.accounts[&u(1)].play_weeks,
+            c.s.accounts[&u(50)].play_weeks
+        ),
+        (1, 0)
+    );
 }
 
 #[test]

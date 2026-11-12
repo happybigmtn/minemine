@@ -1,6 +1,7 @@
-//! What happens by the day (GDD 9.5 "The rule", 9.6, 9.9; invariants 11 and 12): the day's
-//! revenue to stakers by weight, the day's Embers for play, invitations and holding, the pay of
-//! validators' places, the fading of rake credits, and stakes that are due back.
+//! What happens by the day (GDD 9.3, 9.5 "The rule", 9.6, 9.9; invariants 11, 12 and 16): the
+//! day's revenue to stakers by weight, the day's Embers to kept newcomers, their inviters and
+//! stakers, the pay of validators' places, the fading of rake credits, stakes that are due back,
+//! and the ladder's move.
 
 use crate::effect::Effect;
 use crate::instruct;
@@ -8,21 +9,9 @@ use crate::num::{add, checked_mul_div, mul_div, part, sub, Amount};
 use crate::staking;
 use crate::state::{DayBudgets, State};
 use crate::types::{AccountId, PlaceHolder, RuleAccount};
-use std::collections::BTreeMap;
 
 /// The most one account's ask for Embers is counted as, before asks are scaled to the budget.
 const ASK_CAP: Amount = 1 << 96;
-
-fn merge(into: &mut BTreeMap<AccountId, Amount>, from: BTreeMap<AccountId, Amount>) {
-    if into.is_empty() {
-        *into = from;
-        return;
-    }
-    for (id, amount) in from {
-        let entry = into.entry(id).or_insert(0);
-        *entry = add(*entry, amount);
-    }
-}
 
 /// A new day began, `passed` days after the last one the chain saw.
 pub(crate) fn roll(s: &mut State, passed: u64, effects: &mut Vec<Effect>) {
@@ -38,10 +27,6 @@ pub(crate) fn roll(s: &mut State, passed: u64, effects: &mut Vec<Effect>) {
     r.price_embers_closed = r
         .price_embers_closed
         .saturating_add(core::mem::take(&mut r.price_embers_today));
-    let play = core::mem::take(&mut r.play_today);
-    merge(&mut r.play_closed, play);
-    let invites = core::mem::take(&mut r.invite_today);
-    merge(&mut r.invite_closed, invites);
     r.pending = true;
     r.pay_epoch = 0;
     // Rake credits lose half their value every 365 days: each day they keep a fixed part.
@@ -56,6 +41,61 @@ pub(crate) fn roll(s: &mut State, passed: u64, effects: &mut Vec<Effect>) {
     }
     staking::release_due(s);
     pay_places(s, effects);
+    // Accounts past their 120th day are no longer newcomers and leave the index.
+    while let Some(&first) = s.born.iter().next() {
+        if first.0.saturating_add(s.params.invite_to_day) > s.day {
+            break;
+        }
+        s.born.remove(&first);
+    }
+    move_ladder(s, effects);
+}
+
+/// The ladder of tiers moves by formula (GDD 9.3; 10.7, invariant 16). Every `ladder_days` the
+/// chain computes a person's day: the mining share of one account that claimed `ladder_minutes`
+/// minutes a day, averaged over the period. If that is under `ladder_floor_buy_ins` lowest
+/// buy-ins, every buy-in is divided by ten. It never moves up, and grants move with it.
+///
+/// This lane's reading where the design is silent: the average is over the minutes that were
+/// mined; a period with none moves nothing; the ladder stops where a buy-in would no longer be
+/// divided exactly by the rake's three parts; and every buy-in waiting in a lobby goes back in
+/// full, because it was held at the old price.
+fn move_ladder(s: &mut State, effects: &mut Vec<Effect>) {
+    if s.day < s.ladder.since_day.saturating_add(s.params.ladder_days) {
+        return;
+    }
+    let (sum, minutes) = (s.ladder.share_sum, s.ladder.minutes);
+    s.ladder.since_day = s.day;
+    s.ladder.share_sum = 0;
+    s.ladder.minutes = 0;
+    let Some(lowest) = s.buy_in(0) else {
+        return;
+    };
+    if minutes == 0 {
+        return;
+    }
+    let p = &s.params;
+    let person_day = mul_div(sum, p.ladder_minutes as Amount, minutes as Amount);
+    if person_day >= lowest.saturating_mul(p.ladder_floor_buy_ins as Amount) {
+        return;
+    }
+    let next = lowest / 10;
+    let exact = |bps: u32| (next * bps as Amount).is_multiple_of(crate::num::BPS);
+    if !lowest.is_multiple_of(10)
+        || next == 0
+        || !exact(p.rake_burn_bps)
+        || !exact(p.rake_places_bps)
+        || !exact(p.rake_stakers_bps)
+        || s.ladder.moves == u8::MAX
+    {
+        return;
+    }
+    crate::tables::release_all(s);
+    s.ladder.moves += 1;
+    effects.push(Effect::LadderMoved {
+        moves: s.ladder.moves,
+        lowest: next,
+    });
 }
 
 /// Divides the places' pot equally by target place: to the outside operator that holds a place, to
@@ -110,8 +150,6 @@ pub(crate) fn pay(s: &mut State, effects: &mut Vec<Effect>) {
     let treasury = s.params.keys.treasury;
     let mine_taken = core::mem::take(&mut s.revenue.mine_closed);
     let embers_taken = core::mem::take(&mut s.revenue.embers_closed);
-    let play = core::mem::take(&mut s.revenue.play_closed);
-    let invites = core::mem::take(&mut s.revenue.invite_closed);
     let price_mine = core::mem::take(&mut s.revenue.price_mine_closed);
     let price_embers = core::mem::take(&mut s.revenue.price_embers_closed);
     s.revenue.pending = false;
@@ -160,9 +198,12 @@ pub(crate) fn pay(s: &mut State, effects: &mut Vec<Effect>) {
     let mine_carried = for_others - mine_paid;
     s.revenue.mine_today = add(s.revenue.mine_today, mine_carried);
 
-    // Embers: one part in 365 of those not yet paid. First play, then invitations, scaled down
-    // alike if together they ask for more; everything left to stakers by weight.
-    let (mut embers_budget, mut embers_play, mut embers_invites, mut embers_stakers) = (0, 0, 0, 0);
+    // Embers: one part in 365 of those not yet paid (GDD 9.5, "The rule"). First kept newcomers,
+    // each up to the cap, and whoever invited them a quarter as much again, scaled down alike if
+    // together they ask for more than the budget; everything left to stakers by weight. Nothing
+    // is paid in proportion to rake, to minutes mined or to volume traded.
+    let (mut embers_budget, mut embers_newcomers, mut embers_invites, mut embers_stakers) =
+        (0, 0, 0, 0);
     if !s.ending.done {
         embers_budget = s.incentives / s.params.incentive_days as Amount;
         // The pool's average price over the days paid: MINE-milliseconds over Ember-milliseconds.
@@ -171,35 +212,36 @@ pub(crate) fn pay(s: &mut State, effects: &mut Vec<Effect>) {
         } else {
             (s.pool.embers, s.pool.mine)
         };
-        let worth = |rake: Amount, bps: u32| -> Amount {
-            if pm == 0 {
-                return 0;
-            }
-            // An ask may be far above the day's budget; the scaling below brings all asks down
-            // alike. The cap only keeps their sum inside 128 bits, and is a million times more
-            // Embers than exist.
-            checked_mul_div(part(rake, bps), pe, pm)
+        // What a kept newcomer may be paid: Embers worth the cap in lowest buy-ins at that price.
+        // The ask's own cap only keeps the sum of asks inside 128 bits, and is a million times
+        // more Embers than exist.
+        let cap_mine = s
+            .buy_in(0)
+            .unwrap_or(0)
+            .saturating_mul(s.params.newcomer_cap_buy_ins as Amount);
+        let ask = if pm == 0 {
+            0
+        } else {
+            checked_mul_div(cap_mine, pe, pm)
                 .unwrap_or(ASK_CAP)
                 .min(ASK_CAP)
         };
-        let mut asks: Vec<(AccountId, Amount, bool)> =
-            Vec::with_capacity(play.len() + invites.len());
+        let invite_ask = part(ask, s.params.invite_reward_bps);
+        let mut asks: Vec<(AccountId, Amount, bool)> = Vec::new();
         let mut asked: Amount = 0;
-        for (id, rake) in &play {
-            let ask = worth(*rake, s.params.play_reward_bps);
+        for id in kept_newcomers(s) {
             asked = add(asked, ask);
-            asks.push((*id, ask, false));
-        }
-        for (id, rake) in &invites {
-            let ask = worth(*rake, s.params.invite_reward_bps);
-            asked = add(asked, ask);
-            asks.push((*id, ask, true));
+            asks.push((id, ask, false));
+            // Its inviter is the account whose invite carried its first MINE, if there was one.
+            // Never the treasury or another barred account (invariant 12).
+            if let Some(inviter) = s.accounts.get(&id).and_then(|a| a.inviter) {
+                if !s.is_barred(&inviter) {
+                    asked = add(asked, invite_ask);
+                    asks.push((inviter, invite_ask, true));
+                }
+            }
         }
         for (id, ask, invite) in asks {
-            // Never to the treasury or another barred account (invariant 12).
-            if s.is_barred(&id) {
-                continue;
-            }
             let amount = if asked > embers_budget {
                 mul_div(ask, embers_budget, asked)
             } else {
@@ -213,10 +255,10 @@ pub(crate) fn pay(s: &mut State, effects: &mut Vec<Effect>) {
             if invite {
                 embers_invites = add(embers_invites, amount);
             } else {
-                embers_play = add(embers_play, amount);
+                embers_newcomers = add(embers_newcomers, amount);
             }
         }
-        let left = sub(embers_budget, add(embers_play, embers_invites));
+        let left = sub(embers_budget, add(embers_newcomers, embers_invites));
         let pot = add(embers_taken, left);
         if weight_embers > 0 {
             for (id, w) in &weights {
@@ -238,7 +280,10 @@ pub(crate) fn pay(s: &mut State, effects: &mut Vec<Effect>) {
         s.revenue.embers_today = add(s.revenue.embers_today, embers_taken - from_fees);
         s.incentives = sub(
             s.incentives,
-            add(add(embers_play, embers_invites), embers_stakers - from_fees),
+            add(
+                add(embers_newcomers, embers_invites),
+                embers_stakers - from_fees,
+            ),
         );
     }
     effects.push(Effect::DayPaid {
@@ -247,8 +292,35 @@ pub(crate) fn pay(s: &mut State, effects: &mut Vec<Effect>) {
         mine_treasury,
         mine_carried,
         embers_budget,
-        embers_play,
+        embers_newcomers,
         embers_invites,
         embers_stakers,
     });
+}
+
+/// The kept newcomers of today (GDD 9.5): accounts between their 30th and their 120th day that
+/// paid rake at a batched tier in at least three of the last four weeks, in order of the day they
+/// were made. Accounts that earn no Embers are not among them (invariant 12).
+fn kept_newcomers(s: &State) -> Vec<AccountId> {
+    let p = &s.params;
+    let week = s.day / 7;
+    let mut kept = Vec::new();
+    for &(born, id) in s.born.iter() {
+        let age = s.day.saturating_sub(born);
+        if age < p.invite_from_day {
+            // The index is in order of birth: everyone after this one is younger still.
+            break;
+        }
+        if age >= p.invite_to_day || s.is_barred(&id) {
+            continue;
+        }
+        let Some(account) = s.accounts.get(&id) else {
+            continue;
+        };
+        let weeks = crate::rules::weeks_played(account.play_weeks, account.play_week, week);
+        if weeks.count_ones() >= p.newcomer_weeks as u32 {
+            kept.push(id);
+        }
+    }
+    kept
 }

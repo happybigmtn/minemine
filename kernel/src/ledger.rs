@@ -10,6 +10,9 @@ impl State {
     /// The account for a key, made empty if the key has none yet.
     pub(crate) fn account(&mut self, id: AccountId) -> &mut Account {
         let day = self.day;
+        if !self.accounts.contains_key(&id) {
+            self.born.insert((day, id));
+        }
         self.accounts.entry(id).or_insert_with(|| Account {
             born_day: day,
             ..Account::default()

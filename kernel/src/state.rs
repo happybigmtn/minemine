@@ -92,6 +92,11 @@ pub struct Account {
     pub instructions: Instructions,
     /// Its use of the allowances.
     pub lane: LaneUse,
+    /// The last week (seven days, counted from genesis) in which it paid rake at a batched tier.
+    pub play_week: u64,
+    /// The weeks it did so, as bits: bit 0 is `play_week`, bit 1 the week before, to bit 3
+    /// (GDD 9.5, "A kept newcomer").
+    pub play_weeks: u8,
 }
 
 /// A stake (GDD 9.6).
@@ -296,14 +301,6 @@ pub struct Revenue {
     pub mine_closed: Amount,
     /// Embers of closed days not yet paid.
     pub embers_closed: Amount,
-    /// Rake each account paid today at batched tiers.
-    pub play_today: BTreeMap<AccountId, Amount>,
-    /// The same for closed days not yet paid.
-    pub play_closed: BTreeMap<AccountId, Amount>,
-    /// Rake paid today by accounts an inviter brought, by inviter.
-    pub invite_today: BTreeMap<AccountId, Amount>,
-    /// The same for closed days not yet paid.
-    pub invite_closed: BTreeMap<AccountId, Amount>,
     /// The pool's MINE, summed over today's milliseconds: the numerator of the day's average price.
     pub price_mine_today: Amount,
     /// The pool's Embers, summed over today's milliseconds: its denominator.
@@ -318,6 +315,29 @@ pub struct Revenue {
     pub pay_epoch: u64,
 }
 
+/// Where the ladder of tiers stands (GDD 9.3, "The ladder of tiers moves by formula"; 10.7,
+/// invariant 16). It moves only down, only by a power of ten, and only by the formula.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct Ladder {
+    /// How many times it has moved down: every buy-in is its opening value over ten to this power.
+    pub moves: u8,
+    /// The day the period being measured began.
+    pub since_day: u64,
+    /// The share one account was credited for a minute, summed over the period's mined minutes.
+    pub share_sum: Amount,
+    /// The mined minutes of the period.
+    pub minutes: u64,
+}
+
+/// A change of a parameter that has been announced and waits for its epoch (GDD 10.6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Notice {
+    /// What changes.
+    pub change: crate::input::Change,
+    /// The epoch from which it holds.
+    pub epoch: u64,
+}
+
 /// How incubation ends (GDD 9.5, 9.6, 9.10).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct Ending {
@@ -327,6 +347,18 @@ pub struct Ending {
     pub done: bool,
     /// The day locks began to count down: the day of the last batch.
     pub crossing_day: u64,
+}
+
+/// Ten to the power of the ladder's moves. A move is made only while it divides every buy-in
+/// exactly, so this never passes the lowest opening buy-in.
+pub(crate) fn ladder_divisor(moves: u8) -> Amount {
+    let mut d: Amount = 1;
+    let mut i = 0;
+    while i < moves && i < 38 {
+        d *= 10;
+        i += 1;
+    }
+    d
 }
 
 /// The whole state of the kernel.
@@ -388,6 +420,13 @@ pub struct State {
     pub places: Vec<PlaceHolder>,
     /// Accounts that earn and hold no Embers: the project's named keys and validators' registered accounts.
     pub barred: BTreeSet<AccountId>,
+    /// The ladder of tiers.
+    pub ladder: Ladder,
+    /// Changes of parameters announced and not yet in force, in the order announced.
+    pub notices: Vec<Notice>,
+    /// Accounts young enough to be newcomers, by the day each was made: an index of `accounts`,
+    /// pruned as accounts pass `Params::invite_to_day` (GDD 9.5, "A kept newcomer").
+    pub born: BTreeSet<(u64, AccountId)>,
 }
 
 impl State {
@@ -453,6 +492,9 @@ impl State {
             ending: Ending::default(),
             places: vec![PlaceHolder::Empty; params.target_places as usize],
             barred,
+            ladder: Ladder::default(),
+            notices: Vec::new(),
+            born: BTreeSet::new(),
             params,
         })
     }
@@ -460,6 +502,24 @@ impl State {
     /// The balance of a rule-bound account.
     pub fn rule_balance(&self, account: RuleAccount) -> Amount {
         self.rule[account.index()]
+    }
+
+    /// The buy-in of a tier as the ladder stands: its opening value over ten for each move
+    /// (GDD 9.3; invariant 16).
+    pub fn buy_in(&self, tier: u8) -> Option<Amount> {
+        let opening = *self.params.tiers.get(tier as usize)?;
+        Some(opening / ladder_divisor(self.ladder.moves))
+    }
+
+    /// A grant as the ladder stands: a first grant or a daily light, each a fixed number of lowest
+    /// buy-ins (GDD 9.3, "The faucet").
+    pub fn grant(&self, daily: bool) -> Amount {
+        let opening = if daily {
+            self.params.daily_light
+        } else {
+            self.params.first_grant
+        };
+        opening / ladder_divisor(self.ladder.moves)
     }
 
     /// The epoch at which incubation ends: the announced Big Bang, or the backstop.

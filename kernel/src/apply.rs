@@ -2,9 +2,9 @@
 //! block's time, no randomness but the block's beacon, no I/O.
 
 use crate::effect::{Effect, Refusal};
-use crate::input::{BlockInputs, ChainInput, Item, TableInput, Tx, TxBody};
+use crate::input::{BlockInputs, ChainInput, Change, Item, TableInput, Tx, TxBody};
 use crate::num::{add, Amount};
-use crate::state::{Instructions, State};
+use crate::state::{Instructions, Notice, State};
 use crate::types::{AccountId, Asset, PlaceHolder, RuleAccount};
 use crate::{day, instruct, market, mining, staking, tables};
 
@@ -78,6 +78,8 @@ pub(crate) fn step(s: &mut State, inputs: &BlockInputs) -> Vec<Effect> {
         s.day = today;
         day::roll(s, passed, &mut fx);
     }
+    // Announced changes whose epoch has come hold from this block on (GDD 10.6).
+    changes_due(s, &mut fx);
     // 2. Tables that may not stay open: all of them across a gap, and any past its limit.
     tables::sweep(s, elapsed > s.params.gap_ms, &mut fx);
     // 3. The end of incubation, at the announced epoch or the backstop.
@@ -140,6 +142,68 @@ fn latch(s: &mut State, fx: &mut Vec<Effect>) {
     {
         s.opened.staking = true;
         fx.push(Effect::Opened(3));
+    }
+}
+
+/// The most changes that may wait at once: a notice is a release of the binary, and few run together.
+const MOST_NOTICES: usize = 16;
+
+/// Announces a change of a parameter (GDD 10.6): only the parameters `Change` names can change,
+/// and only after their notice, seven days for the counts of grants and the daily budgets and
+/// thirty for what a staker has to price. The season's boundary is the node's to hold to: the
+/// kernel knows no season.
+fn announce(s: &mut State, change: Change, epoch: u64) -> Result<(), Refusal> {
+    let p = &s.params;
+    let (days, in_range) = match change {
+        Change::FirstGrantsADay(_) | Change::DailyLightsADay(_) | Change::BotsDailyBudget(_) => {
+            (p.notice_short_days, true)
+        }
+        // The rake is 2% with half burned, frozen: only the split of the rest can move.
+        Change::RakeSplit {
+            places_bps,
+            stakers_bps,
+        } => (
+            p.notice_long_days,
+            places_bps.checked_add(stakers_bps) == Some(p.rake_places_bps + p.rake_stakers_bps),
+        ),
+        Change::CreditKeepPpb(ppb) => (p.notice_long_days, ppb <= 1_000_000_000),
+        Change::BoostExtraBps(_) => (p.notice_long_days, true),
+    };
+    let earliest = s.epoch.saturating_add(days.saturating_mul(p.day_epochs));
+    if !in_range || epoch < earliest || s.notices.len() >= MOST_NOTICES {
+        return Err(Refusal::BadNotice);
+    }
+    s.notices.push(Notice { change, epoch });
+    Ok(())
+}
+
+/// Brings into force every announced change whose epoch has come, in the order announced.
+fn changes_due(s: &mut State, fx: &mut Vec<Effect>) {
+    if s.notices.iter().all(|n| n.epoch > s.epoch) {
+        return;
+    }
+    let notices = core::mem::take(&mut s.notices);
+    for notice in notices {
+        if notice.epoch > s.epoch {
+            s.notices.push(notice);
+            continue;
+        }
+        let p = &mut s.params;
+        match notice.change {
+            Change::FirstGrantsADay(n) => p.first_grants_a_day = n,
+            Change::DailyLightsADay(n) => p.daily_lights_a_day = n,
+            Change::BotsDailyBudget(budget) => p.bots_daily_budget = budget,
+            Change::RakeSplit {
+                places_bps,
+                stakers_bps,
+            } => {
+                p.rake_places_bps = places_bps;
+                p.rake_stakers_bps = stakers_bps;
+            }
+            Change::CreditKeepPpb(ppb) => p.credit_keep_ppb = ppb,
+            Change::BoostExtraBps(bps) => p.boost_extra_bps = bps,
+        }
+        fx.push(Effect::Changed(notice.change));
     }
 }
 
@@ -290,14 +354,9 @@ fn grant(s: &mut State, signer: AccountId, to: AccountId, daily: bool) -> Result
     {
         return Err(Refusal::NotAllowed);
     }
-    let amount = s.params.halved(
-        if daily {
-            s.params.daily_light
-        } else {
-            s.params.first_grant
-        },
-        s.epoch,
-    );
+    // A grant is a fixed number of lowest buy-ins and moves with the ladder (invariant 16). The
+    // faucet's budget is its account, which halves with the treasury's credit.
+    let amount = s.grant(daily);
     let (made, most) = if daily {
         (s.budgets.lights, s.params.daily_lights_a_day)
     } else {
@@ -400,6 +459,7 @@ fn chain(s: &mut State, input: &ChainInput) -> Result<(), Refusal> {
         ChainInput::GameReleased { game } => {
             s.suspended.remove(game);
         }
+        ChainInput::Notice { change, epoch } => announce(s, *change, *epoch)?,
     }
     Ok(())
 }

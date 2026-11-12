@@ -64,6 +64,9 @@ pub enum Breach {
     Instruction(AccountId),
     /// The block's batch was not empty at the end of the block, or the index of waiting swaps is wrong.
     Batch,
+    /// Invariant 16. The ladder moved other than down by one power of ten with its effect, or the
+    /// opening buy-ins or grants changed.
+    Ladder,
     /// The height did not rise by one, time went back, or a refused block changed the state.
     Clock,
 }
@@ -141,6 +144,15 @@ pub fn issued_mine(s: &State) -> Amount {
     ) - s.supply.burned
 }
 
+/// Whether a table's buy-in is its tier's at some point of the ladder's descent so far: a table
+/// seated before a move keeps the buy-in it was seated at (invariant 16).
+fn on_ladder(s: &State, tier: u8, buy_in: Amount) -> bool {
+    let Some(opening) = s.params.tiers.get(tier as usize).copied() else {
+        return false;
+    };
+    (0..=s.ladder.moves).any(|moves| opening / crate::state::ladder_divisor(moves) == buy_in)
+}
+
 /// The invariants that hold of a single state.
 pub fn check_state(s: &State) -> Result<(), Breach> {
     let p = &s.params;
@@ -185,7 +197,7 @@ pub fn check_state(s: &State) -> Result<(), Breach> {
         }
     };
     for ((lobby, _), hold) in &s.holds {
-        let tier = p.tiers.get(lobby.tier as usize).copied();
+        let tier = s.buy_in(lobby.tier);
         let bound_ok = hold.bound == 0
             || (lobby.kind() == TableKind::Lowest && matches!(hold.payee, Payee::Account(_)));
         if tier != Some(hold.amount) || hold.bound > hold.amount || !bound_ok {
@@ -198,7 +210,7 @@ pub fn check_state(s: &State) -> Result<(), Breach> {
         if seats < p.min_seats as usize
             || seats > p.max_seats as usize
             || table.pool != table.buy_in * seats as Amount
-            || p.tiers.get(table.lobby.tier as usize) != Some(&table.buy_in)
+            || !on_ladder(s, table.lobby.tier, table.buy_in)
         {
             return Err(Breach::Held);
         }
@@ -345,7 +357,7 @@ pub fn check_block(before: &State, after: &State, effects: &[Effect]) -> Result<
                 mine_treasury,
                 mine_carried,
                 embers_budget,
-                embers_play,
+                embers_newcomers,
                 embers_invites,
                 ..
             } => {
@@ -355,8 +367,8 @@ pub fn check_block(before: &State, after: &State, effects: &[Effect]) -> Result<
                 {
                     return Err(Breach::DayPayment);
                 }
-                // 12. Play and invitations never pass the day's budget, which is one part of what is unpaid.
-                if add(*embers_play, *embers_invites) > *embers_budget
+                // 12. Newcomers and inviters never pass the day's budget, which is one part of what is unpaid.
+                if add(*embers_newcomers, *embers_invites) > *embers_budget
                     || *embers_budget > before.incentives / p.incentive_days as Amount
                 {
                     return Err(Breach::EmberRule);
@@ -365,7 +377,19 @@ pub fn check_block(before: &State, after: &State, effects: &[Effect]) -> Result<
             Effect::BankTraded { sell, amount, .. } => {
                 // 12. Once an hour (so at most once a block), and never over its stated size.
                 bank_trades += 1;
-                let most = part(before.pool.embers, p.bank_busy_bps.max(p.bank_calm_bps));
+                // The pool's reserves are as the last block left them when the beacon lands, so
+                // the bound can be recomputed here: a share of the pool's Embers, and a share of
+                // the bank's own holdings counted in Embers at the pool's price.
+                let own = before.bank.embers.saturating_add(
+                    crate::num::checked_mul_div(
+                        before.bank.mine,
+                        before.pool.embers,
+                        before.pool.mine.max(1),
+                    )
+                    .unwrap_or(Amount::MAX),
+                );
+                let most = part(before.pool.embers, p.bank_busy_bps.max(p.bank_calm_bps))
+                    .min(part(own, p.bank_own_busy_bps.max(p.bank_own_calm_bps)));
                 if bank_trades > 1
                     || after.bank.traded_epoch <= before.bank.traded_epoch
                     || (*sell == Asset::Ember && (*amount > most || *amount > before.bank.embers))
@@ -424,6 +448,21 @@ pub fn check_block(before: &State, after: &State, effects: &[Effect]) -> Result<
     }
     if mined > scheduled {
         return Err(Breach::Schedule);
+    }
+
+    // 16. The ladder moves only down, one power of ten at a time, and only with its effect.
+    let moved = effects
+        .iter()
+        .filter(|e| matches!(e, Effect::LadderMoved { .. }))
+        .count();
+    if after.ladder.moves as usize != before.ladder.moves as usize + moved || moved > 1 {
+        return Err(Breach::Ladder);
+    }
+    if after.params.tiers != before.params.tiers
+        || after.params.first_grant != before.params.first_grant
+        || after.params.daily_light != before.params.daily_light
+    {
+        return Err(Breach::Ladder);
     }
 
     // 13. The product of the pool's reserves does not fall across a block.

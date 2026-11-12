@@ -75,6 +75,9 @@ pub(crate) fn close(
         if miners[m] > 0 {
             each[m] = minute_pool / miners[m] as Amount;
             total = add(total, each[m] * miners[m] as Amount);
+            // What one account was credited for a minute, toward "a person's day" (GDD 9.3).
+            s.ladder.share_sum = add(s.ladder.share_sum, each[m]);
+            s.ladder.minutes += 1;
         }
     }
     s.mining.next_epoch = c.epoch + 1;

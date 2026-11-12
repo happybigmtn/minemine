@@ -205,6 +205,39 @@ pub enum ChainInput {
         /// The game.
         game: GameId,
     },
+    /// A parameter that may change on notice is announced to change (GDD 10.6). The node raises it
+    /// from a release of the binary; the kernel holds it to the notice and to what may change.
+    Notice {
+        /// What changes.
+        change: Change,
+        /// The epoch from which it holds, at least the change's notice ahead.
+        epoch: u64,
+    },
+}
+
+/// The parameters that can change on notice, and nothing else can (GDD 10.6). The swap fee is not
+/// here: it is fixed through incubation. The ladder, the grants, the bank's trade and the day's
+/// Embers move by formula and are not here either.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Change {
+    /// First grants in a day. Seven days' notice.
+    FirstGrantsADay(u32),
+    /// Daily lights in a day. Seven days' notice.
+    DailyLightsADay(u32),
+    /// What the house seats may lose in a day, in the first era. Seven days' notice.
+    BotsDailyBudget(Amount),
+    /// The split of the unburned rake between validators' places and stakers, in basis points of
+    /// the pool. The two must add up to what they did: the rake and its burn are frozen. Thirty days.
+    RakeSplit {
+        /// To validators' places.
+        places_bps: u32,
+        /// To stakers.
+        stakers_bps: u32,
+    },
+    /// What a rake credit keeps each day, in parts per billion. Thirty days.
+    CreditKeepPpb(u64),
+    /// The most the play boost adds, in basis points of the stake. Thirty days.
+    BoostExtraBps(u32),
 }
 
 /// One item of a block, in the order the block gives.
