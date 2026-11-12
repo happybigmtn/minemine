@@ -1,0 +1,383 @@
+//! The chain described as data (GDD section 11, "A machine-readable constitution"; 11A, "A
+//! self-describing chain"): every parameter, the table layer's rules, the game catalogue with
+//! the hash of each crate, the transaction schema, the refusal codes, and two hashes. The hash
+//! of the rules is what a buy-in pins. The hash of the frozen rules covers only what section
+//! 10.6 freezes from the first block.
+use mine_core::{hex, keccak256, Hash, Json};
+use mine_kernel::{AccountId, Params};
+use mine_table::{games, Rules};
+
+fn amount(v: u128) -> Json {
+    Json::from(v.to_string())
+}
+
+fn key(a: &AccountId) -> Json {
+    Json::from(hex(&a.0))
+}
+
+/// The kernel's parameters that section 10.6 freezes from the first block.
+pub fn frozen(p: &Params) -> Json {
+    Json::obj([
+        ("poolMine", amount(p.pool_mine)),
+        ("minedCap", amount(p.mined_cap)),
+        ("epochPool", amount(p.epoch_pool)),
+        ("halvingEpochs", Json::from(p.halving_epochs.to_string())),
+        ("minutes", Json::from(p.minutes)),
+        (
+            "creditAfterEpochs",
+            Json::from(p.credit_after_epochs.to_string()),
+        ),
+        ("poolEmbers", amount(p.pool_embers)),
+        ("bankEmbers", amount(p.bank_embers)),
+        ("incentiveEmbers", amount(p.incentive_embers)),
+        ("swapFeeBps", Json::from(p.swap_fee_bps)),
+        ("backstopEpoch", Json::from(p.backstop_epoch.to_string())),
+        (
+            "rakeBps",
+            Json::from(p.rake_burn_bps + p.rake_places_bps + p.rake_stakers_bps),
+        ),
+        ("rakeBurnBps", Json::from(p.rake_burn_bps)),
+        ("actionFee", Json::from("0")),
+        ("maxMonths", Json::from(p.max_months as u32)),
+        ("monthDays", Json::from(p.month_days.to_string())),
+        ("treasuryCapBps", Json::from(p.treasury_cap_bps)),
+        ("placesAreEqualAndNeverBought", Json::Bool(true)),
+    ])
+}
+
+/// Every parameter of the kernel.
+pub fn params(p: &Params) -> Json {
+    let s = &p.treasury_shares;
+    Json::obj([
+        ("frozen", frozen(p)),
+        ("treasury", key(&p.keys.treasury)),
+        ("faucetOperator", key(&p.keys.faucet_operator)),
+        ("bots", Json::Arr(p.keys.bots.iter().map(key).collect())),
+        ("fleet", Json::Arr(p.keys.fleet.iter().map(key).collect())),
+        ("genesisMs", Json::from(p.genesis_ms.to_string())),
+        ("epochMs", Json::from(p.epoch_ms.to_string())),
+        ("dayEpochs", Json::from(p.day_epochs.to_string())),
+        (
+            "treasuryShares",
+            Json::obj([
+                ("places", Json::from(s.places)),
+                ("bench", Json::from(s.bench)),
+                ("fundedSeats", Json::from(s.funded_seats)),
+                ("evidence", Json::from(s.evidence)),
+                ("heldBack", Json::from(s.held_back)),
+                ("faucet", Json::from(s.faucet)),
+                ("bots", Json::from(s.bots)),
+                ("marketReserve", Json::from(s.market_reserve)),
+            ]),
+        ),
+        ("fleetStopBps", Json::from(p.fleet_stop_bps)),
+        ("fleetStopEpochs", Json::from(p.fleet_stop_epochs)),
+        ("fleetFaucetParts", Json::from(p.fleet_faucet_parts)),
+        ("fleetBotsParts", Json::from(p.fleet_bots_parts)),
+        ("faucetOpensAt", amount(p.faucet_opens_at)),
+        ("tablesOpenAt", amount(p.tables_open_at)),
+        (
+            "stakingAfterDays",
+            Json::from(p.staking_after_days.to_string()),
+        ),
+        ("firstGrant", amount(p.first_grant)),
+        ("dailyLight", amount(p.daily_light)),
+        ("firstGrantsADay", Json::from(p.first_grants_a_day)),
+        ("dailyLightsADay", Json::from(p.daily_lights_a_day)),
+        ("botsDailyBudget", amount(p.bots_daily_budget)),
+        ("minNewAccount", amount(p.min_new_account)),
+        ("evidenceBounty", amount(p.evidence_bounty)),
+        (
+            "tiers",
+            Json::Arr(p.tiers.iter().map(|t| amount(*t)).collect()),
+        ),
+        ("minSeats", Json::from(p.min_seats as u32)),
+        ("maxSeats", Json::from(p.max_seats as u32)),
+        ("rakePlacesBps", Json::from(p.rake_places_bps)),
+        ("rakeStakersBps", Json::from(p.rake_stakers_bps)),
+        ("dustPerSeat", amount(p.dust_per_seat)),
+        ("gapMs", Json::from(p.gap_ms.to_string())),
+        ("tableMaxMs", Json::from(p.table_max_ms.to_string())),
+        ("noticeDays", Json::from(p.notice_days.to_string())),
+        ("creditKeepPpb", Json::from(p.credit_keep_ppb.to_string())),
+        ("boostExtraBps", Json::from(p.boost_extra_bps)),
+        ("bankCalmBps", Json::from(p.bank_calm_bps)),
+        ("bankBusyBps", Json::from(p.bank_busy_bps)),
+        ("bankFlipOneIn", Json::from(p.bank_flip_one_in as u32)),
+        ("incentiveDays", Json::from(p.incentive_days.to_string())),
+        ("playRewardBps", Json::from(p.play_reward_bps)),
+        ("inviteRewardBps", Json::from(p.invite_reward_bps)),
+        ("inviteFromDay", Json::from(p.invite_from_day.to_string())),
+        ("inviteToDay", Json::from(p.invite_to_day.to_string())),
+        ("windowDays", Json::from(p.window_days.to_string())),
+        (
+            "bigBangMinDays",
+            Json::from(p.big_bang_min_days.to_string()),
+        ),
+        ("targetPlaces", Json::from(p.target_places as u32)),
+        ("generalLane", Json::from(p.general_lane)),
+        ("playLane", Json::from(p.play_lane)),
+        ("miningLane", Json::from(p.mining_lane)),
+        ("generalAllowance", Json::from(p.general_allowance)),
+        ("entersAMinute", Json::from(p.enters_a_minute)),
+        ("leavesInTenMinutes", Json::from(p.leaves_in_ten_minutes)),
+        ("waitingPerBlock", Json::from(p.waiting_per_block)),
+    ])
+}
+
+/// The game catalogue: each game's rules as text and the hash of its crate's source.
+pub fn catalogue() -> Json {
+    Json::Arr(
+        games::catalogue()
+            .iter()
+            .map(|g| {
+                Json::obj([
+                    ("id", Json::from(g.id.0)),
+                    ("name", Json::from(g.name)),
+                    ("pitch", Json::from(g.pitch)),
+                    ("minSeats", Json::from(g.seats.0)),
+                    ("maxSeats", Json::from(g.seats.1)),
+                    ("openings", Json::from(g.openings)),
+                    ("worstRound", Json::Int(g.worst_round)),
+                    ("rules", Json::from(g.rules)),
+                    ("crateHash", Json::from(g.source_hash)),
+                ])
+            })
+            .collect(),
+    )
+}
+
+/// What the node itself adds to the rules: the quotas that are rules (GDD 10.3: "How much one
+/// account may ask of a gateway is in the chain's rules").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NodeRules {
+    /// Play calls one account may have in one block.
+    pub play_per_account_per_block: u32,
+    /// Transactions one account may send a gateway in ten seconds.
+    pub submits_per_ten_seconds: u32,
+    /// Reads one connection may ask a gateway for in ten seconds.
+    pub reads_per_ten_seconds: u32,
+    /// Blocks a key ceremony's dealers have to finalize their logs in.
+    pub ceremony_blocks: u64,
+    /// Blocks between a ceremony's result and the height at which the new key takes over.
+    pub takeover_blocks: u64,
+    /// The steps of the stand-in delay.
+    pub delay_steps: u32,
+}
+
+impl NodeRules {
+    /// The figures a chain starts with. All are this lane's hypotheses.
+    pub const fn settled() -> NodeRules {
+        NodeRules {
+            play_per_account_per_block: 16,
+            submits_per_ten_seconds: 100,
+            reads_per_ten_seconds: 200,
+            ceremony_blocks: 100,
+            takeover_blocks: 40,
+            delay_steps: 200_000,
+        }
+    }
+
+    fn to_json(self) -> Json {
+        Json::obj([
+            (
+                "playPerAccountPerBlock",
+                Json::from(self.play_per_account_per_block),
+            ),
+            (
+                "submitsPerTenSeconds",
+                Json::from(self.submits_per_ten_seconds),
+            ),
+            ("readsPerTenSeconds", Json::from(self.reads_per_ten_seconds)),
+            (
+                "ceremonyBlocks",
+                Json::from(self.ceremony_blocks.to_string()),
+            ),
+            (
+                "takeoverBlocks",
+                Json::from(self.takeover_blocks.to_string()),
+            ),
+            ("delaySteps", Json::from(self.delay_steps)),
+        ])
+    }
+}
+
+/// The rules a buy-in pins: the kernel's parameters, the table layer's rules, the node's rules
+/// and the catalogue. The engine's source hash is part of it.
+pub fn rules(p: &Params, table: &Rules, node: NodeRules) -> Json {
+    Json::obj([
+        ("params", params(p)),
+        ("tables", table.to_json()),
+        ("node", node.to_json()),
+        ("games", catalogue()),
+        ("engineHash", Json::from(games::ENGINE_SOURCE_HASH)),
+    ])
+}
+
+/// The hash a buy-in pins.
+pub fn rules_hash(p: &Params, table: &Rules, node: NodeRules) -> Hash {
+    keccak256(rules(p, table, node).canonical().as_bytes())
+}
+
+/// The hash of the frozen rules.
+pub fn frozen_hash(p: &Params) -> Hash {
+    keccak256(frozen(p).canonical().as_bytes())
+}
+
+/// The transaction schema: every call, its tag byte and its fields in the order they are
+/// written. Integers are big-endian; `bytes` and `text` carry a four-byte count first.
+pub fn schema() -> Json {
+    let call = |tag: u32, name: &str, lane: &str, fields: &str| {
+        Json::obj([
+            ("tag", Json::from(tag)),
+            ("name", Json::from(name)),
+            ("lane", Json::from(lane)),
+            ("fields", Json::from(fields)),
+        ])
+    };
+    Json::obj([
+        ("tx", Json::from("signer:32 nonce:u64 call signature:64")),
+        ("signed", Json::from("ed25519 under namespace DRAUPNIR_TX over chainId:32 signer:32 nonce:u64 call")),
+        ("block", Json::from("parent:32 height:u64 term:u64 view:u64 parentView:u64 timestamp:u64 leader:32 seeds:count*bytes stateRoot:32 txs:count*tx")),
+        ("digest", Json::from("sha256 of the bytes")),
+        (
+            "calls",
+            Json::Arr(vec![
+                call(0, "kernel", "general or play", "body: see kernelBodies"),
+                call(1, "enter", "play", "tier:u8 room:u64 commitRounds:32 commitCards:32 pinnedRulesHash:32"),
+                call(2, "act", "play", "table:u64 seq:u64 action:text (canonical JSON)"),
+                call(3, "open", "play", "table:u64 round:u32 link:32"),
+                call(4, "delay", "chain", "table:u64 round:u32 value:32 proof:bytes"),
+                call(5, "register", "chain", "account:32 host:u32 country:2 gateway:text"),
+                call(6, "update", "chain", "host:u32 country:2 gateway:text"),
+                call(7, "probe", "chain", "target:32 upBps:u16 rttMs:u32"),
+                call(8, "vote", "chain", "motion:bytes"),
+                call(9, "dealerLog", "chain", "round:u64 log:bytes"),
+                call(10, "handoff", "chain", "handoff:bytes"),
+            ]),
+        ),
+        (
+            "kernelBodies",
+            Json::Arr(
+                [
+                    "0 transfer to:32 asset:u8 amount:u128 tag:u64",
+                    "1 invite to:32 amount:u128",
+                    "2 faucetGrant to:32 daily:bool",
+                    "3 enter tier:u8 room:u64 (use call 1 instead: a bare kernel enter commits nothing and is refused)",
+                    "4 leave tier:u8 room:u64",
+                    "5 delegate key:32 budget:u128 expiresEpoch:u64 agentBps:u16",
+                    "6 revoke key:32",
+                    "7 stake amount:u128 months:u8",
+                    "8 unstake amount:u128",
+                    "9 chooseTerm months:u8",
+                    "10 extendLock months:u8",
+                    "11 swap sell:u8 amount:u128 minOut:u128",
+                    "12 setWaiting sell:u8 amount:u128 minOut:u128 thenStake:bool",
+                    "13 cancelWaiting",
+                    "14 instruct miningStakeBps:u16 miningSwapBps:u16 winStakeBps:u16 winSwapBps:u16 winSendBps:u16 winSendTo:opt32 embers:u8 embersThenStake:bool embersLevel:u128 stakeMonths:u8",
+                ]
+                .into_iter()
+                .map(Json::from)
+                .collect(),
+            ),
+        ),
+        (
+            "leaves",
+            Json::Arr(
+                [
+                    "ka+account:32 -> nonce:u64 mine:u128 bound:u128 embers:u128 credits:u128 ...",
+                    "ks+account:32 -> staked:u128 leaving:u128 leaveDay:u64 months:u8 lockEndDay:u64",
+                    "kh+tier:u8+room:u64+key:32 -> a held buy-in",
+                    "kt+table:u64 -> a seated table's pool and payees",
+                    "ke+key:32 -> a delegation",
+                    "kw+account:32 -> a waiting swap",
+                    "kr+kind:u8+account:32 -> a day's rake by account",
+                    "kg -> the kernel's globals",
+                    "T+t+table:u64 -> a table's heat, as canonical JSON",
+                    "T+l+tier:u8+room:u64 -> a lobby",
+                    "T+r+account:32 -> a rating",
+                    "T+g -> the table layer's counters",
+                    "R -> the registry",
+                    "C -> the open key ceremony",
+                    "S -> the recent seeds",
+                    "H -> the head: height, term, view, time, queued chain inputs",
+                    "O+term:u64 -> a term's ceremony output",
+                ]
+                .into_iter()
+                .map(Json::from)
+                .collect(),
+            ),
+        ),
+    ])
+}
+
+/// Every refusal code with what it means.
+pub fn refusals() -> Json {
+    let mut all: Vec<Json> = mine_table::Refusal::all()
+        .into_iter()
+        .map(|(code, means)| Json::obj([("code", Json::from(code)), ("means", Json::from(means))]))
+        .collect();
+    for (code, means) in NODE_REFUSALS {
+        all.push(Json::obj([
+            ("code", Json::from(*code)),
+            ("means", Json::from(*means)),
+        ]));
+    }
+    all.push(Json::obj([
+        ("code", Json::from("kernel/<Name>")),
+        ("means", Json::from("The money kernel refused the transaction; <Name> is the kernel's refusal, listed in docs/build/KERNEL.md section 4.")),
+    ]));
+    all.push(Json::obj([
+        ("code", Json::from("registry/<Name>")),
+        (
+            "means",
+            Json::from("The registry refused the input; <Name> is the registry's refusal."),
+        ),
+    ]));
+    Json::Arr(all)
+}
+
+/// The node's own refusal codes.
+pub const NODE_REFUSALS: &[(&str, &str)] = &[
+    (
+        "node/pinned-other-rules",
+        "The buy-in pins a hash that is not the hash of the chain's rules.",
+    ),
+    (
+        "node/bare-enter",
+        "A kernel enter without a commitment: use the enter call.",
+    ),
+    (
+        "node/play-quota",
+        "The account already has its number of play calls in this block.",
+    ),
+    (
+        "node/nonce-not-zero",
+        "A call that is not counted must carry nonce 0.",
+    ),
+    (
+        "node/no-ceremony",
+        "No key ceremony with this round is open.",
+    ),
+    (
+        "node/not-a-dealer",
+        "The signer is not a dealer of the open ceremony.",
+    ),
+    (
+        "node/bad-dealer-log",
+        "The dealer log does not decode or does not check against the round.",
+    ),
+    (
+        "node/log-already-in",
+        "The dealer's log for this round is already in a block.",
+    ),
+    ("node/bad-handoff", "The handoff does not decode."),
+    (
+        "gateway/quota",
+        "The account or the connection has used its allowance for these ten seconds.",
+    ),
+    (
+        "gateway/bad-transaction",
+        "The bytes are not a transaction, or its signature is not the signer's on this chain.",
+    ),
+];

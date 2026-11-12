@@ -1,0 +1,424 @@
+//! A small chain for the table layer's tests: the money kernel, the table layer, a clock and a
+//! seed for every view, driven one block at a time the way the node drives them.
+#![allow(dead_code)]
+use mine_core::{keccak256, Action, Hash};
+use mine_kernel::{
+    apply_in_place, invariants, AccountId, BlockInputs, Effect, Item, Lobby, MinerShare,
+    MiningClose, Params, ProjectKeys, State as Kernel, Tx, TxBody, MINE,
+};
+use mine_table::{
+    chain_root, link_at, Commit, Ctx, Delay, DelayOutput, Event, GameId, HashDelay, PlayCall,
+    Refusal, Rules, SeedId, Tables,
+};
+use std::collections::{BTreeMap, BTreeSet};
+
+pub const HOUR: u64 = 3_600_000;
+pub const DELAY: HashDelay = HashDelay { steps: 500 };
+
+pub fn id(n: u32) -> AccountId {
+    let mut k = [0u8; 32];
+    k[28..].copy_from_slice(&n.to_be_bytes());
+    k[0] = 7;
+    AccountId(k)
+}
+
+pub fn treasury() -> AccountId {
+    id(900_000)
+}
+pub fn faucet_operator() -> AccountId {
+    id(900_001)
+}
+pub fn bot(n: u32) -> AccountId {
+    id(910_000 + n)
+}
+pub fn fleet(n: u32) -> AccountId {
+    id(920_000 + n)
+}
+pub fn user(n: u32) -> AccountId {
+    id(n)
+}
+
+pub fn secret(key: &AccountId, heat: u64) -> Hash {
+    let mut data = key.0.to_vec();
+    data.extend_from_slice(&heat.to_be_bytes());
+    keccak256(&data)
+}
+
+pub fn commit_of(key: &AccountId, heat: u64) -> Commit {
+    Commit {
+        rounds: chain_root(&secret(key, heat)),
+        cards: chain_root(&keccak256(&secret(key, heat))),
+    }
+}
+
+pub fn seed_of(view: u64) -> Hash {
+    keccak256(&[b"seed".as_slice(), &view.to_be_bytes()].concat())
+}
+
+pub enum Send {
+    Kernel(AccountId, TxBody),
+    Enter(AccountId, Lobby, Commit),
+    Play(AccountId, PlayCall),
+    Delay(u64, u32, DelayOutput),
+}
+
+pub struct Sim {
+    pub kernel: Kernel,
+    pub tables: Tables,
+    pub seeds: BTreeMap<SeedId, Hash>,
+    pub time_ms: u64,
+    pub view: u64,
+    pub events: Vec<Event>,
+    pub effects: Vec<Effect>,
+    /// What each sent item came to, in the order sent: a table refusal, a kernel refusal as text, or nothing.
+    pub results: Vec<Result<(), String>>,
+    pub seq: u64,
+    /// From this view on, seeds are different ones: another world the chain could have been in.
+    pub salt: Option<(u64, u8)>,
+}
+
+pub fn params() -> Params {
+    let keys = ProjectKeys {
+        treasury: treasury(),
+        faucet_operator: faucet_operator(),
+        bots: (0..16).map(bot).collect(),
+        fleet: (0..10).map(fleet).collect(),
+    };
+    let mut p = Params::settled(keys, 1_000_000);
+    p.faucet_opens_at = 100 * MINE;
+    p.tables_open_at = 50 * MINE;
+    p
+}
+
+impl Sim {
+    /// A chain where `users` accounts and the fleet have mined two hours, so that tables and the
+    /// faucet are open and every user holds a few thousand MINE.
+    pub fn new(users: u32, rules: impl FnOnce(&mut Rules)) -> Sim {
+        let p = params();
+        let mut table_rules = Rules::settled(p.tiers[0]);
+        rules(&mut table_rules);
+        let kernel = Kernel::genesis(p).expect("the parameters begin a chain");
+        let mut sim = Sim {
+            time_ms: kernel.params.genesis_ms,
+            kernel,
+            tables: Tables::new(table_rules),
+            seeds: BTreeMap::new(),
+            view: 0,
+            events: Vec::new(),
+            effects: Vec::new(),
+            results: Vec::new(),
+            seq: 0,
+            salt: None,
+        };
+        let mut miners: Vec<AccountId> = (0..users).map(user).chain((0..10).map(fleet)).collect();
+        miners.sort();
+        let shares: Vec<MinerShare> = miners
+            .iter()
+            .map(|a| MinerShare {
+                account: *a,
+                minutes: (1 << 60) - 1,
+            })
+            .collect();
+        sim.time_ms += 4 * HOUR;
+        sim.raw_block(vec![
+            Item::Mining(MiningClose {
+                epoch: 0,
+                shares: shares.clone(),
+            }),
+            Item::Mining(MiningClose {
+                epoch: 1,
+                shares: shares.clone(),
+            }),
+            Item::Mining(MiningClose { epoch: 2, shares }),
+        ]);
+        assert!(sim.kernel.opened.tables_day > 0, "tables are open");
+        assert!(sim.kernel.opened.faucet, "the faucet is open");
+        sim
+    }
+
+    fn raw_block(&mut self, items: Vec<Item>) {
+        self.view += 1;
+        let inputs = BlockInputs {
+            height: self.kernel.height + 1,
+            time_ms: self.time_ms,
+            beacon: None,
+            items,
+        };
+        self.effects = apply_in_place(&mut self.kernel, &inputs);
+        self.check();
+    }
+
+    pub fn check(&self) {
+        invariants::check_state(&self.kernel).expect("the kernel's invariants hold");
+        assert!(self.tables.consistent());
+    }
+
+    pub fn nonce(&self, who: &AccountId) -> u64 {
+        self.kernel.accounts.get(who).map_or(0, |a| a.nonce)
+    }
+
+    /// One block `dt` milliseconds after the last, at the next view, carrying `sends`.
+    pub fn block(&mut self, dt: u64, sends: Vec<Send>) -> Vec<Event> {
+        self.block_at_view(dt, self.view + 1, sends)
+    }
+
+    /// One block at a chosen view. The block carries the seeds of every view before its own.
+    pub fn block_at_view(&mut self, dt: u64, view: u64, sends: Vec<Send>) -> Vec<Event> {
+        assert!(view > self.view);
+        for v in 1..view {
+            let seed = match self.salt {
+                Some((from, salt)) if v >= from => {
+                    keccak256(&[seed_of(v).as_slice(), &[salt]].concat())
+                }
+                _ => seed_of(v),
+            };
+            self.seeds
+                .entry(SeedId { term: 0, view: v })
+                .or_insert(seed);
+        }
+        self.view = view;
+        self.time_ms += dt;
+        let ctx = Ctx {
+            height: self.kernel.height + 1,
+            time_ms: self.time_ms,
+            next: SeedId {
+                term: 0,
+                view: view + 1,
+            },
+            seeds: &self.seeds,
+        };
+        let mut items = Vec::new();
+        let mut out = Vec::new();
+        let before: BTreeMap<Vec<u8>, Option<Vec<u8>>> = self
+            .tables
+            .leaf_keys()
+            .into_iter()
+            .map(|k| (k.clone(), self.tables.leaf(&k)))
+            .collect();
+        self.tables.take_dirty();
+        self.tables.begin(&self.kernel, &ctx, &mut items, &mut out);
+        let mut entered = Vec::new();
+        let mut results: Vec<(Option<usize>, Result<(), String>)> = Vec::new();
+        let mut nonces: BTreeMap<AccountId, u64> = BTreeMap::new();
+        for send in sends {
+            match send {
+                Send::Kernel(who, body) => {
+                    let nonce = *nonces.entry(who).or_insert_with(|| self.nonce(&who));
+                    nonces.insert(who, nonce + 1);
+                    results.push((Some(items.len()), Ok(())));
+                    items.push(Item::Tx(Tx {
+                        signer: who,
+                        nonce,
+                        body,
+                    }));
+                }
+                Send::Enter(who, lobby, commit) => {
+                    let nonce = *nonces.entry(who).or_insert_with(|| self.nonce(&who));
+                    nonces.insert(who, nonce + 1);
+                    entered.push((items.len(), lobby, who, commit));
+                    results.push((Some(items.len()), Ok(())));
+                    items.push(Item::Tx(Tx {
+                        signer: who,
+                        nonce,
+                        body: TxBody::Enter { lobby },
+                    }));
+                }
+                Send::Play(who, call) => {
+                    let r = self
+                        .tables
+                        .play(&who, &call, &self.kernel, &mut items, &mut out);
+                    results.push((None, r.map_err(|r| r.code().to_string())));
+                }
+                Send::Delay(table, round, output) => {
+                    let r = self.tables.delay_result(
+                        table,
+                        round,
+                        &output,
+                        &DELAY,
+                        &self.kernel,
+                        &mut items,
+                        &mut out,
+                    );
+                    results.push((None, r.map_err(|r| r.code().to_string())));
+                }
+            }
+        }
+        self.tables.end(&ctx, &mut out);
+        let inputs = BlockInputs {
+            height: ctx.height,
+            time_ms: self.time_ms,
+            beacon: None,
+            items,
+        };
+        self.effects = apply_in_place(&mut self.kernel, &inputs);
+        let refused: BTreeMap<usize, String> = self
+            .effects
+            .iter()
+            .filter_map(|e| match e {
+                Effect::Refused { item, why } => Some((*item as usize, format!("{why:?}"))),
+                _ => None,
+            })
+            .collect();
+        self.tables.after(
+            &self.kernel,
+            &refused.keys().copied().collect::<BTreeSet<usize>>(),
+        );
+        for (index, lobby, who, commit) in entered {
+            if !refused.contains_key(&index) {
+                self.tables.entered(&self.kernel, lobby, who, commit);
+            }
+        }
+        self.results = results
+            .into_iter()
+            .map(|(index, r)| match index.and_then(|i| refused.get(&i)) {
+                Some(why) => Err(why.clone()),
+                None => r,
+            })
+            .collect();
+        // Every leaf that changed was marked: the state root can be kept incrementally.
+        let dirty = self.tables.take_dirty();
+        let mut keys: BTreeSet<Vec<u8>> = before.keys().cloned().collect();
+        keys.extend(self.tables.leaf_keys());
+        for key in keys {
+            let was = before.get(&key).cloned().flatten();
+            if was != self.tables.leaf(&key) {
+                assert!(
+                    dirty.contains(&key),
+                    "leaf {key:?} changed and was not marked"
+                );
+            }
+        }
+        self.check();
+        self.events.extend(out.iter().cloned());
+        out
+    }
+
+    /// Blocks every 200 ms with nothing in them, for `ms` of chain time.
+    pub fn run(&mut self, ms: u64) -> Vec<Event> {
+        let mut all = Vec::new();
+        for _ in 0..ms / 200 {
+            all.extend(self.block(200, Vec::new()));
+        }
+        all
+    }
+
+    pub fn enter(&self, who: AccountId, tier: u8) -> Send {
+        Send::Enter(who, Lobby { tier, room: 0 }, commit_of(&who, 0))
+    }
+
+    pub fn bet(&mut self, who: AccountId, table: u64, spot: &str, amount: i64) -> Send {
+        self.seq += 1;
+        let action = Action::new("bet")
+            .with_str("target", spot)
+            .with_int("amount", amount);
+        Send::Play(
+            who,
+            PlayCall::Act {
+                table,
+                seq: self.seq,
+                action: action.to_json().canonical(),
+            },
+        )
+    }
+
+    pub fn open(&self, who: AccountId, table: u64, round: u32) -> Send {
+        Send::Play(
+            who,
+            PlayCall::Open {
+                table,
+                round,
+                link: link_at(&secret(&who, 0), round).unwrap(),
+            },
+        )
+    }
+
+    pub fn mine_of(&self, who: &AccountId) -> u128 {
+        self.kernel.accounts.get(who).map_or(0, |a| a.mine)
+    }
+
+    /// The table a key sits at.
+    pub fn table_of(&self, who: &AccountId) -> u64 {
+        self.tables.table_of(who).expect("the key is seated")
+    }
+
+    /// Play the heat at `table` to its end with every seat opening every round, betting as
+    /// `bets` says for (round, seat). Returns every event of the heat.
+    pub fn play_out(
+        &mut self,
+        table: u64,
+        mut bets: impl FnMut(u32, usize) -> Option<(&'static str, i64)>,
+        mut opens: impl FnMut(u32, usize) -> bool,
+    ) -> Vec<Event> {
+        let mut all = Vec::new();
+        let mut bet_round = None;
+        let mut opened_round = None;
+        for _ in 0..2_000 {
+            let Some(t) = self.tables.table(table) else {
+                break;
+            };
+            let keys: Vec<AccountId> = t.seats.iter().map(|s| s.key).collect();
+            let summary = t.summary();
+            let round = summary.get("round").and_then(|r| r.as_int()).unwrap() as u32;
+            let stage = summary
+                .get("stage")
+                .and_then(|s| s.get("t"))
+                .and_then(|t| t.as_str())
+                .unwrap()
+                .to_string();
+            let mut sends = Vec::new();
+            if stage == "play" && bet_round != Some(round) {
+                bet_round = Some(round);
+                for (seat, key) in keys.iter().enumerate() {
+                    if let Some((spot, amount)) = bets(round, seat) {
+                        sends.push(self.bet(*key, table, spot, amount));
+                    }
+                }
+            }
+            if stage == "opening" && opened_round != Some(round) {
+                opened_round = Some(round);
+                for (seat, key) in keys.iter().enumerate() {
+                    if opens(round, seat) {
+                        sends.push(self.open(*key, table, round));
+                    }
+                }
+            }
+            if stage == "delay" {
+                let (_, r, input) = self
+                    .tables
+                    .delays_wanted()
+                    .into_iter()
+                    .find(|(t, _, _)| *t == table)
+                    .unwrap();
+                sends.push(Send::Delay(table, r, DELAY.eval(&input)));
+            }
+            all.extend(self.block(200, sends));
+        }
+        assert!(self.tables.table(table).is_none(), "the heat ended");
+        all
+    }
+}
+
+pub fn settled(events: &[Event], table: u64) -> Option<(Vec<i64>, Vec<i64>, Vec<u128>)> {
+    events.iter().find_map(|e| match e {
+        Event::Settled {
+            table: t,
+            scores,
+            penalties,
+            split,
+            ..
+        } if *t == table => Some((scores.clone(), penalties.clone(), split.clone())),
+        _ => None,
+    })
+}
+
+pub fn seated(events: &[Event]) -> Vec<(u64, Vec<AccountId>)> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Seated { table, seats, .. } => Some((*table, seats.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+pub fn _unused(_: GameId, _: Refusal) {}

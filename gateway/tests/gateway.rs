@@ -1,0 +1,680 @@
+//! Tests of the gateway and the light client. The chain under them is driven in one process
+//! (`mine_node::sim`), and its blocks are certified here with the first term's real shares, so
+//! every certificate a client checks is a real threshold certificate.
+use commonware_codec::Encode;
+use commonware_consensus::{
+    simplex::types::{Finalization, Finalize, Proposal},
+    types::{Epoch, Round, View},
+};
+use commonware_cryptography::Signer as _;
+use commonware_parallel::Sequential;
+use commonware_utils::{channel::mpsc, non_empty};
+use mine_core::{hex, parse_hex, Json};
+use mine_gateway::{
+    agent::{proven_leaf, receipt, summarize, Agent, Conn, NotProven, OpenGate},
+    hub::{description, Allowance, Hub, Subscription, QUOTA_WINDOW},
+    light::{Light, LightError, Seen},
+};
+use mine_kernel::{Asset, TxBody, MINE};
+use mine_node::{
+    app::{Mailbox, Msg, Published, Sink},
+    exec::{account_key, Outcome},
+    kcodec,
+    local::Local,
+    sim::Sim,
+    types::{key_of, Block, Call, Digest, Scheme, Tx, CONSENSUS_NAMESPACE},
+};
+use std::{
+    net::{Ipv4Addr, SocketAddr, TcpListener},
+    sync::{Arc, Mutex},
+    thread,
+    time::{Duration, Instant},
+};
+
+fn local(validators: usize) -> Local {
+    Local {
+        validators,
+        players: 24,
+        base_port: 0,
+        start_ms: 1_800_000_000_000,
+        tick_ms: 60_000,
+        delay_steps: 300,
+        ceremony_blocks: 30,
+        takeover_blocks: 10,
+    }
+}
+
+/// The first term's validators as signers.
+fn signers(local: &Local) -> Vec<Scheme> {
+    let (output, shares) = local.deal();
+    shares
+        .into_iter()
+        .map(|(_, share)| {
+            Scheme::signer(
+                CONSENSUS_NAMESPACE,
+                local.validator_set(),
+                output.public().clone(),
+                share,
+            )
+            .unwrap()
+        })
+        .collect()
+}
+
+/// A finality certificate for a block, signed by the first `n` of `signers`.
+fn certify(signers: &[Scheme], n: usize, block: &Block) -> Vec<u8> {
+    let round = Round::new(Epoch::new(block.term), View::new(block.view));
+    let proposal = Proposal::new(round, View::new(block.parent_view), block.digest());
+    let votes: Vec<Finalize<Scheme, Digest>> = signers[..n]
+        .iter()
+        .map(|s| Finalize::sign(s, proposal.clone()).unwrap())
+        .collect();
+    Finalization::from_finalizes(&signers[0], non_empty![@&votes], &Sequential)
+        .expect("a quorum certifies")
+        .encode()
+        .to_vec()
+}
+
+struct World {
+    sim: Sim,
+    signers: Vec<Scheme>,
+    light: Light,
+}
+
+fn world() -> World {
+    let local = local(4);
+    let light = Light::new(&local.genesis()).unwrap();
+    World {
+        signers: signers(&local),
+        sim: Sim::new(local),
+        light,
+    }
+}
+
+fn subscription() -> Mutex<Subscription> {
+    Mutex::new(Subscription::default())
+}
+
+#[test]
+fn a_block_is_final_for_a_client_only_by_a_certificate_of_its_terms_key() {
+    let mut w = world();
+    w.sim.block(200, Vec::new());
+    let block = w.sim.last.clone().unwrap();
+    let certificate = certify(&w.signers, 3, &block);
+    // Three of four is the quorum.
+    assert_eq!(
+        w.light.block(&block.encode(), Some(&certificate)),
+        Ok(Seen::Final(vec![block.height]))
+    );
+    assert_eq!(w.light.root_at(block.height), Some(block.state_root));
+
+    w.sim.block(200, Vec::new());
+    let next = w.sim.last.clone().unwrap();
+    // The last block's certificate does not make this one final.
+    assert_eq!(
+        w.light.block(&next.encode(), Some(&certificate)),
+        Err(LightError::CertificateForAnother)
+    );
+    // A block changed after it was certified is another block.
+    let mut changed = next.clone();
+    changed.state_root[0] ^= 1;
+    assert_eq!(
+        w.light
+            .block(&changed.encode(), Some(&certify(&w.signers, 3, &next))),
+        Err(LightError::CertificateForAnother)
+    );
+    // A certificate made with another key is not the term's, however many signed it.
+    let mut other = local(4);
+    other.base_port = 1;
+    let strangers: Vec<Scheme> = {
+        use commonware_cryptography::bls12381::{
+            dkg::feldman_desmedt::deal,
+            primitives::{sharing::Mode, variant::MinSig},
+        };
+        use commonware_utils::N3f1;
+        use rand::{rngs::StdRng, SeedableRng};
+        let (output, shares) = deal::<MinSig, _, N3f1>(
+            StdRng::seed_from_u64(99),
+            Mode::NonZeroCounter,
+            other.validator_set(),
+        )
+        .unwrap();
+        shares
+            .iter_pairs()
+            .map(|(_, s)| {
+                Scheme::signer(
+                    CONSENSUS_NAMESPACE,
+                    other.validator_set(),
+                    output.public().clone(),
+                    s.clone(),
+                )
+                .unwrap()
+            })
+            .collect()
+    };
+    assert_eq!(
+        w.light
+            .block(&next.encode(), Some(&certify(&strangers, 4, &next))),
+        Err(LightError::BadCertificate)
+    );
+    assert_eq!(
+        w.light.block(b"not a block", None),
+        Err(LightError::NotABlock)
+    );
+    assert_eq!(
+        w.light.block(&next.encode(), Some(b"junk")),
+        Err(LightError::NotACertificate)
+    );
+    assert_eq!(w.light.root_at(next.height), None);
+
+    // A block that comes with no certificate is held, and is final once a descendant is.
+    assert_eq!(w.light.block(&next.encode(), None), Ok(Seen::Held));
+    w.sim.block(200, Vec::new());
+    let tip = w.sim.last.clone().unwrap();
+    assert_eq!(
+        w.light
+            .block(&tip.encode(), Some(&certify(&w.signers, 4, &tip))),
+        Ok(Seen::Final(vec![next.height, tip.height]))
+    );
+    assert_eq!(w.light.certificates, 2);
+    // A block that claims a term its height does not belong to is refused before any key is tried.
+    let mut claimed = tip.clone();
+    claimed.term = 1;
+    assert!(matches!(
+        w.light
+            .block(&claimed.encode(), Some(&certify(&w.signers, 4, &claimed))),
+        Err(LightError::WrongTerm)
+    ));
+}
+
+#[test]
+fn a_read_comes_with_a_proof_the_client_checks_against_a_certified_root() {
+    let mut w = world();
+    let hub = Hub::new(w.sim.chain.clone());
+    let payer = w.sim.local.player_key(0);
+    let payee = w.sim.local.player_key(1);
+    let pay = Call::Kernel(TxBody::Transfer {
+        to: mine_kernel::AccountId(key_of(&payee.public_key())),
+        asset: Asset::Mine,
+        amount: 5 * MINE,
+        tag: 0,
+    });
+    let txs = w.sim.sign(vec![(&payer, pay)]);
+    let outcome = w.sim.block(200, txs);
+    let block = w.sim.last.clone().unwrap();
+    let certificate = certify(&w.signers, 3, &block);
+    hub.publish(Published {
+        block: Arc::new(block.clone()),
+        digest: block.digest(),
+        certificate: Some(certificate.clone()),
+        chain: Arc::new(w.sim.chain.clone()),
+        outcome: Arc::new(outcome),
+    });
+
+    let mut reads = Allowance::new(Instant::now());
+    let ask = |request: Json, reads: &mut Allowance| {
+        hub.answer(&request, &subscription(), reads, Instant::now())
+            .unwrap()
+    };
+    let address = hex(&key_of(&payee.public_key()));
+    let reply = ask(
+        Json::obj([
+            ("t", Json::from("balance")),
+            ("address", Json::from(address.as_str())),
+        ]),
+        &mut reads,
+    );
+    let height = reply.get("height").unwrap().as_int().unwrap() as u64;
+    let key = parse_hex(reply.get("key").unwrap().as_str().unwrap()).unwrap();
+    let leaf = parse_hex(reply.get("leaf").unwrap().as_str().unwrap()).unwrap();
+    let proof = parse_hex(reply.get("proof").unwrap().as_str().unwrap()).unwrap();
+    assert_eq!(key, account_key(&key_of(&payee.public_key())));
+    // Before the client has verified the block, the proof proves nothing to it.
+    assert_eq!(
+        w.light.read(height, &key, Some(&leaf), &proof),
+        Err(LightError::NoRootAt(height))
+    );
+    w.light.block(&block.encode(), Some(&certificate)).unwrap();
+    w.light
+        .read(height, &key, Some(&leaf), &proof)
+        .expect("the read is proven");
+    // What the client trusts is the leaf it checked, not the figure the gateway spelled out.
+    let (_, mine, ..) = kcodec::read_account_head(&leaf).unwrap();
+    assert_eq!(
+        mine,
+        w.sim.chain.kernel.accounts[&mine_kernel::AccountId(key_of(&payee.public_key()))].mine
+    );
+    assert_eq!(
+        reply.get("mine").unwrap().as_str().unwrap(),
+        mine.to_string()
+    );
+    let mut richer = leaf.clone();
+    richer[9] ^= 0x40;
+    assert_eq!(
+        w.light.read(height, &key, Some(&richer), &proof),
+        Err(LightError::BadProof)
+    );
+    assert_eq!(
+        w.light.read(height, &key, None, &proof),
+        Err(LightError::BadProof)
+    );
+    // A key that holds nothing is proven to hold nothing.
+    let reply = ask(
+        Json::obj([("t", Json::from("read")), ("key", Json::from("0x6b61ff"))]),
+        &mut reads,
+    );
+    assert!(reply.get("leaf").unwrap().is_null());
+    let proof = parse_hex(reply.get("proof").unwrap().as_str().unwrap()).unwrap();
+    w.light
+        .read(height, &[0x6b, 0x61, 0xff], None, &proof)
+        .expect("the absence is proven");
+}
+
+#[test]
+fn the_chain_describes_itself_and_the_client_checks_the_hashes() {
+    let w = world();
+    let about = description(&w.sim.chain);
+    let rules = w
+        .light
+        .description(&about)
+        .expect("the description is of this chain's rules");
+    // An agent reads what it needs from it: the tiers, the rake, the opening window, the games.
+    assert_eq!(
+        rules
+            .get("params")
+            .unwrap()
+            .get("frozen")
+            .unwrap()
+            .get("rakeBps")
+            .unwrap()
+            .as_int(),
+        Some(200)
+    );
+    assert_eq!(
+        rules
+            .get("tables")
+            .unwrap()
+            .get("windowMs")
+            .unwrap()
+            .as_int(),
+        Some(750)
+    );
+    let game = &rules.get("games").unwrap().as_arr().unwrap()[0];
+    assert_eq!(game.get("name").unwrap().as_str(), Some("roulette"));
+    assert_eq!(game.get("crateHash").unwrap().as_str().unwrap().len(), 64);
+    assert_eq!(
+        about.get("stage").unwrap().get("name").unwrap().as_str(),
+        Some("home")
+    );
+    assert!(
+        about
+            .get("schema")
+            .unwrap()
+            .get("calls")
+            .unwrap()
+            .as_arr()
+            .unwrap()
+            .len()
+            >= 11
+    );
+    assert!(about
+        .get("refusals")
+        .unwrap()
+        .as_arr()
+        .unwrap()
+        .iter()
+        .any(|r| r.get("code").unwrap().as_str() == Some("gateway/quota")));
+    // A gateway that shows other rules, even one number, is caught.
+    let text = about.canonical();
+    let softened = Json::parse(&text.replacen("\"windowMs\":750", "\"windowMs\":7500", 1)).unwrap();
+    assert_eq!(
+        w.light.description(&softened).err(),
+        Some(LightError::OtherRules)
+    );
+    let frozen =
+        Json::parse(&text.replacen("\"rakeBurnBps\":100", "\"rakeBurnBps\":0", 1)).unwrap();
+    assert_eq!(
+        w.light.description(&frozen).err(),
+        Some(LightError::OtherRules)
+    );
+    // Another network's description is another chain's.
+    let mut elsewhere = local(4);
+    elsewhere.tick_ms = 30_000;
+    assert_eq!(
+        w.light.description(&description(&elsewhere.chain())).err(),
+        Some(LightError::OtherRules)
+    );
+}
+
+#[test]
+fn what_an_account_and_a_connection_may_ask_is_a_rule() {
+    let w = world();
+    let hub = Hub::new(w.sim.chain.clone());
+    let limit = w.sim.chain.config.node.submits_per_ten_seconds;
+    let a = w.sim.local.player_key(0);
+    let b = w.sim.local.player_key(1);
+    let chain_id = w.sim.chain.config.chain_id;
+    let tx =
+        |key, n: u64| Tx::sign(&chain_id, key, n, Call::Kernel(TxBody::CancelWaiting)).encode();
+    let now = Instant::now();
+    for n in 0..limit as u64 {
+        assert!(hub.accept(tx(&a, n), now).is_ok());
+    }
+    assert_eq!(hub.accept(tx(&a, 999), now), Err("gateway/quota"));
+    // The allowance is the account's: another account is not throttled by it.
+    assert!(hub.accept(tx(&b, 0), now).is_ok());
+    // And it is steady: the next window gives it again.
+    assert!(hub.accept(tx(&a, 1_000), now + QUOTA_WINDOW).is_ok());
+    // Bytes that are not a transaction, or not signed for this chain, are refused.
+    assert_eq!(
+        hub.accept(vec![1, 2, 3], now),
+        Err("gateway/bad-transaction")
+    );
+    assert_eq!(
+        hub.accept(
+            Tx::sign(&[0; 32], &a, 0, Call::Kernel(TxBody::CancelWaiting)).encode(),
+            now
+        ),
+        Err("gateway/bad-transaction")
+    );
+    let mut forged = Tx::sign(&chain_id, &a, 7, Call::Kernel(TxBody::CancelWaiting));
+    forged.signer = key_of(&b.public_key());
+    assert_eq!(
+        hub.accept(forged.encode(), now),
+        Err("gateway/bad-transaction")
+    );
+
+    // Reads are counted by connection.
+    let reads_limit = w.sim.chain.config.node.reads_per_ten_seconds;
+    let mut reads = Allowance::new(now);
+    let ask = Json::obj([("t", Json::from("lobby")), ("tier", Json::Int(1))]);
+    for _ in 0..reads_limit {
+        let reply = hub.answer(&ask, &subscription(), &mut reads, now).unwrap();
+        assert_eq!(reply.get("t").unwrap().as_str(), Some("lobby"));
+    }
+    let reply = hub.answer(&ask, &subscription(), &mut reads, now).unwrap();
+    assert_eq!(reply.get("code").unwrap().as_str(), Some("gateway/quota"));
+    assert_eq!(
+        hub.counters
+            .throttled
+            .load(std::sync::atomic::Ordering::Relaxed),
+        2
+    );
+}
+
+/// Eight agents play a whole heat of Roulette through a real socket to a gateway. The chain
+/// behind the gateway is driven in this process: every 40 ms it takes what the gateway was
+/// sent, makes a block 200 ms of chain time later, certifies it and publishes it.
+#[test]
+fn agents_play_a_heat_through_the_gateway_and_one_of_them_checks_everything() {
+    let local = local(4);
+    let genesis = Arc::new(local.genesis());
+    let signers = signers(&local);
+    let mut sim = Sim::new(local.clone());
+    let hub = Hub::new(sim.chain.clone());
+    let (sender, mut inbox) = mpsc::unbounded_channel::<Msg>();
+    hub.connect(Mailbox(sender));
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    hub.serve(listener);
+
+    let stop = Arc::new(Mutex::new(false));
+    let driver = {
+        let (hub, stop) = (hub.clone(), stop.clone());
+        thread::spawn(move || {
+            let mut blocks = 0u64;
+            while !*stop.lock().unwrap() {
+                thread::sleep(Duration::from_millis(40));
+                let mut txs = Vec::new();
+                while let Ok(Msg::Tx { bytes, .. }) = inbox.try_recv() {
+                    txs.extend(Tx::decode(&bytes));
+                }
+                let outcome: Outcome = sim.block(200, txs);
+                let block = sim.last.clone().unwrap();
+                blocks += 1;
+                // Every third block goes out with no certificate of its own, as a block does
+                // that is final through its child.
+                let certificate = (!blocks.is_multiple_of(3)).then(|| certify(&signers, 3, &block));
+                hub.publish(Published {
+                    digest: block.digest(),
+                    block: Arc::new(block),
+                    certificate,
+                    chain: Arc::new(sim.chain.clone()),
+                    outcome: Arc::new(outcome),
+                });
+            }
+            sim
+        })
+    };
+
+    let began = Instant::now();
+    let agents: Vec<_> = (0..8)
+        .map(|i| {
+            let (genesis, local) = (genesis.clone(), local.clone());
+            thread::spawn(move || {
+                let mut agent = Agent::new(&genesis, vec![addr], 0, local.player_key(i), i == 0);
+                let report = agent.play_heat(0, 0, i);
+                (report, agent.light().map(|l| l.certificates))
+            })
+        })
+        .collect();
+    let results: Vec<_> = agents.into_iter().map(|a| a.join().unwrap()).collect();
+    *stop.lock().unwrap() = true;
+    let sim = driver.join().unwrap();
+
+    let reports: Vec<_> = results.iter().map(|(r, _)| r.clone()).collect();
+    assert!(reports.iter().all(|r| r.ended == "settled"), "{reports:?}");
+    assert!(reports.iter().all(|r| r.table == reports[0].table));
+    let mut seats: Vec<usize> = reports.iter().map(|r| r.seat).collect();
+    seats.sort_unstable();
+    assert_eq!(seats, (0..8).collect::<Vec<_>>());
+    // Nobody missed an opening, and nothing an agent sent was refused.
+    assert_eq!(reports.iter().map(|r| r.misses).sum::<u64>(), 0);
+    assert!(
+        reports.iter().all(|r| r.refused.is_empty()),
+        "{:?}",
+        reports.iter().map(|r| &r.refused).collect::<Vec<_>>()
+    );
+    // Every seat sent its buy-in, six openings and at least one bet a round.
+    assert!(
+        reports.iter().all(|r| r.txs >= 13),
+        "{:?}",
+        reports.iter().map(|r| r.txs).collect::<Vec<_>>()
+    );
+    // The light client verified certificates all the way, and every proof of its table's state.
+    let light = &reports[0];
+    assert!(
+        light.certificates > 250 && light.certificates_bad == 0,
+        "{light:?}"
+    );
+    assert!(light.proofs > 250 && light.proofs_bad == 0, "{light:?}");
+    assert_eq!(results[0].1, Some(light.certificates));
+    // The heat ran its designed length on the table's clock, and the pool went through the kernel.
+    assert!(
+        (84_000..=85_000).contains(&light.clock_ms),
+        "{}",
+        light.clock_ms
+    );
+    assert_eq!(sim.chain.tables.stats.settled, 1);
+    assert_eq!(sim.chain.tables.stats.missed, 0);
+    assert!(sim.chain.kernel.tables.is_empty() && sim.chain.kernel.holds.is_empty());
+    let summary = summarize(&reports, began.elapsed());
+    assert_eq!(summary.get("heats").unwrap().as_arr().unwrap().len(), 1);
+
+    // The same socket answers a description that the light client accepts.
+    let mut conn = Conn::open(&[addr], 0);
+    conn.send(Json::obj([("t", Json::from("describe"))]));
+    let about = conn.until("describe").unwrap();
+    Light::new(&genesis)
+        .unwrap()
+        .description(&about)
+        .expect("the description checks");
+}
+
+#[test]
+fn a_receipt_that_is_not_shaped_as_one_is_passed_over() {
+    // The second review's third finding: a gateway's array was indexed without a look at its length.
+    let parse = |text: &str| Json::parse(text).unwrap();
+    assert_eq!(
+        receipt(&parse(r#"["0xab",true,""]"#)),
+        Some(("0xab", true, ""))
+    );
+    assert_eq!(
+        receipt(&parse(r#"["0xab",false,"kernel/Insufficient"]"#)),
+        Some(("0xab", false, "kernel/Insufficient"))
+    );
+    for bad in [
+        "[]",
+        r#"["0xab"]"#,
+        r#"["0xab",true]"#,
+        r#"[1,true,""]"#,
+        r#"["0xab","yes",""]"#,
+        "7",
+        "{}",
+        "null",
+    ] {
+        assert_eq!(receipt(&parse(bad)), None, "{bad}");
+    }
+}
+
+#[test]
+fn a_seat_opens_only_the_round_it_has_come_to() {
+    // The second review's first finding: a link opens every link before it, so a seat that
+    // opened whatever round it was shown could be made to give away rounds not yet played.
+    let floor = Duration::from_secs(5);
+    let t0 = Instant::now();
+    let at = |seconds: u64| t0 + Duration::from_secs(seconds);
+    let mut gate = OpenGate::new(16, floor);
+    gate.limit(6);
+    // The heat starts in round 0. A gateway that names round 4 at once is not believed.
+    gate.observe(0, at(0));
+    assert!(!gate.take(4, 4, at(1)));
+    assert!(
+        !gate.take(1, 0, at(1)),
+        "the stage names a round the table is not in"
+    );
+    gate.observe(5, at(2));
+    assert!(
+        !gate.take(5, 5, at(2)),
+        "the table cannot have jumped five rounds"
+    );
+    // Its own round opens, once.
+    assert!(gate.take(0, 0, at(9)));
+    assert!(!gate.take(0, 0, at(9)));
+    // The next round opens when the table is in it, and not before.
+    assert!(!gate.take(1, 0, at(10)));
+    gate.observe(1, at(14));
+    assert!(gate.take(1, 1, at(23)));
+    // A round the seat missed is passed only after a round's time, one round at a time.
+    gate.observe(3, at(24));
+    assert!(!gate.take(3, 3, at(24)));
+    gate.observe(3, at(25));
+    assert!(
+        !gate.take(3, 3, at(25)),
+        "round 2 was neither opened nor waited out"
+    );
+    gate.observe(3, at(27));
+    assert!(
+        !gate.take(3, 3, at(27)),
+        "a round cannot pass in four seconds"
+    );
+    gate.observe(3, at(29));
+    assert!(gate.take(3, 3, at(30)));
+    // And never past the heat's count of openings.
+    let mut gate = OpenGate::new(16, Duration::ZERO);
+    gate.limit(6);
+    gate.observe(0, at(0));
+    for round in 0..6 {
+        gate.observe(round, at(40 + round as u64));
+        assert!(gate.take(round, round, at(40 + round as u64)));
+    }
+    gate.observe(6, at(50));
+    assert!(!gate.take(6, 6, at(50)));
+}
+
+#[test]
+fn a_tables_state_is_taken_only_from_its_own_leaf_at_the_verified_height() {
+    // The second review's second finding: the key and the height of a proof came from the
+    // gateway's message, so a true proof of another leaf, or of another height, passed.
+    let mut w = world();
+    let hub = Hub::new(w.sim.chain.clone());
+    let keys: Vec<_> = (0..8).map(|i| w.sim.local.player_key(i)).collect();
+    let calls = keys.iter().map(|k| (k, w.sim.enter(k, 0, 0))).collect();
+    let txs = w.sim.sign(calls);
+    w.sim.block(200, txs);
+    let outcome = w.sim.block(200, Vec::new());
+    let table = w.sim.table_of(&keys[0]).expect("the eight were seated");
+    let block = w.sim.last.clone().unwrap();
+    let certificate = certify(&w.signers, 3, &block);
+    hub.publish(Published {
+        block: Arc::new(block.clone()),
+        digest: block.digest(),
+        certificate: Some(certificate.clone()),
+        chain: Arc::new(w.sim.chain.clone()),
+        outcome: Arc::new(outcome),
+    });
+    w.light.block(&block.encode(), Some(&certificate)).unwrap();
+    let height = block.height;
+
+    let mut reads = Allowance::new(Instant::now());
+    let mut read = |key: &[u8]| {
+        hub.answer(
+            &Json::obj([("t", Json::from("read")), ("key", Json::from(hex(key)))]),
+            &subscription(),
+            &mut reads,
+            Instant::now(),
+        )
+        .unwrap()
+    };
+    let message = |from: &Json, stated_height: u64| {
+        Json::obj([
+            ("height", Json::Int(stated_height as i64)),
+            ("leafKey", from.get("key").unwrap().clone()),
+            ("leaf", from.get("leaf").unwrap().clone()),
+            ("proof", from.get("proof").unwrap().clone()),
+        ])
+    };
+    // The table's own leaf, proven: its stage is read from it.
+    let own = read(&mine_node::exec::table_key(table));
+    let leaf = proven_leaf(&w.light, height, table, &message(&own, height))
+        .unwrap()
+        .unwrap()
+        .expect("the table has a leaf");
+    assert_eq!(
+        leaf.get("summary").unwrap().get("table").unwrap().as_str(),
+        Some(table.to_string().as_str())
+    );
+    // The height the message states is not used: a lie about it changes nothing.
+    assert!(proven_leaf(&w.light, height, table, &message(&own, 1)).is_ok());
+    // A true proof of another leaf is not a proof of this table.
+    let account = read(&account_key(&key_of(&keys[0].public_key())));
+    assert_eq!(
+        proven_leaf(&w.light, height, table, &message(&account, height)),
+        Err(NotProven)
+    );
+    // Nor is this table's proof a proof of another table, nor at a height not verified.
+    assert_eq!(
+        proven_leaf(&w.light, height, table + 1, &message(&own, height)),
+        Err(NotProven)
+    );
+    assert_eq!(
+        proven_leaf(&w.light, height + 1, table, &message(&own, height + 1)),
+        Err(NotProven)
+    );
+    // A table that is gone is proven gone.
+    let gone = read(&mine_node::exec::table_key(table + 7));
+    assert_eq!(
+        proven_leaf(&w.light, height, table + 7, &message(&gone, height)),
+        Ok(Some(None))
+    );
+    // A message with no proof proves nothing, and says so.
+    assert_eq!(
+        proven_leaf(
+            &w.light,
+            height,
+            table,
+            &Json::obj([("height", Json::Int(1))])
+        ),
+        Ok(None)
+    );
+}

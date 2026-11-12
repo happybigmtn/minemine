@@ -1,0 +1,563 @@
+//! The gateway a validator serves: one line of JSON per message over TCP.
+//!
+//! Everything it serves is public chain state, and a client need not trust it: a block comes
+//! with its finality certificate, a read with its proof, and the description with hashes the
+//! client can recompute. What one account or one connection may ask is a rule of the chain
+//! (`NodeRules`), not a policy of this gateway.
+use commonware_cryptography::bls12381::primitives::variant::MinSig;
+use mine_core::{hex, parse_hex, Json};
+use mine_kernel::AccountId;
+use mine_node::{
+    app::{Mailbox, Published, Sink},
+    describe,
+    exec::{account_key, table_key, Chain, Note},
+    kcodec,
+    types::{Key, Tx},
+};
+use mine_registry::{registry::Event as RegEvent, Stage};
+use std::{
+    collections::BTreeMap,
+    io::{BufRead, BufReader, Write},
+    net::{TcpListener, TcpStream},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        mpsc, Arc, Mutex,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+/// The window an allowance is counted in.
+pub const QUOTA_WINDOW: Duration = Duration::from_secs(10);
+
+/// A count as JSON.
+pub fn num<T: TryInto<i64>>(v: T) -> Json {
+    Json::Int(v.try_into().ok().expect("the number fits a JSON integer"))
+}
+
+/// An allowance: so many in each window.
+#[derive(Clone, Copy, Debug)]
+pub struct Allowance {
+    started: Instant,
+    used: u32,
+}
+
+impl Allowance {
+    /// A fresh allowance.
+    pub fn new(now: Instant) -> Allowance {
+        Allowance {
+            started: now,
+            used: 0,
+        }
+    }
+
+    /// Take one of `limit`, at `now`. False if the window's allowance is spent.
+    pub fn take(&mut self, limit: u32, now: Instant) -> bool {
+        if now.duration_since(self.started) >= QUOTA_WINDOW {
+            *self = Allowance::new(now);
+        }
+        if self.used >= limit {
+            return false;
+        }
+        self.used += 1;
+        true
+    }
+}
+
+/// What a connection has asked to be streamed.
+#[derive(Clone, Default)]
+pub struct Subscription {
+    /// Whether it has subscribed at all.
+    pub on: bool,
+    /// The table whose state it wants with every block.
+    pub table: Option<u64>,
+    /// The seat whose view of that table it wants; a spectator's if none.
+    pub seat: Option<usize>,
+    /// Whether it wants each block's bytes, to check the certificate against.
+    pub full: bool,
+    /// Whether it wants the table's leaf with its proof under each block's root.
+    pub proofs: bool,
+}
+
+/// What the gateway has counted, for the measurements.
+#[derive(Default)]
+pub struct Counters {
+    /// Transactions accepted from clients.
+    pub submitted: AtomicU64,
+    /// Requests refused for quota.
+    pub throttled: AtomicU64,
+    /// Block messages written to subscribers.
+    pub streamed: AtomicU64,
+    /// Bytes of block messages written.
+    pub streamed_bytes: AtomicU64,
+}
+
+/// The gateway.
+pub struct Hub {
+    subscribers: Mutex<Vec<mpsc::Sender<Arc<Published>>>>,
+    latest: Mutex<Option<Arc<Published>>>,
+    genesis: Arc<Chain>,
+    submit: Mutex<Option<Mailbox>>,
+    submits: Mutex<BTreeMap<Key, Allowance>>,
+    /// What it has counted.
+    pub counters: Counters,
+}
+
+impl Sink for Hub {
+    fn publish(&self, published: Published) {
+        let published = Arc::new(published);
+        *self.latest.lock().unwrap() = Some(published.clone());
+        self.subscribers
+            .lock()
+            .unwrap()
+            .retain(|s| s.send(published.clone()).is_ok());
+    }
+}
+
+fn stage_name(stage: Stage) -> &'static str {
+    match stage {
+        Stage::Home => "home",
+        Stage::Spread => "spread",
+        Stage::SharedKey => "sharedKey",
+        Stage::Minority => "minority",
+        Stage::Open => "open",
+    }
+}
+
+/// The chain described as data, from a state (GDD section 11 and 11A).
+pub fn description(chain: &Chain) -> Json {
+    let registry = &chain.registry;
+    let terms = registry.terms.iter().map(|t| {
+        Json::obj([
+            ("number", num(t.number)),
+            ("startHeight", num(t.start_height)),
+            ("key", Json::from(hex(&t.key))),
+            (
+                "set",
+                Json::Arr(t.set.iter().map(|k| Json::from(hex(k))).collect()),
+            ),
+            (
+                "handoff",
+                t.handoff
+                    .as_ref()
+                    .map(|h| Json::from(hex(&h.encode())))
+                    .unwrap_or(Json::Null),
+            ),
+        ])
+    });
+    let places = registry
+        .places
+        .iter()
+        .map(|p| p.map(|k| Json::from(hex(&k))).unwrap_or(Json::Null));
+    let (halt_ops, halt_hosts) = registry.smallest_halting_group();
+    let (sign_ops, sign_hosts) = registry.smallest_signing_group();
+    let rules = describe::rules(chain.params(), &chain.tables.rules, chain.config.node);
+    Json::obj([
+        ("t", Json::from("describe")),
+        ("chainId", Json::from(hex(&chain.config.chain_id))),
+        ("rulesHash", Json::from(hex(&chain.config.rules_hash))),
+        ("frozenHash", Json::from(hex(&chain.config.frozen_hash))),
+        ("rules", rules),
+        ("schema", describe::schema()),
+        ("refusals", describe::refusals()),
+        (
+            "consensusNamespace",
+            Json::from(hex(mine_node::types::CONSENSUS_NAMESPACE)),
+        ),
+        (
+            "stage",
+            Json::obj([
+                ("name", Json::from(stage_name(registry.stage))),
+                ("places", Json::Arr(places.collect())),
+                ("quorum", num(registry.quorum())),
+                (
+                    "smallestHaltingGroup",
+                    Json::arr([num(halt_ops), num(halt_hosts)]),
+                ),
+                (
+                    "smallestSigningGroup",
+                    Json::arr([num(sign_ops), num(sign_hosts)]),
+                ),
+                ("terms", Json::Arr(terms.collect())),
+                (
+                    "ceremony",
+                    chain
+                        .ceremony
+                        .as_ref()
+                        .map(|c| {
+                            Json::obj([
+                                ("round", num(c.round)),
+                                ("deadline", num(c.deadline)),
+                                ("logs", num(c.logs.len())),
+                            ])
+                        })
+                        .unwrap_or(Json::Null),
+                ),
+            ]),
+        ),
+        // The queue of announced rule changes (GDD 10.6). Nothing can enter it yet: see NODE.md.
+        ("notices", Json::Arr(Vec::new())),
+        ("height", num(chain.head.height)),
+    ])
+}
+
+impl Hub {
+    /// A gateway for a chain that starts from `genesis`.
+    pub fn new(genesis: Chain) -> Arc<Hub> {
+        Arc::new(Hub {
+            subscribers: Mutex::new(Vec::new()),
+            latest: Mutex::new(None),
+            genesis: Arc::new(genesis),
+            submit: Mutex::new(None),
+            submits: Mutex::new(BTreeMap::new()),
+            counters: Counters::default(),
+        })
+    }
+
+    /// Give the gateway the mailbox transactions go into.
+    pub fn connect(&self, submit: Mailbox) {
+        *self.submit.lock().unwrap() = Some(submit);
+    }
+
+    /// Serve connections on `listener`, each on threads of its own.
+    pub fn serve(self: &Arc<Self>, listener: TcpListener) {
+        let hub = self.clone();
+        thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let hub = hub.clone();
+                let _ = thread::Builder::new()
+                    .stack_size(128 * 1024)
+                    .spawn(move || hub.connection(stream));
+            }
+        });
+    }
+
+    fn chain(&self) -> Arc<Chain> {
+        self.latest
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|p| p.chain.clone())
+            .unwrap_or_else(|| self.genesis.clone())
+    }
+
+    /// Take a transaction from a client: it must decode, be signed by its signer on this chain,
+    /// and be within its signer's allowance. Returns its id, or the refusal's code.
+    pub fn accept(&self, bytes: Vec<u8>, now: Instant) -> Result<String, &'static str> {
+        let chain = self.chain();
+        let tx = Tx::decode(&bytes)
+            .filter(|tx| tx.verify(&chain.config.chain_id))
+            .ok_or("gateway/bad-transaction")?;
+        let limit = chain.config.node.submits_per_ten_seconds;
+        {
+            let mut submits = self.submits.lock().unwrap();
+            if submits.len() > 100_000 {
+                submits.retain(|_, a| now.duration_since(a.started) < QUOTA_WINDOW);
+            }
+            if !submits
+                .entry(tx.signer)
+                .or_insert_with(|| Allowance::new(now))
+                .take(limit, now)
+            {
+                self.counters.throttled.fetch_add(1, Ordering::Relaxed);
+                return Err("gateway/quota");
+            }
+        }
+        let id = hex(tx.id().as_ref());
+        if let Some(submit) = self.submit.lock().unwrap().as_ref() {
+            submit.submit(bytes);
+        }
+        self.counters.submitted.fetch_add(1, Ordering::Relaxed);
+        Ok(id)
+    }
+
+    /// Answer one request line. `reads` is the connection's allowance.
+    pub fn answer(
+        &self,
+        request: &Json,
+        subscription: &Mutex<Subscription>,
+        reads: &mut Allowance,
+        now: Instant,
+    ) -> Option<Json> {
+        let refused = |code: &str| {
+            Some(Json::obj([
+                ("t", Json::from("refused")),
+                ("code", Json::from(code)),
+            ]))
+        };
+        let kind = request.get("t").and_then(Json::as_str)?;
+        if kind == "submit" {
+            let bytes = request.get("tx").and_then(Json::as_str).and_then(parse_hex);
+            return match bytes
+                .ok_or("gateway/bad-transaction")
+                .and_then(|b| self.accept(b, now))
+            {
+                Ok(id) => Some(Json::obj([
+                    ("t", Json::from("submitted")),
+                    ("id", Json::from(id)),
+                ])),
+                Err(code) => refused(code),
+            };
+        }
+        let chain = self.chain();
+        if !reads.take(chain.config.node.reads_per_ten_seconds, now) {
+            self.counters.throttled.fetch_add(1, Ordering::Relaxed);
+            return refused("gateway/quota");
+        }
+        match kind {
+            "describe" => Some(description(&chain)),
+            "sub" => {
+                *subscription.lock().unwrap() = Subscription {
+                    on: true,
+                    table: request
+                        .get("table")
+                        .and_then(Json::as_int)
+                        .map(|t| t as u64),
+                    seat: request
+                        .get("seat")
+                        .and_then(Json::as_int)
+                        .map(|s| s as usize),
+                    full: request.get("full").and_then(Json::as_bool).unwrap_or(false),
+                    proofs: request
+                        .get("proofs")
+                        .and_then(Json::as_bool)
+                        .unwrap_or(false),
+                };
+                None
+            }
+            "account" => {
+                let address = request.get("address")?.as_str()?;
+                let key: Key = parse_hex(address)?.try_into().ok()?;
+                let account = chain.kernel.accounts.get(&AccountId(key));
+                Some(Json::obj([
+                    ("t", Json::from("account")),
+                    ("address", Json::from(address)),
+                    ("exists", Json::Bool(account.is_some())),
+                    ("nonce", num(account.map_or(0, |a| a.nonce))),
+                    (
+                        "mine",
+                        Json::from(account.map_or(0, |a| a.mine).to_string()),
+                    ),
+                    (
+                        "bound",
+                        Json::from(account.map_or(0, |a| a.bound).to_string()),
+                    ),
+                    ("operatorNonce", num(chain.registry.nonce_of(&key))),
+                    (
+                        "table",
+                        chain
+                            .tables
+                            .table_of(&AccountId(key))
+                            .map(num)
+                            .unwrap_or(Json::Null),
+                    ),
+                    ("height", num(chain.head.height)),
+                ]))
+            }
+            "read" => {
+                let key = parse_hex(request.get("key")?.as_str()?)?;
+                let (leaf, proof) = chain.prove(&key);
+                Some(Json::obj([
+                    ("t", Json::from("read")),
+                    ("key", Json::from(hex(&key))),
+                    ("height", num(chain.head.height)),
+                    (
+                        "leaf",
+                        leaf.map(|l| Json::from(hex(&l))).unwrap_or(Json::Null),
+                    ),
+                    ("proof", Json::from(hex(&proof.encode()))),
+                ]))
+            }
+            "balance" => {
+                // A read of an account's leaf, with the leaf's first fields spelled out.
+                let key: Key = parse_hex(request.get("address")?.as_str()?)?
+                    .try_into()
+                    .ok()?;
+                let leaf_key = account_key(&key);
+                let (leaf, proof) = chain.prove(&leaf_key);
+                let head = leaf.as_deref().and_then(kcodec::read_account_head);
+                Some(Json::obj([
+                    ("t", Json::from("balance")),
+                    ("key", Json::from(hex(&leaf_key))),
+                    ("height", num(chain.head.height)),
+                    (
+                        "leaf",
+                        leaf.as_ref()
+                            .map(|l| Json::from(hex(l)))
+                            .unwrap_or(Json::Null),
+                    ),
+                    ("proof", Json::from(hex(&proof.encode()))),
+                    (
+                        "mine",
+                        head.map(|h| Json::from(h.1.to_string()))
+                            .unwrap_or(Json::Null),
+                    ),
+                ]))
+            }
+            "handoffs" => {
+                let from = request.get("from").and_then(Json::as_int).unwrap_or(1) as u64;
+                let list = chain
+                    .registry
+                    .terms
+                    .iter()
+                    .filter(|t| t.number >= from)
+                    .filter_map(|t| t.handoff.as_ref())
+                    .map(|h| Json::from(hex(&h.encode())));
+                Some(Json::obj([
+                    ("t", Json::from("handoffs")),
+                    ("list", Json::Arr(list.collect())),
+                ]))
+            }
+            "lobby" => {
+                let tier = request.get("tier")?.as_int()? as u8;
+                let lobby = mine_kernel::Lobby { tier, room: 0 };
+                Some(Json::obj([
+                    ("t", Json::from("lobby")),
+                    ("tier", num(tier)),
+                    (
+                        "entrants",
+                        num(chain.tables.lobby(&lobby).map_or(0, |l| l.entrants.len())),
+                    ),
+                    (
+                        "nextTickAt",
+                        chain
+                            .tables
+                            .next_tick_at(tier)
+                            .map(Json::Int)
+                            .unwrap_or(Json::Null),
+                    ),
+                    ("clock", Json::Int(chain.tables.clock)),
+                ]))
+            }
+            _ => None,
+        }
+    }
+
+    fn connection(self: Arc<Self>, stream: TcpStream) {
+        let _ = stream.set_nodelay(true);
+        let Ok(read) = stream.try_clone() else { return };
+        let out = Arc::new(Mutex::new(stream));
+        let subscription = Arc::new(Mutex::new(Subscription::default()));
+        let (sender, receiver) = mpsc::channel::<Arc<Published>>();
+        self.subscribers.lock().unwrap().push(sender);
+        {
+            let (out, subscription, hub) = (out.clone(), subscription.clone(), self.clone());
+            let _ = thread::Builder::new()
+                .stack_size(128 * 1024)
+                .spawn(move || {
+                    for published in receiver {
+                        let sub = subscription.lock().unwrap().clone();
+                        if !sub.on {
+                            continue;
+                        }
+                        let line = block_message(&published, &sub).canonical();
+                        hub.counters.streamed.fetch_add(1, Ordering::Relaxed);
+                        hub.counters
+                            .streamed_bytes
+                            .fetch_add(line.len() as u64 + 1, Ordering::Relaxed);
+                        if !send_line(&out, line) {
+                            break;
+                        }
+                    }
+                });
+        }
+        let mut reads = Allowance::new(Instant::now());
+        for line in BufReader::new(read).lines() {
+            let Ok(line) = line else { break };
+            let Ok(request) = Json::parse(&line) else {
+                continue;
+            };
+            if let Some(reply) = self.answer(&request, &subscription, &mut reads, Instant::now()) {
+                if !send_line(&out, reply.canonical()) {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn send_line(out: &Mutex<TcpStream>, mut line: String) -> bool {
+    line.push('\n');
+    out.lock().unwrap().write_all(line.as_bytes()).is_ok()
+}
+
+/// The message a subscriber is sent for a finalized block.
+fn block_message(p: &Published, sub: &Subscription) -> Json {
+    let bytes = p.block.encode();
+    let txs = p.outcome.receipts.iter().map(|r| {
+        Json::arr([
+            Json::from(hex(r.id.as_ref())),
+            Json::Bool(r.ok),
+            Json::from(r.why.as_str()),
+        ])
+    });
+    let mut events = Vec::new();
+    let mut handoff = None;
+    for note in &p.outcome.notes {
+        match note {
+            Note::Table(event) => {
+                let table = event.table();
+                if table.is_none() || sub.table.is_none() || table == sub.table {
+                    events.push(Json::arr([
+                        table.map(num).unwrap_or(Json::Int(-1)),
+                        event.to_json(),
+                    ]));
+                }
+            }
+            Note::Registry(RegEvent::HandoffStored { .. }) => {
+                handoff = p
+                    .chain
+                    .registry
+                    .term()
+                    .handoff
+                    .as_ref()
+                    .map(|h| hex(&h.encode()));
+            }
+            _ => {}
+        }
+    }
+    let mut pairs = vec![
+        ("t", Json::from("block")),
+        ("height", num(p.block.height)),
+        ("term", num(p.block.term)),
+        ("view", num(p.block.view)),
+        ("digest", Json::from(hex(p.digest.as_ref()))),
+        ("timestamp", num(p.block.timestamp)),
+        ("clock", Json::Int(p.chain.tables.clock)),
+        ("root", Json::from(hex(&p.block.state_root))),
+        ("size", num(bytes.len())),
+        ("txs", Json::Arr(txs.collect())),
+        ("events", Json::Arr(events)),
+    ];
+    if let Some(certificate) = &p.certificate {
+        pairs.push(("certificate", Json::from(hex(certificate))));
+    }
+    if let Some(handoff) = handoff {
+        pairs.push(("handoff", Json::from(handoff)));
+    }
+    if sub.full {
+        pairs.push(("block", Json::from(hex(&bytes))));
+    }
+    if let Some(id) = sub.table {
+        if let Some(table) = p.chain.tables.table(id) {
+            pairs.push(("table", table.view(sub.seat, p.chain.tables.clock)));
+        }
+        if sub.proofs {
+            // The table's whole state as the root commits to it, with its proof; when the table
+            // is gone, the proof that it is.
+            let key = table_key(id);
+            let (leaf, proof) = p.chain.prove(&key);
+            pairs.push(("leafKey", Json::from(hex(&key))));
+            pairs.push((
+                "leaf",
+                leaf.map(|l| Json::from(hex(&l))).unwrap_or(Json::Null),
+            ));
+            pairs.push(("proof", Json::from(hex(&proof.encode()))));
+        }
+    }
+    Json::obj(pairs)
+}
+
+/// The group key type, named here so that clients need not reach into the library for it.
+pub type GroupKey =
+    <MinSig as commonware_cryptography::bls12381::primitives::variant::Variant>::Public;

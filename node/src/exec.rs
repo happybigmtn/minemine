@@ -1,0 +1,1262 @@
+//! Executing a block.
+//!
+//! The chain's state is four things: the money kernel's state, the table layer's, the registry's
+//! and the node's own (the head, the recent seeds, an open key ceremony, the ceremony outputs of
+//! the live terms). [`Chain::execute`] runs one block over them, in this order:
+//!
+//! 1. the block's header and its seeds are checked against the state it builds on;
+//! 2. the table layer moves with the clock ([`Tables::begin`]);
+//! 3. each transaction is routed: a kernel transaction or a buy-in becomes an item for the
+//!    kernel, play goes to the table layer, an operator's input goes to the registry or the
+//!    ceremony;
+//! 4. opening windows close ([`Tables::end`]);
+//! 5. the kernel applies the block's items: its `apply` is the only thing that moves money;
+//! 6. the table layer is told what the kernel refused, the registry closes a day, counts leader
+//!    turns, and a key ceremony opens or concludes;
+//! 7. the state root is brought up to date, by rehashing only the leaves that changed.
+//!
+//! Nothing here reads a clock or draws a random number.
+use crate::{
+    codec::Writer,
+    describe::{self, NodeRules},
+    dkg, kcodec,
+    tree::{Proof, Tree},
+    types::{seed_id, Block, Call, Digest, Key, Lane, Seed, Tx, CHAIN_LANE, MAX_BLOCK_BYTES},
+};
+use commonware_codec::Encode;
+use commonware_cryptography::bls12381::primitives::{sharing::Sharing, variant::MinSig};
+use mine_core::{keccak256, Hash};
+use mine_kernel::{
+    apply_in_place, AccountId, BlockInputs, ChainInput, Effect, Item, Lobby, Params, PlaceHolder,
+    State as Kernel, TableId, TxBody,
+};
+use mine_registry::{
+    registry::{Ctx as RegCtx, Event as RegEvent, Input, Kind, Outcome as CeremonyOutcome},
+    Handoff, Holder, OperatorInfo, Registry,
+};
+use mine_table::{
+    entropy::DelayOutput, Commit, Ctx, Event as TableEvent, HashDelay, Refusal as TableRefusal,
+    Rules, SeedId, Tables,
+};
+use std::{
+    cmp::Ordering,
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
+
+/// How many recent seeds the state keeps.
+const SEEDS_KEPT: usize = 64;
+
+/// What is fixed for a chain's whole life and is not state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Config {
+    /// The chain's id: every signature names it.
+    pub chain_id: Hash,
+    /// The hash of the rules, which a buy-in pins.
+    pub rules_hash: Hash,
+    /// The hash of the frozen rules.
+    pub frozen_hash: Hash,
+    /// The node's own rules.
+    pub node: NodeRules,
+}
+
+/// Where the chain stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Head {
+    /// The height of the last block.
+    pub height: u64,
+    /// The term it was made in.
+    pub term: u64,
+    /// Its consensus view; 0 before the first block.
+    pub view: u64,
+    /// Its time.
+    pub time_ms: u64,
+}
+
+/// A key ceremony that is open: its round, who deals, who receives, and the dealers' logs that
+/// have been finalized so far.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Ceremony {
+    /// The round, the registry's.
+    pub round: u64,
+    /// A fresh key or the same key shared anew.
+    pub kind: Kind,
+    /// The dealers, ascending.
+    pub dealers: Vec<Key>,
+    /// The players: the set the key is shared among, ascending.
+    pub players: Vec<Key>,
+    /// The height it opened at.
+    pub opened: u64,
+    /// The height at which it concludes with whatever logs are in.
+    pub deadline: u64,
+    /// The logs finalized so far, by dealer.
+    pub logs: BTreeMap<Key, Vec<u8>>,
+}
+
+impl Ceremony {
+    fn encode(&self) -> Vec<u8> {
+        let mut w = Writer::default();
+        w.u64(self.round);
+        w.u8(match self.kind {
+            Kind::Rekey => 0,
+            Kind::Reshare => 1,
+            Kind::Rehearsal => 2,
+        });
+        for set in [&self.dealers, &self.players] {
+            w.count(set.len());
+            for key in set {
+                w.fixed(key);
+            }
+        }
+        w.u64(self.opened);
+        w.u64(self.deadline);
+        w.count(self.logs.len());
+        for (dealer, log) in &self.logs {
+            w.fixed(dealer);
+            w.bytes(log);
+        }
+        w.0
+    }
+}
+
+/// The checks of signatures a block needs, kept apart from execution so that a node which has
+/// already checked a signature does not check it twice.
+pub trait Checks {
+    /// Whether the seed is the threshold signature of its view under its term's key.
+    fn seed(&self, seed: &Seed) -> bool;
+    /// Whether the transaction's signature is its signer's.
+    fn tx(&self, tx: &Tx) -> bool;
+}
+
+/// Checks nothing: for replaying blocks whose signatures were checked before.
+pub struct Unchecked;
+
+impl Checks for Unchecked {
+    fn seed(&self, _: &Seed) -> bool {
+        true
+    }
+    fn tx(&self, _: &Tx) -> bool {
+        true
+    }
+}
+
+/// What became of one transaction of a block.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Receipt {
+    /// The transaction's id.
+    pub id: Digest,
+    /// Whether it was carried out.
+    pub ok: bool,
+    /// If not, the refusal's code.
+    pub why: String,
+}
+
+/// Something a block did, for the gateway and for tests.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Note {
+    /// The table layer's.
+    Table(TableEvent),
+    /// The registry's.
+    Registry(RegEvent),
+    /// The kernel's.
+    Kernel(Effect),
+    /// A key ceremony opened.
+    CeremonyOpened {
+        /// Its round.
+        round: u64,
+        /// The height it concludes at, at the latest.
+        deadline: u64,
+    },
+    /// A key ceremony concluded.
+    CeremonyClosed {
+        /// Its round.
+        round: u64,
+        /// Whether the logs gave a key.
+        ok: bool,
+        /// Dealers whose log was finalized.
+        logs: usize,
+    },
+}
+
+/// What a block did.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Outcome {
+    /// One receipt for each transaction, in order.
+    pub receipts: Vec<Receipt>,
+    /// Everything else.
+    pub notes: Vec<Note>,
+}
+
+/// The whole state of the chain after a block.
+#[derive(Clone)]
+pub struct Chain {
+    /// What is fixed.
+    pub config: Arc<Config>,
+    /// Where the chain stands.
+    pub head: Head,
+    /// The money kernel's state.
+    pub kernel: Kernel,
+    /// The table layer's state.
+    pub tables: Tables,
+    /// The registry.
+    pub registry: Registry,
+    /// The open key ceremony, if any.
+    pub ceremony: Option<Ceremony>,
+    /// The ceremony output of the current term and of a term that is waiting to begin, encoded:
+    /// the public polynomial a validator verifies partial signatures against.
+    pub outputs: BTreeMap<u64, Vec<u8>>,
+    /// The recent seeds, by view: the hash of each view's threshold signature.
+    pub seeds: BTreeMap<SeedId, Hash>,
+    /// Decisions of the chain's own rules that the kernel takes in the next block.
+    pub queued: Vec<ChainInput>,
+    tree: Tree,
+    root: Hash,
+}
+
+/// Everything a chain starts from.
+#[derive(Clone)]
+pub struct Genesis {
+    /// A name, so that two networks with the same keys are still two chains.
+    pub name: String,
+    /// The kernel's parameters.
+    pub params: Params,
+    /// The table layer's rules.
+    pub table_rules: Rules,
+    /// The node's rules.
+    pub node: NodeRules,
+    /// The project's operators, seven at launch.
+    pub operators: Vec<(Key, OperatorInfo)>,
+    /// The output of the key ceremony that made the first term's key, encoded.
+    pub output: Vec<u8>,
+    /// Items applied to the kernel before the first block of consensus, at `bootstrap_ms`. A
+    /// real chain has none. A local network closes a few mining epochs here so that its accounts
+    /// hold MINE, because the mining layer is another lane's.
+    pub bootstrap: Vec<Item>,
+    /// The time of the bootstrap.
+    pub bootstrap_ms: u64,
+}
+
+fn diff<K: Ord, V: PartialEq>(
+    old: &BTreeMap<K, V>,
+    new: &BTreeMap<K, V>,
+    mut changed: impl FnMut(&K, Option<&V>),
+) {
+    let mut a = old.iter().peekable();
+    let mut b = new.iter().peekable();
+    loop {
+        match (a.peek().copied(), b.peek().copied()) {
+            (None, None) => break,
+            (Some((ka, _)), None) => {
+                changed(ka, None);
+                a.next();
+            }
+            (None, Some((kb, vb))) => {
+                changed(kb, Some(vb));
+                b.next();
+            }
+            (Some((ka, va)), Some((kb, vb))) => match ka.cmp(kb) {
+                Ordering::Less => {
+                    changed(ka, None);
+                    a.next();
+                }
+                Ordering::Greater => {
+                    changed(kb, Some(vb));
+                    b.next();
+                }
+                Ordering::Equal => {
+                    if va != vb {
+                        changed(kb, Some(vb));
+                    }
+                    a.next();
+                    b.next();
+                }
+            },
+        }
+    }
+}
+
+fn key2(prefix: &[u8], rest: &[u8]) -> Vec<u8> {
+    let mut k = prefix.to_vec();
+    k.extend_from_slice(rest);
+    k
+}
+
+fn hold_key(lobby: &Lobby, key: &AccountId) -> Vec<u8> {
+    let mut k = b"kh".to_vec();
+    k.push(lobby.tier);
+    k.extend_from_slice(&lobby.room.to_be_bytes());
+    k.extend_from_slice(&key.0);
+    k
+}
+
+/// The key of an account's leaf.
+pub fn account_key(account: &Key) -> Vec<u8> {
+    key2(b"ka", account)
+}
+
+/// The key of a table's leaf in the table layer.
+pub fn table_key(table: u64) -> Vec<u8> {
+    key2(b"Tt", &table.to_be_bytes())
+}
+
+fn chain_input(w: &mut Writer, input: &ChainInput) {
+    match input {
+        ChainInput::AnnounceBigBang { epoch } => {
+            w.u8(0);
+            w.u64(*epoch);
+        }
+        ChainInput::SetPlace { index, holder } => {
+            w.u8(1);
+            w.u8(*index);
+            match holder {
+                PlaceHolder::Empty => w.u8(0),
+                PlaceHolder::Project => w.u8(1),
+                PlaceHolder::Outsider(a) => {
+                    w.u8(2);
+                    w.fixed(&a.0);
+                }
+            }
+        }
+        ChainInput::Evidence { reporter } => {
+            w.u8(2);
+            w.fixed(&reporter.0);
+        }
+        ChainInput::GameReleased { game } => {
+            w.u8(3);
+            w.u32(game.0);
+        }
+    }
+}
+
+fn place_holder(holder: Holder) -> PlaceHolder {
+    match holder {
+        Holder::Empty => PlaceHolder::Empty,
+        Holder::Project => PlaceHolder::Project,
+        Holder::Outsider(account) => PlaceHolder::Outsider(AccountId(account)),
+    }
+}
+
+fn table_refusal(r: TableRefusal) -> String {
+    match &r {
+        TableRefusal::Game(why) => format!("{}: {why}", r.code()),
+        _ => r.code().to_string(),
+    }
+}
+
+impl Genesis {
+    /// The chain's id.
+    pub fn chain_id(&self) -> Hash {
+        let mut w = Writer::default();
+        w.fixed(b"draupnir/chain/v1");
+        w.bytes(self.name.as_bytes());
+        w.fixed(&describe::rules_hash(
+            &self.params,
+            &self.table_rules,
+            self.node,
+        ));
+        w.count(self.operators.len());
+        for (key, info) in &self.operators {
+            w.fixed(key);
+            w.fixed(&info.account);
+            w.u32(info.host);
+            w.fixed(&info.country);
+            w.bytes(info.gateway.as_bytes());
+        }
+        w.bytes(&self.output);
+        w.u64(self.bootstrap_ms);
+        keccak256(&w.0)
+    }
+
+    /// The state before the first block of consensus.
+    pub fn build(&self) -> Result<Chain, String> {
+        let chain_id = self.chain_id();
+        let output =
+            dkg::decode_output(&self.output).ok_or("the first term's output does not decode")?;
+        let registry = Registry::genesis_local(
+            chain_id,
+            mine_registry::Rules::settled(),
+            self.operators.clone(),
+            dkg::group_key(output.public()),
+        )
+        .map_err(|r| format!("the registry does not begin: {r:?}"))?;
+        let mut kernel = Kernel::genesis(self.params.clone()).map_err(str::to_string)?;
+        let mut head = Head {
+            height: 0,
+            term: 0,
+            view: 0,
+            time_ms: kernel.time_ms,
+        };
+        if !self.bootstrap.is_empty() {
+            let mut items: Vec<Item> = (0..registry.places.len())
+                .filter(|place| registry.places[*place].is_some())
+                .map(|place| {
+                    Item::Chain(ChainInput::SetPlace {
+                        index: place as u8,
+                        holder: PlaceHolder::Project,
+                    })
+                })
+                .collect();
+            items.extend(self.bootstrap.iter().cloned());
+            let inputs = BlockInputs {
+                height: 1,
+                time_ms: self.bootstrap_ms,
+                beacon: None,
+                items,
+            };
+            let effects = apply_in_place(&mut kernel, &inputs);
+            if let Some(bad) = effects
+                .iter()
+                .find(|e| matches!(e, Effect::BlockRefused(_) | Effect::Refused { .. }))
+            {
+                return Err(format!("the bootstrap was refused: {bad:?}"));
+            }
+            head.height = 1;
+            head.time_ms = self.bootstrap_ms;
+        }
+        let config = Config {
+            chain_id,
+            rules_hash: describe::rules_hash(&self.params, &self.table_rules, self.node),
+            frozen_hash: describe::frozen_hash(&self.params),
+            node: self.node,
+        };
+        let mut tables = Tables::new(self.table_rules.clone());
+        tables.take_dirty();
+        let mut chain = Chain {
+            config: Arc::new(config),
+            head,
+            kernel,
+            tables,
+            registry,
+            ceremony: None,
+            outputs: BTreeMap::from([(0, self.output.clone())]),
+            seeds: BTreeMap::new(),
+            queued: Vec::new(),
+            tree: Tree::new(),
+            root: [0; 32],
+        };
+        chain.root = chain.rebuilt_root();
+        let mut tree = Tree::new();
+        for (key, value) in chain.leaves() {
+            tree.set(&key, Some(&value));
+        }
+        tree.root();
+        chain.tree = tree;
+        Ok(chain)
+    }
+}
+
+impl Chain {
+    /// The state root.
+    pub fn root(&self) -> Hash {
+        self.root
+    }
+
+    /// The kernel's parameters.
+    pub fn params(&self) -> &Params {
+        &self.kernel.params
+    }
+
+    /// The nonce a counted call of this signer must carry next: the account's for a kernel
+    /// transaction or a buy-in, the operator's for a registry input.
+    pub fn next_nonce(&self, signer: &Key, call: &Call) -> u64 {
+        match call {
+            Call::Kernel(_) | Call::Enter { .. } => self
+                .kernel
+                .accounts
+                .get(&AccountId(*signer))
+                .map_or(0, |a| a.nonce),
+            _ => self.registry.nonce_of(signer),
+        }
+    }
+
+    /// The public polynomial of a term's key, if the state still holds its ceremony output.
+    pub fn sharing(&self, term: u64) -> Option<Sharing<MinSig>> {
+        let output = dkg::decode_output(self.outputs.get(&term)?)?;
+        Some(output.public().clone())
+    }
+
+    /// The description of the ceremony round that is open.
+    pub fn ceremony_info(&self) -> Option<dkg::DkgInfo> {
+        let c = self.ceremony.as_ref()?;
+        self.info_of(c)
+    }
+
+    fn info_of(&self, c: &Ceremony) -> Option<dkg::DkgInfo> {
+        let previous = match c.kind {
+            Kind::Reshare => Some(dkg::decode_output(
+                self.outputs.get(&self.registry.term().number)?,
+            )?),
+            _ => None,
+        };
+        dkg::info(
+            &self.config.chain_id,
+            c.round,
+            previous,
+            &c.dealers,
+            &c.players,
+        )
+    }
+
+    /// The term a block at `height` belongs to.
+    pub fn term_at(&self, height: u64) -> u64 {
+        self.registry.term_at(height).number
+    }
+
+    /// The last height of the current term, once a ceremony has fixed it.
+    pub fn takeover(&self) -> Option<u64> {
+        let latest = self.registry.term();
+        (latest.number > self.head.term).then(|| latest.start_height - 1)
+    }
+
+    /// The seeds a block at `view` of `term` built on this state must carry, in order: the seed
+    /// of this state's own view, then of every view skipped since.
+    pub fn seeds_wanted(&self, term: u64, view: u64) -> Vec<SeedId> {
+        let mut want = Vec::new();
+        if self.head.view >= 1 {
+            want.push(SeedId {
+                term: self.head.term,
+                view: self.head.view,
+            });
+        }
+        let first = if term == self.head.term {
+            self.head.view + 1
+        } else {
+            1
+        };
+        want.extend((first..view).map(|view| SeedId { term, view }));
+        want
+    }
+
+    fn head_leaf(&self) -> Vec<u8> {
+        let mut w = Writer::default();
+        w.u64(self.head.height);
+        w.u64(self.head.term);
+        w.u64(self.head.view);
+        w.u64(self.head.time_ms);
+        w.count(self.queued.len());
+        for input in &self.queued {
+            chain_input(&mut w, input);
+        }
+        w.0
+    }
+
+    fn seeds_leaf(&self) -> Vec<u8> {
+        let mut w = Writer::default();
+        w.count(self.seeds.len());
+        for (id, hash) in &self.seeds {
+            w.u64(id.term);
+            w.u64(id.view);
+            w.fixed(hash);
+        }
+        w.0
+    }
+
+    /// Every leaf of the state, for building the root from nothing.
+    pub fn leaves(&self) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let k = &self.kernel;
+        let mut out: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        out.extend(
+            k.accounts
+                .iter()
+                .map(|(id, a)| (key2(b"ka", &id.0), kcodec::account(a))),
+        );
+        out.extend(
+            k.stakes
+                .iter()
+                .map(|(id, s)| (key2(b"ks", &id.0), kcodec::stake(s))),
+        );
+        out.extend(
+            k.holds
+                .iter()
+                .map(|((l, id), h)| (hold_key(l, id), kcodec::hold(h))),
+        );
+        out.extend(
+            k.tables
+                .iter()
+                .map(|(id, t)| (key2(b"kt", &id.0.to_be_bytes()), kcodec::table(t))),
+        );
+        out.extend(
+            k.sessions
+                .iter()
+                .map(|(id, s)| (key2(b"ke", &id.0), kcodec::session(s))),
+        );
+        out.extend(
+            k.waiting
+                .iter()
+                .map(|(id, x)| (key2(b"kw", &id.0), kcodec::waiting(x))),
+        );
+        let r = &k.revenue;
+        for (kind, map) in [
+            &r.play_today,
+            &r.play_closed,
+            &r.invite_today,
+            &r.invite_closed,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            out.extend(
+                map.iter()
+                    .map(|(id, v)| (revenue_key(kind as u8, id), v.to_be_bytes().to_vec())),
+            );
+        }
+        out.push((b"kg".to_vec(), kcodec::globals(k)));
+        for key in self.tables.leaf_keys() {
+            if let Some(value) = self.tables.leaf(&key) {
+                out.push((key2(b"T", &key), value));
+            }
+        }
+        out.push((b"R".to_vec(), self.registry.encode()));
+        if let Some(c) = &self.ceremony {
+            out.push((b"C".to_vec(), c.encode()));
+        }
+        out.push((b"S".to_vec(), self.seeds_leaf()));
+        out.push((b"H".to_vec(), self.head_leaf()));
+        out.extend(
+            self.outputs
+                .iter()
+                .map(|(term, o)| (key2(b"O", &term.to_be_bytes()), o.clone())),
+        );
+        out
+    }
+
+    /// The root built from every leaf, sharing nothing with the tree kept block by block.
+    pub fn rebuilt_root(&self) -> Hash {
+        let mut tree = Tree::new();
+        for (key, value) in self.leaves() {
+            tree.set(&key, Some(&value));
+        }
+        tree.root()
+    }
+
+    /// How many leaves the state has.
+    pub fn leaf_count(&self) -> u64 {
+        self.tree.len()
+    }
+
+    /// The bytes of one leaf, or none if the state has no such leaf.
+    pub fn leaf(&self, key: &[u8]) -> Option<Vec<u8>> {
+        let k = &self.kernel;
+        let account = |rest: &[u8]| -> Option<AccountId> { Some(AccountId(rest.try_into().ok()?)) };
+        match key {
+            [b'k', b'a', rest @ ..] => k.accounts.get(&account(rest)?).map(kcodec::account),
+            [b'k', b's', rest @ ..] => k.stakes.get(&account(rest)?).map(kcodec::stake),
+            [b'k', b'h', tier, rest @ ..] if rest.len() == 40 => {
+                let lobby = Lobby {
+                    tier: *tier,
+                    room: u64::from_be_bytes(rest[..8].try_into().ok()?),
+                };
+                k.holds
+                    .get(&(lobby, account(&rest[8..])?))
+                    .map(kcodec::hold)
+            }
+            [b'k', b't', rest @ ..] => k
+                .tables
+                .get(&TableId(u64::from_be_bytes(rest.try_into().ok()?)))
+                .map(kcodec::table),
+            [b'k', b'e', rest @ ..] => k.sessions.get(&account(rest)?).map(kcodec::session),
+            [b'k', b'w', rest @ ..] => k.waiting.get(&account(rest)?).map(kcodec::waiting),
+            [b'k', b'r', kind, rest @ ..] => {
+                let r = &k.revenue;
+                let map = match kind {
+                    0 => &r.play_today,
+                    1 => &r.play_closed,
+                    2 => &r.invite_today,
+                    3 => &r.invite_closed,
+                    _ => return None,
+                };
+                map.get(&account(rest)?).map(|v| v.to_be_bytes().to_vec())
+            }
+            [b'k', b'g'] => Some(kcodec::globals(k)),
+            [b'T', rest @ ..] => self.tables.leaf(rest),
+            [b'R'] => Some(self.registry.encode()),
+            [b'C'] => self.ceremony.as_ref().map(Ceremony::encode),
+            [b'S'] => Some(self.seeds_leaf()),
+            [b'H'] => Some(self.head_leaf()),
+            [b'O', rest @ ..] => self
+                .outputs
+                .get(&u64::from_be_bytes(rest.try_into().ok()?))
+                .cloned(),
+            _ => None,
+        }
+    }
+
+    /// A leaf with the proof that it is, or is not, under the state root.
+    pub fn prove(&self, key: &[u8]) -> (Option<Vec<u8>>, Proof) {
+        (self.leaf(key), self.tree.prove(key))
+    }
+
+    /// Bring the tree up to date with what changed since `before`, hashing only changed leaves.
+    ///
+    /// Finding them is a walk of the kernel's ordered maps beside the previous state's, comparing
+    /// values and hashing none: the kernel keeps no record of what a block touched. The hashing
+    /// is of the changed leaves, their buckets and sixteen nodes each.
+    fn update_root(&mut self, before: &Chain) {
+        let seeds_leaf = (self.seeds != before.seeds).then(|| self.seeds_leaf());
+        let head_leaf = self.head_leaf();
+        let tree = &mut self.tree;
+        let (old, new) = (&before.kernel, &self.kernel);
+        diff(&old.accounts, &new.accounts, |id, a| {
+            tree.set(&key2(b"ka", &id.0), a.map(kcodec::account).as_deref())
+        });
+        diff(&old.stakes, &new.stakes, |id, s| {
+            tree.set(&key2(b"ks", &id.0), s.map(kcodec::stake).as_deref())
+        });
+        diff(&old.holds, &new.holds, |(l, id), h| {
+            tree.set(&hold_key(l, id), h.map(kcodec::hold).as_deref())
+        });
+        diff(&old.tables, &new.tables, |id, t| {
+            tree.set(
+                &key2(b"kt", &id.0.to_be_bytes()),
+                t.map(kcodec::table).as_deref(),
+            )
+        });
+        diff(&old.sessions, &new.sessions, |id, s| {
+            tree.set(&key2(b"ke", &id.0), s.map(kcodec::session).as_deref())
+        });
+        diff(&old.waiting, &new.waiting, |id, x| {
+            tree.set(&key2(b"kw", &id.0), x.map(kcodec::waiting).as_deref())
+        });
+        let (ro, rn) = (&old.revenue, &new.revenue);
+        for (kind, (a, b)) in [
+            (&ro.play_today, &rn.play_today),
+            (&ro.play_closed, &rn.play_closed),
+            (&ro.invite_today, &rn.invite_today),
+            (&ro.invite_closed, &rn.invite_closed),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            diff(a, b, |id, v| {
+                tree.set(
+                    &revenue_key(kind as u8, id),
+                    v.map(|v| v.to_be_bytes()).as_ref().map(|v| v.as_slice()),
+                )
+            });
+        }
+        tree.set(b"kg", Some(&kcodec::globals(new)));
+        for key in self.tables.take_dirty() {
+            tree.set(&key2(b"T", &key), self.tables.leaf(&key).as_deref());
+        }
+        if self.registry != before.registry {
+            tree.set(b"R", Some(&self.registry.encode()));
+        }
+        if self.ceremony != before.ceremony {
+            tree.set(
+                b"C",
+                self.ceremony.as_ref().map(Ceremony::encode).as_deref(),
+            );
+        }
+        if let Some(leaf) = seeds_leaf {
+            tree.set(b"S", Some(&leaf));
+        }
+        tree.set(b"H", Some(&head_leaf));
+        diff(&before.outputs, &self.outputs, |term, o| {
+            tree.set(&key2(b"O", &term.to_be_bytes()), o.map(|o| o.as_slice()))
+        });
+        self.root = self.tree.root();
+    }
+
+    fn place_of(&self, operator: &Key) -> Option<u8> {
+        self.registry
+            .places
+            .iter()
+            .position(|p| p.as_ref() == Some(operator))
+            .map(|p| p as u8)
+    }
+
+    /// Take the registry's events: a place that changed hands is queued for the kernel.
+    fn absorb(&mut self, events: Vec<RegEvent>, notes: &mut Vec<Note>) {
+        for event in events {
+            if let RegEvent::PlaceSet { place, holder } = &event {
+                self.queued.push(ChainInput::SetPlace {
+                    index: *place,
+                    holder: place_holder(*holder),
+                });
+            }
+            notes.push(Note::Registry(event));
+        }
+    }
+
+    fn dealer_log(
+        &mut self,
+        signer: &Key,
+        round: u64,
+        log: &[u8],
+        rctx: RegCtx,
+        notes: &mut Vec<Note>,
+    ) -> Result<(), String> {
+        let Some(c) = self.ceremony.as_ref().filter(|c| c.round == round) else {
+            return Err("node/no-ceremony".into());
+        };
+        if !c.dealers.contains(signer) {
+            return Err("node/not-a-dealer".into());
+        }
+        let info = self.info_of(c).ok_or("node/no-ceremony")?;
+        let checked = dkg::decode_log(log).and_then(|signed| signed.check(&info));
+        let Some((dealer, _)) = checked else {
+            return Err("node/bad-dealer-log".into());
+        };
+        if crate::types::key_of(&dealer) != *signer {
+            return Err("node/bad-dealer-log".into());
+        }
+        match c.logs.get(signer) {
+            None => {
+                let c = self.ceremony.as_mut().expect("the ceremony is open");
+                c.logs.insert(*signer, log.to_vec());
+                Ok(())
+            }
+            Some(first) if first.as_slice() == log => Err("node/log-already-in".into()),
+            Some(_) => {
+                // Two different signed logs for one round: removal by rule (Validators 6.1).
+                if let Ok(events) = self
+                    .registry
+                    .apply(rctx, Input::Slash { operator: *signer })
+                {
+                    self.absorb(events, notes);
+                }
+                Err("node/log-already-in".into())
+            }
+        }
+    }
+
+    /// Open a ceremony the registry says is due, or conclude the open one.
+    fn ceremony_step(&mut self, rctx: RegCtx, notes: &mut Vec<Note>) {
+        let rules = self.config.node;
+        if let Some(c) = &self.ceremony {
+            if c.logs.len() < c.dealers.len() && rctx.height < c.deadline {
+                return;
+            }
+            let c = self.ceremony.take().expect("just seen");
+            let observed = self.info_of(&c).map(|info| dkg::conclude(&info, &c.logs));
+            let output = observed.as_ref().and_then(|o| o.output.clone());
+            let outcome = CeremonyOutcome {
+                round: c.round,
+                kind: c.kind,
+                ok: output.is_some(),
+                new_set: c.players.clone(),
+                new_key: output
+                    .as_ref()
+                    .map(|o| dkg::group_key(o.public()))
+                    .unwrap_or_default(),
+                takeover_height: rctx.height + rules.takeover_blocks,
+                reveals: observed.map(|o| o.reveals).unwrap_or_default(),
+            };
+            notes.push(Note::CeremonyClosed {
+                round: c.round,
+                ok: outcome.ok,
+                logs: c.logs.len(),
+            });
+            if let Ok(events) = self.registry.apply(rctx, Input::Ceremony(outcome)) {
+                let began = events.iter().find_map(|e| match e {
+                    RegEvent::TermBegan { number, .. } => Some(*number),
+                    _ => None,
+                });
+                if let (Some(number), Some(output)) = (began, output) {
+                    self.outputs.insert(number, output.encode().to_vec());
+                }
+                self.absorb(events, notes);
+            }
+            return;
+        }
+        // No ceremony opens while a term waits to begin or its handoff is not yet stored.
+        let latest = self.registry.term();
+        if latest.start_height > rctx.height || (latest.number > 0 && latest.handoff.is_none()) {
+            return;
+        }
+        let Some(plan) = self.registry.plan(rctx) else {
+            return;
+        };
+        let dealers = match plan.kind {
+            Kind::Rekey => plan.set.clone(),
+            Kind::Reshare => self.registry.seated(),
+            Kind::Rehearsal => return,
+        };
+        let deadline = rctx.height + rules.ceremony_blocks;
+        notes.push(Note::CeremonyOpened {
+            round: plan.round,
+            deadline,
+        });
+        self.ceremony = Some(Ceremony {
+            round: plan.round,
+            kind: plan.kind,
+            dealers,
+            players: plan.set,
+            opened: rctx.height,
+            deadline,
+            logs: BTreeMap::new(),
+        });
+    }
+
+    /// Run `block` on this state. The result is the state after it and what it did, or the
+    /// reason the block is not a valid child of this state. The block's state root is not
+    /// compared here: the caller compares it with [`Chain::root`] of the result, or sets it.
+    pub fn execute(&self, block: &Block, checks: &dyn Checks) -> Result<(Chain, Outcome), String> {
+        let head = self.head;
+        if block.height != head.height + 1 {
+            return Err(format!("height {} on {}", block.height, head.height));
+        }
+        let term = self.term_at(block.height);
+        if block.term != term {
+            return Err(format!("term {} where {term} is due", block.term));
+        }
+        let same_term = term == head.term;
+        let views_follow = if same_term {
+            block.view > head.view && block.parent_view == head.view
+        } else {
+            block.view >= 1 && block.parent_view == 0
+        };
+        if !views_follow {
+            return Err("the views do not follow".into());
+        }
+        if block.timestamp < head.time_ms {
+            return Err("time went back".into());
+        }
+        // The seeds: the count is checked against the gap of views before anything is built from
+        // it, because the proposer chooses the view; then each seed's view is checked in turn.
+        let first = if same_term { head.view + 1 } else { 1 };
+        let own = u64::from(head.view >= 1);
+        let carried = block.seeds.len() as u64;
+        if carried < own || block.view - first != carried - own {
+            return Err("the block does not carry the seeds it must".into());
+        }
+        let mut ids = block.seeds.iter().map(seed_id);
+        let parents = (own == 1).then_some(SeedId {
+            term: head.term,
+            view: head.view,
+        });
+        let in_order = parents.is_none_or(|id| ids.next() == Some(id))
+            && ids
+                .zip(first..)
+                .all(|(id, view)| id == SeedId { term, view });
+        if !in_order {
+            return Err("the block does not carry the seeds it must".into());
+        }
+        if !block.seeds.iter().all(|seed| checks.seed(seed)) {
+            return Err("a seed is not its view's".into());
+        }
+        let params = &self.kernel.params;
+        let lanes = |lane: Lane| block.txs.iter().filter(|tx| tx.call.lane() == lane).count();
+        if lanes(Lane::General) > params.general_lane as usize
+            || lanes(Lane::Play) > params.play_lane as usize
+            || lanes(Lane::Chain) > CHAIN_LANE
+            || block.encode().len() > MAX_BLOCK_BYTES
+        {
+            return Err("a lane of the block is over its space".into());
+        }
+        if !block.txs.iter().all(|tx| checks.tx(tx)) {
+            return Err("a transaction's signature is not its signer's".into());
+        }
+        // The leader is the one the library's round-robin gives the view: the participant at
+        // (epoch + view) mod n in ascending key order. Only that validator is credited the turn.
+        let set = &self.registry.term_at(block.height).set;
+        let turn = (term.wrapping_add(block.view) % set.len().max(1) as u64) as usize;
+        if set.get(turn) != Some(&block.leader) {
+            return Err("the leader is not the leader of the view".into());
+        }
+        let leader_place = self.place_of(&block.leader);
+
+        let mut next = self.clone();
+        let rules = next.config.node;
+        // This block is its term's last if the next term starts right after it.
+        let last_of_term = next.registry.term().start_height == block.height + 1;
+        let after = if last_of_term {
+            SeedId {
+                term: term + 1,
+                view: 1,
+            }
+        } else {
+            SeedId {
+                term,
+                view: block.view + 1,
+            }
+        };
+        for seed in &block.seeds {
+            next.seeds
+                .insert(seed_id(seed), keccak256(&seed.signature.encode()));
+        }
+        while next.seeds.len() > SEEDS_KEPT {
+            next.seeds.pop_first();
+        }
+        let day = params.day_of(params.epoch_at(block.timestamp));
+        let rctx = RegCtx {
+            height: block.height,
+            day,
+        };
+
+        let mut items: Vec<Item> = std::mem::take(&mut next.queued)
+            .into_iter()
+            .map(Item::Chain)
+            .collect();
+        let mut out: Vec<TableEvent> = Vec::new();
+        let mut notes: Vec<Note> = Vec::new();
+        // Where each transaction's verdict comes from: an item of the kernel's, or decided here.
+        let mut verdicts: Vec<Result<Option<usize>, String>> = Vec::with_capacity(block.txs.len());
+        let mut entered: Vec<(usize, Lobby, AccountId, Commit)> = Vec::new();
+        let mut plays: BTreeMap<Key, u32> = BTreeMap::new();
+        let delay = HashDelay {
+            steps: rules.delay_steps,
+        };
+        {
+            let ctx = Ctx {
+                height: block.height,
+                time_ms: block.timestamp,
+                next: after,
+                seeds: &next.seeds,
+            };
+            next.tables.begin(&next.kernel, &ctx, &mut items, &mut out);
+        }
+        for tx in &block.txs {
+            let signer = AccountId(tx.signer);
+            let verdict: Result<Option<usize>, String> = if !tx.call.counted() && tx.nonce != 0 {
+                Err("node/nonce-not-zero".into())
+            } else {
+                match &tx.call {
+                    Call::Kernel(TxBody::Enter { .. }) => Err("node/bare-enter".into()),
+                    Call::Kernel(body) => {
+                        items.push(Item::Tx(mine_kernel::Tx {
+                            signer,
+                            nonce: tx.nonce,
+                            body: body.clone(),
+                        }));
+                        Ok(Some(items.len() - 1))
+                    }
+                    Call::Enter {
+                        lobby,
+                        commit,
+                        pinned,
+                    } => {
+                        if *pinned != next.config.rules_hash {
+                            Err("node/pinned-other-rules".into())
+                        } else {
+                            let body = TxBody::Enter { lobby: *lobby };
+                            items.push(Item::Tx(mine_kernel::Tx {
+                                signer,
+                                nonce: tx.nonce,
+                                body,
+                            }));
+                            entered.push((items.len() - 1, *lobby, signer, *commit));
+                            Ok(Some(items.len() - 1))
+                        }
+                    }
+                    Call::Play(call) => {
+                        let used = plays.entry(tx.signer).or_default();
+                        *used += 1;
+                        if *used > rules.play_per_account_per_block {
+                            Err("node/play-quota".into())
+                        } else {
+                            next.tables
+                                .play(&signer, call, &next.kernel, &mut items, &mut out)
+                                .map(|()| None)
+                                .map_err(table_refusal)
+                        }
+                    }
+                    Call::Delay {
+                        table,
+                        round,
+                        value,
+                        proof,
+                    } => {
+                        let output = DelayOutput {
+                            value: *value,
+                            proof: proof.clone(),
+                        };
+                        next.tables
+                            .delay_result(
+                                *table,
+                                *round,
+                                &output,
+                                &delay,
+                                &next.kernel,
+                                &mut items,
+                                &mut out,
+                            )
+                            .map(|()| None)
+                            .map_err(table_refusal)
+                    }
+                    Call::Register(_)
+                    | Call::Update { .. }
+                    | Call::Probe { .. }
+                    | Call::Vote(_) => {
+                        let (signer, nonce) = (tx.signer, tx.nonce);
+                        let input = match tx.call.clone() {
+                            Call::Register(info) => Input::Register {
+                                signer,
+                                nonce,
+                                info,
+                            },
+                            Call::Update {
+                                host,
+                                country,
+                                gateway,
+                            } => Input::Update {
+                                signer,
+                                nonce,
+                                host,
+                                country,
+                                gateway,
+                            },
+                            Call::Probe {
+                                target,
+                                up_bps,
+                                rtt_ms,
+                            } => Input::Probe {
+                                signer,
+                                nonce,
+                                target,
+                                up_bps,
+                                rtt_ms,
+                            },
+                            Call::Vote(motion) => Input::Vote {
+                                signer,
+                                nonce,
+                                motion,
+                            },
+                            _ => unreachable!("matched above"),
+                        };
+                        match next.registry.apply(rctx, input) {
+                            Ok(events) => {
+                                next.absorb(events, &mut notes);
+                                Ok(None)
+                            }
+                            Err(r) => Err(format!("registry/{r:?}")),
+                        }
+                    }
+                    Call::DealerLog { round, log } => next
+                        .dealer_log(&tx.signer, *round, log, rctx, &mut notes)
+                        .map(|()| None),
+                    Call::Handoff(bytes) => match Handoff::decode(bytes) {
+                        None => Err("node/bad-handoff".into()),
+                        Some(handoff) => match next.registry.apply(rctx, Input::Handoff(handoff)) {
+                            Ok(events) => {
+                                next.absorb(events, &mut notes);
+                                Ok(None)
+                            }
+                            Err(r) => Err(format!("registry/{r:?}")),
+                        },
+                    },
+                }
+            };
+            verdicts.push(verdict);
+        }
+        {
+            let ctx = Ctx {
+                height: block.height,
+                time_ms: block.timestamp,
+                next: after,
+                seeds: &next.seeds,
+            };
+            next.tables.end(&ctx, &mut out);
+        }
+
+        // Money: the kernel's apply, and nothing else.
+        let inputs = BlockInputs {
+            height: block.height,
+            time_ms: block.timestamp,
+            beacon: None,
+            items,
+        };
+        let effects = apply_in_place(&mut next.kernel, &inputs);
+        let mut refused: BTreeMap<usize, String> = BTreeMap::new();
+        for effect in &effects {
+            match effect {
+                Effect::BlockRefused(why) => {
+                    return Err(format!("the kernel refused the block: {why:?}"))
+                }
+                Effect::Refused { item, why } => {
+                    refused.insert(*item as usize, format!("kernel/{why:?}"));
+                }
+                _ => {}
+            }
+        }
+        let refused_at: BTreeSet<usize> = refused.keys().copied().collect();
+        next.tables.after(&next.kernel, &refused_at);
+        for (index, lobby, who, commit) in entered {
+            if !refused.contains_key(&index) {
+                next.tables.entered(&next.kernel, lobby, who, commit);
+            }
+        }
+
+        // The registry: the day, the leader turns, the ceremony.
+        if next.kernel.day > next.registry.closed_day {
+            let newest = next.seeds.values().next_back().copied();
+            let beacon = if next.kernel.day.is_multiple_of(7) {
+                newest
+            } else {
+                None
+            };
+            let ctx = RegCtx {
+                height: block.height,
+                day: next.kernel.day,
+            };
+            if let Ok(events) = next.registry.apply(ctx, Input::CloseDay { beacon }) {
+                next.absorb(events, &mut notes);
+            }
+        }
+        let set = next.registry.term_at(block.height).set.clone();
+        for view in first..block.view {
+            // The library's round-robin: the leader of a view is the participant at
+            // (epoch + view) mod n, in ascending key order.
+            let missed = set[((term + view) % set.len() as u64) as usize];
+            if let Some(place) = next.place_of(&missed) {
+                let _ = next.registry.apply(
+                    rctx,
+                    Input::LeaderTurn {
+                        place,
+                        taken: false,
+                    },
+                );
+            }
+        }
+        if let Some(place) = leader_place {
+            let _ = next
+                .registry
+                .apply(rctx, Input::LeaderTurn { place, taken: true });
+        }
+        next.ceremony_step(rctx, &mut notes);
+        if last_of_term && next.registry.term().handoff.is_none() {
+            return Err("the block that ends a term must leave the handoff stored".into());
+        }
+
+        next.head = Head {
+            height: block.height,
+            term,
+            view: block.view,
+            time_ms: block.timestamp,
+        };
+        next.update_root(self);
+
+        let receipts = block
+            .txs
+            .iter()
+            .zip(verdicts)
+            .map(|(tx, verdict)| {
+                let why = match verdict {
+                    Ok(Some(index)) => refused.get(&index).cloned(),
+                    Ok(None) => None,
+                    Err(why) => Some(why),
+                };
+                Receipt {
+                    id: tx.id(),
+                    ok: why.is_none(),
+                    why: why.unwrap_or_default(),
+                }
+            })
+            .collect();
+        notes.extend(out.into_iter().map(Note::Table));
+        notes.extend(
+            effects
+                .into_iter()
+                .filter(|e| !matches!(e, Effect::Refused { .. }))
+                .map(Note::Kernel),
+        );
+        Ok((next, Outcome { receipts, notes }))
+    }
+}
+
+fn revenue_key(kind: u8, id: &AccountId) -> Vec<u8> {
+    let mut k = b"kr".to_vec();
+    k.push(kind);
+    k.extend_from_slice(&id.0);
+    k
+}

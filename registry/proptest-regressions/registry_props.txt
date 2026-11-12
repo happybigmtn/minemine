@@ -1,0 +1,9 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 7e643287549cb852abc0f726694f6c07b4a0666a9ee56f1d266ccc836503b5b7 # shrinks to script = [34, 0, 0, 0, 1, 144, 243, 111, 220, 5, 255, 72, 53, 123, 22, 48, 154, 164, 134, 5, 144, 62, 38, 43, 89, 146, 133, 59, 130, 65]
+cc f59b6e6c55da57bb35e27fc74057d891dcb2cb72566d97bd75da425a72c66626 # shrinks to script = [206, 128, 138, 198, 229, 91, 208, 7, 102, 70, 71, 168, 254, 42, 73, 98, 218, 143, 150, 28, 113, 109, 78, 121, 79, 206, 67, 246, 96, 153, 102, 118, 209, 19, 123, 182, 100, 239, 153, 206, 84, 147, 45, 87, 39, 230, 46, 108, 231, 170, 207, 232, 149, 113, 251, 208, 104, 125, 108, 60]
+cc ee32f9a7b6a4c388a1533ea8344d7252148b064391a300723fe0460b3c879070 # shrinks to script = [0, 0, 0, 0, 0, 0, 0, 9, 6, 42, 241, 253, 59, 127, 249, 22, 101, 109, 60, 165, 40, 255, 240, 38, 160, 232, 243, 83, 21, 138]

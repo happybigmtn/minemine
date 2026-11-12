@@ -1,306 +1,490 @@
-//! Transactions and blocks, with one byte encoding each. A block's digest is the hash of its bytes,
-//! so every decoder refuses bytes that do not encode back to themselves.
+//! Transactions and blocks, with one byte form each.
+//!
+//! A transaction is signed by an ed25519 key. An account's key signs kernel transactions, buy-ins
+//! and play; an operator's identity key signs what the registry and the key ceremony take. Both
+//! are 32 bytes and share one transaction format.
+use crate::{
+    codec::{Reader, Writer},
+    kcodec,
+};
 use bytes::Bytes;
 use commonware_codec::{DecodeExt, Encode};
-use commonware_consensus::{
-    simplex::scheme::bls12381_threshold::vrf,
-    types::{Epoch, Round, View},
-};
+use commonware_consensus::simplex::scheme::bls12381_threshold::vrf;
 use commonware_cryptography::{
     bls12381::primitives::variant::MinSig, ed25519, sha256, Hasher, Sha256, Signer as _,
     Verifier as _,
 };
+use mine_core::Hash;
+use mine_kernel::{Lobby, TxBody};
+use mine_registry::{Motion, OperatorInfo};
+use mine_table::{Commit, PlayCall, SeedId};
 
+/// A block's or a transaction's digest.
 pub type Digest = sha256::Digest;
+/// The consensus scheme: threshold BLS with a seed in every certificate.
 pub type Scheme = vrf::Scheme<ed25519::PublicKey, MinSig>;
+/// The chain's seed for one consensus view.
 pub type Seed = vrf::Seed<MinSig>;
-pub type Address = [u8; 32];
+/// An account's or an operator's key.
+pub type Key = [u8; 32];
 
-pub const NAMESPACE: &[u8] = b"MINE_CHAIN_LOCAL";
-/// The namespace consensus signs under. A timelock to a view is a timelock to that view's seed under it.
-pub const CONSENSUS_NAMESPACE: &[u8] = b"MINE_CHAIN_LOCAL_CONSENSUS";
-pub const TX_NAMESPACE: &[u8] = b"MINE_CHAIN_LOCAL_TX";
-pub const EPOCH: u64 = 0;
+/// The namespace consensus signs under.
+pub const CONSENSUS_NAMESPACE: &[u8] = b"DRAUPNIR_CONSENSUS";
+/// The namespace a transaction is signed under.
+pub const TX_NAMESPACE: &[u8] = b"DRAUPNIR_TX";
+/// The namespace of the peer-to-peer network.
+pub const P2P_NAMESPACE: &[u8] = b"DRAUPNIR_P2P";
+/// The most bytes a block may be.
+pub const MAX_BLOCK_BYTES: usize = 1024 * 1024;
+/// The most transactions of the chain's own lane (registry, ceremony, delay results) in a block.
+pub const CHAIN_LANE: usize = 64;
 
-/// One MINE in the chain's smallest unit, the same 18 decimals the EVM token has.
-pub const MINE: u128 = 1_000_000_000_000_000_000;
+/// The fewest bytes a transaction is: signer, nonce, a one-byte call and the signature.
+pub const MIN_TX_BYTES: usize = 32 + 8 + 1 + 64;
+/// The fewest bytes a seed takes in a block: its length and one byte.
+pub const MIN_SEED_BYTES: usize = 5;
 
-pub fn round(view: u64) -> Round {
-    Round::new(Epoch::new(EPOCH), View::new(view))
+/// Decode one of the library's types from a slice.
+pub fn dec<T: DecodeExt<()>>(data: &[u8]) -> Option<T> {
+    T::decode(Bytes::copy_from_slice(data)).ok()
 }
 
+/// A key's 32 bytes.
+pub fn key_of(public: &ed25519::PublicKey) -> Key {
+    public
+        .as_ref()
+        .try_into()
+        .expect("an ed25519 key is 32 bytes")
+}
+
+/// What a transaction asks for.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum TxBody {
-    Transfer { to: Address, amount: u128 },
-    /// `options` is the game's options as canonical JSON. `sealed` asks for timelocked actions.
-    OpenTable { game: String, buy_in: u128, seats: u8, sealed: bool, options: String },
-    Join { table: u64, name: String },
-    /// `action` is canonical JSON.
-    Act { table: u64, action: String },
-    /// An action encrypted to the phase's reveal view. `phase` is the phase index it is meant for.
-    Sealed { table: u64, phase: u32, ciphertext: Vec<u8> },
+pub enum Call {
+    /// A transaction of the money kernel, as it is.
+    Kernel(TxBody),
+    /// A buy-in: the kernel holds it, and the table layer keeps what the seat committed to
+    /// (GDD 10.5, step 1). `pinned` is the hash of the rules the seat read; a buy-in that pins
+    /// other rules than the chain's is refused (GDD 11A, "Players as the root of trust").
+    Enter {
+        /// The lobby.
+        lobby: Lobby,
+        /// The seat's two chains of hashes.
+        commit: Commit,
+        /// The hash of the rules the seat agreed to.
+        pinned: Hash,
+    },
+    /// An action or an opening at a table.
+    Play(PlayCall),
+    /// The answer of the delay for a round that waits for one. Anyone may send it.
+    Delay {
+        /// The table.
+        table: u64,
+        /// The round.
+        round: u32,
+        /// The delay's output.
+        value: Hash,
+        /// Its proof.
+        proof: Vec<u8>,
+    },
+    /// An operator joins the bench.
+    Register(OperatorInfo),
+    /// An operator changes what it declared.
+    Update {
+        /// The hosting network.
+        host: u32,
+        /// The country.
+        country: [u8; 2],
+        /// The gateway's address.
+        gateway: String,
+    },
+    /// A seated operator's measurement of another.
+    Probe {
+        /// The operator measured.
+        target: Key,
+        /// The share of the day it answered, in basis points.
+        up_bps: u16,
+        /// The round-trip time to it.
+        rtt_ms: u32,
+    },
+    /// A seated operator's vote.
+    Vote(Motion),
+    /// A dealer's signed log of a key ceremony (GDD 10.3: "Every key ceremony's record in
+    /// finalized blocks").
+    DealerLog {
+        /// The ceremony's round.
+        round: u64,
+        /// The library's signed dealer log, encoded.
+        log: Vec<u8>,
+    },
+    /// The handoff into the latest term, with its signatures gathered (GDD 10.4).
+    Handoff(Vec<u8>),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Tx {
-    pub signer: Address,
-    pub nonce: u64,
-    pub body: TxBody,
-    pub signature: Vec<u8>,
+/// The lane of block space a call belongs to (GDD 10.2; `docs/build/KERNEL.md`, section 6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lane {
+    /// Transfers, stakes, swaps and the like.
+    General,
+    /// Buy-ins, leavings and play.
+    Play,
+    /// The chain's own business: the registry, the ceremony, delay results.
+    Chain,
 }
 
-pub struct Writer(pub Vec<u8>);
+impl Call {
+    /// The lane the call takes space in.
+    pub fn lane(&self) -> Lane {
+        match self {
+            Call::Kernel(TxBody::Enter { .. } | TxBody::Leave { .. }) => Lane::Play,
+            Call::Kernel(_) => Lane::General,
+            Call::Enter { .. } | Call::Play(_) => Lane::Play,
+            _ => Lane::Chain,
+        }
+    }
 
-impl Writer {
-    pub fn u8(&mut self, v: u8) {
-        self.0.push(v);
+    /// Whether the transaction's nonce is an account's or an operator's, and so must be the
+    /// signer's next. The others are safe to see twice and carry nonce 0.
+    pub fn counted(&self) -> bool {
+        !matches!(
+            self,
+            Call::Play(_) | Call::Delay { .. } | Call::DealerLog { .. } | Call::Handoff(_)
+        )
     }
-    pub fn u32(&mut self, v: u32) {
-        self.0.extend_from_slice(&v.to_be_bytes());
-    }
-    pub fn u64(&mut self, v: u64) {
-        self.0.extend_from_slice(&v.to_be_bytes());
-    }
-    pub fn u128(&mut self, v: u128) {
-        self.0.extend_from_slice(&v.to_be_bytes());
-    }
-    pub fn fixed(&mut self, v: &[u8]) {
-        self.0.extend_from_slice(v);
-    }
-    pub fn bytes(&mut self, v: &[u8]) {
-        self.u32(v.len() as u32);
-        self.0.extend_from_slice(v);
-    }
-}
 
-pub struct Reader<'a> {
-    data: &'a [u8],
-    at: usize,
-}
-
-impl<'a> Reader<'a> {
-    pub fn new(data: &'a [u8]) -> Self {
-        Self { data, at: 0 }
-    }
-    pub fn fixed(&mut self, n: usize) -> Option<&'a [u8]> {
-        let end = self.at.checked_add(n)?;
-        let out = self.data.get(self.at..end)?;
-        self.at = end;
-        Some(out)
-    }
-    pub fn u8(&mut self) -> Option<u8> {
-        Some(self.fixed(1)?[0])
-    }
-    pub fn u32(&mut self) -> Option<u32> {
-        Some(u32::from_be_bytes(self.fixed(4)?.try_into().ok()?))
-    }
-    pub fn u64(&mut self) -> Option<u64> {
-        Some(u64::from_be_bytes(self.fixed(8)?.try_into().ok()?))
-    }
-    pub fn u128(&mut self) -> Option<u128> {
-        Some(u128::from_be_bytes(self.fixed(16)?.try_into().ok()?))
-    }
-    pub fn bytes(&mut self) -> Option<&'a [u8]> {
-        let n = self.u32()? as usize;
-        self.fixed(n)
-    }
-    pub fn string(&mut self) -> Option<String> {
-        String::from_utf8(self.bytes()?.to_vec()).ok()
-    }
-    pub fn address(&mut self) -> Option<Address> {
-        self.fixed(32)?.try_into().ok()
-    }
-    pub fn done(&self) -> bool {
-        self.at == self.data.len()
-    }
-}
-
-impl TxBody {
     fn write(&self, w: &mut Writer) {
         match self {
-            TxBody::Transfer { to, amount } => {
+            Call::Kernel(body) => {
                 w.u8(0);
-                w.fixed(to);
-                w.u128(*amount);
+                kcodec::tx_body(w, body);
             }
-            TxBody::OpenTable { game, buy_in, seats, sealed, options } => {
+            Call::Enter {
+                lobby,
+                commit,
+                pinned,
+            } => {
                 w.u8(1);
-                w.bytes(game.as_bytes());
-                w.u128(*buy_in);
-                w.u8(*seats);
-                w.u8(u8::from(*sealed));
-                w.bytes(options.as_bytes());
+                kcodec::lobby(w, lobby);
+                w.fixed(&commit.rounds);
+                w.fixed(&commit.cards);
+                w.fixed(pinned);
             }
-            TxBody::Join { table, name } => {
+            Call::Play(PlayCall::Act { table, seq, action }) => {
                 w.u8(2);
                 w.u64(*table);
-                w.bytes(name.as_bytes());
-            }
-            TxBody::Act { table, action } => {
-                w.u8(3);
-                w.u64(*table);
+                w.u64(*seq);
                 w.bytes(action.as_bytes());
             }
-            TxBody::Sealed { table, phase, ciphertext } => {
+            Call::Play(PlayCall::Open { table, round, link }) => {
+                w.u8(3);
+                w.u64(*table);
+                w.u32(*round);
+                w.fixed(link);
+            }
+            Call::Delay {
+                table,
+                round,
+                value,
+                proof,
+            } => {
                 w.u8(4);
                 w.u64(*table);
-                w.u32(*phase);
-                w.bytes(ciphertext);
+                w.u32(*round);
+                w.fixed(value);
+                w.bytes(proof);
+            }
+            Call::Register(info) => {
+                w.u8(5);
+                w.fixed(&info.account);
+                w.u32(info.host);
+                w.fixed(&info.country);
+                w.bytes(info.gateway.as_bytes());
+            }
+            Call::Update {
+                host,
+                country,
+                gateway,
+            } => {
+                w.u8(6);
+                w.u32(*host);
+                w.fixed(country);
+                w.bytes(gateway.as_bytes());
+            }
+            Call::Probe {
+                target,
+                up_bps,
+                rtt_ms,
+            } => {
+                w.u8(7);
+                w.fixed(target);
+                w.u16(*up_bps);
+                w.u32(*rtt_ms);
+            }
+            Call::Vote(motion) => {
+                w.u8(8);
+                w.bytes(&motion.encode());
+            }
+            Call::DealerLog { round, log } => {
+                w.u8(9);
+                w.u64(*round);
+                w.bytes(log);
+            }
+            Call::Handoff(bytes) => {
+                w.u8(10);
+                w.bytes(bytes);
             }
         }
     }
 
-    fn read(r: &mut Reader<'_>) -> Option<TxBody> {
+    fn read(r: &mut Reader<'_>) -> Option<Call> {
         Some(match r.u8()? {
-            0 => TxBody::Transfer { to: r.address()?, amount: r.u128()? },
-            1 => {
-                let game = r.string()?;
-                let buy_in = r.u128()?;
-                let seats = r.u8()?;
-                let sealed = match r.u8()? {
-                    0 => false,
-                    1 => true,
-                    _ => return None,
-                };
-                TxBody::OpenTable { game, buy_in, seats, sealed, options: r.string()? }
-            }
-            2 => TxBody::Join { table: r.u64()?, name: r.string()? },
-            3 => TxBody::Act { table: r.u64()?, action: r.string()? },
-            4 => TxBody::Sealed { table: r.u64()?, phase: r.u32()?, ciphertext: r.bytes()?.to_vec() },
+            0 => Call::Kernel(kcodec::read_tx_body(r)?),
+            1 => Call::Enter {
+                lobby: kcodec::read_lobby(r)?,
+                commit: Commit {
+                    rounds: r.arr()?,
+                    cards: r.arr()?,
+                },
+                pinned: r.arr()?,
+            },
+            2 => Call::Play(PlayCall::Act {
+                table: r.u64()?,
+                seq: r.u64()?,
+                action: r.string()?,
+            }),
+            3 => Call::Play(PlayCall::Open {
+                table: r.u64()?,
+                round: r.u32()?,
+                link: r.arr()?,
+            }),
+            4 => Call::Delay {
+                table: r.u64()?,
+                round: r.u32()?,
+                value: r.arr()?,
+                proof: r.bytes()?.to_vec(),
+            },
+            5 => Call::Register(OperatorInfo {
+                account: r.arr()?,
+                host: r.u32()?,
+                country: r.arr()?,
+                gateway: r.string()?,
+            }),
+            6 => Call::Update {
+                host: r.u32()?,
+                country: r.arr()?,
+                gateway: r.string()?,
+            },
+            7 => Call::Probe {
+                target: r.arr()?,
+                up_bps: r.u16()?,
+                rtt_ms: r.u32()?,
+            },
+            8 => Call::Vote(Motion::decode(r.bytes()?)?),
+            9 => Call::DealerLog {
+                round: r.u64()?,
+                log: r.bytes()?.to_vec(),
+            },
+            10 => Call::Handoff(r.bytes()?.to_vec()),
             _ => return None,
         })
     }
 }
 
+/// A signed transaction.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Tx {
+    /// The key that signed it.
+    pub signer: Key,
+    /// The signer's nonce, for a counted call; 0 otherwise.
+    pub nonce: u64,
+    /// What it asks for.
+    pub call: Call,
+    /// The ed25519 signature, 64 bytes.
+    pub signature: Vec<u8>,
+}
+
 impl Tx {
-    fn signed_bytes(signer: &Address, nonce: u64, body: &TxBody) -> Vec<u8> {
-        let mut w = Writer(Vec::new());
+    /// The bytes a signature is over: the chain, the signer, the nonce and the call. Naming the
+    /// chain means a transaction cannot be replayed on another one.
+    pub fn signed_bytes(chain_id: &Hash, signer: &Key, nonce: u64, call: &Call) -> Vec<u8> {
+        let mut w = Writer::default();
+        w.fixed(chain_id);
         w.fixed(signer);
         w.u64(nonce);
-        body.write(&mut w);
+        call.write(&mut w);
         w.0
     }
 
-    pub fn sign(key: &ed25519::PrivateKey, nonce: u64, body: TxBody) -> Tx {
-        let signer: Address = key.public_key().as_ref().try_into().expect("an ed25519 key is 32 bytes");
-        let signature = key.sign(TX_NAMESPACE, &Self::signed_bytes(&signer, nonce, &body));
-        Tx { signer, nonce, body, signature: signature.encode().to_vec() }
+    /// Sign a call.
+    pub fn sign(chain_id: &Hash, key: &ed25519::PrivateKey, nonce: u64, call: Call) -> Tx {
+        let signer = key_of(&key.public_key());
+        let signature = key.sign(
+            TX_NAMESPACE,
+            &Self::signed_bytes(chain_id, &signer, nonce, &call),
+        );
+        Tx {
+            signer,
+            nonce,
+            call,
+            signature: signature.encode().to_vec(),
+        }
     }
 
-    pub fn verify(&self) -> bool {
-        let Some(key) = dec::<ed25519::PublicKey>(&self.signer) else { return false };
-        let Some(signature) = dec::<ed25519::Signature>(&self.signature) else { return false };
-        key.verify(TX_NAMESPACE, &Self::signed_bytes(&self.signer, self.nonce, &self.body), &signature)
+    /// Whether the signature is the signer's, on this chain.
+    pub fn verify(&self, chain_id: &Hash) -> bool {
+        let Some(key) = dec::<ed25519::PublicKey>(&self.signer) else {
+            return false;
+        };
+        let Some(signature) = dec::<ed25519::Signature>(&self.signature) else {
+            return false;
+        };
+        key.verify(
+            TX_NAMESPACE,
+            &Self::signed_bytes(chain_id, &self.signer, self.nonce, &self.call),
+            &signature,
+        )
     }
 
+    /// Append the transaction's bytes.
     pub fn write(&self, w: &mut Writer) {
         w.fixed(&self.signer);
         w.u64(self.nonce);
-        self.body.write(w);
+        self.call.write(w);
         w.fixed(&self.signature);
     }
 
+    /// Read one transaction.
     pub fn read(r: &mut Reader<'_>) -> Option<Tx> {
-        let signer = r.address()?;
+        let signer = r.arr()?;
         let nonce = r.u64()?;
-        let body = TxBody::read(r)?;
+        let call = Call::read(r)?;
         let signature = r.fixed(64)?.to_vec();
-        Some(Tx { signer, nonce, body, signature })
+        Some(Tx {
+            signer,
+            nonce,
+            call,
+            signature,
+        })
     }
 
+    /// The transaction's bytes.
     pub fn encode(&self) -> Vec<u8> {
-        let mut w = Writer(Vec::new());
+        let mut w = Writer::default();
         self.write(&mut w);
         w.0
     }
 
+    /// A transaction from its bytes; none for bytes that do not encode back to themselves.
     pub fn decode(data: &[u8]) -> Option<Tx> {
         let mut r = Reader::new(data);
         let tx = Tx::read(&mut r)?;
         (r.done() && tx.encode() == data).then_some(tx)
     }
 
+    /// The transaction's id: the hash of its bytes.
     pub fn id(&self) -> Digest {
         Sha256::hash(&[&self.encode()])
     }
 }
 
+/// The view a seed belongs to, as the table layer names it.
+pub fn seed_id(seed: &Seed) -> SeedId {
+    SeedId {
+        term: seed.round.epoch().get(),
+        view: seed.round.view().get(),
+    }
+}
+
+/// A block.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Block {
+    /// The digest of the block before it.
     pub parent: Digest,
+    /// Its height: the parent's plus one.
     pub height: u64,
+    /// The term it was made in.
+    pub term: u64,
+    /// The consensus view it was proposed in.
     pub view: u64,
+    /// The parent's view if the parent is of the same term; 0 for a term's first block.
     pub parent_view: u64,
-    /// The proposer's clock in ms since the Unix epoch. The table clock is derived from it.
+    /// The proposer's clock in milliseconds since the Unix epoch.
     pub timestamp: u64,
+    /// The proposer.
+    pub leader: Key,
     /// The seed of every view from the parent's up to the one before this block's, in order.
     pub seeds: Vec<Seed>,
     /// The state root after this block.
-    pub state_root: [u8; 32],
+    pub state_root: Hash,
+    /// The transactions, in the order they are applied.
     pub txs: Vec<Tx>,
 }
 
 impl Block {
+    /// The block's bytes.
     pub fn encode(&self) -> Vec<u8> {
-        let mut w = Writer(Vec::new());
+        let mut w = Writer::default();
         w.fixed(self.parent.as_ref());
         w.u64(self.height);
+        w.u64(self.term);
         w.u64(self.view);
         w.u64(self.parent_view);
         w.u64(self.timestamp);
-        w.u32(self.seeds.len() as u32);
+        w.fixed(&self.leader);
+        w.count(self.seeds.len());
         for seed in &self.seeds {
             w.bytes(&seed.encode());
         }
         w.fixed(&self.state_root);
-        w.u32(self.txs.len() as u32);
+        w.count(self.txs.len());
         for tx in &self.txs {
             tx.write(&mut w);
         }
         w.0
     }
 
+    /// A block from its bytes; none for bytes that do not encode back to themselves.
     pub fn decode(data: &[u8]) -> Option<Block> {
+        if data.len() > MAX_BLOCK_BYTES {
+            return None;
+        }
         let mut r = Reader::new(data);
         let parent = dec::<Digest>(r.fixed(32)?)?;
         let height = r.u64()?;
+        let term = r.u64()?;
         let view = r.u64()?;
         let parent_view = r.u64()?;
         let timestamp = r.u64()?;
-        let n = r.u32()? as usize;
+        let leader = r.arr()?;
+        // Nothing is allocated from a count: each is checked against the bytes that are left,
+        // at the least size of what it counts, and the vectors grow as elements decode.
+        let n = r.count_of(MIN_SEED_BYTES)?;
         let mut seeds = Vec::new();
         for _ in 0..n {
             seeds.push(dec::<Seed>(r.bytes()?)?);
         }
-        let state_root = r.fixed(32)?.try_into().ok()?;
-        let n = r.u32()? as usize;
+        let state_root = r.arr()?;
+        let n = r.count_of(MIN_TX_BYTES)?;
         let mut txs = Vec::new();
         for _ in 0..n {
             txs.push(Tx::read(&mut r)?);
         }
-        let block = Block { parent, height, view, parent_view, timestamp, seeds, state_root, txs };
+        let block = Block {
+            parent,
+            height,
+            term,
+            view,
+            parent_view,
+            timestamp,
+            leader,
+            seeds,
+            state_root,
+            txs,
+        };
         (r.done() && block.encode() == data).then_some(block)
     }
 
+    /// The block's digest: the hash of its bytes.
     pub fn digest(&self) -> Digest {
         Sha256::hash(&[&self.encode()])
     }
-}
-
-pub fn genesis_digest() -> Digest {
-    Sha256::hash(&[b"mine chain local genesis"])
-}
-
-pub fn hex(bytes: &[u8]) -> String {
-    mine_core::hash::hex(bytes)
-}
-
-/// A count as JSON. Every number the chain serves is whole.
-pub fn num<T: TryInto<i64>>(v: T) -> mine_core::Json {
-    mine_core::Json::Int(v.try_into().ok().expect("the number fits a JSON integer"))
-}
-
-/// Decode one of Commonware's types from a slice.
-pub fn dec<T: DecodeExt<()>>(data: &[u8]) -> Option<T> {
-    T::decode(Bytes::copy_from_slice(data)).ok()
 }

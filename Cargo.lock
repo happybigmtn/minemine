@@ -1866,29 +1866,63 @@ dependencies = [
 ]
 
 [[package]]
+name = "mine-gateway"
+version = "0.1.0"
+dependencies = [
+ "commonware-codec",
+ "commonware-consensus",
+ "commonware-cryptography",
+ "commonware-parallel",
+ "commonware-utils",
+ "mine-bots",
+ "mine-core",
+ "mine-kernel",
+ "mine-node",
+ "mine-registry",
+ "mine-roulette",
+ "mine-table",
+ "rand 0.10.3",
+]
+
+[[package]]
+name = "mine-kernel"
+version = "0.1.0"
+
+[[package]]
 name = "mine-node"
 version = "0.1.0"
 dependencies = [
  "bytes",
- "clap",
  "commonware-actor",
  "commonware-codec",
  "commonware-consensus",
  "commonware-cryptography",
- "commonware-formatting",
  "commonware-macros",
  "commonware-p2p",
  "commonware-parallel",
  "commonware-runtime",
  "commonware-stream",
  "commonware-utils",
- "mine-bots",
  "mine-core",
- "mine-roulette",
+ "mine-kernel",
+ "mine-registry",
+ "mine-table",
+ "proptest",
  "rand 0.10.3",
  "rand_core 0.10.1",
  "tracing",
- "tracing-subscriber",
+]
+
+[[package]]
+name = "mine-registry"
+version = "0.1.0"
+dependencies = [
+ "commonware-codec",
+ "commonware-cryptography",
+ "commonware-parallel",
+ "commonware-utils",
+ "proptest",
+ "rand 0.10.3",
 ]
 
 [[package]]
@@ -1896,6 +1930,33 @@ name = "mine-roulette"
 version = "0.1.0"
 dependencies = [
  "mine-core",
+]
+
+[[package]]
+name = "mine-table"
+version = "0.1.0"
+dependencies = [
+ "mine-core",
+ "mine-kernel",
+ "mine-roulette",
+ "mine-table",
+ "proptest",
+ "sha3 0.10.9",
+]
+
+[[package]]
+name = "mine-validator"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "commonware-cryptography",
+ "mine-core",
+ "mine-gateway",
+ "mine-kernel",
+ "mine-node",
+ "mine-registry",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

@@ -1,0 +1,22 @@
+[package]
+name = "mine-validator"
+description = "The validator binary: consensus, execution and a gateway in one process; and the bots and the load that measure a local network."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+mine-core.workspace = true
+mine-kernel.workspace = true
+mine-node.workspace = true
+mine-gateway.workspace = true
+mine-registry.workspace = true
+commonware-cryptography.workspace = true
+clap = { version = "4.6", features = ["derive"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["fmt"] }
+
+[[bin]]
+name = "mine-validator"
+path = "src/main.rs"
