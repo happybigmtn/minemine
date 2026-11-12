@@ -23,6 +23,7 @@
 //!
 //! Nothing here reads a clock or draws a random number. The key's 32 bytes come from the device.
 use commonware_cryptography::{ed25519, Signer as _};
+use mine_core::Action;
 use mine_core::{default_payout, hex, keccak256, parse_hex, payouts, rank, Hash, Json};
 use mine_gateway::{
     agent::{proven_leaf, receipt},
@@ -34,13 +35,69 @@ use mine_node::{
     kcodec,
     types::{dec, key_of, Block, Call, Key, Tx},
 };
-use mine_table::{chain_root, entropy::MAX_LINKS, link_at, Commit, PlayCall};
+use mine_table::{
+    chain_root, entropy::MAX_LINKS, link_at, seal_and_reveal, Commit, PlayCall, MAX_SEALED,
+};
 use std::collections::BTreeMap;
 
 /// The namespace a seat's secret is derived under: the key signs the heat's number, and the
 /// signature with the address is hashed. The agent in `mine-gateway` derives its secret the same
 /// way, so a key and a heat's number give one secret on every device.
 pub const SECRET_NAMESPACE: &[u8] = b"DRAUPNIR_SEAT_SECRET";
+
+/// The namespace a seal's salt is derived under: the key signs the table's number and the
+/// engine's phase index, and the signature with the address is hashed. So the salt of a phase is
+/// the same after a reload, and nobody without the key can make it or test a guess against a seal.
+pub const SEAL_NAMESPACE: &[u8] = b"DRAUPNIR_SEAL_SALT";
+
+/// What this account has sealed in one sealed phase, until the phase is revealed or lost.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Sealing {
+    /// The table.
+    pub table: u64,
+    /// The engine's phase index the seal is for.
+    pub phase: u64,
+    /// Every action sealed so far in the phase, in order: the last seal covers them all.
+    pub actions: Vec<Action>,
+    /// The height of each reveal sent, at most two.
+    reveals: Vec<u64>,
+    /// Whether a proven leaf has shown this seat's seal taken.
+    held: bool,
+    /// Whether the phase was seen revealed (true) or withheld (false), once known.
+    outcome: Option<bool>,
+}
+
+impl Sealing {
+    /// What a device keeps to reveal after a reload: the table, the phase and the actions. The
+    /// salt is made again from the key.
+    pub fn to_json(&self) -> Json {
+        Json::obj([
+            ("table", Json::from(self.table.to_string())),
+            ("phase", Json::Int(self.phase as i64)),
+            (
+                "actions",
+                Json::Arr(self.actions.iter().map(Action::to_json).collect()),
+            ),
+        ])
+    }
+
+    /// `to_json` read back.
+    pub fn from_json(j: &Json) -> Option<Sealing> {
+        Some(Sealing {
+            table: text(j, "table").parse().ok()?,
+            phase: u64::try_from(j.get("phase")?.as_int()?).ok()?,
+            actions: j
+                .get("actions")?
+                .as_arr()?
+                .iter()
+                .map(|a| Action::from_json(a).ok())
+                .collect::<Option<Vec<_>>>()?,
+            reveals: Vec::new(),
+            held: false,
+            outcome: None,
+        })
+    }
+}
 
 /// The most blocks kept while they wait for a descendant's certificate.
 const MAX_HELD: usize = 256;
@@ -161,6 +218,8 @@ pub struct Signed {
     pub kind: &'static str,
     /// An action's sequence number, or an opening's round.
     pub number: u64,
+    /// For an action sent as a seal: the engine's phase index it is sealed in.
+    pub sealed: Option<u64>,
 }
 
 impl Signed {
@@ -171,6 +230,10 @@ impl Signed {
             ("id", Json::from(self.id.as_str())),
             ("kind", Json::from(self.kind)),
             ("number", Json::Int(self.number as i64)),
+            (
+                "sealed",
+                self.sealed.map_or(Json::Null, |p| Json::Int(p as i64)),
+            ),
         ])
     }
 }
@@ -292,8 +355,12 @@ pub struct Checked {
     pub released: bool,
     /// The heat's end, when the table is proven gone.
     pub settled: Option<Json>,
-    /// Transactions the session wants sent now: the opening of the round the leaf proves open.
+    /// Transactions the session wants sent now: the opening of the round the leaf proves open,
+    /// and the reveal of what this seat sealed when the leaf proves the reveal window open.
     pub submit: Vec<Signed>,
+    /// What became of this seat's seal, once the leaf proves it: `(phase, true)` revealed in
+    /// time, `(phase, false)` withheld (the window closed with no reveal from this seat).
+    pub sealed: Option<(u64, bool)>,
     /// What in the message did not hold: a proof that failed, receipts that do not match the
     /// block. Empty when all of it did.
     pub faults: Vec<String>,
@@ -358,6 +425,15 @@ impl Checked {
                 Json::Arr(self.submit.iter().map(Signed::to_json).collect()),
             ),
             (
+                "sealed",
+                self.sealed.map_or(Json::Null, |(phase, revealed)| {
+                    Json::obj([
+                        ("phase", Json::Int(phase as i64)),
+                        ("revealed", Json::Bool(revealed)),
+                    ])
+                }),
+            ),
+            (
                 "faults",
                 Json::Arr(self.faults.iter().map(|f| Json::from(f.as_str())).collect()),
             ),
@@ -387,6 +463,8 @@ pub struct Session {
     account: Option<(u64, AccountHead)>,
     held: BTreeMap<String, (Block, Json)>,
     seq: u64,
+    /// What this seat has sealed in the sealed phase in play.
+    sealing: Option<Sealing>,
     /// Proofs of a leaf that held.
     pub proofs: u64,
     /// Proofs that did not hold, and blocks or certificates that did not verify.
@@ -418,6 +496,13 @@ fn leaf_seats(leaf: &Json) -> Vec<Key> {
         .iter()
         .filter_map(|k| k.as_str().and_then(parse_hex)?.try_into().ok())
         .collect()
+}
+
+/// Whether an action's canonical JSON is a reveal of a seal.
+fn is_reveal(action: &str) -> bool {
+    Json::parse(action)
+        .ok()
+        .is_some_and(|j| j.get("type").and_then(Json::as_str) == Some("reveal"))
 }
 
 fn leaf_root(leaf: &Json) -> Option<Hash> {
@@ -484,6 +569,7 @@ impl Session {
             account: None,
             held: BTreeMap::new(),
             seq: 0,
+            sealing: None,
             proofs: 0,
             bad: 0,
         })
@@ -563,6 +649,49 @@ impl Session {
             id: hex(tx.id().as_ref()),
             kind,
             number,
+            sealed: None,
+        }
+    }
+
+    /// The salt of this account's seals at `table` in phase `phase`.
+    fn salt(&self, table: u64, phase: u64) -> Hash {
+        let mut message = table.to_be_bytes().to_vec();
+        message.extend_from_slice(&phase.to_be_bytes());
+        let mut input = self.key.sign(SEAL_NAMESPACE, &message).as_ref().to_vec();
+        input.extend_from_slice(&self.address);
+        keccak256(&input)
+    }
+
+    /// The engine's phase index, if the followed table's last proven leaf shows this seat
+    /// seated and a sealed act phase taking seals.
+    fn sealed_phase(&self) -> Option<u64> {
+        let table = self.table.as_ref()?;
+        table.seat?;
+        let (_, leaf) = table.leaf.as_ref()?;
+        let summary = leaf.get("summary")?;
+        if text(summary.get("stage")?, "t") != "play"
+            || summary.get("acting")?.as_bool() != Some(true)
+        {
+            return None;
+        }
+        let heat = leaf.get("heat")?;
+        let game = mine_table::games::game(GameId(u32::try_from(int(summary, "game")).ok()?))?;
+        if !(game.sealed_now)(heat) {
+            return None;
+        }
+        u64::try_from(heat.get("phaseIndex")?.as_int()?).ok()
+    }
+
+    /// What this account has sealed and not yet seen revealed, for the device to keep.
+    pub fn sealing(&self) -> Option<&Sealing> {
+        self.sealing.as_ref().filter(|s| s.outcome.is_none())
+    }
+
+    /// Take up what this account sealed before a reload (`Sealing::to_json`), so that it is
+    /// revealed when the window opens. Ignored for another table than the one followed.
+    pub fn restore_sealing(&mut self, sealing: Sealing) {
+        if self.table.as_ref().is_some_and(|t| t.id == sealing.table) {
+            self.sealing = Some(sealing);
         }
     }
 
@@ -581,6 +710,12 @@ impl Session {
     /// made from the key and that nonce, so the device can make it again after a reload. The
     /// buy-in pins the hash of the rules the anchor names.
     pub fn enter(&mut self, tier: u8, nonce: u64) -> Signed {
+        self.enter_game(tier, nonce, None)
+    }
+
+    /// A buy-in, as `enter`, that asks for one game: the lobby is the (tier, game) pair, and the
+    /// account is seated only at a table of that game.
+    pub fn enter_game(&mut self, tier: u8, nonce: u64, game: Option<GameId>) -> Signed {
         let secret = self.secret(nonce);
         let lobby = Lobby { tier, room: 0 };
         self.entering = Some(Entering {
@@ -598,7 +733,7 @@ impl Session {
             lobby,
             commit,
             pinned: self.light.rules_hash(),
-            game: None,
+            game,
         };
         self.sign(nonce, call, "enter", nonce)
     }
@@ -664,9 +799,41 @@ impl Session {
             .ok()
             .and_then(|j| mine_core::Action::from_json(&j).ok())
             .ok_or(Error::BadAction)?;
+        let (id, seat) = (table.id, table.seat.ok_or(Error::NotSeated)?);
+        // In a sealed phase the action does not go out: a seal of every action of the phase so
+        // far does, and replaces the last one. The actions are revealed when the window opens.
+        if let Some(phase) = self.sealed_phase() {
+            let mut actions = match &self.sealing {
+                Some(s) if s.table == id && s.phase == phase => s.actions.clone(),
+                _ => Vec::new(),
+            };
+            if actions.len() >= MAX_SEALED {
+                return Err(Error::BadAction);
+            }
+            actions.push(parsed);
+            let salt = self.salt(id, phase);
+            let (seal, _) = seal_and_reveal(id, phase as usize, seat, &salt, &actions);
+            self.sealing = Some(Sealing {
+                table: id,
+                phase,
+                actions,
+                reveals: Vec::new(),
+                held: false,
+                outcome: None,
+            });
+            self.seq += 1;
+            let call = Call::Play(PlayCall::Act {
+                table: id,
+                seq: self.seq,
+                action: seal.to_json().canonical(),
+            });
+            let mut signed = self.sign(0, call, "act", self.seq);
+            signed.sealed = Some(phase);
+            return Ok(signed);
+        }
         self.seq += 1;
         let call = Call::Play(PlayCall::Act {
-            table: table.id,
+            table: id,
             seq: self.seq,
             action: parsed.to_json().canonical(),
         });
@@ -936,8 +1103,9 @@ impl Session {
                         ("open", said.as_ref().map(|s| s.0), false)
                     }
                 }
-                Call::Play(PlayCall::Act { .. }) => {
-                    ("act", said.as_ref().map(|s| s.0), acts_proven)
+                Call::Play(PlayCall::Act { action, .. }) => {
+                    let kind = if is_reveal(action) { "reveal" } else { "act" };
+                    (kind, said.as_ref().map(|s| s.0), acts_proven)
                 }
                 _ => ("transfer", said.as_ref().map(|s| s.0), false),
             };
@@ -1047,15 +1215,19 @@ impl Session {
             }
         }
         let seat = table.seat;
+        let id = table.id;
         if let Some((table, round, link)) = open {
             let call = Call::Play(PlayCall::Open { table, round, link });
             out.submit
                 .push(self.sign(0, call, "open", u64::from(round)));
         }
+        if let Some(seat) = seat {
+            self.reveal(id, seat, leaf, out);
+        }
         if let Some(view) = message.get("table").and_then(|t| t.get("view")) {
             if !view.is_null() {
                 match check_view(leaf, view, seat) {
-                    Ok(()) => out.view = Some(view.clone()),
+                    Ok(()) => out.view = Some(self.sealed_view(leaf, view, seat)),
                     Err(why) => {
                         out.faults.push(format!("the view was not shown: {why}"));
                         out.view_refused = Some(why);
@@ -1063,6 +1235,121 @@ impl Session {
                 }
             }
         }
+    }
+
+    /// The seal this seat holds, against the proven leaf: reveal it when the leaf proves the
+    /// reveal window open (once, and once more two blocks later if the leaf still shows it
+    /// unrevealed), and say what became of it once the leaf proves that.
+    fn reveal(&mut self, id: u64, seat: usize, leaf: &Json, out: &mut Checked) {
+        let Some(sealing) = self
+            .sealing
+            .as_ref()
+            .filter(|s| s.table == id && s.outcome.is_none())
+        else {
+            return;
+        };
+        let summary = leaf.get("summary").unwrap_or(&Json::Null);
+        let stage = text(summary.get("stage").unwrap_or(&Json::Null), "t");
+        let phase = leaf
+            .get("heat")
+            .and_then(|h| h.get("phaseIndex"))
+            .and_then(Json::as_int)
+            .and_then(|p| u64::try_from(p).ok());
+        let mine = leaf
+            .get("seals")
+            .and_then(Json::as_arr)
+            .and_then(|seals| seals.iter().find(|s| int(s, "seat") as usize == seat));
+        let revealed = mine.is_some_and(|s| s.get("actions").is_some_and(|a| !a.is_null()));
+        let phase_now = phase == Some(sealing.phase);
+        let held = sealing.held || (phase_now && mine.is_some());
+        if phase_now && revealed {
+            out.sealed = Some((sealing.phase, true));
+        } else if phase_now && stage == "reveal" && mine.is_some() {
+            let due = match sealing.reveals.as_slice() {
+                [] => true,
+                [first] => out.height >= first + 2,
+                _ => false,
+            };
+            if due {
+                let salt = self.salt(id, sealing.phase);
+                let (_, reveal) =
+                    seal_and_reveal(id, sealing.phase as usize, seat, &salt, &sealing.actions);
+                self.seq += 1;
+                let call = Call::Play(PlayCall::Act {
+                    table: id,
+                    seq: self.seq,
+                    action: reveal.to_json().canonical(),
+                });
+                let signed = self.sign(0, call, "reveal", self.seq);
+                out.submit.push(signed);
+                if let Some(s) = self.sealing.as_mut() {
+                    s.reveals.push(out.height);
+                }
+            }
+        } else if phase.is_some_and(|p| p > sealing.phase)
+            || (phase_now && stage != "play" && stage != "reveal")
+        {
+            // The engine has gone past the phase, or the window closed, and no proven leaf
+            // showed this seat's actions: they were withheld. A seal never seen taken is not
+            // this seat's to report: its transaction says how it fared.
+            if held {
+                out.sealed = Some((sealing.phase, false));
+            } else if let Some(s) = self.sealing.as_mut() {
+                s.outcome = Some(false);
+            }
+        }
+        if let Some(s) = self.sealing.as_mut() {
+            s.held = held;
+            if let Some((_, outcome)) = out.sealed {
+                s.outcome = Some(outcome);
+            }
+        }
+    }
+
+    /// The view a seat is shown during a sealed phase: the game's view of the proven state with
+    /// this seat's own sealed actions applied and the seats the leaf proves sealed marked, made on
+    /// this device. Outside a sealed phase the checked view as it is.
+    fn sealed_view(&self, leaf: &Json, view: &Json, seat: Option<usize>) -> Json {
+        let (Some(seat), Some(summary), Some(heat)) = (seat, leaf.get("summary"), leaf.get("heat"))
+        else {
+            return view.clone();
+        };
+        let Some(game) = u32::try_from(int(summary, "game"))
+            .ok()
+            .and_then(|g| mine_table::games::game(GameId(g)))
+        else {
+            return view.clone();
+        };
+        if !(game.sealed_now)(heat) {
+            return view.clone();
+        }
+        let phase = heat.get("phaseIndex").and_then(Json::as_int).unwrap_or(-1);
+        let actions = self
+            .sealing
+            .as_ref()
+            .filter(|s| text(summary, "table").parse::<u64>().ok() == Some(s.table))
+            .filter(|s| s.phase as i64 == phase)
+            .map_or(&[][..], |s| s.actions.as_slice());
+        let sealed: Vec<usize> = summary
+            .get("sealed")
+            .and_then(Json::as_arr)
+            .unwrap_or(&[])
+            .iter()
+            .filter_map(|s| s.as_int().map(|s| s as usize))
+            .collect();
+        let Some((table, legal)) = (game.preview)(heat, seat, actions, &sealed) else {
+            return view.clone();
+        };
+        let open = text(summary.get("stage").unwrap_or(&Json::Null), "t") == "play";
+        let mut shown = view.clone();
+        if let Json::Obj(fields) = &mut shown {
+            fields.insert("table".into(), table);
+            fields.insert(
+                "legal".into(),
+                if open { legal } else { Json::Arr(Vec::new()) },
+            );
+        }
+        shown
     }
 
     /// The table's leaf is proven absent. If the session held a leaf of it, the heat is over:

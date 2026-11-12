@@ -323,7 +323,8 @@ pub fn play_heat(uncertified: u64) -> Played {
                 entered = true;
                 let nonce = account.get("nonce").and_then(Json::as_int).unwrap_or(0) as u64;
                 script.push(entry("enter", "nonce", Json::Int(nonce as i64)));
-                let (tx, json) = tx_of(&page.enter(0, nonce));
+                // As the browser seat does: the lobby is (tier, game), Roulette by its number.
+                let (tx, json) = tx_of(&page.enter_game(0, nonce, mine_table::games::ROULETTE.0));
                 script.push(entry("sent", "tx", json));
                 pending.push(tx);
             }

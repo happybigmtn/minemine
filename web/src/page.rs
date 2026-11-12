@@ -1,7 +1,7 @@
 //! The session as a page calls it: every argument is text or a small number, every answer is
 //! JSON as text. `wasm.rs` exports exactly this, so the native tests of this file are tests of
 //! what the browser runs.
-use crate::session::{Error, Session, Signed, Taken};
+use crate::session::{Error, Sealing, Session, Signed, Taken};
 use mine_core::{hex, parse_hex, Json};
 use mine_node::types::Key;
 
@@ -74,6 +74,38 @@ impl Page {
     /// A signed buy-in.
     pub fn enter(&mut self, tier: u8, nonce: u64) -> String {
         signed(self.0.enter(tier, nonce))
+    }
+
+    /// A signed buy-in that asks for game `game` of the catalogue.
+    pub fn enter_game(&mut self, tier: u8, nonce: u64, game: u32) -> String {
+        signed(
+            self.0
+                .enter_game(tier, nonce, Some(mine_kernel::GameId(game))),
+        )
+    }
+
+    /// What this account sealed in the sealed phase in play and has not seen revealed, as JSON
+    /// for the device to keep through a reload; `null` when nothing.
+    pub fn sealing(&self) -> String {
+        self.0
+            .sealing()
+            .map_or(Json::Null, |s| s.to_json())
+            .canonical()
+    }
+
+    /// Take up what `sealing` returned before a reload. False if it does not read, or is for
+    /// another table than the one followed.
+    pub fn restore_sealing(&mut self, sealing: &str) -> bool {
+        let Some(s) = Json::parse(sealing)
+            .ok()
+            .as_ref()
+            .and_then(Sealing::from_json)
+        else {
+            return false;
+        };
+        let table = s.table;
+        self.0.restore_sealing(s);
+        self.0.sealing().is_some_and(|s| s.table == table)
     }
 
     /// Take up a heat bought into before the page loaded.

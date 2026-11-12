@@ -80,6 +80,10 @@ where
     /// through the phase with the same `rng` seed, so a strategy that waits for its moment and
     /// then acts sends each action once. Integer only.
     fn house(s: &Self::State, seat: Seat, ms_in: i64, rng: &mut Rng) -> Vec<Action>;
+    /// Mark in the game's view of a seat's table that `sealed` seats have sealed a move in the
+    /// sealed phase in play, where the board shows that (High or Low's `locked`). The view is the
+    /// game's own; this only says what the leaf's list of seals proves. Nothing by default.
+    fn mark_sealed(_table: &mut Json, _sealed: &[Seat]) {}
 }
 
 impl Port for Roulette {
@@ -100,6 +104,65 @@ impl Port for HighLow {
     fn house(s: &Self::State, seat: Seat, _: i64, _: &mut Rng) -> Vec<Action> {
         mine_highlow::house(s, seat)
     }
+
+    fn mark_sealed(table: &mut Json, sealed: &[Seat]) {
+        if let Json::Obj(fields) = table {
+            if let Some(Json::Arr(locked)) = fields.get_mut("locked") {
+                for &seat in sealed {
+                    if let Some(l) = locked.get_mut(seat) {
+                        *l = Json::Bool(true);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Whether the heat a proven leaf commits to (`Play::digest`) is in a sealed act phase: a seat
+/// sends only a seal now, and an action sent openly would be refused in a public block.
+pub fn sealed_now<G: Port>(digest: &Json) -> bool
+where
+    G::State: Clone + Send + Sync,
+{
+    digest.get("status").and_then(Json::as_str) == Some("Play")
+        && digest
+            .get("state")
+            .and_then(G::state_from_json)
+            .is_some_and(|s| {
+                let phase = G::default().phase(&s);
+                phase.kind == mine_core::PhaseKind::Act && phase.sealed
+            })
+}
+
+/// What a seat is shown during a sealed phase on its own device: the game's view and legal
+/// actions of the proven state with the seat's own sealed `actions` applied, as the engine will
+/// apply them at the reveal, and the seats the leaf proves have sealed marked. Only the device
+/// that holds the actions can draw it; the chain shows everyone else nothing of them.
+pub fn preview<G: Port>(
+    digest: &Json,
+    seat: Seat,
+    actions: &[Action],
+    sealed: &[Seat],
+) -> Option<(Json, Json)>
+where
+    G::State: Clone + Send + Sync,
+{
+    let game = G::default();
+    let mut state = digest.get("state").and_then(G::state_from_json)?;
+    for action in actions {
+        if let Ok(next) = game.apply(&state, seat, action, 0) {
+            state = next;
+        }
+    }
+    let mut table = game.view(&state, Some(seat));
+    G::mark_sealed(&mut table, sealed);
+    let legal = Json::Arr(
+        game.legal(&state, seat)
+            .iter()
+            .map(|a| a.to_json())
+            .collect(),
+    );
+    Some((table, legal))
 }
 
 impl<G: Port> Play for Heat<G>
@@ -375,11 +438,18 @@ pub struct Game {
     pub house_min: usize,
     /// Checks a seat's view against the heat a proven leaf commits to: [`check_view`] for this game.
     pub check_view: CheckView,
+    /// Whether a proven leaf's heat is in a sealed act phase: [`sealed_now`] for this game.
+    pub sealed_now: fn(&Json) -> bool,
+    /// A seat's own view of a sealed phase: [`preview`] for this game.
+    pub preview: Preview,
     make: Make,
 }
 
 /// A game's [`check_view`].
 pub type CheckView = fn(&Json, &Json, Option<Seat>) -> Result<(), String>;
+
+/// A game's [`preview`].
+pub type Preview = fn(&Json, Seat, &[Action], &[Seat]) -> Option<(Json, Json)>;
 
 impl Game {
     /// A heat of this game for a table. The config's split of the pool is the default for the
@@ -466,6 +536,8 @@ static CATALOGUE: &[Game] = &[
         options: roulette_options,
         house_min: 4,
         check_view: check_view::<Roulette>,
+        sealed_now: sealed_now::<Roulette>,
+        preview: preview::<Roulette>,
         make: make::<Roulette>,
     },
     Game {
@@ -480,6 +552,8 @@ static CATALOGUE: &[Game] = &[
         options: highlow_options,
         house_min: 0,
         check_view: check_view::<HighLow>,
+        sealed_now: sealed_now::<HighLow>,
+        preview: preview::<HighLow>,
         make: make::<HighLow>,
     },
     #[cfg(feature = "testgames")]
@@ -495,6 +569,8 @@ static CATALOGUE: &[Game] = &[
         options: testgame::options,
         house_min: 0,
         check_view: check_view::<testgame::Breaks>,
+        sealed_now: sealed_now::<testgame::Breaks>,
+        preview: preview::<testgame::Breaks>,
         make: make::<testgame::Breaks>,
     },
 ];

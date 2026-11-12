@@ -60,6 +60,23 @@ impl WebSession {
         self.0.enter(tier, nonce as u64)
     }
 
+    /// A signed buy-in that asks for one game of the catalogue, by its number.
+    #[wasm_bindgen(js_name = enterGame)]
+    pub fn enter_game(&mut self, tier: u8, nonce: f64, game: u32) -> String {
+        self.0.enter_game(tier, nonce as u64, game)
+    }
+
+    /// What this account has sealed and not seen revealed, as JSON to keep; `null` when nothing.
+    pub fn sealing(&self) -> String {
+        self.0.sealing()
+    }
+
+    /// Take up what `sealing` returned before a reload.
+    #[wasm_bindgen(js_name = restoreSealing)]
+    pub fn restore_sealing(&mut self, sealing: &str) -> bool {
+        self.0.restore_sealing(sealing)
+    }
+
     /// Take up a heat bought into before the page loaded.
     pub fn resume(&mut self, tier: u8, heat: f64) {
         self.0.resume(tier, heat as u64)
