@@ -4,10 +4,20 @@
 //!
 //! It serves every term's consensus engine through one mailbox: a request names its term in its
 //! round's epoch.
+//!
+//! It is also what makes a validator durable (`docs/build/DURABLE.md`): every block it runs and
+//! every finalization it sees goes to its disk (`store.rs`), a snapshot of the state is written
+//! every so many blocks (`snapshot.rs`), its key shares are kept encrypted (`keystore.rs`), and
+//! at start it loads the newest snapshot and runs the logged blocks after it. A validator too far
+//! behind for its peers' kept blocks fetches a peer's snapshot instead (`sync.rs`).
 use crate::{
     ceremony::{HandoffBook, Party, Wire},
     dkg,
     exec::{Chain, Checks, Note, Outcome},
+    keystore::KeyStore,
+    snapshot::{Snapshot, Verified},
+    store::{Recovered, Store},
+    sync::{self, Fetch, KEPT_BLOCKS, MAX_SNAPSHOT_BYTES, PART_BYTES, SNAPSHOT_BLOCKS},
     types::{
         dec, key_of, seed_id, Block, Call, Digest, Key, Lane, Scheme, Seed, Tx, CHAIN_LANE,
         CONSENSUS_NAMESPACE,
@@ -19,8 +29,8 @@ use commonware_codec::Encode;
 use commonware_consensus::{
     simplex::{
         scheme::bls12381_threshold::vrf::Seedable,
-        types::{Activity, Context},
-        Plan,
+        types::{Activity, Context, Finalization},
+        Floor, Plan,
     },
     Automaton, CertifiableAutomaton, Relay, Reporter,
 };
@@ -50,10 +60,19 @@ const CLOCK_REFUSE_MS: u64 = 5_000;
 const MAX_MEMPOOL_PER_SIGNER: usize = 64;
 /// Blocks an uncounted transaction stays in the mempool before it is dropped.
 const UNCOUNTED_LIFE: u64 = 100;
-/// Heights of blocks kept below the finalized one, to serve a validator that fell behind: ten
-/// minutes at 200 ms. A validator behind by more than this cannot catch up (no state sync). It was
-/// 16, and on the devnet a validator stopped for a minute never caught up again.
-const KEPT_BLOCKS: u64 = 3_000;
+/// A block asked for is sent with this many of its ancestors, so that a validator catching up
+/// asks once for many blocks and not once for each.
+const SENT_WITH_ANCESTORS: usize = 32;
+/// The most blocks run ahead of what is final to answer consensus about one block. A validator
+/// further behind than this waits for finalizations, which run blocks one at a time and keep
+/// only the last state: every state kept costs memory, and 550 of them cost 562 MB.
+const MAX_AHEAD: usize = 64;
+/// How long no block may become final before the peers are asked what snapshot they have.
+const ASK_AFTER: Duration = Duration::from_secs(3);
+/// How often they are asked while nothing becomes final.
+const ASK_EVERY: Duration = Duration::from_secs(2);
+/// How long a peer has for the next part of a snapshot before the fetch is given up.
+const PART_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// What the application is sent.
 pub enum Msg {
@@ -96,6 +115,13 @@ pub enum Msg {
     },
     /// A ceremony message from a peer.
     Ceremony {
+        /// The peer.
+        from: PublicKey,
+        /// The message.
+        bytes: Bytes,
+    },
+    /// A message of state sync from a peer.
+    Sync {
         /// The peer.
         from: PublicKey,
         /// The message.
@@ -188,10 +214,36 @@ pub struct Switch {
     pub term: u64,
     /// The scheme this validator takes part with: a signer if it holds a share.
     pub scheme: Scheme,
-    /// The digest the term builds on: the last block of the term before.
-    pub floor: Digest,
+    /// What the term's engine starts from: the last block of the term before, or, for a
+    /// validator that starts in the middle of the term, the finalization of the block its state
+    /// follows.
+    pub floor: Floor<Scheme, Digest>,
     /// The term's validators.
     pub set: Vec<Key>,
+}
+
+/// What makes a validator durable. The default keeps nothing: a chain run in memory, for a
+/// test.
+pub struct Durable {
+    /// The disk blocks, finalizations and snapshots are written to.
+    pub store: Option<Store>,
+    /// What that disk held when the validator started.
+    pub recovered: Recovered,
+    /// Where key shares are kept, encrypted.
+    pub keys: Option<KeyStore>,
+    /// A snapshot is taken at the first certified block this many heights after the last.
+    pub snapshot_blocks: u64,
+}
+
+impl Default for Durable {
+    fn default() -> Self {
+        Durable {
+            store: None,
+            recovered: Recovered::default(),
+            keys: None,
+            snapshot_blocks: SNAPSHOT_BLOCKS,
+        }
+    }
 }
 
 /// What the application is started with.
@@ -208,6 +260,17 @@ pub struct Config {
     pub sink: Arc<dyn Sink>,
     /// Where a term's start is announced.
     pub switch: mpsc::UnboundedSender<Switch>,
+    /// The disk and the key store.
+    pub durable: Durable,
+}
+
+/// A finalization the application has been told of and has not yet run the blocks for.
+#[derive(Clone)]
+struct Pending {
+    digest: Digest,
+    certificate: Vec<u8>,
+    term: u64,
+    view: u64,
 }
 
 struct Executed {
@@ -250,6 +313,7 @@ pub struct App<
     BS: Sender<PublicKey = PublicKey>,
     TS: Sender<PublicKey = PublicKey>,
     CS: Sender<PublicKey = PublicKey>,
+    SS: Sender<PublicKey = PublicKey>,
 > {
     context: E,
     config: Config,
@@ -259,6 +323,7 @@ pub struct App<
     block_sender: BS,
     tx_sender: TS,
     ceremony_sender: CS,
+    sync_sender: SS,
     blocks: BTreeMap<Digest, Arc<Block>>,
     executed: BTreeMap<Digest, Executed>,
     genesis: Arc<Chain>,
@@ -275,7 +340,7 @@ pub struct App<
     proposals: BTreeMap<u64, (Context<Digest, PublicKey>, oneshot::Sender<Digest>)>,
     verifying: Vec<(Context<Digest, PublicKey>, Digest, oneshot::Sender<bool>)>,
     /// Finalized digests whose blocks are not all executed yet, oldest first.
-    finalizing: Vec<(Digest, Vec<u8>)>,
+    finalizing: Vec<Pending>,
     finalized: Digest,
     finalized_height: u64,
     requested: BTreeMap<Digest, SystemTime>,
@@ -288,6 +353,29 @@ pub struct App<
     /// Rounds waiting for the delay, with the height they were first seen at.
     delays: BTreeMap<(u64, u32), (u64, bool)>,
     switched: u64,
+    store: Option<Store>,
+    keys: Option<KeyStore>,
+    snapshot_blocks: u64,
+    /// True while the blocks logged on disk are being run at start: nothing is written again,
+    /// and none of this validator's duties is done for a block that is long final.
+    replaying: bool,
+    /// The certificate of the finalized block, if it was finalized by one of its own.
+    tip_certificate: Option<Vec<u8>>,
+    /// The newest snapshot: its height, its bytes and their hash. Peers are served from it.
+    snapshot: Option<(u64, Arc<Vec<u8>>, mine_core::Hash)>,
+    /// The height of the last snapshot taken or loaded.
+    last_snapshot: u64,
+    /// A snapshot being fetched from a peer, and when its last part came.
+    fetch: Option<(Fetch<PublicKey>, SystemTime)>,
+    /// Peers whose snapshot did not verify.
+    distrusted: BTreeSet<PublicKey>,
+    asked_at: SystemTime,
+    last_final_at: SystemTime,
+    /// The term whose shares were last tidied.
+    tidied: u64,
+    /// When this validator started, or last took a peer's snapshot; and whether it has caught
+    /// up with the chain since. Logged once, so that the time to rejoin can be read.
+    behind_since: Option<SystemTime>,
 }
 
 /// Whether a block's timestamp can be voted for at local time `now`: yes if it is no more than
@@ -333,15 +421,18 @@ impl<
         BS: Sender<PublicKey = PublicKey>,
         TS: Sender<PublicKey = PublicKey>,
         CS: Sender<PublicKey = PublicKey>,
-    > App<E, BS, TS, CS>
+        SS: Sender<PublicKey = PublicKey>,
+    > App<E, BS, TS, CS, SS>
 {
-    /// The application and the mailbox it is reached by.
+    /// The application and the mailbox it is reached by. What the disk held is loaded here:
+    /// when this returns the application stands where the validator stopped.
     pub fn new(
         context: E,
-        config: Config,
+        mut config: Config,
         block_sender: BS,
         tx_sender: TS,
         ceremony_sender: CS,
+        sync_sender: SS,
     ) -> (Self, Mailbox) {
         let (sender, inbox) = mpsc::unbounded_channel();
         let mailbox = Mailbox(sender);
@@ -355,7 +446,26 @@ impl<
             .expect("the genesis holds the first term's output");
         let scheme = Scheme::signer(CONSENSUS_NAMESPACE, set, sharing, config.share.clone())
             .expect("the share belongs to a validator of the first term");
-        let app = Self {
+        let durable = std::mem::take(&mut config.durable);
+        // The shares this validator had when it stopped. Which terms are logged; never a share.
+        let mut shares = BTreeMap::from([(0, config.share.clone())]);
+        if let Some(keys) = &durable.keys {
+            let (kept, unreadable) = keys.load_all();
+            if !unreadable.is_empty() {
+                warn!(
+                    terms = ?unreadable,
+                    "share files that do not open under this share key were passed over"
+                );
+            }
+            if !kept.contains_key(&0) {
+                if let Err(why) = keys.save(0, &config.share) {
+                    warn!(%why, "the first term's share could not be written to the key store");
+                }
+            }
+            info!(terms = ?kept.keys().collect::<Vec<_>>(), "shares loaded from the key store");
+            shares.extend(kept);
+        }
+        let mut app = Self {
             context,
             me,
             mailbox: mailbox.clone(),
@@ -363,12 +473,13 @@ impl<
             block_sender,
             tx_sender,
             ceremony_sender,
+            sync_sender,
             blocks: BTreeMap::new(),
             executed: BTreeMap::new(),
             genesis_digest,
             seeds: BTreeMap::new(),
             schemes: BTreeMap::from([(0, scheme)]),
-            shares: BTreeMap::from([(0, config.share.clone())]),
+            shares,
             counted: BTreeMap::new(),
             uncounted: BTreeMap::new(),
             verified: BTreeSet::new(),
@@ -385,15 +496,185 @@ impl<
             handoff_sent: false,
             delays: BTreeMap::new(),
             switched: 0,
+            store: durable.store,
+            keys: durable.keys,
+            snapshot_blocks: durable.snapshot_blocks.max(1),
+            replaying: false,
+            tip_certificate: None,
+            snapshot: None,
+            last_snapshot: 0,
+            fetch: None,
+            distrusted: BTreeSet::new(),
+            asked_at: UNIX_EPOCH,
+            last_final_at: UNIX_EPOCH,
+            tidied: 0,
+            behind_since: None,
             genesis,
             config,
         };
+        app.behind_since = Some(app.context.current());
+        app.recover(durable.recovered);
         (app, mailbox)
     }
 
-    /// The first term's scheme, for the engine the validator starts with.
-    pub fn first_scheme(&self) -> Scheme {
-        self.schemes[&0].clone()
+    /// Stand where the disk says this validator stopped: the newest snapshot that verifies,
+    /// then every logged block a logged certificate finalizes after it.
+    fn recover(&mut self, recovered: Recovered) {
+        let Recovered {
+            snapshots,
+            blocks,
+            finals,
+        } = recovered;
+        if snapshots.is_empty() && blocks.is_empty() {
+            return;
+        }
+        let began = std::time::Instant::now();
+        for (height, bytes) in snapshots {
+            let verified = Snapshot::decode(&bytes)
+                .ok_or(crate::snapshot::SnapshotError::Malformed)
+                .and_then(|s| s.verify(&self.genesis));
+            match verified {
+                Ok(verified) => {
+                    self.install(verified, Arc::new(bytes));
+                    break;
+                }
+                Err(why) => warn!(
+                    height,
+                    ?why,
+                    "a snapshot on disk does not verify; passed over"
+                ),
+            }
+        }
+        let from = self.finalized_height;
+        for block in blocks {
+            self.blocks.insert(block.digest(), Arc::new(block));
+        }
+        self.finalizing = finals
+            .into_iter()
+            .filter_map(|(digest, certificate)| {
+                let f = dec::<Finalization<Scheme, Digest>>(&certificate)?;
+                (f.proposal.payload == digest).then(|| Pending {
+                    digest,
+                    term: f.proposal.round.epoch().get(),
+                    view: f.proposal.round.view().get(),
+                    certificate,
+                })
+            })
+            .collect();
+        self.replaying = true;
+        self.finalize();
+        self.replaying = false;
+        // A certificate whose blocks are not all on disk is left to consensus, which has it in
+        // its journal or will be sent it again.
+        self.finalizing.clear();
+        self.requested.clear();
+        let state = self.finalized_state();
+        self.ceremony_logs = state
+            .ceremony
+            .as_ref()
+            .map(|c| c.logs.clone())
+            .unwrap_or_default();
+        info!(
+            snapshot = from,
+            height = self.finalized_height,
+            term = state.head.term,
+            ms = began.elapsed().as_millis() as u64,
+            "restarted from disk"
+        );
+    }
+
+    /// Make a verified snapshot this validator's finalized state.
+    fn install(&mut self, verified: Verified, bytes: Arc<Vec<u8>>) {
+        let Verified {
+            chain,
+            block,
+            digest,
+            certificate,
+            ..
+        } = verified;
+        let (chain, block) = (Arc::new(chain), Arc::new(block));
+        for term in chain
+            .registry
+            .terms
+            .iter()
+            .map(|t| t.number)
+            .collect::<Vec<_>>()
+        {
+            self.ensure_scheme(term, &chain);
+        }
+        let outcome = Arc::new(Outcome::default());
+        self.executed.clear();
+        self.blocks.insert(digest, block.clone());
+        self.executed.insert(
+            digest,
+            Executed {
+                block: block.clone(),
+                chain: chain.clone(),
+                outcome: outcome.clone(),
+            },
+        );
+        self.finalized = digest;
+        self.finalized_height = block.height;
+        self.finalizing.clear();
+        self.last_snapshot = block.height;
+        self.snapshot = Some((block.height, bytes.clone(), Snapshot::hash(&bytes)));
+        self.tip_certificate = Some(certificate.clone());
+        self.party = None;
+        self.book = None;
+        self.log_sent = false;
+        self.handoff_sent = false;
+        self.delays.clear();
+        self.ceremony_logs = chain
+            .ceremony
+            .as_ref()
+            .map(|c| c.logs.clone())
+            .unwrap_or_default();
+        self.config.sink.publish(Published {
+            block,
+            digest,
+            certificate: Some(certificate),
+            chain,
+            outcome,
+        });
+    }
+
+    /// The engine this validator should be running for the state it has finalized: the term of
+    /// the next block, started from the finalized block's own certificate, or from the last
+    /// block of the term before if the next block begins a term.
+    fn engine_for_tip(&mut self) -> Option<Switch> {
+        let state = self.finalized_state();
+        let term = state.term_at(self.finalized_height + 1);
+        self.ensure_scheme(term, &state);
+        let scheme = self.schemes.get(&term)?.clone();
+        let set = state
+            .registry
+            .terms
+            .iter()
+            .find(|t| t.number == term)?
+            .set
+            .clone();
+        let floor = if self.finalized == self.genesis_digest || state.head.term != term {
+            Floor::Genesis(self.finalized)
+        } else {
+            Floor::Finalized(dec::<Finalization<Scheme, Digest>>(
+                self.tip_certificate.as_ref()?,
+            )?)
+        };
+        Some(Switch {
+            term,
+            scheme,
+            floor,
+            set,
+        })
+    }
+
+    /// The engine the validator starts with.
+    pub fn first_switch(&mut self) -> Switch {
+        let switch = self
+            .engine_for_tip()
+            .expect("the state this validator starts from names its term's key and set");
+        self.switched = switch.term;
+        switch
     }
 
     /// Run until the mailbox closes.
@@ -450,7 +731,193 @@ impl<
                     self.ceremony_wire(key_of(&from), wire);
                 }
             }
+            Msg::Sync { from, bytes } => {
+                if let Some(wire) = sync::Wire::decode(&bytes) {
+                    self.sync_wire(from, wire);
+                }
+            }
         }
+    }
+
+    fn send_sync(&mut self, to: Option<PublicKey>, wire: &sync::Wire) {
+        let recipients = to.map_or(Recipients::All, Recipients::One);
+        let _ = self
+            .sync_sender
+            .send(recipients, Bytes::from(wire.encode()), false);
+    }
+
+    /// While no block becomes final here, ask the peers what snapshot they have; and give up a
+    /// fetch whose peer has gone quiet.
+    fn sync_tick(&mut self) {
+        let now = self.context.current();
+        let since = |at: SystemTime| now.duration_since(at).unwrap_or_default();
+        if let Some((fetch, at)) = &self.fetch {
+            if since(*at) < PART_TIMEOUT {
+                return;
+            }
+            warn!(
+                height = fetch.height,
+                "a snapshot's parts stopped coming; asking again"
+            );
+            self.fetch = None;
+        }
+        if since(self.last_final_at) > ASK_AFTER && since(self.asked_at) > ASK_EVERY {
+            self.asked_at = now;
+            self.send_sync(None, &sync::Wire::Ask);
+        }
+    }
+
+    fn sync_wire(&mut self, from: PublicKey, wire: sync::Wire) {
+        match wire {
+            sync::Wire::Ask => {
+                if let Some((height, bytes, hash)) = &self.snapshot {
+                    let have = sync::Wire::Have {
+                        height: *height,
+                        len: bytes.len() as u64,
+                        hash: *hash,
+                    };
+                    self.send_sync(Some(from), &have);
+                }
+            }
+            sync::Wire::Get { height, offset } => {
+                let Some((have, bytes, _)) = &self.snapshot else {
+                    return;
+                };
+                let Some(rest) = usize::try_from(offset)
+                    .ok()
+                    .filter(|_| *have == height)
+                    .and_then(|offset| bytes.get(offset..))
+                else {
+                    return;
+                };
+                let part = sync::Wire::Part {
+                    height,
+                    offset,
+                    bytes: rest[..rest.len().min(PART_BYTES)].to_vec(),
+                };
+                self.send_sync(Some(from), &part);
+            }
+            sync::Wire::Have { height, len, hash } => {
+                if self.fetch.is_some()
+                    || self.distrusted.contains(&from)
+                    || len == 0
+                    || len > MAX_SNAPSHOT_BYTES
+                    || !sync::worth_syncing(self.finalized_height, height)
+                {
+                    return;
+                }
+                info!(
+                    height,
+                    bytes = len,
+                    mine = self.finalized_height,
+                    "far behind; fetching a peer's snapshot"
+                );
+                self.send_sync(Some(from.clone()), &sync::Wire::Get { height, offset: 0 });
+                self.fetch = Some((
+                    Fetch {
+                        from,
+                        height,
+                        len,
+                        hash,
+                        got: Vec::new(),
+                    },
+                    self.context.current(),
+                ));
+            }
+            sync::Wire::Part {
+                height,
+                offset,
+                bytes,
+            } => {
+                let now = self.context.current();
+                let Some((fetch, at)) = self.fetch.as_mut() else {
+                    return;
+                };
+                if !fetch.take(&from, height, offset, &bytes) {
+                    return;
+                }
+                *at = now;
+                if !fetch.complete() {
+                    let next = sync::Wire::Get {
+                        height,
+                        offset: fetch.got.len() as u64,
+                    };
+                    self.send_sync(Some(from), &next);
+                    return;
+                }
+                let (fetch, _) = self.fetch.take().expect("the fetch was just read");
+                self.synced(fetch);
+            }
+        }
+    }
+
+    /// Every byte of a peer's snapshot is here. Believe it only if it verifies against the
+    /// genesis; then make it this validator's state, on disk too, and go on from it.
+    fn synced(&mut self, fetch: Fetch<PublicKey>) {
+        let verified = if Snapshot::hash(&fetch.got) == fetch.hash {
+            Snapshot::decode(&fetch.got)
+                .ok_or(crate::snapshot::SnapshotError::Malformed)
+                .and_then(|s| s.verify(&self.genesis))
+        } else {
+            Err(crate::snapshot::SnapshotError::Malformed)
+        };
+        let verified = match verified {
+            Ok(verified) => verified,
+            Err(why) => {
+                warn!(
+                    height = fetch.height,
+                    ?why,
+                    "a peer's snapshot does not verify; that peer is not asked again"
+                );
+                self.distrusted.insert(fetch.from);
+                return;
+            }
+        };
+        if !sync::worth_syncing(self.finalized_height, verified.block.height) {
+            return;
+        }
+        let height = verified.block.height;
+        let bytes = Arc::new(fetch.got);
+        if let Some(store) = self.store.as_mut() {
+            if let Err(why) = store.snapshot(height, &bytes) {
+                warn!(%why, "the synced snapshot could not be written to disk");
+            }
+        }
+        self.install(verified, bytes);
+        self.last_final_at = self.context.current();
+        self.behind_since.get_or_insert(self.last_final_at);
+        info!(
+            height,
+            "synced to a peer's snapshot, verified against the genesis"
+        );
+        // If the chain has moved to a term whose engine this validator is not running, start it.
+        if let Some(switch) = self.engine_for_tip() {
+            if switch.term > self.switched {
+                self.switched = switch.term;
+                let _ = self.config.switch.send(switch);
+            }
+        }
+        self.prune();
+    }
+
+    /// A block has been run: keep its state, and have the block on disk before consensus is
+    /// answered about it.
+    fn ran(&mut self, digest: Digest, block: Arc<Block>, chain: Arc<Chain>, outcome: Outcome) {
+        if !self.replaying {
+            if let Some(store) = self.store.as_mut() {
+                if let Err(why) = store.block(&block) {
+                    warn!(%why, height = block.height, "a block could not be written to disk");
+                }
+            }
+        }
+        self.executed.insert(
+            digest,
+            Executed {
+                block,
+                chain,
+                outcome: Arc::new(outcome),
+            },
+        );
     }
 
     fn admit(&mut self, tx: Tx) -> bool {
@@ -512,12 +979,21 @@ impl<
                 let Some(digest) = dec::<Digest>(rest) else {
                     return;
                 };
-                if let Some(block) = self.blocks.get(&digest) {
+                // The block, and the blocks before it that are here: whoever asks for a block
+                // it lacks is usually missing a run of them.
+                let mut at = digest;
+                for _ in 0..=SENT_WITH_ANCESTORS {
+                    let Some(block) = self.blocks.get(&at) else {
+                        break;
+                    };
                     let mut wire = vec![WIRE_BLOCK];
                     wire.extend_from_slice(&block.encode());
-                    let _ = self
-                        .block_sender
-                        .send(Recipients::One(from), Bytes::from(wire), false);
+                    at = block.parent;
+                    let _ = self.block_sender.send(
+                        Recipients::One(from.clone()),
+                        Bytes::from(wire),
+                        false,
+                    );
                 }
             }
             _ => {}
@@ -539,8 +1015,12 @@ impl<
             Activity::Finalization(f) => {
                 let seed = f.seed();
                 self.seeds.insert(seed_id(&seed), seed);
-                self.finalizing
-                    .push((f.proposal.payload, f.encode().to_vec()));
+                self.finalizing.push(Pending {
+                    digest: f.proposal.payload,
+                    term: f.proposal.round.epoch().get(),
+                    view: f.proposal.round.view().get(),
+                    certificate: f.encode().to_vec(),
+                });
             }
             _ => {}
         }
@@ -648,20 +1128,17 @@ impl<
             at = block.parent;
             chain.push(block);
         };
+        if chain.len() > MAX_AHEAD {
+            // Too far behind to answer for this block yet: finalizations bring the state up.
+            return Ok(None);
+        }
         for block in chain.into_iter().rev() {
             let (next, outcome) = self.run_block(&state, &block)?;
             if next.root() != block.state_root {
                 return Err(format!("state root differs at height {}", block.height));
             }
             state = Arc::new(next);
-            self.executed.insert(
-                block.digest(),
-                Executed {
-                    block,
-                    chain: state.clone(),
-                    outcome: Arc::new(outcome),
-                },
-            );
+            self.ran(block.digest(), block, state.clone(), outcome);
         }
         Ok(Some(state))
     }
@@ -684,6 +1161,7 @@ impl<
             }
         }
         self.finalize();
+        self.sync_tick();
     }
 
     /// Whether `payload` is a valid block in `context`. None while that cannot be decided yet.
@@ -730,14 +1208,7 @@ impl<
         }
         match self.run_block(&parent, &block) {
             Ok((next, outcome)) if next.root() == block.state_root => {
-                self.executed.insert(
-                    payload,
-                    Executed {
-                        block,
-                        chain: Arc::new(next),
-                        outcome: Arc::new(outcome),
-                    },
-                );
+                self.ran(payload, block, Arc::new(next), outcome);
                 Some(true)
             }
             Ok(_) => {
@@ -874,53 +1345,77 @@ impl<
         let digest = block.digest();
         let block = Arc::new(block);
         self.blocks.insert(digest, block.clone());
-        self.executed.insert(
-            digest,
-            Executed {
-                block,
-                chain: Arc::new(next),
-                outcome: Arc::new(outcome),
-            },
-        );
+        self.ran(digest, block, Arc::new(next), outcome);
         debug!(view, "proposed");
         let _ = response.send(digest);
     }
 
+    /// Run and publish the blocks the finalizations at hand make final, oldest first. A block
+    /// that was not run before is run here on the finalized state, and only the last state is
+    /// kept, so a validator that is a thousand blocks behind does not hold a thousand states.
     fn finalize(&mut self) {
-        while let Some((digest, certificate)) = self.finalizing.first().cloned() {
-            match self.ensure(digest) {
-                Ok(Some(_)) => {}
-                Ok(None) => return,
-                Err(why) => panic!("a finalized block does not execute here: {why}"),
+        while let Some(pending) = self.finalizing.first().cloned() {
+            let Pending {
+                digest,
+                certificate,
+                term,
+                view,
+            } = pending;
+            // A certificate for a view at or before the finalized block's adds nothing, and its
+            // block may be long gone.
+            let head = self.finalized_state().head;
+            if self.finalized != self.genesis_digest && (term, view) <= (head.term, head.view) {
+                self.finalizing.remove(0);
+                continue;
             }
-            self.finalizing.remove(0);
-            let mut chain = Vec::new();
+            // The blocks from this one back to the finalized one, newest first.
+            let mut path = Vec::new();
             let mut at = digest;
             while at != self.finalized && at != self.genesis_digest {
-                let Some(done) = self.executed.get(&at) else {
-                    break;
+                let Some(block) = self.blocks.get(&at).cloned() else {
+                    self.request(at);
+                    return;
                 };
-                if done.block.height <= self.finalized_height {
+                if block.height <= self.finalized_height {
+                    // Not above what is final here: nothing of it is run.
+                    path.clear();
                     break;
                 }
-                chain.push(at);
-                at = done.block.parent;
+                at = block.parent;
+                path.push(block);
             }
-            for at in chain.into_iter().rev() {
-                let done = &self.executed[&at];
-                let (block, state, outcome) =
-                    (done.block.clone(), done.chain.clone(), done.outcome.clone());
+            self.finalizing.remove(0);
+            let last = path.len();
+            for (i, block) in path.into_iter().rev().enumerate() {
+                let at = block.digest();
                 let before = self.finalized_state();
+                if !self.executed.contains_key(&at) {
+                    match self.run_block(&before, &block) {
+                        Ok((next, outcome)) if next.root() == block.state_root => {
+                            self.ran(at, block.clone(), Arc::new(next), outcome);
+                        }
+                        Ok(_) => panic!(
+                            "the state root differs at finalized height {}",
+                            block.height
+                        ),
+                        Err(why) => panic!("a finalized block does not execute here: {why}"),
+                    }
+                }
+                let done = &self.executed[&at];
+                let (state, outcome) = (done.chain.clone(), done.outcome.clone());
+                // Ancestors are final through the tip's certificate and carry none of their own.
+                let own = (i + 1 == last).then(|| certificate.clone());
                 self.config.sink.publish(Published {
                     block: block.clone(),
                     digest: at,
-                    // Ancestors are final through the tip's certificate and carry none of their own.
-                    certificate: (at == digest).then(|| certificate.clone()),
+                    certificate: own.clone(),
                     chain: state.clone(),
                     outcome: outcome.clone(),
                 });
                 self.finalized = at;
                 self.finalized_height = block.height;
+                self.last_final_at = self.context.current();
+                self.tip_certificate = own.clone();
                 if block.height.is_multiple_of(50) {
                     info!(
                         height = block.height,
@@ -929,10 +1424,67 @@ impl<
                         "finalized"
                     );
                 }
+                if self.replaying {
+                    // Long final: only the old states are dropped as the replay goes.
+                    if i % 256 == 255 {
+                        self.prune();
+                    }
+                    continue;
+                }
+                if let Some(certificate) = &own {
+                    self.keep(at, &block, &state, certificate);
+                }
                 self.after_final(&before, &block, &state, &outcome, at);
+                if i % 256 == 255 {
+                    self.prune();
+                }
             }
             self.prune();
         }
+        // The finalized block is no older than a second: this validator is with the chain.
+        if let Some(since) = self.behind_since {
+            let now = self.context.current();
+            let head = self.finalized_state().head;
+            if self.finalized != self.genesis_digest && head.time_ms + 1_000 >= now_ms(now) {
+                self.behind_since = None;
+                info!(
+                    height = head.height,
+                    ms = now.duration_since(since).unwrap_or_default().as_millis() as u64,
+                    "caught up with the chain"
+                );
+            }
+        }
+    }
+
+    /// Write a finalization to disk, and a snapshot if one is due.
+    fn keep(&mut self, digest: Digest, block: &Block, state: &Chain, certificate: &[u8]) {
+        if let Some(store) = self.store.as_mut() {
+            if let Err(why) = store.finalized(&digest, certificate) {
+                warn!(%why, "a finalization could not be written to disk");
+            }
+        }
+        if block.height < self.last_snapshot + self.snapshot_blocks {
+            return;
+        }
+        let began = std::time::Instant::now();
+        let bytes = Snapshot::take(state, block, certificate).encode();
+        if let Some(store) = self.store.as_mut() {
+            if let Err(why) = store.snapshot(block.height, &bytes) {
+                warn!(%why, "a snapshot could not be written to disk");
+            }
+        }
+        info!(
+            height = block.height,
+            bytes = bytes.len(),
+            ms = began.elapsed().as_millis() as u64,
+            "snapshot"
+        );
+        self.last_snapshot = block.height;
+        self.snapshot = Some((
+            block.height,
+            Arc::new(bytes.clone()),
+            Snapshot::hash(&bytes),
+        ));
     }
 
     fn prune(&mut self) {
@@ -980,6 +1532,14 @@ impl<
                 self.uncounted.remove(&tx.id());
             }
         }
+        // A term that is over signs nothing more: its share is destroyed, in memory and on disk.
+        if block.term > self.tidied {
+            self.tidied = block.term;
+            self.shares.retain(|term, _| *term >= block.term);
+            if let Some(keys) = &self.keys {
+                keys.forget_before(block.term);
+            }
+        }
         self.delay_duty(state);
         self.ceremony_duty(before, block, state, outcome);
         self.handoff_duty(state);
@@ -998,7 +1558,7 @@ impl<
                 let _ = self.config.switch.send(Switch {
                     term: latest.number,
                     scheme,
-                    floor: digest,
+                    floor: Floor::Genesis(digest),
                     set: latest.set.clone(),
                 });
             }
@@ -1180,6 +1740,11 @@ impl<
                     term = latest.number,
                     "the ceremony gave this validator its share of the new key"
                 );
+                if let Some(keys) = &self.keys {
+                    if let Err(why) = keys.save(latest.number, &share) {
+                        warn!(%why, term = latest.number, "the new share could not be written to the key store");
+                    }
+                }
                 self.shares.insert(latest.number, share);
             }
             Some(_) => info!("the ceremony's key was not taken up"),
