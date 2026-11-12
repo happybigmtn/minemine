@@ -110,7 +110,7 @@ impl Port for HighLow {
     }
 
     fn house(s: &Self::State, seat: Seat, _: i64, rng: &mut Rng) -> Vec<Action> {
-        mine_highlow::house(s, seat, rng)
+        mine_highlow::contrarian(s, seat, rng)
     }
 
     fn mark_sealed(table: &mut Json, sealed: &[Seat]) {
@@ -133,8 +133,8 @@ impl Port for DragonTiger {
         mine_dragon_tiger::state_from_json(j)
     }
 
-    fn house(s: &Self::State, seat: Seat, _: i64, _: &mut Rng) -> Vec<Action> {
-        mine_dragon_tiger::house(s, seat)
+    fn house(s: &Self::State, seat: Seat, _: i64, rng: &mut Rng) -> Vec<Action> {
+        mine_dragon_tiger::house(s, seat, rng)
     }
 
     fn mark_sealed(table: &mut Json, sealed: &[Seat]) {

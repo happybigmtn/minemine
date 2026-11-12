@@ -536,18 +536,94 @@ fn view_odds(s: &DtState) -> Odds {
     odds_for(&shoe, s.dragon.rank)
 }
 
-/// The house seats' play: the SIM.md's best, `chalk` (always the favourite): paid 50.6% in the
-/// mixed field, the most of the cast, and four of the eight seats where best response settles
-/// (`docs/games/reference/dragon-tiger/SIM.md`). It moves when the seals open, from the shoe the
-/// seats picked on. It is a function of public state, so anyone can tell where it stands: with
-/// a minimum of no house seats (GDD section 7) it only fills a newcomer's waiting table.
-pub fn house(s: &DtState, seat: Seat) -> Vec<Action> {
+/// The app's `chalk` preset: always the favourite, the SIM.md's best preset (50.6% in the mixed
+/// field, four of the eight seats where best response settles,
+/// `docs/games/reference/dragon-tiger/SIM.md`). It was the house's play until `lane/fair`. It is a
+/// function of public state, so a seat that knows it knows where the house stands before it picks:
+/// against seven of it the other side is always free. Kept as a person's strategy for the
+/// measurement (`chain/fair`).
+pub fn chalk(s: &DtState, seat: Seat) -> Vec<Action> {
     if s.stage != Stage::Pick || s.picks.get(seat).copied().flatten().is_some() {
         return Vec::new();
     }
     vec![Action::new(
         odds_for(&s.shoe, s.dragon.rank).favourite().as_str(),
     )]
+}
+
+/// The parts of one a house seat's chance of the favourite is counted in.
+pub const MIX_PARTS: i128 = 1024;
+
+/// The one-round equilibrium of the split (the app's `equilibriumMix`, the `mixer` preset): the
+/// chance, in [`MIX_PARTS`], that a seat takes the favourite when every seat of `seats` takes it
+/// with that chance and none gains by changing it. `fav` and `dog` are each side's chance to win
+/// (any common unit) and what its pot is multiplied by.
+///
+/// With the others on the favourite each with chance q, a seat there expects the pot times
+/// `fav.1` over one more than a binomial count: (1 - (1 - q)^n) / (n q); on the other side
+/// (1 - q^n) / (n (1 - q)). The edge `fav.0 fav.1 (1 - (1 - q)^n) / q - dog.0 dog.1 (1 - q^n) /
+/// (1 - q)` falls as q rises; the chance is where it crosses zero, found by halving in whole
+/// numbers: with q = x / P the edge times x (P - x) P^(n - 1) is `fav.0 fav.1 (P^n - (P - x)^n)
+/// (P - x) - dog.0 dog.1 (P^n - x^n) x`, exact in i128 for every table the game allows.
+pub fn equilibrium(fav: (i64, i64), dog: (i64, i64), seats: usize) -> i128 {
+    let n = seats.clamp(1, 8) as u32;
+    let (wf, wd) = (
+        i128::from(fav.0) * i128::from(fav.1),
+        i128::from(dog.0) * i128::from(dog.1),
+    );
+    // At the ends the edge is wf n - wd (nobody else on the favourite) and wf - wd n (everyone).
+    if wf - wd * i128::from(n) >= 0 {
+        return MIX_PARTS;
+    }
+    if wf * i128::from(n) - wd <= 0 {
+        return 0;
+    }
+    let p = MIX_PARTS;
+    let edge =
+        |x: i128| wf * (p.pow(n) - (p - x).pow(n)) * (p - x) - wd * (p.pow(n) - x.pow(n)) * x;
+    let (mut lo, mut hi) = (0, p);
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2;
+        if edge(mid) > 0 {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    hi
+}
+
+/// The house seats' play since `lane/fair`: the one-round equilibrium mix ([`equilibrium`]),
+/// drawn by each house seat on its own from the chain's seed when the seals open. A seat that
+/// knows it knows the chance and not the draw, and at that chance either side is worth the same
+/// to it, so it has nothing to read; seven house seats do not stand together. It is the chain's
+/// own strategy, pinned by this crate's tests, not by the TypeScript (the app's house bots play a
+/// mixed cast). Integer only: the draw is `rng.int(MIX_PARTS) < chance`.
+pub fn house(s: &DtState, seat: Seat, rng: &mut Rng) -> Vec<Action> {
+    if s.stage != Stage::Pick || s.picks.get(seat).copied().flatten().is_some() {
+        return Vec::new();
+    }
+    let odds = odds_for(&s.shoe, s.dragon.rank);
+    let fav = odds.favourite();
+    let dog = match fav {
+        Side::Dragon => Side::Tiger,
+        Side::Tiger => Side::Dragon,
+    };
+    let chance = |side| match side {
+        Side::Dragon => odds.below,
+        Side::Tiger => odds.above,
+    };
+    let x = equilibrium(
+        (chance(fav), times_of(s, fav)),
+        (chance(dog), times_of(s, dog)),
+        s.seats,
+    );
+    let side = if (rng.int(MIX_PARTS as u64) as i128) < x {
+        fav
+    } else {
+        dog
+    };
+    vec![Action::new(side.as_str())]
 }
 
 /// The state as `state_json` writes it, read back. None if it is not one.
