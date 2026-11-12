@@ -264,6 +264,31 @@ pub(super) fn verdict(
                 None => ("unstake", said, false),
             }
         }
+        // A transfer of MINE, a tip among them, was carried out if the account's ordinary MINE
+        // fell by exactly the amount, and was not if it did not move.
+        TxBody::Transfer {
+            asset: Asset::Mine,
+            amount,
+            ..
+        } => {
+            let moved = account.filter(|_| alone).and_then(|(a, b)| {
+                if a.mine.checked_sub(b.mine) == Some(amount) {
+                    Some(true)
+                } else if a.mine == b.mine {
+                    Some(false)
+                } else {
+                    None
+                }
+            });
+            match moved {
+                Some(ok) => ("transfer", Some(ok), true),
+                None => ("transfer", said, false),
+            }
+        }
+        // A session key's authorisation and revocation move no balance: how they fared is the
+        // gateway's receipt, and the account's keys leaf is where it is read from proven state.
+        TxBody::Authorise { .. } => ("authorise", said, false),
+        TxBody::RevokeKey { .. } => ("revoke", said, false),
         _ => ("transfer", said, false),
     }
 }

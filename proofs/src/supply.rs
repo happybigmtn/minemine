@@ -412,3 +412,103 @@ fn two_accounts_in_the_store_sum_to_what_they_hold() {
     assert!(total == held);
     assert!(map.len() == 2);
 }
+
+/// A ring holding one session key on any terms, for the holder `id(1)` (`mine_kernel::keys`).
+fn ring(s: &mut State) -> AccountId {
+    let key = id(2);
+    s.keys.insert(
+        id(1),
+        mine_kernel::KeyRing {
+            authoriser: mine_kernel::Authoriser::AccountKey,
+            floor: 0,
+            keys: vec![mine_kernel::SessionKey {
+                key,
+                scope: kani::any(),
+                limit: kani::any(),
+                tips: kani::any(),
+                expires: kani::any(),
+                nonce: 0,
+                day: 0,
+                spent: kani::any(),
+                tipped: kani::any(),
+                general_epoch: 0,
+                general: 0,
+            }],
+        },
+    );
+    key
+}
+
+/// A transfer of any amount signed by a session key on any terms, with anything already
+/// counted against them: supply is conserved whether the key's scope, its limit, its tip
+/// allowance and its expiry let the transfer through or refuse it. A session key holds no
+/// MINE, so the statement of conservation has no new place to count.
+#[kani::proof]
+#[kani::stub(mine_kernel::num::mul_div, crate::model::ratio)]
+#[kani::stub(mine_kernel::num::checked_mul_div, crate::model::checked_ratio)]
+#[kani::unwind(11)]
+fn supply_is_conserved_by_a_session_keys_transfer() {
+    let mut s = small();
+    holder(&mut s, 1);
+    let key = ring(&mut s);
+    let amount: u128 = kani::any();
+    conserved_by(
+        s,
+        0,
+        vec![Item::Session {
+            key,
+            tx: Tx {
+                signer: id(1),
+                nonce: 0,
+                body: TxBody::Transfer {
+                    to: id(7),
+                    asset: Asset::Mine,
+                    amount,
+                    tag: 0,
+                },
+            },
+        }],
+    );
+}
+
+/// An authorisation of any key on any terms, and a revocation, by the account's own key or by
+/// a session key: no MINE moves.
+#[kani::proof]
+#[kani::stub(mine_kernel::num::mul_div, crate::model::ratio)]
+#[kani::stub(mine_kernel::num::checked_mul_div, crate::model::checked_ratio)]
+#[kani::unwind(11)]
+fn supply_is_conserved_by_authorising_and_revoking_a_session_key() {
+    let mut s = small();
+    holder(&mut s, 1);
+    let key = ring(&mut s);
+    let named: u8 = kani::any();
+    kani::assume(named == 1 || named == 2 || named == 3);
+    let body = if kani::any() {
+        TxBody::Authorise {
+            by: mine_kernel::Authority::AccountKey,
+            grant: mine_kernel::KeyGrant {
+                key: id(named),
+                scope: kani::any(),
+                limit: kani::any(),
+                tips: kani::any(),
+                expires: kani::any(),
+            },
+        }
+    } else {
+        TxBody::RevokeKey {
+            by: mine_kernel::Authority::AccountKey,
+            key: id(named),
+        }
+    };
+    let tx = Tx {
+        signer: id(1),
+        nonce: 0,
+        body,
+    };
+    let item = if kani::any() {
+        Item::Tx(tx)
+    } else {
+        Item::Session { key, tx }
+    };
+    conserved_by(s, 0, vec![item]);
+}

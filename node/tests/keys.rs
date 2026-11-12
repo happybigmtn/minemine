@@ -350,3 +350,59 @@ fn a_key_nobody_authorised_takes_nothing_of_the_accounts_in_a_mempool_or_a_block
     assert_eq!(sim.chain.kernel.keys[&account], ring);
     assert_eq!(whys(&mut sim, vec![own]), ["ok"]);
 }
+
+/// The Android miner builds a session key's claim and answer in its own Rust, with no part of
+/// this crate (`android/miner-core/src/account.rs`, `claim_for` and `answer_for`). Both are
+/// held to the same vectors, which this crate's own signing made: `session-tx.txt` beside the
+/// miner's other vectors.
+#[test]
+fn a_session_keys_claim_and_answer_are_the_bytes_the_android_miner_is_held_to() {
+    use draupnir_mining::{entropy::vdf::Elem, minute::Proven};
+    use mine_node::types::dec;
+    let vectors: std::collections::BTreeMap<&str, &str> =
+        include_str!("../../../android/miner-core/tests/vectors/session-tx.txt")
+            .lines()
+            .filter_map(|l| l.split_once(' '))
+            .collect();
+    let session = dec::<ed25519::PrivateKey>(&[7u8; 32]).unwrap();
+    let account = public(&dec::<ed25519::PrivateKey>(&[9u8; 32]).unwrap());
+    let chain = [0xab; 32];
+    let claim = Tx::sign_for(
+        &chain,
+        account,
+        &session,
+        0,
+        Call::Claim {
+            minute: 1_234_567,
+            commitment: [3; 32],
+        },
+    );
+    let elem = |b: u8| {
+        let mut bytes = [0u8; 256];
+        bytes[255] = b;
+        Elem::from_slice(&bytes).unwrap()
+    };
+    let answer = Tx::sign_for(
+        &chain,
+        account,
+        &session,
+        0,
+        Call::Answer {
+            hour: 20_576,
+            account,
+            proven: vec![Proven {
+                minute: 4,
+                output: elem(5),
+                proof: elem(6),
+            }],
+        },
+    );
+    assert!(claim.verify(&chain) && answer.verify(&chain));
+    assert_eq!(Tx::decode(&claim.encode()), Some(claim.clone()));
+    if std::env::var("PRINT_VECTORS").is_ok() {
+        println!("claim {}", mine_core::hex(&claim.encode()));
+        println!("answer {}", mine_core::hex(&answer.encode()));
+    }
+    assert_eq!(mine_core::hex(&claim.encode()), vectors["claim"]);
+    assert_eq!(mine_core::hex(&answer.encode()), vectors["answer"]);
+}
