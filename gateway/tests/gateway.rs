@@ -770,3 +770,11 @@ fn agents_play_a_heat_of_dragon_tiger_through_the_gateway() {
     let reports = a_heat_of(mine_table::games::DRAGON_TIGER);
     assert!(reports.iter().all(|r| r.txs == 9), "{reports:?}");
 }
+
+/// Dream Catcher's picks are sealed too: the agents send their buy-ins and openings, and each
+/// seat stays on the lowest number. The heat is still played to its end through the gateway.
+#[test]
+fn agents_play_a_heat_of_dream_catcher_through_the_gateway() {
+    let reports = a_heat_of(mine_table::games::DREAM_CATCHER);
+    assert!(reports.iter().all(|r| r.txs == 9), "{reports:?}");
+}
