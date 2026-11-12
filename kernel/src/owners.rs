@@ -11,6 +11,10 @@
 //! - **A change of owners waits.** An owner added or removed holds only `owner_wait_blocks`
 //!   after the block that took the request, and until then any owner may cancel it. So does a
 //!   session key on terms over what a prompt may grant at once.
+//! - **Owners have an order of strength** ([`OwnerSet::rank`]): a plain key before a passkey,
+//!   and an older owner before a newer of its kind. A stronger owner's change takes the place
+//!   of a weaker's that waits; a weaker owner cannot cancel a stronger's removal, and no owner
+//!   cancels its own removal. So the strongest owner can always end as the only one.
 //! - **A passkey signs only what is bounded or delayed** ([`may_prompt`]): a session key inside
 //!   the ceilings, a revocation, a change that waits, its cancelling, and a stake with no term.
 //!   Everything else needs a plain key.
@@ -43,6 +47,9 @@ pub struct Pending {
     pub change: OwnerChange,
     /// The first height at which it holds.
     pub lands: u64,
+    /// The owner that asked for it. Who may cancel it or put another in its place is decided
+    /// against this owner's strength ([`OwnerSet::rank`]).
+    pub by: Owner,
 }
 
 /// An account's owners, once it has written them down.
@@ -55,12 +62,65 @@ pub struct OwnerSet {
 }
 
 impl OwnerSet {
+    /// An owner's strength, lower being stronger: a plain key before a passkey, and among
+    /// owners of one kind the one written down earlier. So an account has exactly one
+    /// strongest owner. A plain key is stronger because it is what the player was told is the
+    /// account ("whoever has the words owns the account") and because it could send the
+    /// account's MINE away at once anyway; an older owner is stronger than a newer of its kind
+    /// because an owner a thief gets added is always the newest.
+    pub fn rank(&self, owner: &Owner) -> (u8, usize) {
+        let kind = match owner {
+            Owner::Key(_) => 0,
+            Owner::Passkey(_) => 1,
+        };
+        match self.owners.iter().position(|o| o == owner) {
+            Some(at) => (kind, at),
+            // An owner whose adding waits, or has come to hold and is not written down yet,
+            // is the newest of its kind.
+            None if matches!(self.pending, Some(p) if p.change == OwnerChange::Add(*owner)) => {
+                (kind, self.owners.len())
+            }
+            None => (2, usize::MAX),
+        }
+    }
+
+    /// Whether `by` may put a change of its own where one already waits: only if it is
+    /// strictly stronger than the owner that asked for the waiting one. A weaker owner
+    /// therefore cannot keep the one place taken against a stronger, and asking again never
+    /// moves a stronger owner's change.
+    fn may_replace(&self, by: &Owner) -> bool {
+        self.pending
+            .is_none_or(|waiting| self.rank(by) < self.rank(&waiting.by))
+    }
+
+    /// Whether `by` may cancel the waiting change. Never the owner it removes, unless that
+    /// owner asked for its own removal. Never a passkey a plain key's. A removal, only an owner at least as strong as the one that asked, so
+    /// that the strongest owner's removals cannot be stopped by the others; an added owner or
+    /// a waiting grant, any owner of the asker's kind or stronger, so that any device can stop
+    /// what a tricked tap asked for.
+    fn may_cancel(&self, by: &Owner) -> bool {
+        let Some(waiting) = self.pending else {
+            return false;
+        };
+        let (mine, theirs) = (self.rank(by), self.rank(&waiting.by));
+        match waiting.change {
+            OwnerChange::Remove(target) => (target != *by || waiting.by == *by) && mine <= theirs,
+            OwnerChange::Add(_) | OwnerChange::Grant(_) => mine.0 <= theirs.0,
+        }
+    }
+
+    /// The strongest owner in the block at `height`.
+    pub fn strongest(&self, height: u64) -> Option<Owner> {
+        let now = self.at(height);
+        now.iter().copied().min_by_key(|o| self.rank(o))
+    }
+
     /// The owners as they stand in the block at `height`: with a waiting change of owners
     /// whose height has come.
     pub fn at(&self, height: u64) -> Vec<Owner> {
         let mut owners = self.owners.clone();
         match self.pending {
-            Some(Pending { change, lands }) if height >= lands => match change {
+            Some(Pending { change, lands, .. }) if height >= lands => match change {
                 OwnerChange::Add(owner) => {
                     if !owners.contains(&owner) {
                         owners.push(owner);
@@ -126,7 +186,7 @@ pub(crate) fn settle(s: &mut State, account: AccountId) {
     let Some(set) = s.owner_set(&account) else {
         return;
     };
-    let Some(Pending { change, lands }) = set.pending else {
+    let Some(Pending { change, lands, .. }) = set.pending else {
         return;
     };
     if height < lands {
@@ -154,11 +214,13 @@ fn set_of(s: &State, account: &AccountId, by: Owner) -> OwnerSet {
     })
 }
 
-/// Leaves a change to wait. The account's set is written down here if it was not.
-fn wait(s: &mut State, account: AccountId, mut set: OwnerSet, change: OwnerChange) {
+/// Leaves a change to wait, in the place of whatever weaker owner's change waited. The
+/// account's set is written down here if it was not.
+fn wait(s: &mut State, account: AccountId, mut set: OwnerSet, by: Owner, change: OwnerChange) {
     set.pending = Some(Pending {
         change,
         lands: s.height.saturating_add(s.params.owner_wait_blocks),
+        by,
     });
     let mut ring = s.keys.get(&account).cloned().unwrap_or_default();
     ring.authoriser = Authoriser::Owners(set);
@@ -177,7 +239,7 @@ pub(crate) fn add(
         return Err(Refusal::NotAllowed);
     }
     let set = set_of(s, &account, by);
-    if set.pending.is_some() {
+    if !set.may_replace(&by) {
         return Err(Refusal::OwnerPending);
     }
     if set.owners.contains(&owner) {
@@ -186,7 +248,7 @@ pub(crate) fn add(
     if set.owners.len() >= s.params.owners_most as usize {
         return Err(Refusal::OwnersFull);
     }
-    wait(s, account, set, OwnerChange::Add(owner));
+    wait(s, account, set, by, OwnerChange::Add(owner));
     Ok(())
 }
 
@@ -204,28 +266,38 @@ pub(crate) fn remove(
     if !set.owners.contains(&owner) {
         return Err(Refusal::NoSuchOwner);
     }
-    if set.pending.is_some() {
+    if !set.may_replace(&by) {
         return Err(Refusal::OwnerPending);
     }
     if set.owners.len() <= 1 {
         return Err(Refusal::LastOwner);
     }
-    wait(s, account, set, OwnerChange::Remove(owner));
+    wait(s, account, set, by, OwnerChange::Remove(owner));
     Ok(())
 }
 
-/// Drops the waiting change, whoever asked for it.
-pub(crate) fn cancel(s: &mut State, account: AccountId) -> Result<(), Refusal> {
-    let waiting = s
-        .owner_set(&account)
-        .is_some_and(|set| set.pending.is_some());
-    if !waiting {
+/// Drops the waiting change, if `by` may ([`OwnerSet::may_cancel`]).
+pub(crate) fn cancel(s: &mut State, account: AccountId, by: Owner) -> Result<(), Refusal> {
+    let Some(set) = s.owner_set(&account).filter(|set| set.pending.is_some()) else {
         return Err(Refusal::NothingPending);
+    };
+    if !set.may_cancel(&by) {
+        return Err(Refusal::Outranked);
     }
     if let Some(Authoriser::Owners(set)) = s.keys.get_mut(&account).map(|r| &mut r.authoriser) {
         set.pending = None;
     }
     Ok(())
+}
+
+/// Whether a transaction is a change of owners sent by the account's strongest owner. Such a
+/// transaction is outside the account's allowance of general transactions, which every owner
+/// spends: otherwise a weaker owner could spend it each hour and the strongest could never
+/// remove it.
+pub(crate) fn strongest_changes(s: &State, account: &AccountId, by: &Owner, body: &TxBody) -> bool {
+    matches!(body, TxBody::RemoveOwner { .. } | TxBody::CancelOwnerChange)
+        && s.owner_set(account)
+            .is_some_and(|set| set.strongest(s.height) == Some(*by))
 }
 
 /// Asks for a session key on any terms a key may have. It is authorised after the wait, with
@@ -240,11 +312,11 @@ pub(crate) fn later(
         return Err(Refusal::NotAllowed);
     }
     let set = set_of(s, &account, by);
-    if set.pending.is_some() {
+    if !set.may_replace(&by) {
         return Err(Refusal::OwnerPending);
     }
     let lands = s.height.saturating_add(s.params.owner_wait_blocks);
     keys::well_formed(&account, grant, lands, s.params.key_life_blocks)?;
-    wait(s, account, set, OwnerChange::Grant(*grant));
+    wait(s, account, set, by, OwnerChange::Grant(*grant));
     Ok(())
 }

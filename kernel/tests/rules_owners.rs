@@ -259,7 +259,8 @@ fn an_added_owner_waits_and_then_owns() {
         c.pending(u(1)),
         Some(Pending {
             change: OwnerChange::Add(phrase.0),
-            lands
+            lands,
+            by: Owner::Key(u(1).0),
         })
     );
     // Until the block at `lands` it is nobody.
@@ -377,11 +378,11 @@ fn any_owner_cancels_a_waiting_change_and_only_a_waiting_one() {
     c.skip(WAIT);
     let item = c.by(u(1), phrase, transfer(u(2), MINE));
     c.refuse_item(item, Refusal::NotOwner);
-    // The owner being removed may cancel its own removal.
+    // A removal is cancelled by the owner that asked for it.
     c.run(u(1), add(phrase.0));
-    c.skip(WAIT);
+    c.written(u(1), own(u(1)));
     c.run(u(1), remove(phrase.0));
-    c.run_by(u(1), phrase, TxBody::CancelOwnerChange);
+    c.run(u(1), TxBody::CancelOwnerChange);
     c.skip(WAIT);
     c.run_by(u(1), phrase, transfer(u(2), MINE));
     // A change whose wait is over has happened: there is nothing to cancel.
@@ -537,7 +538,8 @@ fn a_grant_over_the_ceilings_waits_and_any_owner_may_cancel_it() {
         c.pending(who),
         Some(Pending {
             change: OwnerChange::Grant(wide),
-            lands
+            lands,
+            by: me.0,
         })
     );
     let spend = || Item::Session {
@@ -664,4 +666,84 @@ fn an_account_that_does_not_exist_has_no_owner_to_speak_for_it() {
     let room = Lobby { tier: 0, room: 1 };
     let item = c.by(nobody, own(nobody), enter(room));
     c.refuse_item(item, Refusal::NoAccount);
+}
+
+#[test]
+fn a_weaker_owner_neither_cancels_nor_displaces_a_strongers_change() {
+    let mut c = chain();
+    // Account 1: its own key, then a phrase's key, then two passkeys, in that order of strength.
+    let (first, phrase, old, new) = (own(u(1)), plain(1), passkey(1), passkey(2));
+    for owner in [phrase, old, new] {
+        c.run(u(1), add(owner.0));
+        c.written(u(1), first);
+    }
+    // No owner cancels its own removal, whoever asked for it and however strong it is.
+    c.run_by(u(1), old, remove(first.0));
+    c.refuse_by(u(1), first, TxBody::CancelOwnerChange, Refusal::Outranked);
+    // (An owner that asked for its own removal may think again.)
+    c.run_by(u(1), first, remove(first.0));
+    c.run_by(u(1), first, TxBody::CancelOwnerChange);
+    c.run_by(u(1), old, remove(first.0));
+    // But a stronger owner puts its own change in the place of a weaker's.
+    c.run_by(u(1), first, remove(old.0));
+    assert_eq!(c.pending(u(1)).unwrap().by, first.0);
+    // The weaker owners can neither cancel that nor take its place, by asking for anything.
+    for weaker in [phrase, old, new] {
+        c.refuse_by(u(1), weaker, TxBody::CancelOwnerChange, Refusal::Outranked);
+        c.refuse_by(u(1), weaker, add(plain(3).0), Refusal::OwnerPending);
+        c.refuse_by(u(1), weaker, remove(first.0), Refusal::OwnerPending);
+    }
+    // Nor does the owner that asked move its own by asking again: it cancels first.
+    c.refuse_by(u(1), first, remove(new.0), Refusal::OwnerPending);
+    c.written(u(1), first);
+    assert_eq!(c.owners(u(1)), vec![first.0, phrase.0, new.0]);
+
+    // A passkey never cancels a plain key's change, and a plain key cancels a passkey's.
+    c.run_by(u(1), phrase, add(plain(4).0));
+    c.refuse_by(u(1), new, TxBody::CancelOwnerChange, Refusal::Outranked);
+    c.run_by(u(1), first, TxBody::CancelOwnerChange);
+    c.run_by(u(1), new, add(passkey(3).0));
+    c.run_by(u(1), phrase, TxBody::CancelOwnerChange);
+
+    // Among owners of one kind: any of them stops an owner being added or a grant that waits,
+    // so that any device can stop what a tricked tap asked for; a removal, only one at least
+    // as strong as the one that asked.
+    c.run_by(u(1), new, add(old.0));
+    c.written(u(1), first);
+    // The passkeys are now `new`, then `old`: the one written down earlier is the stronger.
+    c.run_by(u(1), new, add(passkey(3).0));
+    c.run_by(u(1), old, TxBody::CancelOwnerChange);
+    c.run_by(u(1), new, remove(old.0));
+    c.refuse_by(u(1), old, TxBody::CancelOwnerChange, Refusal::Outranked);
+    c.run_by(u(1), new, TxBody::CancelOwnerChange);
+    c.run_by(u(1), old, remove(new.0));
+    c.refuse_by(u(1), new, TxBody::CancelOwnerChange, Refusal::Outranked);
+    // The stronger passkey, whose removal it is, takes its place with a removal of its own.
+    c.run_by(u(1), new, remove(old.0));
+    c.written(u(1), new);
+    assert_eq!(c.owners(u(1)), vec![first.0, phrase.0, new.0]);
+}
+
+#[test]
+fn the_strongest_owners_removals_are_outside_the_allowance_the_owners_share() {
+    let mut c = chain();
+    let (first, thief) = (own(u(1)), plain(1));
+    c.run(u(1), add(thief.0));
+    c.written(u(1), first);
+    // A weaker owner spends the account's whole allowance of general transactions.
+    let most = c.s.params.general_allowance;
+    while c.s.accounts.get(&u(1)).unwrap().lane.general < most {
+        c.run_by(u(1), thief, transfer(u(2), 1));
+    }
+    let spent = c.by(u(1), first, transfer(u(2), 1));
+    c.refuse_item(spent, Refusal::AllowanceSpent);
+    // The strongest still removes it, and cancels; the weaker can do neither.
+    let weak = c.by(u(1), thief, remove(first.0));
+    c.refuse_item(weak, Refusal::AllowanceSpent);
+    c.run_by(u(1), first, remove(thief.0));
+    c.run_by(u(1), first, TxBody::CancelOwnerChange);
+    c.run_by(u(1), first, remove(thief.0));
+    c.skip(WAIT);
+    let gone = c.by(u(1), thief, transfer(u(2), 1));
+    c.refuse_item(gone, Refusal::NotOwner);
 }

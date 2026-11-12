@@ -12,6 +12,7 @@ use std::collections::BTreeSet;
 
 use mine_kernel::invariants::{check_block, issued_mine, total_mine};
 use mine_kernel::testkit::{block, home_of, named, quick_params, Script};
+// (`strongest_ends_alone` plays a script whole, with `testkit::play`.)
 use mine_kernel::{
     apply, AccountId, BlockInputs, Effect, Item, Owner, Params, Refusal, State, TxBody,
 };
@@ -148,7 +149,7 @@ fn run(params: Params, data: &[u8], most_blocks: usize) -> Seen {
                 [Item::Session { tx, .. }] => Some(tx.signer),
                 _ => None,
             };
-            for (account, _) in next.keys.iter() {
+            for account in next.keys.keys() {
                 let (was, now) = (state.owner_set(account), next.owner_set(account));
                 if was == now || actor == Some(*account) {
                     continue;
@@ -161,7 +162,8 @@ fn run(params: Params, data: &[u8], most_blocks: usize) -> Seen {
                                 was.pending,
                                 Some(mine_kernel::Pending {
                                     change: mine_kernel::OwnerChange::Grant(_),
-                                    lands
+                                    lands,
+                                    ..
                                 }) if lands <= height
                             )
                     });
@@ -169,7 +171,7 @@ fn run(params: Params, data: &[u8], most_blocks: usize) -> Seen {
                     seen.changed_by_other = Some(height);
                 }
             }
-            for (account, _) in next.accounts.iter() {
+            for account in next.accounts.keys() {
                 // An owner now, and an owner once whatever waits has come to hold.
                 if owners(&next, account, height).is_empty()
                     || owners(&next, account, u64::MAX).is_empty()
@@ -214,6 +216,108 @@ fn params() -> Params {
     p
 }
 
+/// From the state a script leaves, the holder of an account's strongest owner removes every
+/// other owner, while the others sign whatever `noise` makes of them after it in every block:
+/// changes of owners, cancellings, and transfers that spend the account's shared allowance.
+/// Returns the first account for which it did not end as the only owner within the bound:
+/// for each other owner, the wait and one block, and two blocks more.
+fn strongest_ends_alone(params: Params, data: &[u8], noise: &[u8]) -> Option<(AccountId, u64)> {
+    use mine_kernel::testkit::{id, play};
+    use mine_kernel::{OwnerChange, Tx};
+    let wait = params.owner_wait_blocks;
+    let most = u64::from(params.owners_most);
+    let (start, _) = play(params, data, 400, |_, _, _, _| {}).unwrap_or_else(|f| panic!("{f:?}"));
+    let accounts: Vec<AccountId> = start
+        .keys
+        .keys()
+        .filter(|a| start.owner_set(a).is_some())
+        .copied()
+        .collect();
+    for account in accounts {
+        let mut state = start.clone();
+        let mut g = Script::new(noise);
+        let height = state.height + 1;
+        let strongest = state.owner_set(&account)?.strongest(height)?;
+        let bound = (most - 1) * (wait + 1) + 2;
+        let mut alone = false;
+        for _ in 0..=bound {
+            let height = state.height + 1;
+            let set = state.owner_set(&account).expect("owners stay written");
+            let now = set.at(height);
+            let others: Vec<Owner> = now.iter().copied().filter(|o| *o != strongest).collect();
+            let waiting = set.pending.filter(|p| p.lands > height);
+            if others.is_empty() && waiting.is_none() {
+                alone = true;
+                break;
+            }
+            // The strongest owner's one move: let its own removal wait; cancel anything else
+            // of its own; put a removal in the place of anything a weaker owner asked for.
+            let ask = match waiting {
+                Some(p) if p.by == strongest => match p.change {
+                    OwnerChange::Remove(target) if target != strongest => None,
+                    _ => Some(TxBody::CancelOwnerChange),
+                },
+                _ => others.first().map(|o| TxBody::RemoveOwner { owner: *o }),
+            };
+            let mut nonce = state.accounts.get(&account).map_or(0, |a| a.nonce);
+            let mut items = Vec::new();
+            let mut sign = |by: Owner, body: TxBody, items: &mut Vec<Item>| {
+                items.push(Item::Owner {
+                    by,
+                    home: home_of(&by),
+                    tx: Tx {
+                        signer: account,
+                        nonce,
+                        body,
+                    },
+                });
+                nonce += 1;
+            };
+            if let Some(body) = ask {
+                sign(strongest, body, &mut items);
+            }
+            // Whatever the weaker owners sign, after it.
+            for _ in 0..g.below(6) {
+                if others.is_empty() {
+                    break;
+                }
+                let by = others[g.below(others.len())];
+                let victim = now[g.below(now.len())];
+                let body = match g.below(6) {
+                    0 => TxBody::CancelOwnerChange,
+                    1 => TxBody::RemoveOwner { owner: strongest },
+                    2 => TxBody::RemoveOwner { owner: victim },
+                    3 => TxBody::AddOwner {
+                        owner: Owner::Key([90 + g.below(4) as u8; 32]),
+                    },
+                    4 => TxBody::AddOwner { owner: victim },
+                    _ => TxBody::Transfer {
+                        to: id(1 + g.below(8) as u8),
+                        asset: mine_kernel::Asset::Mine,
+                        amount: 1,
+                        tag: 0,
+                    },
+                };
+                sign(by, body, &mut items);
+            }
+            let inputs = BlockInputs {
+                height,
+                time_ms: state.time_ms,
+                beacon: None,
+                items,
+            };
+            let (next, effects) = apply(&state, &inputs);
+            check_block(&state, &next, &effects)
+                .unwrap_or_else(|breach| panic!("{breach:?} at {}", inputs.height));
+            state = next;
+        }
+        if !alone {
+            return Some((account, state.height));
+        }
+    }
+    None
+}
+
 fn scripts(most: usize) -> impl Strategy<Value = Vec<u8>> {
     vec(any::<u8>(), 0..most)
 }
@@ -246,6 +350,19 @@ proptest! {
     fn owners_change_only_by_their_own_act_after_the_wait_and_never_to_none(data in scripts(60_000)) {
         let seen = run(params(), &data, 20_000);
         prop_assert!(sound(&seen).is_ok(), "{:?}", seen);
+    }
+
+    /// From any state a script reaches, whatever the weaker owners sign after it in each block,
+    /// the holder of an account's strongest owner (a plain key before a passkey, the older
+    /// before the newer) ends as its only owner within a bounded number of blocks: no owner
+    /// can be made unremovable, cancel its own removal for ever, or keep the one waiting place.
+    #[test]
+    fn the_strongest_owner_can_always_end_as_the_only_one(
+        data in scripts(12_000),
+        noise in scripts(4_000),
+    ) {
+        let stuck = strongest_ends_alone(quick_params(), &data, &noise);
+        prop_assert!(stuck.is_none(), "{:?}", stuck);
     }
 }
 

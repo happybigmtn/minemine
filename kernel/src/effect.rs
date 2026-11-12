@@ -119,7 +119,8 @@ pub enum Refusal {
     /// A passkey asked for something only a plain key may sign: its prompt does not show what
     /// is signed, so it signs only what is bounded or delayed.
     NeedsKey,
-    /// The account already has a change waiting. One waits at a time.
+    /// The account already has a change waiting, asked for by an owner at least as strong. One
+    /// waits at a time.
     OwnerPending,
     /// The owner to add is already an owner.
     OwnerExists,
@@ -131,6 +132,9 @@ pub enum Refusal {
     LastOwner,
     /// There is no waiting change to cancel.
     NothingPending,
+    /// The waiting change is not this owner's to cancel: it removes this owner, or a stronger
+    /// owner asked for it.
+    Outranked,
 }
 
 /// Why a table's buy-ins went back in full.

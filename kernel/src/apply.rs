@@ -344,6 +344,10 @@ fn transact(
         return Err(Refusal::BadNonce);
     }
     let play = matches!(tx.body, TxBody::Enter { .. } | TxBody::Leave { .. });
+    // The strongest owner's removals and cancellings are never refused for the allowance the
+    // account's owners share (`owners::strongest_changes`). They are counted in it, and the
+    // block's lane still holds them.
+    let free = owners::strongest_changes(s, &who, &by, &tx.body);
     if play {
         if lanes.play >= s.params.play_lane {
             return Err(Refusal::LaneFull);
@@ -357,7 +361,7 @@ fn transact(
         } else {
             0
         };
-        if used >= s.params.general_allowance {
+        if used >= s.params.general_allowance && !free {
             return Err(Refusal::AllowanceSpent);
         }
     }
@@ -541,7 +545,7 @@ fn carry_out(s: &mut State, tx: &Tx, signed: Signed) -> Result<(), Refusal> {
         // A session key never reaches these: `keys::price` refuses it first.
         TxBody::AddOwner { owner } => owners::add(s, who, owner_of(who, signed)?, *owner),
         TxBody::RemoveOwner { owner } => owners::remove(s, who, owner_of(who, signed)?, *owner),
-        TxBody::CancelOwnerChange => owner_of(who, signed).and_then(|_| owners::cancel(s, who)),
+        TxBody::CancelOwnerChange => owners::cancel(s, who, owner_of(who, signed)?),
         TxBody::AuthoriseLater { grant } => owners::later(s, who, owner_of(who, signed)?, grant),
     }
 }

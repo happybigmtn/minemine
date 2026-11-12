@@ -195,6 +195,10 @@ fn covered_by(why: Refusal) -> (&'static str, &'static str) {
         Refusal::NoSuchOwner => (OWNERS, "an_owner_that_is_not_one_cannot_be_removed"),
         Refusal::OwnersFull => (OWNERS, "an_account_has_at_most_six_owners"),
         Refusal::LastOwner => (OWNERS, "the_last_owner_cannot_be_removed"),
+        Refusal::Outranked => (
+            OWNERS,
+            "a_weaker_owner_neither_cancels_nor_displaces_a_strongers_change",
+        ),
         Refusal::NothingPending => (
             OWNERS,
             "any_owner_cancels_a_waiting_change_and_only_a_waiting_one",
@@ -204,7 +208,7 @@ fn covered_by(why: Refusal) -> (&'static str, &'static str) {
 
 /// Every refusal. `covered_by` keeps this honest: a variant missing here is still a compile error
 /// there, and the count below is checked against the kernel's own source.
-const ALL: [Refusal; 59] = [
+const ALL: [Refusal; 60] = [
     Refusal::WrongHeight,
     Refusal::TimeWentBack,
     Refusal::NoAccount,
@@ -264,6 +268,7 @@ const ALL: [Refusal; 59] = [
     Refusal::OwnersFull,
     Refusal::LastOwner,
     Refusal::NothingPending,
+    Refusal::Outranked,
 ];
 
 /// The text of one test function in a test file: from its `fn` line to the next line that is a

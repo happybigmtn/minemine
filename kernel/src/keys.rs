@@ -96,6 +96,7 @@ impl KeyRing {
                     Some(Pending {
                         change: OwnerChange::Grant(grant),
                         lands,
+                        ..
                     }),
                 ..
             }) if height >= *lands => Some(grant),
