@@ -3,7 +3,7 @@
 
 use crate::effect::{Effect, Refusal};
 use crate::input::{BlockInputs, ChainInput, Change, Item, Signed, TableInput, Tx, TxBody};
-use crate::keys::{self, Cost};
+use crate::keys::{self, Counted};
 use crate::num::{add, Amount};
 use crate::state::{Instructions, Notice, State};
 use crate::types::{AccountId, Asset, Lobby, PlaceHolder, RuleAccount, TableId};
@@ -426,14 +426,15 @@ fn transact_for(s: &mut State, key: AccountId, tx: &Tx, lanes: &mut Lanes) -> Re
     if scope & needs != needs {
         return Err(Refusal::OutOfScope);
     }
-    match cost {
-        Cost::Free => {}
-        Cost::Spend(amount) => {
+    let amount = cost.amount;
+    match cost.kind {
+        Counted::Free => {}
+        Counted::Spend => {
             if spent.checked_add(amount).is_none_or(|all| all > limit) {
                 return Err(Refusal::OverLimit);
             }
         }
-        Cost::Tip(amount) => {
+        Counted::Tip => {
             if tipped.checked_add(amount).is_none_or(|all| all > tips) {
                 return Err(Refusal::OverTips);
             }
@@ -442,10 +443,10 @@ fn transact_for(s: &mut State, key: AccountId, tx: &Tx, lanes: &mut Lanes) -> Re
     carry_out(s, tx, Signed::Session(key))?;
     // Counted only once the transaction's own rule has carried it out: a refusal moved nothing.
     let live = session_key(s, who, key)?;
-    match cost {
-        Cost::Free => {}
-        Cost::Spend(amount) => live.spent = add(live.spent, amount),
-        Cost::Tip(amount) => live.tipped = add(live.tipped, amount),
+    match cost.kind {
+        Counted::Free => {}
+        Counted::Spend => live.spent = add(live.spent, amount),
+        Counted::Tip => live.tipped = add(live.tipped, amount),
     }
     Ok(())
 }

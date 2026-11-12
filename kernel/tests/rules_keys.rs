@@ -156,7 +156,7 @@ impl Keys for Chain {
 
     /// Empty blocks until the next block is the first of a key's day.
     fn to_day_start(&mut self) {
-        while (self.s.height + 1) % DAY_BLOCKS != 0 {
+        while !(self.s.height + 1).is_multiple_of(DAY_BLOCKS) {
             self.block(vec![]);
         }
     }
@@ -738,7 +738,7 @@ fn the_limit_counts_within_a_day_of_blocks_and_begins_again_at_the_next() {
     c.run_by(u(1), k(1), enter(LOWEST));
     c.run_by(u(1), k(1), tip(u(2), MINE));
     // In the day's last block the count still stands.
-    while (c.s.height + 2) % DAY_BLOCKS != 0 {
+    while !(c.s.height + 2).is_multiple_of(DAY_BLOCKS) {
         c.block(vec![]);
     }
     c.refuse_by(u(1), k(1), tip(u(2), 1), Refusal::OverTips);

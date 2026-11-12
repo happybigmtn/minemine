@@ -85,15 +85,48 @@ impl KeyRing {
     }
 }
 
-/// What a transaction of a session key would cost it, were it carried out.
+/// What kind of cost a session key's transaction has.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Cost {
+pub(crate) enum Counted {
     /// Nothing.
     Free,
-    /// This much of the day's limit.
-    Spend(Amount),
-    /// This much of the day's tip allowance.
-    Tip(Amount),
+    /// Against the day's limit.
+    Spend,
+    /// Against the day's tip allowance.
+    Tip,
+}
+
+/// What a transaction of a session key would cost it, were it carried out.
+///
+/// The amount sits beside the kind and is not a payload of it: an enum that carries a 128-bit
+/// number crashes the Kani compiler (`chain/proofs/README.md`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Cost {
+    /// What it counts against.
+    pub kind: Counted,
+    /// How much. Zero when free.
+    pub amount: Amount,
+}
+
+impl Cost {
+    const FREE: Cost = Cost {
+        kind: Counted::Free,
+        amount: 0,
+    };
+
+    fn spend(amount: Amount) -> Cost {
+        Cost {
+            kind: Counted::Spend,
+            amount,
+        }
+    }
+
+    fn tip(amount: Amount) -> Cost {
+        Cost {
+            kind: Counted::Tip,
+            amount,
+        }
+    }
 }
 
 /// What Embers are worth in MINE at the pool's price as the last block left it, rounded up. With
@@ -116,20 +149,20 @@ pub(crate) fn price(s: &State, body: &TxBody) -> Result<(u8, Cost), Refusal> {
         // on purpose to seats of the thief's choosing. The account's own key buys in to a room.
         TxBody::Enter { lobby } if lobby.room != 0 => return Err(Refusal::OutOfScope),
         // A tier that does not exist costs nothing here and is refused by its own rule.
-        TxBody::Enter { lobby } => (PLAY, Cost::Spend(s.buy_in(lobby.tier).unwrap_or(0))),
-        TxBody::Leave { .. } => (PLAY, Cost::Free),
-        TxBody::Swap { sell, amount, .. } => (TRADE, Cost::Spend(sold(s, *sell, *amount))),
+        TxBody::Enter { lobby } => (PLAY, Cost::spend(s.buy_in(lobby.tier).unwrap_or(0))),
+        TxBody::Leave { .. } => (PLAY, Cost::FREE),
+        TxBody::Swap { sell, amount, .. } => (TRADE, Cost::spend(sold(s, *sell, *amount))),
         // A waiting swap that stakes what it buys would lock the account's MINE for a term.
         TxBody::SetWaiting {
             then_stake: true, ..
         } => return Err(Refusal::OutOfScope),
-        TxBody::SetWaiting { sell, amount, .. } => (TRADE, Cost::Spend(sold(s, *sell, *amount))),
-        TxBody::CancelWaiting => (TRADE, Cost::Free),
+        TxBody::SetWaiting { sell, amount, .. } => (TRADE, Cost::spend(sold(s, *sell, *amount))),
+        TxBody::CancelWaiting => (TRADE, Cost::FREE),
         TxBody::Transfer {
             asset: Asset::Mine,
             amount,
             ..
-        } => (TIP, Cost::Tip(*amount)),
+        } => (TIP, Cost::tip(*amount)),
         TxBody::Authorise { .. } | TxBody::RevokeKey { .. } => return Err(Refusal::NotOwner),
         // Embers sent, an invite, a grant, a delegation, a stake in any form and the standing
         // instructions are the account's own key's.

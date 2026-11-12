@@ -7,7 +7,7 @@ The harnesses of the proof trial that `docs/build/PROOF-TRIAL.md` defines. That 
 | Path | What |
 |---|---|
 | `src/table.rs` | Invariant 7, the table pool, on `mine_kernel::rules::divide` and `divide_pool`. Four harnesses, all proven |
-| `src/supply.rs` | Invariant 1, supply, on `mine_kernel::apply_in_place`. Ten harnesses: a block with no item, which is proven; the store alone, which is proven; eight blocks with one item each, none proven |
+| `src/supply.rs` | Invariant 1, supply, on `mine_kernel::apply_in_place`. Twelve harnesses: a block with no item, which is proven; the store alone, which is proven; ten blocks with one item each, none proven. Two of the ten are the keys lane's: a session key's transfer, and an authorisation or revocation of one (`docs/build/KEYS.md`) |
 | `src/model.rs` | What the harnesses assume in place of 128-bit division, and why |
 | `src/pool.rs` | Empty: the batch's quote is next |
 | `bend/LAWS.bend`, `bend/PROOF.bend` | The smallest form of invariant 1 in Bend 2: a transfer conserves supply. Proven |
@@ -76,6 +76,18 @@ The last lines of the first:
 VERIFICATION:- SUCCESSFUL
 Verification Time: 53.868782s
 ```
+
+## The keys lane, 2026-11-12
+
+The kernel's state gained the session keys' rings (`State::keys`). On a machine at load 8:
+
+| Harness | Result | Bounds | Time |
+|---|---|---|---|
+| `supply::supply_is_conserved_by_an_empty_block` | SUCCESSFUL | As in the second run, on the state with the rings | 129.2 s |
+| `supply::supply_is_conserved_by_authorising_and_revoking_a_session_key` | Not finished: stopped by its limit after 9 minutes | One holder with one session key on any terms; an authorisation of any key on any terms or a revocation, signed by the account's key or by the session key | |
+| `supply::supply_is_conserved_by_a_session_keys_transfer` | Not run | One holder with one session key on any terms and counts; a transfer of any amount | |
+
+The compiler crash of item 1 below was met again: the cost of a session key's transaction was first an enum with a 128-bit amount in two of its variants, returned inside a `Result`, and no map was involved. The amount now sits beside the kind (`keys::Cost`). So the rule is wider than item 1 states it: keep 128-bit numbers out of enums the rules pass around.
 
 ## What was learned about the tool
 
