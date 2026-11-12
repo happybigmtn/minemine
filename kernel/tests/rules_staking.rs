@@ -919,6 +919,15 @@ fn inviting(incentive_embers: Amount) -> Params {
     p.invite_to_day = 3;
     p.newcomer_weeks = 1;
     p.incentive_embers = incentive_embers;
+    unguarded(p)
+}
+
+/// The rule of GDD 9.5 as it is worded, with the proposed guards switched off.
+fn unguarded(mut p: Params) -> Params {
+    p.newcomer_rake_cap_bps = 0;
+    p.newcomer_week_heats = 1;
+    p.inviter_active_first = false;
+    p.inviter_cap_buy_ins = 0;
     p
 }
 
@@ -1038,7 +1047,7 @@ fn a_newcomer_is_kept_only_from_its_thirtieth_day_and_with_play_in_three_of_the_
             _ => None,
         })
     };
-    let mut c = staking();
+    let mut c = staking_with(unguarded(settled()));
     c.run(u(4), stake(100 * MINE, 0));
     // Accounts 1 and 2 play in the weeks of days 14, 21 and 28; accounts 3 and 4 only in the last two.
     c.goto(14, 0, vec![]);
@@ -1056,6 +1065,111 @@ fn a_newcomer_is_kept_only_from_its_thirtieth_day_and_with_play_in_three_of_the_
     assert_eq!(c.embers_of(u(3)), 0);
     // Three weeks on, one of the last four weeks has play in it.
     assert_eq!(newcomers(&c.goto(49, 23, vec![])), 0);
+}
+
+// ---- What one owner of many accounts can draw (the guards are proposed, not the owner's) ----
+
+/// One owner: a hub account that has played, eight accounts it invites the next day with 60 MINE
+/// each, and three heats at the 10 MINE tier for each of them among themselves, once. Then
+/// eighteen days of payments. Returns the rake the eight paid and what the owner's nine accounts
+/// were paid in Embers, counted in MINE at the pool's price of 1,000 MINE an Ember.
+fn farm(guards: fn(Params) -> Params) -> (Amount, Amount, Chain) {
+    let mut p = settled();
+    p.staking_after_days = 1;
+    p.invite_from_day = 1;
+    p.invite_to_day = 20;
+    p.newcomer_weeks = 1;
+    let mut c = Chain::new(guards(p));
+    c.open_tables();
+    c.fund(&[(u(1), 4), (u(2), 4)]);
+    lowest_heat(&mut c, 0, u(1), u(2));
+    c.goto(1, 0, vec![]);
+    c.run(u(2), stake(100 * MINE, 0));
+    let accounts: Vec<AccountId> = (30..38).map(u).collect();
+    for account in &accounts {
+        c.run(
+            u(1),
+            TxBody::Invite {
+                to: *account,
+                amount: 60 * MINE,
+            },
+        );
+    }
+    let mut table = 1;
+    for pair in accounts.chunks(2) {
+        for _ in 0..3 {
+            batched_heat(&mut c, table, pair[0], pair[1]);
+            table += 1;
+        }
+    }
+    let rake: Amount = accounts.iter().map(|a| c.s.accounts[a].rake_paid).sum();
+    assert_eq!(rake, 8 * 6 * MINE / 10);
+    for day in 2..20 {
+        c.goto(day, 23, vec![]);
+    }
+    let embers: Amount =
+        accounts.iter().map(|a| c.embers_of(*a)).sum::<Amount>() + c.embers_of(u(1));
+    (rake, embers * 1_000, c)
+}
+
+#[test]
+fn as_the_rule_is_worded_one_owner_of_eight_accounts_draws_thousands_of_times_the_rake_it_paid() {
+    let (rake, drawn, _) = farm(unguarded);
+    // 4.8 MINE of rake, once. Each account asks for 50 MINE's worth a day and the hub a quarter
+    // as much again: 500 MINE's worth a day for eighteen days.
+    assert_eq!(rake, 48 * MINE / 10);
+    assert_eq!(drawn, 9_000 * MINE);
+    assert_eq!(drawn / rake, 1_875);
+}
+
+#[test]
+fn with_the_proposed_guards_the_same_owner_draws_no_more_than_the_rake_it_paid() {
+    let (rake, drawn, c) = farm(|p| p);
+    // Each account is paid 0.8 of its own 0.6 MINE of rake over its life, and the hub a quarter
+    // as much again: 0.48 and 0.12 for each of the eight.
+    assert_eq!(drawn, 8 * 60 * MINE / 100);
+    assert_eq!(drawn, rake);
+    assert_eq!(c.s.accounts[&u(30)].newcomer_drawn, 48 * MINE / 100);
+    // The rest of every day's budget went to the staker.
+    assert!(c.embers_of(u(2)) > 18 * 200 * EMBER);
+}
+
+#[test]
+fn each_guard_alone_bounds_what_the_owner_draws() {
+    // One heat a week does not make a kept newcomer when a week needs three: with three heats
+    // played in one week the eight qualify, with the guard at four they do not.
+    let (_, drawn, _) = farm(|p| {
+        let mut p = unguarded(p);
+        p.newcomer_week_heats = 4;
+        p
+    });
+    assert_eq!(drawn, 0);
+    // The newcomers one account invited ask for 200 lowest buy-ins a day between them, not 400;
+    // the hub's quarter follows.
+    let (_, drawn, _) = farm(|p| {
+        let mut p = unguarded(p);
+        p.inviter_cap_buy_ins = 200;
+        p
+    });
+    assert_eq!(drawn, 18 * 250 * MINE);
+    // An inviter that had not played or staked before its newcomers existed is paid nothing.
+    let (_, drawn, c) = farm(|p| {
+        let mut p = unguarded(p);
+        p.inviter_active_first = true;
+        p
+    });
+    assert_eq!(
+        drawn,
+        9_000 * MINE,
+        "the hub played on day 0, before it invited"
+    );
+    assert_eq!(c.s.accounts[&u(1)].active_day, 1);
+    let mut late = c.clone();
+    late.s.accounts.get_mut(&u(1)).unwrap().active_day = 3;
+    let before = late.embers_of(u(1));
+    late.goto(20, 0, vec![]);
+    batched_heat(&mut late, 100, u(30), u(31));
+    assert_eq!(late.embers_of(u(1)), before);
 }
 
 #[test]

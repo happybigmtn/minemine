@@ -113,9 +113,17 @@ pub struct Account {
     pub lane: LaneUse,
     /// The last week (seven days, counted from genesis) in which it paid rake at a batched tier.
     pub play_week: u64,
-    /// The weeks it did so, as bits: bit 0 is `play_week`, bit 1 the week before, to bit 3
-    /// (GDD 9.5, "A kept newcomer").
+    /// The weeks it did so often enough to count, as bits: bit 0 is `play_week`, bit 1 the week
+    /// before, to bit 3 (GDD 9.5, "A kept newcomer"; `Params::newcomer_week_heats`).
     pub play_weeks: u8,
+    /// Heats it finished at a batched tier in `play_week`.
+    pub week_heats: u32,
+    /// All the rake it has paid at batched tiers: its seat's equal part of each pool's rake.
+    pub rake_paid: Amount,
+    /// What it has been paid as a kept newcomer, in MINE at the price each payment was made at.
+    pub newcomer_drawn: Amount,
+    /// The day it first finished a heat at a public table or staked, plus one; zero if never.
+    pub active_day: u64,
 }
 
 /// A stake (GDD 9.6).

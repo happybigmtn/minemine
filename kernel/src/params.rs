@@ -219,6 +219,25 @@ pub struct Params {
     pub invite_to_day: u64,
     /// It is kept if it paid rake at a batched tier in at least this many of the last four weeks: 3.
     pub newcomer_weeks: u8,
+
+    // ---- Guards on the incentive Embers. Each is PROPOSED by the kernel lane after a security
+    // review and the island model's own finding (GDD 9.5, "What an owner of many accounts can
+    // still do"), and is not the owner's: as 9.5 words the rule, an owner of many accounts that
+    // names its own account as inviter draws 62.5 lowest buy-ins a day for each account, for a
+    // few heats a month. Each guard is a parameter and has a value that switches it off. ----
+    /// A newcomer is paid, over its whole life, Embers worth at most this many basis points of the
+    /// rake it has itself paid at batched tiers: 8,000, so that with its inviter's quarter an
+    /// owner of both draws no more than the rake paid. Zero switches the guard off. [Proposed]
+    pub newcomer_rake_cap_bps: u32,
+    /// A week counts toward "kept" only with at least this many heats finished at a batched tier
+    /// in it: 3, one sitting. One or zero counts any heat. [Proposed]
+    pub newcomer_week_heats: u32,
+    /// Whether an inviter is paid only if it had played a heat at a public table or staked on a
+    /// day before the newcomer's account existed. [Proposed]
+    pub inviter_active_first: bool,
+    /// The most that the newcomers one account invited may ask for in a day together, in lowest
+    /// buy-ins: 200, four newcomers' whole asks. Zero switches the guard off. [Proposed]
+    pub inviter_cap_buy_ins: u32,
     /// The backstop: the epoch at which the last batch runs if no Big Bang was announced: 35,040.
     pub backstop_epoch: u64,
     /// Days of notice before the Big Bang, which is also the length of the staking window: 30.
@@ -326,6 +345,10 @@ impl Params {
             invite_from_day: 30,
             invite_to_day: 120,
             newcomer_weeks: 3,
+            newcomer_rake_cap_bps: 8_000,
+            newcomer_week_heats: 3,
+            inviter_active_first: true,
+            inviter_cap_buy_ins: 200,
             backstop_epoch: 35_040,
             window_days: 30,
             big_bang_min_days: 180,

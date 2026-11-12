@@ -581,10 +581,19 @@ fn a_heat_settled_at_a_batched_tier_earns_each_seat_its_buy_in_in_rake_credits()
     assert_eq!(c.credits_of(u(2)), 10 * MINE);
     assert_eq!(c.credits_of(u(3)), 110 * MINE);
     assert_eq!(c.credits_of(u(4)), 100 * MINE);
-    // The week counts toward a kept newcomer for every seat (GDD 9.5); nothing is kept of the rake.
-    for n in 1..=4 {
-        assert_eq!(c.s.accounts[&u(n)].play_weeks, 1);
-    }
+    // Each heat counts toward a kept newcomer's week for every seat, with the rake its seat
+    // paid: 2% of its buy-in (GDD 9.5). Nothing is paid back for it.
+    let played = |n: u8| {
+        (
+            c.s.accounts[&u(n)].week_heats,
+            c.s.accounts[&u(n)].rake_paid,
+        )
+    };
+    assert_eq!(played(1), (1, 2 * MINE / 10));
+    assert_eq!(played(3), (2, 2 * MINE / 10 + 2 * MINE));
+    assert_eq!(played(4), (1, 2 * MINE));
+    // One heat is not yet a week that counts: a week needs three (proposed).
+    assert_eq!(c.s.accounts[&u(1)].play_weeks, 0);
 }
 
 #[test]
@@ -783,8 +792,8 @@ fn a_session_keys_winnings_go_to_its_owner_and_never_back_to_the_key() {
     assert_eq!((c.credits_of(u(1)), c.credits_of(u(50))), (10 * MINE, 0));
     assert_eq!(
         (
-            c.s.accounts[&u(1)].play_weeks,
-            c.s.accounts[&u(50)].play_weeks
+            c.s.accounts[&u(1)].week_heats,
+            c.s.accounts[&u(50)].week_heats
         ),
         (1, 0)
     );

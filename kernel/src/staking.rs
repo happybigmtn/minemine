@@ -59,6 +59,11 @@ pub(crate) fn stake(
         next.lock_end_day = end;
     }
     let bound = s.take_for_stake(who, amount)?;
+    let today = s.day + 1;
+    let account = s.account(who);
+    if account.active_day == 0 {
+        account.active_day = today;
+    }
     next.staked = add(next.staked, amount);
     next.bound = add(next.bound, bound);
     s.stakes.insert(who, next);

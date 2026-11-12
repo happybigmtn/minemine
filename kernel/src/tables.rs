@@ -422,17 +422,27 @@ pub(crate) fn settle(
     // Rake credits, and the week counted toward a kept newcomer: only for a heat played to the
     // end at a batched tier, where the chain chose the table (GDD 9.7; 9.5, "A kept newcomer").
     // Nothing is paid back for rake.
-    if !fault && table.kind == TableKind::Batched {
-        let week = s.day / 7;
-        for seat in &table.seats {
-            let Some(who) = earner(s, seat.payee) else {
-                continue;
-            };
-            let account = s.account(who);
+    let (week, today) = (s.day / 7, s.day + 1);
+    let enough = s.params.newcomer_week_heats.max(1);
+    let seat_rake = add(add(burned, places), stakers) / table.seats.len() as Amount;
+    for seat in &table.seats {
+        let Some(who) = earner(s, seat.payee) else {
+            continue;
+        };
+        let account = s.account(who);
+        if !fault && table.kind != TableKind::Room && account.active_day == 0 {
+            account.active_day = today;
+        }
+        if !fault && table.kind == TableKind::Batched {
             account.credits = add(account.credits, table.buy_in);
-            account.play_weeks =
-                crate::rules::weeks_played(account.play_weeks, account.play_week, week) | 1;
+            account.rake_paid = add(account.rake_paid, seat_rake);
+            let weeks = crate::rules::weeks_played(account.play_weeks, account.play_week, week);
+            if account.play_week != week {
+                account.week_heats = 0;
+            }
+            account.week_heats = account.week_heats.saturating_add(1);
             account.play_week = week;
+            account.play_weeks = weeks | (account.week_heats >= enough) as u8;
         }
     }
     for (seat, amount) in table.seats.iter().zip(split) {
