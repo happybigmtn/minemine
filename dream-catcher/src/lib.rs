@@ -528,7 +528,8 @@ fn take(o: &Options, k: usize) -> i128 {
 /// is worth the same, `level`, and a number worth less even alone is never picked. Found in whole
 /// numbers: for a level, each number's chance is the most at which it is still worth the level
 /// (a halving: its worth falls as its chance rises), and the level is the highest at which the
-/// chances add up to at least one (a halving over the level). With x = q P the expected take
+/// chances add up to at least one (a halving over the chance of the number worth most, whose
+/// worth at that chance is the level). With x = q P the expected take
 /// times P^(n - 1) is `sum C(n - 1, k) x^k (P - x)^(n - 1 - k) take(k)`, exact in i128 for every
 /// table the game allows (a worth under 2^30).
 pub fn equilibrium(s: &State) -> Vec<i128> {
@@ -569,19 +570,22 @@ pub fn equilibrium(s: &State) -> Vec<i128> {
         }
     };
     let total = |level: i128| -> i128 { (0..worth.len()).map(|f| chance(f, level)).sum() };
-    let (mut lo, mut hi) = (
-        0i128,
-        (0..worth.len()).map(|f| value(f, 0)).max().unwrap_or(0) + 1,
-    );
+    // The level is what the number worth most is worth at its own chance, so halving over that
+    // chance finds it in a few steps: the lower the level, the more the chances add up to.
+    let Some(top) = (0..worth.len()).max_by_key(|&f| (worth[f], std::cmp::Reverse(f))) else {
+        return Vec::new();
+    };
+    let (mut lo, mut hi) = (0, p);
     while hi - lo > 1 {
-        let mid = lo + (hi - lo) / 2;
-        if total(mid) >= p {
-            lo = mid;
-        } else {
+        let mid = (lo + hi) / 2;
+        if total(value(top, mid)) >= p {
             hi = mid;
+        } else {
+            lo = mid;
         }
     }
-    (0..worth.len()).map(|f| chance(f, lo)).collect()
+    let level = value(top, hi);
+    (0..worth.len()).map(|f| chance(f, level)).collect()
 }
 
 /// The house seats' play since `lane/fair`: the one-round equilibrium of the wheel
