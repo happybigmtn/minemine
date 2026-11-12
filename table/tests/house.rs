@@ -6,7 +6,7 @@
 //! tiers alike. High or Low is not in section 7 and keeps none.
 mod common;
 use common::*;
-use mine_kernel::{AccountId, GameId, Lobby, Payee, RuleAccount, MINE};
+use mine_kernel::{AccountId, GameId, Payee, RuleAccount, MINE};
 use mine_table::games::{HIGHLOW, ROULETTE};
 use mine_table::Event;
 
@@ -15,10 +15,6 @@ fn with_house(users: u32) -> Sim {
         r.house_seats = true;
         r.house_floor = true;
     })
-}
-
-fn lobby(tier: u8) -> Lobby {
-    Lobby { tier, room: 0 }
 }
 
 fn is_bot(sim: &Sim, key: &AccountId) -> bool {
