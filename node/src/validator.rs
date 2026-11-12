@@ -46,6 +46,9 @@ pub struct Args {
     pub block_interval: Duration,
     /// How long a leader has before its view is skipped.
     pub leader_timeout: Duration,
+    /// How long a leader may be silent, while a quorum is not, before its views are skipped
+    /// at once (`skip_timeouts`).
+    pub skip_after: Duration,
     /// The file that holds the key the shares are sealed under. Without one, shares are kept
     /// in memory only and a restart after a rekey comes back without its share.
     pub share_key: Option<PathBuf>,
@@ -65,6 +68,7 @@ pub fn run(args: Args) {
         storage,
         block_interval,
         leader_timeout,
+        skip_after,
         share_key,
         snapshot_blocks,
         sink,
@@ -99,6 +103,8 @@ pub fn run(args: Args) {
         keys,
         snapshot_blocks,
     };
+    let (certification_timeout, timeout_retry, skip_timeout) =
+        skip_timeouts(leader_timeout, skip_after);
 
     // Each validator listens on its own host's address and is dialed there. Every other
     // validator is a bootstrapper, so that the network forms whichever of them is up first.
@@ -193,12 +199,12 @@ pub fn run(args: Args) {
                     replay_buffer: NZUsize!(1024 * 1024),
                     write_buffer: NZUsize!(1024 * 1024),
                     leader_timeout,
-                    certification_timeout: leader_timeout * 2,
-                    timeout_retry: leader_timeout * 10,
+                    certification_timeout,
+                    timeout_retry,
                     fetch_timeout: NZDuration!(Duration::from_secs(1)),
                     fetch_retry_delay: Duration::from_millis(100),
                     view_retention: ViewDelta::new(10),
-                    skip: SkipPolicy::Enabled { timeout: leader_timeout * 11, budget: simplex::SkipBudget::Participants },
+                    skip: SkipPolicy::Enabled { timeout: skip_timeout, budget: simplex::SkipBudget::Participants },
                     page_cache: CacheRef::new(NZU16!(16_384), NZUsize!(10_000)),
                     strategy: context.strategy(NZUsize!(2)),
                     forward: ForwardPolicy::Disabled,
@@ -217,6 +223,27 @@ pub fn run(args: Args) {
             }
         }
     });
+}
+
+/// The engine's three other timeouts, from the leader's timeout and from how long a silent
+/// leader is waited for before its views are skipped at once: the certification timeout, the
+/// interval at which a vote to skip a view is sent again, and the skip timeout.
+///
+/// The library skips a leader's views without waiting when that leader has sent nothing for
+/// the skip timeout while a quorum of the others has (`simplex::SkipPolicy`). It asks that the
+/// skip timeout be longer than both of the others. The retry interval was ten leader timeouts,
+/// which put the skip timeout at eleven seconds; a retry is one small vote from each validator
+/// that is stuck in a view, so it costs nothing to send it as often as the certification
+/// timeout, and then the skip timeout can be as short as the caller asks, down to just above
+/// two leader timeouts.
+pub fn skip_timeouts(
+    leader_timeout: Duration,
+    skip_after: Duration,
+) -> (Duration, Duration, Duration) {
+    let certification = leader_timeout * 2;
+    let retry = certification;
+    let skip = skip_after.max(certification + Duration::from_millis(1));
+    (certification, retry, skip)
 }
 
 /// The namespace consensus signs under, for whoever builds a verifier.

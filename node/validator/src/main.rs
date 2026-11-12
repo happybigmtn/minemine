@@ -74,6 +74,10 @@ enum Command {
         block_ms: u64,
         #[arg(long, default_value_t = 1000)]
         leader_timeout_ms: u64,
+        /// How long a leader may send nothing, while a quorum of the others does, before its
+        /// views are skipped without waiting for the leader timeout.
+        #[arg(long, default_value_t = 3000)]
+        skip_after_ms: u64,
         /// A file holding the key this validator's key shares are encrypted under on disk: 32
         /// bytes, or 64 hex digits. Without it shares are kept in memory only.
         #[arg(long)]
@@ -179,6 +183,7 @@ fn main() {
             storage,
             block_ms,
             leader_timeout_ms,
+            skip_after_ms,
             share_key,
             snapshot_blocks,
         } => {
@@ -193,6 +198,7 @@ fn main() {
                 storage,
                 block_interval: Duration::from_millis(block_ms),
                 leader_timeout: Duration::from_millis(leader_timeout_ms),
+                skip_after: Duration::from_millis(skip_after_ms),
                 share_key,
                 snapshot_blocks,
                 sink: hub,
