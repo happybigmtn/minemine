@@ -43,7 +43,10 @@ fn the_house_places_every_chip_and_its_answer_to_a_chip_is_a_draw() {
         by_house.insert(h[0].kind.clone());
     }
     assert_eq!(by_cover.len(), 2, "{by_cover:?}");
-    assert!(by_house.len() > 2 && by_house.is_superset(&by_cover), "{by_house:?}");
+    assert!(
+        by_house.len() > 2 && by_house.is_superset(&by_cover),
+        "{by_house:?}"
+    );
 }
 
 #[test]
