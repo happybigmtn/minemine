@@ -1,5 +1,9 @@
 # Deleting the Roulette adapter from `client/`
 
+**Applied** on `lane/games2` (2026-11-12): the adapter is gone from `client/`, the client's tests
+pass 20 of 20, and both games were played end to end in a browser (`docs/build/CLIENT.md`). What
+follows is the record of the patch as it was handed over.
+
 `mine-roulette` is now the app's Roulette (`app/games/roulette/src` at the imported prototype,
 60919e6): nine spots with their keys, one chip a tap (`{type: <spot>}`), five chips of 100 points
 a spin, at most three on a spot, no late tax, the zeros named "NOBODY SCORES". It is held to the
