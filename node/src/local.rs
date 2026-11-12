@@ -21,6 +21,7 @@ use mine_kernel::{AccountId, Item, MinerShare, MiningClose, Params, ProjectKeys,
 use mine_registry::OperatorInfo;
 use mine_table::Rules;
 use rand::{rngs::StdRng, SeedableRng};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 /// The settings every process of one local network is started with.
 #[derive(Clone, Debug)]
@@ -42,6 +43,9 @@ pub struct Local {
     pub ceremony_blocks: u64,
     /// Blocks between a ceremony's result and the takeover.
     pub takeover_blocks: u64,
+    /// The address of each validator's host, in the order of the validators. Empty when every
+    /// validator runs on this machine, which is then 127.0.0.1 for all of them.
+    pub hosts: Vec<IpAddr>,
 }
 
 const HOUR: u64 = 3_600_000;
@@ -170,7 +174,7 @@ impl Local {
                     account: key,
                     host: i as u32 % 4,
                     country: if i % 2 == 0 { *b"DE" } else { *b"FI" },
-                    gateway: format!("127.0.0.1:{}", self.gateway_port(i)),
+                    gateway: self.gateway_addr(i).to_string(),
                 };
                 (key, info)
             })
@@ -205,5 +209,30 @@ impl Local {
     /// Validator `index`'s gateway port.
     pub fn gateway_port(&self, index: usize) -> u16 {
         self.base_port + 100 + index as u16
+    }
+
+    /// The address of validator `index`'s host.
+    ///
+    /// # Panics
+    ///
+    /// If hosts are given and there is none for `index`.
+    pub fn host(&self, index: usize) -> IpAddr {
+        if self.hosts.is_empty() {
+            return IpAddr::V4(Ipv4Addr::LOCALHOST);
+        }
+        *self
+            .hosts
+            .get(index)
+            .unwrap_or_else(|| panic!("no host is given for validator {index}"))
+    }
+
+    /// Where validator `index` listens for its peers.
+    pub fn p2p_addr(&self, index: usize) -> SocketAddr {
+        SocketAddr::new(self.host(index), self.p2p_port(index))
+    }
+
+    /// Where validator `index` serves its gateway.
+    pub fn gateway_addr(&self, index: usize) -> SocketAddr {
+        SocketAddr::new(self.host(index), self.gateway_port(index))
     }
 }

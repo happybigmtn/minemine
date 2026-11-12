@@ -41,6 +41,7 @@ fn local(validators: usize) -> Local {
         delay_steps: 300,
         ceremony_blocks: 30,
         takeover_blocks: 10,
+        hosts: Vec::new(),
     }
 }
 

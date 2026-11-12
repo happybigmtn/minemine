@@ -24,11 +24,7 @@ use commonware_stream::{
     sake::{self, Sake},
 };
 use commonware_utils::{channel::mpsc, union, NZDuration, NZUsize, NZU16, NZU32};
-use std::{
-    net::{IpAddr, Ipv4Addr, SocketAddr},
-    sync::Arc,
-    time::Duration,
-};
+use std::{sync::Arc, time::Duration};
 use tracing::info;
 
 /// How many terms one run of a validator can live through: each needs three channels of the
@@ -70,16 +66,13 @@ pub fn run(args: Args) {
     let share = local.share(index);
     let genesis = local.chain();
 
-    let localhost = IpAddr::V4(Ipv4Addr::LOCALHOST);
-    let listen = SocketAddr::new(localhost, local.p2p_port(index));
-    let bootstrappers = if index == 0 {
-        Vec::new()
-    } else {
-        vec![(
-            local.validator_key(0).public_key(),
-            SocketAddr::new(localhost, local.p2p_port(0)).into(),
-        )]
-    };
+    // Each validator listens on its own host's address and is dialed there. Every other
+    // validator is a bootstrapper, so that the network forms whichever of them is up first.
+    let listen = local.p2p_addr(index);
+    let bootstrappers = (0..local.validators)
+        .filter(|&i| i != index)
+        .map(|i| (local.validator_key(i).public_key(), local.p2p_addr(i).into()))
+        .collect();
     let payload = simplex::max_payload_size::<Scheme, Digest>(dkg::MAX_PLAYERS);
     let p2p = authenticated::discovery::Config::local(
         Cups::<_, ChaCha20Poly1305>::new(

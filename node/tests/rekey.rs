@@ -28,6 +28,7 @@ fn local() -> Local {
         delay_steps: 300,
         ceremony_blocks: 30,
         takeover_blocks: 12,
+        hosts: Vec::new(),
     }
 }
 

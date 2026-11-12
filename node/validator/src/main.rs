@@ -21,7 +21,7 @@ use mine_node::{
 };
 use mine_registry::{Motion, Stage};
 use std::{
-    net::{Ipv4Addr, SocketAddr, TcpListener},
+    net::{IpAddr, SocketAddr, TcpListener},
     sync::{Arc, Mutex},
     thread,
     time::{Duration, Instant},
@@ -53,6 +53,10 @@ struct Cli {
     /// Blocks between a ceremony's result and the takeover.
     #[arg(long, default_value_t = 40)]
     takeover_blocks: u64,
+    /// The address of each validator's host, in validator order, separated by commas. Leave it
+    /// out when every validator runs on this machine.
+    #[arg(long, value_delimiter = ',')]
+    hosts: Vec<IpAddr>,
     #[command(subcommand)]
     command: Command,
 }
@@ -85,6 +89,10 @@ enum Command {
         tier: u8,
         #[arg(long, default_value_t = 0)]
         first_player: usize,
+        /// Send every agent to this validator's gateway first; by default agent `i` starts at
+        /// gateway `i` and the agents are spread over all of them.
+        #[arg(long)]
+        gateway: Option<usize>,
         #[arg(long)]
         out: Option<String>,
     },
@@ -117,9 +125,7 @@ enum Command {
 }
 
 fn gateways(local: &Local) -> Vec<SocketAddr> {
-    (0..local.validators)
-        .map(|i| SocketAddr::from((Ipv4Addr::LOCALHOST, local.gateway_port(i))))
-        .collect()
+    (0..local.validators).map(|i| local.gateway_addr(i)).collect()
 }
 
 fn write(out: Option<String>, report: Json) {
@@ -150,7 +156,14 @@ fn main() {
         delay_steps: cli.delay_steps,
         ceremony_blocks: cli.ceremony_blocks,
         takeover_blocks: cli.takeover_blocks,
+        hosts: cli.hosts,
     };
+    assert!(
+        local.hosts.is_empty() || local.hosts.len() == local.validators,
+        "--hosts names {} hosts for {} validators",
+        local.hosts.len(),
+        local.validators
+    );
     match cli.command {
         Command::Validator {
             index,
@@ -159,8 +172,8 @@ fn main() {
             leader_timeout_ms,
         } => {
             let hub = Hub::new(local.chain());
-            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, local.gateway_port(index)))
-                .expect("the gateway port is free");
+            let listener =
+                TcpListener::bind(local.gateway_addr(index)).expect("the gateway port is free");
             hub.serve(listener);
             let connect = hub.clone();
             validator::run(validator::Args {
@@ -179,6 +192,7 @@ fn main() {
             heats,
             tier,
             first_player,
+            gateway,
             out,
         } => {
             let genesis = Arc::new(local.genesis());
@@ -195,7 +209,7 @@ fn main() {
                         let mut agent = Agent::new(
                             &genesis,
                             gateways(&local),
-                            index,
+                            gateway.unwrap_or(index),
                             local.player_key(index),
                             seat == 0,
                         );
@@ -297,10 +311,7 @@ fn main() {
             seconds,
             out,
         } => {
-            let addr = vec![SocketAddr::from((
-                Ipv4Addr::LOCALHOST,
-                local.gateway_port(index),
-            ))];
+            let addr = vec![local.gateway_addr(index)];
             let lags = Arc::new(Mutex::new(Vec::<u64>::new()));
             let counts = Arc::new(Mutex::new((0u64, 0u64)));
             let mut threads = Vec::new();
