@@ -507,7 +507,112 @@ fn spin_cues(s: &State, pane: usize, from: i64, ms: i64) -> Vec<Cue> {
     cues
 }
 
-/// The house seats' play: `dodge` (`app/games/dream-catcher/src/strategies.ts`), the SIM.md's
+/// The parts of one a house seat's chances are counted in.
+pub const MIX_PARTS: i128 = 1024;
+
+/// What a seat on a number takes, in 8,400ths of its prize, when `k` other seats are on it: the
+/// whole prize times `alone` / 100 alone, else an equal part (nothing in the `alone` contest).
+/// 8,400 is divisible by every count of seats from one to eight.
+fn take(o: &Options, k: usize) -> i128 {
+    match (k, o.contest) {
+        (0, _) => 84 * i128::from(o.alone),
+        (_, Contest::Alone) => 0,
+        _ => 8_400 / (k as i128 + 1),
+    }
+}
+
+/// The one-round equilibrium of the wheel: the chance, in [`MIX_PARTS`], that a seat picks each
+/// number when every seat of the table picks with those chances and no seat gains by changing
+/// them. A number's worth is its panes times its prize; a seat on it expects its worth times its
+/// [`take`] over the binomial count of the others there. At the equilibrium every number picked
+/// is worth the same, `level`, and a number worth less even alone is never picked. Found in whole
+/// numbers: for a level, each number's chance is the most at which it is still worth the level
+/// (a halving: its worth falls as its chance rises), and the level is the highest at which the
+/// chances add up to at least one (a halving over the level). With x = q P the expected take
+/// times P^(n - 1) is `sum C(n - 1, k) x^k (P - x)^(n - 1 - k) take(k)`, exact in i128 for every
+/// table the game allows (a worth under 2^30).
+pub fn equilibrium(s: &State) -> Vec<i128> {
+    let o = &s.o;
+    let m = s.seats.clamp(1, 8) - 1;
+    let p = MIX_PARTS;
+    let prize = prizes(s);
+    let worth: Vec<i128> = (0..o.faces.len())
+        .map(|f| i128::from(o.panes[f].max(0)) * i128::from(prize[f].max(0)))
+        .collect();
+    let choose = |n: usize, k: usize| -> i128 {
+        (0..k).fold(1, |c, i| c * (n - i) as i128 / (i as i128 + 1))
+    };
+    let value = |f: usize, x: i128| -> i128 {
+        let expect: i128 = (0..=m)
+            .map(|k| choose(m, k) * x.pow(k as u32) * (p - x).pow((m - k) as u32) * take(o, k))
+            .sum();
+        worth[f] * expect
+    };
+    // The most chance at which a number is still worth `level`.
+    let chance = |f: usize, level: i128| -> i128 {
+        if value(f, 0) < level || worth[f] == 0 {
+            return 0;
+        }
+        let (mut lo, mut hi) = (0, p);
+        while hi - lo > 1 {
+            let mid = (lo + hi) / 2;
+            if value(f, mid) >= level {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        if value(f, hi) >= level {
+            hi
+        } else {
+            lo
+        }
+    };
+    let total = |level: i128| -> i128 { (0..worth.len()).map(|f| chance(f, level)).sum() };
+    let (mut lo, mut hi) = (
+        0i128,
+        (0..worth.len()).map(|f| value(f, 0)).max().unwrap_or(0) + 1,
+    );
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2;
+        if total(mid) >= p {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    (0..worth.len()).map(|f| chance(f, lo)).collect()
+}
+
+/// The house seats' play since `lane/fair`: the one-round equilibrium of the wheel
+/// ([`equilibrium`]), drawn by each house seat on its own from the chain's seed when the picks
+/// open. A seat that knows it knows the chances and not the draws, and at those chances every
+/// number it might pick is worth the same to it: there is nothing to read, and seven house seats
+/// do not land together. It needs no memory of earlier spins (the prizes, carries and multipliers
+/// it reads are in the state), where `dodge`, its play until then, read the last spin's picks and
+/// the app's `dodge` the last three. It is the chain's own strategy, pinned by this crate's tests,
+/// not by the TypeScript. Integer only: the draw is a whole number under the chances' sum.
+pub fn house(s: &State, seat: Seat, rng: &mut Rng) -> Vec<Action> {
+    if s.stage != Stage::Pick || s.picks.get(seat).copied().flatten().is_some() {
+        return Vec::new();
+    }
+    let chances = equilibrium(s);
+    let sum: i128 = chances.iter().sum();
+    if sum <= 0 {
+        return Vec::new();
+    }
+    let mut at = rng.int(sum as u64) as i128;
+    for (f, &c) in chances.iter().enumerate() {
+        if at < c {
+            return vec![Action::new(&pick_type(s.o.faces[f]))];
+        }
+        at -= c;
+    }
+    Vec::new()
+}
+
+/// The app's `dodge` preset, the house seats' play until `lane/fair`, kept as a person's
+/// strategy for the measurement (`chain/fair`): the SIM.md's
 /// strongest preset (paid 35.3% where 25% is fair, `docs/games/reference/dream-catcher/SIM.md`).
 /// It weighs each number by what it is worth (its chance times its prize) shared with the rivals
 /// it expects there, and takes the best, with a draw of up to 15% either way on each number so

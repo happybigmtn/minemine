@@ -148,7 +148,7 @@ impl Port for DreamCatcher {
     }
 
     fn house(s: &Self::State, seat: Seat, _: i64, rng: &mut Rng) -> Vec<Action> {
-        mine_dream_catcher::dodge(s, seat, rng)
+        mine_dream_catcher::house(s, seat, rng)
     }
 
     fn mark_sealed(table: &mut Json, sealed: &[Seat]) {
