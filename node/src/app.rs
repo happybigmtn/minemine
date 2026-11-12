@@ -50,6 +50,10 @@ const CLOCK_REFUSE_MS: u64 = 5_000;
 const MAX_MEMPOOL_PER_SIGNER: usize = 64;
 /// Blocks an uncounted transaction stays in the mempool before it is dropped.
 const UNCOUNTED_LIFE: u64 = 100;
+/// Heights of blocks kept below the finalized one, to serve a validator that fell behind: ten
+/// minutes at 200 ms. A validator behind by more than this cannot catch up (no state sync). It was
+/// 16, and on the devnet a validator stopped for a minute never caught up again.
+const KEPT_BLOCKS: u64 = 3_000;
 
 /// What the application is sent.
 pub enum Msg {
@@ -950,7 +954,7 @@ impl<
         self.executed
             .retain(|digest, done| done.block.height > floor || *digest == finalized);
         self.blocks
-            .retain(|digest, block| block.height + 16 > floor || *digest == finalized);
+            .retain(|digest, block| block.height + KEPT_BLOCKS > floor || *digest == finalized);
         if self.seeds.len() > 256 {
             let cut = *self
                 .seeds
