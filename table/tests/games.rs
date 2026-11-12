@@ -5,7 +5,7 @@ mod common;
 use common::*;
 use mine_core::{keccak256, Action, Json};
 use mine_kernel::{AccountId, Payee, TxBody, MINE};
-use mine_table::games::{game, CRAPS, DRAGON_TIGER, HIGHLOW, ROULETTE};
+use mine_table::games::{game, CRAPS, DRAGON_TIGER, DREAM_CATCHER, HIGHLOW, ROULETTE};
 use mine_table::{seal_and_reveal, Event, PlayCall};
 
 fn summary(sim: &Sim, table: u64) -> Json {
@@ -451,6 +451,14 @@ fn a_lone_newcomers_dragon_tiger_table_is_seated_with_house_seats_and_settles() 
     assert_eq!(picks.len(), 7 * 8, "{picks:?}");
     assert!(picks.iter().all(|k| k == "dragon" || k == "tiger"));
     assert!(sim.kernel.tables.is_empty() && sim.kernel.holds.is_empty());
+}
+
+#[test]
+fn a_newcomers_dream_catcher_heat_shows_every_seat_only_what_the_leaf_proves() {
+    // `newcomer_heat` checks every seat's view and a spectator's against the leaf in every block.
+    let (sim, seats, _) = newcomer_heat(Some(DREAM_CATCHER), |_, _| Vec::new());
+    assert_eq!(seats.len(), 8);
+    assert_eq!(sim.tables.stats.settled, 1);
 }
 
 #[test]

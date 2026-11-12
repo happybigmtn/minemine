@@ -19,6 +19,7 @@ import { craps } from '../../../app/games/craps/src/game.ts';
 import { HOUSE_TIMING as CRAPS_HOUSE_TIMING } from '../../../app/games/craps/src/strategies.ts';
 import { dragonTiger } from '../../../app/games/dragon-tiger/src/game.ts';
 import { HOUSE_TIMING as DT_HOUSE_TIMING } from '../../../app/games/dragon-tiger/src/strategy.ts';
+import { dreamCatcher } from '../../../app/games/dream-catcher/src/game.ts';
 
 import { pathToFileURL } from 'node:url';
 
@@ -38,8 +39,11 @@ const CR_FROM = HL_FROM + HIGHLOW_HEATS;
 /** Heats of Dragon Tiger, after the Craps heats. */
 const DT_HEATS = Number(process.env.DT_HEATS ?? 240);
 const DT_FROM = CR_FROM + CRAPS_HEATS;
-const END = DT_FROM + DT_HEATS;
-const FULL = new Set([0, 1, 2, 3, HEATS, HEATS + 1, HL_FROM, HL_FROM + 1, CR_FROM, CR_FROM + 1, DT_FROM, DT_FROM + 1]);
+/** Heats of Dream Catcher, after the Dragon Tiger heats. */
+const DC_HEATS = Number(process.env.DC_HEATS ?? 240);
+const DC_FROM = DT_FROM + DT_HEATS;
+const END = DC_FROM + DC_HEATS;
+const FULL = new Set([0, 1, 2, 3, HEATS, HEATS + 1, HL_FROM, HL_FROM + 1, CR_FROM, CR_FROM + 1, DT_FROM, DT_FROM + 1, DC_FROM, DC_FROM + 1]);
 const RAKE_BPS = 200n;
 const UNIT = 10n ** 18n;
 
@@ -190,7 +194,30 @@ function dragonTigerSpec(index: number): Spec {
   };
 }
 
+function dreamCatcherSpec(index: number): Spec {
+  const rng = seededRng(Math.imul(index + 1, 0x9e3779b1));
+  const seats = FULL.has(index) ? 3 : index < DC_FROM + 40 ? 8 : 2 + rng.int(7);
+  // The shipped wheel, short phases, the `alone` contest, other faces and wheels (whose ring the
+  // TypeScript lays out in doubles), no multipliers and no carry, long chains, none, other counts.
+  const options = [
+    {}, {}, {}, { rounds: 3, pickMs: 2000, spinMs: 900, respinMs: 500, payMs: 500 }, { contest: 'alone', alone: 250 },
+    { faces: [1, 3, 7], panes: [5, 3, 1] }, { multis: [], carry: false }, { multis: [2, 5, 10, 7], maxChain: 4 }, { maxChain: 0 },
+    { rounds: 5 }, { spinMs: 0, respinMs: 0, payMs: 0 }, { faces: [2, 4, 6, 8, 10, 12], panes: [13, 11, 7, 5, 3, 1], multis: [3, 3, 9] }, { rounds: 1 },
+  ][FULL.has(index) ? 3 : rng.int(13)]!;
+  const kind = index % 3;
+  const field = kind === 0 ? [...dreamCatcher.presets!] : Array.from({ length: seats }, () => pickOf(dreamCatcher.presets!, rng));
+  return {
+    index, game: dreamCatcher, quick: false, seed: (Math.imul(index, 0x85ebca6b) + 17) | 0, seats, joined: seats,
+    field, timing: undefined, options, payoutBps: null,
+    buyIn: index % 5 === 4 ? '1000000000000000000' : '0',
+    inject: index % 3 === 2 ? 0.1 : 0,
+    away: index % 4 === 2,
+    delaySeeds: index % 6 === 1,
+  };
+}
+
 function specFor(index: number): Spec {
+  if (index >= DC_FROM) return dreamCatcherSpec(index);
   if (index >= DT_FROM) return dragonTigerSpec(index);
   if (index >= CR_FROM) return crapsSpec(index);
   if (index >= HL_FROM) return highLowSpec(index);
@@ -259,6 +286,17 @@ function injected(heat: Heat<any, any>, rng: Rng, seats: number): { seat: number
       default: return { seat, action: { type: 'high' } };
     }
   }
+  if (heat.game.id === 'dream-catcher') {
+    const seat = rng.int(seats);
+    switch (rng.int(8)) {
+      case 0: return { seat, action: { type: 'pick-7' } };
+      case 1: return { seat: 99, action: { type: 'pick-1' } };
+      case 2: return { seat, action: { type: 'pick-2', extra: 1 } };
+      case 3: return { seat, action: { type: 'spin' } };
+      case 4: return { seat, action: { type: 'pick-40' } };
+      default: return { seat, action: { type: 'pick-1' } };
+    }
+  }
   if (heat.game.id === 'dragon-tiger') {
     const seat = rng.int(seats);
     switch (rng.int(8)) {
@@ -306,7 +344,7 @@ function playRecorded(spec: Spec) {
     ...(spec.scheme ? { scheme: spec.scheme } : {}),
   };
   const heat = new Heat(spec.game, { id, config, seeds });
-  const anyAction: Action = spec.game.id === 'roulette' ? { type: 'day' } : spec.game.id === 'highlow' ? { type: 'high' } : spec.game.id === 'craps' ? { type: 'n7' } : spec.game.id === 'dragon-tiger' ? { type: 'dragon' } : { type: 'pick', n: 1 };
+  const anyAction: Action = spec.game.id === 'roulette' ? { type: 'day' } : spec.game.id === 'highlow' ? { type: 'high' } : spec.game.id === 'craps' ? { type: 'n7' } : spec.game.id === 'dragon-tiger' ? { type: 'dragon' } : spec.game.id === 'dream-catcher' ? { type: 'pick-1' } : { type: 'pick', n: 1 };
   const bots = new Bots(heat, spec.timing);
   const rng = seededRng(spec.seed ^ 0x1234567);
   const inputs: unknown[][] = [];

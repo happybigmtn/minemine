@@ -12,6 +12,7 @@ use mine_core::{
 };
 use mine_craps::Craps;
 use mine_dragon_tiger::DragonTiger;
+use mine_dream_catcher::DreamCatcher;
 use mine_highlow::HighLow;
 use mine_kernel::GameId;
 use mine_roulette::Roulette;
@@ -135,6 +136,20 @@ impl Port for DragonTiger {
 
     fn mark_sealed(table: &mut Json, sealed: &[Seat]) {
         mark(table, "picked", sealed);
+    }
+}
+
+impl Port for DreamCatcher {
+    fn state_from_json(j: &Json) -> Option<Self::State> {
+        mine_dream_catcher::state_from_json(j)
+    }
+
+    fn house(s: &Self::State, seat: Seat, _: i64, rng: &mut Rng) -> Vec<Action> {
+        mine_dream_catcher::dodge(s, seat, rng)
+    }
+
+    fn mark_sealed(table: &mut Json, sealed: &[Seat]) {
+        mark(table, "ready", sealed);
     }
 }
 
@@ -566,6 +581,14 @@ fn dragon_tiger_options(t: Timing) -> Json {
     ])
 }
 
+fn dream_catcher_options(t: Timing) -> Json {
+    Json::obj([
+        ("pickMs", Json::Int(t.act_ms.clamp(100, 60_000))),
+        ("spinMs", Json::Int(t.show_ms.clamp(0, 60_000))),
+        ("payMs", Json::Int(t.pay_ms.clamp(0, 60_000))),
+    ])
+}
+
 /// Roulette's number in the catalogue.
 pub const ROULETTE: GameId = GameId(1);
 /// High or Low's number in the catalogue.
@@ -574,6 +597,8 @@ pub const HIGHLOW: GameId = GameId(2);
 pub const CRAPS: GameId = GameId(3);
 /// Dragon Tiger's number in the catalogue.
 pub const DRAGON_TIGER: GameId = GameId(4);
+/// Dream Catcher's number in the catalogue.
+pub const DREAM_CATCHER: GameId = GameId(5);
 
 const ROULETTE_RULES: &str = "Roulette. Six spins that count x1, x1, x2, x2, x3, x3. Each spin every seat is dealt five chips of 100 points and has nine seconds to place them, one chip a tap, at most three on a spot, on nine spots: day, night, even, odd, 1-18 and 19-36 pay double, the three dozens pay triple. Betting ends early once every seat has placed all five. A winning spot pays what its largest bet would have returned alone, shared among the bets on it in proportion to their chips, rounded down. On 0 and 00 nobody scores. A seat that places nothing gets one chip placed for it on its last spot. The score is the points won, times the spin's multiplier. The best three scores share the pool.";
 
@@ -582,6 +607,8 @@ const HIGHLOW_RULES: &str = "High or Low. Five rounds; the last counts double. O
 const CRAPS_RULES: &str = "Social Craps. Eight rolls of two dice. Each roll every seat puts one chip on one number from 4 to 10, in the open; a chip cannot be moved once down. Each seat's chip adds its ante to the pot: 100 points on the first roll, 25 more each roll after. The seats on the number rolled split the pot, rounded down; one seat alone on it takes the pot three times. A pot nobody won stays for the next roll, except after the last. A seat that places nothing stands nowhere. Betting ends early once every seat has placed its chip. The best two scores share the pool.";
 
 const DRAGON_TIGER_RULES: &str = "Dragon Tiger. Eight rounds; the last four count double. Dragon's card is face up, never lower than a 4 or higher than a 10, from a shoe of eight decks. Every seat secretly picks Dragon or Tiger; the picks are sealed until they open together. A seat that picks nothing is put on the favourite. Tiger's card is drawn from the shoe; a card of Dragon's rank is put aside and Tiger draws again. The seats on the higher card split everyone's chips, 100 a seat a round (200 when the round counts double), rounded down, so the fewer on a side, the more each takes. Nobody on the winning side, nobody is paid. The best scores share the pool.";
+
+const DREAM_CATCHER_RULES: &str = "Dream Catcher. Eight spins of a wheel of 24 panes; the last four count double. The numbers are 1, 2, 5, 10, 20 and 40, on 9, 6, 3, 2, 1 and 1 panes, and pay 100, 200, 400, 700, 1,100 and 1,600 points; two panes multiply every prize by 2 and by 3 and spin again, at most twice a spin. Every seat secretly picks one number; the picks are sealed until they turn over together. A seat that picks nothing stays on the number it was on, the lowest on the first spin. The seats on the number the wheel stops on split its prize, rounded down; one seat alone takes it all. A prize nobody takes grows by the number's own points for the next spin. The best two scores share the pool.";
 
 static CATALOGUE: &[Game] = &[
     Game {
@@ -651,6 +678,23 @@ static CATALOGUE: &[Game] = &[
         sealed_now: sealed_now::<DragonTiger>,
         preview: preview::<DragonTiger>,
         make: make::<DragonTiger>,
+    },
+    Game {
+        id: DREAM_CATCHER,
+        name: "dream-catcher",
+        pitch: mine_dream_catcher::PITCH,
+        seats: (2, 8),
+        openings: 8,
+        worst_round: 0,
+        source_hash: env!("MINE_DREAM_CATCHER_SOURCE_HASH"),
+        rules: DREAM_CATCHER_RULES,
+        options: dream_catcher_options,
+        house_min: 4,
+        check_view: check_view::<DreamCatcher>,
+        sealed_phases: true,
+        sealed_now: sealed_now::<DreamCatcher>,
+        preview: preview::<DreamCatcher>,
+        make: make::<DreamCatcher>,
     },
     #[cfg(feature = "testgames")]
     Game {

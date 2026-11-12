@@ -17,6 +17,7 @@ mine-roulette.workspace = true
 mine-highlow.workspace = true
 mine-craps.workspace = true
 mine-dragon-tiger.workspace = true
+mine-dream-catcher.workspace = true
 mine-kernel.workspace = true
 
 [build-dependencies]
