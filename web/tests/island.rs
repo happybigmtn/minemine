@@ -289,3 +289,88 @@ fn a_market_the_gateway_made_up_is_not_shown() {
     let stats = Json::parse(&t.page.stats()).unwrap();
     assert_eq!(field(&stats, &["bad"]).as_int(), Some(1));
 }
+
+fn ask(world: &World, kind: &str, now: std::time::Instant) -> Json {
+    use mine_gateway::hub::Allowance;
+    world
+        .hub
+        .answer(
+            &Json::obj([("t", Json::from(kind))]),
+            &std::sync::Mutex::new(Subscription::default()),
+            &mut Allowance::new(now),
+            now,
+        )
+        .expect("the gateway answers")
+}
+
+#[test]
+fn the_gateways_standing_names_no_account_counts_only_players_and_is_worked_out_twice_a_minute() {
+    let mut t = Trader::new();
+    let start = std::time::Instant::now();
+    let first = ask(&t.world, "standing", start);
+    assert_eq!(field(&first, &["t"]).as_str(), Some("standing"));
+    // A local network's 24 players, and none of the project's keys: the treasury, the bots,
+    // the fleet and the faucet's operator hold MINE and are not players.
+    let kernel = &t.world.sim.chain.kernel;
+    let project = kernel
+        .accounts
+        .keys()
+        .filter(|id| kernel.is_project_key(id))
+        .count();
+    assert!(project > 10);
+    assert_eq!(field(&first, &["players"]).as_int(), Some(24));
+    assert_eq!(field(&first, &["mine", "holders"]).as_int(), Some(24));
+    assert_eq!(field(&first, &["embers", "holders"]).as_int(), Some(0));
+    // Nothing in it is an account: no 32-byte hex anywhere in the answer.
+    let text = first.canonical();
+    for id in kernel.accounts.keys() {
+        assert!(!text.contains(&hex(&id.0)[2..]));
+    }
+    // Every bucket holds at least five accounts.
+    for bucket in field(&first, &["mine", "buckets"]).as_arr().unwrap() {
+        assert!(bucket.as_arr().unwrap()[1].as_int().unwrap() >= 5);
+    }
+    // Asked again after more blocks, inside the half minute: the same answer, not worked out
+    // again. After it, a new one.
+    for _ in 0..3 {
+        t.next(Vec::new(), |_| {});
+    }
+    let again = ask(
+        &t.world,
+        "standing",
+        start + std::time::Duration::from_secs(29),
+    );
+    assert_eq!(again, first);
+    let later = ask(
+        &t.world,
+        "standing",
+        start + std::time::Duration::from_secs(31),
+    );
+    assert!(field(&later, &["height"]).as_int() > field(&first, &["height"]).as_int());
+}
+
+#[test]
+fn the_gateways_market_read_keeps_the_pools_path_as_blocks_arrive() {
+    let mut t = Trader::new();
+    let before = ask(&t.world, "market", std::time::Instant::now());
+    let path = field(&before, &["path"]).as_arr().unwrap().len();
+    assert_eq!(path, 1, "the pool as the first block seen left it");
+    assert!(field(&before, &["bankTrade"]).is_null());
+    // A swap moves the pool; a sample is kept once the last is half a minute old.
+    let block = t.next(Vec::new(), |_| {});
+    let sold = amount(&block, &["account", "mine"]) / 4;
+    let nonce = t.nonce();
+    let signed = t.page.swap("mine", &sold.to_string(), "1", nonce).unwrap();
+    t.next(vec![Trader::tx(&signed)], |_| {});
+    for _ in 0..160 {
+        t.world.step(Vec::new(), true);
+    }
+    let after = ask(&t.world, "market", std::time::Instant::now());
+    let path = field(&after, &["path"]).as_arr().unwrap();
+    assert_eq!(path.len(), 2);
+    let last = path[1].as_arr().unwrap();
+    assert_eq!(
+        last[3].as_str().unwrap().parse::<u128>().unwrap(),
+        t.world.sim.chain.kernel.pool.mine
+    );
+}
