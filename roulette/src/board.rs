@@ -5,7 +5,9 @@ use mine_core::Json;
 pub const POCKETS: u64 = 38;
 pub const DOUBLE_ZERO: i64 = 37;
 
-const DAY: [i64; 18] = [1, 3, 5, 7, 9, 12, 14, 16, 18, 19, 21, 23, 25, 27, 30, 32, 34, 36];
+const DAY: [i64; 18] = [
+    1, 3, 5, 7, 9, 12, 14, 16, 18, 19, 21, 23, 25, 27, 30, 32, 34, 36,
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SpotKind {
@@ -30,12 +32,22 @@ impl Spot {
             SpotKind::Dozen => "dozen",
             SpotKind::Column => "column",
         };
-        Json::obj([("id", Json::from(self.id)), ("kind", Json::from(kind)), ("label", Json::from(self.label)), ("pays", Json::Int(self.pays))])
+        Json::obj([
+            ("id", Json::from(self.id)),
+            ("kind", Json::from(kind)),
+            ("label", Json::from(self.label)),
+            ("pays", Json::Int(self.pays)),
+        ])
     }
 }
 
 const fn spot(id: &'static str, kind: SpotKind, label: &'static str) -> Spot {
-    Spot { id, kind, label, pays: if matches!(kind, SpotKind::Even) { 1 } else { 2 } }
+    Spot {
+        id,
+        kind,
+        label,
+        pays: if matches!(kind, SpotKind::Even) { 1 } else { 2 },
+    }
 }
 
 pub const SPOTS: [Spot; 12] = [

@@ -1,10 +1,15 @@
 //! The heat engine: seats, the phase clock, actions, views and the result. It owns no timer and
 //! never reads a clock: the caller hands it the time, and each call returns the events it caused.
-use crate::api::{cues_json, Action, Cue, GameModule, HeatConfig, PhaseKind, PhaseSpec, Refusal, Seat, SeatView, Value, View};
+use crate::api::{
+    cues_json, Action, Cue, GameModule, HeatConfig, PhaseKind, PhaseSpec, Refusal, Seat, SeatView,
+    Value, View,
+};
 use crate::hash::{hex, Hash};
 use crate::json::Json;
 use crate::log::{encode_log, hash_log, HeatLog, LoggedAction, LoggedSeat};
-use crate::rank::{paid_places, payout_for, payout_shares, rank, settle_scores, settle_scores_hash};
+use crate::rank::{
+    paid_places, payout_for, payout_shares, rank, settle_scores, settle_scores_hash,
+};
 use crate::rng::{Seed, SeedSource};
 use crate::run::{validate_config, Run};
 
@@ -47,12 +52,36 @@ impl HeatResult {
         Json::obj([
             ("scores", Json::arr(self.scores.iter().copied())),
             ("ranks", Json::arr(self.ranks.iter().copied())),
-            ("places", Json::Arr(self.places.iter().map(|g| Json::arr(g.iter().copied())).collect())),
-            ("shares", Json::Arr(self.shares.iter().map(|&(b, n)| Json::arr([b, n])).collect())),
+            (
+                "places",
+                Json::Arr(
+                    self.places
+                        .iter()
+                        .map(|g| Json::arr(g.iter().copied()))
+                        .collect(),
+                ),
+            ),
+            (
+                "shares",
+                Json::Arr(
+                    self.shares
+                        .iter()
+                        .map(|&(b, n)| Json::arr([b, n]))
+                        .collect(),
+                ),
+            ),
             ("log", Json::from(&self.log)),
             ("logHash", Json::Str(hex(&self.log_hash))),
             ("scoresHash", Json::Str(hex(&self.scores_hash))),
-            ("settleScores", Json::Arr(self.settle_scores.iter().map(|s| Json::Str(s.to_string())).collect())),
+            (
+                "settleScores",
+                Json::Arr(
+                    self.settle_scores
+                        .iter()
+                        .map(|s| Json::Str(s.to_string()))
+                        .collect(),
+                ),
+            ),
         ])
     }
 }
@@ -60,12 +89,27 @@ impl HeatResult {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HeatEvent {
     /// A phase began. `cues` play from its start. `index` counts the phases that ended before it.
-    Phase { at: i64, phase: PhaseSpec, cues: Vec<Cue>, index: usize },
+    Phase {
+        at: i64,
+        phase: PhaseSpec,
+        cues: Vec<Cue>,
+        index: usize,
+    },
     /// A seat's action was accepted. In a sealed phase only that seat may be shown what it was.
-    Action { at: i64, seat: Seat, action: Action, ms_in: i64, sealed: bool },
+    Action {
+        at: i64,
+        seat: Seat,
+        action: Action,
+        ms_in: i64,
+        sealed: bool,
+    },
     /// A round's actions closed and its seed is not known yet. Set the seed, then tick.
     Closed { at: i64, round: u32 },
-    Over { at: i64, cues: Vec<Cue>, result: HeatResult },
+    Over {
+        at: i64,
+        cues: Vec<Cue>,
+        result: HeatResult,
+    },
     /// The game broke its own contract. The heat is over with no result; whoever holds the pool refunds it.
     Fault { at: i64, why: String },
 }
@@ -74,8 +118,21 @@ impl HeatEvent {
     /// As the TypeScript engine's event. `Fault` has no counterpart there.
     pub fn to_json(&self) -> Json {
         match self {
-            HeatEvent::Phase { at, phase, cues, .. } => Json::obj([("t", Json::from("phase")), ("at", Json::Int(*at)), ("phase", phase.to_json()), ("cues", cues_json(cues))]),
-            HeatEvent::Action { at, seat, action, ms_in, sealed } => Json::obj([
+            HeatEvent::Phase {
+                at, phase, cues, ..
+            } => Json::obj([
+                ("t", Json::from("phase")),
+                ("at", Json::Int(*at)),
+                ("phase", phase.to_json()),
+                ("cues", cues_json(cues)),
+            ]),
+            HeatEvent::Action {
+                at,
+                seat,
+                action,
+                ms_in,
+                sealed,
+            } => Json::obj([
                 ("t", Json::from("action")),
                 ("at", Json::Int(*at)),
                 ("seat", Json::from(*seat)),
@@ -83,9 +140,22 @@ impl HeatEvent {
                 ("msIn", Json::Int(*ms_in)),
                 ("sealed", Json::Bool(*sealed)),
             ]),
-            HeatEvent::Closed { at, round } => Json::obj([("t", Json::from("closed")), ("at", Json::Int(*at)), ("round", Json::from(*round))]),
-            HeatEvent::Over { at, cues, result } => Json::obj([("t", Json::from("over")), ("at", Json::Int(*at)), ("cues", cues_json(cues)), ("result", result.to_json())]),
-            HeatEvent::Fault { at, why } => Json::obj([("t", Json::from("fault")), ("at", Json::Int(*at)), ("why", Json::from(why))]),
+            HeatEvent::Closed { at, round } => Json::obj([
+                ("t", Json::from("closed")),
+                ("at", Json::Int(*at)),
+                ("round", Json::from(*round)),
+            ]),
+            HeatEvent::Over { at, cues, result } => Json::obj([
+                ("t", Json::from("over")),
+                ("at", Json::Int(*at)),
+                ("cues", cues_json(cues)),
+                ("result", result.to_json()),
+            ]),
+            HeatEvent::Fault { at, why } => Json::obj([
+                ("t", Json::from("fault")),
+                ("at", Json::Int(*at)),
+                ("why", Json::from(why)),
+            ]),
         }
     }
 }
@@ -104,7 +174,16 @@ pub const ACT_CUE: &str = "act";
 /// The cue for an accepted action as `viewer` may see it. In a sealed phase other seats learn
 /// only that the seat acted. None for an event that is not an action.
 pub fn action_cue(event: &HeatEvent, viewer: Option<Seat>) -> Option<Cue> {
-    let HeatEvent::Action { seat, action, ms_in, sealed, .. } = event else { return None };
+    let HeatEvent::Action {
+        seat,
+        action,
+        ms_in,
+        sealed,
+        ..
+    } = event
+    else {
+        return None;
+    };
     let mut cue = Cue::new(ACT_CUE, *ms_in, 0).seat(*seat);
     if *sealed && viewer != Some(*seat) {
         return Some(cue);
@@ -121,7 +200,16 @@ pub fn action_cue(event: &HeatEvent, viewer: Option<Seat>) -> Option<Cue> {
 }
 
 fn still(id: &str, line: &str) -> PhaseSpec {
-    PhaseSpec { id: id.into(), kind: PhaseKind::Show, line: line.into(), ms: 0, sealed: false, round: 0, rounds: 0, multiplier: 1 }
+    PhaseSpec {
+        id: id.into(),
+        kind: PhaseKind::Show,
+        line: line.into(),
+        ms: 0,
+        sealed: false,
+        round: 0,
+        rounds: 0,
+        multiplier: 1,
+    }
 }
 
 /// What a view's phase is before the heat starts.
@@ -164,7 +252,12 @@ pub struct Heat<G: GameModule> {
 
 impl<G: GameModule + Clone> Heat<G> {
     /// `config.options` goes through the game's `configure`, so the heat and its log hold the filled-in options.
-    pub fn new(game: G, id: impl Into<String>, config: HeatConfig, seeds: SeedSource) -> Result<Heat<G>, String> {
+    pub fn new(
+        game: G,
+        id: impl Into<String>,
+        config: HeatConfig,
+        seeds: SeedSource,
+    ) -> Result<Heat<G>, String> {
         let options = game.configure(&config.options)?;
         let conf = HeatConfig { options, ..config };
         validate_config(&game, &conf)?;
@@ -215,7 +308,9 @@ impl<G: GameModule + Clone> Heat<G> {
     }
 
     fn unpaid(&self, seat: &SeatInit) -> Option<&'static str> {
-        let Some(paid) = &seat.paid else { return Some("bot has not paid") };
+        let Some(paid) = &seat.paid else {
+            return Some("bot has not paid");
+        };
         if paid.heat != self.id || paid.buy_in != self.conf.buy_in {
             return Some("bot paid for another heat");
         }
@@ -244,7 +339,12 @@ impl<G: GameModule + Clone> Heat<G> {
                 return Err(Refusal::new(why));
             }
         }
-        self.seated.push(Seated { name: seat.name, bot: seat.bot, key: seat.key.unwrap_or_default(), live: true });
+        self.seated.push(Seated {
+            name: seat.name,
+            bot: seat.bot,
+            key: seat.key.unwrap_or_default(),
+            live: true,
+        });
         Ok(self.seated.len() - 1)
     }
 
@@ -268,7 +368,11 @@ impl<G: GameModule + Clone> Heat<G> {
         }
         let min = self.game.seats().min;
         if seats < min {
-            return Some(Refusal::new(format!("{} needs {} seats", self.game.id(), min)));
+            return Some(Refusal::new(format!(
+                "{} needs {} seats",
+                self.game.id(),
+                min
+            )));
         }
         let payout_bps = match payout_bps {
             Some(bps) => bps.to_vec(),
@@ -277,7 +381,11 @@ impl<G: GameModule + Clone> Heat<G> {
                 Err(why) => return Some(Refusal::new(why)),
             },
         };
-        let config = HeatConfig { seats, payout_bps, ..self.conf.clone() };
+        let config = HeatConfig {
+            seats,
+            payout_bps,
+            ..self.conf.clone()
+        };
         if let Err(why) = validate_config(&self.game, &config) {
             return Some(Refusal::new(why));
         }
@@ -302,18 +410,31 @@ impl<G: GameModule + Clone> Heat<G> {
             return Err("already started".into());
         }
         if !self.full() {
-            return Err(format!("{} of {} seats are taken", self.seated.len(), self.conf.seats));
+            return Err(format!(
+                "{} of {} seats are taken",
+                self.seated.len(),
+                self.conf.seats
+            ));
         }
         let init = self.seeds.init();
         let run = Run::new(self.game.clone(), self.conf.clone(), &init)?;
-        self.queue.push(HeatEvent::Phase { at: now, phase: run.phase.clone(), cues: Vec::new(), index: 0 });
+        self.queue.push(HeatEvent::Phase {
+            at: now,
+            phase: run.phase.clone(),
+            cues: Vec::new(),
+            index: 0,
+        });
         self.init_seed = Some(init);
         self.run = Some(run);
         self.status = HeatStatus::Play;
         self.phase_start = now;
         self.ready_check(now);
         // Only a first phase that every seat is already ready for ends at the start.
-        Ok(if self.early_end.is_some() { self.tick(now) } else { std::mem::take(&mut self.queue) })
+        Ok(if self.early_end.is_some() {
+            self.tick(now)
+        } else {
+            std::mem::take(&mut self.queue)
+        })
     }
 
     /// Supply a round's seed, as the chain does when consensus fixes it. Then `tick`.
@@ -328,13 +449,17 @@ impl<G: GameModule + Clone> Heat<G> {
 
     /// When the current phase ends: its clock, or sooner once every live seat is ready.
     fn phase_end(&self) -> i64 {
-        self.early_end.unwrap_or(self.phase_start + self.run.as_ref().map_or(0, |r| r.phase.ms))
+        self.early_end
+            .unwrap_or(self.phase_start + self.run.as_ref().map_or(0, |r| r.phase.ms))
     }
 
     /// End the act phase at `at` if no live seat has anything left to send.
     fn ready_check(&mut self, at: i64) {
         let Some(run) = &self.run else { return };
-        if self.status != HeatStatus::Play || self.early_end.is_some() || run.phase.kind != PhaseKind::Act {
+        if self.status != HeatStatus::Play
+            || self.early_end.is_some()
+            || run.phase.kind != PhaseKind::Act
+        {
             return;
         }
         if at >= self.phase_start + run.phase.ms {
@@ -356,7 +481,11 @@ impl<G: GameModule + Clone> Heat<G> {
     pub fn phase(&self) -> PhaseSpec {
         match (&self.run, self.status) {
             (None, _) | (_, HeatStatus::Lobby) => lobby_phase(),
-            (Some(run), HeatStatus::Over) => PhaseSpec { round: run.phase.round, rounds: run.phase.rounds, ..over_phase() },
+            (Some(run), HeatStatus::Over) => PhaseSpec {
+                round: run.phase.round,
+                rounds: run.phase.rounds,
+                ..over_phase()
+            },
             (Some(run), _) => run.phase.clone(),
         }
     }
@@ -380,7 +509,9 @@ impl<G: GameModule + Clone> Heat<G> {
     }
 
     pub fn scores(&self) -> Vec<i64> {
-        self.run.as_ref().map_or_else(|| vec![0; self.seated.len()], |r| r.scores().to_vec())
+        self.run
+            .as_ref()
+            .map_or_else(|| vec![0; self.seated.len()], |r| r.scores().to_vec())
     }
 
     /// The game's state, once the heat has started.
@@ -407,7 +538,9 @@ impl<G: GameModule + Clone> Heat<G> {
         if self.status == HeatStatus::Play && now < end {
             return false;
         }
-        let Some(run) = self.run.as_mut() else { return false };
+        let Some(run) = self.run.as_mut() else {
+            return false;
+        };
         run.close();
         let need = run.seed_needed();
         let seed = need.and_then(|r| self.seeds.round(r));
@@ -419,7 +552,11 @@ impl<G: GameModule + Clone> Heat<G> {
             return false;
         }
         // A phase that waited for its seed starts when the seed came, not when the last one ended.
-        let at = if self.status == HeatStatus::Seed { now.max(end) } else { end };
+        let at = if self.status == HeatStatus::Seed {
+            now.max(end)
+        } else {
+            end
+        };
         let cues = match run.advance(seed.as_ref()) {
             Ok(cues) => cues,
             Err(why) => return self.fail(at, why),
@@ -441,7 +578,12 @@ impl<G: GameModule + Clone> Heat<G> {
             }
         } else {
             self.ready_check(at);
-            self.queue.push(HeatEvent::Phase { at, phase, cues, index });
+            self.queue.push(HeatEvent::Phase {
+                at,
+                phase,
+                cues,
+                index,
+            });
         }
         true
     }
@@ -454,7 +596,12 @@ impl<G: GameModule + Clone> Heat<G> {
     }
 
     /// Send one action for a seat at `now`. The refusal is None when it is taken.
-    pub fn act(&mut self, seat: Seat, action: &Action, now: i64) -> (Option<Refusal>, Vec<HeatEvent>) {
+    pub fn act(
+        &mut self,
+        seat: Seat,
+        action: &Action,
+        now: i64,
+    ) -> (Option<Refusal>, Vec<HeatEvent>) {
         let mut events = self.tick(now);
         let refusal = self.take(seat, action, now);
         // The action may have been the last one the phase was waiting for.
@@ -480,8 +627,19 @@ impl<G: GameModule + Clone> Heat<G> {
         }
         let (index, sealed) = (run.index, run.phase.sealed);
         self.last_ms_in = ms_in;
-        self.actions.push(LoggedAction { phase: index, seat, ms_in, action: action.clone() });
-        self.queue.push(HeatEvent::Action { at: self.phase_start + ms_in, seat, action: action.clone(), ms_in, sealed });
+        self.actions.push(LoggedAction {
+            phase: index,
+            seat,
+            ms_in,
+            action: action.clone(),
+        });
+        self.queue.push(HeatEvent::Action {
+            at: self.phase_start + ms_in,
+            seat,
+            action: action.clone(),
+            ms_in,
+            sealed,
+        });
         self.ready_check(self.phase_start + ms_in);
         None
     }
@@ -489,15 +647,33 @@ impl<G: GameModule + Clone> Heat<G> {
     fn seat_rail(&self) -> Vec<SeatView> {
         let scores = self.scores();
         let ranks = rank(&scores).ranks;
-        self.seated.iter().enumerate().map(|(seat, s)| SeatView { seat, name: s.name.clone(), bot: s.bot, score: scores[seat], rank: ranks[seat], live: s.live }).collect()
+        self.seated
+            .iter()
+            .enumerate()
+            .map(|(seat, s)| SeatView {
+                seat,
+                name: s.name.clone(),
+                bot: s.bot,
+                score: scores[seat],
+                rank: ranks[seat],
+                live: s.live,
+            })
+            .collect()
     }
 
     /// What `seat` (or a spectator, None) may see at `now`. None before the heat starts.
     pub fn view(&self, seat: Option<Seat>, now: i64) -> Option<View> {
         let run = self.run.as_ref()?;
         let phase = self.phase();
-        let ms_in = if self.status == HeatStatus::Play { phase.ms.min((now - self.phase_start).max(0)) } else { phase.ms };
-        let open = self.status == HeatStatus::Play && phase.kind == PhaseKind::Act && ms_in < phase.ms && self.early_end.is_none();
+        let ms_in = if self.status == HeatStatus::Play {
+            phase.ms.min((now - self.phase_start).max(0))
+        } else {
+            phase.ms
+        };
+        let open = self.status == HeatStatus::Play
+            && phase.kind == PhaseKind::Act
+            && ms_in < phase.ms
+            && self.early_end.is_none();
         let legal = match seat {
             Some(seat) if open => self.game.legal(&run.state, seat),
             _ => Vec::new(),
@@ -522,7 +698,15 @@ impl<G: GameModule + Clone> Heat<G> {
         Some(HeatLog {
             heat: self.id.clone(),
             config: self.conf.clone(),
-            seats: self.seated.iter().map(|s| LoggedSeat { name: s.name.clone(), bot: s.bot, key: s.key.clone() }).collect(),
+            seats: self
+                .seated
+                .iter()
+                .map(|s| LoggedSeat {
+                    name: s.name.clone(),
+                    bot: s.bot,
+                    key: s.key.clone(),
+                })
+                .collect(),
             init: self.init_seed?,
             rounds: run.seeds.clone(),
             actions: self.actions.clone(),

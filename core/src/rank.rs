@@ -38,7 +38,9 @@ pub fn payout_shares(places: &[Vec<Seat>], payout_bps: &[u32]) -> Vec<(u32, u32)
     let mut shares = vec![(0, 1); seats];
     let mut place = 0;
     for group in places {
-        let bps: u32 = (0..group.len()).map(|i| payout_bps.get(place + i).copied().unwrap_or(0)).sum();
+        let bps: u32 = (0..group.len())
+            .map(|i| payout_bps.get(place + i).copied().unwrap_or(0))
+            .sum();
         for &seat in group {
             shares[seat] = (bps, group.len() as u32);
         }
@@ -49,7 +51,10 @@ pub fn payout_shares(places: &[Vec<Seat>], payout_bps: &[u32]) -> Vec<(u32, u32)
 
 /// Each seat's payout from a pool, rounded down. The dust a tie leaves stays in the pool.
 pub fn payouts(places: &[Vec<Seat>], payout_bps: &[u32], pool: u128) -> Vec<u128> {
-    payout_shares(places, payout_bps).into_iter().map(|(bps, n)| pool * bps as u128 / 10_000 / n as u128).collect()
+    payout_shares(places, payout_bps)
+        .into_iter()
+        .map(|(bps, n)| pool * bps as u128 / 10_000 / n as u128)
+        .collect()
 }
 
 /// How many places pay anything.
@@ -88,15 +93,24 @@ pub fn default_places(seats: usize) -> u8 {
 }
 
 pub fn default_payout(seats: usize) -> Vec<u32> {
-    place_split(default_places(seats)).unwrap_or(&[10_000]).to_vec()
+    place_split(default_places(seats))
+        .unwrap_or(&[10_000])
+        .to_vec()
 }
 
 /// The split a game is played for at `seats`: its own count of paid places, or the default.
 pub fn payout_for<G: GameModule>(game: &G, seats: usize) -> Result<Vec<u32>, String> {
-    let Some(places) = game.paid(seats) else { return Ok(default_payout(seats)) };
+    let Some(places) = game.paid(seats) else {
+        return Ok(default_payout(seats));
+    };
     match place_split(places) {
         Some(split) if places as usize <= seats => Ok(split.to_vec()),
-        _ => Err(format!("{} pays {} places at {} seats; a game pays 1, 2 or 3 and no more than its seats", game.id(), places, seats)),
+        _ => Err(format!(
+            "{} pays {} places at {} seats; a game pays 1, 2 or 3 and no more than its seats",
+            game.id(),
+            places,
+            seats
+        )),
     }
 }
 
@@ -109,7 +123,16 @@ pub fn settle_scores(scores: &[i64], scheme: Option<Scheme>) -> Vec<u128> {
     let by_score = scheme == Some(Scheme::ByScore);
     let low = scores.iter().copied().min().unwrap_or(0).min(0);
     let lift = if by_score { 0 } else { -(low as i128) };
-    scores.iter().map(|&s| if s < 0 && by_score { 0 } else { (s as i128 + lift) as u128 }).collect()
+    scores
+        .iter()
+        .map(|&s| {
+            if s < 0 && by_score {
+                0
+            } else {
+                (s as i128 + lift) as u128
+            }
+        })
+        .collect()
 }
 
 /// What the seats sign on the EVM platform: keccak256 of a 32-byte word per score.

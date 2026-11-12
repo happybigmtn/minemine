@@ -12,8 +12,15 @@ fn rust_bots_play_the_same_heats() {
     let mut differ = Vec::new();
     for (i, case) in cases.iter().enumerate() {
         let seats = int(field(case, "seats")) as usize;
-        let docs: Vec<StrategyDoc> = list(field(case, "field")).iter().map(|d| StrategyDoc::from_json(d).expect("a strategy")).collect();
-        let timing = if field(case, "timing") == &Json::from("house") { house_timing() } else { BOT_TIMING };
+        let docs: Vec<StrategyDoc> = list(field(case, "field"))
+            .iter()
+            .map(|d| StrategyDoc::from_json(d).expect("a strategy"))
+            .collect();
+        let timing = if field(case, "timing") == &Json::from("house") {
+            house_timing()
+        } else {
+            BOT_TIMING
+        };
         let config = HeatConfig {
             game: "roulette".into(),
             seats,
@@ -25,12 +32,30 @@ fn rust_bots_play_the_same_heats() {
             room: None,
             options: field(case, "options").clone(),
         };
-        let played = play_heat(Roulette, int(field(case, "seed")) as i32, config, &docs, timing).expect("the heat plays");
-        if hex(&played.result.log_hash) != text(field(case, "logHash")) || played.result.scores != ints(field(case, "scores")) || played.ms != int(field(case, "ms")) {
+        let played = play_heat(
+            Roulette,
+            int(field(case, "seed")) as i32,
+            config,
+            &docs,
+            timing,
+        )
+        .expect("the heat plays");
+        if hex(&played.result.log_hash) != text(field(case, "logHash"))
+            || played.result.scores != ints(field(case, "scores"))
+            || played.ms != int(field(case, "ms"))
+        {
             differ.push(i);
         }
     }
-    println!("{} bot-played heats compared, {} differ", cases.len(), differ.len());
-    assert!(differ.is_empty(), "heats {:?} differ from the TypeScript bots", &differ[..differ.len().min(10)]);
+    println!(
+        "{} bot-played heats compared, {} differ",
+        cases.len(),
+        differ.len()
+    );
+    assert!(
+        differ.is_empty(),
+        "heats {:?} differ from the TypeScript bots",
+        &differ[..differ.len().min(10)]
+    );
     assert!(cases.len() >= 200 || std::env::var("MINE_VECTORS").is_ok());
 }

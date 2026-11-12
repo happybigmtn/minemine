@@ -15,21 +15,36 @@ pub struct StrategyDoc {
 
 impl StrategyDoc {
     pub fn to_json(&self) -> Json {
-        Json::obj([("v", Json::Int(1)), ("game", Json::from(&self.game)), ("preset", Json::from(&self.preset)), ("params", Json::Obj(self.params.clone()))])
+        Json::obj([
+            ("v", Json::Int(1)),
+            ("game", Json::from(&self.game)),
+            ("preset", Json::from(&self.preset)),
+            ("params", Json::Obj(self.params.clone())),
+        ])
     }
 
     pub fn from_json(j: &Json) -> Result<StrategyDoc, String> {
         if j.get("v") != Some(&Json::Int(1)) {
             return Err("a strategy has v: 1".into());
         }
-        let game = j.get("game").and_then(Json::as_str).ok_or("a strategy names a game")?;
-        let preset = j.get("preset").and_then(Json::as_str).ok_or("a strategy names a preset")?;
+        let game = j
+            .get("game")
+            .and_then(Json::as_str)
+            .ok_or("a strategy names a game")?;
+        let preset = j
+            .get("preset")
+            .and_then(Json::as_str)
+            .ok_or("a strategy names a preset")?;
         let params = match j.get("params") {
             None => BTreeMap::new(),
             Some(Json::Obj(o)) => o.clone(),
             Some(_) => return Err("params is an object".into()),
         };
-        Ok(StrategyDoc { game: game.to_string(), preset: preset.to_string(), params })
+        Ok(StrategyDoc {
+            game: game.to_string(),
+            preset: preset.to_string(),
+            params,
+        })
     }
 }
 
@@ -84,7 +99,11 @@ fn doc(preset: &str, changes: &[(&str, Json)]) -> StrategyDoc {
     for (k, v) in changes {
         params.insert(k.to_string(), v.clone());
     }
-    StrategyDoc { game: "roulette".into(), preset: preset.into(), params }
+    StrategyDoc {
+        game: "roulette".into(),
+        preset: preset.into(),
+        params,
+    }
 }
 
 pub fn presets() -> Vec<StrategyDoc> {
@@ -95,11 +114,32 @@ pub fn presets() -> Vec<StrategyDoc> {
         doc("long-shot", &[("kinds", s("long"))]),
         doc("spread", &[("spread", Json::Int(5))]),
         doc("safe-ground", &[("seek", s("open")), ("timing", s("mid"))]),
-        doc("open-ground", &[("kinds", s("long")), ("seek", s("open")), ("timing", s("mid"))]),
+        doc(
+            "open-ground",
+            &[
+                ("kinds", s("long")),
+                ("seek", s("open")),
+                ("timing", s("mid")),
+            ],
+        ),
         doc("late-safe", &[("seek", s("open")), ("timing", s("late"))]),
-        doc("late-ground", &[("kinds", s("long")), ("seek", s("open")), ("timing", s("late"))]),
+        doc(
+            "late-ground",
+            &[
+                ("kinds", s("long")),
+                ("seek", s("open")),
+                ("timing", s("late")),
+            ],
+        ),
         doc("shadow", &[("seek", s("leader")), ("timing", s("late"))]),
-        doc("chaser", &[("seek", s("open")), ("timing", s("mid")), ("behind", s("long"))]),
+        doc(
+            "chaser",
+            &[
+                ("seek", s("open")),
+                ("timing", s("mid")),
+                ("behind", s("long")),
+            ],
+        ),
     ]
 }
 
@@ -109,12 +149,19 @@ pub fn preset(name: &str) -> Option<StrategyDoc> {
 
 /// The house bots: the four strategies best response settles on.
 pub fn house_mix() -> Vec<StrategyDoc> {
-    ["open-ground", "safe-ground", "long-shot", "even-money"].iter().filter_map(|n| preset(n)).collect()
+    ["open-ground", "safe-ground", "long-shot", "even-money"]
+        .iter()
+        .filter_map(|n| preset(n))
+        .collect()
 }
 
 /// How the house bots are timed: every bot looks from the first moment and keeps looking.
 pub fn house_timing() -> BotTiming {
-    BotTiming { first_from: 0.03, first_to: 0.05, ..BOT_TIMING }
+    BotTiming {
+        first_from: 0.03,
+        first_to: 0.05,
+        ..BOT_TIMING
+    }
 }
 
 /// Check a document against the game and lay its parameters over its preset's.
@@ -122,15 +169,23 @@ pub fn parse_strategy(d: &StrategyDoc) -> Result<StrategyDoc, String> {
     if d.game != "roulette" {
         return Err(format!("this strategy is for {}, not roulette", d.game));
     }
-    let Some(base) = preset(&d.preset) else { return Err(format!("roulette has no preset \"{}\"", d.preset)) };
+    let Some(base) = preset(&d.preset) else {
+        return Err(format!("roulette has no preset \"{}\"", d.preset));
+    };
     let mut params = base.params;
     for (k, v) in &d.params {
         if !matches!(v, Json::Str(_) | Json::Int(_) | Json::Bool(_)) {
-            return Err(format!("param {k} must be a number, a string or true/false"));
+            return Err(format!(
+                "param {k} must be a number, a string or true/false"
+            ));
         }
         params.insert(k.clone(), v.clone());
     }
-    Ok(StrategyDoc { game: d.game.clone(), preset: d.preset.clone(), params })
+    Ok(StrategyDoc {
+        game: d.game.clone(),
+        preset: d.preset.clone(),
+        params,
+    })
 }
 
 fn kinds(v: &str) -> Option<Kinds> {
@@ -143,8 +198,18 @@ fn kinds(v: &str) -> Option<Kinds> {
 }
 
 fn read(d: &StrategyDoc) -> Result<StrategyParams, String> {
-    let one = |key: &str| d.params.get(key).and_then(Json::as_str).ok_or(format!("{key} is not one of its values"));
-    let spread = d.params.get("spread").and_then(Json::as_int).filter(|s| (0..=12).contains(s)).ok_or("spread is a whole number from 0 to 12")?;
+    let one = |key: &str| {
+        d.params
+            .get(key)
+            .and_then(Json::as_str)
+            .ok_or(format!("{key} is not one of its values"))
+    };
+    let spread = d
+        .params
+        .get("spread")
+        .and_then(Json::as_int)
+        .filter(|s| (0..=12).contains(s))
+        .ok_or("spread is a whole number from 0 to 12")?;
     Ok(StrategyParams {
         kinds: kinds(one("kinds")?).ok_or("kinds is one of even, long, any")?,
         seek: match one("seek")? {
@@ -198,9 +263,19 @@ struct Table {
 
 fn table(t: &Json) -> Option<Table> {
     let int = |key: &str| t.get(key).and_then(Json::as_int);
-    let spots = t.get("spots")?.as_arr()?.iter().map(|s| Some((s.get("id")?.as_str()?.to_string(), s.get("kind")?.as_str()? == "even")));
+    let spots = t.get("spots")?.as_arr()?.iter().map(|s| {
+        Some((
+            s.get("id")?.as_str()?.to_string(),
+            s.get("kind")?.as_str()? == "even",
+        ))
+    });
     let felt = t.get("felt")?.as_arr()?.iter().map(|r| {
-        Some(Row { seat: r.get("seat")?.as_int()? as usize, spot: r.get("spot")?.as_str()?.to_string(), amount: r.get("amount")?.as_int()?, spent: r.get("spent")?.as_int()? })
+        Some(Row {
+            seat: r.get("seat")?.as_int()? as usize,
+            spot: r.get("spot")?.as_str()?.to_string(),
+            amount: r.get("amount")?.as_int()?,
+            spent: r.get("spent")?.as_int()?,
+        })
     });
     Some(Table {
         round: int("round")?,
@@ -219,10 +294,20 @@ fn fill(t: &Table, me: usize, order: &[String], spread: i64) -> Vec<Action> {
     if t.chip <= 0 || t.cap <= 0 {
         return Vec::new();
     }
-    let room = |id: &str| t.cap - t.felt.iter().find(|r| r.seat == me && r.spot == id).map_or(0, |r| r.spent);
+    let room = |id: &str| {
+        t.cap
+            - t.felt
+                .iter()
+                .find(|r| r.seat == me && r.spot == id)
+                .map_or(0, |r| r.spent)
+    };
     let open: Vec<&String> = order.iter().filter(|id| room(id) >= t.chip).collect();
     let ceil = (t.hand + t.cap - 1) / t.cap;
-    let parts = spread.max(ceil).min(t.hand / t.chip).min(open.len() as i64).max(1);
+    let parts = spread
+        .max(ceil)
+        .min(t.hand / t.chip)
+        .min(open.len() as i64)
+        .max(1);
     let each = t.hand / t.chip / parts * t.chip;
     let mut bets: Vec<(&String, i64)> = Vec::new();
     let mut left = t.hand;
@@ -246,7 +331,14 @@ fn fill(t: &Table, me: usize, order: &[String], spread: i64) -> Vec<Action> {
         }
         left -= more;
     }
-    bets.into_iter().filter(|(_, amount)| *amount > 0).map(|(target, amount)| Action::new("bet").with_str("target", target).with_int("amount", amount)).collect()
+    bets.into_iter()
+        .filter(|(_, amount)| *amount > 0)
+        .map(|(target, amount)| {
+            Action::new("bet")
+                .with_str("target", target)
+                .with_int("amount", amount)
+        })
+        .collect()
 }
 
 /// One seat's strategy. It keeps the jitter it drew for the spin, so it is made once per seat per heat.
@@ -259,22 +351,36 @@ pub struct Strategy {
 
 impl Strategy {
     pub fn new(doc: &StrategyDoc) -> Result<Strategy, String> {
-        Ok(Strategy { p: read(&parse_strategy(doc)?)?, round: -1, jitter: 0.0 })
+        Ok(Strategy {
+            p: read(&parse_strategy(doc)?)?,
+            round: -1,
+            jitter: 0.0,
+        })
     }
 
     fn ready(&self, view: &View, t: &Table) -> bool {
         match self.p.timing {
             Timing::Early => view.ms_in as f64 >= 300.0 + self.jitter * 1700.0,
             // After the early seats have shown and before the tax window opens.
-            Timing::Mid => view.ms_in as f64 >= (4000.0 + self.jitter * 1500.0).min((t.tax_from_ms - CLEAR_OF_TAX_MS) as f64),
+            Timing::Mid => {
+                view.ms_in as f64
+                    >= (4000.0 + self.jitter * 1500.0).min((t.tax_from_ms - CLEAR_OF_TAX_MS) as f64)
+            }
             Timing::Late => view.ms_left <= LAST_LOOK_MS,
         }
     }
 
     /// The actions to send now for this view. `rng` is the strategy's own randomness, never the game's.
     pub fn decide(&mut self, view: &View, rng: &mut Rng) -> Vec<Action> {
-        let (Some(me), Some(t)) = (view.me, table(&view.table)) else { return Vec::new() };
-        if t.hand <= 0 || !view.legal.iter().any(|a| a.kind == "bet" && a.blocked.is_none()) {
+        let (Some(me), Some(t)) = (view.me, table(&view.table)) else {
+            return Vec::new();
+        };
+        if t.hand <= 0
+            || !view
+                .legal
+                .iter()
+                .any(|a| a.kind == "bet" && a.blocked.is_none())
+        {
             return Vec::new();
         }
         if t.round != self.round {
@@ -283,7 +389,11 @@ impl Strategy {
         }
         let p = &self.p;
         let behind = p.behind.is_some() && view.seats.get(me).map_or(1, |s| s.rank) > view.paid;
-        let kinds = if behind { p.behind.unwrap_or(p.kinds) } else { p.kinds };
+        let kinds = if behind {
+            p.behind.unwrap_or(p.kinds)
+        } else {
+            p.kinds
+        };
         // Inside the tax window joining a taken spot costs chips, so even a strategy that ignores the table goes round the taken ones.
         let reads = p.seek != Seek::Random || (t.tax_bps > 0 && view.ms_in >= t.tax_from_ms);
         // Fewest other seats first, then fewest chips. `tie` settles the rest, so two bots reading the same table part ways.
@@ -292,8 +402,16 @@ impl Strategy {
             .iter()
             .filter(|(_, even)| kinds == Kinds::Any || (kinds == Kinds::Even) == *even)
             .map(|(id, _)| {
-                let others: Vec<&Row> = t.felt.iter().filter(|r| &r.spot == id && r.seat != me).collect();
-                let load = if reads { others.len() as f64 * 1e6 + others.iter().map(|r| r.amount as f64).sum::<f64>() } else { 0.0 };
+                let others: Vec<&Row> = t
+                    .felt
+                    .iter()
+                    .filter(|r| &r.spot == id && r.seat != me)
+                    .collect();
+                let load = if reads {
+                    others.len() as f64 * 1e6 + others.iter().map(|r| r.amount as f64).sum::<f64>()
+                } else {
+                    0.0
+                };
                 (id, load, next_f64(rng))
             })
             .collect();
@@ -303,20 +421,37 @@ impl Strategy {
         if p.seek == Seek::Leader {
             let mut rivals: Vec<_> = view.seats.iter().filter(|s| s.seat != me).collect();
             rivals.sort_by(|a, b| a.rank.cmp(&b.rank).then(a.seat.cmp(&b.seat)));
-            let mut theirs: Vec<&Row> = t.felt.iter().filter(|r| Some(r.seat) == rivals.first().map(|s| s.seat)).collect();
+            let mut theirs: Vec<&Row> = t
+                .felt
+                .iter()
+                .filter(|r| Some(r.seat) == rivals.first().map(|s| s.seat))
+                .collect();
             theirs.sort_by_key(|r| std::cmp::Reverse(r.amount));
             let theirs: Vec<String> = theirs.into_iter().map(|r| r.spot.clone()).collect();
             let last = view.ms_left <= LAST_LOOK_MS;
-            if if theirs.is_empty() { !last } else { view.ms_in < SHADOW_FROM_MS && !last } {
+            if if theirs.is_empty() {
+                !last
+            } else {
+                view.ms_in < SHADOW_FROM_MS && !last
+            } {
                 return Vec::new();
             }
-            let rest: Vec<String> = ranked.into_iter().filter(|id| !theirs.contains(id)).collect();
+            let rest: Vec<String> = ranked
+                .into_iter()
+                .filter(|id| !theirs.contains(id))
+                .collect();
             return fill(&t, me, &[theirs, rest].concat(), p.spread);
         }
         if !self.ready(view, &t) {
             return Vec::new();
         }
-        let order = if !p.first.is_empty() && ranked.contains(&p.first) { std::iter::once(p.first.clone()).chain(ranked.into_iter().filter(|id| id != &p.first)).collect() } else { ranked };
+        let order = if !p.first.is_empty() && ranked.contains(&p.first) {
+            std::iter::once(p.first.clone())
+                .chain(ranked.into_iter().filter(|id| id != &p.first))
+                .collect()
+        } else {
+            ranked
+        };
         fill(&t, me, &order, p.spread)
     }
 }

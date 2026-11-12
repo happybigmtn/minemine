@@ -31,7 +31,19 @@ pub struct RouletteOptions {
     pub pay_ms: i64,
 }
 
-const KEYS: [&str; 11] = ["spins", "mult", "allowance", "chip", "cap", "taxMs", "taxBps", "share", "betMs", "spinMs", "payMs"];
+const KEYS: [&str; 11] = [
+    "spins",
+    "mult",
+    "allowance",
+    "chip",
+    "cap",
+    "taxMs",
+    "taxBps",
+    "share",
+    "betMs",
+    "spinMs",
+    "payMs",
+];
 const DEFAULT_MULT: [i64; 6] = [1, 1, 2, 2, 3, 3];
 
 fn default_of(key: &str) -> i64 {
@@ -67,24 +79,36 @@ fn whole(o: &Json, key: &str, min: i64, max: i64) -> Result<i64, String> {
 
 /// Check a heat's options and fill in the defaults. Given its own result it returns the same thing.
 pub fn configure(options: &Json) -> Result<RouletteOptions, String> {
-    let Some(map) = options.as_obj() else { return Err("options is an object".into()) };
+    let Some(map) = options.as_obj() else {
+        return Err("options is an object".into());
+    };
     if let Some(key) = map.keys().find(|k| !KEYS.contains(&k.as_str())) {
         return Err(format!("unknown option {key}"));
     }
     let spins_given = options.get("spins");
     let mult: Option<Vec<Json>> = match given(options, "mult") {
         Some(m) => m.as_arr().map(<[Json]>::to_vec),
-        None if spins_given.is_none() || spins_given == Some(&Json::Int(6)) => Some(DEFAULT_MULT.iter().map(|&m| Json::Int(m)).collect()),
+        None if spins_given.is_none() || spins_given == Some(&Json::Int(6)) => {
+            Some(DEFAULT_MULT.iter().map(|&m| Json::Int(m)).collect())
+        }
         None => None,
     };
     let mult = match mult {
         Some(m) if !m.is_empty() && m.len() <= 24 => m,
         _ => return Err("mult needs one multiplier per spin, 1 to 24 of them".into()),
     };
-    let Some(mult) = mult.iter().map(|m| m.as_int().filter(|m| (1..=100).contains(m))).collect::<Option<Vec<i64>>>() else {
+    let Some(mult) = mult
+        .iter()
+        .map(|m| m.as_int().filter(|m| (1..=100).contains(m)))
+        .collect::<Option<Vec<i64>>>()
+    else {
         return Err("each multiplier is a whole number from 1 to 100".into());
     };
-    let spins = if spins_given.is_none() { mult.len() as i64 } else { whole(options, "spins", 1, 24)? };
+    let spins = if spins_given.is_none() {
+        mult.len() as i64
+    } else {
+        whole(options, "spins", 1, 24)?
+    };
     if spins != mult.len() as i64 {
         return Err("mult needs one multiplier per spin".into());
     }
@@ -94,7 +118,11 @@ pub fn configure(options: &Json) -> Result<RouletteOptions, String> {
         return Err("allowance must be a whole number of chips".into());
     }
     // Left out, the cap is 60% of the hand, in whole chips.
-    let cap = if options.get("cap").is_none() { chip.max(allowance * 6 / (10 * chip) * chip) } else { whole(options, "cap", chip, allowance)? };
+    let cap = if options.get("cap").is_none() {
+        chip.max(allowance * 6 / (10 * chip) * chip)
+    } else {
+        whole(options, "cap", chip, allowance)?
+    };
     if cap % chip != 0 {
         return Err("cap must be a whole number of chips".into());
     }
@@ -111,7 +139,11 @@ pub fn configure(options: &Json) -> Result<RouletteOptions, String> {
         allowance,
         chip,
         cap,
-        tax_ms: if options.get("taxMs").is_none() { 3000.min(bet_ms) } else { whole(options, "taxMs", 0, bet_ms)? },
+        tax_ms: if options.get("taxMs").is_none() {
+            3000.min(bet_ms)
+        } else {
+            whole(options, "taxMs", 0, bet_ms)?
+        },
         tax_bps: whole(options, "taxBps", 0, 10_000)?,
         share,
         bet_ms,
@@ -223,7 +255,16 @@ pub struct Placed {
 /// Put `amount` chips from a hand of `hand` on a spot. `late` is true inside the tax window; an
 /// automatic bet is never late.
 #[allow(clippy::too_many_arguments)]
-pub fn place(o: &RouletteOptions, felt: &[FeltRow], hand: i64, seat: Seat, spot: &str, amount: i64, late: bool, auto: bool) -> Result<Placed, Refusal> {
+pub fn place(
+    o: &RouletteOptions,
+    felt: &[FeltRow],
+    hand: i64,
+    seat: Seat,
+    spot: &str,
+    amount: i64,
+    late: bool,
+    auto: bool,
+) -> Result<Placed, Refusal> {
     if spot_by_id(spot).is_none() {
         return Err(Refusal::new("no such spot"));
     }
@@ -239,21 +280,43 @@ pub fn place(o: &RouletteOptions, felt: &[FeltRow], hand: i64, seat: Seat, spot:
     if spent + amount > o.cap {
         return Err(Refusal::new(format!("max {} on a spot", o.cap)));
     }
-    let taken = felt.iter().any(|r| r.spot == spot && r.seat != seat && r.amount > 0);
-    let tax = if late && taken { amount * o.tax_bps / 10_000 } else { 0 };
-    let row = FeltRow { seat, spot: spot.to_string(), amount: had + amount - tax, spent: spent + amount, auto: auto && mine.is_none() };
+    let taken = felt
+        .iter()
+        .any(|r| r.spot == spot && r.seat != seat && r.amount > 0);
+    let tax = if late && taken {
+        amount * o.tax_bps / 10_000
+    } else {
+        0
+    };
+    let row = FeltRow {
+        seat,
+        spot: spot.to_string(),
+        amount: had + amount - tax,
+        spent: spent + amount,
+        auto: auto && mine.is_none(),
+    };
     let mut next = felt.to_vec();
     match i {
         Some(i) => next[i] = row,
         None => next.push(row),
     }
-    Ok(Placed { felt: next, hand: hand - amount, tax })
+    Ok(Placed {
+        felt: next,
+        hand: hand - amount,
+        tax,
+    })
 }
 
 /// Share a spot, split the win. A winning spot pays what its largest bet would have returned
 /// alone, and each bet takes a part in proportion to its chips, rounded down. What the division
 /// leaves over is paid to nobody.
-pub fn settle(o: &RouletteOptions, felt: &[FeltRow], pocket: i64, seats: usize, round: i64) -> SpinResult {
+pub fn settle(
+    o: &RouletteOptions,
+    felt: &[FeltRow],
+    pocket: i64,
+    seats: usize,
+    round: i64,
+) -> SpinResult {
     let multiplier = o.mult.get(round as usize).copied().unwrap_or(1);
     // Spots in the order they were first bet on, as the TypeScript Map keeps them.
     let mut by_spot: Vec<(&str, Vec<&FeltRow>)> = Vec::new();
@@ -279,9 +342,21 @@ pub fn settle(o: &RouletteOptions, felt: &[FeltRow], pocket: i64, seats: usize, 
             } else {
                 r.amount + r.amount * pays
             };
-            rows.push(ReturnRow { seat: r.seat, spot: id.to_string(), amount: r.amount, back, sharers: on.len() });
+            rows.push(ReturnRow {
+                seat: r.seat,
+                spot: id.to_string(),
+                amount: r.amount,
+                back,
+                sharers: on.len(),
+            });
             gains[r.seat] += back * multiplier;
         }
     }
-    SpinResult { round, pocket, multiplier, rows, gains }
+    SpinResult {
+        round,
+        pocket,
+        multiplier,
+        rows,
+        gains,
+    }
 }

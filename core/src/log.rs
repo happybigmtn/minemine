@@ -56,10 +56,42 @@ pub fn encode_log(log: &HeatLog) -> String {
         ("v", Json::Int(1)),
         ("heat", Json::from(&log.heat)),
         ("config", log.config.to_json()),
-        ("seats", Json::Arr(log.seats.iter().map(|s| Json::Arr(vec![Json::from(&s.name), Json::Int(s.bot as i64), Json::from(&s.key)])).collect())),
+        (
+            "seats",
+            Json::Arr(
+                log.seats
+                    .iter()
+                    .map(|s| {
+                        Json::Arr(vec![
+                            Json::from(&s.name),
+                            Json::Int(s.bot as i64),
+                            Json::from(&s.key),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
         ("init", Json::Str(hex(&log.init))),
-        ("rounds", Json::Arr(log.rounds.iter().map(seed_json).collect())),
-        ("actions", Json::Arr(log.actions.iter().map(|a| Json::Arr(vec![Json::from(a.phase), Json::from(a.seat), Json::Int(a.ms_in), a.action.to_json()])).collect())),
+        (
+            "rounds",
+            Json::Arr(log.rounds.iter().map(seed_json).collect()),
+        ),
+        (
+            "actions",
+            Json::Arr(
+                log.actions
+                    .iter()
+                    .map(|a| {
+                        Json::Arr(vec![
+                            Json::from(a.phase),
+                            Json::from(a.seat),
+                            Json::Int(a.ms_in),
+                            a.action.to_json(),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
     ])
     .canonical()
 }
@@ -74,15 +106,24 @@ fn index(v: &Json) -> Option<usize> {
 
 /// Parse a log's text. Refuses anything that is not exactly what `encode_log` writes.
 pub fn decode_log(text: &str) -> Result<HeatLog, String> {
-    let Ok(raw) = Json::parse(text) else { return bad("not JSON") };
+    let Ok(raw) = Json::parse(text) else {
+        return bad("not JSON");
+    };
     if raw.get("v") != Some(&Json::Int(1)) {
         return bad("version");
     }
-    let Some(heat) = raw.get("heat").and_then(Json::as_str) else { return bad("heat") };
+    let Some(heat) = raw.get("heat").and_then(Json::as_str) else {
+        return bad("heat");
+    };
     let config = (|| {
         let c = raw.get("config")?;
         c.as_obj()?;
-        let payout_bps = c.get("payoutBps")?.as_arr()?.iter().map(|b| b.as_int().and_then(|n| u32::try_from(n).ok())).collect::<Option<Vec<u32>>>()?;
+        let payout_bps = c
+            .get("payoutBps")?
+            .as_arr()?
+            .iter()
+            .map(|b| b.as_int().and_then(|n| u32::try_from(n).ok()))
+            .collect::<Option<Vec<u32>>>()?;
         let room = match c.get("room")? {
             Json::Null => None,
             Json::Str(s) => Some(s.clone()),
@@ -102,7 +143,9 @@ pub fn decode_log(text: &str) -> Result<HeatLog, String> {
             options: options.clone(),
         })
     })();
-    let Some(mut config) = config else { return bad("config") };
+    let Some(mut config) = config else {
+        return bad("config");
+    };
     let c = &raw["config"];
     if let Some(s) = c.get("scheme") {
         match s.as_str().and_then(Scheme::parse) {
@@ -122,10 +165,16 @@ pub fn decode_log(text: &str) -> Result<HeatLog, String> {
             None => return bad("tally"),
         }
     }
-    let (Some(seats), Some(rounds), Some(actions)) = (raw.get("seats").and_then(Json::as_arr), raw.get("rounds").and_then(Json::as_arr), raw.get("actions").and_then(Json::as_arr)) else {
+    let (Some(seats), Some(rounds), Some(actions)) = (
+        raw.get("seats").and_then(Json::as_arr),
+        raw.get("rounds").and_then(Json::as_arr),
+        raw.get("actions").and_then(Json::as_arr),
+    ) else {
         return bad("shape");
     };
-    let Some(init) = raw.get("init").and_then(Json::as_str).and_then(parse_seed) else { return bad("init seed") };
+    let Some(init) = raw.get("init").and_then(Json::as_str).and_then(parse_seed) else {
+        return bad("init seed");
+    };
     let seats = seats.iter().map(|s| {
         let s = s.as_arr()?;
         let bot = match s.get(1)?.as_int()? {
@@ -133,24 +182,46 @@ pub fn decode_log(text: &str) -> Result<HeatLog, String> {
             1 => true,
             _ => return None,
         };
-        Some(LoggedSeat { name: s.first()?.as_str()?.to_string(), bot, key: s.get(2)?.as_str()?.to_string() })
+        Some(LoggedSeat {
+            name: s.first()?.as_str()?.to_string(),
+            bot,
+            key: s.get(2)?.as_str()?.to_string(),
+        })
     });
-    let Some(seats) = seats.collect::<Option<Vec<_>>>() else { return bad("seat") };
+    let Some(seats) = seats.collect::<Option<Vec<_>>>() else {
+        return bad("seat");
+    };
     let rounds = rounds.iter().map(|r| match r {
         Json::Null => Some(None),
         Json::Str(s) => parse_seed(s).map(Some),
         _ => None,
     });
-    let Some(rounds) = rounds.collect::<Option<Vec<_>>>() else { return bad("round seed") };
+    let Some(rounds) = rounds.collect::<Option<Vec<_>>>() else {
+        return bad("round seed");
+    };
     let actions = actions.iter().map(|a| {
         let a = a.as_arr()?;
         if a.len() != 4 {
             return None;
         }
-        Some(LoggedAction { phase: index(&a[0])?, seat: index(&a[1])?, ms_in: a[2].as_int()?, action: Action::from_json(&a[3]).ok()? })
+        Some(LoggedAction {
+            phase: index(&a[0])?,
+            seat: index(&a[1])?,
+            ms_in: a[2].as_int()?,
+            action: Action::from_json(&a[3]).ok()?,
+        })
     });
-    let Some(actions) = actions.collect::<Option<Vec<_>>>() else { return bad("action") };
-    let log = HeatLog { heat: heat.to_string(), config, seats, init, rounds, actions };
+    let Some(actions) = actions.collect::<Option<Vec<_>>>() else {
+        return bad("action");
+    };
+    let log = HeatLog {
+        heat: heat.to_string(),
+        config,
+        seats,
+        init,
+        rounds,
+        actions,
+    };
     if encode_log(&log) != text {
         return bad("not canonical");
     }
@@ -182,7 +253,9 @@ pub fn replay<G: GameModule>(text: &str, game: G) -> Result<ReplayResult, String
     // A live heat only ever holds options the game's configure has filled in, so those are a fixed point of it.
     match game.configure(&l.config.options) {
         Err(why) => return bad(format!("options: {why}")),
-        Ok(configured) if configured != l.config.options => return bad("options the game would not have set"),
+        Ok(configured) if configured != l.config.options => {
+            return bad("options the game would not have set")
+        }
         Ok(_) => {}
     }
     let mut run = Run::new(game, l.config.clone(), &l.init)?;

@@ -79,7 +79,10 @@ impl HeatConfig {
         o.insert("game".to_string(), Json::from(&self.game));
         o.insert("seats".to_string(), Json::from(self.seats));
         o.insert("buyIn".to_string(), Json::from(&self.buy_in));
-        o.insert("payoutBps".to_string(), Json::arr(self.payout_bps.iter().copied()));
+        o.insert(
+            "payoutBps".to_string(),
+            Json::arr(self.payout_bps.iter().copied()),
+        );
         o.insert("room".to_string(), Json::from(self.room.clone()));
         o.insert("options".to_string(), self.options.clone());
         if let Some(s) = self.scheme {
@@ -119,7 +122,14 @@ impl PhaseSpec {
     pub fn to_json(&self) -> Json {
         Json::obj([
             ("id", Json::from(&self.id)),
-            ("kind", Json::from(if self.kind == PhaseKind::Act { "act" } else { "show" })),
+            (
+                "kind",
+                Json::from(if self.kind == PhaseKind::Act {
+                    "act"
+                } else {
+                    "show"
+                }),
+            ),
             ("line", Json::from(&self.line)),
             ("ms", Json::Int(self.ms)),
             ("sealed", Json::Bool(self.sealed)),
@@ -158,7 +168,15 @@ pub struct ParamSpec {
 
 impl ParamSpec {
     pub fn new(name: &str, kind: ParamKind) -> ParamSpec {
-        ParamSpec { name: name.to_string(), kind, choices: None, min: None, max: None, default: None, step: None }
+        ParamSpec {
+            name: name.to_string(),
+            kind,
+            choices: None,
+            min: None,
+            max: None,
+            default: None,
+            step: None,
+        }
     }
 
     pub fn to_json(&self) -> Json {
@@ -219,12 +237,18 @@ impl ActionSpec {
         o.insert("label".to_string(), Json::from(&self.label));
         o.insert("keys".to_string(), Json::from(&self.keys));
         o.insert("group".to_string(), Json::from(&self.group));
-        o.insert("params".to_string(), Json::Arr(self.params.iter().map(ParamSpec::to_json).collect()));
+        o.insert(
+            "params".to_string(),
+            Json::Arr(self.params.iter().map(ParamSpec::to_json).collect()),
+        );
         if let Some(t) = &self.targets {
             o.insert("targets".to_string(), Json::arr(t.iter()));
         }
         if let Some(l) = &self.target_labels {
-            o.insert("targetLabels".to_string(), Json::Obj(l.iter().map(|(k, v)| (k.clone(), Json::from(v))).collect()));
+            o.insert(
+                "targetLabels".to_string(),
+                Json::Obj(l.iter().map(|(k, v)| (k.clone(), Json::from(v))).collect()),
+            );
         }
         if let Some(b) = &self.blocked {
             o.insert("blocked".to_string(), Json::from(b));
@@ -261,11 +285,15 @@ pub struct Action {
 
 impl Action {
     pub fn new(kind: &str) -> Action {
-        Action { kind: kind.to_string(), params: BTreeMap::new() }
+        Action {
+            kind: kind.to_string(),
+            params: BTreeMap::new(),
+        }
     }
 
     pub fn with_str(mut self, name: &str, value: &str) -> Action {
-        self.params.insert(name.to_string(), Value::Str(value.to_string()));
+        self.params
+            .insert(name.to_string(), Value::Str(value.to_string()));
         self
     }
 
@@ -289,7 +317,11 @@ impl Action {
     }
 
     pub fn to_json(&self) -> Json {
-        let mut o: BTreeMap<String, Json> = self.params.iter().map(|(k, v)| (k.clone(), v.to_json())).collect();
+        let mut o: BTreeMap<String, Json> = self
+            .params
+            .iter()
+            .map(|(k, v)| (k.clone(), v.to_json()))
+            .collect();
         o.insert("type".to_string(), Json::from(&self.kind));
         Json::Obj(o)
     }
@@ -312,7 +344,10 @@ impl Action {
             };
             params.insert(k.clone(), value);
         }
-        Ok(Action { kind: kind.to_string(), params })
+        Ok(Action {
+            kind: kind.to_string(),
+            params,
+        })
     }
 }
 
@@ -323,7 +358,9 @@ pub struct Refusal {
 
 impl Refusal {
     pub fn new(why: impl Into<String>) -> Refusal {
-        Refusal { refused: why.into() }
+        Refusal {
+            refused: why.into(),
+        }
     }
 }
 
@@ -342,7 +379,12 @@ pub struct Cue {
 
 impl Cue {
     pub fn new(kind: &str, at_ms: i64, ms: i64) -> Cue {
-        Cue { kind: kind.to_string(), at_ms, ms, ..Cue::default() }
+        Cue {
+            kind: kind.to_string(),
+            at_ms,
+            ms,
+            ..Cue::default()
+        }
     }
 
     pub fn seat(mut self, seat: Seat) -> Cue {
@@ -448,7 +490,10 @@ impl View {
             ("msLeft", Json::Int(self.ms_left)),
             ("seats", Json::Arr(seats.collect())),
             ("paid", Json::from(self.paid)),
-            ("legal", Json::Arr(self.legal.iter().map(ActionSpec::to_json).collect())),
+            (
+                "legal",
+                Json::Arr(self.legal.iter().map(ActionSpec::to_json).collect()),
+            ),
             ("table", self.table.clone()),
         ])
     }
@@ -477,7 +522,13 @@ pub trait GameModule {
     fn phase(&self, state: &Self::State) -> PhaseSpec;
     fn legal(&self, state: &Self::State, seat: Seat) -> Vec<ActionSpec>;
     /// Apply one action in an act phase. Never draws randomness.
-    fn apply(&self, state: &Self::State, seat: Seat, action: &Action, ms_in: i64) -> Result<Self::State, Refusal>;
+    fn apply(
+        &self,
+        state: &Self::State,
+        seat: Seat,
+        action: &Action,
+        ms_in: i64,
+    ) -> Result<Self::State, Refusal>;
     /// What an idle seat does when an act phase ends with nothing from it.
     fn idle(&self, state: &Self::State, seat: Seat) -> Vec<Action>;
     /// End the current phase: resolve it, draw what it needs, and return the next state and what to play.

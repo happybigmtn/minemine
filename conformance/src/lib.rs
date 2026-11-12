@@ -8,7 +8,10 @@ use std::path::PathBuf;
 
 /// The committed vectors, or the directory MINE_VECTORS names when trying a fresh generation.
 pub fn vectors_dir() -> PathBuf {
-    std::env::var_os("MINE_VECTORS").map_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("vectors"), PathBuf::from)
+    std::env::var_os("MINE_VECTORS").map_or_else(
+        || PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("vectors"),
+        PathBuf::from,
+    )
 }
 
 pub fn read(name: &str) -> String {
@@ -22,19 +25,23 @@ pub fn read_json(name: &str) -> Json {
 
 /// A vector's field that must be there.
 pub fn field<'a>(v: &'a Json, key: &str) -> &'a Json {
-    v.get(key).unwrap_or_else(|| panic!("the vector has no {key}"))
+    v.get(key)
+        .unwrap_or_else(|| panic!("the vector has no {key}"))
 }
 
 pub fn int(v: &Json) -> i64 {
-    v.as_int().unwrap_or_else(|| panic!("not a whole number: {}", v.canonical()))
+    v.as_int()
+        .unwrap_or_else(|| panic!("not a whole number: {}", v.canonical()))
 }
 
 pub fn text(v: &Json) -> &str {
-    v.as_str().unwrap_or_else(|| panic!("not a string: {}", v.canonical()))
+    v.as_str()
+        .unwrap_or_else(|| panic!("not a string: {}", v.canonical()))
 }
 
 pub fn list(v: &Json) -> &[Json] {
-    v.as_arr().unwrap_or_else(|| panic!("not a list: {}", v.canonical()))
+    v.as_arr()
+        .unwrap_or_else(|| panic!("not a list: {}", v.canonical()))
 }
 
 pub fn ints(v: &Json) -> Vec<i64> {

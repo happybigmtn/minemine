@@ -1,6 +1,9 @@
 //! A heat's rules stepped with no clock: apply actions, close the phase, advance. The live heat
 //! and the replay both drive this one type, so a replay cannot drift from what was played.
-use crate::api::{Action, ActionSpec, Cue, GameModule, HeatConfig, ParamKind, PhaseKind, PhaseSpec, Refusal, Seat, Value};
+use crate::api::{
+    Action, ActionSpec, Cue, GameModule, HeatConfig, ParamKind, PhaseKind, PhaseSpec, Refusal,
+    Seat, Value,
+};
 use crate::rng::{Rng, Seed};
 use std::collections::btree_map::Entry;
 use std::collections::BTreeMap;
@@ -11,7 +14,13 @@ pub fn validate_config<G: GameModule>(game: &G, config: &HeatConfig) -> Result<(
     }
     let range = game.seats();
     if config.seats < range.min || config.seats > range.max {
-        return Err(format!("{} seats {} to {}, got {}", game.id(), range.min, range.max, config.seats));
+        return Err(format!(
+            "{} seats {} to {}, got {}",
+            game.id(),
+            range.min,
+            range.max,
+            config.seats
+        ));
     }
     let b = config.buy_in.as_bytes();
     if b.is_empty() || !b.iter().all(u8::is_ascii_digit) || (b[0] == b'0' && b.len() > 1) {
@@ -40,13 +49,17 @@ pub fn check_action(legal: &[ActionSpec], action: &Action) -> Option<String> {
             spec = Some(s);
         }
     }
-    let Some(spec) = spec else { return Some("not allowed now".into()) };
+    let Some(spec) = spec else {
+        return Some("not allowed now".into());
+    };
     if let Some(blocked) = &spec.blocked {
         return Some(blocked.clone());
     }
     let mut known = 1;
     for p in &spec.params {
-        let Some(v) = action.params.get(&p.name) else { return Some(format!("needs {}", p.name)) };
+        let Some(v) = action.params.get(&p.name) else {
+            return Some(format!("needs {}", p.name));
+        };
         known += 1;
         let bad = || Some(format!("bad {}", p.name));
         match p.kind {
@@ -129,7 +142,20 @@ impl<G: GameModule> Run<G> {
         let phase = check_phase(game.phase(&state))?;
         let scores_now = read_scores(&game, &config, &state)?;
         let acted = vec![false; config.seats];
-        Ok(Run { game, config, state, phase, index: 0, over: false, seeds: Vec::new(), scores_now, acted, closed: false, rngs: BTreeMap::new(), fault: None })
+        Ok(Run {
+            game,
+            config,
+            state,
+            phase,
+            index: 0,
+            over: false,
+            seeds: Vec::new(),
+            scores_now,
+            acted,
+            closed: false,
+            rngs: BTreeMap::new(),
+            fault: None,
+        })
     }
 
     pub fn scores(&self) -> &[i64] {
@@ -218,7 +244,9 @@ impl<G: GameModule> Run<G> {
         self.close();
         let round = self.phase.round;
         if let Entry::Vacant(slot) = self.rngs.entry(round) {
-            let Some(seed) = seed else { return Err(format!("round {round} has no seed")) };
+            let Some(seed) = seed else {
+                return Err(format!("round {round} has no seed"));
+            };
             slot.insert(Rng::from_seed(seed));
             let i = round as usize;
             if self.seeds.len() <= i {
@@ -226,7 +254,10 @@ impl<G: GameModule> Run<G> {
             }
             self.seeds[i] = Some(*seed);
         }
-        let rng = self.rngs.get_mut(&round).expect("the round's generator was just set");
+        let rng = self
+            .rngs
+            .get_mut(&round)
+            .expect("the round's generator was just set");
         let (state, cues) = self.game.advance(&self.state, rng);
         self.state = state;
         self.index += 1;
@@ -244,13 +275,26 @@ impl<G: GameModule> Run<G> {
     }
 }
 
-fn read_scores<G: GameModule>(game: &G, config: &HeatConfig, state: &G::State) -> Result<Vec<i64>, String> {
+fn read_scores<G: GameModule>(
+    game: &G,
+    config: &HeatConfig,
+    state: &G::State,
+) -> Result<Vec<i64>, String> {
     let scores = game.scores(state);
     if scores.len() != config.seats {
-        return Err(format!("{} scored {} seats of {}", game.id(), scores.len(), config.seats));
+        return Err(format!(
+            "{} scored {} seats of {}",
+            game.id(),
+            scores.len(),
+            config.seats
+        ));
     }
     if let Some(s) = scores.iter().find(|s| s.abs() > MAX_SAFE) {
-        return Err(format!("{} gave a score that is not a whole number: {}", game.id(), s));
+        return Err(format!(
+            "{} gave a score that is not a whole number: {}",
+            game.id(),
+            s
+        ));
     }
     Ok(scores)
 }

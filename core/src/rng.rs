@@ -30,7 +30,12 @@ impl Rng {
     }
 
     pub fn from_state(s: [u32; 4]) -> Rng {
-        Rng { a: s[0], b: s[1], c: s[2], d: s[3] }
+        Rng {
+            a: s[0],
+            b: s[1],
+            c: s[2],
+            d: s[3],
+        }
     }
 
     pub fn next_u32(&mut self) -> u32 {
@@ -44,7 +49,10 @@ impl Rng {
 
     /// A whole number in [0, n), every value equally likely. `n` is from 1 to 2^32.
     pub fn int(&mut self, n: u64) -> u64 {
-        assert!((1..=1 << 32).contains(&n), "int(n) needs 1 <= n <= 2^32, got {n}");
+        assert!(
+            (1..=1 << 32).contains(&n),
+            "int(n) needs 1 <= n <= 2^32, got {n}"
+        );
         let limit = (1u64 << 32) - ((1u64 << 32) % n);
         loop {
             let x = self.next_u32() as u64;
@@ -115,7 +123,10 @@ pub enum SeedSource {
     /// Practice play and simulation: every seed from one master string.
     Local(String),
     /// Seeds handed in: read back from a log, or set by the chain as consensus fixes them.
-    Fixed { init: Seed, rounds: Vec<Option<Seed>> },
+    Fixed {
+        init: Seed,
+        rounds: Vec<Option<Seed>>,
+    },
 }
 
 impl SeedSource {
@@ -135,7 +146,9 @@ impl SeedSource {
 
     /// Set a round's seed. Returns false for a `Local` source or a round that already has one.
     pub fn set_round(&mut self, round: u32, seed: Seed) -> bool {
-        let SeedSource::Fixed { rounds, .. } = self else { return false };
+        let SeedSource::Fixed { rounds, .. } = self else {
+            return false;
+        };
         let i = round as usize;
         if rounds.len() <= i {
             rounds.resize(i + 1, None);

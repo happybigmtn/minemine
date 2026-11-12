@@ -8,7 +8,9 @@ pub mod bots;
 pub mod strategies;
 
 pub use bots::{drive, play_heat, BotTiming, Bots, PlayedHeat, Table, BOT_TIMING};
-pub use strategies::{house_mix, house_timing, parse_strategy, preset, presets, Strategy, StrategyDoc};
+pub use strategies::{
+    house_mix, house_timing, parse_strategy, preset, presets, Strategy, StrategyDoc,
+};
 
 use mine_core::Rng;
 

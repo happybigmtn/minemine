@@ -112,7 +112,10 @@ impl Json {
 
     /// Parse JSON. Refuses any number that is not a whole number in i64, and nesting deeper than 64.
     pub fn parse(text: &str) -> Result<Json, String> {
-        let mut p = Parser { b: text.as_bytes(), i: 0 };
+        let mut p = Parser {
+            b: text.as_bytes(),
+            i: 0,
+        };
         p.ws();
         let v = p.value(0)?;
         p.ws();
@@ -166,7 +169,9 @@ impl Parser<'_> {
         if depth > 64 {
             return Err("nested too deep".into());
         }
-        let Some(&c) = self.b.get(self.i) else { return Err("unexpected end".into()) };
+        let Some(&c) = self.b.get(self.i) else {
+            return Err("unexpected end".into());
+        };
         match c {
             b'n' if self.eat("null") => Ok(Json::Null),
             b't' if self.eat("true") => Ok(Json::Bool(true)),
@@ -247,8 +252,11 @@ impl Parser<'_> {
         if matches!(self.b.get(self.i), Some(b'.' | b'e' | b'E')) {
             return Err(format!("not a whole number at {start}"));
         }
-        let text = std::str::from_utf8(&self.b[start..self.i]).map_err(|_| "bad number".to_string())?;
-        text.parse::<i64>().map(Json::Int).map_err(|_| format!("number out of range at {start}"))
+        let text =
+            std::str::from_utf8(&self.b[start..self.i]).map_err(|_| "bad number".to_string())?;
+        text.parse::<i64>()
+            .map(Json::Int)
+            .map_err(|_| format!("number out of range at {start}"))
     }
 
     fn hex4(&mut self) -> Result<u32, String> {
@@ -263,12 +271,16 @@ impl Parser<'_> {
         self.i += 1;
         let mut out: Vec<u8> = Vec::new();
         loop {
-            let Some(&c) = self.b.get(self.i) else { return Err("unterminated string".into()) };
+            let Some(&c) = self.b.get(self.i) else {
+                return Err("unterminated string".into());
+            };
             self.i += 1;
             match c {
                 b'"' => break,
                 b'\\' => {
-                    let Some(&e) = self.b.get(self.i) else { return Err("bad escape".into()) };
+                    let Some(&e) = self.b.get(self.i) else {
+                        return Err("bad escape".into());
+                    };
                     self.i += 1;
                     let ch = match e {
                         b'"' => '"',

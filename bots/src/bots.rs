@@ -1,7 +1,10 @@
 //! Bot timing: when each bot looks and acts, spread over the act phase the way people do.
 use crate::strategies::{Strategy, StrategyDoc};
 use crate::{js_round, next_f64};
-use mine_core::{replay, Action, GameModule, Heat, HeatConfig, HeatEvent, HeatResult, PhaseKind, Rng, Seat, SeatInit, SeedSource, View};
+use mine_core::{
+    replay, Action, GameModule, Heat, HeatConfig, HeatEvent, HeatResult, PhaseKind, Rng, Seat,
+    SeatInit, SeedSource, View,
+};
 use std::collections::VecDeque;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -19,7 +22,14 @@ pub struct BotTiming {
     pub tail_ms: f64,
 }
 
-pub const BOT_TIMING: BotTiming = BotTiming { react_ms: 280.0, first_from: 0.08, first_to: 0.8, poll_ms: 450.0, gap_ms: 190.0, tail_ms: 120.0 };
+pub const BOT_TIMING: BotTiming = BotTiming {
+    react_ms: 280.0,
+    first_from: 0.08,
+    first_to: 0.8,
+    poll_ms: 450.0,
+    gap_ms: 190.0,
+    tail_ms: 120.0,
+};
 
 /// What a bot needs of the table it plays at: its view and a way to act. A local heat is one; a
 /// client of the chain's gateway is another.
@@ -76,17 +86,36 @@ pub struct Bots {
 
 impl Bots {
     pub fn new(timing: BotTiming) -> Bots {
-        Bots { timing, bots: Vec::new(), end: None, tail: 0.0 }
+        Bots {
+            timing,
+            bots: Vec::new(),
+            end: None,
+            tail: 0.0,
+        }
     }
 
     /// Play `seat` from a strategy document. `rng` seeds two generators that share nothing: one
     /// for the strategy's choices and one for the bot's timing. `phase_index` is the table's
     /// count of ended phases now (0 before the heat starts). Add bots before the phase they
     /// first play in opens; they plan when `on_events` sees it open.
-    pub fn add_strategy(&mut self, seat: Seat, doc: &StrategyDoc, mut rng: Rng, phase_index: usize) -> Result<(), String> {
+    pub fn add_strategy(
+        &mut self,
+        seat: Seat,
+        doc: &StrategyDoc,
+        mut rng: Rng,
+        phase_index: usize,
+    ) -> Result<(), String> {
         let choice_seed = rng.int(1 << 32) as u32;
         let clock = Rng::seeded(rng.int(1 << 32) as u32 as i32);
-        let mut bot = Bot { seat, strategy: Strategy::new(doc)?, choice_seed, choice: Rng::seeded(choice_seed as i32), clock, at: None, queue: VecDeque::new() };
+        let mut bot = Bot {
+            seat,
+            strategy: Strategy::new(doc)?,
+            choice_seed,
+            choice: Rng::seeded(choice_seed as i32),
+            clock,
+            at: None,
+            queue: VecDeque::new(),
+        };
         bot.reseed(phase_index);
         self.remove(seat);
         self.bots.push(bot);
@@ -102,7 +131,9 @@ impl Bots {
     pub fn on_events(&mut self, events: &[HeatEvent]) {
         for event in events {
             match event {
-                HeatEvent::Phase { at, phase, index, .. } if phase.kind == PhaseKind::Act => {
+                HeatEvent::Phase {
+                    at, phase, index, ..
+                } if phase.kind == PhaseKind::Act => {
                     let ms = phase.ms as f64;
                     self.end = Some(at + phase.ms);
                     // A short phase keeps a short tail, so bots still play it.
@@ -114,7 +145,10 @@ impl Bots {
                         let u = (next_f64(&mut bot.clock) + next_f64(&mut bot.clock)) / 2.0;
                         let first = ms * (t.first_from + (t.first_to - t.first_from) * u);
                         bot.queue.clear();
-                        bot.at = Some(at + js_round(t.react_ms.min(ms / 4.0).max(first.min(ms - tail - 1.0))) as i64);
+                        bot.at = Some(
+                            at + js_round(t.react_ms.min(ms / 4.0).max(first.min(ms - tail - 1.0)))
+                                as i64,
+                        );
                     }
                 }
                 HeatEvent::Action { .. } => {}
@@ -145,7 +179,9 @@ impl Bots {
                 }
             }
             let Some((i, at)) = next else { return out };
-            let in_tail = self.end.is_none_or(|end| at as f64 >= end as f64 - self.tail);
+            let in_tail = self
+                .end
+                .is_none_or(|end| at as f64 >= end as f64 - self.tail);
             let timing = self.timing;
             let bot = &mut self.bots[i];
             if in_tail {
@@ -159,7 +195,11 @@ impl Bots {
             }
             let action = bot.queue.pop_front();
             let jitter = 0.6 + next_f64(&mut bot.clock);
-            let wait = if bot.queue.is_empty() { timing.poll_ms } else { timing.gap_ms };
+            let wait = if bot.queue.is_empty() {
+                timing.poll_ms
+            } else {
+                timing.gap_ms
+            };
             bot.at = Some(at + js_round(wait * jitter).max(1.0) as i64);
             if let Some(action) = action {
                 let seat = bot.seat;
@@ -173,7 +213,11 @@ impl Bots {
 
 /// Run a heat and its bots up to `now` (None: until neither wants the clock), each bot's move
 /// and each phase end at its own moment. Returns every event.
-pub fn drive<G: GameModule + Clone>(heat: &mut Heat<G>, bots: &mut Bots, now: Option<i64>) -> Vec<HeatEvent> {
+pub fn drive<G: GameModule + Clone>(
+    heat: &mut Heat<G>,
+    bots: &mut Bots,
+    now: Option<i64>,
+) -> Vec<HeatEvent> {
     let mut out = Vec::new();
     let step = |heat: &mut Heat<G>, bots: &mut Bots, at: i64, out: &mut Vec<HeatEvent>| {
         out.extend(bots.run(heat, at));
@@ -211,20 +255,56 @@ pub struct PlayedHeat {
 
 /// Play one whole heat with a strategy on every seat, on a clock that jumps from event to event.
 /// `field[i]` plays seat i. The same inputs give the same heat as the TypeScript `playHeat`.
-pub fn play_heat<G: GameModule + Clone>(game: G, seed: i32, config: HeatConfig, field: &[StrategyDoc], timing: BotTiming) -> Result<PlayedHeat, String> {
+pub fn play_heat<G: GameModule + Clone>(
+    game: G,
+    seed: i32,
+    config: HeatConfig,
+    field: &[StrategyDoc],
+    timing: BotTiming,
+) -> Result<PlayedHeat, String> {
     let seats = config.seats;
-    let mut heat = Heat::new(game.clone(), format!("sim-{seed}"), config, SeedSource::Local(seed.to_string()))?;
+    let mut heat = Heat::new(
+        game.clone(),
+        format!("sim-{seed}"),
+        config,
+        SeedSource::Local(seed.to_string()),
+    )?;
     let mut bots = Bots::new(timing);
     for seat in 0..seats {
         let doc = &field[seat % field.len()];
-        heat.join(SeatInit { name: format!("{} {}", doc.preset, seat + 1), bot: true, ..SeatInit::default() }).map_err(|r| r.refused)?;
-        bots.add_strategy(seat, doc, Rng::seeded(seed.wrapping_mul(0x9e37_79b1_u32 as i32).wrapping_add(seat as i32)), 0)?;
+        heat.join(SeatInit {
+            name: format!("{} {}", doc.preset, seat + 1),
+            bot: true,
+            ..SeatInit::default()
+        })
+        .map_err(|r| r.refused)?;
+        bots.add_strategy(
+            seat,
+            doc,
+            Rng::seeded(
+                seed.wrapping_mul(0x9e37_79b1_u32 as i32)
+                    .wrapping_add(seat as i32),
+            ),
+            0,
+        )?;
     }
     let mut events = heat.start(0)?;
     bots.on_events(&events);
     events.extend(drive(&mut heat, &mut bots, None));
-    let ms = events.iter().rev().find_map(|e| if let HeatEvent::Over { at, .. } = e { Some(*at) } else { None });
-    let (Some(result), Some(ms)) = (heat.result().cloned(), ms) else { return Err(format!("{} did not finish", game.id())) };
+    let ms = events.iter().rev().find_map(|e| {
+        if let HeatEvent::Over { at, .. } = e {
+            Some(*at)
+        } else {
+            None
+        }
+    });
+    let (Some(result), Some(ms)) = (heat.result().cloned(), ms) else {
+        return Err(format!("{} did not finish", game.id()));
+    };
     let round_scores = replay(&result.log, game)?.round_scores;
-    Ok(PlayedHeat { result, round_scores, ms })
+    Ok(PlayedHeat {
+        result,
+        round_scores,
+        ms,
+    })
 }
