@@ -121,7 +121,7 @@ fn parse_view(json: &Json) -> Option<View> {
             },
             line: String::new(),
             ms: int_field(phase, "ms"),
-            sealed: false,
+            sealed: phase.get("sealed").and_then(Json::as_bool).unwrap_or(false),
             round: int_field(phase, "round") as u32,
             rounds: int_field(phase, "rounds") as u32,
             multiplier: int_field(phase, "multiplier"),
@@ -317,6 +317,8 @@ pub struct Agent {
     nonce: u64,
     seq: u64,
     pending: BTreeMap<String, Instant>,
+    /// The game it asks for at the lobby; none takes the tier's rotation.
+    pub game: Option<GameId>,
 }
 
 impl Agent {
@@ -343,6 +345,7 @@ impl Agent {
             nonce: 0,
             seq: 0,
             pending: BTreeMap::new(),
+            game: None,
         };
         agent.catch_up();
         agent
@@ -530,7 +533,7 @@ impl Agent {
             lobby: Lobby { tier, room: 0 },
             commit,
             pinned: self.rules_hash,
-            game: None,
+            game: self.game,
         };
         report.tx_bytes += self.submit(enter) as u64;
         report.txs += 1;
@@ -689,7 +692,17 @@ impl Agent {
                     if view.phase.sealed {
                         continue;
                     }
-                    let actions: Vec<Action> = strategy.decide(&view, &mut choice);
+                    // Its strategies are Roulette's; at another open game it takes the first move open to it.
+                    let actions: Vec<Action> = match view.game.as_str() {
+                        "roulette" => strategy.decide(&view, &mut choice),
+                        _ => view
+                            .legal
+                            .iter()
+                            .find(|a| a.blocked.is_none())
+                            .map(|a| Action::new(&a.kind))
+                            .into_iter()
+                            .collect(),
+                    };
                     if actions.is_empty() {
                         continue;
                     }

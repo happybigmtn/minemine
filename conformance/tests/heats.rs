@@ -152,6 +152,9 @@ fn play(v: &Json) -> Result<Counts, String> {
     match text(field(field(v, "config"), "game")) {
         "roulette" => play_game(v, Roulette),
         "highlow" => play_game(v, mine_highlow::HighLow),
+        "craps" => play_game(v, mine_craps::Craps),
+        "dragon-tiger" => play_game(v, mine_dragon_tiger::DragonTiger),
+        "dream-catcher" => play_game(v, mine_dream_catcher::DreamCatcher),
         "high-card" => play_game(
             v,
             HighCard {

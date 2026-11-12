@@ -19,13 +19,13 @@ npm install          # @noble/hashes only, inside this directory
 npm run gen          # about 4 minutes, writes ../vectors/
 ```
 
-The generator imports `app/platform/core/src` and `app/games/roulette/src` directly and runs on plain Node 22.18 or later. The repository root needs no install: `hooks.mjs` resolves `@noble/hashes` from this directory. `OUT=<dir>` writes somewhere else, and `MINE_VECTORS=<dir>` points the Rust tests at it. `HEATS`, `HIGH_CARD_HEATS`, `HIGHLOW_HEATS` and `BOT_HEATS` set the counts.
+The generator imports `app/platform/core/src` and `app/games/roulette/src` directly and runs on plain Node 22.18 or later. The repository root needs no install: `hooks.mjs` resolves `@noble/hashes` from this directory. `OUT=<dir>` writes somewhere else, and `MINE_VECTORS=<dir>` points the Rust tests at it. `HEATS`, `HIGH_CARD_HEATS`, `HIGHLOW_HEATS`, `CRAPS_HEATS`, `DT_HEATS`, `DC_HEATS` and `BOT_HEATS` set the counts. `FROM=<index>` writes only the heats from that index on (with `OUT`), to iterate on one game's port; the Rust test then checks just those with `MINE_VECTORS`.
 
 Regenerate when `app/platform/core` or `app/games/roulette` change their rules (a new import of the app). A changed vector file is then the review: it shows the Rust must change too.
 
 ## What is compared
 
-`tests/heats.rs`, against `vectors/heats.jsonl`: 1,040 bot-played heats, 640 of Roulette, 160 of High Card and 240 of High or Low.
+`tests/heats.rs`, against `vectors/heats.jsonl`: 1,760 bot-played heats, 640 of Roulette, 160 of High Card, and 240 each of High or Low, Social Craps, Dragon Tiger and Dream Catcher.
 
 - The inputs are every call made on the TypeScript `Heat`, in order: joins (with refusals), `trim`, `start`, each `act` with its refusal, each `tick` that caused an event, `setLive`, and each seed handed in late.
 - After every input the Rust heat must give the same events (cues included), the same game state, the same scores, the same view for every seat and for a spectator, and the same action cue for every viewer. Each is canonical JSON. For most heats the vector holds a hash of them, 3 bytes per input and a 32-byte rolling digest per heat. Six small heats hold the full text, so a mismatch can be read.
@@ -37,15 +37,15 @@ Regenerate when `app/platform/core` or `app/games/roulette` change their rules (
 
 `tests/bots.rs`, against `vectors/bots.json`: 300 heats where the Rust bots play from only a seed, a field and a timing, and must produce the TypeScript `playHeat`'s log hash, scores and length.
 
-## Counts (2026-11-12, Roulette as the app draws it at 60919e6, and High or Low)
+## Counts (2026-11-12, Roulette as the app draws it at 60919e6, High or Low, Craps, Dragon Tiger, Dream Catcher)
 
 | What | Count |
 |---|---|
-| Heats driven input by input | 1,040 (640 Roulette, 160 High Card, 240 High or Low) |
-| Inputs compared | 160,506 |
-| Events compared | 155,935 |
-| Refusals compared | 5,906 |
-| Views compared | 1,111,928 |
+| Heats driven input by input | 1,760 (640 Roulette, 160 High Card, 240 each of High or Low, Craps, Dragon Tiger, Dream Catcher) |
+| Inputs compared | 205,027 (Craps 15,545; Dragon Tiger 16,179; Dream Catcher 12,797) |
+| Events compared | 203,686 (15,843; 17,895; 14,013) |
+| Refusals compared | 8,004 (1,047; 583; 468) |
+| Views compared | 1,426,201 (111,272; 111,609; 91,392) |
 | Heats played by Rust bots from a seed | 300 |
 | Heats that differ | 0 |
 
@@ -59,6 +59,29 @@ Now game. Its heats vary seats (2 to 8), its options (rounds, phase lengths, the
 presets dealt to seats or mixed, staked heats, seats set away, late seeds and injected actions
 (the double before a call, unknown types, extra parameters, a seat that does not exist). Its phase
 is sealed, so these also hold the engine's sealed cues to the TypeScript's.
+
+Social Craps (`app/games/craps/src`, ported in `chain/craps`) varies seats (2 to 8), every board
+the simulation compared, one to three chips a roll, no carry, no solo bonus, set antes, zero-length
+show phases and throw times whose 70% the TypeScript rounds as a float, its twelve presets dealt
+or mixed (the house mix, the pair), staked heats, seats set away, late seeds and injected actions
+(unknown types, a number off the board, a second chip, extra parameters, a seat that does not
+exist). Adding it changed none of the earlier vectors: the first 1,040 lines, `direct.json` and
+`bots.json` are byte for byte what they were. Re-checked: Craps's pot split rounded up fails 41 of
+its 240 heats; the dice's flight time computed exactly (`(7 * throwMs + 5) / 10`) instead of as
+the TypeScript's float fails 52.
+
+Dragon Tiger (`chain/dragon-tiger`) and Dream Catcher (`chain/dream-catcher`) are sealed games,
+so their heats also hold the sealed cues. Dragon Tiger's vary long shots paid more, a two-deck shoe
+over 24 rounds, no deal again on a tie, other weights, zero and odd phase lengths; its winners'
+split rounded up fails 146 of 240, its odds truncated instead of rounded all 240, Dragon as the
+favourite on a level shoe changed to Tiger 49. Dream Catcher's vary the `alone` contest, other faces
+and wheels, no multipliers, chains of four, no carry and other spin counts; a shared prize rounded
+up fails 67, the wheel laid out without the TypeScript's `% 1` all 240. Adding each changed none of
+the earlier vectors.
+
+**A fraction.** The generator's `canon` writes a number that is not whole as `{"ppm": n}`, its
+value in millionths rounded half up, which is how the Rust carries it (Craps's win `size`,
+`chain/craps/src/lib.rs`, `ppm`). Before this lane it refused one; no earlier vector has one.
 
 ## The check bites
 
