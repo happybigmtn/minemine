@@ -22,6 +22,7 @@ sed -n '/^```diff$/,/^```$/p' chain/roulette/CLIENT-PATCH.md | sed '1d;$d' | git
 | `client/src/shell/index.ts` | The two exports of the adapter go |
 | `client/src/shell/seat.ts` | The `adapt` option goes, with `chainView`, which only the adapter read. A view, its cues and a tap pass through as the chain gives them |
 | `client/test/client.test.ts` | The adapter's test goes, with the import of `View` only it used |
+| `client/test/replay.test.ts` | A tap's `act` cue names its spot in `text` (the action's type), as the app's engine cues it; it carried a `target` only because the adapter rewrote it |
 | `client/app-seam.patch` | `liveOnChain()` no longer looks up the board's spots or hands the seat an adapter; the import of `BoardSpot` goes. Hunk headers recounted |
 | `client/APP-SEAM.md` | The two sentences about the adapter say it is gone |
 
@@ -33,8 +34,12 @@ Applied in a scratch copy of `client/` (not in this worktree), and there:
   the seam was written (commit 3b83cc1), exactly as the unedited patch does. Neither the edited nor
   the unedited seam patch applies to `app/` as re-imported at 8a4e48d: that drift is the seam's,
   older than this lane, and is not this patch's to fix.
-- The results of `npm run build:wasm`, `npm run typecheck` and `npm test` against the chain of this
-  branch are in `docs/build/GAMES.md`, section 1.
+- Against the chain of commit 0c0d45f, on a fleet build host with the patch applied: `npm run build:wasm`
+  (wasm-bindgen 0.2.130) built; `npm run typecheck` passed; `npm test` regenerated the transcript
+  with `mine-web-dev` and passed 20 of 20 (`vitest run --testTimeout=60000 --hookTimeout=60000`:
+  at the default 10 s the replay's setup timed out once on that shared host, load 7). Without the
+  one-line change to `client/test/replay.test.ts` one test fails, as it should: it looked for the
+  adapter's rewritten cue.
 
 The end-to-end heat in a browser (`client/e2e/heat.mjs`) was not run: it needs the seam applied to
 an app tree it no longer applies to.
@@ -334,4 +339,17 @@ index 56abd06..3427cb0 100644
 -    ]);
 -  });
  });
+diff --git a/client/test/replay.test.ts b/client/test/replay.test.ts
+index 4ec9def..c8d9b9b 100644
+--- a/client/test/replay.test.ts
++++ b/client/test/replay.test.ts
+@@ -131,7 +131,7 @@ describe('a heat replayed through the client', () => {
+     // Six rounds of bet, spin and pay, and the phase cues that came with them.
+     const phases = new Set(views.map((v) => `${v.view.phase.round}:${v.view.phase.id}`));
+     for (let round = 0; round < 6; round++) for (const id of ['bet', 'spin', 'pay']) expect(phases.has(`${round}:${id}`)).toBe(true);
+-    expect(views.some((v) => v.cues.some((c) => c.kind === 'act' && c.seat === seated.seat && c.target === 'dozen-2'))).toBe(true);
++    expect(views.some((v) => v.cues.some((c) => c.kind === 'act' && c.seat === seated.seat && c.text === 'dozen-2'))).toBe(true);
+     expect(views.some((v) => v.cues.some((c) => c.kind === 'act' && c.seat !== seated.seat))).toBe(true);
+     expect(views.some((v) => v.cues.some((c) => c.kind !== 'act'))).toBe(true);
+     expect(views.at(-1)!.view.phase.id).toBe('over');
 ```
