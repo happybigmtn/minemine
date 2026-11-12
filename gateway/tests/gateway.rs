@@ -682,10 +682,10 @@ fn a_tables_state_is_taken_only_from_its_own_leaf_at_the_verified_height() {
     );
 }
 
-/// Eight agents ask for Social Craps at the lobby and play a whole heat of it through the
-/// gateway, one of them a light client that checks every block and its table's proven leaf.
-#[test]
-fn agents_play_a_heat_of_craps_through_the_gateway() {
+/// Eight agents ask for `game` at the lobby and play a whole heat of it through the gateway, one
+/// of them a light client that checks every block and its table's proven leaf. Returns the
+/// agents' reports, the light agent's first.
+fn a_heat_of(game: mine_kernel::GameId) -> Vec<mine_gateway::agent::HeatReport> {
     let local = local(4);
     let genesis = Arc::new(local.genesis());
     let signers = signers(&local);
@@ -724,7 +724,7 @@ fn agents_play_a_heat_of_craps_through_the_gateway() {
             let (genesis, local) = (genesis.clone(), local.clone());
             thread::spawn(move || {
                 let mut agent = Agent::new(&genesis, vec![addr], 0, local.player_key(i), i == 0);
-                agent.game = Some(mine_table::games::CRAPS);
+                agent.game = Some(game);
                 agent.play_heat(0, 0, i)
             })
         })
@@ -734,10 +734,12 @@ fn agents_play_a_heat_of_craps_through_the_gateway() {
     let sim = driver.join().unwrap();
     assert!(reports.iter().all(|r| r.ended == "settled"), "{reports:?}");
     assert!(reports.iter().all(|r| r.table == reports[0].table));
-    assert_eq!(reports.iter().map(|r| r.misses).sum::<u64>(), 0);
+    assert_eq!(
+        reports.iter().map(|r| r.misses).sum::<u64>(),
+        0,
+        "{reports:?}"
+    );
     assert!(reports.iter().all(|r| r.refused.is_empty()), "{reports:?}");
-    // A buy-in, eight openings and a chip a roll.
-    assert!(reports.iter().all(|r| r.txs >= 17), "{reports:?}");
     let mut seats: Vec<usize> = reports.iter().map(|r| r.seat).collect();
     seats.sort_unstable();
     assert_eq!(seats, (0..8).collect::<Vec<_>>());
@@ -745,9 +747,26 @@ fn agents_play_a_heat_of_craps_through_the_gateway() {
     assert!(light.proofs > 100 && light.proofs_bad == 0, "{light:?}");
     assert_eq!(light.certificates_bad, 0);
     println!(
-        "craps through the gateway: {} ms on the table's clock, {} proofs",
-        light.clock_ms, light.proofs
+        "game {} through the gateway: {} ms on the table's clock, {} proofs",
+        game.0, light.clock_ms, light.proofs
     );
     assert_eq!(sim.chain.tables.stats.settled, 1);
     assert!(sim.chain.kernel.tables.is_empty() && sim.chain.kernel.holds.is_empty());
+    reports
+}
+
+#[test]
+fn agents_play_a_heat_of_craps_through_the_gateway() {
+    let reports = a_heat_of(mine_table::games::CRAPS);
+    // A buy-in, eight openings and a chip a roll.
+    assert!(reports.iter().all(|r| r.txs >= 17), "{reports:?}");
+}
+
+/// Dragon Tiger's picks are sealed and the agent does not seal (docs/build/GAMES.md, section 6):
+/// it sends its buy-in and its openings, and the game puts a seat that picked nothing on the
+/// favourite. The heat is still played to its end and paid through the gateway.
+#[test]
+fn agents_play_a_heat_of_dragon_tiger_through_the_gateway() {
+    let reports = a_heat_of(mine_table::games::DRAGON_TIGER);
+    assert!(reports.iter().all(|r| r.txs == 9), "{reports:?}");
 }

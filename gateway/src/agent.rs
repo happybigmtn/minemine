@@ -121,7 +121,7 @@ fn parse_view(json: &Json) -> Option<View> {
             },
             line: String::new(),
             ms: int_field(phase, "ms"),
-            sealed: false,
+            sealed: phase.get("sealed").and_then(Json::as_bool).unwrap_or(false),
             round: int_field(phase, "round") as u32,
             rounds: int_field(phase, "rounds") as u32,
             multiplier: int_field(phase, "multiplier"),
