@@ -77,6 +77,12 @@ pub struct Sim {
     pub seq: u64,
     /// From this view on, seeds are different ones: another world the chain could have been in.
     pub salt: Option<(u64, u8)>,
+    /// After every block, throw the table layer away and read it back from its own bytes, as a
+    /// validator that restarts or syncs does (`snapshot.rs`).
+    pub restore: bool,
+    /// The stage of every table at the end of every block in which the table layer was read
+    /// back, so that a test can say which stages a snapshot was taken in.
+    pub restored_in: BTreeSet<String>,
 }
 
 pub fn params() -> Params {
@@ -114,6 +120,8 @@ impl Sim {
             results: Vec::new(),
             seq: 0,
             salt: None,
+            restore: false,
+            restored_in: BTreeSet::new(),
         };
         let mut miners: Vec<AccountId> = (0..users).map(user).chain((0..10).map(fleet)).collect();
         miners.sort();
@@ -300,8 +308,37 @@ impl Sim {
             }
         }
         self.check();
+        if self.restore {
+            self.read_back();
+        }
         self.events.extend(out.iter().cloned());
         out
+    }
+
+    /// Replace the table layer with what its bytes decode to. The bytes of that are the same
+    /// bytes, and every leaf under the state root is the same leaf.
+    fn read_back(&mut self) {
+        let bytes = self.tables.encode();
+        let back =
+            Tables::decode(self.tables.rules.clone(), &bytes).expect("the bytes are a state");
+        assert!(
+            back.encode() == bytes,
+            "the state read back has other bytes"
+        );
+        assert_eq!(back.leaf_keys(), self.tables.leaf_keys());
+        for key in back.leaf_keys() {
+            assert!(
+                back.leaf(&key) == self.tables.leaf(&key),
+                "leaf {key:?} is another leaf after the state is read back"
+            );
+        }
+        for table in back.tables() {
+            let stage = table.summary();
+            let stage = stage.get("stage").and_then(|s| s.get("t"));
+            self.restored_in
+                .insert(stage.and_then(|t| t.as_str()).unwrap().to_string());
+        }
+        self.tables = back;
     }
 
     /// Blocks every 200 ms with nothing in them, for `ms` of chain time.

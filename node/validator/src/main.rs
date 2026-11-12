@@ -74,6 +74,21 @@ enum Command {
         block_ms: u64,
         #[arg(long, default_value_t = 1000)]
         leader_timeout_ms: u64,
+        /// How long a leader may send nothing, while a quorum of the others does, before its
+        /// views are skipped without waiting for the leader timeout.
+        #[arg(long, default_value_t = 3000)]
+        skip_after_ms: u64,
+        /// A file holding the key this validator's key shares are encrypted under on disk: 32
+        /// bytes, or 64 hex digits. Without it shares are kept in memory only.
+        #[arg(long)]
+        share_key: Option<std::path::PathBuf>,
+        /// Blocks between two snapshots of the state.
+        #[arg(long, default_value_t = mine_node::sync::SNAPSHOT_BLOCKS)]
+        snapshot_blocks: u64,
+        /// The longest snapshot this validator will fetch from a peer when it syncs, in MiB.
+        /// A peer that offers a longer one is passed over.
+        #[arg(long, default_value_t = mine_node::sync::MAX_SNAPSHOT_BYTES / (1024 * 1024))]
+        max_snapshot_mb: u64,
     },
     /// Agents that buy in and play whole heats through the gateways.
     Bots {
@@ -172,6 +187,10 @@ fn main() {
             storage,
             block_ms,
             leader_timeout_ms,
+            skip_after_ms,
+            share_key,
+            snapshot_blocks,
+            max_snapshot_mb,
         } => {
             let hub = Hub::new(local.chain());
             let listener =
@@ -179,8 +198,11 @@ fn main() {
             hub.serve(listener);
             // The same gateway for a browser, a hundred ports up: WebSocket and plain HTTP
             // (`mine_gateway::ws`; docs/build/CLIENT.md).
-            let web = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, local.gateway_port(index) + 100))
-                .expect("the browser gateway's port is free");
+            let web = TcpListener::bind((
+                std::net::Ipv4Addr::LOCALHOST,
+                local.gateway_port(index) + 100,
+            ))
+            .expect("the browser gateway's port is free");
             hub.serve_web(web);
             let connect = hub.clone();
             validator::run(validator::Args {
@@ -189,6 +211,10 @@ fn main() {
                 storage,
                 block_interval: Duration::from_millis(block_ms),
                 leader_timeout: Duration::from_millis(leader_timeout_ms),
+                skip_after: Duration::from_millis(skip_after_ms),
+                share_key,
+                snapshot_blocks,
+                max_snapshot_bytes: max_snapshot_mb.saturating_mul(1024 * 1024),
                 sink: hub,
                 connect: Box::new(move |mailbox| connect.connect(mailbox)),
             });

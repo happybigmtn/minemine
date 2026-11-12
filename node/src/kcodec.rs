@@ -5,7 +5,7 @@
 //! kernel declares it; nothing is taken from a debug format.
 use crate::codec::{Reader, Writer};
 use mine_kernel::{
-    state::{Hold, LaneUse, Session, Table, Waiting},
+    state::{Hold, LaneUse, Seat, Session, Table, Waiting},
     Account, AccountId, Asset, EmberRule, GameId, Instructions, Lobby, Payee, PlaceHolder, Stake,
     State, TableKind, TxBody,
 };
@@ -446,4 +446,195 @@ pub fn globals(s: &State) -> Vec<u8> {
     }
     w.count(s.batch.len());
     w.0
+}
+
+fn read_payee(r: &mut Reader<'_>) -> Option<Payee> {
+    Some(match r.u8()? {
+        0 => Payee::Account(AccountId(r.arr()?)),
+        1 => Payee::Bots,
+        2 => Payee::Session(AccountId(r.arr()?)),
+        3 => Payee::Mandate(AccountId(r.arr()?)),
+        _ => return None,
+    })
+}
+
+/// An account from its leaf.
+pub fn read_account(leaf: &[u8]) -> Option<Account> {
+    let mut r = Reader::new(leaf);
+    let account = Account {
+        nonce: r.u64()?,
+        mine: r.u128()?,
+        bound: r.u128()?,
+        embers: r.u128()?,
+        credits: r.u128()?,
+        inviter: read_opt_account(&mut r)?,
+        born_day: r.u64()?,
+        granted: r.bool()?,
+        light_day: r.u64()?,
+        instructions: read_instructions(&mut r)?,
+        lane: LaneUse {
+            general_epoch: r.u64()?,
+            general: r.u32()?,
+            enter_minute: r.u64()?,
+            enters: r.u32()?,
+            leave_window: r.u64()?,
+            leaves: r.u32()?,
+        },
+    };
+    r.done().then_some(account)
+}
+
+/// A stake from its leaf.
+pub fn read_stake(leaf: &[u8]) -> Option<Stake> {
+    let mut r = Reader::new(leaf);
+    let stake = Stake {
+        staked: r.u128()?,
+        leaving: r.u128()?,
+        leave_day: r.u64()?,
+        months: r.u8()?,
+        lock_end_day: r.u64()?,
+    };
+    r.done().then_some(stake)
+}
+
+/// A held buy-in from its leaf.
+pub fn read_hold(leaf: &[u8]) -> Option<Hold> {
+    let mut r = Reader::new(leaf);
+    let hold = Hold {
+        payee: read_payee(&mut r)?,
+        amount: r.u128()?,
+        bound: r.u128()?,
+    };
+    r.done().then_some(hold)
+}
+
+/// A seated table, as the kernel holds it, from its leaf.
+pub fn read_table(leaf: &[u8]) -> Option<Table> {
+    let mut r = Reader::new(leaf);
+    let game = GameId(r.u32()?);
+    let lobby = read_lobby(&mut r)?;
+    let kind = match r.u8()? {
+        0 => TableKind::Lowest,
+        1 => TableKind::Batched,
+        2 => TableKind::Room,
+        _ => return None,
+    };
+    let buy_in = r.u128()?;
+    let mut seats = Vec::new();
+    for _ in 0..r.count_of(32 + 1 + 16)? {
+        seats.push(Seat {
+            key: AccountId(r.arr()?),
+            payee: read_payee(&mut r)?,
+            bound: r.u128()?,
+        });
+    }
+    let table = Table {
+        game,
+        lobby,
+        kind,
+        buy_in,
+        seats,
+        pool: r.u128()?,
+        opened_ms: r.u64()?,
+    };
+    r.done().then_some(table)
+}
+
+/// A delegation from its leaf.
+pub fn read_session(leaf: &[u8]) -> Option<Session> {
+    let mut r = Reader::new(leaf);
+    let session = Session {
+        owner: AccountId(r.arr()?),
+        escrow: r.u128()?,
+        funded: r.u128()?,
+        expires_epoch: r.u64()?,
+        agent_bps: r.u16()?,
+        open: r.u32()?,
+    };
+    r.done().then_some(session)
+}
+
+/// A waiting swap from its leaf.
+pub fn read_waiting(leaf: &[u8]) -> Option<Waiting> {
+    let mut r = Reader::new(leaf);
+    let waiting = Waiting {
+        sell: read_asset(&mut r)?,
+        amount: r.u128()?,
+        min_out: r.u128()?,
+        then_stake: r.bool()?,
+        price_key: r.u128()?,
+    };
+    r.done().then_some(waiting)
+}
+
+/// Read [`globals`]' leaf back into a state. False if the bytes are not such a leaf; the state
+/// may then be half written and is to be dropped.
+pub fn read_globals(s: &mut State, leaf: &[u8]) -> bool {
+    fn go(s: &mut State, r: &mut Reader<'_>) -> Option<()> {
+        s.height = r.u64()?;
+        s.time_ms = r.u64()?;
+        s.epoch = r.u64()?;
+        s.day = r.u64()?;
+        s.supply.genesis = r.u128()?;
+        s.supply.mined = r.u128()?;
+        s.supply.treasury_credit = r.u128()?;
+        s.supply.burned = r.u128()?;
+        s.supply.embers = r.u128()?;
+        s.supply.embers_destroyed = r.u128()?;
+        for v in &mut s.rule {
+            *v = r.u128()?;
+        }
+        s.mining.next_epoch = r.u64()?;
+        s.mining.fleet_low_epochs = r.u32()?;
+        s.mining.fleet_stopped = r.bool()?;
+        s.opened.faucet = r.bool()?;
+        s.opened.tables_day = r.u64()?;
+        s.opened.staking = r.bool()?;
+        s.budgets.first_grants = r.u32()?;
+        s.budgets.lights = r.u32()?;
+        s.budgets.bots_spent = r.u128()?;
+        s.budgets.bots_back = r.u128()?;
+        s.next_table = r.u64()?;
+        s.suspended.clear();
+        for _ in 0..r.count_of(4)? {
+            s.suspended.insert(GameId(r.u32()?));
+        }
+        s.pool.embers = r.u128()?;
+        s.pool.mine = r.u128()?;
+        s.bank.embers = r.u128()?;
+        s.bank.mine = r.u128()?;
+        s.bank.busy = r.bool()?;
+        s.bank.traded_epoch = r.u64()?;
+        s.incentives = r.u128()?;
+        let v = &mut s.revenue;
+        v.mine_today = r.u128()?;
+        v.embers_today = r.u128()?;
+        v.mine_closed = r.u128()?;
+        v.embers_closed = r.u128()?;
+        v.price_mine_today = r.u128()?;
+        v.price_embers_today = r.u128()?;
+        v.price_mine_closed = r.u128()?;
+        v.price_embers_closed = r.u128()?;
+        v.pending = r.bool()?;
+        v.pay_epoch = r.u64()?;
+        s.ending.announced = r.u64()?;
+        s.ending.done = r.bool()?;
+        s.ending.crossing_day = r.u64()?;
+        s.places.clear();
+        for _ in 0..r.count_of(1)? {
+            s.places.push(match r.u8()? {
+                0 => PlaceHolder::Empty,
+                1 => PlaceHolder::Project,
+                2 => PlaceHolder::Outsider(AccountId(r.arr()?)),
+                _ => return None,
+            });
+        }
+        s.barred.clear();
+        for _ in 0..r.count_of(32)? {
+            s.barred.insert(AccountId(r.arr()?));
+        }
+        // The block's batch is empty between blocks, and a snapshot is taken between blocks.
+        (r.count()? == 0 && r.done()).then_some(())
+    }
+    go(s, &mut Reader::new(leaf)).is_some()
 }

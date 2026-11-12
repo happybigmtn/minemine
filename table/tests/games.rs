@@ -572,7 +572,9 @@ fn nobody_who_knows_everything_public_before_the_close_can_predict_the_house_bet
     // was right every time.
     let p_other = others as f64 / samples as f64;
     let p_old = old_rule_right as f64 / samples as f64;
-    println!("house calls: {samples} samples, other side {p_other:.3}, old-rule guess right {p_old:.3}");
+    println!(
+        "house calls: {samples} samples, other side {p_other:.3}, old-rule guess right {p_old:.3}"
+    );
     assert!((0.6..0.8).contains(&p_other), "{p_other} of {samples}");
     assert!(
         p_old <= p_other.max(1.0 - p_other) + 0.05,

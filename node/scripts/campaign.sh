@@ -36,7 +36,8 @@ if [ -n "${FLEET:-}" ]; then
   client() { local t=$1; shift; CLIENT_TIMEOUT=$t "$fleet" client "$CLIENT" "$@"; }
   env_line() { :; }
   agents() { client "$@" --gateway "$GATEWAY"; }
-  vkill() { "$fleet" kill "$1"; }
+  # Killed and kept down: `fleet.sh kill` would let the loop start it again.
+  vkill() { "$fleet" down "$1"; }
   vpause() { local s=$1; shift; for i in "$@"; do "$fleet" pause "$i" "$s" & done; wait; }
   usage() { "$fleet" status; }
   finish() {

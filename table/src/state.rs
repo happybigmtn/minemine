@@ -16,6 +16,7 @@ use crate::entropy::{mix, round_seed, Commit, Delay, DelayOutput, Links};
 use crate::games::{catalogue, game, Game, Play};
 use crate::rules::{Event, FaultKind, Refusal, Rules};
 use crate::seating::{seat, Entrant as TickEntrant};
+use crate::snapshot::Fed;
 use mine_core::{
     hash_log, hex, keccak256, payouts, rank, Action, Hash, HeatEvent, HeatStatus, Json,
 };
@@ -86,12 +87,16 @@ impl PlayCall {
 pub enum Stage {
     /// The engine is running a phase.
     Play,
-    /// Betting closed at the table's time `until - window`. Seats send their links until `until`.
+    /// Betting closed at the table's time `until - window`, in the block at height `closed`.
+    /// Seats send their links until the first block that is both at or past `until` on the
+    /// table's clock and at least the rules' `window_blocks` blocks after `closed`.
     Opening {
         /// The round.
         round: u32,
-        /// When the window ends, on the table's clock.
+        /// When the window ends on the table's clock, at the earliest.
         until: i64,
+        /// The height of the close block: the block in which betting closed.
+        closed: u64,
     },
     /// An open act phase of a table with house seats ended at `end`. The engine is held there
     /// until the seed of view `target` is known, the first view after the block that closed the
@@ -106,7 +111,8 @@ pub enum Stage {
         target: SeedId,
     },
     /// A sealed act phase ended at `end` (GDD 10.5): no action was shown while it ran, only
-    /// seals. Each seat that sealed sends what it sealed until `until`.
+    /// seals. Each seat that sealed sends what it sealed until the first block that is both at or
+    /// past `until` on the table's clock and at least the rules' `window_blocks` after `closed`.
     Reveal {
         /// The round.
         round: u32,
@@ -117,6 +123,9 @@ pub enum Stage {
         /// The view whose seed the house seats draw from: the first after the block that closed
         /// the sealing.
         target: SeedId,
+        /// The height of the block that closed the sealing: the window is open for at least the
+        /// rules' `window_blocks` blocks after it, as the opening window is.
+        closed: u64,
     },
     /// The reveal window is over. Once the seed of `target` is known, the next block hands the
     /// engine the house seats' actions and every revealed action, at their seal times, and closes
@@ -248,28 +257,38 @@ pub struct Table {
     pub stage: Stage,
     /// Whether its rounds take the delay.
     pub delay: bool,
-    heat: Box<dyn Play>,
+    pub(crate) heat: Box<dyn Play>,
     /// The engine's scores when the round in play began.
-    base: Vec<i64>,
+    pub(crate) base: Vec<i64>,
     /// What missed openings have taken from each seat's score.
-    penalties: Vec<i64>,
+    pub(crate) penalties: Vec<i64>,
     /// Which seats missed the opening of the round in play.
-    missed_now: Vec<bool>,
+    pub(crate) missed_now: Vec<bool>,
     /// The links opened for the round in play.
-    opened_now: Vec<Option<Hash>>,
+    pub(crate) opened_now: Vec<Option<Hash>>,
     /// The scores, less penalties, at the last completed round.
-    standings: Option<Vec<i64>>,
+    pub(crate) standings: Option<Vec<i64>>,
     /// The round in play.
-    round: u32,
+    pub(crate) round: u32,
     /// A running hash of every action taken, in order: the actions as they stand.
-    actions_root: Hash,
+    pub(crate) actions_root: Hash,
     /// What the house seats draw from: the heat's own seed, then each round's seed folded in.
-    house_seed: Hash,
+    pub(crate) house_seed: Hash,
     /// The seals of the sealed phase in play, in the order they were sent.
-    seals: Vec<Seal>,
+    pub(crate) seals: Vec<Seal>,
     /// The phase was held past its clock (seals to reveal, or house seats to draw for), and its
-    /// actions were just handed over: its close opens the window from now.
-    held: bool,
+    /// actions were just handed over: its close opens the window from now. Set and cleared inside
+    /// one step of one block, so it is false between blocks and no snapshot carries it.
+    pub(crate) held: bool,
+    /// The heat's own seed: with `started_at` and `fed`, what the engine is built again from.
+    pub(crate) init: Hash,
+    /// The table's time when the heat started.
+    pub(crate) started_at: i64,
+    /// Everything the engine has been given since it started, in order. The engine has no byte
+    /// form, so a snapshot carries this and a node that loads one feeds a fresh engine the same
+    /// (`snapshot.rs`). It is not in the table's leaf: the leaf commits to what the engine holds
+    /// after it.
+    pub(crate) fed: Vec<Fed>,
 }
 
 impl Clone for Table {
@@ -293,6 +312,9 @@ impl Clone for Table {
             house_seed: self.house_seed,
             seals: self.seals.clone(),
             held: self.held,
+            init: self.init,
+            started_at: self.started_at,
+            fed: self.fed.clone(),
         }
     }
 }
@@ -300,10 +322,15 @@ impl Clone for Table {
 fn stage_json(stage: &Stage) -> Json {
     match stage {
         Stage::Play => Json::obj([("t", Json::from("play"))]),
-        Stage::Opening { round, until } => Json::obj([
+        Stage::Opening {
+            round,
+            until,
+            closed,
+        } => Json::obj([
             ("t", Json::from("opening")),
             ("round", Json::from(*round)),
             ("until", Json::Int(*until)),
+            ("closed", Json::from(closed.to_string())),
         ]),
         Stage::Seed {
             round,
@@ -338,10 +365,12 @@ fn stage_json(stage: &Stage) -> Json {
             until,
             end,
             target,
+            closed,
         } => Json::obj([
             ("t", Json::from("reveal")),
             ("round", Json::from(*round)),
             ("until", Json::Int(*until)),
+            ("closed", Json::from(closed.to_string())),
             ("end", Json::Int(*end)),
             ("term", Json::from(target.term.to_string())),
             ("view", Json::from(target.view.to_string())),
@@ -359,6 +388,33 @@ fn stage_json(stage: &Stage) -> Json {
 }
 
 impl Table {
+    /// Move the engine with the clock, and remember that it was.
+    fn tick(&mut self, now: i64) -> Vec<HeatEvent> {
+        self.fed.push(Fed::Tick(now));
+        self.heat.tick(now)
+    }
+
+    /// Give the engine a seat's action, and remember that it was.
+    fn act(
+        &mut self,
+        seat: usize,
+        action: &Action,
+        now: i64,
+    ) -> (Option<mine_core::Refusal>, Vec<HeatEvent>) {
+        self.fed.push(Fed::Act {
+            seat: seat as u32,
+            action: action.to_json().canonical(),
+            now,
+        });
+        self.heat.act(seat, action, now)
+    }
+
+    /// Give the engine a round's seed, and remember that it was.
+    fn give_seed(&mut self, round: u32, seed: Hash) {
+        self.fed.push(Fed::Seed { round, seed });
+        self.heat.set_round_seed(round, seed);
+    }
+
     /// The seat a key sits in.
     pub fn seat_of(&self, key: &AccountId) -> Option<usize> {
         self.seats.iter().position(|s| s.key == *key)
@@ -570,18 +626,20 @@ pub struct Tables {
     /// The table clock in milliseconds. It follows block times and never jumps, so a stalled
     /// chain pauses every heat (Validators, section 8).
     pub clock: i64,
-    last_time_ms: u64,
-    lobbies: BTreeMap<Lobby, LobbyState>,
-    tables: BTreeMap<u64, Table>,
-    ratings: BTreeMap<AccountId, i64>,
+    pub(crate) last_time_ms: u64,
+    pub(crate) lobbies: BTreeMap<Lobby, LobbyState>,
+    pub(crate) tables: BTreeMap<u64, Table>,
+    pub(crate) ratings: BTreeMap<AccountId, i64>,
     /// Counters.
     pub stats: Stats,
-    next_order: u64,
-    next_table: u64,
+    pub(crate) next_order: u64,
+    pub(crate) next_table: u64,
+    /// The height of the block being run: a betting close is stamped with it.
+    height: u64,
     emitted: Vec<(usize, Emitted)>,
     dirty: BTreeSet<Vec<u8>>,
     /// No house seat is bought in before this time on the table's clock.
-    house_wait: i64,
+    pub(crate) house_wait: i64,
 }
 
 fn table_key(id: u64) -> Vec<u8> {
@@ -623,6 +681,7 @@ impl Tables {
             stats: Stats::default(),
             next_order: 0,
             next_table: 0,
+            height: 0,
             emitted: Vec::new(),
             dirty,
             house_wait: 0,
@@ -769,6 +828,7 @@ impl Tables {
         out: &mut Vec<Event>,
     ) {
         self.emitted.clear();
+        self.height = ctx.height;
         self.dirty.insert(GLOBALS.to_vec());
         let step = if self.last_time_ms == 0 {
             0
@@ -865,6 +925,7 @@ impl Tables {
                             until: end + window,
                             end,
                             target: ctx.next,
+                            closed: ctx.height,
                         }
                     } else {
                         Stage::House {
@@ -876,7 +937,7 @@ impl Tables {
                     self.touch_table(id);
                     return;
                 }
-                let events = table.heat.tick(clock);
+                let events = table.tick(clock);
                 if !events.is_empty() {
                     self.handle(id, events, kernel, items, out);
                 }
@@ -889,8 +950,8 @@ impl Tables {
                 let mut events = Self::house_moves(table, end - 1, &draw);
                 table.held = true;
                 table.stage = Stage::Play;
-                events.extend(table.heat.tick(end));
-                events.extend(table.heat.tick(clock));
+                events.extend(table.tick(end));
+                events.extend(table.tick(clock));
                 self.handle(id, events, kernel, items, out);
                 if let Some(table) = self.tables.get_mut(&id) {
                     table.held = false;
@@ -909,13 +970,13 @@ impl Tables {
                 seals.sort_by_key(|s| s.at);
                 for seal in seals {
                     for action in seal.actions.unwrap_or_default() {
-                        events.extend(table.heat.act(seal.seat, &action, seal.at.min(end - 1)).1);
+                        events.extend(table.act(seal.seat, &action, seal.at.min(end - 1)).1);
                     }
                 }
                 table.held = true;
                 table.stage = Stage::Play;
-                events.extend(table.heat.tick(end));
-                events.extend(table.heat.tick(clock));
+                events.extend(table.tick(end));
+                events.extend(table.tick(clock));
                 self.handle(id, events, kernel, items, out);
                 if let Some(table) = self.tables.get_mut(&id) {
                     table.held = false;
@@ -973,7 +1034,7 @@ impl Tables {
                 continue;
             }
             for action in table.heat.house(seat, at, draw) {
-                events.extend(table.heat.act(seat, &action, at).1);
+                events.extend(table.act(seat, &action, at).1);
             }
         }
         events
@@ -1000,13 +1061,13 @@ impl Tables {
             seed,
             links: table.opened_now.clone(),
         });
-        table.heat.set_round_seed(round, seed);
+        table.give_seed(round, seed);
         let mut folded = table.house_seed.to_vec();
         folded.extend_from_slice(&seed);
         table.house_seed = keccak256(&folded);
         table.stage = Stage::Play;
-        let mut events = table.heat.tick(window_end.min(clock));
-        events.extend(table.heat.tick(clock));
+        let mut events = table.tick(window_end.min(clock));
+        events.extend(table.tick(clock));
         self.handle(id, events, kernel, items, out);
     }
 
@@ -1038,6 +1099,7 @@ impl Tables {
     ) {
         self.touch_table(id);
         let window = self.rules.window_ms;
+        let height = self.height;
         let unit = self.rules.unit.max(1);
         let rake = {
             let p = &kernel.params;
@@ -1071,6 +1133,7 @@ impl Tables {
                     table.stage = Stage::Opening {
                         round,
                         until: from + window,
+                        closed: height,
                     };
                 }
                 HeatEvent::Over { result, .. } => {
@@ -1201,6 +1264,9 @@ impl Tables {
             house_seed: keccak256(&house_seed),
             seals: Vec::new(),
             held: false,
+            init,
+            started_at: self.clock,
+            fed: Vec::new(),
             heat,
         };
         self.next_table += 1;
@@ -1718,7 +1784,7 @@ impl Tables {
                     fold(table);
                     return Ok(());
                 }
-                let (refusal, events) = table.heat.act(seat, &parsed, clock);
+                let (refusal, events) = table.act(seat, &parsed, clock);
                 if refusal.is_none() {
                     fold(table);
                 }
@@ -1814,9 +1880,13 @@ impl Tables {
                 until,
                 end,
                 target,
+                closed,
             } = table.stage
             {
-                if clock >= until {
+                // The reveal window ends as the opening window does: at the first block that is
+                // past it on the table's clock and at least `window_blocks` after the block that
+                // closed the sealing. A view nobody led must not cost a seat its reveal either.
+                if clock >= until && ctx.height >= closed + self.rules.window_blocks {
                     // A seat that sealed and did not reveal has withheld its move: like a missed
                     // link, it is given the worst result the round allows.
                     for seal in table.seals.iter().filter(|s| s.actions.is_none()) {
@@ -1838,10 +1908,19 @@ impl Tables {
                 }
                 continue;
             }
-            let Stage::Opening { round, until } = table.stage else {
+            let Stage::Opening {
+                round,
+                until,
+                closed,
+            } = table.stage
+            else {
                 continue;
             };
-            if clock < until {
+            // The window is over at the first block that is past it on the table's clock and is
+            // also far enough after the close block. The clock alone would let a view nobody led
+            // eat the window: the next block comes a leader's timeout later, already past
+            // `until`, and no seat had a block to open in.
+            if clock < until || ctx.height < closed + self.rules.window_blocks {
                 continue;
             }
             for seat in 0..table.seats.len() {

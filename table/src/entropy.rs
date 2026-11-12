@@ -89,6 +89,11 @@ impl Links {
         Ok(())
     }
 
+    /// A chain as a snapshot holds it: the last link opened and the next opening's number.
+    pub(crate) fn from_parts(last: Hash, next: u32) -> Links {
+        Links { last, next }
+    }
+
     /// The bytes the state root commits to for this chain.
     pub fn bytes(&self) -> [u8; 36] {
         let mut out = [0u8; 36];
