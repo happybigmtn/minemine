@@ -26,6 +26,6 @@ pub mod store;
 pub mod sync;
 pub mod tree;
 pub mod types;
-pub mod wallet;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod validator;
+pub mod wallet;

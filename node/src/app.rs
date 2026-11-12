@@ -942,7 +942,12 @@ impl<
             let account = matches!(tx.call, Call::Kernel(_) | Call::Enter { .. });
             let queue = self
                 .counted
-                .entry((tx.signer, tx.session, tx.proved().map(|(_, home)| home.0), account))
+                .entry((
+                    tx.signer,
+                    tx.session,
+                    tx.proved().map(|(_, home)| home.0),
+                    account,
+                ))
                 .or_default();
             if queue.len() >= MAX_MEMPOOL_PER_SIGNER || queue.contains_key(&tx.nonce) {
                 return false;

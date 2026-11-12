@@ -1,5 +1,5 @@
 //! [`Page`] exported to JavaScript. Nothing is decided here.
-use crate::page::Page;
+use crate::page::{owner, Page};
 use wasm_bindgen::prelude::*;
 
 mod island;
@@ -47,6 +47,64 @@ impl WebSession {
         Page::external(anchor, address, Box::new(sign))
             .map(WebSession)
             .map_err(|e| JsError::new(&e))
+    }
+
+    /// A session for the account `address` (hex) that this device holds no key of. `session_key`
+    /// signs play once an owner has authorised it.
+    #[wasm_bindgen(js_name = forAccount)]
+    pub fn for_account(
+        anchor: &str,
+        address: &str,
+        session_key: &str,
+    ) -> Result<WebSession, JsError> {
+        Page::for_account(anchor, address, session_key)
+            .map(WebSession)
+            .map_err(|e| JsError::new(&e))
+    }
+
+    /// Whether this device holds no key of the account.
+    pub fn detached(&self) -> bool {
+        self.0.detached()
+    }
+
+    /// What an owner signs to send `call` at the account's `nonce`: `{bytes, challenge}`, hex.
+    #[wasm_bindgen(js_name = ownerMessage)]
+    pub fn owner_message(&self, call: &str, nonce: f64) -> Result<String, JsError> {
+        js(self.0.owner_message(call, nonce as u64))
+    }
+
+    /// The transaction a passkey's assertion makes of `call`.
+    #[wasm_bindgen(js_name = ownerTxPasskey)]
+    pub fn owner_tx_passkey(
+        &self,
+        call: &str,
+        nonce: f64,
+        pk: &str,
+        auth_data: &str,
+        client_data: &str,
+        signature: &str,
+    ) -> Result<String, JsError> {
+        js(self
+            .0
+            .owner_tx_passkey(call, nonce as u64, pk, auth_data, client_data, signature))
+    }
+
+    /// The transaction a plain key that owns this account makes of `call`.
+    #[wasm_bindgen(js_name = ownerTxKey)]
+    pub fn owner_tx_key(&self, call: &str, nonce: f64, secret: &str) -> Result<String, JsError> {
+        js(self.0.owner_tx_key(call, nonce as u64, secret))
+    }
+
+    /// The transaction the account's own key makes of `call`, in the ordinary form.
+    #[wasm_bindgen(js_name = ownerTxOwn)]
+    pub fn owner_tx_own(&self, call: &str, nonce: f64) -> Result<String, JsError> {
+        js(self.0.owner_tx_own(call, nonce as u64))
+    }
+
+    /// The owners and session keys of `account`, proven from a gateway's `read`.
+    #[wasm_bindgen(js_name = readKeys)]
+    pub fn read_keys(&mut self, account: &str, reply: &str) -> String {
+        self.0.read_keys(account, reply)
     }
 
     /// The account's address.
@@ -209,4 +267,123 @@ pub fn public_key_of(secret: &str) -> Result<String, JsError> {
 #[wasm_bindgen(js_name = payoutBps)]
 pub fn payout_bps(game: u32, seats: u32) -> String {
     Page::payout_bps(game, seats as usize)
+}
+
+/// The calls only an owner may send, and what a passkey and a secret phrase are in bytes
+/// (`page::owner`). Every argument and answer is text.
+#[wasm_bindgen(js_name = keysLeafOf)]
+pub fn keys_leaf_of(account: &str) -> Result<String, JsError> {
+    js(Page::keys_leaf_of(account))
+}
+
+/// A call that authorises a session key at once.
+#[wasm_bindgen(js_name = callAuthorise)]
+pub fn call_authorise(
+    session: &str,
+    scope: u8,
+    limit: &str,
+    tips: &str,
+    expires: f64,
+) -> Result<String, JsError> {
+    js(owner::authorise(
+        session,
+        scope,
+        limit,
+        tips,
+        expires as u64,
+    ))
+}
+
+/// A call that authorises a session key after the wait.
+#[wasm_bindgen(js_name = callAuthoriseLater)]
+pub fn call_authorise_later(
+    session: &str,
+    scope: u8,
+    limit: &str,
+    tips: &str,
+    expires: f64,
+) -> Result<String, JsError> {
+    js(owner::authorise_later(
+        session,
+        scope,
+        limit,
+        tips,
+        expires as u64,
+    ))
+}
+
+/// A call that revokes a session key.
+#[wasm_bindgen(js_name = callRevoke)]
+pub fn call_revoke(session: &str) -> Result<String, JsError> {
+    js(owner::revoke(session))
+}
+
+/// A call that asks for an owner to be added.
+#[wasm_bindgen(js_name = callAddOwner)]
+pub fn call_add_owner(owner: &str) -> Result<String, JsError> {
+    js(owner::add_owner(owner))
+}
+
+/// A call that asks for an owner to be removed.
+#[wasm_bindgen(js_name = callRemoveOwner)]
+pub fn call_remove_owner(owner: &str) -> Result<String, JsError> {
+    js(owner::remove_owner(owner))
+}
+
+/// A call that cancels the waiting change.
+#[wasm_bindgen(js_name = callCancelOwnerChange)]
+pub fn call_cancel_owner_change() -> String {
+    owner::cancel()
+}
+
+/// A call that stakes MINE with no term.
+#[wasm_bindgen(js_name = callStake)]
+pub fn call_stake(amount: &str) -> Result<String, JsError> {
+    js(owner::stake(amount))
+}
+
+/// A call that gives notice to unstake.
+#[wasm_bindgen(js_name = callUnstake)]
+pub fn call_unstake(amount: &str) -> Result<String, JsError> {
+    js(owner::unstake(amount))
+}
+
+/// A call that sends MINE.
+#[wasm_bindgen(js_name = callTransfer)]
+pub fn call_transfer(to: &str, amount: &str) -> Result<String, JsError> {
+    js(owner::transfer(to, amount))
+}
+
+/// The account a passkey names by itself.
+#[wasm_bindgen(js_name = passkeyAccount)]
+pub fn passkey_account(pk: &str) -> Result<String, JsError> {
+    js(owner::passkey_account(pk))
+}
+
+/// A passkey's compressed key from what the browser gave at its making.
+#[wasm_bindgen(js_name = passkeyKey)]
+pub fn passkey_key(from_browser: &str) -> Result<String, JsError> {
+    js(owner::passkey_key(from_browser))
+}
+
+/// The keys an assertion could be a passkey's, as a JSON array.
+#[wasm_bindgen(js_name = passkeyCandidates)]
+pub fn passkey_candidates(
+    auth_data: &str,
+    client_data: &str,
+    signature: &str,
+) -> Result<String, JsError> {
+    js(owner::passkey_candidates(auth_data, client_data, signature))
+}
+
+/// Twelve words for 16 bytes.
+#[wasm_bindgen(js_name = phraseWords)]
+pub fn phrase_words(entropy: &str) -> Result<String, JsError> {
+    js(owner::phrase_words(entropy))
+}
+
+/// The plain key twelve words are.
+#[wasm_bindgen(js_name = phraseKey)]
+pub fn phrase_key(words: &str) -> Result<String, JsError> {
+    js(owner::phrase_key(words))
 }

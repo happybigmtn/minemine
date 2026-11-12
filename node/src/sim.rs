@@ -173,9 +173,7 @@ impl Sim {
             state_root: [0; 32],
             txs,
         };
-        let (next, outcome) = self
-            .chain
-            .execute(&block, &TxOnly(self.chain.config.chain_id))?;
+        let (next, outcome) = self.chain.execute(&block, &TxAll(&self.chain.config))?;
         block.state_root = next.root();
         Ok((block, next, outcome))
     }

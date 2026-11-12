@@ -69,9 +69,7 @@ impl WalletRules {
             uv_required: true,
         };
         for part in text.split(',').filter(|p| !p.is_empty()) {
-            let (rp, origin) = part
-                .split_once('=')
-                .ok_or(format!("no origin in {part}"))?;
+            let (rp, origin) = part.split_once('=').ok_or(format!("no origin in {part}"))?;
             let index = match rules.rp_ids.iter().position(|known| known == rp) {
                 Some(index) => index,
                 None => {
@@ -362,5 +360,198 @@ pub fn check_key(pk: &Key, owner_bytes: &[u8], signature: &[u8]) -> Result<(), R
         Ok(())
     } else {
         Err(Refused::BadSignature)
+    }
+}
+
+/// A passkey's signature as a browser returns it (ASN.1 DER) in the form a transaction carries:
+/// `r ‖ s`, with a high `s` replaced by `n − s`. Authenticators produce either half; the chain
+/// takes one.
+pub fn signature_from_der(der: &[u8]) -> Option<[u8; 64]> {
+    let signature = Signature::from_der(der).ok()?.normalize_s();
+    signature.to_bytes().as_slice().try_into().ok()
+}
+
+/// A passkey's public key from what a browser gives for it: `getPublicKey()`'s
+/// SubjectPublicKeyInfo, whose last 65 bytes are the uncompressed point, or an attestation
+/// object, in which the COSE key of an ES256 credential is found by its fixed form. None if
+/// neither holds a point on the curve.
+pub fn passkey_from_browser(bytes: &[u8]) -> Option<PasskeyKey> {
+    // SubjectPublicKeyInfo for P-256: a fixed head of 26 bytes, then 0x04 x y.
+    const SPKI: [u8; 26] = [
+        0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08,
+        0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00,
+    ];
+    // COSE_Key in CTAP2's canonical form: {1: 2, 3: -7, -1: 1, -2: x, -3: y}.
+    const COSE: [u8; 10] = [0xa5, 0x01, 0x02, 0x03, 0x26, 0x20, 0x01, 0x21, 0x58, 0x20];
+    let (x, y): (&[u8], &[u8]) = if bytes.len() == 91 && bytes[..26] == SPKI && bytes[26] == 4 {
+        (&bytes[27..59], &bytes[59..91])
+    } else {
+        let at = bytes.windows(10).position(|w| w == COSE)? + 10;
+        let rest = bytes.get(at..at + 67)?;
+        if rest[32..35] != [0x22, 0x58, 0x20] {
+            return None;
+        }
+        (&rest[..32], &rest[35..67])
+    };
+    let mut point = [4u8; 65];
+    point[1..33].copy_from_slice(x);
+    point[33..].copy_from_slice(y);
+    let key = VerifyingKey::from_sec1_bytes(&point).ok()?;
+    key.to_sec1_point(true).as_bytes().try_into().ok()
+}
+
+/// The public keys an assertion's signature could be of: at most two. A browser's
+/// `navigator.credentials.get` does not say which passkey answered by its key, so a page that
+/// has nothing stored finds the key from the signature and looks each candidate's account up.
+pub fn recover(auth_data: &[u8], client_data: &[u8], signature: &[u8; 64]) -> Vec<PasskeyKey> {
+    let Ok(parsed) = Signature::from_slice(signature) else {
+        return Vec::new();
+    };
+    let signed = sha256(&[auth_data, &sha256(&[client_data])]);
+    (0..2u8)
+        .filter_map(|id| {
+            let id = p256::ecdsa::RecoveryId::from_byte(id)?;
+            let key = VerifyingKey::recover_from_prehash(&signed, &parsed, id).ok()?;
+            key.to_sec1_point(true).as_bytes().try_into().ok()
+        })
+        .collect()
+}
+
+/// An owner as JSON: its kind and its key, hex.
+pub fn owner_json(owner: &mine_kernel::Owner) -> mine_core::Json {
+    use mine_core::{hex, Json};
+    let (kind, key) = match owner {
+        mine_kernel::Owner::Key(key) => ("key", hex(key)),
+        mine_kernel::Owner::Passkey(key) => ("passkey", hex(key)),
+    };
+    Json::obj([("kind", Json::from(kind)), ("key", Json::from(key))])
+}
+
+/// An owner from its kind's tag and its key: 32 bytes for a plain key, 33 for a passkey.
+pub fn owner_of(bytes: &[u8]) -> Option<mine_kernel::Owner> {
+    match bytes.len() {
+        32 => Some(mine_kernel::Owner::Key(bytes.try_into().ok()?)),
+        33 => Some(mine_kernel::Owner::Passkey(bytes.try_into().ok()?)),
+        _ => None,
+    }
+}
+
+/// What a page shows of an account's owners, from its ring: the written owners (none: the
+/// account is owned by the one it is named by), and the change that waits with the height it
+/// holds from and who asked. A gateway answers with this, and a session reads the same from
+/// the ring's proven leaf.
+pub fn owners_json(ring: Option<&mine_kernel::KeyRing>) -> mine_core::Json {
+    use mine_core::{hex, Json};
+    use mine_kernel::{Authoriser, OwnerChange};
+    let set = match ring.map(|ring| &ring.authoriser) {
+        Some(Authoriser::Owners(set)) => set,
+        _ => {
+            return Json::obj([
+                ("written", Json::Bool(false)),
+                ("owners", Json::Arr(Vec::new())),
+                ("pending", Json::Null),
+            ])
+        }
+    };
+    let pending = set.pending.map_or(Json::Null, |waiting| {
+        let (what, detail) = match waiting.change {
+            OwnerChange::Add(owner) => ("add", owner_json(&owner)),
+            OwnerChange::Remove(owner) => ("remove", owner_json(&owner)),
+            OwnerChange::Grant(grant) => (
+                "grant",
+                Json::obj([
+                    ("key", Json::from(hex(&grant.key.0))),
+                    ("scope", Json::from(u32::from(grant.scope))),
+                    ("limit", Json::from(grant.limit.to_string())),
+                    ("tips", Json::from(grant.tips.to_string())),
+                    ("expires", Json::Int(grant.expires as i64)),
+                ]),
+            ),
+        };
+        Json::obj([
+            ("change", Json::from(what)),
+            ("what", detail),
+            ("lands", Json::Int(waiting.lands as i64)),
+            ("by", owner_json(&waiting.by)),
+        ])
+    });
+    Json::obj([
+        ("written", Json::Bool(true)),
+        (
+            "owners",
+            Json::Arr(set.owners.iter().map(owner_json).collect()),
+        ),
+        ("pending", pending),
+    ])
+}
+
+/// A software authenticator: what a passkey does, for tests, vectors and tools. It signs
+/// deterministically (RFC 6979), so the same request gives the same assertion.
+pub mod soft {
+    use super::{base64url, sha256, PasskeyKey};
+    use p256::ecdsa::{signature::hazmat::PrehashSigner, Signature, SigningKey};
+
+    /// A passkey whose private key is known.
+    pub struct Passkey(SigningKey);
+
+    /// What `navigator.credentials.get` returns, as a transaction carries it.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct Assertion {
+        /// The authenticator data.
+        pub auth_data: Vec<u8>,
+        /// `clientDataJSON`.
+        pub client_data: Vec<u8>,
+        /// The signature as `r ‖ s`, with `s` in the lower half.
+        pub signature: Vec<u8>,
+    }
+
+    /// `clientDataJSON` as Chromium writes it for an assertion made at `origin`.
+    pub fn client_data(challenge: &[u8; 32], origin: &str) -> Vec<u8> {
+        let mut out = b"{\"type\":\"webauthn.get\",\"challenge\":\"".to_vec();
+        out.extend_from_slice(&base64url(challenge));
+        out.extend_from_slice(b"\",\"origin\":\"");
+        out.extend_from_slice(origin.as_bytes());
+        out.extend_from_slice(b"\",\"crossOrigin\":false}");
+        out
+    }
+
+    /// Authenticator data for `rp_id` with the given flags and a counter of nothing.
+    pub fn auth_data(rp_id: &str, flags: u8) -> Vec<u8> {
+        let mut out = sha256(&[rp_id.as_bytes()]).to_vec();
+        out.push(flags);
+        out.extend_from_slice(&[0; 4]);
+        out
+    }
+
+    impl Passkey {
+        /// The passkey whose private key is `secret`, if that is one.
+        pub fn new(secret: &[u8; 32]) -> Option<Passkey> {
+            SigningKey::from_slice(secret).ok().map(Passkey)
+        }
+
+        /// Its public key, compressed.
+        pub fn public(&self) -> PasskeyKey {
+            let point = self.0.verifying_key().to_sec1_point(true);
+            point.as_bytes().try_into().expect("a compressed point")
+        }
+
+        /// The signature over this authenticator data and `clientDataJSON`, low `s`.
+        pub fn sign(&self, auth_data: &[u8], client_data: &[u8]) -> Vec<u8> {
+            let signed = sha256(&[auth_data, &sha256(&[client_data])]);
+            let signature: Signature = self.0.sign_prehash(&signed).expect("a signature");
+            signature.normalize_s().to_bytes().to_vec()
+        }
+
+        /// An assertion over `challenge` for `rp_id` at `origin`, the user present and verified.
+        pub fn assert(&self, rp_id: &str, origin: &str, challenge: &[u8; 32]) -> Assertion {
+            let auth_data = auth_data(rp_id, 0x05);
+            let client_data = client_data(challenge, origin);
+            let signature = self.sign(&auth_data, &client_data);
+            Assertion {
+                auth_data,
+                client_data,
+                signature,
+            }
+        }
     }
 }

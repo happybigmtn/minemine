@@ -269,4 +269,333 @@ impl Page {
         ])
         .canonical()
     }
+
+    /// A session for the account `address` (hex) that this device holds no key of: an account
+    /// a passkey names, or one this device's passkey is an added owner of. `session_key` (hex,
+    /// 32 bytes) signs play, mining and trades once an owner has authorised it.
+    pub fn for_account(anchor: &str, address: &str, session_key: &str) -> Result<Page, String> {
+        let anchor = parse_hex(anchor).ok_or_else(|| Error::BadAnchor.text())?;
+        let secret = parse_hex(session_key).ok_or_else(|| Error::BadKey.text())?;
+        Session::for_account(&anchor, key(address)?, &secret)
+            .map(Page)
+            .map_err(|e| e.text())
+    }
+
+    /// Whether this device holds no key of the account.
+    pub fn detached(&self) -> bool {
+        self.0.detached()
+    }
+
+    /// What an owner signs to send `call` (hex, from one of the `call_*` makers) at the
+    /// account's `nonce`: `{"bytes": …, "challenge": …}`, both hex. A plain key signs the bytes
+    /// under `DRAUPNIR_OWNER`; a passkey is asked for an assertion over the challenge.
+    pub fn owner_message(&self, call: &str, nonce: u64) -> Result<String, String> {
+        let (bytes, challenge) = self.0.owner_message(nonce, &owner::call(call)?);
+        Ok(Json::obj([
+            ("bytes", Json::from(hex(&bytes))),
+            ("challenge", Json::from(hex(&challenge))),
+        ])
+        .canonical())
+    }
+
+    /// The transaction a passkey's assertion makes of `call`: `pk` is the passkey's compressed
+    /// key, `auth_data` and `client_data` what the browser returned, `signature` its DER
+    /// signature, all hex. The signature is put in the chain's form, low `s`.
+    pub fn owner_tx_passkey(
+        &self,
+        call: &str,
+        nonce: u64,
+        pk: &str,
+        auth_data: &str,
+        client_data: &str,
+        signature: &str,
+    ) -> Result<String, String> {
+        let parsed = owner::call(call)?;
+        let bytes = |text: &str| parse_hex(text).ok_or_else(|| "not hex".to_string());
+        let signature = mine_node::wallet::signature_from_der(&bytes(signature)?)
+            .ok_or_else(|| "not a signature".to_string())?;
+        let proof = mine_node::wallet::Proof::Passkey {
+            pk: bytes(pk)?
+                .try_into()
+                .map_err(|_| "not a passkey's key".to_string())?,
+            auth_data: bytes(auth_data)?,
+            client_data: bytes(client_data)?,
+        };
+        let kind = owner::kind(&parsed);
+        Ok(signed(self.0.owner_tx(
+            nonce,
+            parsed,
+            proof,
+            signature.to_vec(),
+            kind,
+        )))
+    }
+
+    /// The transaction a plain key that owns this account makes of `call`: `secret` is the
+    /// key's 32 bytes, hex (a secret phrase's key, an exported key). It is used and not kept.
+    pub fn owner_tx_key(&self, call: &str, nonce: u64, secret: &str) -> Result<String, String> {
+        let parsed = owner::call(call)?;
+        let secret = parse_hex(secret).ok_or_else(|| Error::BadKey.text())?;
+        let kind = owner::kind(&parsed);
+        self.0
+            .owner_tx_by_key(nonce, parsed, &secret, kind)
+            .map(signed)
+            .map_err(|e| e.text())
+    }
+
+    /// The transaction the account's own key makes of `call`, in the ordinary form: for an
+    /// account that is a key on this device or behind the app's bridge.
+    pub fn owner_tx_own(&self, call: &str, nonce: u64) -> Result<String, String> {
+        let parsed = owner::call(call)?;
+        let kind = owner::kind(&parsed);
+        Ok(signed(self.0.sign_as_owner(nonce, parsed, kind)))
+    }
+
+    /// The key of the leaf that holds the owners and session keys of `account` (hex), hex.
+    pub fn keys_leaf_of(account: &str) -> Result<String, String> {
+        Ok(hex(&mine_node::exec::keys_key(&key(account)?)))
+    }
+
+    /// The owners and session keys of `account`, from a gateway's `read` of its ring's leaf,
+    /// proven under a root this session verified. The answer's `status` is `proven` with
+    /// `height`, `exists` (whether the account has a ring), `owners` (as a gateway's `account`
+    /// answer gives them) and `keys`; `later`; `stale`; or `bad` with `error`.
+    pub fn read_keys(&mut self, account: &str, reply: &str) -> String {
+        let status = |s: &str| ("status", Json::from(s));
+        let out = (|| -> Result<Json, String> {
+            let leaf_key = mine_node::exec::keys_key(&key(account)?);
+            let reply = Json::parse(reply).map_err(|_| "not JSON".to_string())?;
+            let reply = mine_light::mining::Reply::parse(&reply, &leaf_key)?;
+            use crate::session::mining::Read;
+            Ok(
+                match self.0.read_mining(
+                    reply.height,
+                    &leaf_key,
+                    reply.leaf.as_deref(),
+                    &reply.proof,
+                ) {
+                    Read::Proven { leaf, height } => {
+                        let ring = match &leaf {
+                            None => None,
+                            Some(bytes) => Some(
+                                mine_node::kcodec::read_keys(bytes)
+                                    .ok_or_else(|| "the leaf is not a ring".to_string())?,
+                            ),
+                        };
+                        let keys = ring.iter().flat_map(|ring| &ring.keys).map(|k| {
+                            Json::obj([
+                                ("key", Json::from(hex(&k.key.0))),
+                                ("scope", Json::Int(i64::from(k.scope))),
+                                ("limit", Json::from(k.limit.to_string())),
+                                ("tips", Json::from(k.tips.to_string())),
+                                ("expires", Json::Int(k.expires as i64)),
+                                ("nonce", Json::Int(k.nonce as i64)),
+                            ])
+                        });
+                        Json::obj([
+                            status("proven"),
+                            ("height", Json::Int(height as i64)),
+                            ("exists", Json::Bool(ring.is_some())),
+                            ("keys", Json::Arr(keys.collect())),
+                            ("owners", mine_node::wallet::owners_json(ring.as_ref())),
+                        ])
+                    }
+                    Read::Later => Json::obj([status("later")]),
+                    Read::Stale { height, top } => Json::obj([
+                        status("stale"),
+                        ("height", Json::Int(height as i64)),
+                        ("top", Json::Int(top as i64)),
+                    ]),
+                    Read::Bad(e) => Json::obj([status("bad"), ("error", Json::from(e))]),
+                },
+            )
+        })();
+        out.unwrap_or_else(|e| Json::obj([status("bad"), ("error", Json::from(e))]))
+            .canonical()
+    }
+}
+
+/// The calls only an owner may send, as hex for a page to have signed, and what a passkey and a
+/// secret phrase are in bytes. Nothing here touches a session.
+pub mod owner {
+    use super::key;
+    use mine_core::{hex, parse_hex, Json};
+    use mine_kernel::{AccountId, Authority, KeyGrant, TxBody};
+    use mine_node::{types::Call, wallet};
+
+    /// A call from its hex.
+    pub fn call(text: &str) -> Result<Call, String> {
+        parse_hex(text)
+            .as_deref()
+            .and_then(Call::decode)
+            .ok_or_else(|| "not a call".to_string())
+    }
+
+    /// What a tracked transaction of this call is named.
+    pub fn kind(call: &Call) -> &'static str {
+        match call {
+            Call::Kernel(TxBody::Authorise { .. }) => "authorise",
+            Call::Kernel(TxBody::RevokeKey { .. }) => "revoke",
+            Call::Kernel(TxBody::Stake { .. }) => "stake",
+            Call::Kernel(TxBody::Unstake { .. }) => "unstake",
+            Call::Kernel(TxBody::Transfer { .. }) => "transfer",
+            _ => "owner",
+        }
+    }
+
+    fn kernel(body: TxBody) -> String {
+        hex(&Call::Kernel(body).encode())
+    }
+
+    fn grant(
+        session: &str,
+        scope: u8,
+        limit: &str,
+        tips: &str,
+        expires: u64,
+    ) -> Result<KeyGrant, String> {
+        Ok(KeyGrant {
+            key: AccountId(key(session)?),
+            scope,
+            limit: limit.parse().map_err(|_| "not an amount".to_string())?,
+            tips: tips.parse().map_err(|_| "not an amount".to_string())?,
+            expires,
+        })
+    }
+
+    fn owner_of(text: &str) -> Result<mine_kernel::Owner, String> {
+        parse_hex(text)
+            .as_deref()
+            .and_then(wallet::owner_of)
+            .ok_or_else(|| "an owner is 32 bytes (a plain key) or 33 (a passkey)".to_string())
+    }
+
+    /// Authorise a session key at once.
+    pub fn authorise(
+        session: &str,
+        scope: u8,
+        limit: &str,
+        tips: &str,
+        expires: u64,
+    ) -> Result<String, String> {
+        Ok(kernel(TxBody::Authorise {
+            by: Authority::AccountKey,
+            grant: grant(session, scope, limit, tips, expires)?,
+        }))
+    }
+
+    /// Authorise a session key after the wait, on any terms.
+    pub fn authorise_later(
+        session: &str,
+        scope: u8,
+        limit: &str,
+        tips: &str,
+        expires: u64,
+    ) -> Result<String, String> {
+        Ok(kernel(TxBody::AuthoriseLater {
+            grant: grant(session, scope, limit, tips, expires)?,
+        }))
+    }
+
+    /// Revoke a session key.
+    pub fn revoke(session: &str) -> Result<String, String> {
+        Ok(kernel(TxBody::RevokeKey {
+            by: Authority::AccountKey,
+            key: AccountId(key(session)?),
+        }))
+    }
+
+    /// Ask for an owner to be added: `owner` is a plain key's 32 bytes or a passkey's 33, hex.
+    pub fn add_owner(owner: &str) -> Result<String, String> {
+        Ok(kernel(TxBody::AddOwner {
+            owner: owner_of(owner)?,
+        }))
+    }
+
+    /// Ask for an owner to be removed.
+    pub fn remove_owner(owner: &str) -> Result<String, String> {
+        Ok(kernel(TxBody::RemoveOwner {
+            owner: owner_of(owner)?,
+        }))
+    }
+
+    /// Cancel the waiting change.
+    pub fn cancel() -> String {
+        kernel(TxBody::CancelOwnerChange)
+    }
+
+    /// Stake MINE with no term.
+    pub fn stake(amount: &str) -> Result<String, String> {
+        Ok(kernel(TxBody::Stake {
+            amount: amount.parse().map_err(|_| "not an amount".to_string())?,
+            months: 0,
+        }))
+    }
+
+    /// Give notice to unstake.
+    pub fn unstake(amount: &str) -> Result<String, String> {
+        Ok(kernel(TxBody::Unstake {
+            amount: amount.parse().map_err(|_| "not an amount".to_string())?,
+        }))
+    }
+
+    /// Send MINE. Only a plain key may.
+    pub fn transfer(to: &str, amount: &str) -> Result<String, String> {
+        Ok(kernel(TxBody::Transfer {
+            to: AccountId(key(to)?),
+            asset: mine_kernel::Asset::Mine,
+            amount: amount.parse().map_err(|_| "not an amount".to_string())?,
+            tag: 0,
+        }))
+    }
+
+    fn passkey(pk: &str) -> Result<wallet::PasskeyKey, String> {
+        parse_hex(pk)
+            .and_then(|b| b.try_into().ok())
+            .filter(|pk| wallet::passkey_key(pk).is_some())
+            .ok_or_else(|| "not a passkey's key".to_string())
+    }
+
+    /// The account a passkey names by itself, hex.
+    pub fn passkey_account(pk: &str) -> Result<String, String> {
+        Ok(hex(&wallet::passkey_account(&passkey(pk)?)))
+    }
+
+    /// A passkey's compressed key, hex, from what the browser gave at its making:
+    /// `getPublicKey()`'s bytes or the attestation object.
+    pub fn passkey_key(from_browser: &str) -> Result<String, String> {
+        parse_hex(from_browser)
+            .as_deref()
+            .and_then(wallet::passkey_from_browser)
+            .map(|pk| hex(&pk))
+            .ok_or_else(|| "no P-256 key in what the browser gave".to_string())
+    }
+
+    /// The keys an assertion could be a passkey's, as a JSON array of hex: at most two.
+    pub fn passkey_candidates(
+        auth_data: &str,
+        client_data: &str,
+        signature: &str,
+    ) -> Result<String, String> {
+        let bytes = |text: &str| parse_hex(text).ok_or_else(|| "not hex".to_string());
+        let signature = wallet::signature_from_der(&bytes(signature)?)
+            .ok_or_else(|| "not a signature".to_string())?;
+        let keys = wallet::recover(&bytes(auth_data)?, &bytes(client_data)?, &signature);
+        Ok(Json::Arr(keys.iter().map(|k| Json::from(hex(k))).collect()).canonical())
+    }
+
+    /// Twelve words for 16 bytes, hex.
+    pub fn phrase_words(entropy: &str) -> Result<String, String> {
+        let entropy: [u8; 16] = parse_hex(entropy)
+            .and_then(|b| b.try_into().ok())
+            .ok_or_else(|| "a phrase is made of 16 bytes".to_string())?;
+        Ok(crate::phrase::words(&entropy))
+    }
+
+    /// The 32 bytes of the plain key twelve words are, hex, or why they are not a phrase.
+    pub fn phrase_key(words: &str) -> Result<String, String> {
+        crate::phrase::key(words)
+            .map(|k| hex(&k))
+            .map_err(str::to_string)
+    }
 }

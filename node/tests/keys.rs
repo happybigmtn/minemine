@@ -322,7 +322,10 @@ fn a_key_nobody_authorised_takes_nothing_of_the_accounts_in_a_mempool_or_a_block
     assert_eq!(whys(&mut sim, txs), ["ok"]);
     assert_eq!(sim.chain.may_sign(&by(&sim, &a, &k, 0, swap(1))), Ok(()));
     let forged = by(&sim, &a, &stranger, 0, swap(1));
-    assert!(forged.verify(&sim.chain.config.chain_id, &mine_node::wallet::WalletRules::settled()));
+    assert!(forged.verify(
+        &sim.chain.config.chain_id,
+        &mine_node::wallet::WalletRules::settled()
+    ));
     assert_eq!(sim.chain.may_sign(&forged), Err("kernel/NoSuchKey".into()));
     // The account's own key always may.
     let own = sim.sign(vec![(&a, swap(1))]).remove(0);
@@ -397,7 +400,10 @@ fn a_session_keys_claim_and_answer_are_the_bytes_the_android_miner_is_held_to() 
             }],
         },
     );
-    assert!(claim.verify(&chain, &mine_node::wallet::WalletRules::settled()) && answer.verify(&chain, &mine_node::wallet::WalletRules::settled()));
+    assert!(
+        claim.verify(&chain, &mine_node::wallet::WalletRules::settled())
+            && answer.verify(&chain, &mine_node::wallet::WalletRules::settled())
+    );
     assert_eq!(Tx::decode(&claim.encode()), Some(claim.clone()));
     if std::env::var("PRINT_VECTORS").is_ok() {
         println!("claim {}", mine_core::hex(&claim.encode()));

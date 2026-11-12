@@ -444,6 +444,16 @@ impl Hub {
                         ),
                     ),
                     ("keyDayBlocks", num(chain.kernel.params.key_day_blocks)),
+                    // The account's owners and the change that waits, by this gateway's word
+                    // (the ring's leaf proves them: `read` its key).
+                    (
+                        "owners",
+                        mine_node::wallet::owners_json(chain.kernel.keys.get(&AccountId(key))),
+                    ),
+                    (
+                        "ownerWaitBlocks",
+                        num(chain.kernel.params.owner_wait_blocks),
+                    ),
                     (
                         "table",
                         chain
@@ -452,6 +462,33 @@ impl Hub {
                             .map(num)
                             .unwrap_or(Json::Null),
                     ),
+                    ("height", num(chain.head.height)),
+                ]))
+            }
+            // The accounts an owner is written down for, by this gateway's word: an index of
+            // its own and no part of consensus. It can hide an account and cannot forge one: the
+            // asker proves each answer from the account's ring (`read`). An owner's own
+            // account, the one it names by itself, is not looked for here.
+            "owned" => {
+                let owner =
+                    mine_node::wallet::owner_of(&parse_hex(request.get("owner")?.as_str()?)?)?;
+                let height = chain.head.height + 1;
+                let accounts: Vec<Json> = chain
+                    .kernel
+                    .keys
+                    .iter()
+                    .filter(|(account, _)| {
+                        chain
+                            .kernel
+                            .owner_set(account)
+                            .is_some_and(|set| set.at(height).contains(&owner))
+                    })
+                    .take(8)
+                    .map(|(account, _)| Json::from(hex(&account.0)))
+                    .collect();
+                Some(Json::obj([
+                    ("t", Json::from("owned")),
+                    ("accounts", Json::Arr(accounts)),
                     ("height", num(chain.head.height)),
                 ]))
             }

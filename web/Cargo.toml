@@ -18,6 +18,7 @@ mine-gateway.workspace = true
 mine-light.workspace = true
 draupnir-mining = { path = "../mining" }
 commonware-cryptography.workspace = true
+commonware-utils.workspace = true
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 # The same release as the wasm-bindgen command that client/scripts/build-wasm.sh runs.
@@ -28,7 +29,6 @@ mine-bots.workspace = true
 commonware-codec.workspace = true
 commonware-consensus.workspace = true
 commonware-parallel.workspace = true
-commonware-utils.workspace = true
 clap = { version = "4.6", features = ["derive"] }
 
 [[bin]]

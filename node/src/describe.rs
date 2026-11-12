@@ -3,9 +3,9 @@
 //! the hash of each crate, the transaction schema, the refusal codes, and two hashes. The hash
 //! of the rules is what a buy-in pins. The hash of the frozen rules covers only what section
 //! 10.6 freezes from the first block.
+use crate::wallet::WalletRules;
 use mine_core::{hex, keccak256, Hash, Json};
 use mine_kernel::{AccountId, Params};
-use crate::wallet::WalletRules;
 use mine_table::{games, Rules};
 
 fn amount(v: u128) -> Json {
@@ -131,10 +131,7 @@ pub fn params(p: &Params) -> Json {
             "ownerWaitBlocks",
             Json::from(p.owner_wait_blocks.to_string()),
         ),
-        (
-            "ownerSpareAllowance",
-            Json::from(p.owner_spare_allowance),
-        ),
+        ("ownerSpareAllowance", Json::from(p.owner_spare_allowance)),
         ("promptLimitBuyIns", Json::from(p.prompt_limit_buy_ins)),
         ("promptTipsBuyIns", Json::from(p.prompt_tips_buy_ins)),
         (

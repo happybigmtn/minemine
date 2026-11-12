@@ -213,6 +213,20 @@ impl Call {
         )
     }
 
+    /// The call's bytes.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = Writer::default();
+        self.write(&mut w);
+        w.0
+    }
+
+    /// A call from its bytes; none for bytes that do not encode back to themselves.
+    pub fn decode(data: &[u8]) -> Option<Call> {
+        let mut r = Reader::new(data);
+        let call = Call::read(&mut r)?;
+        (r.done() && call.encode() == data).then_some(call)
+    }
+
     fn write(&self, w: &mut Writer) {
         match self {
             Call::Kernel(body) => {
@@ -527,15 +541,37 @@ impl Tx {
         }
     }
 
+    /// A call for `account` carrying a passkey's assertion over its challenge. `nonce` is the
+    /// account's. Nothing is checked here.
+    pub fn with_assertion(
+        account: Key,
+        pk: wallet::PasskeyKey,
+        nonce: u64,
+        call: Call,
+        assertion: wallet::soft::Assertion,
+    ) -> Tx {
+        Tx {
+            signer: account,
+            session: None,
+            owner: Some(Proof::Passkey {
+                pk,
+                auth_data: assertion.auth_data,
+                client_data: assertion.client_data,
+            }),
+            nonce,
+            call,
+            signature: assertion.signature,
+        }
+    }
+
     /// The owner whose proof the transaction carries, with the account that owner names by
     /// itself: a plain key's own bytes, a passkey's hash (`wallet::passkey_account`).
     pub fn proved(&self) -> Option<(Owner, AccountId)> {
         Some(match self.owner.as_ref()? {
             Proof::Key { pk } => (Owner::Key(*pk), AccountId(*pk)),
-            Proof::Passkey { pk, .. } => (
-                Owner::Passkey(*pk),
-                AccountId(wallet::passkey_account(pk)),
-            ),
+            Proof::Passkey { pk, .. } => {
+                (Owner::Passkey(*pk), AccountId(wallet::passkey_account(pk)))
+            }
         })
     }
 

@@ -842,3 +842,125 @@ fn agents_play_a_heat_of_dream_catcher_through_the_gateway() {
     let reports = a_heat_of(mine_table::games::DREAM_CATCHER);
     assert!(reports.iter().all(|r| r.txs == 9), "{reports:?}");
 }
+
+#[test]
+fn an_owners_proof_is_answered_with_its_reason_and_counted_by_the_owner() {
+    use mine_kernel::{AccountId, Owner};
+    use mine_node::wallet::{self, soft::Passkey};
+    let mut w = world();
+    let passkey = Passkey::new(&[31; 32]).unwrap();
+    let account = wallet::passkey_account(&passkey.public());
+    let payer = w.sim.local.player_key(0);
+    let pay = Call::Kernel(TxBody::Transfer {
+        to: AccountId(account),
+        asset: Asset::Mine,
+        amount: 10 * MINE,
+        tag: 0,
+    });
+    let txs = w.sim.sign(vec![(&payer, pay)]);
+    assert!(w.sim.block(200, txs).receipts.iter().all(|r| r.ok));
+    let hub = Hub::new(w.sim.chain.clone());
+    let chain_id = w.sim.chain.config.chain_id;
+    let limit = w.sim.chain.config.node.submits_per_ten_seconds;
+    let now = Instant::now();
+    let call = || Call::Kernel(TxBody::CancelOwnerChange);
+    let signed = |who: &Passkey, account, nonce: u64, rp: &str, origin: &str| {
+        let challenge = Tx::owner_challenge(&chain_id, &account, nonce, &call());
+        let assertion = who.assert(rp, origin, &challenge);
+        Tx::with_assertion(account, who.public(), nonce, call(), assertion).encode()
+    };
+    // The passkey the account is named by, at the listed site.
+    assert!(hub
+        .accept(
+            signed(&passkey, account, 0, "prrp.fun", "https://prrp.fun"),
+            now
+        )
+        .is_ok());
+    // The same passkey asked at another site, or for another rpId: refused with the reason.
+    assert_eq!(
+        hub.accept(
+            signed(&passkey, account, 0, "prrp.fun", "https://evil.example"),
+            now
+        ),
+        Err("wallet/BadOrigin")
+    );
+    assert_eq!(
+        hub.accept(
+            signed(&passkey, account, 0, "evil.example", "https://prrp.fun"),
+            now
+        ),
+        Err("wallet/WrongRp")
+    );
+    // An assertion made for one nonce, sent under another.
+    let mut replayed = Tx::decode(&signed(
+        &passkey,
+        account,
+        0,
+        "prrp.fun",
+        "https://prrp.fun",
+    ))
+    .unwrap();
+    replayed.nonce = 1;
+    assert_eq!(
+        hub.accept(replayed.encode(), now),
+        Err("wallet/BadChallenge")
+    );
+    // Anyone's passkey may name the account. It is turned away before anything is counted.
+    let stranger = Passkey::new(&[32; 32]).unwrap();
+    for n in 0..2 * limit as u64 {
+        assert_eq!(
+            hub.accept(
+                signed(&stranger, account, n, "prrp.fun", "https://prrp.fun"),
+                now
+            ),
+            Err("gateway/not-an-owner")
+        );
+    }
+    // The owner is counted by itself, up to its allowance.
+    for n in 1..limit as u64 {
+        assert!(hub
+            .accept(
+                signed(&passkey, account, n, "prrp.fun", "https://prrp.fun"),
+                now
+            )
+            .is_ok());
+    }
+    assert_eq!(
+        hub.accept(
+            signed(&passkey, account, 999, "prrp.fun", "https://prrp.fun"),
+            now
+        ),
+        Err("gateway/quota")
+    );
+    // What a page asks about the account's owners.
+    let mut reads = Allowance::new(now);
+    let mut ask = |request: &str| {
+        hub.answer(
+            &Json::parse(request).unwrap(),
+            &subscription(),
+            &mut reads,
+            now,
+        )
+        .unwrap()
+    };
+    let about = ask(&format!(
+        r#"{{"t":"account","address":"{}"}}"#,
+        hex(&account)
+    ));
+    assert_eq!(
+        about.get("owners").unwrap().get("written"),
+        Some(&Json::Bool(false))
+    );
+    let owned = ask(&format!(
+        r#"{{"t":"owned","owner":"{}"}}"#,
+        hex(&passkey.public())
+    ));
+    assert_eq!(
+        owned
+            .get("accounts")
+            .and_then(Json::as_arr)
+            .map(<[Json]>::len),
+        Some(0)
+    );
+    let _ = Owner::Passkey(passkey.public());
+}

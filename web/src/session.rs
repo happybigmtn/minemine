@@ -511,6 +511,8 @@ pub struct Session {
     owner: Option<Signer>,
     /// The session key's public half, if one signs.
     session: Option<Key>,
+    /// Whether the session holds no key of the account: its one key is a session key.
+    detached: bool,
     address: Key,
     light: Light,
     rake: Option<Rake>,
@@ -647,6 +649,7 @@ impl Session {
             key,
             owner: None,
             session: None,
+            detached: false,
             light: Light::from_anchor(anchor),
             rake: None,
             tiers: Vec::new(),
@@ -660,6 +663,99 @@ impl Session {
             bad: 0,
             island: island::Island::default(),
         }
+    }
+
+    /// A session for the account `address`, which this device holds no key of: an account
+    /// named by a passkey, or one this device is an added owner of. `session_key` signs play,
+    /// mining and trades from the start, as a session key, and the chain refuses it until an
+    /// owner has authorised it. What only an owner may sign is signed outside the session, by
+    /// a prompt or by a key the page is handed ([`Session::owner_tx`]).
+    pub fn for_account(anchor: &[u8], address: Key, session_key: &[u8]) -> Result<Session, Error> {
+        let anchor = Anchor::decode(anchor).ok_or(Error::BadAnchor)?;
+        let key = (session_key.len() == 32)
+            .then(|| dec::<ed25519::PrivateKey>(session_key))
+            .flatten()
+            .ok_or(Error::BadKey)?;
+        let public = key_of(&key.public_key());
+        if public == address {
+            return Err(Error::BadKey);
+        }
+        let mut session = Session::with_signer(&anchor, address, Signer::Key(Box::new(key)));
+        session.session = Some(public);
+        session.detached = true;
+        Ok(session)
+    }
+
+    /// The bytes an owner signs to send `call` for this account at the account's `nonce`, and
+    /// the WebAuthn challenge a passkey signs for them.
+    pub fn owner_message(&self, nonce: u64, call: &Call) -> (Vec<u8>, [u8; 32]) {
+        let chain = self.light.chain_id();
+        (
+            Tx::owner_bytes(&chain, &self.address, nonce, call),
+            Tx::owner_challenge(&chain, &self.address, nonce, call),
+        )
+    }
+
+    /// A transaction for this account carrying an owner's proof and its signature, made
+    /// outside the session.
+    pub fn owner_tx(
+        &self,
+        nonce: u64,
+        call: Call,
+        proof: mine_node::wallet::Proof,
+        signature: Vec<u8>,
+        kind: &'static str,
+    ) -> Signed {
+        let tx = Tx {
+            signer: self.address,
+            session: None,
+            owner: Some(proof),
+            nonce,
+            call,
+            signature,
+        };
+        Signed {
+            bytes: tx.encode(),
+            id: hex(tx.id().as_ref()),
+            kind,
+            number: nonce,
+            sealed: None,
+        }
+    }
+
+    /// A transaction for this account signed by a plain key that is one of its owners, under
+    /// the owner's namespace: a secret phrase's key, an exported key.
+    pub fn owner_tx_by_key(
+        &self,
+        nonce: u64,
+        call: Call,
+        secret: &[u8],
+        kind: &'static str,
+    ) -> Result<Signed, Error> {
+        let key = (secret.len() == 32)
+            .then(|| dec::<ed25519::PrivateKey>(secret))
+            .flatten()
+            .ok_or(Error::BadKey)?;
+        let tx = Tx::sign_owner(&self.light.chain_id(), self.address, &key, nonce, call);
+        Ok(Signed {
+            bytes: tx.encode(),
+            id: hex(tx.id().as_ref()),
+            kind,
+            number: nonce,
+            sealed: None,
+        })
+    }
+
+    /// Whether this device holds no key of the account ([`Session::for_account`]).
+    pub fn detached(&self) -> bool {
+        self.detached
+    }
+
+    /// A call signed by the account's own key, as its owner, in the ordinary form: what a
+    /// session whose account is a key on this device, or behind the app's bridge, sends for
+    /// anything only an owner may.
+    pub fn sign_as_owner(&self, nonce: u64, call: Call, kind: &'static str) -> Signed {
+        self.sign_owner(nonce, call, kind, nonce)
     }
 
     /// The account: the key's public half.
@@ -798,7 +894,8 @@ impl Session {
             return Err(Error::BadKey);
         }
         let was = core::mem::replace(&mut self.key, Signer::Key(Box::new(key)));
-        if self.owner.is_none() {
+        // A session that holds no key of the account only changes its session key.
+        if self.owner.is_none() && !self.detached {
             self.owner = Some(was);
         }
         self.session = Some(public);
