@@ -13,7 +13,7 @@
 //! held buy-ins, release this one, divide this table's pool so. The kernel checks every division
 //! against the pool less the rake (GDD 10.2).
 use crate::entropy::{mix, round_seed, Commit, Delay, DelayOutput, Links};
-use crate::games::{game, Game, Play};
+use crate::games::{catalogue, game, Game, Play};
 use crate::rules::{Event, FaultKind, Refusal, Rules};
 use crate::seating::{seat, Entrant as TickEntrant};
 use mine_core::{
@@ -21,7 +21,7 @@ use mine_core::{
 };
 use mine_kernel::{
     rules::rake_of, AccountId, GameId, Item, Lobby, Payee, State as Kernel, TableId, TableInput,
-    TableKind,
+    TableKind, Tx, TxBody,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -93,6 +93,24 @@ pub enum Stage {
         /// When the window ends, on the table's clock.
         until: i64,
     },
+    /// A sealed act phase ended at `end` (GDD 10.5): no action was shown while it ran, only
+    /// seals. Each seat that sealed sends what it sealed until `until`.
+    Reveal {
+        /// The round.
+        round: u32,
+        /// When the window ends, on the table's clock.
+        until: i64,
+        /// When the act phase ended.
+        end: i64,
+    },
+    /// The reveal window is over. The next block hands the engine the house seats' actions and
+    /// every revealed action, at their seal times, and closes the phase.
+    Revealed {
+        /// The round.
+        round: u32,
+        /// When the act phase ended.
+        end: i64,
+    },
     /// The window is over. The round waits for the seed of the view after the opening block's.
     Seed {
         /// The round.
@@ -130,6 +148,58 @@ pub struct SeatState {
     pub last_seq: u64,
     /// Openings it has missed in this heat.
     pub misses: u32,
+    /// A house seat: the chain plays it by the game's published house strategy. It sends nothing,
+    /// opens no link and is never counted as missing one.
+    pub house: bool,
+}
+
+/// One seat's seal in a sealed act phase, and what it revealed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Seal {
+    /// The seat.
+    pub seat: usize,
+    /// `seal_hash` of what it will reveal.
+    pub hash: Hash,
+    /// When it sealed, on the table's clock: its actions are handed to the engine at this time.
+    pub at: i64,
+    /// The actions, once revealed.
+    pub actions: Option<Vec<Action>>,
+}
+
+/// What a seat commits to in a sealed phase: keccak256 of `draupnir/seal/v1`, the table, the
+/// engine's phase index, the seat (eight bytes, eight bytes, four bytes, big-endian), the salt
+/// and the actions as one canonical JSON array. The seat and the phase are in it, so a seal cannot
+/// be copied to another seat or played again in another phase.
+pub fn seal_hash(table: u64, phase: usize, seat: usize, salt: &Hash, actions: &str) -> Hash {
+    let mut data = b"draupnir/seal/v1".to_vec();
+    data.extend_from_slice(&table.to_be_bytes());
+    data.extend_from_slice(&(phase as u64).to_be_bytes());
+    data.extend_from_slice(&(seat as u32).to_be_bytes());
+    data.extend_from_slice(salt);
+    data.extend_from_slice(actions.as_bytes());
+    keccak256(&data)
+}
+
+/// The most actions one seal may hold.
+pub const MAX_SEALED: usize = 16;
+
+/// The two actions a seat sends for a sealed phase: the seal now, and the reveal in the window
+/// after the phase. `actions` is what the seat would have sent openly, in order.
+pub fn seal_and_reveal(
+    table: u64,
+    phase: usize,
+    seat: usize,
+    salt: &Hash,
+    actions: &[Action],
+) -> (Action, Action) {
+    let list = Json::Arr(actions.iter().map(Action::to_json).collect()).canonical();
+    let hash = seal_hash(table, phase, seat, salt, &list);
+    (
+        Action::new("seal").with_str("hash", &hex(&hash)),
+        Action::new("reveal")
+            .with_str("actions", &list)
+            .with_str("salt", &hex(salt)),
+    )
 }
 
 /// A seated table and its heat.
@@ -163,6 +233,12 @@ pub struct Table {
     round: u32,
     /// A running hash of every action taken, in order: the actions as they stand.
     actions_root: Hash,
+    /// What the house seats draw from: the heat's own seed, then each round's seed folded in.
+    house_seed: Hash,
+    /// The seals of the sealed phase in play, in the order they were sent.
+    seals: Vec<Seal>,
+    /// The phase's actions were just handed over from seals: its close opens the window from now.
+    revealed: bool,
 }
 
 impl Clone for Table {
@@ -183,6 +259,9 @@ impl Clone for Table {
             standings: self.standings.clone(),
             round: self.round,
             actions_root: self.actions_root,
+            house_seed: self.house_seed,
+            seals: self.seals.clone(),
+            revealed: self.revealed,
         }
     }
 }
@@ -215,6 +294,17 @@ fn stage_json(stage: &Stage) -> Json {
             ("round", Json::from(*round)),
             ("input", Json::from(hex(input))),
             ("windowEnd", Json::Int(*window_end)),
+        ]),
+        Stage::Reveal { round, until, end } => Json::obj([
+            ("t", Json::from("reveal")),
+            ("round", Json::from(*round)),
+            ("until", Json::Int(*until)),
+            ("end", Json::Int(*end)),
+        ]),
+        Stage::Revealed { round, end } => Json::obj([
+            ("t", Json::from("revealed")),
+            ("round", Json::from(*round)),
+            ("end", Json::Int(*end)),
         ]),
         Stage::Done => Json::obj([("t", Json::from("done"))]),
         Stage::Broken => Json::obj([("t", Json::from("broken"))]),
@@ -262,6 +352,8 @@ impl Table {
                 ),
             ),
             ("misses", Json::arr(self.seats.iter().map(|s| s.misses))),
+            ("house", Json::arr(self.seats.iter().map(|s| s.house))),
+            ("sealed", Json::arr(self.seals.iter().map(|s| s.seat))),
             ("penalties", Json::arr(self.penalties.iter().copied())),
         ])
     }
@@ -320,6 +412,28 @@ impl Table {
                     .unwrap_or(Json::Null),
             ),
             ("actionsRoot", Json::from(hex(&self.actions_root))),
+            ("houseSeed", Json::from(hex(&self.house_seed))),
+            (
+                "seals",
+                Json::Arr(
+                    self.seals
+                        .iter()
+                        .map(|s| {
+                            Json::obj([
+                                ("seat", Json::from(s.seat)),
+                                ("hash", Json::from(hex(&s.hash))),
+                                ("at", Json::Int(s.at)),
+                                (
+                                    "actions",
+                                    s.actions.as_ref().map_or(Json::Null, |a| {
+                                        Json::Arr(a.iter().map(Action::to_json).collect())
+                                    }),
+                                ),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
             ("heat", self.heat.digest()),
         ])
         .canonical()
@@ -342,6 +456,11 @@ pub struct Entrant {
     pub bound: bool,
     /// Whether it is a project bot's.
     pub bot: bool,
+    /// The game it asked for. None: whatever its tier's rotation plays when it is seated.
+    pub game: Option<GameId>,
+    /// A house seat the chain bought in itself (GDD decision 62): it is played by the chain and
+    /// has no commitment.
+    pub house: bool,
 }
 
 /// A tick that has frozen its entrants and waits for the chain's seed.
@@ -387,8 +506,14 @@ pub struct Stats {
 enum Emitted {
     Open(u64),
     Close(u64),
+    /// The table layer bought in a house seat for a game in a lobby.
+    House(Lobby, AccountId, GameId),
     Other,
 }
+
+/// After the kernel refuses a house seat's buy-in (the bot pool's budget is spent), none is
+/// asked for again for this long.
+const HOUSE_BACKOFF_MS: i64 = 60_000;
 
 /// The whole state of the table layer.
 #[derive(Clone)]
@@ -408,6 +533,8 @@ pub struct Tables {
     next_table: u64,
     emitted: Vec<(usize, Emitted)>,
     dirty: BTreeSet<Vec<u8>>,
+    /// No house seat is bought in before this time on the table's clock.
+    house_wait: i64,
 }
 
 fn table_key(id: u64) -> Vec<u8> {
@@ -451,6 +578,7 @@ impl Tables {
             next_table: 0,
             emitted: Vec::new(),
             dirty,
+            house_wait: 0,
         }
     }
 
@@ -524,6 +652,7 @@ impl Tables {
                     out.extend_from_slice(&n.to_be_bytes());
                 }
                 out.extend_from_slice(&keccak256(self.rules.to_json().canonical().as_bytes()));
+                out.extend_from_slice(&self.house_wait.to_be_bytes());
                 Some(out)
             }
             (b't', rest) => {
@@ -558,7 +687,8 @@ impl Tables {
                     out.extend_from_slice(&e.entered_at.to_be_bytes());
                     out.extend_from_slice(&e.order.to_be_bytes());
                     out.extend_from_slice(&e.waited.to_be_bytes());
-                    out.push(u8::from(e.bound) | (u8::from(e.bot) << 1));
+                    out.push(u8::from(e.bound) | (u8::from(e.bot) << 1) | (u8::from(e.house) << 2));
+                    out.extend_from_slice(&e.game.map_or(0, |g| g.0).to_be_bytes());
                 }
                 Some(out)
             }
@@ -669,12 +799,55 @@ impl Tables {
         out: &mut Vec<Event>,
     ) {
         let clock = self.clock;
+        let window = self.rules.window_ms;
         let table = self.tables.get_mut(&id).expect("the table exists");
         match table.stage.clone() {
             Stage::Play => {
-                let events = table.heat.tick(clock);
+                let mut events = Vec::new();
+                // The house seats move first, by their published strategy (GDD decision 64). In a
+                // sealed phase they move when the seals open, like everyone else.
+                if table.heat.acting() && !table.heat.sealed() {
+                    let end = table.heat.phase_end().unwrap_or(clock);
+                    events.extend(Self::house_moves(table, clock.min(end - 1)));
+                }
+                if table.heat.sealed() {
+                    let end = table.heat.phase_end().unwrap_or(clock);
+                    if clock >= end {
+                        // The engine is held at the end of the phase until the seals are opened.
+                        table.stage = Stage::Reveal {
+                            round: table.heat.round(),
+                            until: end + window,
+                            end,
+                        };
+                        self.touch_table(id);
+                    } else {
+                        events.extend(table.heat.tick(clock));
+                    }
+                } else {
+                    events.extend(table.heat.tick(clock));
+                }
                 if !events.is_empty() {
                     self.handle(id, events, kernel, items, out);
+                }
+            }
+            Stage::Revealed { end, .. } => {
+                // The house seats' choices first, from the state as the phase ended; then every
+                // revealed action at the time it was sealed. Nobody saw another seat's choice.
+                let mut events = Self::house_moves(table, end - 1);
+                let mut seals = std::mem::take(&mut table.seals);
+                seals.sort_by_key(|s| s.at);
+                for seal in seals {
+                    for action in seal.actions.unwrap_or_default() {
+                        events.extend(table.heat.act(seal.seat, &action, seal.at.min(end - 1)).1);
+                    }
+                }
+                table.revealed = true;
+                table.stage = Stage::Play;
+                events.extend(table.heat.tick(end));
+                events.extend(table.heat.tick(clock));
+                self.handle(id, events, kernel, items, out);
+                if let Some(table) = self.tables.get_mut(&id) {
+                    table.revealed = false;
                 }
             }
             Stage::Seed {
@@ -710,8 +883,28 @@ impl Tables {
                     );
                 }
             }
-            Stage::Opening { .. } | Stage::Delay { .. } | Stage::Done | Stage::Broken => {}
+            Stage::Opening { .. }
+            | Stage::Reveal { .. }
+            | Stage::Delay { .. }
+            | Stage::Done
+            | Stage::Broken => {}
         }
+    }
+
+    /// What every house seat of a table sends at `at`, handed to the engine. Their actions are
+    /// not folded into the actions' hash: they are the chain's own, computed from what the leaf
+    /// already holds, and no transaction carries them.
+    fn house_moves(table: &mut Table, at: i64) -> Vec<HeatEvent> {
+        let mut events = Vec::new();
+        for seat in 0..table.seats.len() {
+            if !table.seats[seat].house {
+                continue;
+            }
+            for action in table.heat.house(seat, at, &table.house_seed) {
+                events.extend(table.heat.act(seat, &action, at).1);
+            }
+        }
+        events
     }
 
     /// Give a round its seed and let the engine run on. The show phase is started at the end of
@@ -736,6 +929,9 @@ impl Tables {
             links: table.opened_now.clone(),
         });
         table.heat.set_round_seed(round, seed);
+        let mut folded = table.house_seed.to_vec();
+        folded.extend_from_slice(&seed);
+        table.house_seed = keccak256(&folded);
         table.stage = Stage::Play;
         let mut events = table.heat.tick(window_end.min(clock));
         events.extend(table.heat.tick(clock));
@@ -778,6 +974,7 @@ impl Tables {
                 r.burned + r.places + r.stakers
             }
         };
+        let clock = self.clock;
         let table = self.tables.get_mut(&id).expect("the table exists");
         let worst = game(table.game).map_or(0, |g| g.worst_round);
         let payout = mine_core::default_payout(table.seats.len());
@@ -797,9 +994,11 @@ impl Tables {
                 HeatEvent::Closed { at, round } => {
                     table.round = round;
                     table.opened_now = vec![None; table.seats.len()];
+                    // After a reveal window the links' window opens now, not at the phase's end.
+                    let from = if table.revealed { clock.max(at) } else { at };
                     table.stage = Stage::Opening {
                         round,
-                        until: at + window,
+                        until: from + window,
                     };
                 }
                 HeatEvent::Over { result, .. } => {
@@ -877,6 +1076,7 @@ impl Tables {
         };
         let state = &self.lobbies[&lobby];
         let commits: Vec<Commit> = keys.iter().map(|k| state.entrants[k].commit).collect();
+        let house: Vec<bool> = keys.iter().map(|k| state.entrants[k].house).collect();
         let id = self.next_table;
         // The heat's own seed draws nothing of value in any launch game. It mixes the seats'
         // commitments with the newest seed the chain has carried.
@@ -888,13 +1088,16 @@ impl Tables {
         if let Some((_, seed)) = ctx.seeds.iter().next_back() {
             data.extend_from_slice(seed);
         }
-        let Ok(mut heat) = play.heat(id, keys.len(), buy_in, tier.timing, keccak256(&data)) else {
+        let init = keccak256(&data);
+        let Ok(mut heat) = play.heat(id, keys.len(), buy_in, tier.timing, init) else {
             return false;
         };
         let names: Vec<String> = keys.iter().map(name_of).collect();
-        let Ok(events) = heat.start(&names, self.clock) else {
+        let Ok(events) = heat.start(id, &names, &house, self.clock) else {
             return false;
         };
+        let mut house_seed = b"draupnir/house-seed/v1".to_vec();
+        house_seed.extend_from_slice(&init);
         let n = keys.len();
         let table = Table {
             id,
@@ -904,12 +1107,14 @@ impl Tables {
             seats: keys
                 .iter()
                 .zip(&commits)
-                .map(|(key, c)| SeatState {
+                .zip(&house)
+                .map(|((key, c), house)| SeatState {
                     key: *key,
                     links: Links::new(c.rounds),
                     cards: c.cards,
                     last_seq: 0,
                     misses: 0,
+                    house: *house,
                 })
                 .collect(),
             stage: Stage::Play,
@@ -921,6 +1126,9 @@ impl Tables {
             standings: None,
             round: heat.round(),
             actions_root: [0; 32],
+            house_seed: keccak256(&house_seed),
+            seals: Vec::new(),
+            revealed: false,
             heat,
         };
         self.next_table += 1;
@@ -992,8 +1200,35 @@ impl Tables {
         }
     }
 
-    /// The lowest tier (GDD section 11): a seat that bought in with bound MINE starts at once at
-    /// a table kept waiting by the project bots; everyone else starts when eight have sat.
+    /// The game an entrant plays: the one it asked for, or the tier's rotation's at `turn`. None
+    /// if that game is suspended or not in this binary.
+    fn game_of(&self, e: &Entrant, tier: u8, turn: u64, kernel: &Kernel) -> Option<&'static Game> {
+        match e.game {
+            Some(id) => game(id).filter(|_| !kernel.suspended.contains(&id)),
+            None => self.game_for(tier, turn, kernel),
+        }
+    }
+
+    /// The games the entrants of a lobby wait for, in the order the first of each entered.
+    fn games_waited(&self, lobby: Lobby, turn: u64, kernel: &Kernel) -> Vec<&'static Game> {
+        let mut waiting: Vec<&Entrant> = self.lobbies[&lobby].entrants.values().collect();
+        waiting.sort_by_key(|e| e.order);
+        let mut games: Vec<&'static Game> = Vec::new();
+        for e in waiting {
+            if let Some(g) = self.game_of(e, lobby.tier, turn, kernel) {
+                if !games.iter().any(|x| x.id == g.id) {
+                    games.push(g);
+                }
+            }
+        }
+        games
+    }
+
+    /// The lowest tier (GDD section 11), one game at a time: a lobby is a (tier, game) pair. A
+    /// seat that bought in with bound MINE starts at once at a table kept waiting by house seats;
+    /// everyone else starts when the free seats have filled, beside the game's minimum of house
+    /// seats (GDD section 7, decision 62). House seats are the project bots' keys: bought in by an
+    /// outside process as before, or by the chain itself (`Rules::house_seats`).
     fn lowest(
         &mut self,
         lobby: Lobby,
@@ -1002,13 +1237,27 @@ impl Tables {
         items: &mut Vec<Item>,
         out: &mut Vec<Event>,
     ) {
-        let seats = self.rules.lowest_seats;
         let turn = self.stats.seated;
-        if let Some(play) = self.game_for(lobby.tier, turn, kernel) {
-            let seats = seats.clamp(play.seats.0, play.seats.1);
+        for play in self.games_waited(lobby, turn, kernel) {
+            let seats = self.rules.lowest_seats.clamp(play.seats.0, play.seats.1);
+            // The game's minimum of house seats keeps a table of people who play with bound
+            // MINE; a table of people who do not keeps it only under `house_floor`.
+            let floor = if self.rules.house_seats {
+                play.house_min.min(seats - 1)
+            } else {
+                0
+            };
+            let house_min = if self.rules.house_floor { floor } else { 0 };
             loop {
                 let state = &self.lobbies[&lobby];
-                let mut waiting: Vec<(&AccountId, &Entrant)> = state.entrants.iter().collect();
+                let mut waiting: Vec<(&AccountId, &Entrant)> = state
+                    .entrants
+                    .iter()
+                    .filter(|(_, e)| {
+                        self.game_of(e, lobby.tier, turn, kernel)
+                            .is_some_and(|g| g.id == play.id)
+                    })
+                    .collect();
                 waiting.sort_by_key(|(_, e)| e.order);
                 let bots: Vec<AccountId> = waiting
                     .iter()
@@ -1025,14 +1274,19 @@ impl Tables {
                     .filter(|(_, e)| !e.bot)
                     .map(|(k, _)| **k)
                     .collect();
-                // A bot's buy-in is seated only with buy-ins of bound MINE (invariant 6).
-                let keys = if !bound.is_empty() && !bots.is_empty() {
-                    let mut keys: Vec<AccountId> = bound.into_iter().take(seats - 1).collect();
+                // A bot's buy-in sits at a waiting table only beside buy-ins of bound MINE
+                // (invariant 6), and a table keeps at least the game's minimum of house seats.
+                let keys = if !bound.is_empty() && bots.len() >= floor.max(1) {
+                    let mut keys: Vec<AccountId> =
+                        bound.into_iter().take(seats - floor.max(1)).collect();
                     let fill = seats - keys.len();
                     keys.extend(bots.into_iter().take(fill));
                     keys
-                } else if others.len() >= seats {
-                    others.into_iter().take(seats).collect()
+                } else if others.len() + house_min >= seats && bots.len() >= house_min {
+                    let mut keys: Vec<AccountId> =
+                        others.into_iter().take(seats - house_min).collect();
+                    keys.extend(bots.into_iter().take(house_min));
+                    keys
                 } else {
                     break;
                 };
@@ -1042,8 +1296,135 @@ impl Tables {
                     break;
                 }
             }
+            if self.rules.house_seats {
+                self.ask_house(lobby, play, seats, floor, house_min, turn, kernel, items);
+            }
         }
+        self.dismiss_house(lobby, turn, kernel, items, out);
         self.expire(lobby, items, out);
+    }
+
+    /// Buy in the house seats a game's waiting entrants need, from the project bots' keys: the
+    /// chain's own (GDD decisions 62 and 64). Each is a kernel `Enter` for a bot key, which the
+    /// kernel pays from the bot pool under its own daily budget; nothing else can be named.
+    #[allow(clippy::too_many_arguments)]
+    fn ask_house(
+        &mut self,
+        lobby: Lobby,
+        play: &'static Game,
+        seats: usize,
+        floor: usize,
+        house_min: usize,
+        turn: u64,
+        kernel: &Kernel,
+        items: &mut Vec<Item>,
+    ) {
+        if self.clock < self.house_wait {
+            return;
+        }
+        let state = &self.lobbies[&lobby];
+        let ours: Vec<&Entrant> = state
+            .entrants
+            .values()
+            .filter(|e| {
+                self.game_of(e, lobby.tier, turn, kernel)
+                    .is_some_and(|g| g.id == play.id)
+            })
+            .collect();
+        let bound = ours.iter().filter(|e| e.bound && !e.bot).count();
+        let others = ours.iter().filter(|e| !e.bot).count();
+        let bots = ours.iter().filter(|e| e.bot).count();
+        let want = if bound > 0 {
+            seats - bound.min(seats - floor.max(1))
+        } else if house_min > 0 && others + house_min >= seats {
+            house_min
+        } else {
+            0
+        };
+        let asked = self
+            .emitted
+            .iter()
+            .filter(|(_, e)| matches!(e, Emitted::House(l, _, g) if *l == lobby && *g == play.id))
+            .count();
+        let need = want.saturating_sub(bots + asked);
+        if need == 0 {
+            return;
+        }
+        let busy: BTreeSet<AccountId> = self
+            .emitted
+            .iter()
+            .filter_map(|(_, e)| match e {
+                Emitted::House(l, k, _) if *l == lobby => Some(*k),
+                _ => None,
+            })
+            .collect();
+        // From the end of the list: a process outside the chain that still drives bot keys
+        // (`mine-web-dev house`) takes them from the start, and the two do not race for a nonce.
+        let free: Vec<AccountId> = kernel
+            .params
+            .keys
+            .bots
+            .iter()
+            .rev()
+            .filter(|k| {
+                !kernel.holds.contains_key(&(lobby, **k))
+                    && !state.entrants.contains_key(k)
+                    && !busy.contains(k)
+            })
+            .take(need)
+            .copied()
+            .collect();
+        for key in free {
+            let Some(account) = kernel.accounts.get(&key) else {
+                continue;
+            };
+            // Earlier buy-ins of this key in this block, in other lobbies, spend its nonce first.
+            let earlier = self
+                .emitted
+                .iter()
+                .filter(|(_, e)| matches!(e, Emitted::House(_, k, _) if *k == key))
+                .count() as u64;
+            self.emitted
+                .push((items.len(), Emitted::House(lobby, key, play.id)));
+            items.push(Item::Tx(Tx {
+                signer: key,
+                nonce: account.nonce + earlier,
+                body: TxBody::Enter { lobby },
+            }));
+        }
+    }
+
+    /// The chain's own house seats leave a game no person waits for any more.
+    fn dismiss_house(
+        &mut self,
+        lobby: Lobby,
+        turn: u64,
+        kernel: &Kernel,
+        items: &mut Vec<Item>,
+        out: &mut Vec<Event>,
+    ) {
+        let state = &self.lobbies[&lobby];
+        let wanted: BTreeSet<u32> = state
+            .entrants
+            .values()
+            .filter(|e| !e.bot)
+            .filter_map(|e| self.game_of(e, lobby.tier, turn, kernel))
+            .map(|g| g.id.0)
+            .collect();
+        let idle: Vec<AccountId> = state
+            .entrants
+            .iter()
+            .filter(|(_, e)| {
+                e.house
+                    && !self
+                        .game_of(e, lobby.tier, turn, kernel)
+                        .is_some_and(|g| wanted.contains(&g.id.0))
+            })
+            .map(|(k, _)| *k)
+            .collect();
+        for key in idle {
+            self.release(lobby, key, items, out);
+        }
     }
 
     /// A batched tier (GDD section 11): on a tick the entrants are frozen; when the seed of the
@@ -1069,44 +1450,65 @@ impl Tables {
                 return;
             };
             state.pending = None;
-            let frozen: Vec<TickEntrant> = pending
-                .frozen
-                .iter()
-                .filter_map(|key| state.entrants.get(key).map(|e| (key, e)))
-                .map(|(key, e)| TickEntrant {
+            let state = &self.lobbies[&lobby];
+            // A lobby is a (tier, game) pair: each game asked for is seated on its own, and an
+            // entrant that asked for none plays the tick's game from the rotation.
+            let mut groups: Vec<(Option<&'static Game>, Vec<TickEntrant>)> = Vec::new();
+            for key in &pending.frozen {
+                let Some(e) = state.entrants.get(key) else {
+                    continue;
+                };
+                let play = match e.game {
+                    Some(id) => game(id).filter(|_| !kernel.suspended.contains(&id)),
+                    None => self.game_for(lobby.tier, pending.tick, kernel),
+                };
+                let entrant = TickEntrant {
                     key: *key,
                     rating: self.ratings.get(key).copied().unwrap_or(0),
                     waited: e.waited,
-                })
-                .collect();
+                };
+                match groups
+                    .iter_mut()
+                    .find(|(g, _)| g.map(|g| g.id) == play.map(|g| g.id))
+                {
+                    Some((_, list)) => list.push(entrant),
+                    None => groups.push((play, vec![entrant])),
+                }
+            }
             self.touch_lobby(&lobby);
-            let play = self.game_for(lobby.tier, pending.tick, kernel);
-            let mut tagged = seed.to_vec();
-            tagged.extend_from_slice(b"draupnir/tick/v1");
-            tagged.push(lobby.tier);
-            tagged.extend_from_slice(&pending.tick.to_be_bytes());
-            let seating = match play {
-                Some(_) => seat(&frozen, &keccak256(&tagged), &self.rules.seating),
-                None => crate::seating::Seating {
-                    tables: Vec::new(),
-                    rolled: frozen.iter().map(|e| e.key).collect(),
-                    bands: 1,
-                },
-            };
-            let mut rolled = seating.rolled;
-            for keys in seating.tables {
-                let play = play.expect("tables are only made for a game");
-                if !self.open(
-                    lobby,
-                    play,
-                    keys.clone(),
-                    Some(pending.tick),
-                    kernel,
-                    ctx,
-                    items,
-                    out,
-                ) {
-                    rolled.extend(keys);
+            let mut rolled = Vec::new();
+            for (play, frozen) in groups {
+                let mut tagged = seed.to_vec();
+                tagged.extend_from_slice(b"draupnir/tick/v1");
+                tagged.push(lobby.tier);
+                tagged.extend_from_slice(&pending.tick.to_be_bytes());
+                let Some(play) = play else {
+                    rolled.extend(frozen.iter().map(|e| e.key));
+                    continue;
+                };
+                if Some(play.id)
+                    != self
+                        .game_for(lobby.tier, pending.tick, kernel)
+                        .map(|g| g.id)
+                {
+                    // A game other than the rotation's is shuffled under its own tag.
+                    tagged.extend_from_slice(&play.id.0.to_be_bytes());
+                }
+                let seating = seat(&frozen, &keccak256(&tagged), &self.rules.seating);
+                rolled.extend(seating.rolled);
+                for keys in seating.tables {
+                    if !self.open(
+                        lobby,
+                        play,
+                        keys.clone(),
+                        Some(pending.tick),
+                        kernel,
+                        ctx,
+                        items,
+                        out,
+                    ) {
+                        rolled.extend(keys);
+                    }
                 }
             }
             if !rolled.is_empty() {
@@ -1161,6 +1563,10 @@ impl Tables {
         let id = call.table();
         let table = self.tables.get_mut(&id).ok_or(Refusal::NoSuchTable)?;
         let seat = table.seat_of(signer).ok_or(Refusal::NotSeated)?;
+        // A house seat is the chain's: no key sends anything for it.
+        if table.seats[seat].house {
+            return Err(Refusal::NotSeated);
+        }
         if table.seats[seat].misses >= idle_after {
             return Err(Refusal::SeatIdle);
         }
@@ -1173,19 +1579,76 @@ impl Tables {
                 // action cannot be sent again by someone else.
                 table.seats[seat].last_seq = *seq;
                 self.dirty.insert(table_key(id));
-                if table.stage != Stage::Play || !table.heat.acting() {
-                    return Err(Refusal::Closed);
-                }
                 let parsed = Json::parse(action)
                     .ok()
                     .and_then(|j| Action::from_json(&j).ok())
                     .ok_or(Refusal::BadAction)?;
-                let (refusal, events) = table.heat.act(seat, &parsed, clock);
-                if refusal.is_none() {
+                let fold = |table: &mut Table| {
                     let mut data = table.actions_root.to_vec();
                     data.extend_from_slice(&(seat as u32).to_be_bytes());
                     data.extend_from_slice(parsed.to_json().canonical().as_bytes());
                     table.actions_root = keccak256(&data);
+                };
+                if parsed.kind == "reveal" {
+                    let Stage::Reveal { .. } = table.stage else {
+                        return Err(Refusal::Closed);
+                    };
+                    let phase = table.heat.phase_index();
+                    let i = table
+                        .seals
+                        .iter()
+                        .position(|s| s.seat == seat)
+                        .ok_or(Refusal::Closed)?;
+                    if table.seals[i].actions.is_some() {
+                        return Err(Refusal::AlreadyOpened);
+                    }
+                    let (Some(list), Some(salt)) = (
+                        parsed.str("actions"),
+                        parsed.str("salt").and_then(mine_core::parse_hex),
+                    ) else {
+                        return Err(Refusal::BadAction);
+                    };
+                    let salt: Hash = salt.try_into().map_err(|_| Refusal::BadAction)?;
+                    if seal_hash(id, phase, seat, &salt, list) != table.seals[i].hash {
+                        return Err(Refusal::BadSeal);
+                    }
+                    let actions = Json::parse(list)
+                        .ok()
+                        .and_then(|j| {
+                            j.as_arr()?
+                                .iter()
+                                .map(|a| Action::from_json(a).ok())
+                                .collect::<Option<Vec<Action>>>()
+                        })
+                        .filter(|a| a.len() <= MAX_SEALED)
+                        .ok_or(Refusal::BadAction)?;
+                    table.seals[i].actions = Some(actions);
+                    fold(table);
+                    return Ok(());
+                }
+                if table.stage != Stage::Play || !table.heat.acting() {
+                    return Err(Refusal::Closed);
+                }
+                if table.heat.sealed() {
+                    // In a sealed phase a block shows only a seal; the actions come after it.
+                    let hash = (parsed.kind == "seal")
+                        .then(|| parsed.str("hash").and_then(mine_core::parse_hex))
+                        .flatten()
+                        .and_then(|h| Hash::try_from(h).ok())
+                        .ok_or(Refusal::Sealed)?;
+                    table.seals.retain(|s| s.seat != seat);
+                    table.seals.push(Seal {
+                        seat,
+                        hash,
+                        at: clock,
+                        actions: None,
+                    });
+                    fold(table);
+                    return Ok(());
+                }
+                let (refusal, events) = table.heat.act(seat, &parsed, clock);
+                if refusal.is_none() {
+                    fold(table);
                 }
                 self.handle(id, events, kernel, items, out);
                 refusal.map_or(Ok(()), |r| Err(Refusal::Game(r.refused)))
@@ -1274,6 +1737,29 @@ impl Tables {
         let ids: Vec<u64> = self.tables.keys().copied().collect();
         for id in ids {
             let table = self.tables.get_mut(&id).expect("the table exists");
+            if let Stage::Reveal { round, until, end } = table.stage {
+                if clock >= until {
+                    // A seat that sealed and did not reveal has withheld its move: like a missed
+                    // link, it is given the worst result the round allows.
+                    for seal in table.seals.iter().filter(|s| s.actions.is_none()) {
+                        let seat = seal.seat;
+                        if !table.missed_now[seat] {
+                            table.missed_now[seat] = true;
+                            table.seats[seat].misses += 1;
+                            self.stats.missed += 1;
+                            out.push(Event::Missed {
+                                table: id,
+                                round,
+                                seat,
+                                misses: table.seats[seat].misses,
+                            });
+                        }
+                    }
+                    table.stage = Stage::Revealed { round, end };
+                    self.dirty.insert(table_key(id));
+                }
+                continue;
+            }
             let Stage::Opening { round, until } = table.stage else {
                 continue;
             };
@@ -1281,7 +1767,7 @@ impl Tables {
                 continue;
             }
             for seat in 0..table.seats.len() {
-                if table.opened_now[seat].is_none() {
+                if table.opened_now[seat].is_none() && !table.seats[seat].house {
                     table.seats[seat].misses += 1;
                     table.missed_now[seat] = true;
                     self.stats.missed += 1;
@@ -1325,16 +1811,75 @@ impl Tables {
                     }
                     self.touch_table(id);
                 }
+                Emitted::House(lobby, key, game) => {
+                    let held = !refused.contains(&index)
+                        && kernel
+                            .holds
+                            .get(&(lobby, key))
+                            .is_some_and(|h| h.payee == Payee::Bots);
+                    if held {
+                        self.add_entrant(
+                            lobby,
+                            key,
+                            Entrant {
+                                commit: Commit {
+                                    rounds: [0; 32],
+                                    cards: [0; 32],
+                                },
+                                entered_at: self.clock,
+                                order: 0,
+                                waited: 0,
+                                bound: false,
+                                bot: true,
+                                game: Some(game),
+                                house: true,
+                            },
+                        );
+                    } else {
+                        // The bot pool's budget is spent, or the key was busy: wait a while.
+                        self.house_wait = self.clock + HOUSE_BACKOFF_MS;
+                        self.dirty.insert(GLOBALS.to_vec());
+                    }
+                }
                 Emitted::Other => {}
             }
         }
     }
 
     /// Step 4 of a block: the kernel held a buy-in for `key` in `lobby`, with this commitment.
+    /// It waits for its tier's rotation.
     pub fn entered(&mut self, kernel: &Kernel, lobby: Lobby, key: AccountId, commit: Commit) {
+        self.entered_game(kernel, lobby, key, commit, None);
+    }
+
+    /// Step 4 of a block: the kernel held a buy-in for `key` in `lobby`, with this commitment,
+    /// for `game`: a lobby is a (tier, game) pair. A game not in this binary is taken as none.
+    pub fn entered_game(
+        &mut self,
+        kernel: &Kernel,
+        lobby: Lobby,
+        key: AccountId,
+        commit: Commit,
+        game: Option<GameId>,
+    ) {
         let Some(hold) = kernel.holds.get(&(lobby, key)) else {
             return;
         };
+        let game = game.filter(|id| catalogue().iter().any(|g| g.id == *id));
+        let entrant = Entrant {
+            commit,
+            entered_at: self.clock,
+            order: 0,
+            waited: 0,
+            bound: hold.bound == hold.amount,
+            bot: hold.payee == Payee::Bots,
+            game,
+            house: false,
+        };
+        self.add_entrant(lobby, key, entrant);
+    }
+
+    fn add_entrant(&mut self, lobby: Lobby, key: AccountId, entrant: Entrant) {
         let tick_ms = self
             .rules
             .tiers
@@ -1352,12 +1897,8 @@ impl Tables {
         state.entrants.insert(
             key,
             Entrant {
-                commit,
-                entered_at: clock,
                 order: self.next_order,
-                waited: 0,
-                bound: hold.bound == hold.amount,
-                bot: hold.payee == Payee::Bots,
+                ..entrant
             },
         );
         self.next_order += 1;

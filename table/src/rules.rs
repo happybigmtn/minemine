@@ -39,6 +39,14 @@ pub struct Rules {
     pub idle_after: u32,
     /// The lowest buy-in in the smallest unit: a rating is counted in these.
     pub unit: u128,
+    /// Whether the chain buys in and plays house seats itself (GDD decisions 62 and 64), from the
+    /// project bots' keys, where the kernel lets a bot sit: the lowest tier.
+    pub house_seats: bool,
+    /// Whether a lowest-tier table of people who did not buy in with bound MINE also keeps the
+    /// game's minimum of house seats (GDD section 7, decision 62). Off, such a table seats people
+    /// only, as before: turning it on means eight people no longer fill a table alone, which is
+    /// the owner's to rule on (GDD section 11 lists it; nothing measured it at the lowest tier).
+    pub house_floor: bool,
 }
 
 impl Rules {
@@ -80,6 +88,8 @@ impl Rules {
             max_step_ms: 1_000,
             idle_after: 2,
             unit,
+            house_seats: true,
+            house_floor: false,
         }
     }
 
@@ -107,6 +117,8 @@ impl Rules {
             ("maxStepMs", Json::Int(self.max_step_ms)),
             ("idleAfterMisses", Json::from(self.idle_after)),
             ("unit", Json::from(self.unit.to_string())),
+            ("houseSeats", Json::Bool(self.house_seats)),
+            ("houseFloor", Json::Bool(self.house_floor)),
         ])
     }
 }
@@ -136,6 +148,10 @@ pub enum Refusal {
     Link(LinkRefusal),
     /// The delay's result is not for a round that waits for one, or does not check.
     BadDelay,
+    /// The phase is sealed: it takes a seal, not an action.
+    Sealed,
+    /// What was revealed is not what the seat sealed.
+    BadSeal,
 }
 
 impl Refusal {
@@ -154,6 +170,8 @@ impl Refusal {
             Refusal::Link(LinkRefusal::OutOfOrder) => "table/link-out-of-order",
             Refusal::Link(LinkRefusal::NotOfTheChain) => "table/link-not-of-the-chain",
             Refusal::BadDelay => "table/bad-delay",
+            Refusal::Sealed => "table/sealed",
+            Refusal::BadSeal => "table/bad-seal",
         }
     }
 
@@ -195,6 +213,14 @@ impl Refusal {
             (
                 "table/bad-delay",
                 "The delay's result is not wanted or does not check.",
+            ),
+            (
+                "table/sealed",
+                "The phase is sealed: send a seal of the actions, and the actions after it ends.",
+            ),
+            (
+                "table/bad-seal",
+                "What was revealed is not what the seat sealed.",
             ),
         ]
     }

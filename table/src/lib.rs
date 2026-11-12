@@ -24,6 +24,8 @@ pub mod state;
 
 pub use entropy::{chain_root, link_at, Commit, Delay, DelayOutput, HashDelay};
 pub use rules::{Event, FaultKind, Refusal, Rules, TierRules};
-pub use state::{Ctx, PlayCall, SeedId, Stage, Table, Tables};
+pub use state::{
+    seal_and_reveal, seal_hash, Ctx, PlayCall, Seal, SeedId, Stage, Table, Tables, MAX_SEALED,
+};
 
 pub use mine_kernel::GameId;

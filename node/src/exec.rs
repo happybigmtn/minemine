@@ -27,8 +27,8 @@ use commonware_codec::Encode;
 use commonware_cryptography::bls12381::primitives::{sharing::Sharing, variant::MinSig};
 use mine_core::{keccak256, Hash};
 use mine_kernel::{
-    apply_in_place, AccountId, BlockInputs, ChainInput, Effect, Item, Lobby, Params, PlaceHolder,
-    State as Kernel, TableId, TxBody,
+    apply_in_place, AccountId, BlockInputs, ChainInput, Effect, GameId, Item, Lobby, Params,
+    PlaceHolder, State as Kernel, TableId, TxBody,
 };
 use mine_registry::{
     registry::{Ctx as RegCtx, Event as RegEvent, Input, Kind, Outcome as CeremonyOutcome},
@@ -992,7 +992,7 @@ impl Chain {
         let mut notes: Vec<Note> = Vec::new();
         // Where each transaction's verdict comes from: an item of the kernel's, or decided here.
         let mut verdicts: Vec<Result<Option<usize>, String>> = Vec::with_capacity(block.txs.len());
-        let mut entered: Vec<(usize, Lobby, AccountId, Commit)> = Vec::new();
+        let mut entered: Vec<(usize, Lobby, AccountId, Commit, Option<GameId>)> = Vec::new();
         let mut plays: BTreeMap<Key, u32> = BTreeMap::new();
         let delay = HashDelay {
             steps: rules.delay_steps,
@@ -1025,6 +1025,7 @@ impl Chain {
                         lobby,
                         commit,
                         pinned,
+                        game,
                     } => {
                         if *pinned != next.config.rules_hash {
                             Err("node/pinned-other-rules".into())
@@ -1035,7 +1036,7 @@ impl Chain {
                                 nonce: tx.nonce,
                                 body,
                             }));
-                            entered.push((items.len() - 1, *lobby, signer, *commit));
+                            entered.push((items.len() - 1, *lobby, signer, *commit, *game));
                             Ok(Some(items.len() - 1))
                         }
                     }
@@ -1171,9 +1172,10 @@ impl Chain {
         }
         let refused_at: BTreeSet<usize> = refused.keys().copied().collect();
         next.tables.after(&next.kernel, &refused_at);
-        for (index, lobby, who, commit) in entered {
+        for (index, lobby, who, commit, game) in entered {
             if !refused.contains_key(&index) {
-                next.tables.entered(&next.kernel, lobby, who, commit);
+                next.tables
+                    .entered_game(&next.kernel, lobby, who, commit, game);
             }
         }
 

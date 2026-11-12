@@ -281,7 +281,13 @@ pub struct Placed {
 }
 
 /// Why `seat` cannot put a chip on `spot`, or None when it can.
-pub fn blocked(o: &RouletteOptions, felt: &[FeltRow], hand: i64, seat: Seat, spot: &str) -> Option<String> {
+pub fn blocked(
+    o: &RouletteOptions,
+    felt: &[FeltRow],
+    hand: i64,
+    seat: Seat,
+    spot: &str,
+) -> Option<String> {
     if hand < o.chip {
         return Some("your hand is empty".into());
     }
@@ -346,7 +352,13 @@ pub fn share_of(share: Share, pays: i64, amount: i64, on: &[i64]) -> i64 {
 }
 
 /// Share a spot, split the win.
-pub fn settle(o: &RouletteOptions, felt: &[FeltRow], pocket: i64, seats: usize, round: i64) -> SpinResult {
+pub fn settle(
+    o: &RouletteOptions,
+    felt: &[FeltRow],
+    pocket: i64,
+    seats: usize,
+    round: i64,
+) -> SpinResult {
     let multiplier = o.mult.get(round as usize).copied().unwrap_or(1);
     // Spots in the order they were first bet on, as the TypeScript Map keeps them.
     let mut by_spot: Vec<(&str, Vec<&FeltRow>)> = Vec::new();

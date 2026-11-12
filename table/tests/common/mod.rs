@@ -58,6 +58,8 @@ pub fn seed_of(view: u64) -> Hash {
 pub enum Send {
     Kernel(AccountId, TxBody),
     Enter(AccountId, Lobby, Commit),
+    /// A buy-in that asks for a game.
+    EnterGame(AccountId, Lobby, Commit, mine_kernel::GameId),
     Play(AccountId, PlayCall),
     Delay(u64, u32, DelayOutput),
 }
@@ -96,6 +98,9 @@ impl Sim {
     pub fn new(users: u32, rules: impl FnOnce(&mut Rules)) -> Sim {
         let p = params();
         let mut table_rules = Rules::settled(p.tiers[0]);
+        // The tests written before the chain's own house seats drive bot keys themselves; the
+        // tests of house seats turn them on.
+        table_rules.house_seats = false;
         rules(&mut table_rules);
         let kernel = Kernel::genesis(p).expect("the parameters begin a chain");
         let mut sim = Sim {
@@ -212,10 +217,15 @@ impl Sim {
                         body,
                     }));
                 }
-                Send::Enter(who, lobby, commit) => {
+                Send::Enter(..) | Send::EnterGame(..) => {
+                    let (who, lobby, commit, game) = match send {
+                        Send::Enter(w, l, c) => (w, l, c, None),
+                        Send::EnterGame(w, l, c, g) => (w, l, c, Some(g)),
+                        _ => unreachable!(),
+                    };
                     let nonce = *nonces.entry(who).or_insert_with(|| self.nonce(&who));
                     nonces.insert(who, nonce + 1);
-                    entered.push((items.len(), lobby, who, commit));
+                    entered.push((items.len(), lobby, who, commit, game));
                     results.push((Some(items.len()), Ok(())));
                     items.push(Item::Tx(Tx {
                         signer: who,
@@ -263,9 +273,10 @@ impl Sim {
             &self.kernel,
             &refused.keys().copied().collect::<BTreeSet<usize>>(),
         );
-        for (index, lobby, who, commit) in entered {
+        for (index, lobby, who, commit, game) in entered {
             if !refused.contains_key(&index) {
-                self.tables.entered(&self.kernel, lobby, who, commit);
+                self.tables
+                    .entered_game(&self.kernel, lobby, who, commit, game);
             }
         }
         self.results = results
@@ -304,6 +315,11 @@ impl Sim {
 
     pub fn enter(&self, who: AccountId, tier: u8) -> Send {
         Send::Enter(who, Lobby { tier, room: 0 }, commit_of(&who, 0))
+    }
+
+    /// A buy-in at a tier's public lobby that asks for a game.
+    pub fn enter_game(&self, who: AccountId, tier: u8, game: mine_kernel::GameId) -> Send {
+        Send::EnterGame(who, Lobby { tier, room: 0 }, commit_of(&who, 0), game)
     }
 
     /// One chip on a spot: a tap at Roulette.

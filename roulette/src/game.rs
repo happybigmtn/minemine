@@ -136,7 +136,10 @@ fn close_bets(s: &RouletteState, rng: &mut Rng) -> (RouletteState, Vec<Cue>) {
 }
 
 fn pay(s: &RouletteState) -> (RouletteState, Vec<Cue>) {
-    let gains = s.spin.as_ref().map_or_else(Vec::new, |spin| spin.gains.clone());
+    let gains = s
+        .spin
+        .as_ref()
+        .map_or_else(Vec::new, |spin| spin.gains.clone());
     let scores: Vec<i64> = s
         .scores
         .iter()

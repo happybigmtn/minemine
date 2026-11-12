@@ -442,7 +442,6 @@ pub fn check_view(leaf: &Json, view: &Json, seat: Option<usize>) -> Result<(), S
     if shown.len() != seats.len() {
         return Err("the view seats another number".into());
     }
-    let state = leaf.get("heat").and_then(|h| h.get("state"));
     let scores = leaf_scores(leaf);
     for (index, s) in shown.iter().enumerate() {
         if text(s, "name") != hex(&seats[index][..6]) {
@@ -454,43 +453,15 @@ pub fn check_view(leaf: &Json, view: &Json, seat: Option<usize>) -> Result<(), S
             }
         }
     }
-    let phase_round = view
-        .get("phase")
-        .and_then(|p| p.get("round"))
-        .and_then(Json::as_int);
-    if text(view, "game") == "roulette" {
-        let (Some(state), Some(table)) = (state, view.get("table")) else {
-            return Err("the view or the leaf holds no table".into());
-        };
-        let over = text(state, "stage") == "done";
-        if !over && phase_round != state.get("round").and_then(Json::as_int) {
-            return Err("the view is of another round".into());
-        }
-        for field in ["round", "stage", "hands", "felt"] {
-            if table.get(field) != state.get(field) {
-                return Err(format!("the view's {field} is not the proven one"));
-            }
-        }
-        // While the wheel turns the engine shows neither the pocket nor the result.
-        let turning = text(state, "stage") == "spin";
-        let pockets = state.get("pockets").and_then(Json::as_arr).unwrap_or(&[]);
-        let visible = if turning {
-            &pockets[..pockets.len().saturating_sub(1)]
-        } else {
-            pockets
-        };
-        if table.get("pockets").and_then(Json::as_arr) != Some(visible) {
-            return Err("the view's pockets are not the proven ones".into());
-        }
-        let last = if turning {
-            &Json::Null
-        } else {
-            state.get("spin").unwrap_or(&Json::Null)
-        };
-        if table.get("last").unwrap_or(&Json::Null) != last {
-            return Err("the view's result is not the proven one".into());
-        }
-    }
+    // Everything else in the view is a function of the proven heat and the clock: the game's
+    // own check runs its view on the proven state and compares (mine_table::games::check_view).
+    let id = summary.get("game").and_then(Json::as_int).unwrap_or(-1);
+    let game = u32::try_from(id)
+        .ok()
+        .and_then(|id| mine_table::games::game(mine_table::GameId(id)))
+        .ok_or("the leaf's game is not in this build")?;
+    let heat = leaf.get("heat").ok_or("the leaf holds no heat")?;
+    (game.check_view)(heat, view, seat)?;
     Ok(())
 }
 
@@ -627,6 +598,7 @@ impl Session {
             lobby,
             commit,
             pinned: self.light.rules_hash(),
+            game: None,
         };
         self.sign(nonce, call, "enter", nonce)
     }

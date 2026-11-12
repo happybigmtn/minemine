@@ -5,10 +5,12 @@
 //! its own table. Nothing in it can name an account or an amount of MINE. The catalogue lists
 //! every game with the hash of its crate's source, so an agent can check that what it read is
 //! what the validators run.
+use mine_core::heat::over_phase;
 use mine_core::{
-    default_payout, Action, GameModule, Hash, Heat, HeatConfig, HeatEvent, HeatStatus, Json,
-    Refusal as GameRefusal, Seat, SeatInit, SeedSource,
+    default_payout, keccak256, paid_places, rank, Action, GameModule, Hash, Heat, HeatConfig,
+    HeatEvent, HeatStatus, Json, Refusal as GameRefusal, Rng, Seat, SeatInit, SeedSource,
 };
+use mine_highlow::HighLow;
 use mine_kernel::GameId;
 use mine_roulette::Roulette;
 
@@ -16,8 +18,16 @@ use mine_roulette::Roulette;
 pub trait Play: Send + Sync {
     /// A copy, for the state a block is executed on.
     fn boxed(&self) -> Box<dyn Play>;
-    /// Seat the players and begin. `names` are shown at the table.
-    fn start(&mut self, names: &[String], now: i64) -> Result<Vec<HeatEvent>, String>;
+    /// Seat the players and begin. `names` are shown at the table; `house[i]` marks the chain's
+    /// own house seats, which the table shows as bots, each with the kernel's hold of its buy-in
+    /// as its receipt. `table` is the heat's id.
+    fn start(
+        &mut self,
+        table: u64,
+        names: &[String],
+        house: &[bool],
+        now: i64,
+    ) -> Result<Vec<HeatEvent>, String>;
     /// Move with the clock.
     fn tick(&mut self, now: i64) -> Vec<HeatEvent>;
     /// One seat's action.
@@ -37,32 +47,97 @@ pub trait Play: Send + Sync {
     fn round(&self) -> u32;
     /// Whether the current phase takes actions.
     fn acting(&self) -> bool;
+    /// Whether the current phase takes actions that stay hidden until it ends. On a public chain
+    /// such a phase takes seals, and the actions come in the opening window (`state.rs`).
+    fn sealed(&self) -> bool;
+    /// When the current phase ends on the table's clock, while one is running.
+    fn phase_end(&self) -> Option<i64>;
+    /// How many phases have ended.
+    fn phase_index(&self) -> usize;
     /// When the current phase began, on the table's clock.
     fn phase_started_at(&self) -> i64;
+    /// What a house seat sends now, by the game's published house strategy, drawing only from
+    /// `seed` (GDD decisions 62 and 64). Nothing it reads is hidden from any seat.
+    fn house(&self, seat: Seat, now: i64, seed: &Hash) -> Vec<Action>;
     /// What one seat, or a spectator, may see.
     fn view(&self, seat: Option<Seat>, now: i64) -> Option<Json>;
-    /// The heat as the state root commits to it: status, phase and the game's whole state.
+    /// The heat as the state root commits to it: status, phase, the seats as the table shows
+    /// them and the game's whole state. A view is a function of this and the clock.
     fn digest(&self) -> Json;
     /// The log of the heat so far, from which anyone replays it.
     fn log(&self) -> Option<String>;
 }
 
-impl<G> Play for Heat<G>
+/// What the table layer needs of a game crate beyond `GameModule`: the state read back from the
+/// JSON the leaf commits to, and the house seats' strategy.
+pub trait Port: GameModule + Copy + Default + Send + Sync + 'static
 where
-    G: GameModule + Clone + Send + Sync + 'static,
+    Self::State: Send + Sync,
+{
+    /// `state_json` read back. None if the JSON is not a state this game writes.
+    fn state_from_json(j: &Json) -> Option<Self::State>;
+    /// The actions a house seat sends `ms_in` into the current act phase. Called again and again
+    /// through the phase with the same `rng` seed, so a strategy that waits for its moment and
+    /// then acts sends each action once. Integer only.
+    fn house(s: &Self::State, seat: Seat, ms_in: i64, rng: &mut Rng) -> Vec<Action>;
+}
+
+impl Port for Roulette {
+    fn state_from_json(j: &Json) -> Option<Self::State> {
+        mine_roulette::state_from_json(j)
+    }
+
+    fn house(s: &Self::State, seat: Seat, ms_in: i64, rng: &mut Rng) -> Vec<Action> {
+        mine_roulette::house::any_ground(s, seat, ms_in, rng)
+    }
+}
+
+impl Port for HighLow {
+    fn state_from_json(j: &Json) -> Option<Self::State> {
+        mine_highlow::state_from_json(j)
+    }
+
+    fn house(s: &Self::State, seat: Seat, _: i64, _: &mut Rng) -> Vec<Action> {
+        mine_highlow::house(s, seat)
+    }
+}
+
+impl<G: Port> Play for Heat<G>
+where
     G::State: Clone + Send + Sync,
 {
     fn boxed(&self) -> Box<dyn Play> {
         Box::new(self.clone())
     }
 
-    fn start(&mut self, names: &[String], now: i64) -> Result<Vec<HeatEvent>, String> {
-        for name in names {
+    fn start(
+        &mut self,
+        table: u64,
+        names: &[String],
+        house: &[bool],
+        now: i64,
+    ) -> Result<Vec<HeatEvent>, String> {
+        for (i, name) in names.iter().enumerate() {
+            let bot = house.get(i).copied().unwrap_or(false);
+            // A house seat's key in the engine is its seat as well as its name: a name is a
+            // key's first six bytes, and the engine refuses one key paying for two seats.
+            let key = if bot {
+                format!("{name}/{i}")
+            } else {
+                name.clone()
+            };
+            let paid = bot.then(|| mine_core::PaidSeat {
+                heat: table.to_string(),
+                key: key.clone(),
+                buy_in: self.config().buy_in.clone(),
+                seat: i,
+                reference: "kernel-hold".into(),
+            });
             self.join(SeatInit {
                 name: name.clone(),
-                bot: false,
-                key: Some(name.clone()),
-                paid: None,
+                bot,
+                key: Some(key),
+                paid,
             })
             .map_err(|r| r.refused)?;
         }
@@ -102,8 +177,35 @@ where
         self.status() == HeatStatus::Play && self.phase().kind == mine_core::PhaseKind::Act
     }
 
+    fn sealed(&self) -> bool {
+        self.acting() && self.phase().sealed
+    }
+
+    fn phase_end(&self) -> Option<i64> {
+        self.next_at()
+    }
+
+    fn phase_index(&self) -> usize {
+        Heat::phase_index(self)
+    }
+
     fn phase_started_at(&self) -> i64 {
         Heat::phase_started_at(self)
+    }
+
+    fn house(&self, seat: Seat, now: i64, seed: &Hash) -> Vec<Action> {
+        let Some(state) = self.state() else {
+            return Vec::new();
+        };
+        if !self.acting() {
+            return Vec::new();
+        }
+        let mut data = b"draupnir/house/v1".to_vec();
+        data.extend_from_slice(seed);
+        data.extend_from_slice(&(Heat::phase_index(self) as u64).to_be_bytes());
+        data.extend_from_slice(&(seat as u32).to_be_bytes());
+        let mut rng = Rng::from_seed(&keccak256(&data));
+        G::house(state, seat, now - Heat::phase_started_at(self), &mut rng)
     }
 
     fn view(&self, seat: Option<Seat>, now: i64) -> Option<Json> {
@@ -111,10 +213,29 @@ where
     }
 
     fn digest(&self) -> Json {
+        let seats = Heat::view(self, None, Heat::phase_started_at(self))
+            .map(|v| v.seats)
+            .unwrap_or_default();
         Json::obj([
             ("status", Json::from(format!("{:?}", self.status()))),
-            ("phaseIndex", Json::from(self.phase_index())),
+            ("phaseIndex", Json::from(Heat::phase_index(self))),
             ("phaseStartedAt", Json::Int(Heat::phase_started_at(self))),
+            ("phaseEnd", self.next_at().map_or(Json::Null, Json::Int)),
+            (
+                "seats",
+                Json::Arr(
+                    seats
+                        .iter()
+                        .map(|s| {
+                            Json::obj([
+                                ("name", Json::from(&s.name)),
+                                ("bot", Json::Bool(s.bot)),
+                                ("live", Json::Bool(s.live)),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
             (
                 "state",
                 self.state()
@@ -127,6 +248,91 @@ where
     fn log(&self) -> Option<String> {
         Heat::log(self).map(|l| mine_core::encode_log(&l))
     }
+}
+
+/// Check what a gateway says one seat (or a spectator) sees against the heat a proven leaf
+/// commits to (`Play::digest`). Every part of a view is a function of the leaf and the clock,
+/// so everything but the clock is checked: the game's own view of the proven state, the phase,
+/// what the seat may do, every seat's name, score and place. The clock is held to the phase.
+pub fn check_view<G: Port>(digest: &Json, view: &Json, seat: Option<Seat>) -> Result<(), String>
+where
+    G::State: Clone + Send + Sync,
+{
+    let game = G::default();
+    let field = |key: &str| view.get(key).ok_or(format!("the view has no {key}"));
+    if field("game")?.as_str() != Some(game.id()) {
+        return Err("the view is of another game".into());
+    }
+    if field("me")?.as_int().map(|s| s as usize) != seat {
+        return Err("the view is for another seat".into());
+    }
+    let state = digest
+        .get("state")
+        .and_then(G::state_from_json)
+        .ok_or("the leaf holds no state of this game")?;
+    if *field("table")? != game.view(&state, seat) {
+        return Err("the view's table is not the proven one".into());
+    }
+    let status = digest.get("status").and_then(Json::as_str).unwrap_or("");
+    let phase = if status == "Over" {
+        let at_end = game.phase(&state);
+        mine_core::PhaseSpec {
+            round: at_end.round,
+            rounds: at_end.rounds,
+            ..over_phase()
+        }
+    } else {
+        game.phase(&state)
+    };
+    if *field("phase")? != phase.to_json() {
+        return Err("the view's phase is not the proven one".into());
+    }
+    let (ms_in, ms_left) = (
+        field("msIn")?.as_int().ok_or("msIn")?,
+        field("msLeft")?.as_int().ok_or("msLeft")?,
+    );
+    if ms_in < 0 || ms_left < 0 || ms_in + ms_left != phase.ms {
+        return Err("the view's clock is not in its phase".into());
+    }
+    let legal = field("legal")?.as_arr().unwrap_or(&[]);
+    if !legal.is_empty() {
+        let open = status == "Play" && phase.kind == mine_core::PhaseKind::Act;
+        let want: Vec<Json> = match seat {
+            Some(seat) if open => game
+                .legal(&state, seat)
+                .iter()
+                .map(|a| a.to_json())
+                .collect(),
+            _ => Vec::new(),
+        };
+        if legal != want.as_slice() {
+            return Err("the view's legal actions are not the proven ones".into());
+        }
+    }
+    let scores = game.scores(&state);
+    let ranks = rank(&scores).ranks;
+    let named = digest.get("seats").and_then(Json::as_arr).unwrap_or(&[]);
+    let shown = field("seats")?.as_arr().unwrap_or(&[]);
+    if shown.len() != scores.len() || named.len() != scores.len() {
+        return Err("the view seats another number".into());
+    }
+    for (i, s) in shown.iter().enumerate() {
+        let want = Json::obj([
+            ("seat", Json::from(i)),
+            ("name", named[i].get("name").cloned().unwrap_or(Json::Null)),
+            ("bot", named[i].get("bot").cloned().unwrap_or(Json::Null)),
+            ("score", Json::Int(scores[i])),
+            ("rank", Json::from(ranks[i])),
+            ("live", named[i].get("live").cloned().unwrap_or(Json::Null)),
+        ]);
+        if *s != want {
+            return Err(format!("seat {i} is not shown as proven"));
+        }
+    }
+    if field("paid")?.as_int() != Some(paid_places(&default_payout(scores.len())) as i64) {
+        return Err("the view pays another number of places".into());
+    }
+    Ok(())
 }
 
 /// How long each part of a round lasts at a table (GDD section 5).
@@ -164,8 +370,16 @@ pub struct Game {
     pub rules: &'static str,
     /// The options it is played with at a table of this timing.
     pub options: fn(Timing) -> Json,
+    /// The fewest house seats a table of it keeps where the chain seats house seats (GDD section 7,
+    /// decision 62).
+    pub house_min: usize,
+    /// Checks a seat's view against the heat a proven leaf commits to: [`check_view`] for this game.
+    pub check_view: CheckView,
     make: Make,
 }
+
+/// A game's [`check_view`].
+pub type CheckView = fn(&Json, &Json, Option<Seat>) -> Result<(), String>;
 
 impl Game {
     /// A heat of this game for a table. The config's split of the pool is the default for the
@@ -200,6 +414,18 @@ fn fixed(init: Hash) -> SeedSource {
     }
 }
 
+fn make<G: Port>(table: u64, config: HeatConfig, init: Hash) -> Result<Box<dyn Play>, String>
+where
+    G::State: Clone + Send + Sync,
+{
+    Ok(Box::new(Heat::new(
+        G::default(),
+        table.to_string(),
+        config,
+        fixed(init),
+    )?))
+}
+
 fn roulette_options(t: Timing) -> Json {
     Json::obj([
         ("betMs", Json::Int(t.act_ms)),
@@ -208,19 +434,24 @@ fn roulette_options(t: Timing) -> Json {
     ])
 }
 
-fn make_roulette(table: u64, config: HeatConfig, init: Hash) -> Result<Box<dyn Play>, String> {
-    Ok(Box::new(Heat::new(
-        Roulette,
-        table.to_string(),
-        config,
-        fixed(init),
-    )?))
+fn highlow_options(t: Timing) -> Json {
+    Json::obj([
+        ("pickMs", Json::Int(t.act_ms.clamp(500, 60_000))),
+        (
+            "showMs",
+            Json::Int((t.show_ms + t.pay_ms).clamp(500, 60_000)),
+        ),
+    ])
 }
 
 /// Roulette's number in the catalogue.
 pub const ROULETTE: GameId = GameId(1);
+/// High or Low's number in the catalogue.
+pub const HIGHLOW: GameId = GameId(2);
 
-const ROULETTE_RULES: &str = "Roulette. Six spins that count x1, x1, x2, x2, x3, x3. Each spin every seat is dealt 1,000 chips and has nine seconds to place them, in units of 200 and at most 600 on a spot. A winning spot pays what its largest bet would have returned alone, shared among the bets on it in proportion to their chips. A bet that joins a taken spot in the last three seconds loses a quarter of itself. Unspent chips are gone at the close. The score is the chips won, times the spin's multiplier. The best three scores share the pool.";
+const ROULETTE_RULES: &str = "Roulette. Six spins that count x1, x1, x2, x2, x3, x3. Each spin every seat is dealt five chips of 100 points and has nine seconds to place them, one chip a tap, at most three on a spot, on nine spots: day, night, even, odd, 1-18 and 19-36 pay double, the three dozens pay triple. Betting ends early once every seat has placed all five. A winning spot pays what its largest bet would have returned alone, shared among the bets on it in proportion to their chips, rounded down. On 0 and 00 nobody scores. A seat that places nothing gets one chip placed for it on its last spot. The score is the points won, times the spin's multiplier. The best three scores share the pool.";
+
+const HIGHLOW_RULES: &str = "High or Low. Five rounds; the last counts double. One card is face up, ace low to king. Every seat secretly calls the next card high or low; the next card is never the same rank. The seats that called it split a pot of 120 points, rounded down, so right and alone takes it all. Once a heat a seat may double its call after making it. A seat that calls nothing scores nothing that round. Calls are sealed until the card turns. The best scores share the pool.";
 
 static CATALOGUE: &[Game] = &[
     Game {
@@ -233,7 +464,23 @@ static CATALOGUE: &[Game] = &[
         source_hash: env!("MINE_ROULETTE_SOURCE_HASH"),
         rules: ROULETTE_RULES,
         options: roulette_options,
-        make: make_roulette,
+        house_min: 4,
+        check_view: check_view::<Roulette>,
+        make: make::<Roulette>,
+    },
+    Game {
+        id: HIGHLOW,
+        name: "highlow",
+        pitch: mine_highlow::PITCH,
+        seats: (2, 8),
+        openings: 5,
+        worst_round: 0,
+        source_hash: env!("MINE_HIGHLOW_SOURCE_HASH"),
+        rules: HIGHLOW_RULES,
+        options: highlow_options,
+        house_min: 0,
+        check_view: check_view::<HighLow>,
+        make: make::<HighLow>,
     },
     #[cfg(feature = "testgames")]
     Game {
@@ -246,7 +493,9 @@ static CATALOGUE: &[Game] = &[
         source_hash: "test",
         rules: "For tests only.",
         options: testgame::options,
-        make: testgame::make,
+        house_min: 0,
+        check_view: check_view::<testgame::Breaks>,
+        make: make::<testgame::Breaks>,
     },
 ];
 
@@ -298,17 +547,14 @@ pub mod testgame {
         ])
     }
 
-    pub(super) fn make(
-        table: u64,
-        config: HeatConfig,
-        init: Hash,
-    ) -> Result<Box<dyn Play>, String> {
-        Ok(Box::new(Heat::new(
-            Breaks,
-            table.to_string(),
-            config,
-            fixed(init),
-        )?))
+    impl Port for Breaks {
+        fn state_from_json(_: &Json) -> Option<BreaksState> {
+            None
+        }
+
+        fn house(_: &BreaksState, _: Seat, _: i64, _: &mut Rng) -> Vec<Action> {
+            Vec::new()
+        }
     }
 
     impl GameModule for Breaks {

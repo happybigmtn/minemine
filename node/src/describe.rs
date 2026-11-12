@@ -245,6 +245,7 @@ pub fn schema() -> Json {
             Json::Arr(vec![
                 call(0, "kernel", "general or play", "body: see kernelBodies"),
                 call(1, "enter", "play", "tier:u8 room:u64 commitRounds:32 commitCards:32 pinnedRulesHash:32"),
+                call(11, "enterGame", "play", "tier:u8 room:u64 commitRounds:32 commitCards:32 pinnedRulesHash:32 game:u32"),
                 call(2, "act", "play", "table:u64 seq:u64 action:text (canonical JSON)"),
                 call(3, "open", "play", "table:u64 round:u32 link:32"),
                 call(4, "delay", "chain", "table:u64 round:u32 value:32 proof:bytes"),

@@ -176,6 +176,7 @@ fn a_transaction_the_rules_refuse_gets_a_receipt_with_the_refusals_code() {
         lobby: Lobby { tier: 0, room: 0 },
         commit: commit_of(&secret_of(&a, 0)),
         pinned: [9; 32],
+        game: None,
     };
     let bare = Call::Kernel(TxBody::Enter {
         lobby: Lobby { tier: 0, room: 0 },

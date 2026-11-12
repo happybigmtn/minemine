@@ -182,6 +182,7 @@ impl Sim {
             lobby: Lobby { tier, room: 0 },
             commit: commit_of(&secret_of(key, heat)),
             pinned: self.chain.config.rules_hash,
+            game: None,
         }
     }
 

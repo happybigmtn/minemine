@@ -5,6 +5,7 @@
 
 pub mod board;
 pub mod game;
+pub mod house;
 pub mod rules;
 
 pub use game::{land_ms, opening_cues, state_from_json, Roulette, RouletteState, Stage, PITCH};

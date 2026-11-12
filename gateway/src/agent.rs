@@ -530,6 +530,7 @@ impl Agent {
             lobby: Lobby { tier, room: 0 },
             commit,
             pinned: self.rules_hash,
+            game: None,
         };
         report.tx_bytes += self.submit(enter) as u64;
         report.txs += 1;

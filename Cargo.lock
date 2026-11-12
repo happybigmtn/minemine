@@ -1855,6 +1855,7 @@ version = "0.1.0"
 dependencies = [
  "mine-bots",
  "mine-core",
+ "mine-highlow",
  "mine-roulette",
 ]
 
@@ -1882,6 +1883,13 @@ dependencies = [
  "mine-roulette",
  "mine-table",
  "rand 0.10.3",
+]
+
+[[package]]
+name = "mine-highlow"
+version = "0.1.0"
+dependencies = [
+ "mine-core",
 ]
 
 [[package]]
@@ -1937,6 +1945,7 @@ name = "mine-table"
 version = "0.1.0"
 dependencies = [
  "mine-core",
+ "mine-highlow",
  "mine-kernel",
  "mine-roulette",
  "mine-table",

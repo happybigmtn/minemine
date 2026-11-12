@@ -417,9 +417,8 @@ impl Strategy {
         ranked.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.2.total_cmp(&b.2)));
         let ranked: Vec<String> = ranked.into_iter().map(|(id, _, _)| id.clone()).collect();
 
-        let covering = p.seek == Seek::Cover
-            && rank <= view.paid
-            && view.seats.iter().any(|s| s.score > 0);
+        let covering =
+            p.seek == Seek::Cover && rank <= view.paid && view.seats.iter().any(|s| s.score > 0);
         if p.seek == Seek::Leader || covering {
             let mut rivals: Vec<_> = view
                 .seats

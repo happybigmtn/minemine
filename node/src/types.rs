@@ -15,7 +15,7 @@ use commonware_cryptography::{
     Verifier as _,
 };
 use mine_core::Hash;
-use mine_kernel::{Lobby, TxBody};
+use mine_kernel::{GameId, Lobby, TxBody};
 use mine_registry::{Motion, OperatorInfo};
 use mine_table::{Commit, PlayCall, SeedId};
 
@@ -72,6 +72,8 @@ pub enum Call {
         commit: Commit,
         /// The hash of the rules the seat agreed to.
         pinned: Hash,
+        /// The game asked for: a lobby is a (tier, game) pair. None waits for the tier's rotation.
+        game: Option<GameId>,
     },
     /// An action or an opening at a table.
     Play(PlayCall),
@@ -161,12 +163,16 @@ impl Call {
                 lobby,
                 commit,
                 pinned,
+                game,
             } => {
-                w.u8(1);
+                w.u8(if game.is_some() { 11 } else { 1 });
                 kcodec::lobby(w, lobby);
                 w.fixed(&commit.rounds);
                 w.fixed(&commit.cards);
                 w.fixed(pinned);
+                if let Some(game) = game {
+                    w.u32(game.0);
+                }
             }
             Call::Play(PlayCall::Act { table, seq, action }) => {
                 w.u8(2);
@@ -238,13 +244,18 @@ impl Call {
     fn read(r: &mut Reader<'_>) -> Option<Call> {
         Some(match r.u8()? {
             0 => Call::Kernel(kcodec::read_tx_body(r)?),
-            1 => Call::Enter {
+            tag @ (1 | 11) => Call::Enter {
                 lobby: kcodec::read_lobby(r)?,
                 commit: Commit {
                     rounds: r.arr()?,
                     cards: r.arr()?,
                 },
                 pinned: r.arr()?,
+                game: if tag == 11 {
+                    Some(GameId(r.u32()?))
+                } else {
+                    None
+                },
             },
             2 => Call::Play(PlayCall::Act {
                 table: r.u64()?,

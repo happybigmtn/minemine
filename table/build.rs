@@ -37,4 +37,8 @@ fn main() {
         "cargo:rustc-env=MINE_ROULETTE_SOURCE_HASH={}",
         hash_dir(&chain.join("roulette/src"))
     );
+    println!(
+        "cargo:rustc-env=MINE_HIGHLOW_SOURCE_HASH={}",
+        hash_dir(&chain.join("highlow/src"))
+    );
 }
