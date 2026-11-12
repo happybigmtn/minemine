@@ -34,7 +34,8 @@ Applied in a scratch copy of `client/` (not in this worktree), and there:
   the seam was written (commit 3b83cc1), exactly as the unedited patch does. Neither the edited nor
   the unedited seam patch applies to `app/` as re-imported at 8a4e48d: that drift is the seam's,
   older than this lane, and is not this patch's to fix.
-- Against the chain of commit 0c0d45f, on a fleet build host with the patch applied: `npm run build:wasm`
+- Against the chain of commit 0c0d45f, and again against the branch's last chain (the table layer's
+  changes, which change the leaf and the view check), on a fleet build host with the patch applied: `npm run build:wasm`
   (wasm-bindgen 0.2.130) built; `npm run typecheck` passed; `npm test` regenerated the transcript
   with `mine-web-dev` and passed 20 of 20 (`vitest run --testTimeout=60000 --hookTimeout=60000`:
   at the default 10 s the replay's setup timed out once on that shared host, load 7). Without the

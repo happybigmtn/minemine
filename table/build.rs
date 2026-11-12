@@ -10,6 +10,8 @@ fn hash_dir(dir: &Path) -> String {
         .filter(|p| p.extension().is_some_and(|x| x == "rs"))
         .collect();
     files.sort();
+    // A file added to or taken from the directory changes the hash too.
+    println!("cargo:rerun-if-changed={}", dir.display());
     let mut hasher = Keccak256::new();
     for file in files {
         println!("cargo:rerun-if-changed={}", file.display());
@@ -27,6 +29,7 @@ fn hash_dir(dir: &Path) -> String {
 }
 
 fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
     let here = env::var("CARGO_MANIFEST_DIR").expect("cargo sets the manifest directory");
     let chain = Path::new(&here).parent().expect("the crate sits in chain/");
     println!(
