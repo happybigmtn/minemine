@@ -246,6 +246,10 @@ fn answers(accounts: usize, piece_squarings: u64) {
     }
     let dt = clock.end_of(hour * clock.minutes + clock.minutes - 1) + 5_000 - sim.time_ms;
     sim.block(dt, Vec::new());
+    // A block fixes two minutes' lists at most; three are waiting, and then the hour closes.
+    while sim.chain.mining.due(&chain_id).is_none() {
+        sim.block(200, Vec::new());
+    }
     let due = sim.chain.mining.due(&chain_id).unwrap();
     let made = beacon::compute(&due.seed, BEACON, 1 << 16);
     let call = Call::Beacon {

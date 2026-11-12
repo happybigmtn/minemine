@@ -241,11 +241,13 @@ impl Local {
             .chain(params.keys.fleet.iter().copied())
             .collect();
         miners.sort();
+        // Every minute of each of the bootstrap's hours.
+        let every = u64::MAX >> (64 - params.minutes.clamp(1, 64));
         let shares: Vec<MinerShare> = miners
             .iter()
             .map(|a| MinerShare {
                 account: *a,
-                minutes: (1 << 60) - 1,
+                minutes: every,
             })
             .collect();
         let mut bootstrap: Vec<Item> = (0..3)
@@ -262,7 +264,7 @@ impl Local {
             // with it.
             // A minute's pool is divided equally and its remainder is not minted, so a hundredth
             // is left aside.
-            let minted = 3 * 60 * params.minute_pool(0) / 100 * 99;
+            let minted = 3 * params.minutes as u128 * params.minute_pool(0) / 100 * 99;
             let kept = minted * (10_000 - params.treasury_shares.total() as u128) / 10_000;
             let each = (kept / funded as u128 / MINE * MINE).min(2_500 * MINE);
             bootstrap.extend((0..funded).map(|i| {

@@ -178,7 +178,9 @@ pub struct NodeRules {
     pub proving_ms: u64,
     /// The mining lane: claims in one block. A block with more is invalid.
     pub claims_per_block: u32,
-    /// Claims taken for one minute.
+    /// Claims taken for one minute: 10,000, the most that was measured. The block that fixes a
+    /// minute's list costs the kernel about 19 microseconds an account, so at this many it
+    /// takes about as long as a block's interval (`docs/build/MINING-CHAIN.md`, 6).
     pub claims_per_minute: u32,
     /// Of those, claims from accounts that have not yet passed a check.
     pub newcomer_claims_per_minute: u32,
@@ -202,8 +204,8 @@ impl NodeRules {
             claim_grace_ms: 5_000,
             proving_ms: 30 * 60_000,
             claims_per_block: 2_000,
-            claims_per_minute: 20_000,
-            newcomer_claims_per_minute: 1_000,
+            claims_per_minute: 10_000,
+            newcomer_claims_per_minute: 500,
             answers_per_block: 16,
         }
     }
