@@ -67,6 +67,8 @@ pub(crate) fn enter(s: &mut State, signer: AccountId, lobby: Lobby) -> Result<()
             payee: Payee::Bots,
             amount: buy_in,
             bound: 0,
+            mined: 0,
+            fresh: 0,
         }
     } else if let Some(session) = s.sessions.get(&signer).copied() {
         // A delegated key spends at most its budget, and only on buy-ins (invariant 9). A mandate
@@ -91,42 +93,83 @@ pub(crate) fn enter(s: &mut State, signer: AccountId, lobby: Lobby) -> Result<()
             payee,
             amount: buy_in,
             bound: 0,
+            mined: 0,
+            fresh: 0,
         }
     } else {
         if s.is_service_key(&signer) {
             return Err(Refusal::NotAllowed);
         }
         let account = s.accounts.get(&signer).ok_or(Refusal::NoAccount)?;
-        // Bound MINE can only become a buy-in at the lowest tier's public tables (invariant 4).
+        // A grant's bound MINE can only become a buy-in at the lowest tier's public tables
+        // (invariant 4).
         let bound = if kind == TableKind::Lowest {
             account.bound.min(buy_in)
         } else {
             0
         };
-        if account.mine < buy_in - bound {
+        // Mined MINE can only become a buy-in at a public table, never in a private room: a room
+        // of two seats would pass it to a second account for the rake (GDD 9.1, "Mined MINE
+        // arrives bound"; invariant 4). Checked MINE goes first, since a table frees it.
+        let public = lobby.room == 0;
+        let mined = if public {
+            account.mined.min(buy_in - bound)
+        } else {
+            0
+        };
+        // An account may have in play, unchecked, no more MINE than it has had checked
+        // (GDD 9.1, proposed).
+        let fresh = if public {
+            account
+                .fresh
+                .min(buy_in - bound - mined)
+                .min(account.checked.saturating_sub(account.in_play))
+        } else {
+            0
+        };
+        let ordinary = buy_in - bound - mined - fresh;
+        if account.mine < ordinary {
             return Err(Refusal::Insufficient);
         }
         count_enter(s, signer)?;
         let account = s.account(signer);
         account.bound -= bound;
-        account.mine -= buy_in - bound;
+        account.mined -= mined;
+        account.fresh -= fresh;
+        account.in_play = add(account.in_play, fresh);
+        account.mine -= ordinary;
         Hold {
             payee: Payee::Account(signer),
             amount: buy_in,
             bound,
+            mined,
+            fresh,
         }
     };
     s.holds.insert((lobby, signer), hold);
     Ok(())
 }
 
-/// Returns a held buy-in to where it came from, in full, bound MINE as bound MINE.
-fn give_back(s: &mut State, payee: Payee, amount: Amount, bound: Amount) {
+/// The parts of a buy-in that were not ordinary MINE: a grant's bound MINE, checked mined MINE
+/// and unchecked mined MINE.
+type Parts = (Amount, Amount, Amount);
+
+/// Returns a held buy-in to where it came from, in full, each part as what it was.
+fn give_back(s: &mut State, payee: Payee, amount: Amount, (bound, mined, fresh): Parts) {
     match payee {
         Payee::Account(id) => {
             let account = s.account(id);
-            account.mine = add(account.mine, amount - bound);
+            account.mine = add(account.mine, amount - bound - mined - fresh);
             account.bound = add(account.bound, bound);
+            account.in_play -= account.in_play.min(fresh);
+            if account.open_shares > 0 {
+                account.fresh = add(account.fresh, fresh);
+                s.credit_mined(id, mined);
+            } else {
+                // Every hour of the account is final: what was unchecked is checked now.
+                s.credit_mined(id, add(mined, fresh));
+            }
+            s.collect_debt(id);
         }
         Payee::Bots => {
             s.rule_add(RuleAccount::Bots, amount);
@@ -150,7 +193,12 @@ pub(crate) fn release_all(s: &mut State) {
     let held: Vec<(Lobby, AccountId)> = s.holds.keys().copied().collect();
     for key in held {
         if let Some(hold) = s.holds.remove(&key) {
-            give_back(s, hold.payee, hold.amount, hold.bound);
+            give_back(
+                s,
+                hold.payee,
+                hold.amount,
+                (hold.bound, hold.mined, hold.fresh),
+            );
         }
     }
 }
@@ -167,14 +215,24 @@ pub(crate) fn leave(s: &mut State, signer: AccountId, lobby: Lobby) -> Result<()
         count_leave(s, payer)?;
     }
     s.holds.remove(&(lobby, signer));
-    give_back(s, hold.payee, hold.amount, hold.bound);
+    give_back(
+        s,
+        hold.payee,
+        hold.amount,
+        (hold.bound, hold.mined, hold.fresh),
+    );
     Ok(())
 }
 
 /// The table layer releases a held buy-in.
 pub(crate) fn release(s: &mut State, lobby: Lobby, key: AccountId) -> Result<(), Refusal> {
     let hold = s.holds.remove(&(lobby, key)).ok_or(Refusal::NotHeld)?;
-    give_back(s, hold.payee, hold.amount, hold.bound);
+    give_back(
+        s,
+        hold.payee,
+        hold.amount,
+        (hold.bound, hold.mined, hold.fresh),
+    );
     Ok(())
 }
 
@@ -210,6 +268,8 @@ pub(crate) fn open(
                 key: *key,
                 payee: hold.payee,
                 bound: hold.bound,
+                mined: hold.mined,
+                fresh: hold.fresh,
             });
         }
     }
@@ -233,7 +293,12 @@ pub(crate) fn open(
 pub(crate) fn return_table(s: &mut State, id: TableId, why: Returned, effects: &mut Vec<Effect>) {
     if let Some(table) = s.tables.remove(&id) {
         for seat in &table.seats {
-            give_back(s, seat.payee, table.buy_in, seat.bound);
+            give_back(
+                s,
+                seat.payee,
+                table.buy_in,
+                (seat.bound, seat.mined, seat.fresh),
+            );
         }
         effects.push(Effect::TableReturned {
             table: id,
@@ -252,12 +317,44 @@ fn earner(s: &State, payee: Payee) -> Option<AccountId> {
     }
 }
 
-/// Pays one seat its part of the pool.
-fn pay(s: &mut State, payee: Payee, amount: Amount, effects: &mut Vec<Effect>) {
+/// Pays one seat its part of the pool. `fresh` of its buy-in of `buy_in` was unchecked MINE.
+fn pay(
+    s: &mut State,
+    payee: Payee,
+    amount: Amount,
+    (fresh, buy_in): (Amount, Amount),
+    effects: &mut Vec<Effect>,
+) {
     match payee {
         Payee::Account(id) => {
-            s.credit(id, amount);
-            instruct::mine_arrived(s, id, amount, false, effects);
+            // What a table pays is ordinary MINE: a public table frees mined MINE (GDD 9.1).
+            // Except what was won with unchecked MINE, which cannot be sent or traded before the
+            // check (decision 68): the part of the payment that the unchecked part of the buy-in
+            // won, rounded up, pays the account's debt first and is then kept with this hour's
+            // shares until the hour is final. With every hour of the account final and no debt,
+            // nothing is kept.
+            let account = s.account(id);
+            let mut kept = 0;
+            if fresh > 0 && (account.open_shares > 0 || account.debt > 0) {
+                kept = amount - crate::num::mul_div(amount, buy_in - fresh, buy_in.max(1));
+                let paid = kept.min(account.debt);
+                account.debt -= paid;
+                s.supply.owed = crate::num::sub(s.supply.owed, paid);
+                let held = kept - paid;
+                if held > 0 {
+                    let epoch = s.epoch;
+                    if s.accounts.get(&id).is_some_and(|a| a.open_shares > 0) {
+                        let mut share = s.shares.get(&(epoch, id)).copied().unwrap_or_default();
+                        share.held = add(share.held, held);
+                        s.shares.insert((epoch, id), share);
+                    } else {
+                        kept = paid;
+                    }
+                }
+            }
+            let free = amount - kept;
+            s.credit(id, free);
+            instruct::mine_arrived(s, id, free, false, effects);
         }
         Payee::Bots => {
             s.rule_add(RuleAccount::Bots, amount);
@@ -339,7 +436,7 @@ pub(crate) fn settle(
         }
     }
     for (seat, amount) in table.seats.iter().zip(split) {
-        pay(s, seat.payee, *amount, effects);
+        pay(s, seat.payee, *amount, (seat.fresh, table.buy_in), effects);
     }
     s.burn(add(burned, dust));
     s.rule_add(RuleAccount::Places, places);

@@ -44,7 +44,8 @@ pub mod types;
 pub use apply::{apply, apply_in_place};
 pub use effect::{Effect, Refusal, Returned};
 pub use input::{
-    Beacon, BlockInputs, ChainInput, Change, Item, MinerShare, MiningClose, TableInput, Tx, TxBody,
+    Beacon, BlockInputs, ChainInput, Change, HourCheck, Item, MinerShare, MiningClose,
+    MinuteShares, TableInput, Tx, TxBody,
 };
 pub use num::Amount;
 pub use params::{Params, ProjectKeys, TreasuryShares, EMBER, MINE};

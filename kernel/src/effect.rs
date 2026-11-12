@@ -88,6 +88,11 @@ pub enum Refusal {
     EvidenceShort,
     /// The beacon is for an epoch already used or not yet begun.
     BadBeacon,
+    /// The minute is not closed, has landed already, belongs to an hour that is final, or its
+    /// accounts are out of order.
+    BadMinute,
+    /// The hour is already final or cannot yet be, or the accounts that passed are out of order.
+    BadCheck,
     /// A change announced with too little notice, out of range, or with too many already waiting.
     BadNotice,
 }
@@ -129,6 +134,33 @@ pub enum Effect {
         builders: Amount,
         /// Shares counted.
         shares: u64,
+    },
+    /// A minute's shares landed.
+    MinuteLanded {
+        /// The epoch.
+        epoch: u64,
+        /// The minute.
+        minute: u8,
+        /// One account's share.
+        each: Amount,
+        /// The accounts that shared the minute.
+        shares: u32,
+        /// What landed in accounts as provisional MINE.
+        landed: Amount,
+        /// What waits for the hour's check without having landed, with what was kept back
+        /// against debts.
+        waiting: Amount,
+    },
+    /// An hour's check voided shares.
+    Voided {
+        /// The epoch the shares were of.
+        epoch: u64,
+        /// Accounts whose shares of that epoch were void.
+        accounts: u64,
+        /// Provisional MINE taken back and destroyed.
+        taken: Amount,
+        /// Provisional MINE that could not be taken back, and is now owed.
+        owed: Amount,
     },
     /// The fleet stopped for good.
     FleetStopped,

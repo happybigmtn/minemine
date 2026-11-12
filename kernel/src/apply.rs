@@ -106,6 +106,22 @@ pub(crate) fn step(s: &mut State, inputs: &BlockInputs) -> Vec<Effect> {
                     mining::close(s, close, &mut fx)
                 }
             }
+            Item::Minute(minute) => {
+                if lanes.mining >= s.params.mining_lane {
+                    Err(Refusal::LaneFull)
+                } else {
+                    lanes.mining += 1;
+                    mining::minute(s, minute, &mut fx)
+                }
+            }
+            Item::Check(check) => {
+                if lanes.mining >= s.params.mining_lane {
+                    Err(Refusal::LaneFull)
+                } else {
+                    lanes.mining += 1;
+                    mining::check(s, check, &mut fx)
+                }
+            }
             Item::Chain(input) => chain(s, input),
         };
         if let Err(why) = done {

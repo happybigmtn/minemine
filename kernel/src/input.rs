@@ -180,6 +180,30 @@ pub struct MiningClose {
     pub shares: Vec<MinerShare>,
 }
 
+/// A minute closed: the accounts that did its piece of work, as the mining layer has them. Each is
+/// credited one equal share of the minute's pool, provisional until the hour's check
+/// (GDD 9.1, "Crediting"; decisions 68 and 71).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MinuteShares {
+    /// The epoch the minute belongs to: not yet final, and not in the future.
+    pub epoch: u64,
+    /// The minute of the epoch, from zero. It has closed, and has not landed before.
+    pub minute: u8,
+    /// The accounts, in strictly rising order: one share an account a minute.
+    pub accounts: Vec<AccountId>,
+}
+
+/// The hour's check, as the mining layer found it: the hour is made final. Every account credited
+/// in the hour and not named here is void, whether its check failed or never arrived
+/// (GDD 9.1, "The claim and the check"; 10.7, invariant 3).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HourCheck {
+    /// The epoch checked: the close of the second hour after it has come.
+    pub epoch: u64,
+    /// The accounts whose check passed, in strictly rising order.
+    pub passed: Vec<AccountId>,
+}
+
 /// What the chain's own rules ask of the kernel. The node raises these; no account can.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ChainInput {
@@ -247,8 +271,13 @@ pub enum Item {
     Tx(Tx),
     /// A decision of the table layer.
     Table(TableInput),
-    /// The closing of a mining epoch.
+    /// A whole mining epoch in one item: every minute's accounts, with every check passed. It is
+    /// `Minute` for each minute followed by `Check`, for an hour none of whose minutes has landed.
     Mining(MiningClose),
+    /// A minute closed: its shares land.
+    Minute(MinuteShares),
+    /// The hour's check: the hour is made final.
+    Check(HourCheck),
     /// A decision of the chain's own rules.
     Chain(ChainInput),
 }

@@ -8,7 +8,8 @@
 
 use crate::effect::Effect;
 use crate::input::{
-    Beacon, BlockInputs, ChainInput, Change, Item, MinerShare, MiningClose, TableInput, Tx, TxBody,
+    Beacon, BlockInputs, ChainInput, Change, HourCheck, Item, MinerShare, MiningClose,
+    MinuteShares, TableInput, Tx, TxBody,
 };
 use crate::invariants::{check_block, Breach};
 use crate::num::{part, Amount};
@@ -419,6 +420,44 @@ fn mining(g: &mut Script, s: &State) -> MiningClose {
     MiningClose { epoch, shares }
 }
 
+/// Some of the accounts that can mine, in rising order, or now and then out of it.
+fn miners(g: &mut Script) -> Vec<AccountId> {
+    let mut miners: Vec<AccountId> = (1..=USERS)
+        .chain([100, 110, 120, 121])
+        .filter(|_| g.below(3) != 0)
+        .map(id)
+        .collect();
+    if g.below(30) == 0 {
+        miners.reverse();
+    }
+    miners
+}
+
+fn minute(g: &mut Script, s: &State) -> MinuteShares {
+    MinuteShares {
+        epoch: match g.below(8) {
+            0 => s.epoch + 1,
+            1 | 2 => s.epoch.saturating_sub(1),
+            3 => s.mining.next_epoch,
+            _ => s.epoch,
+        },
+        minute: g.below(61) as u8,
+        accounts: miners(g),
+    }
+}
+
+fn check(g: &mut Script, s: &State) -> HourCheck {
+    HourCheck {
+        epoch: match g.below(8) {
+            0 => s.epoch,
+            1 => s.mining.next_epoch + 1,
+            2 => s.epoch.saturating_sub(s.params.credit_after_epochs),
+            _ => s.mining.next_epoch,
+        },
+        passed: miners(g),
+    }
+}
+
 fn chain(g: &mut Script, s: &State) -> ChainInput {
     match g.below(7) {
         0 => ChainInput::AnnounceBigBang {
@@ -498,7 +537,9 @@ pub fn block(g: &mut Script, s: &State) -> BlockInputs {
         items.push(match g.below(16) {
             0..=8 => Item::Tx(tx(g, s)),
             9..=11 => Item::Table(table_input(g, s)),
-            12..=14 => Item::Mining(mining(g, s)),
+            12 => Item::Mining(mining(g, s)),
+            13 => Item::Minute(minute(g, s)),
+            14 => Item::Check(check(g, s)),
             _ => Item::Chain(chain(g, s)),
         });
     }
@@ -543,6 +584,12 @@ pub struct Reached {
     pub instructed: u64,
     /// Last batches run.
     pub last_batches: u64,
+    /// Minutes whose shares landed.
+    pub minutes_landed: u64,
+    /// Hours in which a check voided shares.
+    pub voided: u64,
+    /// Times the ladder moved.
+    pub ladder_moves: u64,
 }
 
 /// A script failed an invariant.
@@ -594,6 +641,9 @@ pub fn play(
                     reached.instructed += 1
                 }
                 Effect::LastBatch { .. } => reached.last_batches += 1,
+                Effect::MinuteLanded { .. } => reached.minutes_landed += 1,
+                Effect::Voided { .. } => reached.voided += 1,
+                Effect::LadderMoved { .. } => reached.ladder_moves += 1,
                 _ => {}
             }
         }

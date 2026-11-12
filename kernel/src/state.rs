@@ -76,6 +76,25 @@ pub struct Account {
     pub mine: Amount,
     /// Bound MINE: a grant that can only become a buy-in at the lowest tier (GDD 9.3).
     pub bound: Amount,
+    /// Mined MINE whose hour's check has passed and that has not been through a public table: it
+    /// can be a buy-in at a public table or be staked, and cannot be sent or traded (GDD 9.1,
+    /// "Mined MINE arrives bound"; decision 67; 10.7, invariant 4).
+    pub mined: Amount,
+    /// Mined MINE that is provisional: it landed when its minute closed and its hour's check has
+    /// not yet been passed. It is bound as `mined` is (decision 68; invariant 3).
+    pub fresh: Amount,
+    /// Unchecked MINE this account has put into buy-ins and not yet had checked. Never more than
+    /// `checked` (GDD 9.1, "an account may have in play, unchecked, no more MINE than it has had
+    /// checked"; proposed).
+    pub in_play: Amount,
+    /// All MINE of this account's shares whose hour's check has passed. Above zero, the account
+    /// has passed a check, and its shares land as their minutes close (decision 71).
+    pub checked: Amount,
+    /// What a failed check could not take back. It is taken from the account's bound MINE as it
+    /// returns and from its later shares (decision 68).
+    pub debt: Amount,
+    /// How many hours not yet final hold a provisional share of this account.
+    pub open_shares: u32,
     /// Embers.
     pub embers: Amount,
     /// Rake credits. Not money: they cannot move, and they fade (GDD 9.7).
@@ -112,6 +131,9 @@ pub struct Stake {
     pub months: u8,
     /// The day the lock ends. Zero until the crossing sets it.
     pub lock_end_day: u64,
+    /// The part of `staked` and `leaving` that was mined MINE not yet through a public table. It
+    /// goes back as that: a stake earns but does not free (GDD 9.1; proposed).
+    pub bound: Amount,
 }
 
 /// A buy-in held in a lobby.
@@ -123,6 +145,10 @@ pub struct Hold {
     pub amount: Amount,
     /// The part of it that was bound MINE, and returns as bound MINE if it is released.
     pub bound: Amount,
+    /// The part that was checked mined MINE, which a public table frees.
+    pub mined: Amount,
+    /// The part that was unchecked mined MINE. What is won with it is kept until the check.
+    pub fresh: Amount,
 }
 
 /// One seat of a seated table.
@@ -134,6 +160,10 @@ pub struct Seat {
     pub payee: Payee,
     /// The part of the buy-in that was bound MINE.
     pub bound: Amount,
+    /// The part that was checked mined MINE.
+    pub mined: Amount,
+    /// The part that was unchecked mined MINE.
+    pub fresh: Amount,
 }
 
 /// A seated table: its held pool, until the heat pays or the buy-ins go back.
@@ -242,10 +272,15 @@ pub struct Bank {
 pub struct Supply {
     /// MINE created in the Ember's pool at the first block.
     pub genesis: Amount,
-    /// MINE mined by work so far.
+    /// MINE mined by work so far: shares whose hour's check has passed.
     pub mined: Amount,
     /// MINE credited to the treasury so far. Always equal to `mined`.
     pub treasury_credit: Amount,
+    /// Provisional MINE: shares that have landed and whose hour is not yet final (decision 68).
+    pub unchecked: Amount,
+    /// MINE of voided shares that could not be taken back and is owed by the accounts that
+    /// claimed it. It came out of its minute's fixed pool, so it adds nothing to the schedule.
+    pub owed: Amount,
     /// MINE burned so far.
     pub burned: Amount,
     /// Embers that existed at the first block.
@@ -254,11 +289,31 @@ pub struct Supply {
     pub embers_destroyed: Amount,
 }
 
-/// Where mining stands.
+/// One account's shares in an hour that is not yet final (GDD 9.1, "Crediting").
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct Share {
+    /// The minutes of the hour it was credited for.
+    pub minutes: u8,
+    /// What landed in the account as provisional MINE.
+    pub landed: Amount,
+    /// What waits for the hour's check without having landed: the shares of an account that has
+    /// not yet passed a check (decision 71), and of a fleet account.
+    pub waiting: Amount,
+    /// What was kept back from these shares against the account's debt.
+    pub withheld: Amount,
+    /// What the account won in this hour with unchecked MINE, kept until the hour is final.
+    pub held: Amount,
+}
+
+/// Where mining stands.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct Mining {
-    /// The first epoch not yet credited or passed over.
+    /// The first epoch not yet made final.
     pub next_epoch: u64,
+    /// The minutes that have landed of each epoch not yet final, as (epoch, bits), in order.
+    pub landed: Vec<(u64, u64)>,
+    /// Shares that wait for their check without having landed, in all.
+    pub pending: Amount,
     /// Epochs running in which the fleet's share was under its line.
     pub fleet_low_epochs: u32,
     /// Whether the fleet has stopped for good.
@@ -378,6 +433,8 @@ pub struct State {
     pub supply: Supply,
     /// Accounts with keys.
     pub accounts: BTreeMap<AccountId, Account>,
+    /// Mining shares of hours not yet final, by epoch and account.
+    pub shares: BTreeMap<(u64, AccountId), Share>,
     /// The balances of the rule-bound accounts, by `RuleAccount::index`.
     pub rule: [Amount; 10],
     /// Mining.
@@ -452,6 +509,8 @@ impl State {
             genesis: params.pool_mine,
             mined: 0,
             treasury_credit: 0,
+            unchecked: 0,
+            owed: 0,
             burned: 0,
             embers: params.pool_embers + params.bank_embers + params.incentive_embers,
             embers_destroyed: 0,
@@ -463,6 +522,7 @@ impl State {
             day: 0,
             supply,
             accounts,
+            shares: BTreeMap::new(),
             rule: [0; 10],
             mining: Mining::default(),
             opened: Opened::default(),

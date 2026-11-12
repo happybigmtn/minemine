@@ -58,8 +58,9 @@ pub(crate) fn stake(
         next.months = months;
         next.lock_end_day = end;
     }
-    s.debit(who, amount)?;
+    let bound = s.take_for_stake(who, amount)?;
     next.staked = add(next.staked, amount);
+    next.bound = add(next.bound, bound);
     s.stakes.insert(who, next);
     Ok(())
 }
@@ -163,33 +164,47 @@ pub fn weight(s: &State, who: &AccountId, stake: &Stake) -> Amount {
 /// At the start of a day: returns stakes whose notice has run, and locks that have ended.
 pub(crate) fn release_due(s: &mut State) {
     let (day, done) = (s.day, s.ending.done);
-    let mut out: Vec<(AccountId, Amount)> = Vec::new();
+    let mut out: Vec<(AccountId, Amount, Amount)> = Vec::new();
     for (id, stake) in s.stakes.iter_mut() {
         if stake.leaving > 0 && day >= stake.leave_day {
-            out.push((*id, stake.leaving));
-            stake.leaving = 0;
+            let amount = core::mem::take(&mut stake.leaving);
+            out.push((*id, amount, leave(stake, amount)));
         }
         if done && stake.staked > 0 && day >= stake.lock_end_day {
-            out.push((*id, stake.staked));
-            stake.staked = 0;
+            let amount = core::mem::take(&mut stake.staked);
+            out.push((*id, amount, leave(stake, amount)));
         }
     }
     s.stakes
         .retain(|_, stake| stake.staked > 0 || stake.leaving > 0);
-    for (id, amount) in out {
-        s.credit(id, amount);
+    give_back(s, out);
+}
+
+/// The part of `amount` leaving a stake that goes back as bound mined MINE: a stake earns but
+/// does not free (GDD 9.1, proposed). The bound part leaves first.
+fn leave(stake: &mut Stake, amount: Amount) -> Amount {
+    let bound = stake.bound.min(amount);
+    stake.bound -= bound;
+    bound
+}
+
+/// Returns what left stakes to their accounts: (account, amount, the bound part of it).
+fn give_back(s: &mut State, out: Vec<(AccountId, Amount, Amount)>) {
+    for (id, amount, bound) in out {
+        s.credit(id, amount - bound);
+        s.credit_mined(id, bound);
     }
 }
 
 /// At the crossing: chosen terms begin to count down, and a stake whose owner chose nothing leaves.
 pub(crate) fn crossing(s: &mut State) {
     let (day, month_days) = (s.day, s.params.month_days);
-    let mut out: Vec<(AccountId, Amount)> = Vec::new();
+    let mut out: Vec<(AccountId, Amount, Amount)> = Vec::new();
     for (id, stake) in s.stakes.iter_mut() {
         if stake.months == 0 {
             if stake.staked > 0 {
-                out.push((*id, stake.staked));
-                stake.staked = 0;
+                let amount = core::mem::take(&mut stake.staked);
+                out.push((*id, amount, leave(stake, amount)));
             }
         } else {
             stake.lock_end_day = day.saturating_add(stake.months as u64 * month_days);
@@ -197,7 +212,5 @@ pub(crate) fn crossing(s: &mut State) {
     }
     s.stakes
         .retain(|_, stake| stake.staked > 0 || stake.leaving > 0);
-    for (id, amount) in out {
-        s.credit(id, amount);
-    }
+    give_back(s, out);
 }

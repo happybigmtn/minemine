@@ -88,6 +88,7 @@ fn during_incubation_a_stake_has_no_term() {
             leave_day: 0,
             months: 0,
             lock_end_day: 0,
+            bound: 0,
         }
     );
     c.run(u(1), stake(50 * MINE, 0));
@@ -133,6 +134,7 @@ fn a_stake_leaves_on_thirty_days_notice() {
             leave_day: 37,
             months: 0,
             lock_end_day: 0,
+            bound: 0,
         }
     );
     // Not before its notice has run: the last hour of day 36 is too early.
@@ -150,6 +152,7 @@ fn a_stake_leaves_on_thirty_days_notice() {
             leave_day: 37,
             months: 0,
             lock_end_day: 0,
+            bound: 0,
         }
     );
 }
@@ -273,6 +276,7 @@ fn in_the_window_a_stake_may_name_the_term_it_will_carry() {
             leave_day: 0,
             months: 24,
             lock_end_day: 0,
+            bound: 0,
         }
     );
     // Staking more with no term named keeps the one chosen.
@@ -333,6 +337,7 @@ fn at_the_crossing_chosen_terms_begin_to_count_down_and_a_stake_that_chose_nothi
             months: 12,
             // Twelve months of thirty days from the crossing.
             lock_end_day: 1_460 + 360,
+            bound: 0,
         }
     );
     assert_eq!(c.s.stakes[&u(3)].lock_end_day, 1_460 + 1_440);
@@ -393,6 +398,7 @@ fn a_lock_can_be_extended_and_never_shortened() {
             leave_day: 0,
             months: 48,
             lock_end_day: 1_470 + 1_440,
+            bound: 0,
         }
     );
     assert_eq!(c.mine_of(u(1)), 900 * MINE);
@@ -426,6 +432,7 @@ fn after_the_crossing_a_new_stake_needs_a_term_and_is_locked_for_it() {
             leave_day: 0,
             months: 3,
             lock_end_day: 1_465 + 90,
+            bound: 0,
         }
     );
     c.goto(1_465 + 89, 0, vec![]);
@@ -453,6 +460,7 @@ fn adding_to_a_lock_keeps_its_end_or_moves_it_later() {
             leave_day: 0,
             months: 24,
             lock_end_day: 1_470 + 720,
+            bound: 0,
         }
     );
 }

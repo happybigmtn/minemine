@@ -111,8 +111,15 @@ fn the_generator_reaches_every_rule() {
         all.days_paid += reached.days_paid;
         all.instructed += reached.instructed;
         all.last_batches += reached.last_batches;
+        all.minutes_landed += reached.minutes_landed;
+        all.voided += reached.voided;
+        all.ladder_moves += reached.ladder_moves;
     }
     println!("{all:?}");
+    assert!(
+        all.minutes_landed > 1_000 && all.voided > 100 && all.ladder_moves > 100,
+        "{all:?}"
+    );
     assert!(
         all.mined > 1_000 && all.tables_paid > 300 && all.tables_returned > 100,
         "{all:?}"

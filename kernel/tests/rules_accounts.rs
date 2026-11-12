@@ -464,6 +464,8 @@ fn bound_mine_can_only_become_a_buy_in_at_the_public_lowest_tier() {
             payee: Payee::Account(u(9)),
             amount: MINE,
             bound: MINE,
+            mined: 0,
+            fresh: 0,
         }
     );
 }

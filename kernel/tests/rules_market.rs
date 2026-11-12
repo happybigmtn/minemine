@@ -53,7 +53,7 @@ fn deep(pool_embers: Amount, pool_mine: Amount) -> Chain {
     p.mined_cap = 2 * 60_000_000 * MINE * 15_000;
     p.all_mine = pool_mine + 2 * p.mined_cap;
     let mut c = Chain::new(p);
-    c.mine(&[(u(1), ALL_MINUTES)]);
+    c.fund(&[(u(1), 60)]);
     assert_eq!(c.mine_of(u(1)), 60_000_000 * MINE);
     c
 }

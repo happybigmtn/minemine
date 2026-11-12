@@ -64,6 +64,9 @@ pub enum Breach {
     Instruction(AccountId),
     /// The block's batch was not empty at the end of the block, or the index of waiting swaps is wrong.
     Batch,
+    /// Invariant 3. An account's provisional shares, what it has in play unchecked, or its count
+    /// of hours not yet final is not what the hours not yet final hold.
+    Provisional(AccountId),
     /// Invariant 16. The ladder moved other than down by one power of ten with its effect, or the
     /// opening buy-ins or grants changed.
     Ladder,
@@ -76,6 +79,10 @@ pub fn total_mine(s: &State) -> Amount {
     let mut total: Amount = 0;
     for account in s.accounts.values() {
         total = add(total, add(account.mine, account.bound));
+        total = add(total, add(account.mined, account.fresh));
+    }
+    for share in s.shares.values() {
+        total = add(total, share.held);
     }
     for balance in s.rule {
         total = add(total, balance);
@@ -136,11 +143,16 @@ pub fn total_embers(s: &State) -> Amount {
     )
 }
 
-/// What the mint rule has issued less what was burned.
+/// What the mint rule has issued less what was burned: the first block's 100 million, MINE mined
+/// by work, the treasury's equal credit, shares that have landed and are not yet final, and what
+/// voided shares could not give back.
 pub fn issued_mine(s: &State) -> Amount {
     add(
-        add(s.supply.genesis, s.supply.mined),
-        s.supply.treasury_credit,
+        add(
+            add(s.supply.genesis, s.supply.mined),
+            s.supply.treasury_credit,
+        ),
+        add(s.supply.unchecked, s.supply.owed),
     ) - s.supply.burned
 }
 
@@ -165,8 +177,43 @@ pub fn check_state(s: &State) -> Result<(), Breach> {
     if issued > p.all_mine || s.supply.genesis != p.pool_mine {
         return Err(Breach::Supply { held, issued });
     }
-    // 2 and 15. The mined total never passes its cap, and the treasury's credit equals it.
-    if s.supply.mined > p.mined_cap || s.supply.treasury_credit != s.supply.mined {
+    // 2 and 15. The mined total never passes its cap, counting what has landed and is not yet
+    // final; the treasury's credit equals what was mined by work, and nothing else.
+    let landed_or_mined = add(
+        add(s.supply.mined, s.supply.unchecked),
+        add(s.supply.owed, s.mining.pending),
+    );
+    if landed_or_mined > p.mined_cap || s.supply.treasury_credit != s.supply.mined {
+        return Err(Breach::Schedule);
+    }
+    // 3. Provisional shares: what the supply counts as unchecked, owed and waiting is exactly
+    // what the hours not yet final hold; an account's count of open hours is exact; it has in
+    // play, unchecked, no more than it has had checked; and with no hour open nothing it holds
+    // is provisional.
+    let (mut unchecked, mut owed, mut pending) = (0 as Amount, 0 as Amount, 0 as Amount);
+    let mut open_hours: BTreeMap<AccountId, u32> = BTreeMap::new();
+    for ((epoch, id), share) in &s.shares {
+        if *epoch < s.mining.next_epoch {
+            return Err(Breach::Provisional(*id));
+        }
+        unchecked = add(unchecked, share.landed);
+        owed = add(owed, share.withheld);
+        pending = add(pending, share.waiting);
+        if share.landed > 0 {
+            *open_hours.entry(*id).or_insert(0) += 1;
+        }
+    }
+    for (id, account) in &s.accounts {
+        owed = add(owed, account.debt);
+        if account.open_shares != open_hours.get(id).copied().unwrap_or(0)
+            || account.in_play > account.checked
+            || (account.open_shares == 0 && (account.fresh != 0 || account.in_play != 0))
+            || (account.checked == 0 && account.fresh != 0)
+        {
+            return Err(Breach::Provisional(*id));
+        }
+    }
+    if unchecked != s.supply.unchecked || owed != s.supply.owed || pending != s.mining.pending {
         return Err(Breach::Schedule);
     }
     // 12. Exactly the first block's Embers, less those destroyed; after the last batch, none.
@@ -185,6 +232,7 @@ pub fn check_state(s: &State) -> Result<(), Breach> {
             if account.embers != 0
                 || s.waiting.contains_key(key)
                 || (service && (account.mine != 0 || account.bound != 0))
+                || (service && (account.mined != 0 || account.fresh != 0))
             {
                 return Err(Breach::Balances(*key));
             }
@@ -204,7 +252,11 @@ pub fn check_state(s: &State) -> Result<(), Breach> {
         let tier = s.buy_in(lobby.tier);
         let bound_ok = hold.bound == 0
             || (lobby.kind() == TableKind::Lowest && matches!(hold.payee, Payee::Account(_)));
-        if tier != Some(hold.amount) || hold.bound > hold.amount || !bound_ok {
+        // 4. Mined MINE becomes a buy-in only at a public table, and only an account's own.
+        let mined_ok = (hold.mined == 0 && hold.fresh == 0)
+            || (lobby.room == 0 && matches!(hold.payee, Payee::Account(_)));
+        let parts = add(add(hold.bound, hold.mined), hold.fresh);
+        if tier != Some(hold.amount) || parts > hold.amount || !bound_ok || !mined_ok {
             return Err(Breach::Held);
         }
         count(hold.payee);
@@ -219,7 +271,9 @@ pub fn check_state(s: &State) -> Result<(), Breach> {
             return Err(Breach::Held);
         }
         for seat in &table.seats {
-            if seat.bound > table.buy_in {
+            let mined_ok = (seat.mined == 0 && seat.fresh == 0)
+                || (table.lobby.room == 0 && matches!(seat.payee, Payee::Account(_)));
+            if add(add(seat.bound, seat.mined), seat.fresh) > table.buy_in || !mined_ok {
                 return Err(Breach::Held);
             }
             count(seat.payee);
@@ -238,7 +292,9 @@ pub fn check_state(s: &State) -> Result<(), Breach> {
     }
     // 11. No empty stakes.
     for (id, stake) in &s.stakes {
-        if stake.staked == 0 && stake.leaving == 0 {
+        if (stake.staked == 0 && stake.leaving == 0)
+            || stake.bound > add(stake.staked, stake.leaving)
+        {
             return Err(Breach::Stake(*id));
         }
     }

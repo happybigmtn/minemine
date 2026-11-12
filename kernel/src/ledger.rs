@@ -37,6 +37,55 @@ impl State {
         }
     }
 
+    /// Adds mined MINE that is bound until it has been through a public table. A debt for a voided
+    /// hour is paid from it first, and what pays the debt is destroyed: it stands for the MINE
+    /// that got away (decision 68, "taken back from the account's bound MINE").
+    pub(crate) fn credit_mined(&mut self, id: AccountId, amount: Amount) {
+        if amount == 0 {
+            return;
+        }
+        let account = self.account(id);
+        let paid = amount.min(account.debt);
+        account.debt -= paid;
+        account.mined = add(account.mined, amount - paid);
+        self.supply.owed = sub(self.supply.owed, paid);
+    }
+
+    /// Takes what an account owes for a voided hour from the bound mined MINE it holds.
+    pub(crate) fn collect_debt(&mut self, id: AccountId) {
+        let Some(account) = self.accounts.get_mut(&id) else {
+            return;
+        };
+        let from_fresh = account.debt.min(account.fresh);
+        account.fresh -= from_fresh;
+        account.debt -= from_fresh;
+        let from_mined = account.debt.min(account.mined);
+        account.mined -= from_mined;
+        account.debt -= from_mined;
+        self.supply.owed = sub(self.supply.owed, from_fresh + from_mined);
+    }
+
+    /// Takes MINE from an account for a stake: mined MINE first, checked and then unchecked, and
+    /// ordinary MINE for the rest (GDD 9.1: mined MINE "can be played or staked at once").
+    /// Returns the part that was mined MINE.
+    pub(crate) fn take_for_stake(
+        &mut self,
+        id: AccountId,
+        amount: Amount,
+    ) -> Result<Amount, Refusal> {
+        let account = self.accounts.get_mut(&id).ok_or(Refusal::NoAccount)?;
+        let mined = account.mined.min(amount);
+        let fresh = account.fresh.min(amount - mined);
+        let ordinary = amount - mined - fresh;
+        if account.mine < ordinary {
+            return Err(Refusal::Insufficient);
+        }
+        account.mined -= mined;
+        account.fresh -= fresh;
+        account.mine -= ordinary;
+        Ok(mined + fresh)
+    }
+
     /// Adds Embers to an account.
     pub(crate) fn credit_embers(&mut self, id: AccountId, amount: Amount) {
         let account = self.account(id);
