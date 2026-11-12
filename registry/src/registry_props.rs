@@ -36,6 +36,16 @@ fn check(w: &World, seated_before: &[OperatorId], ceremony: bool) -> Result<(), 
         "{project} project places at {:?}",
         reg.stage
     );
+    // The seated set is never empty, and a quorum of it is always in good standing: removal by
+    // rule stops there, so a motion can always pass and a ceremony can always be due.
+    prop_assert!(!seated.is_empty(), "nobody is seated");
+    prop_assert!(
+        w.voters().len() >= reg.quorum() as usize,
+        "{} of {} seated are in good standing, under the quorum of {}",
+        w.voters().len(),
+        seated.len(),
+        reg.quorum()
+    );
     // A quorum is a head count: n - f.
     let n = seated.len();
     prop_assert_eq!(reg.quorum() as usize, n - (n.saturating_sub(1)) / 3);
@@ -157,8 +167,17 @@ fn drive(mut w: World, script: &[u8]) -> Result<(), TestCaseError> {
     Ok(())
 }
 
+/// How many scripts each property runs.
+fn cases() -> u32 {
+    std::env::var("PROPTEST_CASES")
+        .ok()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(48)
+}
+
 proptest! {
-    #![proptest_config(ProptestConfig { cases: 48, .. ProptestConfig::default() })]
+    // 48 scripts a stage by default; PROPTEST_CASES asks for more.
+    #![proptest_config(ProptestConfig { cases: cases(), .. ProptestConfig::default() })]
 
     #[test]
     fn the_rules_hold_after_any_input_at_shared_key(script in proptest::collection::vec(any::<u8>(), 30..240)) {

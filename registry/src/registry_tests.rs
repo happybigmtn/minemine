@@ -2735,3 +2735,64 @@ fn a_local_network_seats_fewer_than_seven_and_cannot_leave_home() {
     };
     assert!(reg.apply(Ctx { height: 2, day: 0 }, vote).is_err());
 }
+
+#[test]
+fn removal_by_rule_stops_where_a_quorum_would_no_longer_be_in_good_standing() {
+    // Ten seated at Shared key: the quorum is seven, so three may be removed and no more.
+    let mut w = shared_key();
+    assert_eq!((w.reg.seated().len(), w.reg.quorum()), (10, 7));
+    for place in [9, 8, 7] {
+        w.slash(w.p(place)).unwrap();
+    }
+    assert_eq!(w.voters().len(), 7);
+    let before = w.reg.clone();
+    assert_eq!(w.slash(w.p(6)), Err(Refusal::SetFloor));
+    assert_eq!(w.slash(w.p(0)), Err(Refusal::SetFloor));
+    assert_eq!(w.reg, before, "a held removal changes nothing");
+    // The seven still pass a motion and still rekey: the set can act.
+    let plan = w.reg.plan(w.ctx).expect("the slashings ask for a rekey");
+    assert_eq!((plan.kind, plan.set.len()), (Kind::Rekey, 7));
+    w.ceremony();
+    assert_eq!((w.reg.seated().len(), w.reg.quorum()), (7, 5));
+    // Among seven the quorum is five: two more may go, and the third is held.
+    w.slash(w.p(6)).unwrap();
+    w.slash(w.p(5)).unwrap();
+    assert_eq!(w.slash(w.p(4)), Err(Refusal::SetFloor));
+    // An operator that holds no place is no part of the floor.
+    w.slash(outsider(30)).unwrap();
+}
+
+#[test]
+fn a_removal_for_revealed_shares_is_held_at_the_floor_and_not_forgotten() {
+    let mut w = shared_key();
+    for place in [9, 8, 7] {
+        w.slash(w.p(place)).unwrap();
+    }
+    w.ceremony();
+    // Seven seated, quorum five. Two are slashed, so five stand: nobody else may go.
+    w.slash(w.p(6)).unwrap();
+    w.slash(w.p(5)).unwrap();
+    let victim = w.p(0);
+    let dealers = w.reg.seated().len() as u32;
+    let mut held = Vec::new();
+    for _ in 0..2 {
+        // A rehearsal changes no set; a real ceremony is what counts reveals against a player.
+        let mut outcome = w.outcome();
+        outcome.reveals = vec![(victim, dealers)];
+        held = w.run(outcome).unwrap();
+    }
+    // The ceremony is void (a share was published below Minority), and the victim, whose share
+    // f + 1 dealers revealed in each of two ceremonies, would now be removed: it is held, with
+    // its count kept, because only five of the seven seated are in good standing.
+    assert!(
+        held.contains(&Event::RemovalHeld {
+            operator: victim,
+            removal: Removal::Revealed
+        }),
+        "{held:?}"
+    );
+    assert!(matches!(w.op(&victim).status, Status::Seated { .. }));
+    assert_eq!(w.op(&victim).reveal_ceremonies, 2);
+    assert!(w.voters().len() >= w.reg.quorum() as usize);
+    assert!(!w.reg.seated().is_empty());
+}

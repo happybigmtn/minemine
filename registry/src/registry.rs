@@ -791,6 +791,14 @@ pub enum Event {
         /// The rule.
         removal: Removal,
     },
+    /// A rule asked for an operator's removal, and it was held back because fewer than a quorum
+    /// of the seated set would have been left in good standing.
+    RemovalHeld {
+        /// The operator.
+        operator: OperatorId,
+        /// The rule.
+        removal: Removal,
+    },
     /// A rehearsal ended.
     RehearsalDone {
         /// Its round.
@@ -927,6 +935,8 @@ pub enum Refusal {
     VacantPlace,
     /// The ceremony's round is not the round expected.
     WrongRound,
+    /// Removing the operator would leave fewer than a quorum of the seated set in good standing.
+    SetFloor,
     /// No ceremony is due.
     NotDue,
     /// The ceremony is not of the kind that is due.
@@ -2076,10 +2086,31 @@ impl Registry {
 
     fn slash(&mut self, operator: OperatorId) -> Result<Vec<Event>, Refusal> {
         self.signer(&operator)?;
+        if !self.may_remove(&operator) {
+            return Err(Refusal::SetFloor);
+        }
         if self.places.contains(&Some(operator)) {
             self.pending.rekey_forced = true;
         }
         Ok(vec![self.remove(operator, Removal::Slashed)])
+    }
+
+    /// Whether removing `operator` by rule leaves the seated set able to act.
+    ///
+    /// Removal by rule stops at the quorum: a seated operator is removed only if a quorum of the
+    /// seated set is still in good standing afterwards. Below that no motion could pass (a
+    /// motion needs a quorum of the seated set), so nobody could be admitted to the places the
+    /// removed leave; and with nobody in good standing no ceremony would ever be due, so the
+    /// removed would hold the key for ever. Evidence against more operators than that means the
+    /// fault assumption itself has failed, which no rule inside the chain can repair: it is a
+    /// matter for the watchers and a new binary (GDD 10.6). An operator that holds no place can
+    /// always be removed.
+    fn may_remove(&self, operator: &OperatorId) -> bool {
+        if !self.places.contains(&Some(*operator)) {
+            return true;
+        }
+        let standing = self.active().len() as u32;
+        standing > self.quorum().max(1)
     }
 
     /// Removes an operator by rule. It leaves its place at the next ceremony, loses any place it
@@ -2187,7 +2218,16 @@ impl Registry {
             let op = self.operators.get_mut(player).expect("checked above");
             op.reveal_ceremonies = op.reveal_ceremonies.saturating_add(1);
             if op.reveal_ceremonies >= self.rules.reveal_ceremonies && !op.removed() {
-                events.push(self.remove(*player, Removal::Revealed));
+                if self.may_remove(player) {
+                    events.push(self.remove(*player, Removal::Revealed));
+                } else {
+                    // The count stands; the removal waits for a ceremony after which a quorum
+                    // would still be in good standing without this operator.
+                    events.push(Event::RemovalHeld {
+                        operator: *player,
+                        removal: Removal::Revealed,
+                    });
+                }
             }
         }
         Ok(events)
