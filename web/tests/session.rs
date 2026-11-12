@@ -671,7 +671,7 @@ fn a_seat_is_not_talked_off_its_table_and_keeps_its_secret() {
 }
 
 #[test]
-fn a_release_is_believed_only_from_the_hold_and_the_balance_both_proven() {
+fn a_release_is_believed_only_from_a_hold_proven_gone_with_no_table_seated() {
     // One buy-in at the lowest tier with nobody else: it waits, and is released after three
     // waits of a minute. A gateway that says "released" early changes nothing.
     let mut world = World::new(local());
@@ -725,4 +725,65 @@ fn a_release_is_believed_only_from_the_hold_and_the_balance_both_proven() {
         }
     }
     assert!(released_at.unwrap() > 100, "three waits of a minute");
+}
+
+#[test]
+fn a_credit_the_size_of_the_buy_in_is_not_a_release_and_costs_the_seat_nothing() {
+    // The page's buy-in is seated in the very block in which someone sends it one MINE: the
+    // hold is gone and the balance is back where it was. The page has not been told its table.
+    let mut world = World::new(local());
+    let player = world.sim.local.player_key(0);
+    let mut page = Page::new(&world.anchor(), &key_hex(&player)).unwrap();
+    page.describe(&world.description().canonical()).unwrap();
+    let mut others = Others::new((1..8).map(|i| (world.sim.local.player_key(i), 0)).collect());
+    let sub = |page: &Page, table: Option<u64>| Subscription {
+        on: true,
+        table,
+        seat: None,
+        full: true,
+        proofs: table.is_some(),
+        watch: page.0.watch(),
+    };
+    let enter = Json::parse(&page.enter(0, 0)).unwrap();
+    let mut txs =
+        vec![Tx::decode(&parse_hex(field(&enter, &["tx"]).as_str().unwrap()).unwrap()).unwrap()];
+    txs.extend(others.enter(&world.sim));
+    let message = block_message(&world.step(txs, true), &sub(&page, None));
+    let taken = blocks(&page.block(&message.canonical()));
+    assert_eq!(field(&taken[0], &["released"]).as_bool(), Some(false));
+    let donor = world.sim.local.player_key(12);
+    let gift = mine_node::types::Call::Kernel(mine_kernel::TxBody::Transfer {
+        to: mine_kernel::AccountId(key_of(&player.public_key())),
+        asset: mine_kernel::Asset::Mine,
+        amount: mine_kernel::MINE,
+        tag: 0,
+    });
+    let txs = world.sim.sign(vec![(&donor, gift)]);
+    let message = block_message(&world.step(txs, true), &sub(&page, None));
+    let taken = blocks(&page.block(&message.canonical()));
+    let table = world.sim.table_of(&player).expect("the eight were seated");
+    assert_eq!(
+        field(&taken[0], &["released"]).as_bool(),
+        Some(false),
+        "the hold went because a table was seated, whatever the balance did"
+    );
+    for _ in 0..3 {
+        let message = block_message(&world.step(Vec::new(), true), &sub(&page, None));
+        let taken = blocks(&page.block(&message.canonical()));
+        assert_eq!(field(&taken[0], &["released"]).as_bool(), Some(false));
+    }
+    // Told its table at last, the page still holds the secret of its buy-in and opens round 0.
+    assert_eq!(page.follow(&table.to_string()), Ok(true));
+    let mut opened = false;
+    for _ in 0..200 {
+        let txs = others.play(&mut world.sim, table);
+        let message = block_message(&world.step(txs, true), &sub(&page, Some(table)));
+        for block in blocks(&page.block(&message.canonical())) {
+            opened |= !field(&block, &["submit"]).as_arr().unwrap().is_empty();
+        }
+        if opened {
+            break;
+        }
+    }
+    assert!(opened, "the seat's secret was kept");
 }

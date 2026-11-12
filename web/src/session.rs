@@ -55,6 +55,16 @@ pub fn hold_key(lobby: &Lobby, account: &Key) -> Vec<u8> {
     k
 }
 
+/// The key of the table layer's counters: its clock, and how many tables it has seated, settled
+/// and released buy-ins from (`mine_table::Tables::leaf`, under the node's `T`).
+pub const TABLE_COUNTERS: &[u8] = b"Tg";
+
+/// How many tables the table layer has seated, from its counters' leaf: the fifth of its
+/// counts, after the clock and the last block's time.
+fn seated_count(leaf: &[u8]) -> Option<u64> {
+    Some(u64::from_be_bytes(leaf.get(48..56)?.try_into().ok()?))
+}
+
 /// Which round a seat opens next. It moves only on what a proven leaf says, one round at a
 /// time: the first round seen is where it starts, and it never opens more times than the game
 /// has openings.
@@ -231,8 +241,9 @@ struct Rake {
 struct Entering {
     lobby: Lobby,
     secret: Hash,
-    /// The account's MINE, bound and not, at the last block that proved the buy-in held.
-    held_at: Option<u128>,
+    /// The last block that proved the buy-in held, and the table layer's count of tables
+    /// seated so far as that block proved it.
+    held_at: Option<(u64, u64)>,
 }
 
 /// The table this session follows.
@@ -276,8 +287,8 @@ pub struct Checked {
     pub events: Vec<Json>,
     /// The sequence number of this seat's last action the table has counted, from the leaf.
     pub last_seq: Option<u64>,
-    /// A buy-in that waited for a seat was released: the hold is proven gone and the account
-    /// is proven to hold the buy-in again. Never set on a gateway's word.
+    /// A buy-in that waited for a seat was released: its hold is proven gone in a block in
+    /// which no table was seated. Never set on a gateway's word or on a balance that rose.
     pub released: bool,
     /// The heat's end, when the table is proven gone.
     pub settled: Option<Json>,
@@ -533,6 +544,7 @@ impl Session {
         let mut keys = vec![account_key(&self.address)];
         if let Some(e) = &self.entering {
             keys.push(hold_key(&e.lobby, &self.address));
+            keys.push(TABLE_COUNTERS.to_vec());
         }
         keys
     }
@@ -851,23 +863,6 @@ impl Session {
             }
         });
 
-        // A buy-in that was proven held and is proven held no longer, with the account proven
-        // to hold it again, was released. A buy-in that was seated leaves the hold too, but
-        // the MINE does not come back.
-        if let (Some(e), Some(held), Some(account)) = (self.entering.as_mut(), hold, out.account) {
-            let total = account.mine + account.bound;
-            if held {
-                e.held_at = Some(total);
-            } else if let (Some(was), Some(buy_in)) =
-                (e.held_at, self.tiers.get(e.lobby.tier as usize))
-            {
-                if total >= was + buy_in {
-                    out.released = true;
-                    self.entering = None;
-                }
-            }
-        }
-
         // The table, proven. The key is computed from the table's number and the height is the
         // block's own (`proven_leaf`).
         let previous = self.table.as_ref().and_then(|t| t.leaf.clone());
@@ -899,6 +894,37 @@ impl Session {
                     .unwrap_or(0);
                 self.seq = self.seq.max(last_seq);
                 out.last_seq = Some(last_seq);
+            }
+        }
+
+        // A waiting buy-in that was released. A hold leaves the state in three ways: its lobby
+        // seats it, the lobby releases it, or the account leaves. Only seating counts a table
+        // seated. So a hold proven present in the block before and proven absent in this one,
+        // with the table layer's count of seated tables proven the same in both, was not
+        // seated: the buy-in went back. Nothing else is taken for a release: not a balance
+        // that rose (a transfer does that), not a gateway's event. If a table was seated in
+        // this block the hold's going proves nothing either way, and nothing is said. This
+        // runs after the table's leaf was read, and never while a table is followed: the
+        // seat's secret is not let go while the account may be seated.
+        let counted =
+            self.entering
+                .and_then(|_| match self.watched(height, TABLE_COUNTERS, message) {
+                    Some(Ok(Some(leaf))) => seated_count(&leaf),
+                    Some(Err(())) => {
+                        out.faults
+                            .push("the table counters' proof does not hold".into());
+                        None
+                    }
+                    _ => None,
+                });
+        if let (Some(e), Some(held), Some(seated)) = (self.entering.as_mut(), hold, counted) {
+            if held {
+                e.held_at = Some((height, seated));
+            } else if self.table.is_none() && e.held_at == Some((height - 1, seated)) {
+                out.released = true;
+                self.entering = None;
+            } else {
+                e.held_at = None;
             }
         }
 
@@ -961,10 +987,11 @@ impl Session {
             Some(None) => self.gone(before, &mut out),
             None => {}
         }
-        if out
-            .mine
-            .iter()
-            .any(|v| v.kind == "leave" && v.ok == Some(true))
+        if self.table.is_none()
+            && out
+                .mine
+                .iter()
+                .any(|v| v.kind == "leave" && v.ok == Some(true) && v.proven)
         {
             self.entering = None;
         }
