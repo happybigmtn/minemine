@@ -334,7 +334,8 @@ fn hold_key(lobby: &Lobby, key: &AccountId) -> Vec<u8> {
     k
 }
 
-fn share_key(epoch: u64, key: &AccountId) -> Vec<u8> {
+/// The key of the leaf of one account's mining shares of one hour (`kcodec::share`).
+pub fn share_key(epoch: u64, key: &AccountId) -> Vec<u8> {
     let mut k = b"km".to_vec();
     k.extend_from_slice(&epoch.to_be_bytes());
     k.extend_from_slice(&key.0);

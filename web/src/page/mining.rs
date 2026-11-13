@@ -34,7 +34,8 @@ impl Page {
     }
 
     /// The key (hex) of a mining leaf: `opened` (a minute's opening, by minute), `hour` (by hour)
-    /// or `claims` (this account's claims of an hour, by hour).
+    /// `claims` (this account's claims of an hour, by hour) or `share` (this account's shares of an hour
+    /// not yet final, by hour).
     pub fn mining_key(&self, kind: &str, number: u64) -> Result<String, String> {
         Ok(hex(&self.key_of(kind, number)?))
     }
@@ -44,6 +45,7 @@ impl Page {
             "opened" => mining::minute_key(number),
             "hour" => mining::hour_leaf_key(number),
             "claims" => mining::account_claims_key(number, &self.0.address()),
+            "share" => mining::account_share_key(number, &self.0.address()),
             _ => return Err(format!("no mining leaf {kind}")),
         })
     }
