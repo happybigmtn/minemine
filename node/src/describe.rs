@@ -202,6 +202,8 @@ pub struct NodeRules {
     pub newcomer_claims_per_minute: u32,
     /// Answers to the lot in one block: each is a few proofs to check.
     pub answers_per_block: u32,
+    /// Passkeys' signatures in one block (`Tx::passkey_checks`). A block with more is invalid.
+    pub passkeys_per_block: u32,
 }
 
 impl NodeRules {
@@ -223,6 +225,7 @@ impl NodeRules {
             claims_per_minute: 10_000,
             newcomer_claims_per_minute: 500,
             answers_per_block: 16,
+            passkeys_per_block: 100,
         }
     }
 
@@ -264,6 +267,7 @@ impl NodeRules {
                 Json::from(self.newcomer_claims_per_minute),
             ),
             ("answersPerBlock", Json::from(self.answers_per_block)),
+            ("passkeysPerBlock", Json::from(self.passkeys_per_block)),
         ])
     }
 }
@@ -356,7 +360,7 @@ pub fn schema() -> Json {
                 call(15, "claim", "mining", "minute:u64 commitment:32; the signer is the account; nonce 0"),
                 call(16, "answer", "answers", "hour:u64 account:32 proven:count*(minute:u8 output:256 proof:256), in the lot's order; from anyone; nonce 0"),
                 call(17, "beacon", "chain", "hour:u64 output:256 proof:256; from anyone; nonce 0"),
-                call(18, "addOwner", "general", "owner:(kind:u8 key) accept; only an owner of the signer's account sends it, and accept is the agreement of the owner being added: for a plain key (kind 1) its ed25519 signature:64 under namespace DRAUPNIR_ACCEPT over chainId:32 signer:32; for a passkey (kind 2) authData:bytes clientData:bytes signature:64, an assertion whose challenge is sha256(0x0F \"DRAUPNIR_ACCEPT\" chainId:32 signer:32). Holds after ownerWaitBlocks"),
+                call(18, "addOwner", "general", "owner:(kind:u8 key) expires:u64 accept; only an owner of the signer's account sends it, in a block no higher than expires, and accept is the agreement of the owner being added: for a plain key (kind 1) its ed25519 signature:64 under namespace DRAUPNIR_ACCEPT over chainId:32 signer:32 expires:u64; for a passkey (kind 2) authData:bytes clientData:bytes signature:64, an assertion whose challenge is sha256(0x0F \"DRAUPNIR_ACCEPT\" chainId:32 signer:32 expires:u64). Holds after ownerWaitBlocks"),
                 call(14, "notice", "chain", "change:(tag:u8 value) epoch:u64; from a seated operator. Tags: 0 firstGrantsADay:u32, 1 dailyLightsADay:u32, 2 botsDailyBudget:u128, 3 rakeSplit placesBps:u32 stakersBps:u32, 4 creditKeepPpb:u64, 5 boostExtraBps:u32"),
                 call(10, "handoff", "chain", "handoff:bytes"),
             ]),
@@ -505,6 +509,10 @@ pub const NODE_REFUSALS: &[(&str, &str)] = &[
     (
         "wallet/NotAccepted",
         "The owner to be added did not sign its agreement to own this account on this chain.",
+    ),
+    (
+        "wallet/AcceptExpired",
+        "The agreement of the owner to be added named a height that has passed.",
     ),
     (
         "node/bad-signature",

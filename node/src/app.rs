@@ -10,6 +10,7 @@
 //! every so many blocks (`snapshot.rs`), its key shares are kept encrypted (`keystore.rs`), and
 //! at start it loads the newest snapshot and runs the logged blocks after it. A validator too far
 //! behind for its peers' kept blocks fetches a peer's snapshot instead (`sync.rs`).
+use crate::mempool::Mempool;
 use crate::{
     ceremony::{HandoffBook, Party, Wire},
     dkg,
@@ -21,8 +22,7 @@ use crate::{
         self, Fetched, Offer, Syncer, KEPT_BLOCKS, MAX_SNAPSHOT_BYTES, PART_BYTES, SNAPSHOT_BLOCKS,
     },
     types::{
-        dec, key_of, seed_id, Block, Call, Digest, Key, Lane, Scheme, Seed, Tx, CHAIN_LANE,
-        CONSENSUS_NAMESPACE,
+        dec, key_of, seed_id, Block, Call, Digest, Key, Scheme, Seed, Tx, CONSENSUS_NAMESPACE,
     },
 };
 use bytes::Bytes;
@@ -333,7 +333,6 @@ pub struct App<
     shares: BTreeMap<u64, Share>,
     /// The transactions held for blocks (`mempool.rs`).
     pool: Mempool,
-    verified: BTreeSet<Digest>,
     /// The proposal each term's engine waits for: one at a time for each.
     proposals: BTreeMap<u64, (Context<Digest, PublicKey>, oneshot::Sender<Digest>)>,
     verifying: Vec<(Context<Digest, PublicKey>, Digest, oneshot::Sender<bool>)>,

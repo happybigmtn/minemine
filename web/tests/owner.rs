@@ -209,8 +209,8 @@ fn a_session_with_no_key_of_the_account_has_owners_sign_outside_it() {
     let secret = owner::phrase_key(&words).unwrap();
     // The call that adds an owner carries that owner's own agreement: a plain key's signature,
     // or a passkey's assertion over the account's challenge.
-    let add = page.add_owner_by_key(&secret).unwrap();
-    let challenge: [u8; 32] = parse_hex(&page.accept_challenge())
+    let add = page.add_owner_by_key(&secret, 900).unwrap();
+    let challenge: [u8; 32] = parse_hex(&page.accept_challenge(900))
         .unwrap()
         .try_into()
         .unwrap();
@@ -218,6 +218,7 @@ fn a_session_with_no_key_of_the_account_has_owners_sign_outside_it() {
     let by_passkey = page
         .add_owner_passkey(
             &hex(&pk),
+            900,
             &hex(&agreed.auth_data),
             &hex(&agreed.client_data),
             &hex(&der_of(&agreed.signature, false)),

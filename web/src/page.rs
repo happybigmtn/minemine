@@ -353,8 +353,9 @@ impl Page {
 
     /// The call that adds the plain key whose 32 bytes are `secret` (hex) as an owner of this
     /// account, with that key's agreement, which only its holder can give
-    /// (`mine_node::wallet::Accept`). The key is used and not kept.
-    pub fn add_owner_by_key(&self, secret: &str) -> Result<String, String> {
+    /// (`mine_node::wallet::Accept`) and which holds for a request carried by the height
+    /// `expires`. The key is used and not kept.
+    pub fn add_owner_by_key(&self, secret: &str, expires: u64) -> Result<String, String> {
         let secret = parse_hex(secret)
             .filter(|s| s.len() == 32)
             .and_then(|s| mine_node::types::dec::<commonware_cryptography::ed25519::PrivateKey>(&s))
@@ -367,16 +368,19 @@ impl Page {
         };
         Ok(hex(&mine_node::types::Call::AddOwner {
             owner: mine_kernel::Owner::Key(public),
-            accept: mine_node::wallet::accept_by_key(&chain, &account, &secret),
+            expires,
+            accept: mine_node::wallet::accept_by_key(&chain, &account, expires, &secret),
         }
         .encode()))
     }
 
-    /// The WebAuthn challenge a passkey signs to agree to be an owner of this account, hex.
-    pub fn accept_challenge(&self) -> String {
+    /// The WebAuthn challenge a passkey signs to agree to be an owner of this account, if asked
+    /// for by the height `expires`, hex.
+    pub fn accept_challenge(&self, expires: u64) -> String {
         hex(&mine_node::wallet::accept_challenge(
             &self.0.light().chain_id(),
             &self.0.address(),
+            expires,
         ))
     }
 
@@ -385,6 +389,7 @@ impl Page {
     pub fn add_owner_passkey(
         &self,
         pk: &str,
+        expires: u64,
         auth_data: &str,
         client_data: &str,
         signature: &str,
@@ -397,6 +402,7 @@ impl Page {
             .ok_or_else(|| "not a signature".to_string())?;
         Ok(hex(&mine_node::types::Call::AddOwner {
             owner: mine_kernel::Owner::Passkey(pk),
+            expires,
             accept: mine_node::wallet::Accept::Passkey {
                 auth_data: bytes(auth_data)?,
                 client_data: bytes(client_data)?,
@@ -451,6 +457,31 @@ impl Page {
         })();
         out.unwrap_or_else(|e| Json::obj([status("bad"), ("error", Json::from(e))]))
             .canonical()
+    }
+
+    /// Whether a transaction with an owner's proof (hex) would be taken by a chain whose anchor
+    /// is `anchor` and that lists `origin` for the rpId `rp_id`: the node's own check of the
+    /// proof, run in the page. Empty if it would; otherwise the refusal's code. A page runs it
+    /// on the first assertion a new passkey makes, before the account is used for anything, so
+    /// that a browser or a password manager that writes `clientDataJSON` in another shape is
+    /// found before an account is made that nothing could ever sign for.
+    pub fn check_owner_tx(anchor: &str, tx: &str, rp_id: &str, origin: &str) -> String {
+        let checked = (|| -> Result<(), &'static str> {
+            let anchor = parse_hex(anchor)
+                .and_then(|bytes| mine_light::light::Anchor::decode(&bytes))
+                .ok_or("wallet/BadProof")?;
+            let tx = parse_hex(tx)
+                .as_deref()
+                .and_then(mine_node::types::Tx::decode)
+                .ok_or("wallet/BadProof")?;
+            let rules = mine_node::wallet::WalletRules {
+                rp_ids: vec![rp_id.to_string()],
+                origins: vec![(0, origin.to_string())],
+                uv_required: true,
+            };
+            tx.check(&anchor.chain_id, &rules)
+        })();
+        checked.err().unwrap_or_default().to_string()
     }
 
     /// The key of the leaf of `account` (hex), hex.

@@ -13,7 +13,9 @@
 //! 2. **Nothing free is put in a block** ([`Mempool::pick`]): the same is asked of the state the
 //!    block builds on.
 //! 3. **Nothing is carried twice for free** ([`Mempool::carried`]): a counted transaction a final
-//!    block carried whose nonce did not advance is dropped.
+//!    block carried is dropped if the state the block left would still refuse it for nothing.
+//!    Never for its place in the block: a proposer cannot empty other validators' mempools by
+//!    carrying honest transactions where they fail.
 use crate::{
     exec::Chain,
     types::{Block, Call, Digest, Key, Lane, Tx, CHAIN_LANE},
@@ -215,21 +217,35 @@ impl Mempool {
     }
 
     /// A block is final, and `after` is the state it left. Its uncounted transactions go. So
-    /// does every counted transaction it carried whose nonce did not advance: the kernel
-    /// refused it without taking anything for it, and if it stayed it would be carried again,
-    /// in every block, for nothing.
+    /// does a counted transaction it carried that the state it left would still refuse for
+    /// nothing, for a reason that is its sender's own and would recur in any block: no account,
+    /// not an owner, a key the account does not have or that has expired, an allowance spent, a
+    /// bare or expired call ([`Chain::may_sign`], [`Chain::carriable`]). If it stayed it would
+    /// be offered again, block after block, for nothing.
+    ///
+    /// Nothing is dropped for where a proposer put it. A transaction whose nonce is still to
+    /// come stays, whatever became of it in the block: a proposer that leaves out or misorders
+    /// an account's earlier transaction, or fills a lane, has made the kernel refuse an honest
+    /// one, and must not thereby remove it from every other validator's mempool.
     pub fn carried(&mut self, block: &Block, after: &Chain) {
         for tx in &block.txs {
             if !tx.call.counted() {
                 self.uncounted.remove(&tx.id());
                 continue;
             }
+            // Carried out, or refused past its nonce: `prune` takes it.
             if after.next_nonce(&tx.signer, tx.session.as_ref(), &tx.call) > tx.nonce {
+                continue;
+            }
+            if after.may_sign(tx).is_ok() && after.carriable(tx).is_ok() {
                 continue;
             }
             let key = queue_of(tx);
             if let Some(queue) = self.counted.get_mut(&key) {
-                if queue.get(&tx.nonce).is_some_and(|held| held.id() == tx.id()) {
+                if queue
+                    .get(&tx.nonce)
+                    .is_some_and(|held| held.id() == tx.id())
+                {
                     queue.remove(&tx.nonce);
                 }
                 if queue.is_empty() {

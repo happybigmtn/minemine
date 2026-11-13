@@ -165,6 +165,8 @@ pub enum Call {
     AddOwner {
         /// The owner to add.
         owner: Owner,
+        /// The last height at which a block may carry this: the agreement names it.
+        expires: u64,
         /// Its agreement.
         accept: wallet::Accept,
     },
@@ -351,9 +353,14 @@ impl Call {
                 w.fixed(output.as_bytes());
                 w.fixed(proof.as_bytes());
             }
-            Call::AddOwner { owner, accept } => {
+            Call::AddOwner {
+                owner,
+                expires,
+                accept,
+            } => {
                 w.u8(18);
                 kcodec::owner(w, owner);
+                w.u64(*expires);
                 match accept {
                     wallet::Accept::Key { signature } => w.fixed(signature),
                     wallet::Accept::Passkey {
@@ -456,6 +463,7 @@ impl Call {
             },
             18 => {
                 let owner = kcodec::read_owner(r)?;
+                let expires = r.u64()?;
                 let accept = match owner {
                     Owner::Key(_) => wallet::Accept::Key {
                         signature: r.fixed(64)?.to_vec(),
@@ -477,7 +485,11 @@ impl Call {
                         }
                     }
                 };
-                Call::AddOwner { owner, accept }
+                Call::AddOwner {
+                    owner,
+                    expires,
+                    accept,
+                }
             }
             14 => Call::Notice {
                 change: kcodec::read_change(r)?,
@@ -614,6 +626,22 @@ impl Tx {
         }
     }
 
+    /// How many passkeys' signatures checking this transaction takes: its owner's proof, if a
+    /// passkey's, and the agreement of an owner it adds, if a passkey's. A block carries at
+    /// most `NodeRules::passkeys_per_block` of them, because each costs far more to check than
+    /// an ed25519 signature and a proposer can fill a block with ones no validator has seen.
+    pub fn passkey_checks(&self) -> usize {
+        let proof = matches!(self.owner, Some(Proof::Passkey { .. }));
+        let agreed = matches!(
+            self.call,
+            Call::AddOwner {
+                accept: wallet::Accept::Passkey { .. },
+                ..
+            }
+        );
+        usize::from(proof) + usize::from(agreed)
+    }
+
     /// The owner whose proof the transaction carries, with the account that owner names by
     /// itself: a plain key's own bytes, a passkey's hash (`wallet::passkey_account`).
     pub fn proved(&self) -> Option<(Owner, AccountId)> {
@@ -659,8 +687,13 @@ impl Tx {
     pub fn check(&self, chain_id: &Hash, rules: &WalletRules) -> Result<(), &'static str> {
         const BAD: &str = "node/bad-signature";
         // An owner being added agreed to it: its own signature, whoever signs the transaction.
-        if let Call::AddOwner { owner, accept } = &self.call {
-            wallet::check_accept(rules, chain_id, &self.signer, owner, accept)
+        if let Call::AddOwner {
+            owner,
+            expires,
+            accept,
+        } = &self.call
+        {
+            wallet::check_accept(rules, chain_id, &self.signer, *expires, owner, accept)
                 .map_err(|_| "wallet/NotAccepted")?;
         }
         match &self.owner {

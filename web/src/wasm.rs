@@ -103,14 +103,14 @@ impl WebSession {
 
     /// The call that adds a plain key as an owner of this account, with its agreement.
     #[wasm_bindgen(js_name = addOwnerByKey)]
-    pub fn add_owner_by_key(&self, secret: &str) -> Result<String, JsError> {
-        js(self.0.add_owner_by_key(secret))
+    pub fn add_owner_by_key(&self, secret: &str, expires: f64) -> Result<String, JsError> {
+        js(self.0.add_owner_by_key(secret, expires as u64))
     }
 
     /// The challenge a passkey signs to agree to be an owner of this account.
     #[wasm_bindgen(js_name = acceptChallenge)]
-    pub fn accept_challenge(&self) -> String {
-        self.0.accept_challenge()
+    pub fn accept_challenge(&self, expires: f64) -> String {
+        self.0.accept_challenge(expires as u64)
     }
 
     /// The call that adds a passkey as an owner of this account, with its agreement.
@@ -118,13 +118,14 @@ impl WebSession {
     pub fn add_owner_passkey(
         &self,
         pk: &str,
+        expires: f64,
         auth_data: &str,
         client_data: &str,
         signature: &str,
     ) -> Result<String, JsError> {
         js(self
             .0
-            .add_owner_passkey(pk, auth_data, client_data, signature))
+            .add_owner_passkey(pk, expires as u64, auth_data, client_data, signature))
     }
 
     /// Whether `account` exists, proven from a gateway's `read`.
@@ -418,4 +419,10 @@ pub fn phrase_key(words: &str) -> Result<String, JsError> {
 #[wasm_bindgen(js_name = accountLeafOf)]
 pub fn account_leaf_of(account: &str) -> Result<String, JsError> {
     js(Page::account_leaf_of(account))
+}
+
+/// Whether a chain would take a transaction's owner's proof: empty, or the refusal's code.
+#[wasm_bindgen(js_name = checkOwnerTx)]
+pub fn check_owner_tx(anchor: &str, tx: &str, rp_id: &str, origin: &str) -> String {
+    Page::check_owner_tx(anchor, tx, rp_id, origin)
 }

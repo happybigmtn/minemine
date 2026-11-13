@@ -932,6 +932,44 @@ fn an_owners_proof_is_answered_with_its_reason_and_counted_by_the_owner() {
         ),
         Err("gateway/quota")
     );
+    // A connection is counted before a passkey's signature is checked: past its allowance of
+    // them it is refused without any verification, whoever's the signature is.
+    {
+        use mine_gateway::hub::PASSKEY_SUBMIT_READS;
+        let most = w.sim.chain.config.node.reads_per_ten_seconds / PASSKEY_SUBMIT_READS;
+        let connection = subscription();
+        let mut reads = Allowance::new(now);
+        let mut codes = Vec::new();
+        for n in 0..most + 5 {
+            let tx = signed(
+                &stranger,
+                account,
+                u64::from(n),
+                "prrp.fun",
+                "https://prrp.fun",
+            );
+            let ask = Json::obj([("t", Json::from("submit")), ("tx", Json::from(hex(&tx)))]);
+            let reply = hub.answer(&ask, &connection, &mut reads, now).unwrap();
+            codes.push(
+                reply
+                    .get("code")
+                    .and_then(Json::as_str)
+                    .unwrap()
+                    .to_string(),
+            );
+        }
+        let (checked, after) = codes.split_at(most as usize);
+        assert!(checked.iter().all(|c| c == "gateway/not-an-owner"));
+        assert!(after.iter().all(|c| c == "gateway/quota"));
+        // An ordinary transaction costs the connection nothing of its reads.
+        let plain = Tx::sign(&chain_id, &payer, 99, call()).encode();
+        let ask = Json::obj([("t", Json::from("submit")), ("tx", Json::from(hex(&plain)))]);
+        let reply = hub.answer(&ask, &connection, &mut reads, now).unwrap();
+        assert_ne!(
+            reply.get("code").and_then(Json::as_str),
+            Some("gateway/quota")
+        );
+    }
     // What a page asks about the account's owners.
     let mut reads = Allowance::new(now);
     let mut ask = |request: &str| {
@@ -1002,6 +1040,7 @@ fn which_accounts_an_owner_has_is_one_read_however_many_accounts_there_are() {
                     }),
                     floor: 0,
                     keys: Vec::new(),
+                    prompted: mine_kernel::Prompted::default(),
                 },
             );
         }
@@ -1037,7 +1076,13 @@ fn which_accounts_an_owner_has_is_one_read_however_many_accounts_there_are() {
     let phrase_key = key_of(&phrase.public_key());
     let add = Call::AddOwner {
         owner: Owner::Key(phrase_key),
-        accept: mine_node::wallet::accept_by_key(&w.sim.chain.config.chain_id, &account, &phrase),
+        expires: 5_000,
+        accept: mine_node::wallet::accept_by_key(
+            &w.sim.chain.config.chain_id,
+            &account,
+            5_000,
+            &phrase,
+        ),
     };
     let txs = w.sim.sign(vec![(&player, add)]);
     let outcome = w.sim.block(200, txs);

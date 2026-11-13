@@ -51,6 +51,18 @@ impl Allowance {
         }
     }
 
+    /// Take `count` of `limit` at once, at `now`, or none. False if the window has fewer left.
+    pub fn take_many(&mut self, count: u32, limit: u32, now: Instant) -> bool {
+        if now.duration_since(self.started) >= QUOTA_WINDOW {
+            *self = Allowance::new(now);
+        }
+        if self.used.saturating_add(count) > limit {
+            return false;
+        }
+        self.used += count;
+        true
+    }
+
     /// Take one of `limit`, at `now`. False if the window's allowance is spent.
     pub fn take(&mut self, limit: u32, now: Instant) -> bool {
         if now.duration_since(self.started) >= QUOTA_WINDOW {
@@ -82,6 +94,14 @@ pub struct Subscription {
     /// are proven at every block and never taken on the gateway's word.
     pub watch: Vec<Vec<u8>>,
 }
+
+/// What a submitted transaction with a passkey's signature costs a connection, in reads.
+/// Checking one is a P-256 verification, about six times an ed25519 signature, and anyone can
+/// send bytes; so each is counted against the connection's allowance of reads, at this weight,
+/// before anything is verified. With 200 reads in ten seconds that is twenty in ten seconds
+/// from a connection that asks for nothing else. A player sends one at first run and one for
+/// each Renew, Revoke or change of owners.
+pub const PASSKEY_SUBMIT_READS: u32 = 10;
 
 /// The most leaves one subscription may watch.
 pub const MAX_WATCH: usize = 4;
@@ -434,6 +454,18 @@ impl Hub {
         let kind = request.get("t").and_then(Json::as_str)?;
         if kind == "submit" {
             let bytes = request.get("tx").and_then(Json::as_str).and_then(parse_hex);
+            // A passkey's signature is counted against the connection before it is checked.
+            let costly = bytes
+                .as_deref()
+                .and_then(Tx::decode)
+                .is_some_and(|tx| tx.passkey_checks() > 0);
+            if costly {
+                let limit = self.chain().config.node.reads_per_ten_seconds;
+                if !reads.take_many(PASSKEY_SUBMIT_READS, limit, now) {
+                    self.counters.throttled.fetch_add(1, Ordering::Relaxed);
+                    return refused("gateway/quota");
+                }
+            }
             return match bytes
                 .ok_or("gateway/bad-transaction")
                 .and_then(|b| self.accept(b, now))

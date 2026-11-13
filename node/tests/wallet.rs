@@ -22,6 +22,8 @@ use mine_table::PlayCall;
 
 /// The wait of a change of owners on this file's networks, in blocks.
 const WAIT: u64 = 12;
+/// How many blocks ahead an owner being added agrees for, in this file.
+const AGREED_FOR: u64 = 40;
 const RP: &str = "prrp.fun";
 const ORIGIN: &str = "https://prrp.fun";
 
@@ -70,7 +72,13 @@ fn grant(key: Key, limit: u128, tips: u128, expires: u64) -> Call {
 fn add_key(sim: &Sim, account: Key, key: &ed25519::PrivateKey) -> Call {
     Call::AddOwner {
         owner: Owner::Key(public(key)),
-        accept: wallet::accept_by_key(&sim.chain.config.chain_id, &account, key),
+        expires: sim.chain.head.height + AGREED_FOR,
+        accept: wallet::accept_by_key(
+            &sim.chain.config.chain_id,
+            &account,
+            sim.chain.head.height + AGREED_FOR,
+            key,
+        ),
     }
 }
 
@@ -265,15 +273,39 @@ fn a_secret_phrases_key_is_added_after_the_wait_and_then_owns() {
     assert_eq!(whys(&mut sim, vec![bare]), ["node/bare-add-owner"]);
     let elsewhere = public(&sim.local.player_key(3));
     let other = ed25519::PrivateKey::from_seed(9_399);
-    for accept in [
-        wallet::Accept::Key {
-            signature: vec![0; 64],
-        },
-        wallet::accept_by_key(&sim.chain.config.chain_id, &elsewhere, &phrase),
-        wallet::accept_by_key(&[3; 32], &account, &phrase),
-        wallet::accept_by_key(&sim.chain.config.chain_id, &account, &other),
+    let chain = sim.chain.config.chain_id;
+    let until = sim.chain.head.height + AGREED_FOR;
+    for (expires, accept) in [
+        (
+            until,
+            wallet::Accept::Key {
+                signature: vec![0; 64],
+            },
+        ),
+        (
+            until,
+            wallet::accept_by_key(&chain, &elsewhere, until, &phrase),
+        ),
+        (
+            until,
+            wallet::accept_by_key(&[3; 32], &account, until, &phrase),
+        ),
+        (
+            until,
+            wallet::accept_by_key(&chain, &account, until, &other),
+        ),
+        // An agreement for one height, stretched to a later one.
+        (
+            until + 1_000,
+            wallet::accept_by_key(&chain, &account, until, &phrase),
+        ),
     ] {
-        let forged = prompt(&sim, account, &passkey, Call::AddOwner { owner, accept });
+        let call = Call::AddOwner {
+            owner,
+            expires,
+            accept,
+        };
+        let forged = prompt(&sim, account, &passkey, call);
         assert_eq!(check(&sim, &forged), Err("wallet/NotAccepted"));
         assert!(sim.try_block(200, 1, vec![forged]).is_err());
     }
@@ -281,16 +313,18 @@ fn a_secret_phrases_key_is_added_after_the_wait_and_then_owns() {
     let squatter = sim.local.player_key(3);
     let squat = Call::AddOwner {
         owner,
-        accept: wallet::accept_by_key(&sim.chain.config.chain_id, &account, &phrase),
+        expires: until,
+        accept: wallet::accept_by_key(&chain, &account, until, &phrase),
     };
-    let tx = Tx::sign(&sim.chain.config.chain_id, &squatter, 0, squat);
+    let tx = Tx::sign(&chain, &squatter, 0, squat);
     assert_eq!(check(&sim, &tx), Err("wallet/NotAccepted"));
     // A passkey agrees by an assertion over the account's challenge.
     let device = self::passkey(13);
-    let challenge = wallet::accept_challenge(&sim.chain.config.chain_id, &account);
+    let challenge = wallet::accept_challenge(&chain, &account, until);
     let agreed = device.assert(RP, ORIGIN, &challenge);
     let add_device = |assertion: Assertion| Call::AddOwner {
         owner: Owner::Passkey(device.public()),
+        expires: until,
         accept: wallet::Accept::Passkey {
             auth_data: assertion.auth_data,
             client_data: assertion.client_data,
@@ -871,13 +905,14 @@ fn vectors() -> String {
     let by_passkey = Tx::with_assertion(account, pk, 3, call.clone(), assertion);
     assert_eq!(by_passkey.check(&chain_id, &WalletRules::settled()), Ok(()));
     assert_eq!(by_key.check(&chain_id, &WalletRules::settled()), Ok(()));
-    let accept = wallet::accept_by_key(&chain_id, &account, &key);
+    let accept = wallet::accept_by_key(&chain_id, &account, 9_000, &key);
     let wallet::Accept::Key { signature: agreed } = &accept else {
         panic!("a plain key's agreement");
     };
     let agreed = agreed.clone();
     let add = Call::AddOwner {
         owner: Owner::Key(public(&key)),
+        expires: 9_000,
         accept,
     };
     Json::obj([
@@ -904,12 +939,13 @@ fn vectors() -> String {
         ),
         (
             "acceptBytes",
-            Json::from(hex(&wallet::accept_bytes(&chain_id, &account))),
+            Json::from(hex(&wallet::accept_bytes(&chain_id, &account, 9_000))),
         ),
+        ("acceptExpires", Json::from(9_000u32)),
         ("acceptSignature", Json::from(hex(&agreed))),
         (
             "acceptChallenge",
-            Json::from(hex(&wallet::accept_challenge(&chain_id, &account))),
+            Json::from(hex(&wallet::accept_challenge(&chain_id, &account, 9_000))),
         ),
         ("addOwnerCall", Json::from(hex(&add.encode()))),
         ("cases", Json::Arr(cases().iter().map(json_case).collect())),
@@ -991,4 +1027,45 @@ fn what_chromium_wrote_has_the_fixed_shape() {
         let auth = bytes(sample, "authData");
         assert_eq!(auth[32] & 5, 5);
     }
+}
+
+/// How long checking a passkey's proof takes on this machine, and what a block may carry. Run
+/// with `--release -- --ignored --nocapture`; the figure is in `docs/build/WALLET.md`.
+#[test]
+#[ignore = "a measurement"]
+fn what_checking_a_passkeys_proof_costs() {
+    let passkey = passkey(21);
+    let pk = passkey.public();
+    let rules = WalletRules::settled();
+    let assertions: Vec<([u8; 32], Assertion)> = (0..200u8)
+        .map(|n| ([n; 32], passkey.assert(RP, ORIGIN, &[n; 32])))
+        .collect();
+    let began = std::time::Instant::now();
+    let rounds = 10;
+    for _ in 0..rounds {
+        for (challenge, a) in &assertions {
+            wallet::check_assertion(
+                &rules,
+                &pk,
+                challenge,
+                &a.auth_data,
+                &a.client_data,
+                &a.signature,
+            )
+            .unwrap();
+        }
+    }
+    let each = began.elapsed() / (rounds * assertions.len() as u32);
+    let key = ed25519::PrivateKey::from_seed(5);
+    let txs: Vec<Tx> = (0..200u64)
+        .map(|n| Tx::sign(&[1; 32], &key, n, Call::Kernel(TxBody::CancelWaiting)))
+        .collect();
+    let began = std::time::Instant::now();
+    for _ in 0..rounds {
+        for tx in &txs {
+            assert!(tx.verify(&[1; 32], &rules));
+        }
+    }
+    let ed = began.elapsed() / (rounds * txs.len() as u32);
+    println!("a passkey's proof: {each:?}; an ed25519 transaction: {ed:?}");
 }

@@ -7,7 +7,7 @@ use crate::codec::{Reader, Writer};
 use mine_kernel::{
     state::{Hold, LaneUse, Notice, Seat, Session, Share, Table, Waiting},
     Account, AccountId, Asset, Authoriser, Authority, Change, EmberRule, GameId, Instructions,
-    KeyGrant, KeyRing, Lobby, Owner, OwnerChange, OwnerSet, Payee, Pending, PlaceHolder,
+    KeyGrant, KeyRing, Lobby, Owner, OwnerChange, OwnerSet, Payee, Pending, PlaceHolder, Prompted,
     SessionKey, Stake, State, TableKind, TxBody,
 };
 
@@ -154,6 +154,9 @@ pub fn keys(ring: &KeyRing) -> Vec<u8> {
         }
     }
     w.u64(ring.floor);
+    w.u64(ring.prompted.day);
+    w.u128(ring.prompted.spent);
+    w.u128(ring.prompted.tipped);
     w.count(ring.keys.len());
     for k in &ring.keys {
         w.fixed(&k.key.0);
@@ -167,12 +170,13 @@ pub fn keys(ring: &KeyRing) -> Vec<u8> {
         w.u128(k.tipped);
         w.u64(k.general_epoch);
         w.u32(k.general);
+        w.bool(k.prompted);
     }
     w.0
 }
 
 /// The bytes one session key takes in its account's leaf.
-pub const SESSION_KEY_BYTES: usize = 32 + 1 + 16 + 16 + 8 + 8 + 8 + 16 + 16 + 8 + 4;
+pub const SESSION_KEY_BYTES: usize = 32 + 1 + 16 + 16 + 8 + 8 + 8 + 16 + 16 + 8 + 4 + 1;
 
 /// An account's session keys from their leaf.
 pub fn read_keys(leaf: &[u8]) -> Option<KeyRing> {
@@ -186,6 +190,11 @@ pub fn read_keys(leaf: &[u8]) -> Option<KeyRing> {
         _ => return None,
     };
     let floor = r.u64()?;
+    let prompted = Prompted {
+        day: r.u64()?,
+        spent: r.u128()?,
+        tipped: r.u128()?,
+    };
     let mut keys = Vec::new();
     for _ in 0..r.count_of(SESSION_KEY_BYTES)? {
         keys.push(SessionKey {
@@ -200,12 +209,14 @@ pub fn read_keys(leaf: &[u8]) -> Option<KeyRing> {
             tipped: r.u128()?,
             general_epoch: r.u64()?,
             general: r.u32()?,
+            prompted: r.bool()?,
         });
     }
     r.done().then_some(KeyRing {
         authoriser,
         floor,
         keys,
+        prompted,
     })
 }
 

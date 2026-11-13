@@ -120,7 +120,9 @@ pub const ACCEPT_NAMESPACE: &[u8] = b"DRAUPNIR_ACCEPT";
 /// the account, under a namespace of its own. Without it anyone could write anyone's key into
 /// an account of their own, and a player looking for "the account my key owns" could be led
 /// into one that a stranger owns too. It names no nonce: it says "this key agrees to be an
-/// owner of this account on this chain", and says it for as long as the key exists.
+/// owner of this account on this chain, if asked for by this height": past `expires` it adds
+/// nobody, so an owner that was removed cannot be put back by anyone holding the agreement it
+/// once gave.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Accept {
     /// A plain key's ed25519 signature.
@@ -139,36 +141,44 @@ pub enum Accept {
     },
 }
 
-/// The bytes an owner being added to `account` agrees to.
-pub fn accept_bytes(chain_id: &[u8; 32], account: &Key) -> Vec<u8> {
-    [&chain_id[..], &account[..]].concat()
+/// The bytes an owner being added to `account` agrees to: the chain, the account, and the last
+/// height at which a block may carry the request.
+pub fn accept_bytes(chain_id: &[u8; 32], account: &Key, expires: u64) -> Vec<u8> {
+    [&chain_id[..], &account[..], &expires.to_be_bytes()[..]].concat()
 }
 
 /// The WebAuthn challenge a passkey being added to `account` signs.
-pub fn accept_challenge(chain_id: &[u8; 32], account: &Key) -> [u8; 32] {
+pub fn accept_challenge(chain_id: &[u8; 32], account: &Key, expires: u64) -> [u8; 32] {
     sha256(&[&union_unique(
         ACCEPT_NAMESPACE,
-        &accept_bytes(chain_id, account),
+        &accept_bytes(chain_id, account, expires),
     )])
 }
 
 /// A plain key's agreement to be an owner of `account`.
-pub fn accept_by_key(chain_id: &[u8; 32], account: &Key, key: &ed25519::PrivateKey) -> Accept {
+pub fn accept_by_key(
+    chain_id: &[u8; 32],
+    account: &Key,
+    expires: u64,
+    key: &ed25519::PrivateKey,
+) -> Accept {
     use commonware_codec::Encode;
     use commonware_cryptography::Signer as _;
     Accept::Key {
         signature: key
-            .sign(ACCEPT_NAMESPACE, &accept_bytes(chain_id, account))
+            .sign(ACCEPT_NAMESPACE, &accept_bytes(chain_id, account, expires))
             .encode()
             .to_vec(),
     }
 }
 
-/// Whether `owner` agreed to be an owner of `account` on this chain.
+/// Whether `owner` agreed to be an owner of `account` on this chain, if asked for by `expires`.
+/// Whether that height has passed is the block's to say (`Chain::carriable`, `execute`).
 pub fn check_accept(
     rules: &WalletRules,
     chain_id: &[u8; 32],
     account: &Key,
+    expires: u64,
     owner: &mine_kernel::Owner,
     accept: &Accept,
 ) -> Result<(), Refused> {
@@ -178,7 +188,7 @@ pub fn check_accept(
             let signature = dec::<ed25519::Signature>(signature).ok_or(Refused::BadSignature)?;
             if key.verify(
                 ACCEPT_NAMESPACE,
-                &accept_bytes(chain_id, account),
+                &accept_bytes(chain_id, account, expires),
                 &signature,
             ) {
                 Ok(())
@@ -196,7 +206,7 @@ pub fn check_accept(
         ) => check_assertion(
             rules,
             pk,
-            &accept_challenge(chain_id, account),
+            &accept_challenge(chain_id, account, expires),
             auth_data,
             client_data,
             signature,

@@ -48,6 +48,23 @@ const LOBBY: Lobby = Lobby { tier: 1, room: 0 };
 fn account(s: &mut State) -> &mut Account {
     s.accounts.get_mut(&a(1)).unwrap()
 }
+/// The account's written owners, written down first if they were not.
+fn written(s: &mut State) -> &mut mine_kernel::OwnerSet {
+    let ring = ring(s);
+    if !matches!(ring.authoriser, Authoriser::Owners(_)) {
+        ring.authoriser = Authoriser::Owners(mine_kernel::OwnerSet {
+            owners: vec![mine_kernel::Owner::Key([1; 32])],
+            pending: None,
+            spare_epoch: 0,
+            spare: 0,
+        });
+    }
+    match &mut ring.authoriser {
+        Authoriser::Owners(set) => set,
+        Authoriser::AccountKey => unreachable!("just written"),
+    }
+}
+
 fn ring(s: &mut State) -> &mut KeyRing {
     s.keys.get_mut(&a(1)).unwrap()
 }
@@ -113,7 +130,9 @@ fn populated() -> Chain {
                 tipped: 1,
                 general_epoch: 0,
                 general: 1,
+                prompted: false,
             }],
+            prompted: mine_kernel::Prompted::default(),
         },
     );
     s.stakes.insert(a(3), Stake::default());
@@ -316,14 +335,37 @@ fn mutations() -> Vec<Mutation> {
         won_from_pool => |s| account(s).won_from_pool += 1,
         repaid => |s| account(s).repaid += 1,
     }));
-    // The authoriser has one kind today, so there is no other value to change it to. It is
-    // written to the leaf as a tag all the same (`kcodec::keys`).
+    // The authoriser is the owner the account is named by, or its written owners with what
+    // waits: both are in the leaf (`kcodec::keys`).
     all.extend(fields!(KeyRing {
+        authoriser => |s| {
+            written(s);
+        },
         floor => |s| ring(s).floor += 1,
         keys => |s| {
             ring(s).keys.pop();
         },
-    } not leaves: authoriser));
+        prompted => |s| ring(s).prompted.day += 1,
+    }));
+    {
+        use mine_kernel::Prompted;
+        all.extend(fields!(Prompted {
+        day => |s| ring(s).prompted.day += 2,
+        spent => |s| ring(s).prompted.spent += 1,
+        tipped => |s| ring(s).prompted.tipped += 1,
+        }));
+    }
+    use mine_kernel::OwnerSet;
+    all.extend(fields!(OwnerSet {
+        owners => |s| written(s).owners.push(mine_kernel::Owner::Passkey([2; 33])),
+        pending => |s| written(s).pending = Some(mine_kernel::Pending {
+            change: mine_kernel::OwnerChange::Remove(mine_kernel::Owner::Key([1; 32])),
+            lands: 77,
+            by: mine_kernel::Owner::Key([1; 32]),
+        }),
+        spare_epoch => |s| written(s).spare_epoch += 1,
+        spare => |s| written(s).spare += 1,
+    }));
     all.extend(fields!(SessionKey {
         key => |s| ring(s).keys[0].key = a(41),
         scope => |s| ring(s).keys[0].scope ^= 4,
@@ -336,6 +378,7 @@ fn mutations() -> Vec<Mutation> {
         tipped => |s| ring(s).keys[0].tipped += 1,
         general_epoch => |s| ring(s).keys[0].general_epoch += 1,
         general => |s| ring(s).keys[0].general += 1,
+        prompted => |s| ring(s).keys[0].prompted ^= true,
     }));
     all.extend(fields!(Instructions {
         mining_stake_bps => |s| account(s).instructions.mining_stake_bps += 1,

@@ -779,6 +779,72 @@ impl Chain {
             .map_err(|why| format!("kernel/{why:?}"))
     }
 
+    /// Whether a counted transaction of an account could be carried on this state, in the block
+    /// after this one, **and would cost its sender something**: the kernel takes a nonce and an
+    /// allowance only once a transaction is past its account, its signer, its nonce, its lane
+    /// and its allowance. One it refuses before that costs nothing, so a mempool that held it
+    /// would put it in every block for ever. A validator asks this before it takes a counted
+    /// transaction in and again before it puts one in a block. What is not an account's counted
+    /// transaction passes.
+    pub fn carriable(&self, tx: &Tx) -> Result<(), &'static str> {
+        const SPENT: &str = "kernel/AllowanceSpent";
+        let (account, height) = (AccountId(tx.signer), self.head.height + 1);
+        let body = match &tx.call {
+            Call::Kernel(TxBody::Enter { .. }) => return Err("node/bare-enter"),
+            Call::Kernel(TxBody::AddOwner { .. }) => return Err("node/bare-add-owner"),
+            Call::Enter { pinned, .. } if *pinned != self.config.rules_hash => {
+                return Err("node/pinned-other-rules")
+            }
+            Call::AddOwner { expires, .. } if *expires < height => {
+                return Err("wallet/AcceptExpired")
+            }
+            Call::Kernel(body) => Some(body.clone()),
+            Call::AddOwner { owner, .. } => Some(TxBody::AddOwner { owner: *owner }),
+            Call::Enter { .. } => None,
+            _ => return Ok(()),
+        };
+        let record = self
+            .kernel
+            .accounts
+            .get(&account)
+            .ok_or("kernel/NoAccount")?;
+        let allowance = self.kernel.params.general_allowance;
+        let general = tx.call.lane() == Lane::General;
+        if let Some(key) = tx.session {
+            // Whether the key is the account's was asked already (`may_sign`).
+            let used = self
+                .kernel
+                .keys
+                .get(&account)
+                .and_then(|ring| ring.get(&AccountId(key)))
+                .filter(|live| live.general_epoch == self.kernel.epoch)
+                .map_or(0, |live| live.general);
+            return if general && used >= allowance {
+                Err(SPENT)
+            } else {
+                Ok(())
+            };
+        }
+        let (owner, home) = tx
+            .proved()
+            .unwrap_or((mine_kernel::Owner::Key(tx.signer), account));
+        if !self.kernel.owns(&account, &owner, &home, height) {
+            return Err("kernel/NotOwner");
+        }
+        let used = if record.lane.general_epoch == self.kernel.epoch {
+            record.lane.general
+        } else {
+            0
+        };
+        let spare = body
+            .as_ref()
+            .is_some_and(|body| self.kernel.has_spare(&account, &owner, body));
+        if general && used >= allowance && !spare {
+            return Err(SPENT);
+        }
+        Ok(())
+    }
+
     /// How strong the owner that signed a transaction is among its account's owners, lower
     /// being stronger (the kernel's `OwnerSet::rank`). A proposer takes an account's
     /// transactions from its strongest owner first.
@@ -1336,6 +1402,8 @@ impl Chain {
             || lanes(Lane::Chain) > CHAIN_LANE
             || lanes(Lane::Mining) > self.config.node.claims_per_block as usize
             || lanes(Lane::Answers) > self.config.node.answers_per_block as usize
+            || block.txs.iter().map(Tx::passkey_checks).sum::<usize>()
+                > self.config.node.passkeys_per_block as usize
             || block.encode().len() > MAX_BLOCK_BYTES
         {
             return Err("a lane of the block is over its space".into());
@@ -1438,6 +1506,9 @@ impl Chain {
                     // An owner is added only with its agreement, which the call that carries
                     // it had checked with the transaction's signature.
                     Call::Kernel(TxBody::AddOwner { .. }) => Err("node/bare-add-owner".into()),
+                    Call::AddOwner { expires, .. } if *expires < block.height => {
+                        Err("wallet/AcceptExpired".into())
+                    }
                     Call::AddOwner { owner, .. } => {
                         items.push(by(mine_kernel::Tx {
                             signer,
