@@ -14,6 +14,7 @@ pub mod blackjack;
 pub mod craps;
 pub mod double;
 pub mod dragon_tiger;
+pub mod hold_the_line;
 pub mod house;
 pub mod kit;
 pub mod read;
@@ -22,6 +23,7 @@ pub mod roulette;
 pub use blackjack::Blackjack;
 pub use craps::Craps;
 pub use dragon_tiger::DragonTiger;
+pub use hold_the_line::HoldTheLine;
 pub use roulette::Roulette;
 
 use mine_core::{check_action, Action, GameModule, Seat};

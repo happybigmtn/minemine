@@ -121,6 +121,11 @@ fn blackjack_pays_two_from_four_seats_at_the_six_the_chain_seats() {
 }
 
 #[test]
+fn hold_the_line_pays_two_from_four_seats() {
+    assert_eq!(check("skill-hold-the-line"), [1, 1, 2, 2, 2]);
+}
+
+#[test]
 fn every_game_in_the_catalogue_is_in_the_vectors() {
     let vectors = vectors();
     let named: Vec<&str> = games::catalogue()
