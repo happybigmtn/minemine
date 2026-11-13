@@ -171,8 +171,9 @@ pub const FIRST_CHECK_MINUTES: u8 = 2;
 
 /// A new account's first check passed (decision 138): its waiting shares land as a checked
 /// account's would have, provisional until their hour's check, which still voids them if it
-/// fails. They count as checked now, toward what the account may have in play unchecked
-/// (decision 75), and the hour's check counts only the rest of the hour.
+/// fails. One minute's worth of them counts as checked now, toward what the account may have
+/// in play unchecked (decision 75): the proof is of one minute, and a second minute credited
+/// before it landed is not proven. The hour's check counts the rest of the hour.
 ///
 /// Refused, changing nothing, for an account that has passed a check (so never twice), for the
 /// fleet's and the project's keys, and for an account with nothing waiting or with more than
@@ -200,16 +201,22 @@ pub(crate) fn first_check(
     if waiting == 0 || minutes > FIRST_CHECK_MINUTES as u32 {
         return Err(Refusal::BadFirstCheck);
     }
+    // The proof is of one minute: one minute's worth is counted as checked, the average of the
+    // minutes credited, never the unproven second minute's too (decision 75 bounds unchecked
+    // play by what was checked). It goes to the earliest share, the proven minute's.
+    let mut counted = waiting / minutes.max(1) as Amount;
     // Checked first, so that an instruction that stakes what lands sees the account as checked.
     let account = s.account(id);
-    account.checked = add(account.checked, waiting);
+    account.checked = add(account.checked, counted);
     for (epoch, mut share) in open {
         let amount = core::mem::take(&mut share.waiting);
         if amount == 0 {
             continue;
         }
         s.mining.pending = sub(s.mining.pending, amount);
-        share.first = add(share.first, amount);
+        let here = counted.min(amount);
+        counted -= here;
+        share.first = add(share.first, here);
         let rest = land_in(s, id, &mut share, amount);
         s.shares.insert((epoch, id), share);
         if rest > 0 {

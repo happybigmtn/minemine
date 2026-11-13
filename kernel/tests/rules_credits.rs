@@ -680,3 +680,59 @@ fn after_a_first_check_an_account_has_in_play_unchecked_no_more_than_that_check_
     let hold = c.s.holds[&(batched(1), u(1))];
     assert_eq!((hold.mined, hold.fresh), (0, 10 * MINE));
 }
+
+/// Review of decision 138: a first check proves one minute whole, so it counts one minute's
+/// share as checked (decision 75), even when a second minute closed before it landed. The
+/// second minute lands with it, provisional, but is not proven and gives no allowance; its
+/// hour's check counts it if it passes, and a void leaves only the proven minute counted.
+#[test]
+fn a_first_check_over_two_minutes_counts_one_minute_as_checked() {
+    let mut c = Chain::settled();
+    c.open_tables();
+    let epoch = c.s.epoch + 1;
+    c.goto(epoch / 24, epoch % 24, vec![]);
+    let start = c.s.time_ms;
+    let five = [u(1), u(2), u(3), u(4), u(5)];
+    // Minute 0: five accounts, 50 each. Minute 1: account 1 alone, 250. Both wait.
+    c.at(start + MINUTE, None, vec![landing(epoch, 0, &five)]);
+    c.at(start + 2 * MINUTE, None, vec![landing(epoch, 1, &[u(1)])]);
+    let effects = c.ok(vec![first(u(1))]);
+    assert_eq!(
+        effects
+            .iter()
+            .filter(|e| matches!(e, Effect::FirstChecked { landed, minutes: 2, .. } if *landed == 300 * MINE))
+            .count(),
+        1
+    );
+    // Both minutes landed, provisional.
+    assert_eq!(c.mined_of(u(1)), (0, 300 * MINE));
+    // One minute counted as checked: the average of the two, no more than what was proven
+    // could be worth on its own once spread over the minutes credited.
+    let a = c.s.accounts[&u(1)].clone();
+    assert_eq!(a.checked, 150 * MINE);
+    assert_eq!(c.s.shares[&(epoch, u(1))].first, 150 * MINE);
+    // The hour voids: the count of the one proven minute stands, not the unproven one's.
+    to_check(&mut c, epoch);
+    c.ok(vec![check(epoch, &[u(2), u(3), u(4), u(5)])]);
+    assert_eq!(c.s.accounts[&u(1)].checked, 150 * MINE);
+}
+
+#[test]
+fn a_first_check_over_two_minutes_then_a_pass_counts_the_hour_once() {
+    let mut c = Chain::settled();
+    c.after(MINUTE, vec![]);
+    c.ok(vec![landing(0, 0, &[u(1)])]);
+    c.at(
+        c.time_of(0, 0) + 2 * MINUTE,
+        None,
+        vec![landing(0, 1, &[u(1)])],
+    );
+    c.ok(vec![first(u(1))]);
+    assert_eq!(c.s.accounts[&u(1)].checked, 250 * MINE);
+    assert_eq!(c.mined_of(u(1)), (0, 500 * MINE));
+    to_check(&mut c, 0);
+    c.ok(vec![check(0, &[u(1)])]);
+    assert_eq!(c.s.accounts[&u(1)].checked, 500 * MINE);
+    assert_eq!(c.mined_of(u(1)), (500 * MINE, 0));
+    assert_eq!(c.s.supply.mined, 500 * MINE);
+}

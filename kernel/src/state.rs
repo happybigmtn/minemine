@@ -466,8 +466,9 @@ pub struct Share {
     pub withheld: Amount,
     /// What the account won in this hour with unchecked MINE, kept until the hour is final.
     pub held: Amount,
-    /// What of these shares the account's first check landed and counted as checked
-    /// (`Account::checked`). The hour's check counts the rest, so nothing is counted twice.
+    /// What of these shares the account's first check counted as checked (`Account::checked`):
+    /// one minute's worth, though it may have landed two. The hour's check counts the rest, so
+    /// nothing is counted twice.
     pub first: Amount,
 }
 
