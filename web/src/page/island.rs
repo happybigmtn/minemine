@@ -1,13 +1,13 @@
 //! The island's market as a page calls it (`session::island`): text in, JSON as text out.
 use super::{signed, Page};
 use mine_core::Json;
-use mine_kernel::Asset;
+use mine_kernel::Side;
 
-fn asset(text: &str) -> Result<Asset, String> {
+fn side(text: &str) -> Result<Side, String> {
     match text {
-        "mine" => Ok(Asset::Mine),
-        "ember" => Ok(Asset::Ember),
-        _ => Err("not an asset: mine or ember".to_string()),
+        "buy" => Ok(Side::Buy),
+        "sell" => Ok(Side::Sell),
+        _ => Err("not a side: buy or sell".to_string()),
     }
 }
 
@@ -21,21 +21,42 @@ impl Page {
         self.0.market(on);
     }
 
-    /// A signed swap: `sell` is `mine` or `ember`; the amounts are decimals in the smallest
-    /// unit. Nothing moves unless the swap buys at least `min_out`.
-    pub fn swap(
+    /// A signed trade of the forward: `side` is `buy` or `sell`; `mine` is what is posted and
+    /// `least` the fewest shares to accept, decimals in the smallest unit.
+    pub fn fwd_open(
         &mut self,
-        sell: &str,
-        sold: &str,
-        min_out: &str,
+        way: &str,
+        mine: &str,
+        least: &str,
         nonce: u64,
     ) -> Result<String, String> {
-        Ok(signed(self.0.swap(
-            asset(sell)?,
-            amount(sold)?,
-            amount(min_out)?,
+        Ok(signed(self.0.fwd_open(
+            side(way)?,
+            amount(mine)?,
+            amount(least)?,
             nonce,
         )))
+    }
+
+    /// A signed close of `shares` of a side, for at least `least` MINE.
+    pub fn fwd_close(
+        &mut self,
+        way: &str,
+        shares: &str,
+        least: &str,
+        nonce: u64,
+    ) -> Result<String, String> {
+        Ok(signed(self.0.fwd_close(
+            side(way)?,
+            amount(shares)?,
+            amount(least)?,
+            nonce,
+        )))
+    }
+
+    /// A signed claim of what the forward owes the account.
+    pub fn fwd_claim(&mut self, nonce: u64) -> String {
+        signed(self.0.fwd_claim(nonce))
     }
 
     /// A signed stake of MINE.
@@ -48,18 +69,25 @@ impl Page {
         Ok(signed(self.0.unstake(amount(left)?, nonce)))
     }
 
-    /// What a swap would receive if it were its block's only one, by the kernel's arithmetic
-    /// on the pool as last proven: `{"fee","out","height"}`, or `null` before a pool is proven.
-    pub fn quote(&self, sell: &str, sold: &str) -> Result<String, String> {
-        let quote = self.0.quote(asset(sell)?, amount(sold)?);
-        Ok(quote
-            .map(|q| {
-                Json::obj([
-                    ("fee", Json::from(q.fee.to_string())),
-                    ("out", Json::from(q.out.to_string())),
-                    ("height", Json::Int(q.height as i64)),
-                ])
-            })
+    /// What opening a position with `mine` would give at the pool as last proven, by the
+    /// kernel's arithmetic: `{"fee","cost","shares","price","height"}`, or `null`.
+    pub fn fwd_quote(&self, way: &str, mine: &str) -> Result<String, String> {
+        let quote = self.0.fwd_quote(side(way)?, amount(mine)?);
+        Ok(quote.unwrap_or(Json::Null).canonical())
+    }
+
+    /// What closing `shares` would give: `{"gross","fee","out","price","height"}`, or `null`.
+    pub fn fwd_quote_close(&self, way: &str, shares: &str) -> Result<String, String> {
+        let quote = self.0.fwd_quote_close(side(way)?, amount(shares)?);
+        Ok(quote.unwrap_or(Json::Null).canonical())
+    }
+
+    /// What `shares` of a side are paid if the open contract settles at `price`, as a decimal
+    /// in the smallest unit of MINE, or `null`.
+    pub fn fwd_pay(&self, way: &str, shares: &str, price: &str) -> Result<String, String> {
+        let pay = self.0.fwd_pay(side(way)?, amount(shares)?, amount(price)?);
+        Ok(pay
+            .map(|v| Json::from(v.to_string()))
             .unwrap_or(Json::Null)
             .canonical())
     }

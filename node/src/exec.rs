@@ -406,27 +406,48 @@ pub fn settled_key(contract: u32) -> Vec<u8> {
 
 /// The draw the kernel is handed with a block (`BlockInputs::seed`), from which the forward's
 /// bank draws its trade: a hash, under a name of its own, of the chain's id, the forward's
-/// contract, the bank's period and the seed of the consensus view the block builds on.
+/// contract, the bank's period, and the seed of the **parent block's own view** with that
+/// view's term and number.
 ///
-/// **Who knows that seed, and when.** A seed is the threshold signature of a view's
-/// certificate: it is fixed by the view's number and the term's shared key, so nobody chooses
-/// it, and it does not exist until a quorum of validators has signed that view. The seed a
-/// block at height `h` is handed is that of its parent's view (`Chain::seeds_wanted`), or of
-/// the last view skipped since. So it is unknown to everyone, the parent's leader included,
-/// while the parent's transactions are ordered; it becomes known to every validator when the
-/// parent is certified; and the leader of `h` knows it before it proposes, but the kernel
-/// carries the bank's trade out before any transaction of `h`, so knowing it buys no place in
-/// front of it. With no seed (the first block) the draw is all zero and the bank does not
+/// **The timeline of a block in this chain** (`docs/build/FORWARD-BUILD.md`, section 6):
+///
+/// 1. The leader of view `v` fixes the block's transactions and their order, executes it, and
+///    proposes it with the state root that execution gave. So a block is executed, by its
+///    leader and by every validator before it votes, **before its own view's seed exists**.
+/// 2. Validators vote on the proposal; each vote carries a share of the view's seed. The seed
+///    is the threshold signature over the term and the view's number: nobody chooses it, it
+///    is the same whatever the block holds, and it exists only once a quorum has voted in
+///    view `v`. That is after the order of the block of view `v` was fixed.
+/// 3. The next block carries that seed (`Chain::seeds_wanted`) and it enters the state.
+///
+/// A block cannot draw from its own seed, since it is executed before that seed exists. So
+/// the bank's trade at height `h` is drawn from the seed of the view of block `h - 1`, and the
+/// kernel carries it out at the head of block `h`, before any of its transactions. Nobody
+/// knew the draw when the order of block `h - 1` was fixed; the leader of `h` knows it while
+/// it orders `h`, and cannot put anything in front of the trade.
+///
+/// **No re-roll.** The draw does not read the view of block `h` or any view skipped between
+/// the two blocks: whoever proposes `h`, and after however many skipped views, the draw is the
+/// same. Mixing in the view of `h` would hand its leader a re-roll for the price of a skipped
+/// view. With no parent view (the first block) the draw is all zero and the bank does not
 /// trade.
-pub fn bank_draw(chain_id: &Hash, contract: u32, period: u64, seed: &Hash) -> Hash {
-    if seed.iter().all(|byte| *byte == 0) {
+pub fn bank_draw(
+    chain_id: &Hash,
+    contract: u32,
+    period: u64,
+    parent: SeedId,
+    seed: Option<&Hash>,
+) -> Hash {
+    let Some(seed) = seed else {
         return [0; 32];
-    }
+    };
     let mut w = Writer::default();
     w.fixed(b"draupnir/forward/bank-draw/v1");
     w.fixed(chain_id);
     w.u32(contract);
     w.u64(period);
+    w.u64(parent.term);
+    w.u64(parent.view);
     w.fixed(seed);
     let mut draw = keccak256(&w.0);
     // A draw is never all zero, which the kernel reads as none.
@@ -1836,11 +1857,16 @@ impl Chain {
 
         // Money: the kernel's apply, and nothing else.
         // The block's draw, for the forward's bank (`bank_draw`).
+        let parent = SeedId {
+            term: head.term,
+            view: head.view,
+        };
         let seed = bank_draw(
             &self.config.chain_id,
             next.kernel.forward.contract,
             block.height / params.forward.bank_blocks.max(1),
-            &newest,
+            parent,
+            next.seeds.get(&parent),
         );
         let inputs = BlockInputs {
             height: block.height,

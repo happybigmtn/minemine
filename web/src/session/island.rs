@@ -1,22 +1,24 @@
 //! The island's market and the account's stake, for a session: what the page needs to trade
-//! and to stake, held to the same rule as a table. A swap, a stake and a notice to unstake are
-//! signed here; the pool, the bank, the supply and the stake are read from leaves proven under
-//! a certified root; and whether the chain carried a swap or a stake out is decided from what
-//! those leaves show moved, not from a gateway's receipt.
+//! and to stake, held to the same rule as a table. The market is the forward on MINE's launch
+//! price (GDD 9.5). A trade, a close, a claim, a stake and a notice to unstake are signed here;
+//! the contract, its pool, its daily prices, the bank, the account's position, the supply and
+//! the stake are read from leaves proven under a certified root; and whether the chain carried
+//! a trade or a stake out is decided from what those leaves show moved, not from a gateway's
+//! receipt. A quote is the kernel's own arithmetic on the pool as last proven.
 //!
 //! The market's leaves are watched only while the page asks for them ([`Session::market`]) and
-//! no buy-in waits for a seat: a subscription has four leaves, and a waiting buy-in needs three.
+//! no buy-in waits for a seat.
 use super::{AccountHead, Checked, Session, Signed};
 use mine_core::Json;
-use mine_kernel::{num::part, rules::quote, Asset, Stake, TxBody};
+use mine_kernel::{forward, Asset, Forward, Position, Side, Stake, TxBody};
 use mine_node::{
-    exec::{globals_key, stake_key},
+    exec::{forward_key, globals_key, position_key, stake_key},
     kcodec::{self, Market},
     types::Call,
 };
 
 /// What the session keeps of the island between blocks.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Island {
     /// Whether the page asked for the market's leaves.
     on: bool,
@@ -26,17 +28,12 @@ pub struct Island {
     market: Option<Market>,
     /// The account's stake as last proven, with the height. No leaf is a stake of nothing.
     stake: Option<(u64, Stake)>,
-}
-
-/// What a lone swap would receive at the pool as last proven.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Quote {
-    /// The fee, in the asset sold.
-    pub fee: u128,
-    /// What the swap receives if it is the block's only one.
-    pub out: u128,
-    /// The height the pool was proven at.
-    pub height: u64,
+    /// The forward as last proven, with the height and the rewards not yet paid.
+    forward: Option<(u64, Forward, u128)>,
+    /// The account's shares of the forward as last proven, with the height. No leaf is none.
+    position: Option<(u64, Option<Position>)>,
+    /// The same as the block before that proved it, for the verdicts.
+    position_before: Option<(u64, Option<Position>)>,
 }
 
 fn dec(v: u128) -> Json {
@@ -66,6 +63,93 @@ fn market_json(m: &Market) -> Json {
     ])
 }
 
+/// The forward as the page reads it. Amounts are decimals in the smallest unit; a price is in
+/// 10^-12 USDC for one MINE; shares are units of notional, 10^-9 USDC each.
+fn forward_json(height: u64, f: &Forward, rewards: u128) -> Json {
+    Json::obj([
+        ("height", Json::Int(height as i64)),
+        ("contract", Json::Int(i64::from(f.contract))),
+        ("open", Json::Bool(f.open)),
+        ("openedDay", Json::Int(f.opened_day as i64)),
+        ("day", Json::Int(f.day as i64)),
+        ("floor", dec(f.floor)),
+        ("set", dec(f.set)),
+        (
+            "price",
+            dec(forward::price_of(f.floor, f.pool_buy, f.pool_sell)),
+        ),
+        ("poolBuy", dec(f.pool_buy)),
+        ("poolSell", dec(f.pool_sell)),
+        ("poolIn", dec(f.pool_in)),
+        ("sets", dec(f.sets)),
+        ("pot", dec(f.pot)),
+        ("heldBuy", dec(f.held_buy)),
+        ("heldSell", dec(f.held_sell)),
+        ("steps", Json::Int(i64::from(f.steps))),
+        ("maker", dec(f.maker)),
+        ("bankMine", dec(f.bank.mine)),
+        ("bankBuy", dec(f.bank.buy)),
+        ("bankSell", dec(f.bank.sell)),
+        ("bankBusy", Json::Bool(f.bank.busy)),
+        ("bankTraded", Json::Int(f.bank.traded as i64)),
+        ("dayUnits", dec(f.day_units)),
+        ("dayMine", dec(f.day_mine)),
+        (
+            "prices",
+            Json::Arr(f.prices.iter().map(|p| dec(*p)).collect()),
+        ),
+        ("lastPrice", dec(f.last_price)),
+        ("lastFloor", dec(f.last_floor)),
+        ("lastSet", dec(f.last_set)),
+        ("rewards", dec(rewards)),
+    ])
+}
+
+/// The account's shares as the page reads them, with what the forward owes it now where the
+/// proven leaves say: for the open contract, the MINE between the floors for a step it held
+/// through (`owed`); for the contract that settled last, its whole payout by the kernel's rule
+/// (`due`, with `settled` true).
+fn position_json(p: &Position, f: Option<&Forward>) -> Json {
+    let live = f.is_some_and(|f| f.open && f.contract == p.contract);
+    // The contract that settled last: the one before the open one, or the last listed.
+    let last = f.is_some_and(|f| f.last_price > 0 && p.contract + u32::from(f.open) == f.contract);
+    let mut owed = 0u128;
+    let mut due = None;
+    if let Some(f) = f {
+        if live {
+            owed = p.buy.saturating_mul(p.set.saturating_sub(f.set));
+        } else if last && p.set >= f.last_set {
+            let stepped = p.buy.saturating_mul(p.set - f.last_set);
+            let sum = stepped
+                .checked_add(forward::buy_pay(
+                    p.buy,
+                    f.last_set,
+                    f.last_floor,
+                    f.last_price,
+                ))
+                .and_then(|v| {
+                    v.checked_add(forward::sell_pay(
+                        p.sell,
+                        f.last_set,
+                        f.last_floor,
+                        f.last_price,
+                    ))
+                });
+            due = sum;
+        }
+    }
+    Json::obj([
+        ("contract", Json::Int(i64::from(p.contract))),
+        ("buy", dec(p.buy)),
+        ("sell", dec(p.sell)),
+        ("set", dec(p.set)),
+        ("live", Json::Bool(live)),
+        ("settled", Json::Bool(!live)),
+        ("owed", dec(owed)),
+        ("due", due.map_or(Json::Null, dec)),
+    ])
+}
+
 fn stake_json(s: &Stake) -> Json {
     Json::obj([
         ("staked", dec(s.staked)),
@@ -89,21 +173,37 @@ impl Session {
     /// The leaves of the market to watch now.
     pub(super) fn island_keys(&self) -> Vec<Vec<u8>> {
         if self.island.on && self.entering.is_none() {
-            vec![globals_key(), stake_key(&self.address)]
+            vec![
+                globals_key(),
+                stake_key(&self.address),
+                forward_key(),
+                position_key(&self.address),
+            ]
         } else {
             Vec::new()
         }
     }
 
-    /// A swap in the next block's batch: sell `amount`, and take nothing unless it buys at
-    /// least `min_out` (GDD 9.8).
-    pub fn swap(&mut self, sell: Asset, amount: u128, min_out: u128, nonce: u64) -> Signed {
-        let body = TxBody::Swap {
-            sell,
-            amount,
-            min_out,
+    /// Open a position in the forward: post `mine`, and take nothing unless it gives at least
+    /// `least` shares of `side` (GDD 9.5). Signed by the key that signs play.
+    pub fn fwd_open(&mut self, side: Side, mine: u128, least: u128, nonce: u64) -> Signed {
+        let body = TxBody::FwdOpen { side, mine, least };
+        self.sign(nonce, Call::Kernel(body), "trade", nonce)
+    }
+
+    /// Close `shares` of `side`, and take nothing unless it gives at least `least` MINE.
+    pub fn fwd_close(&mut self, side: Side, shares: u128, least: u128, nonce: u64) -> Signed {
+        let body = TxBody::FwdClose {
+            side,
+            shares,
+            least,
         };
-        self.sign(nonce, Call::Kernel(body), "swap", nonce)
+        self.sign(nonce, Call::Kernel(body), "close", nonce)
+    }
+
+    /// Take what the forward owes the account.
+    pub fn fwd_claim(&mut self, nonce: u64) -> Signed {
+        self.sign(nonce, Call::Kernel(TxBody::FwdClaim), "claim", nonce)
     }
 
     /// Stake MINE. During incubation a stake has no term (GDD 9.6).
@@ -118,22 +218,75 @@ impl Session {
         self.sign_owner(nonce, Call::Kernel(body), "unstake", nonce)
     }
 
-    /// What a swap of `amount` would receive if it were its block's only one, by the kernel's
-    /// own arithmetic on the pool as last proven. None before a pool is proven or the rules
-    /// are checked. Another swap in the same block changes the price for both.
-    pub fn quote(&self, sell: Asset, amount: u128) -> Option<Quote> {
-        let m = self.island.market?;
-        let fee = part(amount, self.island.fee_bps?);
-        let net = amount - fee;
-        let (x1, y1) = match sell {
-            Asset::Mine => (m.pool_embers, m.pool_mine.checked_add(net)?),
-            Asset::Ember => (m.pool_embers.checked_add(net)?, m.pool_mine),
-        };
-        Some(Quote {
-            fee,
-            out: quote(sell, net, x1, y1),
-            height: m.height,
+    /// What opening a position with `mine` would give at the pool as last proven, by the
+    /// kernel's own arithmetic: `{"fee","cost","shares","price","height"}`, where `price` is
+    /// what the pool would show after. None before a pool is proven or the rules are checked,
+    /// or where the offer mints no whole set. Another trade before it changes the answer.
+    pub fn fwd_quote(&self, side: Side, mine: u128) -> Option<Json> {
+        let (height, f, _) = self.island.forward.as_ref()?;
+        let o = forward::open(
+            f.pool_buy,
+            f.pool_sell,
+            f.set,
+            side,
+            mine,
+            self.island.fee_bps?,
+        )?;
+        Some(Json::obj([
+            ("fee", dec(o.fee)),
+            ("cost", dec(o.cost)),
+            ("shares", dec(o.shares)),
+            (
+                "price",
+                dec(forward::price_of(f.floor, o.pool_buy, o.pool_sell)),
+            ),
+            ("height", Json::Int(*height as i64)),
+        ]))
+    }
+
+    /// What closing `shares` would give at the pool as last proven:
+    /// `{"gross","fee","out","price","height"}`.
+    pub fn fwd_quote_close(&self, side: Side, shares: u128) -> Option<Json> {
+        let (height, f, _) = self.island.forward.as_ref()?;
+        let c = forward::close(
+            f.pool_buy,
+            f.pool_sell,
+            f.set,
+            side,
+            shares,
+            self.island.fee_bps?,
+        )?;
+        Some(Json::obj([
+            ("gross", dec(c.gross)),
+            ("fee", dec(c.fee)),
+            ("out", dec(c.gross - c.fee)),
+            (
+                "price",
+                dec(forward::price_of(f.floor, c.pool_buy, c.pool_sell)),
+            ),
+            ("height", Json::Int(*height as i64)),
+        ]))
+    }
+
+    /// What `shares` of `side` in the open contract are paid if it settles at `price`, by the
+    /// kernel's rule. None before the forward is proven.
+    pub fn fwd_pay(&self, side: Side, shares: u128, price: u128) -> Option<u128> {
+        let (_, f, _) = self.island.forward.as_ref()?;
+        shares.checked_mul(f.set)?;
+        Some(match side {
+            Side::Buy => forward::buy_pay(shares, f.set, f.floor, price),
+            Side::Sell => forward::sell_pay(shares, f.set, f.floor, price),
         })
+    }
+
+    /// The account's shares as proven in the block before `height` and in it, if both were.
+    pub(super) fn island_position_moved(
+        &self,
+        height: u64,
+    ) -> Option<(Option<Position>, Option<Position>)> {
+        let (h0, before) = self.island.position_before?;
+        let (h1, after) = self.island.position?;
+        (h0 + 1 == height && h1 == height).then_some((before, after))
     }
 
     /// The stake as proven at `height`, if it was.
@@ -183,6 +336,44 @@ impl Session {
         if let Some((_, stake)) = self.island.stake.filter(|(h, _)| *h == height) {
             said.push(("stake", stake_json(&stake)));
         }
+        match self.watched(height, &forward_key(), message) {
+            Some(Ok(Some(leaf))) => match kcodec::read_forward(&leaf) {
+                Some((f, rewards)) => self.island.forward = Some((height, f, rewards)),
+                None => out.faults.push("the forward's leaf does not read".into()),
+            },
+            // A chain with no forward has no such leaf.
+            Some(Ok(None)) => self.island.forward = None,
+            Some(Err(())) => out.faults.push("the forward's proof does not hold".into()),
+            None => {}
+        }
+        match self.watched(height, &position_key(&self.address), message) {
+            Some(Ok(leaf)) => match leaf.as_deref().map(kcodec::read_position) {
+                None => {
+                    self.island.position_before = self.island.position;
+                    self.island.position = Some((height, None));
+                }
+                Some(Some(position)) => {
+                    self.island.position_before = self.island.position;
+                    self.island.position = Some((height, Some(position)));
+                }
+                Some(None) => out.faults.push("the position's leaf does not read".into()),
+            },
+            Some(Err(())) => out.faults.push("the position's proof does not hold".into()),
+            None => {}
+        }
+        let proven = self
+            .island
+            .forward
+            .as_ref()
+            .filter(|(h, _, _)| *h == height);
+        if let Some((_, f, rewards)) = proven {
+            said.push(("forward", forward_json(height, f, *rewards)));
+        }
+        if let Some((_, position)) = self.island.position.filter(|(h, _)| *h == height) {
+            let json =
+                position.map_or(Json::Null, |p| position_json(&p, proven.map(|(_, f, _)| f)));
+            said.push(("position", json));
+        }
         if !said.is_empty() {
             out.island = Some(Json::obj(said));
         }
@@ -205,9 +396,74 @@ pub(super) fn verdict(
     alone: bool,
     account: Option<(AccountHead, AccountHead)>,
     stake: Option<(Stake, Stake)>,
+    position: Option<(Option<Position>, Option<Position>)>,
     said: Option<bool>,
 ) -> (&'static str, Option<bool>, bool) {
+    let shares = |p: Option<Position>, side: Side| {
+        p.map_or(0, |p| match side {
+            Side::Buy => p.buy,
+            Side::Sell => p.sell,
+        })
+    };
     match *body {
+        // A position opened: the account's ordinary MINE fell and its shares changed (shares
+        // of the side opened rose, or shares of the other side, paired with them, fell). A
+        // refusal moved neither.
+        TxBody::FwdOpen { .. } => {
+            let moved = account
+                .zip(position)
+                .filter(|_| alone)
+                .and_then(|((a, b), (was, now))| {
+                    if was != now {
+                        Some(true)
+                    } else if a.mine == b.mine {
+                        Some(false)
+                    } else {
+                        None
+                    }
+                });
+            match moved {
+                Some(ok) => ("trade", Some(ok), true),
+                None => ("trade", said, false),
+            }
+        }
+        // Shares closed: the side fell by exactly the shares and the MINE rose.
+        TxBody::FwdClose {
+            side, shares: n, ..
+        } => {
+            let moved = account
+                .zip(position)
+                .filter(|_| alone)
+                .and_then(|((a, b), (was, now))| {
+                    if shares(was, side).checked_sub(shares(now, side)) == Some(n)
+                        && n > 0
+                        && b.mine > a.mine
+                    {
+                        Some(true)
+                    } else if was == now && a.mine == b.mine {
+                        Some(false)
+                    } else {
+                        None
+                    }
+                });
+            match moved {
+                Some(ok) => ("close", Some(ok), true),
+                None => ("close", said, false),
+            }
+        }
+        // A claim: carried out if the position changed (paid and gone, or its set brought down
+        // to the contract's) and the MINE rose. A claim with nothing owed moves nothing and is
+        // the gateway's to report.
+        TxBody::FwdClaim => {
+            let moved = account
+                .zip(position)
+                .filter(|_| alone)
+                .and_then(|((a, b), (was, now))| (was != now && b.mine > a.mine).then_some(true));
+            match moved {
+                Some(ok) => ("claim", Some(ok), true),
+                None => ("claim", said, false),
+            }
+        }
         TxBody::Swap {
             sell,
             amount,

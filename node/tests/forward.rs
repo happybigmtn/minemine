@@ -8,8 +8,10 @@ use mine_node::{
     kcodec,
     local::Local,
     sim::Sim,
+    types::seed_id,
     types::Call,
 };
+use mine_table::SeedId;
 
 fn local() -> Local {
     Local {
@@ -103,20 +105,75 @@ fn the_forwards_transactions_are_their_bytes_and_back() {
     }
 }
 
+fn view(term: u64, view: u64) -> SeedId {
+    SeedId { term, view }
+}
+
 #[test]
-fn the_banks_draw_names_the_chain_the_contract_and_the_period_and_no_seed_is_no_draw() {
+fn the_banks_draw_names_the_chain_the_contract_the_period_and_the_parents_view() {
     let (chain, seed) = ([7u8; 32], [9u8; 32]);
-    let draw = bank_draw(&chain, 1, 5, &seed);
+    let draw = bank_draw(&chain, 1, 5, view(1, 40), Some(&seed));
     assert_ne!(draw, [0; 32]);
     assert_ne!(draw, seed);
-    // Another chain, contract, period or seed is another draw.
-    assert_ne!(draw, bank_draw(&[8; 32], 1, 5, &seed));
-    assert_ne!(draw, bank_draw(&chain, 2, 5, &seed));
-    assert_ne!(draw, bank_draw(&chain, 1, 6, &seed));
-    assert_ne!(draw, bank_draw(&chain, 1, 5, &[10; 32]));
-    assert_eq!(draw, bank_draw(&chain, 1, 5, &seed));
+    // Another chain, contract, period, view or seed is another draw.
+    assert_ne!(draw, bank_draw(&[8; 32], 1, 5, view(1, 40), Some(&seed)));
+    assert_ne!(draw, bank_draw(&chain, 2, 5, view(1, 40), Some(&seed)));
+    assert_ne!(draw, bank_draw(&chain, 1, 6, view(1, 40), Some(&seed)));
+    assert_ne!(draw, bank_draw(&chain, 1, 5, view(2, 40), Some(&seed)));
+    assert_ne!(draw, bank_draw(&chain, 1, 5, view(1, 41), Some(&seed)));
+    assert_ne!(draw, bank_draw(&chain, 1, 5, view(1, 40), Some(&[10; 32])));
+    assert_eq!(draw, bank_draw(&chain, 1, 5, view(1, 40), Some(&seed)));
     // With no seed there is no draw, and the kernel's bank does not trade on none.
-    assert_eq!(bank_draw(&chain, 1, 5, &[0; 32]), [0; 32]);
+    assert_eq!(bank_draw(&chain, 1, 5, view(1, 40), None), [0; 32]);
+}
+
+#[test]
+fn the_draw_of_a_trading_block_is_of_a_seed_that_did_not_exist_when_its_parents_order_was_fixed() {
+    let every = mine_kernel::ForwardParams::staged().bank_blocks;
+    let mut sim = Sim::new(local());
+    // Up to the block before the bank's: its parent.
+    while (sim.chain.head.height + 2) % every != 1 {
+        sim.block(200, vec![]);
+    }
+    sim.block(200, vec![]);
+    let parent = sim.last.clone().unwrap();
+    let parent_view = view(parent.term, parent.view);
+    assert_eq!((parent.height + 1) % every, 1);
+    // The parent, as proposed and as executed, holds no seed of its own view: neither the
+    // block's bytes nor the state it leaves. Its order was fixed with that seed nowhere.
+    assert!(parent.seeds.iter().all(|s| seed_id(s) != parent_view));
+    assert!(!sim.chain.seeds.contains_key(&parent_view));
+    let before = sim.chain.kernel.forward.bank;
+    // The trading block carries it, and the bank's trade is drawn from it and nothing later.
+    let (block, next, _) = sim.build(200, 1, vec![]).unwrap();
+    assert!(block.seeds.iter().any(|s| seed_id(s) == parent_view));
+    let seed = next.seeds[&parent_view];
+    let draw = bank_draw(
+        &sim.chain.config.chain_id,
+        sim.chain.kernel.forward.contract,
+        block.height / every,
+        parent_view,
+        Some(&seed),
+    );
+    let mut by_hand = sim.chain.kernel.clone();
+    mine_kernel::apply_in_place(
+        &mut by_hand,
+        &mine_kernel::BlockInputs {
+            height: block.height,
+            time_ms: block.timestamp,
+            beacon: None,
+            seed: draw,
+            items: vec![],
+        },
+    );
+    assert_ne!(next.kernel.forward.bank, before);
+    assert_eq!(next.kernel.forward.bank, by_hand.forward.bank);
+    // No re-roll: the same height proposed three views later, by another leader, after two
+    // skipped views whose seeds it also carries, draws the same trade.
+    let (late, skipped, _) = sim.build(200, 3, vec![]).unwrap();
+    assert_ne!(late.leader, block.leader);
+    assert_eq!(late.seeds.len(), block.seeds.len() + 2);
+    assert_eq!(skipped.kernel.forward.bank, next.kernel.forward.bank);
 }
 
 /// The bank's state after `blocks` blocks, each `dt` after the last, with a player's trade in

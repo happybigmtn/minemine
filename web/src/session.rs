@@ -1457,6 +1457,7 @@ impl Session {
                     alone,
                     account_moved,
                     stake_moved,
+                    self.island_position_moved(height),
                     said.as_ref().map(|s| s.0),
                 ),
                 // A claim and an answer: whether they took is read from the account's claims
