@@ -760,6 +760,8 @@ impl GameModule for DragonTiger {
             round: s.round as u32,
             rounds: o.rounds as u32,
             multiplier: weight(s) / o.weights.first().copied().unwrap_or(1),
+            part: None,
+            grace_ms: None,
         }
     }
 

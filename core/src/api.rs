@@ -116,10 +116,28 @@ pub struct PhaseSpec {
     pub round: u32,
     pub rounds: u32,
     pub multiplier: i64,
+    /// Where the round is in the heat, for a table on the kit: `opening`, `middle`, `finish` or
+    /// `tie`. None, and absent from the JSON, for a table not on the kit.
+    pub part: Option<&'static str>,
+    /// An act phase that ends early once every live seat is ready ends this many ms after the
+    /// action that made it so, and an action in that time starts the wait again, up to the
+    /// phase's own `ms`. None, and absent from the JSON: the phase ends at that action.
+    pub grace_ms: Option<i64>,
 }
 
 impl PhaseSpec {
     pub fn to_json(&self) -> Json {
+        let mut o = self.base_json();
+        if let (Json::Obj(map), Some(part)) = (&mut o, self.part) {
+            map.insert("part".to_string(), Json::from(part));
+        }
+        if let (Json::Obj(map), Some(grace)) = (&mut o, self.grace_ms) {
+            map.insert("graceMs".to_string(), Json::Int(grace));
+        }
+        o
+    }
+
+    fn base_json(&self) -> Json {
         Json::obj([
             ("id", Json::from(&self.id)),
             (
@@ -542,6 +560,11 @@ pub trait GameModule {
     }
     /// Whether `seat` has sent all it can in the current act phase. None: a phase always runs its clock.
     fn ready(&self, _state: &Self::State, _seat: Seat) -> Option<bool> {
+        None
+    }
+    /// A key for each seat that orders seats level on score: the higher key ranks first, and
+    /// only seats level on both share a place. None: level scores share.
+    fn tiebreak(&self, _state: &Self::State) -> Option<Vec<i64>> {
         None
     }
     /// The whole state as JSON, for conformance checks and state hashes.

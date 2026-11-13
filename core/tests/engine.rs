@@ -46,6 +46,8 @@ impl GameModule for Counter {
             round: s.0,
             rounds: 3,
             multiplier: 1,
+            part: None,
+            grace_ms: None,
         }
     }
     fn legal(&self, _s: &Self::State, _seat: Seat) -> Vec<ActionSpec> {

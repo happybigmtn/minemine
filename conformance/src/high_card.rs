@@ -178,6 +178,8 @@ impl GameModule for HighCard {
             round: s.round as u32,
             rounds: s.o.rounds as u32,
             multiplier: multiplier(s),
+            part: None,
+            grace_ms: None,
         }
     }
 

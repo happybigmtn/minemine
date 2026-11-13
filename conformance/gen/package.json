@@ -4,7 +4,8 @@
   "type": "module",
   "description": "Generates the vectors the Rust core is held to, from platform/core and games/roulette.",
   "scripts": {
-    "gen": "node --import ./hooks.mjs gen.ts"
+    "gen": "node --import ./hooks.mjs gen.ts",
+    "skill": "node --import ./hooks.mjs skill.ts"
   },
   "dependencies": {
     "@noble/hashes": "2.4.0"

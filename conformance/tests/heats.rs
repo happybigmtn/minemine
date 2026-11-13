@@ -111,7 +111,7 @@ impl<G: GameModule + Clone> Player<G> {
             ("e", e.clone()),
             ("s", state.clone()),
             ("c", c.clone()),
-            ("v", Json::Arr(views)),
+            ("v", Json::Arr(views.clone())),
             ("k", k),
         ]);
         let digest = keccak256(out.canonical().as_bytes());
@@ -126,8 +126,9 @@ impl<G: GameModule + Clone> Player<G> {
         self.step += 1;
         if let Some(full) = v.get("full") {
             let f = &list(full)[step];
-            for (key, got) in [("e", &e), ("s", &state), ("c", &c)] {
-                if field(f, key) != got {
+            let shown = Json::Arr(views.clone());
+            for (key, got) in [("e", &e), ("s", &state), ("c", &c), ("v", &shown)] {
+                if f.get(key).is_some_and(|want| want != got) {
                     return Err(format!(
                         "{key} differs\n  rust {}\n  ts   {}",
                         got.canonical(),
@@ -155,6 +156,9 @@ fn play(v: &Json) -> Result<Counts, String> {
         "craps" => play_game(v, mine_craps::Craps),
         "dragon-tiger" => play_game(v, mine_dragon_tiger::DragonTiger),
         "dream-catcher" => play_game(v, mine_dream_catcher::DreamCatcher),
+        "skill-roulette" => play_game(v, mine_skill::Roulette),
+        "skill-dragon-tiger" => play_game(v, mine_skill::DragonTiger),
+        "skill-craps" => play_game(v, mine_skill::Craps),
         "high-card" => play_game(
             v,
             HighCard {
@@ -335,8 +339,22 @@ fn play_game<G: GameModule + Clone>(v: &Json, game: G) -> Result<Counts, String>
 
 #[test]
 fn rust_heats_match_the_typescript_engine() {
+    let heats = compare("heats.jsonl", "counts.json");
+    assert!(heats >= 600 || std::env::var("MINE_VECTORS").is_ok());
+}
+
+/// The three skill tables on the shared kit (`chain/skill`), held to the app's rules as they
+/// stand (`gen/skill.ts`): Roulette with lanterns, Dragon Tiger and Craps.
+#[test]
+fn the_skill_tables_match_the_typescript_rules() {
+    let heats = compare("skill.jsonl", "skill-counts.json");
+    assert!(heats >= 150 || std::env::var("MINE_VECTORS").is_ok());
+}
+
+/// Play every heat of a vector file and require the counts its generator wrote. Returns the heats.
+fn compare(file: &str, counts: &str) -> usize {
     let started = std::time::Instant::now();
-    let text = read("heats.jsonl");
+    let text = read(file);
     let lines: Vec<&str> = text.lines().collect();
     let workers = std::thread::available_parallelism()
         .map_or(4, |n| n.get())
@@ -393,7 +411,7 @@ fn rust_heats_match_the_typescript_engine() {
         "{} heats differ from the TypeScript engine",
         failures.len()
     );
-    let counts = read_json("counts.json");
+    let counts = read_json(counts);
     for (key, got) in [
         ("heats", total.heats),
         ("inputs", total.inputs),
@@ -403,5 +421,5 @@ fn rust_heats_match_the_typescript_engine() {
     ] {
         assert_eq!(int(field(&counts, key)) as usize, got, "{key}");
     }
-    assert!(total.heats >= 600 || std::env::var("MINE_VECTORS").is_ok());
+    total.heats
 }

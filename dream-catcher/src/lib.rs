@@ -813,6 +813,8 @@ impl GameModule for DreamCatcher {
             round: s.round.min(o.rounds - 1) as u32,
             rounds: o.rounds as u32,
             multiplier: o.round_mult.get(s.round as usize).copied().unwrap_or(1),
+            part: None,
+            grace_ms: None,
         }
     }
 

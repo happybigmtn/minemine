@@ -8,7 +8,7 @@ use crate::hash::{hex, Hash};
 use crate::json::Json;
 use crate::log::{encode_log, hash_log, HeatLog, LoggedAction, LoggedSeat};
 use crate::rank::{
-    paid_places, payout_for, payout_shares, rank, settle_scores, settle_scores_hash,
+    paid_places, payout_for, payout_shares, rank_by, settle_scores, settle_scores_hash,
 };
 use crate::rng::{Seed, SeedSource};
 use crate::run::{validate_config, Run};
@@ -209,6 +209,8 @@ fn still(id: &str, line: &str) -> PhaseSpec {
         round: 0,
         rounds: 0,
         multiplier: 1,
+        part: None,
+        grace_ms: None,
     }
 }
 
@@ -453,16 +455,19 @@ impl<G: GameModule + Clone> Heat<G> {
             .unwrap_or(self.phase_start + self.run.as_ref().map_or(0, |r| r.phase.ms))
     }
 
-    /// End the act phase at `at` if no live seat has anything left to send.
+    /// End the act phase at `at` if no live seat has anything left to send: at once, or the
+    /// phase's grace later, and an action inside the grace pushes the end on again.
     fn ready_check(&mut self, at: i64) {
         let Some(run) = &self.run else { return };
-        if self.status != HeatStatus::Play
-            || self.early_end.is_some()
-            || run.phase.kind != PhaseKind::Act
-        {
+        if self.status != HeatStatus::Play || run.phase.kind != PhaseKind::Act {
             return;
         }
-        if at >= self.phase_start + run.phase.ms {
+        let grace = run.phase.grace_ms.unwrap_or(0);
+        if self.early_end.is_some() && grace <= 0 {
+            return;
+        }
+        let clock = self.phase_start + run.phase.ms;
+        if at >= clock {
             return;
         }
         // A game without `ready` answers None for every seat, and its phases run their clock even with every seat away.
@@ -471,10 +476,29 @@ impl<G: GameModule + Clone> Heat<G> {
         }
         for (seat, s) in self.seated.iter().enumerate() {
             if s.live && self.game.ready(&run.state, seat) != Some(true) {
+                // A seat that took its choice back inside the grace holds the phase open again.
+                if grace > 0 {
+                    self.early_end = None;
+                }
                 return;
             }
         }
-        self.early_end = Some(at);
+        self.early_end = Some(clock.min(at + grace));
+    }
+
+    /// Whether actions are still taken: before the clock, and before an early end.
+    fn open(&self, now: i64) -> bool {
+        match self.early_end {
+            None => true,
+            Some(end) => {
+                self.run
+                    .as_ref()
+                    .and_then(|r| r.phase.grace_ms)
+                    .unwrap_or(0)
+                    > 0
+                    && now < end
+            }
+        }
     }
 
     /// The phase now. Before the start and after the end it is a still phase that takes no actions.
@@ -512,6 +536,11 @@ impl<G: GameModule + Clone> Heat<G> {
         self.run
             .as_ref()
             .map_or_else(|| vec![0; self.seated.len()], |r| r.scores().to_vec())
+    }
+
+    /// The game's tie-break keys for the state as it stands, when the game has any.
+    pub fn tiebreak(&self) -> Option<Vec<i64>> {
+        self.run.as_ref().and_then(|r| self.game.tiebreak(&r.state))
     }
 
     /// The game's state, once the heat has started.
@@ -616,7 +645,7 @@ impl<G: GameModule + Clone> Heat<G> {
             HeatStatus::Seed => return Some(Refusal::new("closed")),
             HeatStatus::Play => {}
         }
-        if self.early_end.is_some() {
+        if !self.open(now) {
             return Some(Refusal::new("closed"));
         }
         let run = self.run.as_mut()?;
@@ -646,7 +675,7 @@ impl<G: GameModule + Clone> Heat<G> {
 
     fn seat_rail(&self) -> Vec<SeatView> {
         let scores = self.scores();
-        let ranks = rank(&scores).ranks;
+        let ranks = rank_by(&scores, self.tiebreak().as_deref()).ranks;
         self.seated
             .iter()
             .enumerate()
@@ -673,7 +702,7 @@ impl<G: GameModule + Clone> Heat<G> {
         let open = self.status == HeatStatus::Play
             && phase.kind == PhaseKind::Act
             && ms_in < phase.ms
-            && self.early_end.is_none();
+            && self.open(now);
         let legal = match seat {
             Some(seat) if open => self.game.legal(&run.state, seat),
             _ => Vec::new(),
@@ -715,7 +744,7 @@ impl<G: GameModule + Clone> Heat<G> {
 
     fn finish(&self) -> Result<HeatResult, String> {
         let scores = self.scores();
-        let ranking = rank(&scores);
+        let ranking = rank_by(&scores, self.tiebreak().as_deref());
         let log = encode_log(&self.log().ok_or("the heat has not started")?);
         let settle = settle_scores(&scores, self.conf.scheme);
         Ok(HeatResult {

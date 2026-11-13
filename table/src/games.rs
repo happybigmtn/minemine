@@ -871,6 +871,8 @@ pub mod testgame {
                 round: s.round,
                 rounds: 4,
                 multiplier: 1,
+                part: None,
+                grace_ms: None,
             }
         }
         fn legal(&self, s: &BreaksState, _: Seat) -> Vec<ActionSpec> {

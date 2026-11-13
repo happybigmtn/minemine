@@ -1874,6 +1874,7 @@ dependencies = [
  "mine-dream-catcher",
  "mine-highlow",
  "mine-roulette",
+ "mine-skill",
  "mine-table",
 ]
 
@@ -2007,6 +2008,14 @@ name = "mine-roulette"
 version = "0.1.0"
 dependencies = [
  "mine-core",
+]
+
+[[package]]
+name = "mine-skill"
+version = "0.1.0"
+dependencies = [
+ "mine-core",
+ "proptest",
 ]
 
 [[package]]

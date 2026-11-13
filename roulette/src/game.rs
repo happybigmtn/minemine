@@ -317,6 +317,8 @@ impl GameModule for Roulette {
             round: s.round as u32,
             rounds: s.o.spins as u32,
             multiplier: s.o.mult.get(s.round as usize).copied().unwrap_or(1),
+            part: None,
+            grace_ms: None,
         }
     }
 

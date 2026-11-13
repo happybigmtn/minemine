@@ -389,6 +389,8 @@ impl GameModule for HighLow {
                 round,
                 rounds,
                 multiplier,
+                part: None,
+                grace_ms: None,
             },
             _ => PhaseSpec {
                 id: "pick".into(),
@@ -402,6 +404,8 @@ impl GameModule for HighLow {
                 round,
                 rounds,
                 multiplier,
+                part: None,
+                grace_ms: None,
             },
         }
     }

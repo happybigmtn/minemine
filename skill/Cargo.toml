@@ -1,0 +1,13 @@
+[package]
+name = "mine-skill"
+description = "The three skill tables (Roulette with lanterns, Dragon Tiger, Craps) on the shared kit, ported from the app's games and platform/core/src/kit.ts."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+mine-core = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }

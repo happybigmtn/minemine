@@ -1,0 +1,354 @@
+// Plays heats of the three skill tables (Roulette with lanterns, Dragon Tiger, Craps) on the
+// TypeScript rules and the shared kit, and writes what `chain/skill` must reproduce: the ordered
+// inputs to each heat and a digest of everything the heat showed after each one. The format is
+// gen.ts's (`tests/heats.rs` reads both); the older games' vectors are not touched.
+//
+//   node --import ./hooks.mjs skill.ts            # writes ../vectors/skill.jsonl and skill-counts.json
+//   OUT=<dir> HEATS=<n per game> ONLY=<0, 1 or 2> FULL_VIEWS=1 node --import ./hooks.mjs skill.ts
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { pathToFileURL } from 'node:url';
+import { keccak_256 } from '@noble/hashes/sha3.js';
+import type { Action, AnyGame, HeatConfig, Rng, StrategyDoc } from '../../../app/platform/core/src/api.ts';
+import { type BotTiming, Bots } from '../../../app/platform/core/src/bots.ts';
+import { bytesToHex } from '../../../app/platform/core/src/hash.ts';
+import { Heat, type HeatEvent, type SeatInit, actionCue } from '../../../app/platform/core/src/heat.ts';
+import { replay } from '../../../app/platform/core/src/log.ts';
+import { payoutFor, payouts } from '../../../app/platform/core/src/rank.ts';
+import { type SeedSource, localSeeds, seededRng } from '../../../app/platform/core/src/rng.ts';
+import { roulette } from '../../../app/games/roulette/src/game.ts';
+import { SPOTS } from '../../../app/games/roulette/src/board.ts';
+import { HOUSE_TIMING as ROULETTE_TIMING } from '../../../app/games/roulette/src/strategies.ts';
+import { dragonTiger } from '../../../app/games/dragon-tiger/src/game.ts';
+import { HOUSE_TIMING as DT_TIMING } from '../../../app/games/dragon-tiger/src/strategies.ts';
+import { craps } from '../../../app/games/craps/src/game.ts';
+import { CHOICE_IDS } from '../../../app/games/craps/src/rules.ts';
+import { HOUSE_TIMING as CRAPS_TIMING } from '../../../app/games/craps/src/strategies.ts';
+
+const OUT = process.env.OUT ? pathToFileURL(`${process.env.OUT}/`) : new URL('../vectors/', import.meta.url);
+/** Heats of each table. */
+const HEATS = Number(process.env.HEATS ?? 100);
+const RAKE_BPS = 200n;
+const UNIT = 10n ** 18n;
+
+/** The chain's names for the three: the rules are the app's, the id is the catalogue's. */
+const named = (game: AnyGame, id: string): AnyGame => ({ ...game, id });
+const GAMES: readonly { game: AnyGame; from: AnyGame }[] = [
+  { game: named(roulette as AnyGame, 'skill-roulette'), from: roulette as AnyGame },
+  { game: named(dragonTiger as AnyGame, 'skill-dragon-tiger'), from: dragonTiger as AnyGame },
+  { game: named(craps as AnyGame, 'skill-craps'), from: craps as AnyGame },
+];
+/** The first two heats of each table are small and written out in full, so a mismatch can be read. */
+const isFull = (index: number): boolean => index % HEATS < 2;
+
+/** gen.ts's `canon`: canonical JSON, a fraction as its value in millionths under `ppm`. */
+function canon(value: unknown): string {
+  if (value === null || typeof value === 'boolean' || typeof value === 'string') return JSON.stringify(value);
+  if (typeof value === 'number') {
+    if (Number.isFinite(value) && !Number.isInteger(value) && Math.abs(value) < 1e6) return canon({ ppm: Math.round(value * 1e6) });
+    if (!Number.isSafeInteger(value)) throw new Error(`not a whole number: ${value}`);
+    return JSON.stringify(value === 0 ? 0 : value);
+  }
+  if (Array.isArray(value)) return `[${value.map(canon).join(',')}]`;
+  if (typeof value === 'object') {
+    const o = value as Record<string, unknown>;
+    return `{${Object.keys(o).filter((k) => o[k] !== undefined).sort().map((k) => `${JSON.stringify(k)}:${canon(o[k])}`).join(',')}}`;
+  }
+  throw new Error(`cannot hold a ${typeof value}`);
+}
+const fractions = (_: string, v: unknown): unknown =>
+  typeof v === 'number' && Number.isFinite(v) && !Number.isInteger(v) && Math.abs(v) < 1e6 ? { ppm: Math.round(v * 1e6) } : v;
+
+const utf8 = new TextEncoder();
+const hash = (text: string): Uint8Array => keccak_256(utf8.encode(text));
+
+function shareFractions(places: readonly (readonly number[])[], payoutBps: readonly number[], shares: readonly number[]): number[][] {
+  const out: number[][] = [];
+  let place = 0;
+  for (const group of places) {
+    let bps = 0;
+    for (let i = 0; i < group.length; i++) bps += payoutBps[place + i] ?? 0;
+    for (const seat of group) {
+      if (shares[seat] !== bps / group.length) throw new Error('share fraction does not match the engine');
+      out[seat] = [bps, group.length];
+    }
+    place += group.length;
+  }
+  return out;
+}
+
+function eventJson(e: HeatEvent, payoutBps: readonly number[]): unknown {
+  if (e.t !== 'over') return e;
+  const r = e.result;
+  return { ...e, result: { ...r, shares: shareFractions(r.places, payoutBps, r.shares) } };
+}
+
+interface Spec {
+  index: number;
+  game: AnyGame;
+  seed: number;
+  seats: number;
+  field: StrategyDoc[];
+  timing?: Partial<BotTiming>;
+  options: Record<string, unknown>;
+  buyIn: string;
+  inject: number;
+  away: boolean;
+  delaySeeds: boolean;
+}
+
+const pickOf = <V>(items: readonly V[], rng: Rng): V => items[rng.int(items.length)]!;
+
+/** The options a heat is played with: the table's own, then every lever the Rust port takes. */
+function optionsFor(which: number, index: number, rng: Rng): Record<string, unknown> {
+  const n = index % HEATS;
+  if (n < 2) return [{ spins: 3, betMs: 4000, spinMs: 600, revealMs: 50, payMs: 300 }, { pickMs: 4000, openMs: 300, turnMs: 400, payMs: 300 }, { rounds: 3, betMs: 4000, openMs: 200, rollMs: 100, payMs: 300 }][which]!;
+  if (n < 30) return {};
+  const lists: Record<string, unknown>[][] = [
+    [
+      {}, { spins: 3 }, { spins: 9, ante: 7 }, { add: 1 }, { sparks: 1 }, { sparks: 5, finish: 5 }, { finish: 1, ante: 1 },
+      { betMs: 2500, spinMs: 0, revealMs: 0, payMs: 0 }, { spins: 4, ante: 1000000, revealMs: 5000 }, { spins: 6, add: 1, sparks: 2, betMs: 900 },
+    ],
+    [
+      {}, { ante: 2 }, { ante: 100000, sparks: 5 }, { sparkCard: 0 }, { sparks: 1 }, { pickMs: 2000, openMs: 0, turnMs: 0, payMs: 0 },
+      { openMs: 1337, turnMs: 1001, payMs: 999 }, { sparkCard: 0, sparks: 2, ante: 33 }, { pickMs: 700, turnMs: 3 },
+    ],
+    [
+      {}, { rounds: 1 }, { rounds: 3, ante: 1 }, { rounds: 9, sparks: 5, finish: 5 }, { finish: 1 }, { marks: 0 }, { sparks: 1, ante: 100000 },
+      { betMs: 2000, openMs: 0, rollMs: 0, payMs: 0 }, { rounds: 5, rollMs: 777, openMs: 13, payMs: 1 }, { rounds: 2, finish: 3 },
+    ],
+  ];
+  return pickOf(lists[which]!, rng);
+}
+
+function specFor(index: number): Spec {
+  const which = Math.floor(index / HEATS);
+  const { game, from } = GAMES[which]!;
+  const n = index % HEATS;
+  const rng = seededRng(Math.imul(index + 1, 0x9e3779b1));
+  const seats = n < 2 ? 3 + n : n < 30 ? 8 : 2 + rng.int(7);
+  const options = optionsFor(which, index, rng);
+  // The presets the table's own strategy file names, less the slow ones in most heats.
+  const quick = from.presets!.filter((d) => !['calc', 'house', 'reader', 'pair'].includes(d.preset) || (which === 0 && d.preset === 'house'));
+  const all = from.presets!.filter((d) => d.preset !== 'pair');
+  const kind = n % 4;
+  const pool = kind === 3 && n % 20 === 3 ? all : quick;
+  const field = (kind === 0 ? [...pool] : Array.from({ length: seats }, () => pickOf(pool, rng))).map((d) => ({ ...d, game: game.id }));
+  return {
+    index, game, seed: (Math.imul(index, 0x85ebca6b) + 17) | 0, seats, field,
+    timing: kind === 0 || rng.int(3) === 0 ? [ROULETTE_TIMING, DT_TIMING, CRAPS_TIMING][which] : undefined,
+    options,
+    buyIn: n % 5 === 4 ? '1000000000000000000' : '0',
+    inject: n % 3 === 2 ? 0.1 : 0,
+    away: n % 4 === 2,
+    delaySeeds: n % 6 === 1,
+  };
+}
+
+/** One thing a seat should not be able to do, or now and then something it may. */
+function injected(heat: Heat<any, any>, rng: Rng, seats: number): { seat: number; action: Action } {
+  const seat = rng.int(seats);
+  if (heat.game.id === 'skill-roulette') {
+    const spot = pickOf(SPOTS, rng).id;
+    switch (rng.int(12)) {
+      case 0: return { seat, action: { type: 'nowhere', worth: 1 } };
+      case 1: return { seat, action: { type: spot } };
+      case 2: return { seat, action: { type: spot, worth: 0 } };
+      case 3: return { seat, action: { type: spot, worth: 1 + rng.int(9), extra: true } };
+      case 4: return { seat, action: { type: spot, worth: 10 } };
+      case 5: return { seat: 99, action: { type: spot, worth: 1 } };
+      case 6: return { seat, action: { type: 'undo' } };
+      case 7: return { seat, action: { type: spot, worth: 'two' } };
+      default: return { seat, action: { type: spot, worth: 1 + rng.int(9) } };
+    }
+  }
+  if (heat.game.id === 'skill-dragon-tiger') {
+    const play = `${rng.int(2) === 0 ? 'd' : 't'}${1 + rng.int(8)}`;
+    switch (rng.int(10)) {
+      case 0: return { seat, action: { type: 'd9' } };
+      case 1: return { seat, action: { type: 'x1' } };
+      case 2: return { seat, action: { type: 'd0' } };
+      case 3: return { seat, action: { type: play, extra: 1 } };
+      case 4: return { seat: 99, action: { type: play } };
+      case 5: return { seat, action: { type: 'undo' } };
+      case 6: return { seat, action: { type: 'dragon' } };
+      default: return { seat, action: { type: play } };
+    }
+  }
+  const choice = pickOf(CHOICE_IDS, rng);
+  switch (rng.int(10)) {
+    case 0: return { seat, action: { type: 'y7' } };
+    case 1: return { seat, action: { type: 'nowhere' } };
+    case 2: return { seat, action: { type: choice, extra: true } };
+    case 3: return { seat, action: { type: choice, amount: 5 } };
+    case 4: return { seat: 99, action: { type: choice } };
+    case 5: return { seat, action: { type: 'undo' } };
+    default: return { seat, action: { type: choice } };
+  }
+}
+
+function playRecorded(spec: Spec) {
+  const id = spec.buyIn === '0' ? `skill-${spec.index}` : String(5000 + spec.index);
+  const local = localSeeds(spec.seed);
+  const released = new Set<number>();
+  const seeds: SeedSource = spec.delaySeeds ? { init: () => local.init(), round: (r) => (released.has(r) ? local.round(r) : null) } : local;
+  const config: HeatConfig = { game: spec.game.id, seats: spec.seats, buyIn: spec.buyIn, payoutBps: payoutFor(spec.game, spec.seats), room: null, options: spec.options };
+  const heat = new Heat(spec.game, { id, config, seeds });
+  const anyAction: Action = spec.game.id === 'skill-roulette' ? { type: 'day', worth: 1 } : spec.game.id === 'skill-dragon-tiger' ? { type: 'd1' } : { type: 'pass' };
+  const bots = new Bots(heat, spec.timing);
+  const rng = seededRng(spec.seed ^ 0x1234567);
+  const inputs: unknown[][] = [];
+  const full: unknown[] = [];
+  let events: HeatEvent[] = [];
+  let roll = new Uint8Array(32);
+  const counts = { inputs: 0, events: 0, refusals: 0, views: 0 };
+  heat.on((e) => events.push(e));
+
+  const join = (init: SeatInit): void => {
+    const got = heat.join(init);
+    const result = typeof got === 'number' ? got : got.refused;
+    inputs.push(['j', { name: init.name, bot: init.bot ?? false, ...(init.key === undefined ? {} : { key: init.key }), ...(init.paid ? { paid: init.paid } : {}) }, result]);
+  };
+  for (let seat = 0; seat < spec.seats; seat++) {
+    const doc = spec.field[seat % spec.field.length]!;
+    const name = `${doc.preset} ${seat + 1}`;
+    const key = `0xkey${spec.index}s${seat}`;
+    // Every third seat of a staked heat is a player; the rest are house seats with receipts.
+    if (spec.buyIn === '0') join({ name, bot: true });
+    else if (seat % 3 === 0) join({ name, bot: false, key });
+    else join({ name, bot: true, key, paid: { heat: id, key, buyIn: spec.buyIn, seat, ref: `0xref${seat}` } });
+    bots.addStrategy(seat, doc, seededRng(Math.imul(spec.seed, 0x9e3779b1) + seat));
+  }
+  join({ name: 'late', bot: false });
+  const seats = heat.config.seats;
+  const payoutBps = heat.config.payoutBps;
+
+  const act0 = heat.act.bind(heat);
+  const tick0 = heat.tick.bind(heat);
+  const live0 = heat.setLive.bind(heat);
+  let depth = 0;
+  let last = 0;
+  const record = (input: unknown[], at: number): void => {
+    const state = (heat as any).run.state;
+    const views: unknown[] = [];
+    for (let seat = 0; seat < seats; seat++) views.push(heat.view(seat, at));
+    views.push(heat.view(null, at));
+    const viewers: (number | null)[] = [...views.keys()].map((seat) => (seat < seats ? seat : null));
+    const acts = events.filter((e) => e.t === 'action').map((e) => viewers.map((viewer) => actionCue(e as Extract<HeatEvent, { t: 'action' }>, viewer)));
+    const out = { e: events.map((e) => eventJson(e, payoutBps)), s: state, c: heat.scores, v: views, k: acts };
+    const digest = hash(canon(out));
+    roll = keccak_256(Uint8Array.of(...roll, ...digest));
+    counts.inputs++;
+    counts.events += events.length;
+    counts.views += views.length;
+    inputs.push([...input, bytesToHex(digest).slice(2, 8)]);
+    if (isFull(spec.index)) full.push({ e: out.e, s: out.s, c: out.c, ...(process.env.FULL_VIEWS ? { v: out.v } : {}) });
+    events = [];
+  };
+  heat.act = (seat, action, now) => {
+    if (depth > 0) return act0(seat, action, now);
+    depth++;
+    const refusal = act0(seat, action, now);
+    depth--;
+    if (refusal) counts.refusals++;
+    record(['a', seat, now, action, refusal ? refusal.refused : null], now);
+    return refusal;
+  };
+  heat.tick = (now) => {
+    if (depth > 0) return tick0(now);
+    depth++;
+    tick0(now);
+    depth--;
+    if (events.length > 0) record(['t', now], now);
+  };
+  heat.setLive = (seat, live, now) => {
+    depth++;
+    live0(seat, live, now);
+    depth--;
+    record(['l', seat, live ? 1 : 0, now ?? null, now ?? last], now ?? last);
+  };
+
+  events = [];
+  heat.start(0);
+  record(['s', 0], 0);
+  for (let guard = 0; guard < 1_000_000; guard++) {
+    if (heat.status === 'seed') {
+      const round = (heat as any).run.seedNeeded() as number;
+      if (spec.inject > 0) heat.act(rng.int(seats), anyAction, last + 5);
+      released.add(round);
+      inputs.push(['seed', round, local.round(round)]);
+      last += 40 + rng.int(1500);
+      heat.tick(last);
+      continue;
+    }
+    const at = Math.min(heat.nextAt(), bots.nextAt());
+    if (at === Infinity) break;
+    if (spec.inject > 0 && rng.next() < spec.inject) {
+      const { seat, action } = injected(heat, rng, seats);
+      const back = rng.int(12) === 0;
+      const when = back ? Math.max(0, last - 1 - rng.int(400)) : last + rng.int(at - last + 1);
+      heat.act(seat, action, when);
+      if (!back) last = when;
+      continue;
+    }
+    if (spec.away && rng.int(25) === 0) {
+      const seat = rng.int(seats);
+      heat.setLive(seat, rng.int(2) === 0, rng.int(4) === 0 ? undefined : last);
+      continue;
+    }
+    bots.run(at);
+    heat.tick(at);
+    last = at;
+  }
+  bots.close();
+  if (!heat.result) throw new Error(`heat ${spec.index} did not finish`);
+  if (spec.inject > 0) {
+    heat.act(0, anyAction, last + 10);
+    heat.tick(last + 20);
+  }
+  const r = heat.result;
+  const replayed = replay(r.log, spec.game);
+  if (canon(replayed.scores) !== canon(r.scores)) throw new Error('the TypeScript replay disagrees with its own heat');
+  const stake = spec.buyIn === '0' ? UNIT : BigInt(spec.buyIn);
+  const total = stake * BigInt(seats);
+  const pool = total - (total * RAKE_BPS) / 10000n;
+  const state = (heat as any).run.state as { kit: { tie: number[] | null } };
+  const vector = {
+    index: spec.index, id, master: String(spec.seed), delaySeeds: spec.delaySeeds, quick: false, config,
+    inputs,
+    roll: bytesToHex(roll),
+    scores: r.scores, ranks: r.ranks, places: r.places,
+    shares: shareFractions(r.places, payoutBps, r.shares),
+    logHash: r.logHash, scoresHash: r.scoresHash, settleScores: r.settleScores,
+    roundScores: replayed.roundScores,
+    pool: pool.toString(),
+    payouts: payouts(r.places, payoutBps, pool).map(String),
+    ...(isFull(spec.index) ? { full, log: r.log } : {}),
+  };
+  return { vector, counts, tie: state.kit.tie !== null };
+}
+
+mkdirSync(OUT, { recursive: true });
+const paid: Record<string, Record<string, number[]>> = {};
+for (const { game } of GAMES) {
+  const bySeats: Record<string, number[]> = {};
+  for (let seats = game.seats.min; seats <= game.seats.max; seats++) bySeats[String(seats)] = payoutFor(game, seats);
+  paid[game.id] = bySeats;
+}
+writeFileSync(new URL('skill-paid.json', OUT), `${JSON.stringify(paid, null, 1)}\n`);
+const ONLY = process.env.ONLY === undefined ? null : Number(process.env.ONLY);
+const lines: string[] = [];
+const totals = { heats: 0, inputs: 0, events: 0, refusals: 0, views: 0, ties: 0 };
+for (let index = 0; index < GAMES.length * HEATS; index++) {
+  if (ONLY !== null && Math.floor(index / HEATS) !== ONLY) continue;
+  const { vector, counts, tie } = playRecorded(specFor(index));
+  lines.push(JSON.stringify(vector, fractions));
+  totals.heats++;
+  totals.inputs += counts.inputs;
+  totals.events += counts.events;
+  totals.refusals += counts.refusals;
+  totals.views += counts.views;
+  if (tie) totals.ties++;
+}
+writeFileSync(new URL('skill.jsonl', OUT), `${lines.join('\n')}\n`);
+writeFileSync(new URL('skill-counts.json', OUT), `${JSON.stringify(totals, null, 1)}\n`);
+console.log(JSON.stringify(totals));

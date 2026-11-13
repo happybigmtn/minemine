@@ -1,5 +1,5 @@
 //! Ranking and the split of the pool. Ties share the places they span: two seats tied for second
-//! each take half of second plus third.
+//! each take half of second plus third. A game may break ties with a key per seat.
 use crate::api::{GameModule, Scheme, Seat};
 use crate::hash::{keccak256, word_i64, word_u128, Hash};
 
@@ -12,13 +12,26 @@ pub struct Ranking {
 }
 
 pub fn rank(scores: &[i64]) -> Ranking {
+    rank_by(scores, None)
+}
+
+/// Rank with a game's tie-break (`GameModule::tiebreak`): among seats level on score the higher
+/// key ranks first, and only seats level on both share a place. A seat the keys do not reach has
+/// key 0.
+pub fn rank_by(scores: &[i64], tiebreak: Option<&[i64]>) -> Ranking {
+    let key = |seat: Seat| tiebreak.and_then(|t| t.get(seat).copied()).unwrap_or(0);
     let mut order: Vec<Seat> = (0..scores.len()).collect();
-    order.sort_by(|&a, &b| scores[b].cmp(&scores[a]).then(a.cmp(&b)));
+    order.sort_by(|&a, &b| {
+        scores[b]
+            .cmp(&scores[a])
+            .then(key(b).cmp(&key(a)))
+            .then(a.cmp(&b))
+    });
     let mut ranks = vec![0; scores.len()];
     let mut places: Vec<Vec<Seat>> = Vec::new();
     for (i, &seat) in order.iter().enumerate() {
         match places.last_mut() {
-            Some(group) if scores[group[0]] == scores[seat] => {
+            Some(group) if scores[group[0]] == scores[seat] && key(group[0]) == key(seat) => {
                 ranks[seat] = ranks[group[0]];
                 group.push(seat);
             }

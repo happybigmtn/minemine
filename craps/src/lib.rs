@@ -554,6 +554,8 @@ impl GameModule for Craps {
             round: s.roll as u32,
             rounds: s.o.rolls as u32,
             multiplier: 1,
+            part: None,
+            grace_ms: None,
         }
     }
 

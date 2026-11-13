@@ -125,6 +125,8 @@ fn parse_view(json: &Json) -> Option<View> {
             round: int_field(phase, "round") as u32,
             rounds: int_field(phase, "rounds") as u32,
             multiplier: int_field(phase, "multiplier"),
+            part: None,
+            grace_ms: None,
         },
         ms_in: int_field(json, "msIn"),
         ms_left: int_field(json, "msLeft"),

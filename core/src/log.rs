@@ -2,7 +2,7 @@
 use crate::api::{Action, GameModule, HeatConfig, Scheme, Seat, Tally};
 use crate::hash::{hex, keccak256, parse_seed, Hash};
 use crate::json::Json;
-use crate::rank::{paid_places, payout_shares, rank, settle_scores, settle_scores_hash};
+use crate::rank::{paid_places, payout_shares, rank_by, settle_scores, settle_scores_hash};
 use crate::rng::Seed;
 use crate::run::Run;
 
@@ -295,7 +295,7 @@ pub fn replay<G: GameModule>(text: &str, game: G) -> Result<ReplayResult, String
         return bad("seeds the heat never used");
     }
     let scores = run.scores().to_vec();
-    let ranking = rank(&scores);
+    let ranking = rank_by(&scores, run.game.tiebreak(&run.state).as_deref());
     Ok(ReplayResult {
         shares: payout_shares(&ranking.places, &l.config.payout_bps),
         paid: paid_places(&l.config.payout_bps),
