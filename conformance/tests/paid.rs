@@ -101,6 +101,27 @@ fn craps_a_shooters_outcome_pays_two_from_four_seats() {
 }
 
 #[test]
+fn blackjack_pays_two_from_four_seats_at_the_six_the_chain_seats() {
+    // The module takes up to eight seats; the chain's table is the owner's six.
+    let vectors = vectors();
+    let by_seats = field(&vectors, "skill-blackjack");
+    let game = games::catalogue()
+        .iter()
+        .find(|g| g.name == "skill-blackjack")
+        .expect("Blackjack is in the catalogue");
+    assert_eq!(game.seats, (2, 6));
+    for seats in 2..=6 {
+        let want: Vec<u32> = list(field(by_seats, &seats.to_string()))
+            .iter()
+            .map(|b| int(b) as u32)
+            .collect();
+        assert_eq!((game.payout)(seats).expect("a split"), want, "{seats} seats");
+        assert_eq!(paid_places(&want), if seats >= 4 { 2 } else { 1 });
+    }
+    assert!((game.payout)(7).is_err());
+}
+
+#[test]
 fn every_game_in_the_catalogue_is_in_the_vectors() {
     let vectors = vectors();
     let named: Vec<&str> = games::catalogue()
