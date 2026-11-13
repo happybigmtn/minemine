@@ -394,9 +394,11 @@ fn transact(
 /// One transaction signed by a session key of the account it acts for (`keys.rs`).
 ///
 /// A key the account does not have, or one that has expired, changes nothing at all. Past the
-/// key's own nonce, its nonce and its own allowance are spent whether or not the transaction is
-/// then refused, as an account's are; the account's nonce and allowance are never touched, so a
-/// session key cannot delay what the account's own key sends.
+/// key's own nonce, its nonce and one of the account's allowance are spent whether or not the
+/// transaction is then refused. The account's nonce is never touched, so a session key cannot
+/// race what an owner sends; the allowance is one count for the account's owners and all its
+/// keys, and the strongest owner's spare allowance pays for a revocation once it is spent
+/// (`owners::spare`).
 fn transact_for(s: &mut State, key: AccountId, tx: &Tx, lanes: &mut Lanes) -> Result<(), Refusal> {
     let who = tx.signer;
     if !s.accounts.contains_key(&who) {
