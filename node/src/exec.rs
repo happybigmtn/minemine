@@ -808,7 +808,7 @@ impl Chain {
             .accounts
             .get(&account)
             .ok_or("kernel/NoAccount")?;
-        let allowance = self.kernel.params.general_allowance;
+        let allowance = self.kernel.allowance_of(&account);
         let general = tx.call.lane() == Lane::General;
         if let Some(key) = tx.session {
             // Whether the key is the account's was asked already (`may_sign`).

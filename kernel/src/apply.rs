@@ -360,7 +360,7 @@ fn transact(
         } else {
             0
         };
-        if used >= s.params.general_allowance {
+        if used >= s.allowance_of(&who) {
             if !owners::spare(s, &who, &by, &tx.body) {
                 return Err(Refusal::AllowanceSpent);
             }
@@ -438,7 +438,7 @@ fn transact_for(s: &mut State, key: AccountId, tx: &Tx, lanes: &mut Lanes) -> Re
         } else {
             0
         };
-        if used >= s.params.general_allowance {
+        if used >= s.allowance_of(&who) {
             return Err(Refusal::AllowanceSpent);
         }
     }

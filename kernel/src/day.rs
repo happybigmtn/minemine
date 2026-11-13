@@ -407,11 +407,12 @@ fn pay_excess(
         if amount == 0 || s.is_project_key(&share.account) {
             continue;
         }
+        let epoch = s.epoch;
         let account = s.account(share.account);
         if bound {
             account.bound = add(account.bound, amount);
         } else {
-            account.mine = add(account.mine, amount);
+            account.receive(epoch, amount);
             account.repaid = add(account.repaid, amount);
         }
         paid = add(paid, amount);

@@ -298,8 +298,14 @@ pub struct Params {
     pub play_lane: u32,
     /// The most mining-lane items (closings of an hour) in a block.
     pub mining_lane: u32,
-    /// The most general-lane transactions one account may send in a mining epoch.
+    /// The general-lane transactions every account may send in a mining epoch, whatever it
+    /// holds: the base of its allowance (`State::allowance_of`).
     pub general_allowance: u32,
+    /// The MINE at stake (ordinary and staked) that adds one transaction to an account's
+    /// allowance for the epoch.
+    pub allowance_step: Amount,
+    /// The most transactions MINE at stake adds to one account's allowance.
+    pub allowance_extra_most: u32,
     /// The most times one account may enter a lobby in a minute: 6.
     pub enters_a_minute: u32,
     /// The most times one account may leave a lobby in ten minutes: 3.
@@ -419,7 +425,12 @@ impl Params {
             general_lane: 2_000,
             play_lane: 2_000,
             mining_lane: 4,
-            general_allowance: 120,
+            // The allowance, all [H] (`docs/build/KEYS.md`, "The allowance"): a base of 60 an
+            // hour for every account, one more for each 10 MINE at stake, and at most 540 more:
+            // 600 an hour for an account with 5,400 MINE or more.
+            general_allowance: 60,
+            allowance_step: 10 * MINE,
+            allowance_extra_most: 540,
             enters_a_minute: 6,
             leaves_in_ten_minutes: 3,
             waiting_per_block: 64,
@@ -541,6 +552,11 @@ impl Params {
         }
         if self.keys.fleet.len() > 10 {
             return Err("the fleet has at most ten accounts");
+        }
+        if self.general_allowance == 0 || self.allowance_step == 0 {
+            return Err(
+                "an account may send nothing, or MINE at stake adds a transaction for nothing",
+            );
         }
         if self.keys_most == 0 || self.key_day_blocks == 0 || self.key_life_blocks == 0 {
             return Err("an account may have no session key, or a key's day or life is nothing");

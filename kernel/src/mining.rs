@@ -406,10 +406,11 @@ fn settle(
     if share.held > 0 {
         // What was won with unchecked MINE in this hour: every hour that could have funded it is
         // final now. A debt is paid from it first; the rest is the account's, as ordinary MINE.
+        let epoch = s.epoch;
         let account = s.account(id);
         let paid = share.held.min(account.debt);
         account.debt -= paid;
-        account.mine = add(account.mine, share.held - paid);
+        account.receive(epoch, share.held - paid);
         s.supply.owed = sub(s.supply.owed, paid);
     }
 }

@@ -28,8 +28,8 @@ impl State {
 
     /// Adds ordinary MINE to an account.
     pub(crate) fn credit(&mut self, id: AccountId, amount: Amount) {
-        let account = self.account(id);
-        account.mine = add(account.mine, amount);
+        let epoch = self.epoch;
+        self.account(id).receive(epoch, amount);
     }
 
     /// Takes ordinary MINE from an account, or refuses if it holds less.

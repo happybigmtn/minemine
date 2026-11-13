@@ -388,10 +388,11 @@ pub(crate) fn last_batch(s: &mut State, effects: &mut Vec<Effect>) {
     let mut paid: Amount = 0;
     if held > 0 {
         let pool_mine = s.pool.mine;
+        let epoch = s.epoch;
         s.accounts.for_each_mut(|_, account| {
             if account.embers > 0 {
                 let out = mul_div(account.embers, pool_mine, denominator);
-                account.mine = add(account.mine, out);
+                account.receive(epoch, out);
                 account.embers = 0;
                 paid = add(paid, out);
             }

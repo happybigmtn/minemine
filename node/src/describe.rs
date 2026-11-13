@@ -120,6 +120,8 @@ pub fn params(p: &Params) -> Json {
         ("playLane", Json::from(p.play_lane)),
         ("miningLane", Json::from(p.mining_lane)),
         ("generalAllowance", Json::from(p.general_allowance)),
+        ("allowanceStep", amount(p.allowance_step)),
+        ("allowanceExtraMost", Json::from(p.allowance_extra_most)),
         ("entersAMinute", Json::from(p.enters_a_minute)),
         ("leavesInTenMinutes", Json::from(p.leaves_in_ten_minutes)),
         ("waitingPerBlock", Json::from(p.waiting_per_block)),

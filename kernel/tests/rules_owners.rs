@@ -733,8 +733,8 @@ fn the_strongest_owner_has_a_small_allowance_of_its_own_for_removals_and_no_more
     let stolen = grant(k(9), MINE, 0, c.s.height + 900);
     c.run_by(u(1), thief, authorise(stolen));
     // A weaker owner spends the account's whole allowance of general transactions.
-    let most = c.s.params.general_allowance;
-    while c.s.accounts.get(&u(1)).unwrap().lane.general < most {
+    // (What an account may send falls as it sends its MINE away: the allowance is asked each time.)
+    while c.s.accounts.get(&u(1)).unwrap().lane.general < c.s.allowance_of(&u(1)) {
         c.run_by(u(1), thief, transfer(u(2), 1));
     }
     // Nothing else is sent for the account this epoch, by any owner, whatever it asks.
@@ -801,7 +801,7 @@ fn the_strongest_owner_has_a_small_allowance_of_its_own_for_removals_and_no_more
     c.after(HOUR, vec![]);
     c.run_by(u(1), first, transfer(u(2), 1));
     // An account with one owner has no spare allowance at all.
-    while c.s.accounts.get(&u(2)).unwrap().lane.general < most {
+    while c.s.accounts.get(&u(2)).unwrap().lane.general < c.s.allowance_of(&u(2)) {
         c.run(u(2), transfer(u(3), 1));
     }
     for body in [TxBody::CancelOwnerChange, remove(Owner::Key(u(2).0))] {

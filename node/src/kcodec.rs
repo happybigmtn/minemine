@@ -567,6 +567,8 @@ pub fn account(a: &Account) -> Vec<u8> {
         enters,
         leave_window,
         leaves,
+        received_epoch,
+        received,
     } = *lane;
     w.u64(general_epoch);
     w.u32(general);
@@ -574,6 +576,8 @@ pub fn account(a: &Account) -> Vec<u8> {
     w.u32(enters);
     w.u64(leave_window);
     w.u32(leaves);
+    w.u64(received_epoch);
+    w.u128(received);
     for v in [mined, fresh, in_play, checked, debt] {
         w.u128(*v);
     }
@@ -1107,6 +1111,8 @@ pub fn read_account(leaf: &[u8]) -> Option<Account> {
             enters: r.u32()?,
             leave_window: r.u64()?,
             leaves: r.u32()?,
+            received_epoch: r.u64()?,
+            received: r.u128()?,
         },
         mined: r.u128()?,
         fresh: r.u128()?,

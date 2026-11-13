@@ -67,6 +67,25 @@ pub struct LaneUse {
     pub leave_window: u64,
     /// Lobbies left in that window.
     pub leaves: u32,
+    /// The epoch `received` counts in.
+    pub received_epoch: u64,
+    /// Ordinary MINE that came into the account in that epoch, from anywhere. It does not count
+    /// toward the account's allowance until the next epoch (`State::allowance_of`), so that
+    /// MINE passed from account to account within an hour raises the allowance of one of them
+    /// and not of each.
+    pub received: Amount,
+}
+
+impl Account {
+    /// Adds ordinary MINE that came in during `epoch`.
+    pub(crate) fn receive(&mut self, epoch: u64, amount: Amount) {
+        if self.lane.received_epoch != epoch {
+            self.lane.received_epoch = epoch;
+            self.lane.received = 0;
+        }
+        self.lane.received = self.lane.received.saturating_add(amount);
+        self.mine = crate::num::add(self.mine, amount);
+    }
 }
 
 /// An account.
@@ -589,6 +608,40 @@ impl State {
     /// The balance of a rule-bound account.
     pub fn rule_balance(&self, account: RuleAccount) -> Amount {
         self.rule[account.index()]
+    }
+
+    /// How many general-lane transactions an account may send in this epoch: a base every
+    /// account has, and one more for each `allowance_step` of MINE it has at stake, up to
+    /// `allowance_extra_most` more (GDD 11, "one owner, many seats"; `docs/build/KEYS.md`,
+    /// "The allowance").
+    ///
+    /// **Linear, so that many accounts gain nothing.** A balance split across N accounts gives
+    /// the same extra in all as it gives one account, and N bases: what a farm of accounts
+    /// gains is the base, which is small.
+    ///
+    /// **What counts:** ordinary MINE and staked MINE, both of which the account loses if it
+    /// is lost. Not a grant's play-only MINE, which the faucet gives every new account, and
+    /// not mined MINE that has not been through a table, checked or not: they are what a farm
+    /// of fresh accounts holds, and the unchecked part can still be voided.
+    ///
+    /// **As the epoch began:** ordinary MINE that came in during this epoch is left out until
+    /// the next, whatever became of it since (staked, or sent on). So moving MINE between
+    /// accounts within an hour counts it once. Between hours it can be moved, once an hour,
+    /// by a transfer that itself costs allowance; and only ordinary MINE moves at all.
+    pub fn allowance_of(&self, id: &AccountId) -> u32 {
+        let p = &self.params;
+        let Some(account) = self.accounts.get(id) else {
+            return p.general_allowance;
+        };
+        let received = if account.lane.received_epoch == self.epoch {
+            account.lane.received
+        } else {
+            0
+        };
+        let staked = self.stakes.get(id).map_or(0, |stake| stake.staked);
+        let weight = account.mine.saturating_add(staked).saturating_sub(received);
+        let extra = (weight / p.allowance_step.max(1)).min(Amount::from(p.allowance_extra_most));
+        p.general_allowance.saturating_add(extra as u32)
     }
 
     /// The buy-in of a tier as the ladder stands: its opening value over ten for each move

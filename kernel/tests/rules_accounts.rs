@@ -613,6 +613,8 @@ fn a_block_takes_at_most_its_play_lane_of_entries_and_leavings() {
 fn an_account_sends_at_most_its_allowance_of_general_transactions_in_an_epoch() {
     let mut p = settled();
     p.general_allowance = 2;
+    // What MINE at stake adds is its own rule, below: here every account has the base.
+    p.allowance_extra_most = 0;
     let mut c = Chain::new(p);
     c.fund(&[(u(1), 1), (u(2), 1)]);
     let items = c.txs(&[
@@ -655,6 +657,7 @@ fn an_account_sends_at_most_its_allowance_of_general_transactions_in_an_epoch() 
 fn entering_and_leaving_a_lobby_do_not_count_against_the_general_allowance() {
     let mut p = settled();
     p.general_allowance = 1;
+    p.allowance_extra_most = 0;
     let mut c = Chain::new(p);
     c.open_tables();
     c.fund(&[(u(1), 1), (u(2), 1)]);
@@ -888,4 +891,81 @@ fn a_validators_registered_account_is_barred_from_embers_from_then_on() {
     c.refuse_tx(u(2), send_embers(u(1), 1), Refusal::NotAllowed);
     c.run(u(1), transfer(u(2), MINE));
     assert_eq!(c.mine_of(u(1)), 999 * MINE);
+}
+
+#[test]
+fn an_accounts_allowance_grows_with_the_mine_it_has_at_stake_as_the_hour_began() {
+    let mut c = Chain::settled();
+    c.open_tables();
+    c.open_staking();
+    let (base, step, most) = {
+        let p = &c.s.params;
+        (
+            p.general_allowance,
+            p.allowance_step,
+            p.allowance_extra_most,
+        )
+    };
+    assert_eq!((base, step, most), (60, 10 * MINE, 540));
+    // An account that does not exist, and one that holds nothing, have the base.
+    assert_eq!(c.s.allowance_of(&u(9)), base);
+    // Mined MINE that has not been through a table does not count, and neither does a grant.
+    c.mine(&[(u(1), 1)]);
+    c.run(
+        faucet_operator(),
+        TxBody::FaucetGrant {
+            to: u(1),
+            daily: false,
+        },
+    );
+    let held = c.s.accounts.get(&u(1)).unwrap().clone();
+    assert!(held.mine == 0 && held.bound > 0 && held.mined + held.fresh > 10 * MINE);
+    assert_eq!(c.s.allowance_of(&u(1)), base);
+    // Ordinary MINE counts, one transaction for each ten.
+    c.fund(&[(u(2), 1), (u(3), 1)]);
+    let whole = c.mine_of(u(2));
+    assert_eq!(whole, c.mine_of(u(3)));
+    let extra = |mine: mine_kernel::Amount| (mine / step) as u32;
+    assert!(extra(whole) >= 20 && extra(whole) < most, "{whole}");
+    assert_eq!(c.s.allowance_of(&u(2)), base + extra(whole));
+    // MINE that came in this hour does not count until the next, for whoever holds it: sent
+    // from one account to another it raises the allowance of neither twice.
+    let sent = 100 * MINE;
+    c.run(u(2), transfer(u(3), sent));
+    assert_eq!(c.s.allowance_of(&u(2)), base + extra(whole - sent));
+    assert_eq!(c.s.allowance_of(&u(3)), base + extra(whole));
+    // Staking it at once does not make it count sooner.
+    c.run(
+        u(3),
+        TxBody::Stake {
+            amount: whole + sent,
+            months: 0,
+        },
+    );
+    assert_eq!(c.s.allowance_of(&u(3)), base + extra(whole));
+    // The next hour it counts where it is, ordinary or staked.
+    c.after(HOUR, vec![]);
+    assert_eq!(c.s.allowance_of(&u(2)), base + extra(whole - sent));
+    assert_eq!(c.s.allowance_of(&u(3)), base + extra(whole + sent));
+    // At most 540 more, however much is held.
+    c.s.accounts.get_mut(&u(2)).unwrap().mine = 1_000_000 * MINE;
+    assert_eq!(c.s.allowance_of(&u(2)), base + most);
+    c.s.accounts.get_mut(&u(2)).unwrap().mine = whole - sent;
+
+    // The allowance is what the kernel holds an account to: account 3 sends exactly that many,
+    // refused transactions among them, and the next is refused for nothing.
+    let allowed = c.s.allowance_of(&u(3));
+    for n in 0..allowed {
+        // Every third is refused by its own rule, which is the sender's fault: it spends the
+        // allowance like one that is carried out.
+        if n % 3 == 0 {
+            c.refuse_tx(u(3), transfer(u(3), MINE), Refusal::SelfTransfer);
+        } else {
+            let same = mine_kernel::state::Instructions::default();
+            c.run(u(3), TxBody::Instruct(same));
+        }
+    }
+    assert_eq!(c.s.accounts.get(&u(3)).unwrap().lane.general, allowed);
+    let over = c.tx(u(3), TxBody::CancelWaiting);
+    c.refuse_item(over, Refusal::AllowanceSpent);
 }

@@ -330,7 +330,9 @@ fn a_session_key_cannot_use_up_the_accounts_allowance_or_delay_a_revocation() {
     let mut c = chain();
     let body = full(&c, k(1));
     c.run(u(1), body);
-    let allowance = c.s.params.general_allowance;
+    // A session key may send as many as its account may: the account's allowance, counted
+    // for the key by itself.
+    let allowance = c.s.allowance_of(&u(1));
     let used = c.s.accounts[&u(1)].lane.general;
     let nonce = c.nonce_of(u(1));
     // The key sends refused transactions until its own allowance for the epoch is gone.

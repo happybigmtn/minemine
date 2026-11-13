@@ -161,8 +161,9 @@ type Parts = (Amount, Amount, Amount);
 fn give_back(s: &mut State, payee: Payee, amount: Amount, (bound, mined, fresh): Parts) {
     match payee {
         Payee::Account(id) => {
+            let epoch = s.epoch;
             let account = s.account(id);
-            account.mine = add(account.mine, amount - bound - mined - fresh);
+            account.receive(epoch, amount - bound - mined - fresh);
             account.bound = add(account.bound, bound);
             account.in_play -= account.in_play.min(fresh);
             if account.open_shares > 0 {

@@ -135,9 +135,10 @@ pub fn tune(tuning: Tuning) -> bool {
 }
 
 /// How many of a local network's players hold ordinary MINE sent by the treasury. The rest hold
-/// mined MINE. It is under the kernel's allowance of general transactions an account may send in
-/// an hour (120), which the treasury's transfers are counted against like anyone's.
-pub const FUNDED: usize = 100;
+/// mined MINE. It is the kernel's base allowance of general transactions an account may send in
+/// an hour (60): the treasury's transfers are counted against its allowance like anyone's, and
+/// what it was credited in the bootstrap's own hour adds nothing to that allowance yet.
+pub const FUNDED: usize = 60;
 
 impl Local {
     /// Validator `index`'s identity key.
