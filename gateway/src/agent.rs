@@ -14,7 +14,7 @@ use mine_node::{
     exec::{table_key, Genesis},
     types::{key_of, Call, Key, Tx},
 };
-use mine_table::{chain_root, entropy::MAX_LINKS, link_at, Commit, PlayCall};
+use mine_table::{chain_root, entropy::MAX_LINKS, link_at, seal_and_reveal, Commit, PlayCall};
 use std::{
     collections::BTreeMap,
     io::{BufRead, BufReader, Write},
@@ -517,7 +517,10 @@ impl Agent {
             let mut pairs = vec![
                 ("t", Json::from("sub")),
                 ("full", Json::Bool(light)),
-                ("proofs", Json::Bool(light)),
+                // A table's leaf comes with every block once a table is named: a light agent
+                // proves it, and one that is not takes it on the gateway's word, as it takes the
+                // view. A sealed phase's number and state are read from it.
+                ("proofs", Json::Bool(light || table.is_some())),
             ];
             if let Some(table) = table {
                 pairs.push(("table", Json::Int(table as i64)));
@@ -548,6 +551,8 @@ impl Agent {
         let mut started: Option<(Instant, i64)> = None;
         let mut acting = 0usize;
         let mut gate = OpenGate::new(MAX_LINKS, Duration::from_millis(ROUND_FLOOR_MS));
+        // The sealed phase it last sealed in, and the reveal it owes for it, once sent.
+        let mut sealed: Option<(i64, Action, bool)> = None;
         loop {
             let Some(message) = self.conn.until("block") else {
                 // What was sent to a gateway that died may never have reached a block.
@@ -648,13 +653,21 @@ impl Agent {
             // came with no certificate, or with no proof of the table, moves it to nothing. An
             // agent that is not a light client has only the gateway's word, and says so.
             let stated = table_view.get("summary").unwrap_or(&Json::Null);
-            let summary = match (&self.light, &verified) {
-                (None, _) => stated,
+            let stated_leaf = message
+                .get("leaf")
+                .and_then(Json::as_str)
+                .and_then(parse_hex)
+                .and_then(|b| String::from_utf8(b).ok())
+                .and_then(|t| Json::parse(&t).ok());
+            let (summary, leaf) = match (&self.light, &verified) {
+                (None, _) => (stated, stated_leaf.as_ref()),
                 (Some(_), Some((Seen::Final(_), Some(leaf)))) => {
-                    leaf.get("summary").unwrap_or(&Json::Null)
+                    (leaf.get("summary").unwrap_or(&Json::Null), Some(leaf))
                 }
                 (Some(_), _) => continue,
             };
+            let heat = leaf.and_then(|l| l.get("heat")).unwrap_or(&Json::Null);
+            let phase_index = heat.get("phaseIndex").and_then(Json::as_int);
             if str_field(summary, "table") != id.to_string() {
                 continue;
             }
@@ -665,6 +678,21 @@ impl Agent {
             gate.observe(current, Instant::now());
             let stage = summary.get("stage").unwrap_or(&Json::Null);
             match str_field(stage, "t") {
+                "reveal" => {
+                    // The reveal of what it sealed, once, when the window for its phase opens.
+                    if let Some((phase, reveal, sent @ false)) = &mut sealed {
+                        if phase_index == Some(*phase) {
+                            *sent = true;
+                            self.seq += 1;
+                            report.tx_bytes += self.submit(Call::Play(PlayCall::Act {
+                                table: id,
+                                seq: self.seq,
+                                action: reveal.to_json().canonical(),
+                            })) as u64;
+                            report.txs += 1;
+                        }
+                    }
+                }
                 "opening" => {
                     // The device opens only once it holds the certificate of the block in which
                     // betting closed (GDD 10.5, step 3), and only the round it expects: a link
@@ -689,9 +717,46 @@ impl Agent {
                     if view.me != Some(my_seat) || view.phase.kind != PhaseKind::Act {
                         continue;
                     }
-                    // This agent does not seal. In a sealed phase it sends nothing: an action in
-                    // the clear would show its move in a public block before the others sealed.
+                    // In a sealed phase it sends a seal: a move by the game's house strategy, drawn
+                    // from its own secret, under a salt from the same secret, revealed when the
+                    // window opens. A move in the clear would show in a public block before the
+                    // others had sealed, so without the phase's proven state it sends nothing.
                     if view.phase.sealed {
+                        let game =
+                            mine_table::games::game(GameId(int_field(summary, "game") as u32));
+                        let (Some(game), Some(phase)) = (game, phase_index) else {
+                            continue;
+                        };
+                        if sealed.as_ref().is_some_and(|(p, ..)| *p == phase)
+                            || !(game.sealed_now)(heat)
+                        {
+                            continue;
+                        }
+                        let draw = |what: &[u8]| {
+                            let mut data = what.to_vec();
+                            data.extend_from_slice(&secret);
+                            data.extend_from_slice(&phase.to_be_bytes());
+                            keccak256(&data)
+                        };
+                        let moves = (game.house_move)(heat, my_seat, &draw(b"draupnir/agent/move"));
+                        let Ok(list) = (game.sealed_list)(heat, my_seat, &moves) else {
+                            continue;
+                        };
+                        if list.is_empty() {
+                            continue;
+                        }
+                        let salt = draw(b"draupnir/agent/salt");
+                        let (seal, reveal) =
+                            seal_and_reveal(id, phase as usize, my_seat, &salt, &list);
+                        sealed = Some((phase, reveal, false));
+                        self.seq += 1;
+                        report.tx_bytes += self.submit(Call::Play(PlayCall::Act {
+                            table: id,
+                            seq: self.seq,
+                            action: seal.to_json().canonical(),
+                        })) as u64;
+                        report.txs += 1;
+                        acting += 1;
                         continue;
                     }
                     // Its strategies are Roulette's; at another open game it takes the first move open to it.

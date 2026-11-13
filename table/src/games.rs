@@ -699,6 +699,9 @@ pub struct Game {
     pub tiebreak: fn(&Json) -> Option<Vec<i64>>,
     /// What a seat's device seals for the round in play: [`sealed_list`] for this game.
     pub sealed_list: SealedList,
+    /// A move by the game's house strategy for a seat's own client, drawn from a seed of the
+    /// client's: [`house_move`] for this game. The chain never calls it.
+    pub house_move: HouseMove,
     make: Make,
 }
 
@@ -720,6 +723,24 @@ where
         Some(state) => G::sealed_list(&state, seat, actions),
         None => Ok(actions.to_vec()),
     }
+}
+
+/// A game's [`house_move`].
+pub type HouseMove = fn(&Json, Seat, &Hash) -> Vec<Action>;
+
+/// What the game's house strategy (`Port::house`) plays for `seat` at the heat a proven leaf
+/// commits to (`Play::digest`), drawn from `seed`: how an agent that is not a house seat picks a
+/// move it then seals. The seed is the agent's own and secret; the chain never calls this, and
+/// a house seat's move is drawn by the table layer from a seed fixed after the close.
+pub fn house_move<G: Port>(digest: &Json, seat: Seat, seed: &Hash) -> Vec<Action>
+where
+    G::State: Clone + Send + Sync,
+{
+    let Some(state) = digest.get("state").and_then(G::state_from_json) else {
+        return Vec::new();
+    };
+    let mut rng = Rng::from_seed(seed);
+    G::house(&state, seat, 0, &mut rng)
 }
 
 /// The game's tie-break keys (`GameModule::tiebreak`) for the heat a proven leaf commits to
@@ -931,6 +952,7 @@ static CATALOGUE: &[Game] = &[
         payout: payout::<Roulette>,
         tiebreak: tiebreak::<Roulette>,
         sealed_list: sealed_list::<Roulette>,
+        house_move: house_move::<Roulette>,
         make: make::<Roulette>,
     },
     Game {
@@ -952,6 +974,7 @@ static CATALOGUE: &[Game] = &[
         payout: payout::<HighLow>,
         tiebreak: tiebreak::<HighLow>,
         sealed_list: sealed_list::<HighLow>,
+        house_move: house_move::<HighLow>,
         make: make::<HighLow>,
     },
     Game {
@@ -973,6 +996,7 @@ static CATALOGUE: &[Game] = &[
         payout: payout::<Craps>,
         tiebreak: tiebreak::<Craps>,
         sealed_list: sealed_list::<Craps>,
+        house_move: house_move::<Craps>,
         make: make::<Craps>,
     },
     Game {
@@ -994,6 +1018,7 @@ static CATALOGUE: &[Game] = &[
         payout: payout::<DragonTiger>,
         tiebreak: tiebreak::<DragonTiger>,
         sealed_list: sealed_list::<DragonTiger>,
+        house_move: house_move::<DragonTiger>,
         make: make::<DragonTiger>,
     },
     Game {
@@ -1015,6 +1040,7 @@ static CATALOGUE: &[Game] = &[
         payout: payout::<DreamCatcher>,
         tiebreak: tiebreak::<DreamCatcher>,
         sealed_list: sealed_list::<DreamCatcher>,
+        house_move: house_move::<DreamCatcher>,
         make: make::<DreamCatcher>,
     },
     Game {
@@ -1037,6 +1063,7 @@ static CATALOGUE: &[Game] = &[
         payout: payout::<SkillRoulette>,
         tiebreak: tiebreak::<SkillRoulette>,
         sealed_list: sealed_list::<SkillRoulette>,
+        house_move: house_move::<SkillRoulette>,
         make: make::<SkillRoulette>,
     },
     Game {
@@ -1059,6 +1086,7 @@ static CATALOGUE: &[Game] = &[
         payout: payout::<SkillDragonTiger>,
         tiebreak: tiebreak::<SkillDragonTiger>,
         sealed_list: sealed_list::<SkillDragonTiger>,
+        house_move: house_move::<SkillDragonTiger>,
         make: make::<SkillDragonTiger>,
     },
     Game {
@@ -1081,6 +1109,7 @@ static CATALOGUE: &[Game] = &[
         payout: payout::<SkillCraps>,
         tiebreak: tiebreak::<SkillCraps>,
         sealed_list: sealed_list::<SkillCraps>,
+        house_move: house_move::<SkillCraps>,
         make: make::<SkillCraps>,
     },
     Game {
@@ -1103,6 +1132,7 @@ static CATALOGUE: &[Game] = &[
         payout: payout::<SkillBlackjack>,
         tiebreak: tiebreak::<SkillBlackjack>,
         sealed_list: sealed_list::<SkillBlackjack>,
+        house_move: house_move::<SkillBlackjack>,
         make: make::<SkillBlackjack>,
     },
     #[cfg(feature = "testgames")]

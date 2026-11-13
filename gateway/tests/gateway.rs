@@ -746,7 +746,7 @@ fn a_tables_state_is_taken_only_from_its_own_leaf_at_the_verified_height() {
     );
 }
 
-/// Eight agents ask for `game` at the lobby and play a whole heat of it through the gateway, one
+/// Eight agents (as many as the game seats, if fewer) ask for `game` at the lobby and play a whole heat of it through the gateway, one
 /// of them a light client that checks every block and its table's proven leaf. Returns the
 /// agents' reports, the light agent's first.
 fn a_heat_of(game: mine_kernel::GameId) -> Vec<mine_gateway::agent::HeatReport> {
@@ -783,7 +783,8 @@ fn a_heat_of(game: mine_kernel::GameId) -> Vec<mine_gateway::agent::HeatReport> 
             sim
         })
     };
-    let agents: Vec<_> = (0..8)
+    let n = mine_table::games::game(game).unwrap().seats.1.min(8);
+    let agents: Vec<_> = (0..n)
         .map(|i| {
             let (genesis, local) = (genesis.clone(), local.clone());
             thread::spawn(move || {
@@ -806,7 +807,7 @@ fn a_heat_of(game: mine_kernel::GameId) -> Vec<mine_gateway::agent::HeatReport> 
     assert!(reports.iter().all(|r| r.refused.is_empty()), "{reports:?}");
     let mut seats: Vec<usize> = reports.iter().map(|r| r.seat).collect();
     seats.sort_unstable();
-    assert_eq!(seats, (0..8).collect::<Vec<_>>());
+    assert_eq!(seats, (0..n).collect::<Vec<_>>());
     let light = &reports[0];
     assert!(light.proofs > 100 && light.proofs_bad == 0, "{light:?}");
     assert_eq!(light.certificates_bad, 0);
@@ -826,21 +827,47 @@ fn agents_play_a_heat_of_craps_through_the_gateway() {
     assert!(reports.iter().all(|r| r.txs >= 17), "{reports:?}");
 }
 
-/// Dragon Tiger's picks are sealed and the agent does not seal (docs/build/GAMES.md, section 6):
-/// it sends its buy-in and its openings, and the game puts a seat that picked nothing on the
-/// favourite. The heat is still played to its end and paid through the gateway.
+/// Dragon Tiger's picks are sealed (docs/build/GAMES.md, section 6): an agent seals a move by the
+/// game's house strategy and reveals it in the window, besides its buy-in and its openings. The
+/// heat is played to its end and paid through the gateway with nothing refused.
 #[test]
 fn agents_play_a_heat_of_dragon_tiger_through_the_gateway() {
     let reports = a_heat_of(mine_table::games::DRAGON_TIGER);
-    assert!(reports.iter().all(|r| r.txs == 9), "{reports:?}");
+    // A buy-in, eight openings, and a seal and a reveal in each round.
+    assert!(reports.iter().all(|r| r.txs == 1 + 8 + 16), "{reports:?}");
 }
 
-/// Dream Catcher's picks are sealed too: the agents send their buy-ins and openings, and each
-/// seat stays on the lowest number. The heat is still played to its end through the gateway.
+/// Dream Catcher's picks are sealed too, and sealed by the agents the same way.
 #[test]
 fn agents_play_a_heat_of_dream_catcher_through_the_gateway() {
     let reports = a_heat_of(mine_table::games::DREAM_CATCHER);
-    assert!(reports.iter().all(|r| r.txs == 9), "{reports:?}");
+    assert!(reports.iter().all(|r| r.txs == 1 + 8 + 16), "{reports:?}");
+}
+
+/// The four skill tables (docs/build/CHAIN-TABLES.md): every choice is sealed, so an agent plays
+/// them only by sealing a move and revealing it. A whole heat of each through the gateway, paid,
+/// with no refusal and no missed opening.
+#[test]
+fn agents_seal_and_play_a_heat_of_each_skill_table_through_the_gateway() {
+    use mine_table::games::{SKILL_BLACKJACK, SKILL_CRAPS, SKILL_DRAGON_TIGER, SKILL_ROULETTE};
+    for game in [
+        SKILL_ROULETTE,
+        SKILL_DRAGON_TIGER,
+        SKILL_CRAPS,
+        SKILL_BLACKJACK,
+    ] {
+        let reports = a_heat_of(game);
+        // A buy-in, the openings, and a seal and its reveal in most rounds a seat chose in.
+        let rounds = if game == SKILL_BLACKJACK { 6 } else { 8 };
+        assert!(
+            reports
+                .iter()
+                .all(|r| r.txs >= 1 + rounds + 2 * (rounds - 2)),
+            "game {}: {:?}",
+            game.0,
+            reports.iter().map(|r| r.txs).collect::<Vec<_>>()
+        );
+    }
 }
 
 #[test]
