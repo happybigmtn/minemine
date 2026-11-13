@@ -538,6 +538,25 @@ impl<G: GameModule + Clone> Heat<G> {
             .map_or_else(|| vec![0; self.seated.len()], |r| r.scores().to_vec())
     }
 
+    /// The number of the opening the current phase belongs to: how many rounds had their seed
+    /// before the round in play, counting from zero. A game whose every round follows the last
+    /// (all but one) has it equal to the round; a game whose rounds are numbered with gaps
+    /// (Blackjack on the chain, one round for each moment that draws) has the openings counted
+    /// one after another all the same, which is what a seat's chain of links is opened by.
+    pub fn opening(&self) -> u32 {
+        let Some(run) = &self.run else { return 0 };
+        let seeded = run.seeds.iter().flatten().count() as u32;
+        let current = run
+            .seeds
+            .get(run.phase.round as usize)
+            .is_some_and(Option::is_some);
+        if current {
+            seeded.saturating_sub(1)
+        } else {
+            seeded
+        }
+    }
+
     /// The game's tie-break keys for the state as it stands, when the game has any.
     pub fn tiebreak(&self) -> Option<Vec<i64>> {
         self.run.as_ref().and_then(|r| self.game.tiebreak(&r.state))

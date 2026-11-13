@@ -16,7 +16,10 @@ use mine_dream_catcher::DreamCatcher;
 use mine_highlow::HighLow;
 use mine_kernel::GameId;
 use mine_roulette::Roulette;
-use mine_skill::{Craps as SkillCraps, DragonTiger as SkillDragonTiger, Roulette as SkillRoulette};
+use mine_skill::{
+    Blackjack as SkillBlackjack, Craps as SkillCraps, DragonTiger as SkillDragonTiger,
+    Roulette as SkillRoulette,
+};
 
 /// A running heat, as the table layer may touch it.
 pub trait Play: Send + Sync {
@@ -47,8 +50,14 @@ pub trait Play: Send + Sync {
     fn scores(&self) -> Vec<i64>;
     /// Where the heat stands.
     fn status(&self) -> HeatStatus;
-    /// The round the current phase belongs to.
+    /// The round the current phase belongs to, as the game numbers it.
     fn round(&self) -> u32;
+    /// The number of the opening the current phase belongs to, counted one after another from
+    /// zero (`Heat::opening`): the round as the table layer names it to seats, and the link of a
+    /// seat's chain that opens it.
+    fn opening(&self) -> u32;
+    /// The round, as the game numbers it, whose seed the heat is waiting for.
+    fn seed_wanted(&self) -> Option<u32>;
     /// Whether the current phase takes actions.
     fn acting(&self) -> bool;
     /// Whether the current phase takes actions that stay hidden until it ends. On a public chain
@@ -268,6 +277,37 @@ impl Port for SkillCraps {
     }
 }
 
+impl Port for SkillBlackjack {
+    fn state_from_json(j: &Json) -> Option<Self::State> {
+        mine_skill::blackjack::state_from_json(j)
+    }
+
+    fn house(s: &Self::State, seat: Seat, _: i64, rng: &mut Rng) -> Vec<Action> {
+        mine_skill::blackjack::house(s, seat, rng)
+    }
+
+    fn sealed_list(s: &Self::State, seat: Seat, actions: &[Action]) -> Result<Vec<Action>, String> {
+        mine_skill::sealed_list(
+            &SkillBlackjack,
+            s,
+            seat,
+            actions,
+            |s| &s.kit,
+            |key| Some(Action::new(key)),
+        )
+        // Blackjack has no sparks to put on a choice: the choice is said once.
+        .map(|mut list| {
+            list.truncate(1);
+            list
+        })
+    }
+
+    fn mark_sealed(table: &mut Json, sealed: &[Seat]) {
+        mark(table, "sealed", sealed);
+        mark_kit(table, sealed);
+    }
+}
+
 /// The kit's own list of who has sealed, inside a skill table's view.
 fn mark_kit(table: &mut Json, sealed: &[Seat]) {
     if let Json::Obj(fields) = table {
@@ -406,6 +446,14 @@ where
 
     fn round(&self) -> u32 {
         self.phase().round
+    }
+
+    fn opening(&self) -> u32 {
+        Heat::opening(self)
+    }
+
+    fn seed_wanted(&self) -> Option<u32> {
+        Heat::seed_wanted(self)
     }
 
     fn acting(&self) -> bool {
@@ -620,6 +668,10 @@ pub struct Game {
     pub seats: (usize, usize),
     /// How many times a heat of it opens: one link of each seat's chain for each.
     pub openings: u32,
+    /// How many of the game's round numbers one round of scoring spans: 1 for every game but
+    /// Blackjack, whose hand is a deal and its decision rounds, each a round of its own. A seat
+    /// that misses an opening or stays silent anywhere in the span scores nothing for it.
+    pub round_span: u32,
     /// The least a seat's score can change by in one round. A seat that misses an opening is
     /// given exactly this for the round (GDD 10.5, "A missed opening").
     pub worst_round: i64,
@@ -813,6 +865,13 @@ fn skill_craps_options(t: Timing) -> Json {
     Json::obj([("betMs", Json::Int(t.act_ms.clamp(100, 60_000)))])
 }
 
+fn skill_blackjack_options(t: Timing) -> Json {
+    Json::obj([
+        ("decideMs", Json::Int(t.act_ms.clamp(100, 120_000))),
+        ("againMs", Json::Int(t.act_ms.clamp(100, 6_000))),
+    ])
+}
+
 /// Roulette's number in the catalogue.
 pub const ROULETTE: GameId = GameId(1);
 /// High or Low's number in the catalogue.
@@ -830,6 +889,11 @@ pub const SKILL_ROULETTE: GameId = GameId(6);
 pub const SKILL_DRAGON_TIGER: GameId = GameId(7);
 /// Craps, a shooter's outcome, its number in the catalogue (GDD decisions 134 to 137).
 pub const SKILL_CRAPS: GameId = GameId(8);
+
+/// Blackjack on the owner's rules, its number in the catalogue (GDD decision 135).
+pub const SKILL_BLACKJACK: GameId = GameId(9);
+
+const SKILL_BLACKJACK_RULES: &str = "Blackjack. Six seats, six hands in three parts, 2, 2 and 2. Each hand every seat puts 100 points in the pot, 300 in the last two hands, and is dealt two cards face up; the dealer shows one. Every card is drawn on its own, in a full deck's proportions. Then decision rounds: every seat still in seals Hit or Stand, and in a hand's first round may instead seal Back the dealer; the seals open together and each hit's card is drawn after they open. Over 21 is out; a seat on 21, a two-card 21 and a seat that has hit five times stand; a seat that seals nothing stands. When nobody is still in, the dealer draws to 17 and stands on every 17. Of the seats that stood and beat the dealer, the best hand takes the whole pot, shared equally, rounded down, by seats level on it; a two-card 21 beats any other 21. If none beats the dealer, the seats that backed it share the pot, unless a standing hand is level with the dealer: a push. A pot nobody takes, and what rounding leaves, rolls into the next hand, except after the last. A seat that seals and does not reveal stands and scores nothing that hand. Scores level for a paid place are played off in one more hand, Hit or Stand only: a hand over the dealer ranks first, then the better hand. The best two scores share the pool.";
 
 const SKILL_ROULETTE_RULES: &str = "Roulette with lanterns. Eight spins in three parts, 3, 3 and 2. Every seat holds eight lanterns worth 1 to 8 and plays each once. Each spin every seat puts 100 points in the pot, 300 in the last two spins, and seals one lantern on one of nine spots: day, night, even, odd, 1-18 and 19-36 are halves, the three dozens are thirds. The wheel has 36 pockets and no zero, and is spun after the seals open. Every seat on a winning spot takes a part of the pot in proportion to its lantern's worth times its spot's number, 2 on a half and 3 on a third, rounded down; what rounding leaves, and a pot nobody won, rolls into the next spin. From the second spin one spark lands on every seat each spin, two in the last two, to at most three held; a spark sealed on a lantern counts the lantern again and is spent won or lost. A seat that places nothing keeps its lanterns and takes nothing; a seat that seals and does not reveal has its largest lantern played on a drawn spot and scores nothing that spin. Scores level for a paid place are played off in one more spin with a spare lantern worth 1. The best three scores share the pool.";
 
@@ -854,6 +918,7 @@ static CATALOGUE: &[Game] = &[
         pitch: mine_roulette::PITCH,
         seats: (2, 8),
         openings: 6,
+        round_span: 1,
         worst_round: 0,
         source_hash: env!("MINE_ROULETTE_SOURCE_HASH"),
         rules: ROULETTE_RULES,
@@ -874,6 +939,7 @@ static CATALOGUE: &[Game] = &[
         pitch: mine_highlow::PITCH,
         seats: (2, 8),
         openings: 5,
+        round_span: 1,
         worst_round: 0,
         source_hash: env!("MINE_HIGHLOW_SOURCE_HASH"),
         rules: HIGHLOW_RULES,
@@ -894,6 +960,7 @@ static CATALOGUE: &[Game] = &[
         pitch: mine_craps::PITCH,
         seats: (2, 8),
         openings: 8,
+        round_span: 1,
         worst_round: 0,
         source_hash: env!("MINE_CRAPS_SOURCE_HASH"),
         rules: CRAPS_RULES,
@@ -914,6 +981,7 @@ static CATALOGUE: &[Game] = &[
         pitch: mine_dragon_tiger::PITCH,
         seats: (2, 8),
         openings: 8,
+        round_span: 1,
         worst_round: 0,
         source_hash: env!("MINE_DRAGON_TIGER_SOURCE_HASH"),
         rules: DRAGON_TIGER_RULES,
@@ -934,6 +1002,7 @@ static CATALOGUE: &[Game] = &[
         pitch: mine_dream_catcher::PITCH,
         seats: (2, 8),
         openings: 8,
+        round_span: 1,
         worst_round: 0,
         source_hash: env!("MINE_DREAM_CATCHER_SOURCE_HASH"),
         rules: DREAM_CATCHER_RULES,
@@ -955,6 +1024,7 @@ static CATALOGUE: &[Game] = &[
         seats: (2, 8),
         // Eight rounds, and the tie round for a paid place.
         openings: 9,
+        round_span: 1,
         worst_round: 0,
         source_hash: env!("MINE_SKILL_SOURCE_HASH"),
         rules: SKILL_ROULETTE_RULES,
@@ -976,6 +1046,7 @@ static CATALOGUE: &[Game] = &[
         seats: (2, 8),
         // Eight rounds, and the tie round for a paid place.
         openings: 9,
+        round_span: 1,
         worst_round: 0,
         source_hash: env!("MINE_SKILL_SOURCE_HASH"),
         rules: SKILL_DRAGON_TIGER_RULES,
@@ -997,6 +1068,7 @@ static CATALOGUE: &[Game] = &[
         seats: (2, 8),
         // Eight rounds, and the tie round for a paid place.
         openings: 9,
+        round_span: 1,
         worst_round: 0,
         source_hash: env!("MINE_SKILL_SOURCE_HASH"),
         rules: SKILL_CRAPS_RULES,
@@ -1011,6 +1083,28 @@ static CATALOGUE: &[Game] = &[
         sealed_list: sealed_list::<SkillCraps>,
         make: make::<SkillCraps>,
     },
+    Game {
+        id: SKILL_BLACKJACK,
+        name: mine_skill::blackjack::ID,
+        pitch: mine_skill::blackjack::PITCH,
+        seats: (2, 6),
+        // Six hands and the tie hand; each a deal and at most five decision rounds.
+        openings: 42,
+        round_span: mine_skill::blackjack::SPAN,
+        worst_round: 0,
+        source_hash: env!("MINE_SKILL_SOURCE_HASH"),
+        rules: SKILL_BLACKJACK_RULES,
+        options: skill_blackjack_options,
+        house_min: 3,
+        check_view: check_view::<SkillBlackjack>,
+        sealed_phases: true,
+        sealed_now: sealed_now::<SkillBlackjack>,
+        preview: preview::<SkillBlackjack>,
+        payout: payout::<SkillBlackjack>,
+        tiebreak: tiebreak::<SkillBlackjack>,
+        sealed_list: sealed_list::<SkillBlackjack>,
+        make: make::<SkillBlackjack>,
+    },
     #[cfg(feature = "testgames")]
     Game {
         id: testgame::BREAKS,
@@ -1018,6 +1112,7 @@ static CATALOGUE: &[Game] = &[
         pitch: "A game that breaks its contract in a chosen round. For tests only.",
         seats: (2, 8),
         openings: 4,
+        round_span: 1,
         worst_round: 0,
         source_hash: "test",
         rules: "For tests only.",

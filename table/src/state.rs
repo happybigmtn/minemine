@@ -456,7 +456,8 @@ impl Table {
             ("room", Json::from(self.lobby.room.to_string())),
             ("pool", Json::from(self.pool.to_string())),
             ("delay", Json::Bool(self.delay)),
-            ("round", Json::from(self.round)),
+            // The round as seats are told it: the opening's number, one after another.
+            ("round", Json::from(self.heat.opening())),
             ("stage", stage_json(&self.stage)),
             (
                 "acting",
@@ -935,7 +936,7 @@ impl Tables {
                 let end = table.heat.phase_end().unwrap_or(clock);
                 let house = table.seats.iter().any(|s| s.house);
                 if table.heat.acting() && clock >= end && (table.heat.sealed() || house) {
-                    let round = table.heat.round();
+                    let round = table.heat.opening();
                     table.stage = if table.heat.sealed() {
                         Stage::Reveal {
                             round,
@@ -1099,7 +1100,10 @@ impl Tables {
             seed,
             links: table.opened_now.clone(),
         });
-        table.give_seed(round, seed);
+        // `round` is the opening's number; the engine is given the seed under its own number
+        // for the round, which is the same for every game whose rounds follow one another.
+        let wanted = table.heat.seed_wanted().unwrap_or(round);
+        table.give_seed(wanted, seed);
         let mut folded = table.house_seed.to_vec();
         folded.extend_from_slice(&seed);
         table.house_seed = keccak256(&folded);
@@ -1150,6 +1154,7 @@ impl Tables {
         let clock = self.clock;
         let table = self.tables.get_mut(&id).expect("the table exists");
         let worst = game(table.game).map_or(0, |g| g.worst_round);
+        let span = game(table.game).map_or(1, |g| g.round_span.max(1));
         let payout = table.heat.payout_bps();
         let mut closed = None;
         for event in events {
@@ -1159,13 +1164,17 @@ impl Tables {
             });
             match event {
                 HeatEvent::Phase { phase, .. } => {
-                    if phase.round != table.round {
+                    // A round of scoring is complete when the game's round leaves its span: a
+                    // miss anywhere in a Blackjack hand holds until the hand is paid.
+                    if phase.round / span != table.round / span {
                         Self::complete_round(table, worst);
-                        table.round = phase.round;
                     }
+                    table.round = phase.round;
                 }
                 HeatEvent::Closed { at, round } => {
                     table.round = round;
+                    // Seats are told the opening's number, and open that link of their chains.
+                    let round = table.heat.opening();
                     table.opened_now = vec![None; table.seats.len()];
                     // After a held close the links' window opens now, not at the phase's end.
                     let from = if table.held { clock.max(at) } else { at };

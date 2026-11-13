@@ -1,4 +1,4 @@
-// Plays heats of the three skill tables (Roulette with lanterns, Dragon Tiger, Craps) on the
+// Plays heats of the four skill tables (Roulette with lanterns, Dragon Tiger, Craps, Blackjack) on the
 // TypeScript rules and the shared kit, and writes what `chain/skill` must reproduce: the ordered
 // inputs to each heat and a digest of everything the heat showed after each one. The format is
 // gen.ts's (`tests/heats.rs` reads both); the older games' vectors are not touched.
@@ -23,6 +23,7 @@ import { HOUSE_TIMING as DT_TIMING } from '../../../app/games/dragon-tiger/src/s
 import { craps } from '../../../app/games/craps/src/game.ts';
 import { CHOICE_IDS } from '../../../app/games/craps/src/rules.ts';
 import { HOUSE_TIMING as CRAPS_TIMING } from '../../../app/games/craps/src/strategies.ts';
+import { HOUSE_TIMING as BJ_TIMING, type BlState, blackjack } from '../../../app/games/blackjack/src/game.ts';
 
 const OUT = process.env.OUT ? pathToFileURL(`${process.env.OUT}/`) : new URL('../vectors/', import.meta.url);
 /** Heats of each table. */
@@ -32,10 +33,27 @@ const UNIT = 10n ** 18n;
 
 /** The chain's names for the three: the rules are the app's, the id is the catalogue's. */
 const named = (game: AnyGame, id: string): AnyGame => ({ ...game, id });
+/**
+ * Blackjack with the chain's numbering of rounds (chain/skill/src/blackjack.rs, `opening`): the
+ * TypeScript numbers a phase's round by the hand and draws a whole hand from one seed; on the
+ * chain a seed is public once delivered, so each moment that draws is a round of its own: the
+ * deal, then each decision round with the phases after it. Nothing else of the rules differs.
+ */
+const SPAN = 16;
+const blackjackByOpening: AnyGame = {
+  ...(blackjack as AnyGame),
+  phase(state: unknown) {
+    const s = state as BlState;
+    const decided = s.stage === 'deal' ? false : s.stage === 'decide' ? true : s.kit.opened !== null;
+    return { ...blackjack.phase(s), round: s.hand * SPAN + (decided ? 1 + s.step : 0) };
+  },
+};
+
 const GAMES: readonly { game: AnyGame; from: AnyGame }[] = [
   { game: named(roulette as AnyGame, 'skill-roulette'), from: roulette as AnyGame },
   { game: named(dragonTiger as AnyGame, 'skill-dragon-tiger'), from: dragonTiger as AnyGame },
   { game: named(craps as AnyGame, 'skill-craps'), from: craps as AnyGame },
+  { game: named(blackjackByOpening, 'skill-blackjack'), from: blackjack as AnyGame },
 ];
 /** The first two heats of each table are small and written out in full, so a mismatch can be read. */
 const isFull = (index: number): boolean => index % HEATS < 2;
@@ -101,7 +119,7 @@ const pickOf = <V>(items: readonly V[], rng: Rng): V => items[rng.int(items.leng
 /** The options a heat is played with: the table's own, then every lever the Rust port takes. */
 function optionsFor(which: number, index: number, rng: Rng): Record<string, unknown> {
   const n = index % HEATS;
-  if (n < 2) return [{ spins: 3, betMs: 4000, spinMs: 600, revealMs: 50, payMs: 300 }, { pickMs: 4000, openMs: 300, turnMs: 400, payMs: 300 }, { rounds: 3, betMs: 4000, openMs: 200, rollMs: 100, payMs: 300 }][which]!;
+  if (n < 2) return [{ spins: 3, betMs: 4000, spinMs: 600, revealMs: 50, payMs: 300 }, { pickMs: 4000, openMs: 300, turnMs: 400, payMs: 300 }, { rounds: 3, betMs: 4000, openMs: 200, rollMs: 100, payMs: 300 }, { hands: 3, dealMs: 300, decideMs: 4000, againMs: 2000, revealMs: 50, dealerMs: 50, payMs: 300 }][which]!;
   if (n < 30) return {};
   const lists: Record<string, unknown>[][] = [
     [
@@ -115,6 +133,10 @@ function optionsFor(which: number, index: number, rng: Rng): Record<string, unkn
     [
       {}, { rounds: 1 }, { rounds: 3, ante: 1 }, { rounds: 9, sparks: 5, finish: 5 }, { finish: 1 }, { marks: 0 }, { sparks: 1, ante: 100000 },
       { betMs: 2000, openMs: 0, rollMs: 0, payMs: 0 }, { rounds: 5, rollMs: 777, openMs: 13, payMs: 1 }, { rounds: 2, finish: 3 },
+    ],
+    [
+      {}, { hands: 3 }, { hands: 10, ante: 7, finish: 5 }, { cap: 1 }, { cap: 9, ante: 1000000 }, { push: 0 }, { finish: 1, ante: 1 },
+      { dealMs: 0, decideMs: 2000, againMs: 900, revealMs: 0, dealerMs: 0, payMs: 0 }, { hands: 4, push: 0, cap: 2, revealMs: 777, dealerMs: 13 },
     ],
   ];
   return pickOf(lists[which]!, rng);
@@ -135,7 +157,7 @@ function specFor(index: number): Spec {
   const field = (kind === 0 ? [...pool] : Array.from({ length: seats }, () => pickOf(pool, rng))).map((d) => ({ ...d, game: game.id }));
   return {
     index, game, seed: (Math.imul(index, 0x85ebca6b) + 17) | 0, seats, field,
-    timing: kind === 0 || rng.int(3) === 0 ? [ROULETTE_TIMING, DT_TIMING, CRAPS_TIMING][which] : undefined,
+    timing: kind === 0 || rng.int(3) === 0 ? [ROULETTE_TIMING, DT_TIMING, CRAPS_TIMING, BJ_TIMING][which] : undefined,
     options,
     buyIn: n % 5 === 4 ? '1000000000000000000' : '0',
     inject: n % 3 === 2 ? 0.1 : 0,
@@ -174,6 +196,17 @@ function injected(heat: Heat<any, any>, rng: Rng, seats: number): { seat: number
       default: return { seat, action: { type: play } };
     }
   }
+  if (heat.game.id === 'skill-blackjack') {
+    switch (rng.int(10)) {
+      case 0: return { seat, action: { type: 'double' } };
+      case 1: return { seat, action: { type: 'hit', extra: 1 } };
+      case 2: return { seat: 99, action: { type: 'stand' } };
+      case 3: return { seat, action: { type: 'undo' } };
+      case 4: case 5: return { seat, action: { type: 'dealer' } };
+      case 6: return { seat, action: { type: 'stand' } };
+      default: return { seat, action: { type: 'hit' } };
+    }
+  }
   const choice = pickOf(CHOICE_IDS, rng);
   switch (rng.int(10)) {
     case 0: return { seat, action: { type: 'y7' } };
@@ -193,7 +226,7 @@ function playRecorded(spec: Spec) {
   const seeds: SeedSource = spec.delaySeeds ? { init: () => local.init(), round: (r) => (released.has(r) ? local.round(r) : null) } : local;
   const config: HeatConfig = { game: spec.game.id, seats: spec.seats, buyIn: spec.buyIn, payoutBps: payoutFor(spec.game, spec.seats), room: null, options: spec.options };
   const heat = new Heat(spec.game, { id, config, seeds });
-  const anyAction: Action = spec.game.id === 'skill-roulette' ? { type: 'day', worth: 1 } : spec.game.id === 'skill-dragon-tiger' ? { type: 'd1' } : { type: 'pass' };
+  const anyAction: Action = spec.game.id === 'skill-roulette' ? { type: 'day', worth: 1 } : spec.game.id === 'skill-dragon-tiger' ? { type: 'd1' } : spec.game.id === 'skill-blackjack' ? { type: 'stand' } : { type: 'pass' };
   const bots = new Bots(heat, spec.timing);
   const rng = seededRng(spec.seed ^ 0x1234567);
   const inputs: unknown[][] = [];

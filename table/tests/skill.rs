@@ -13,7 +13,7 @@ mod common;
 use common::*;
 use mine_core::{keccak256, rank_by, Action, Json};
 use mine_kernel::{AccountId, GameId, RuleAccount, TxBody, MINE};
-use mine_table::games::{game, SKILL_CRAPS, SKILL_DRAGON_TIGER, SKILL_ROULETTE};
+use mine_table::games::{game, SKILL_BLACKJACK, SKILL_CRAPS, SKILL_DRAGON_TIGER, SKILL_ROULETTE};
 use mine_table::{seal_and_reveal, Event, PlayCall};
 use std::collections::BTreeSet;
 
@@ -197,6 +197,30 @@ fn backed(action: Action, state: &Json, seat: usize) -> Vec<Action> {
 /// left on a spot by its seat, at Dragon Tiger its lowest card on a side by its seat, at Craps a
 /// choice by its seat and round; every spark it holds on it.
 fn person(play: GameId, state: &Json, round: u32, seat: usize) -> Option<Vec<Action>> {
+    if play == SKILL_BLACKJACK {
+        // Hit under 17, else stand; a seat that is not in the hand has nothing to seal.
+        let status = state.get("status")?.as_arr()?[seat].as_str()?;
+        if status != "in" {
+            return None;
+        }
+        let pips = |c: &i64| (c % 13 + 1).min(10);
+        let hand = ints(&state.get("hands")?.as_arr()?[seat]);
+        let hard: i64 = hand.iter().map(pips).sum();
+        let total = if hand.iter().any(|c| pips(c) == 1) && hard + 10 <= 21 {
+            hard + 10
+        } else {
+            hard
+        };
+        let first = state.get("step")?.as_int()? == 0 && state.get("kit")?.get("tie")?.is_null();
+        let choice = if first && round % 5 == 3 {
+            "dealer"
+        } else if total < 17 {
+            "hit"
+        } else {
+            "stand"
+        };
+        return Some(vec![Action::new(choice)]);
+    }
     let action = if play == SKILL_ROULETTE {
         let tie = !state.get("kit")?.get("tie")?.is_null();
         let worth = if tie {
@@ -239,7 +263,8 @@ fn lone_table(sim: &mut Sim, play: GameId) -> (AccountId, u64, u128) {
     assert_eq!(seats.len(), 1, "one table was seated");
     let table = seats[0].0;
     assert_eq!(sim.tables.table(table).unwrap().game, play);
-    assert_eq!(house(sim, table).iter().filter(|h| **h).count(), 7);
+    let seats = house(sim, table);
+    assert_eq!(seats.iter().filter(|h| **h).count(), seats.len() - 1);
     (newcomer, table, pool)
 }
 
@@ -303,7 +328,11 @@ fn a_lone_newcomer_plays(play: GameId, places: usize) {
         },
     );
     assert!(sealed_seen);
-    assert!(rounds.len() >= 8, "eight rounds were played: {rounds:?}");
+    let n = seats.len() as u128;
+    assert!(
+        rounds.len() >= if play == SKILL_BLACKJACK { 12 } else { 8 },
+        "{rounds:?}"
+    );
     let (scores, penalties, split) = settled(&all, table).expect("the heat settled");
     assert_pays_places(&scores, &penalties, &split, places);
     assert_eq!(
@@ -317,7 +346,7 @@ fn a_lone_newcomer_plays(play: GameId, places: usize) {
     // MINE is conserved through the kernel: the pool was eight buy-ins, the seats were paid the
     // pool less the rake and at most two units of dust a seat, and the bot pool and the newcomer
     // hold exactly what they were paid.
-    let pot = 8 * MINE;
+    let pot = n * MINE;
     let paid: u128 = split.iter().sum();
     let net = pot - pot * 2 / 100;
     assert!(paid <= net && paid + 16 >= net, "{paid} of {net}");
@@ -329,7 +358,7 @@ fn a_lone_newcomer_plays(play: GameId, places: usize) {
         .sum();
     assert_eq!(
         sim.kernel.rule_balance(RuleAccount::Bots),
-        pool - 7 * MINE + won
+        pool - (n - 1) * MINE + won
     );
     let after = sim.kernel.accounts[&newcomer].bound + sim.kernel.accounts[&newcomer].mine;
     assert_eq!(after, before + (paid - won));
@@ -350,6 +379,163 @@ fn a_lone_newcomers_dragon_tiger_table_is_seated_at_once_and_plays_to_settlement
 #[test]
 fn a_lone_newcomers_craps_table_is_seated_at_once_and_plays_to_settlement() {
     a_lone_newcomer_plays(SKILL_CRAPS, 2);
+}
+
+#[test]
+fn a_lone_newcomers_blackjack_table_of_six_is_seated_at_once_and_plays_to_settlement() {
+    a_lone_newcomer_plays(SKILL_BLACKJACK, 2);
+}
+
+/// One hand of Blackjack among three people who all hit in the first decision round, in a world
+/// whose seeds differ from `from` on when `salt` is given. Returns the view the block that ended
+/// that round's opening window named, the leaf at that block, and the cards the hits drew.
+fn first_hits(salt: Option<(u64, u8)>) -> (u64, Vec<u8>, Vec<Vec<i64>>) {
+    let (mut sim, table) = people_table(3, SKILL_BLACKJACK);
+    sim.salt = salt;
+    // The deal: its own opening, before any choice.
+    finish_opening(&mut sim, table);
+    for _ in 0..200 {
+        if stage(&sim, table) == "play" && acting(&sim, table) {
+            break;
+        }
+        sim.block(200, Vec::new());
+    }
+    let dealt = state(&sim, table);
+    let hands = |s: &Json| -> Vec<Vec<i64>> {
+        s.get("hands")
+            .unwrap()
+            .as_arr()
+            .unwrap()
+            .iter()
+            .map(ints)
+            .collect()
+    };
+    let before = hands(&dealt);
+    let status: Vec<String> = dealt
+        .get("status")
+        .unwrap()
+        .as_arr()
+        .unwrap()
+        .iter()
+        .map(|x| x.as_str().unwrap().to_string())
+        .collect();
+    let reveals: Vec<(usize, Action)> = (0..3)
+        .filter(|seat| status[*seat] == "in")
+        .map(|seat| (seat, seal(&mut sim, table, seat, &[Action::new("hit")])))
+        .collect();
+    until(&mut sim, table, "reveal");
+    for (seat, r) in &reveals {
+        assert_eq!(reveal(&mut sim, table, *seat, r), Ok(()));
+    }
+    until(&mut sim, table, "opening");
+    let r = round(&sim, table);
+    let sends = keys(&sim, table)
+        .iter()
+        .map(|k| sim.open(*k, table, r))
+        .collect();
+    sim.block(200, sends);
+    assert!(sim.results.iter().all(|r| r.is_ok()), "{:?}", sim.results);
+    until(&mut sim, table, "seed");
+    let named = sim.view + 1;
+    let at_close = sim.tables.table(table).unwrap().leaf();
+    // No card of a hit is in the state yet: the hands are as they were dealt.
+    assert_eq!(hands(&state(&sim, table)), before);
+    for _ in 0..50 {
+        let now = hands(&state(&sim, table));
+        if now != before {
+            let drawn = now
+                .iter()
+                .zip(&before)
+                .map(|(n, b)| n[b.len()..].to_vec())
+                .collect();
+            return (named, at_close, drawn);
+        }
+        sim.block(200, Vec::new());
+    }
+    panic!("no hit was drawn");
+}
+
+/// Open every person's link for the opening in progress, once its window is open.
+fn finish_opening(sim: &mut Sim, table: u64) {
+    until(sim, table, "opening");
+    let r = round(sim, table);
+    let sends = keys(sim, table)
+        .iter()
+        .map(|k| sim.open(*k, table, r))
+        .collect();
+    sim.block(200, sends);
+    assert!(sim.results.iter().all(|r| r.is_ok()), "{:?}", sim.results);
+}
+
+#[test]
+fn a_hit_card_is_not_fixed_until_the_decision_rounds_seals_have_opened() {
+    // The TypeScript draws a whole hand from one seed; on the chain that seed would be public at
+    // the deal and a seat could read its next card. Here each decision round has a seed of its
+    // own: worlds the same until that round's seals have opened and its window has closed, that
+    // differ only in the chain's seeds from the view that block named, deal different cards.
+    let (named, leaf, drawn) = first_hits(None);
+    let mut seen = BTreeSet::from([drawn]);
+    for salt in 0..24u8 {
+        let (n, l, d) = first_hits(Some((named, salt)));
+        assert_eq!(n, named);
+        assert_eq!(
+            l, leaf,
+            "the worlds are the same until the window has closed"
+        );
+        seen.insert(d);
+    }
+    assert!(
+        seen.len() >= 20,
+        "25 worlds drew {} different sets of cards",
+        seen.len()
+    );
+}
+
+#[test]
+fn a_blackjack_seat_that_stays_silent_in_any_round_of_a_hand_scores_nothing_for_the_hand() {
+    // Seats 0 and 2 stand every round and reveal; seat 1 seals a stand in a hand's first round and
+    // never reveals. It stands all the same (a seat with no choice stands), and whatever its hand
+    // takes is taken back when the hand is paid, though the hand has other rounds after its miss.
+    let (mut sim, table) = people_table(3, SKILL_BLACKJACK);
+    let mut silent = false;
+    let all = play_out(
+        &mut sim,
+        table,
+        Script {
+            choose: &mut |state, _, seat| {
+                let status = state.get("status").unwrap().as_arr().unwrap()[seat]
+                    .as_str()
+                    .unwrap();
+                let hits = ints(state.get("hits").unwrap())[seat];
+                // Seat 0 hits once, so a hand has a second decision round after seat 1's silence.
+                (status == "in").then(|| {
+                    vec![Action::new(if seat == 0 && hits == 0 {
+                        "hit"
+                    } else {
+                        "stand"
+                    })]
+                })
+            },
+            reveal: &mut |_, seat| {
+                if seat == 1 && !silent {
+                    silent = true;
+                    return false;
+                }
+                true
+            },
+            open: &mut |_, _| true,
+            watch: &mut |sim| check_views(sim, table),
+        },
+    );
+    assert!(silent);
+    let (scores, penalties, _) = settled(&all, table).expect("the heat settled");
+    let misses = all
+        .iter()
+        .filter(|e| matches!(e, Event::Missed { seat: 1, .. }))
+        .count();
+    assert_eq!(misses, 1);
+    assert!(penalties[0] == 0 && penalties[2] == 0);
+    assert!(penalties[1] <= scores[1]);
 }
 
 #[test]
@@ -791,7 +977,12 @@ fn a_level_score_for_the_paid_place_is_played_off_and_the_pool_follows_the_tie_r
 
 #[test]
 fn a_table_restored_from_its_snapshot_in_every_block_plays_the_same_heat() {
-    for play in [SKILL_ROULETTE, SKILL_DRAGON_TIGER, SKILL_CRAPS] {
+    for play in [
+        SKILL_ROULETTE,
+        SKILL_DRAGON_TIGER,
+        SKILL_CRAPS,
+        SKILL_BLACKJACK,
+    ] {
         let run = |restore: bool| {
             let mut sim = with_house(1);
             sim.restore = restore;

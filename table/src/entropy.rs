@@ -15,7 +15,7 @@
 use mine_core::{keccak256, Hash};
 
 /// How many links a chain has. A heat may open at most this many times.
-pub const MAX_LINKS: u32 = 16;
+pub const MAX_LINKS: u32 = 48;
 
 /// What stands in the mix for a link that was not opened.
 pub const MISSING: &[u8] = b"draupnir/missing-link/v1";

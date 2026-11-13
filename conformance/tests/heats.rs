@@ -159,6 +159,7 @@ fn play(v: &Json) -> Result<Counts, String> {
         "skill-roulette" => play_game(v, mine_skill::Roulette),
         "skill-dragon-tiger" => play_game(v, mine_skill::DragonTiger),
         "skill-craps" => play_game(v, mine_skill::Craps),
+        "skill-blackjack" => play_game(v, mine_skill::Blackjack),
         "high-card" => play_game(
             v,
             HighCard {
@@ -348,7 +349,7 @@ fn rust_heats_match_the_typescript_engine() {
 #[test]
 fn the_skill_tables_match_the_typescript_rules() {
     let heats = compare("skill.jsonl", "skill-counts.json");
-    assert!(heats >= 150 || std::env::var("MINE_VECTORS").is_ok());
+    assert!(heats >= 200 || std::env::var("MINE_VECTORS").is_ok());
 }
 
 /// Play every heat of a vector file and require the counts its generator wrote. Returns the heats.

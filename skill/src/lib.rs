@@ -10,6 +10,7 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::float_arithmetic)]
 
+pub mod blackjack;
 pub mod craps;
 pub mod double;
 pub mod dragon_tiger;
@@ -18,6 +19,7 @@ pub mod kit;
 pub mod read;
 pub mod roulette;
 
+pub use blackjack::Blackjack;
 pub use craps::Craps;
 pub use dragon_tiger::DragonTiger;
 pub use roulette::Roulette;

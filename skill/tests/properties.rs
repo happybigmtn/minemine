@@ -7,7 +7,9 @@ use mine_core::{
     SeedSource, Value,
 };
 use mine_skill::kit::{part_of, pot_weight, shape_of, Part};
-use mine_skill::{craps, dragon_tiger, house, roulette, Craps, DragonTiger, Roulette};
+use mine_skill::{
+    blackjack, craps, dragon_tiger, house, roulette, Blackjack, Craps, DragonTiger, Roulette,
+};
 use proptest::prelude::*;
 use std::collections::BTreeMap;
 
@@ -188,11 +190,71 @@ impl Table for Craps {
     }
 }
 
+impl Table for Blackjack {
+    fn from_json(j: &Json) -> Option<blackjack::State> {
+        blackjack::state_from_json(j)
+    }
+    fn house(s: &blackjack::State, seat: Seat, rng: &mut Rng) -> Vec<Action> {
+        blackjack::house(s, seat, rng)
+    }
+    fn withheld(_: &blackjack::State, _: Seat, _: &mut Rng) -> Vec<Action> {
+        Vec::new()
+    }
+    fn ledger(s: &blackjack::State) -> (i64, i64, bool) {
+        let shape = shape_of(s.o.hands as u32);
+        let paid_in: i64 = (0..=s.hand.min(s.o.hands as u32 - 1))
+            .map(|h| {
+                let w = if pot_weight(shape, h) > 1 {
+                    s.o.finish
+                } else {
+                    1
+                };
+                s.o.ante * w * s.seats as i64
+            })
+            .sum();
+        // Once a hand is paid, what it left: its pot less what the seats took.
+        let out = match (s.stage, &s.gains) {
+            (blackjack::Stage::Pay | blackjack::Stage::Done, Some(gains)) => {
+                s.paid_pot - gains.iter().sum::<i64>()
+            }
+            _ => s.pot,
+        };
+        (paid_in, out, s.kit.tie.is_some())
+    }
+    fn antes(s: &blackjack::State) -> i64 {
+        blackjack::antes(&s.o, s.seats)
+    }
+    fn options(pick: u8) -> Json {
+        let quick = [
+            ("dealMs", 10),
+            ("decideMs", 1000),
+            ("againMs", 500),
+            ("revealMs", 1),
+            ("dealerMs", 1),
+            ("payMs", 10),
+        ];
+        let more: &[(&str, i64)] = match pick % 6 {
+            0 => &[],
+            1 => &[("hands", 3), ("ante", 1)],
+            2 => &[
+                ("hands", 10),
+                ("ante", 1_000_000),
+                ("finish", 5),
+                ("cap", 9),
+            ],
+            3 => &[("push", 0), ("cap", 1)],
+            4 => &[("finish", 1), ("ante", 7)],
+            _ => &[("hands", 4), ("ante", 999_983), ("cap", 2)],
+        };
+        obj(&[&quick[..], more].concat())
+    }
+}
+
 /// An action no table lists, or one it lists with something wrong about it.
 fn garbage(rng: &mut Rng) -> Action {
     let kinds = [
         "", "undo", "day", "dozen-9", "d0", "d9", "t8", "x1", "y7", "n12", "pass", "seal",
-        "reveal", "day/5", "\u{0}", "dont",
+        "reveal", "day/5", "\u{0}", "dont", "hit", "stand", "dealer",
     ];
     let mut a = Action::new(kinds[rng.int(kinds.len() as u64) as usize]);
     for _ in 0..rng.int(3) {
@@ -534,6 +596,11 @@ proptest! {
     fn craps_conserves_points_and_never_panics(seats in 2usize..=8, pick: u8, seed: i32, mood: u8) {
         play::<Craps>(seats, pick, seed, mood)?;
     }
+
+    #[test]
+    fn blackjack_conserves_points_and_never_panics(seats in 2usize..=8, pick: u8, seed: i32, mood: u8) {
+        play::<Blackjack>(seats, pick, seed, mood)?;
+    }
 }
 
 proptest! {
@@ -544,6 +611,7 @@ proptest! {
         damaged::<Roulette>(seats, pick, seed)?;
         damaged::<DragonTiger>(seats, pick, seed)?;
         damaged::<Craps>(seats, pick, seed)?;
+        damaged::<Blackjack>(seats, pick, seed)?;
     }
 
     #[test]
