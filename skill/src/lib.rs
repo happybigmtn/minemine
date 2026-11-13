@@ -1,5 +1,6 @@
-//! The three skill tables of GDD section 7 on the chain: Roulette with lanterns, Dragon Tiger and
-//! Craps, each a [`mine_core::GameModule`] built on one shared kit (`kit.rs`, a port of
+//! The skill tables on the chain: Roulette with lanterns, Dragon Tiger and Craps (GDD section 7),
+//! Blackjack, and The Well (`well.rs`, `docs/games/next/the-well.md`), each a
+//! [`mine_core::GameModule`] built on one shared kit (`kit.rs`, a port of
 //! `app/platform/core/src/kit.ts`): a heat in three parts with a weighted finish, sparks and their
 //! refill, sealed choices that open together, and a tie round for a paid place.
 //!
