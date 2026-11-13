@@ -1607,6 +1607,29 @@ impl Session {
         }
         let seat = table.seat;
         let id = table.id;
+        // The gateway's events of this table are not proven, and a board shows the luck its
+        // phase cues name (the pocket the wheel lands on, the dice, the turned cards). A phase
+        // event whose cues name a result the proven heat does not hold is the gateway's own: it
+        // is not passed on, and is a fault.
+        if let (Some(game), Some(heat)) = (
+            mine_table::games::game(GameId(int(summary, "game") as u32)),
+            leaf.get("heat"),
+        ) {
+            let before = out.events.len();
+            out.events.retain(|event| {
+                let what = event.as_arr().and_then(|e| e.get(1));
+                let ours = what
+                    .is_some_and(|w| text(w, "t") == "heat" && text(w, "table") == id.to_string());
+                !ours
+                    || what
+                        .and_then(|w| w.get("what"))
+                        .is_some_and(|h| (game.cues_hold)(heat, h))
+            });
+            if out.events.len() != before {
+                out.faults
+                    .push("a gateway's event showed luck the table does not hold".into());
+            }
+        }
         if let Some((table, round, link)) = open {
             let call = Call::Play(PlayCall::Open { table, round, link });
             out.submit

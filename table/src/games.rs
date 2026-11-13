@@ -124,6 +124,39 @@ where
     /// sealed phase in play, where the board shows that (High or Low's `locked`). The view is the
     /// game's own; this only says what the leaf's list of seals proves. Nothing by default.
     fn mark_sealed(_table: &mut Json, _sealed: &[Seat]) {}
+    /// Whether the cues of a phase that began as `phase` show the luck `s` holds: the pocket, the
+    /// dice, the turned cards. A cue that names a result the state does not hold is a gateway's
+    /// own. True by default: the game's cues show nothing the view does not.
+    fn cues_hold(_s: &Self::State, _phase: &str, _cues: &[Json]) -> bool {
+        true
+    }
+}
+
+/// The amount a cue names, if it names one.
+fn cue_amount(cue: &Json) -> Option<i64> {
+    cue.get("amount").and_then(Json::as_int)
+}
+
+/// Whether a phase event a gateway tells of (`HeatEvent::to_json`) shows only luck the heat a
+/// proven leaf commits to (`Play::digest`) holds. Events that are not a phase's hold. A leaf that
+/// holds no state of this game holds no event's cues.
+pub fn cues_hold<G: Port>(digest: &Json, event: &Json) -> bool
+where
+    G::State: Clone + Send + Sync,
+{
+    if event.get("t").and_then(Json::as_str) != Some("phase") {
+        return true;
+    }
+    let Some(state) = digest.get("state").and_then(G::state_from_json) else {
+        return false;
+    };
+    let phase = event
+        .get("phase")
+        .and_then(|p| p.get("id"))
+        .and_then(Json::as_str)
+        .unwrap_or("");
+    let cues = event.get("cues").and_then(Json::as_arr).unwrap_or(&[]);
+    G::cues_hold(&state, phase, cues)
 }
 
 impl Port for Roulette {
@@ -201,6 +234,13 @@ impl Port for SkillRoulette {
         mine_skill::house::roulette_withheld(s, seat, rng)
     }
 
+    fn cues_hold(s: &Self::State, _: &str, cues: &[Json]) -> bool {
+        // The wheel lands where the cue says: it must be the pocket the state drew last.
+        cues.iter()
+            .filter(|c| matches!(c.get("kind").and_then(Json::as_str), Some("spin" | "draw")))
+            .all(|c| cue_amount(c).is_some() && cue_amount(c) == s.pockets.last().copied())
+    }
+
     fn sealed_list(s: &Self::State, seat: Seat, actions: &[Action]) -> Result<Vec<Action>, String> {
         mine_skill::sealed_list(
             &SkillRoulette,
@@ -234,6 +274,20 @@ impl Port for SkillDragonTiger {
         mine_skill::house::dragon_tiger_withheld(s, seat, rng)
     }
 
+    fn cues_hold(s: &Self::State, _: &str, cues: &[Json]) -> bool {
+        // Each side's turned card is the one the state turned.
+        cues.iter()
+            .filter(|c| c.get("kind").and_then(Json::as_str) == Some("turn"))
+            .all(|c| {
+                let card = match c.get("target").and_then(Json::as_str) {
+                    Some("side:dragon") => s.out.as_ref().map(|o| o.dragon),
+                    Some("side:tiger") => s.out.as_ref().map(|o| o.tiger),
+                    _ => None,
+                };
+                card.is_some() && cue_amount(c) == card
+            })
+    }
+
     fn sealed_list(s: &Self::State, seat: Seat, actions: &[Action]) -> Result<Vec<Action>, String> {
         mine_skill::sealed_list(
             &SkillDragonTiger,
@@ -254,6 +308,28 @@ impl Port for SkillDragonTiger {
 impl Port for SkillCraps {
     fn state_from_json(j: &Json) -> Option<Self::State> {
         mine_skill::craps::state_from_json(j)
+    }
+
+    fn cues_hold(s: &Self::State, phase: &str, cues: &[Json]) -> bool {
+        // A roll's phase is `roll{n}`, begun as its roll was drawn: the dice are the state's n-th.
+        let dice = |phase: &str| {
+            let n: usize = phase.strip_prefix("roll")?.parse().ok()?;
+            s.rolls.get(n.checked_sub(1)?).copied()
+        };
+        cues.iter()
+            .all(|c| match c.get("kind").and_then(Json::as_str) {
+                Some("die") => {
+                    let shown = c
+                        .get("data")
+                        .and_then(|d| d.get("dice"))
+                        .and_then(Json::as_arr)
+                        .map(|d| d.iter().map(Json::as_int).collect::<Vec<_>>());
+                    dice(phase).is_some_and(|d| shown == Some(vec![Some(d[0]), Some(d[1])]))
+                        && cue_amount(c) == dice(phase).map(|d| d[0] + d[1])
+                }
+                Some("land") => dice(phase).is_some_and(|d| cue_amount(c) == Some(d[0] + d[1])),
+                _ => true,
+            })
     }
 
     fn house(s: &Self::State, seat: Seat, _: i64, rng: &mut Rng) -> Vec<Action> {
@@ -702,6 +778,9 @@ pub struct Game {
     /// A move by the game's house strategy for a seat's own client, drawn from a seed of the
     /// client's: [`house_move`] for this game. The chain never calls it.
     pub house_move: HouseMove,
+    /// Whether a phase event's cues show only the luck a proven leaf holds: [`cues_hold`] for
+    /// this game.
+    pub cues_hold: fn(&Json, &Json) -> bool,
     make: Make,
 }
 
@@ -953,6 +1032,7 @@ static CATALOGUE: &[Game] = &[
         tiebreak: tiebreak::<Roulette>,
         sealed_list: sealed_list::<Roulette>,
         house_move: house_move::<Roulette>,
+        cues_hold: cues_hold::<Roulette>,
         make: make::<Roulette>,
     },
     Game {
@@ -975,6 +1055,7 @@ static CATALOGUE: &[Game] = &[
         tiebreak: tiebreak::<HighLow>,
         sealed_list: sealed_list::<HighLow>,
         house_move: house_move::<HighLow>,
+        cues_hold: cues_hold::<HighLow>,
         make: make::<HighLow>,
     },
     Game {
@@ -997,6 +1078,7 @@ static CATALOGUE: &[Game] = &[
         tiebreak: tiebreak::<Craps>,
         sealed_list: sealed_list::<Craps>,
         house_move: house_move::<Craps>,
+        cues_hold: cues_hold::<Craps>,
         make: make::<Craps>,
     },
     Game {
@@ -1019,6 +1101,7 @@ static CATALOGUE: &[Game] = &[
         tiebreak: tiebreak::<DragonTiger>,
         sealed_list: sealed_list::<DragonTiger>,
         house_move: house_move::<DragonTiger>,
+        cues_hold: cues_hold::<DragonTiger>,
         make: make::<DragonTiger>,
     },
     Game {
@@ -1041,6 +1124,7 @@ static CATALOGUE: &[Game] = &[
         tiebreak: tiebreak::<DreamCatcher>,
         sealed_list: sealed_list::<DreamCatcher>,
         house_move: house_move::<DreamCatcher>,
+        cues_hold: cues_hold::<DreamCatcher>,
         make: make::<DreamCatcher>,
     },
     Game {
@@ -1064,6 +1148,7 @@ static CATALOGUE: &[Game] = &[
         tiebreak: tiebreak::<SkillRoulette>,
         sealed_list: sealed_list::<SkillRoulette>,
         house_move: house_move::<SkillRoulette>,
+        cues_hold: cues_hold::<SkillRoulette>,
         make: make::<SkillRoulette>,
     },
     Game {
@@ -1087,6 +1172,7 @@ static CATALOGUE: &[Game] = &[
         tiebreak: tiebreak::<SkillDragonTiger>,
         sealed_list: sealed_list::<SkillDragonTiger>,
         house_move: house_move::<SkillDragonTiger>,
+        cues_hold: cues_hold::<SkillDragonTiger>,
         make: make::<SkillDragonTiger>,
     },
     Game {
@@ -1110,6 +1196,7 @@ static CATALOGUE: &[Game] = &[
         tiebreak: tiebreak::<SkillCraps>,
         sealed_list: sealed_list::<SkillCraps>,
         house_move: house_move::<SkillCraps>,
+        cues_hold: cues_hold::<SkillCraps>,
         make: make::<SkillCraps>,
     },
     Game {
@@ -1133,6 +1220,7 @@ static CATALOGUE: &[Game] = &[
         tiebreak: tiebreak::<SkillBlackjack>,
         sealed_list: sealed_list::<SkillBlackjack>,
         house_move: house_move::<SkillBlackjack>,
+        cues_hold: cues_hold::<SkillBlackjack>,
         make: make::<SkillBlackjack>,
     },
     #[cfg(feature = "testgames")]
@@ -1156,6 +1244,7 @@ static CATALOGUE: &[Game] = &[
         tiebreak: tiebreak::<testgame::Breaks>,
         sealed_list: sealed_list::<testgame::Breaks>,
         house_move: house_move::<testgame::Breaks>,
+        cues_hold: cues_hold::<testgame::Breaks>,
         make: make::<testgame::Breaks>,
     },
 ];
