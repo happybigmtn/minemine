@@ -78,6 +78,8 @@ pub enum Breach {
     Keys(AccountId),
     /// An account's owners broke their rule (`owners.rs`).
     Owners(AccountId),
+    /// The forward (GDD 9.5; `forward.rs`): which of its rules does not hold.
+    Forward(&'static str),
 }
 
 /// All MINE the state holds, wherever it is.
@@ -116,10 +118,121 @@ pub fn total_mine(s: &State) -> Amount {
             total = add(total, order.amount);
         }
     }
+    // The forward: the open contract's pot, the maker's and the bank's MINE, what is set aside
+    // for settled contracts, and the rewards not yet paid.
+    let f = &s.forward;
+    total = add(total, add(add(f.pot, f.maker), add(f.bank.mine, s.rewards)));
+    for record in s.settled.values() {
+        total = add(total, record.pot);
+    }
     add(
         add(total, add(s.pool.mine, s.bank.mine)),
         add(s.revenue.mine_today, s.revenue.mine_closed),
     )
+}
+
+/// The forward's own invariants (GDD 9.5; `docs/build/FORWARD-BUILD.md`, section 4):
+///
+/// - the pot is the sets outstanding times a set's MINE, and what Buy shares are owed for steps;
+/// - every set has exactly one Buy share and one Sell share, counting the accounts', the
+///   pool's, the maker's and the bank's;
+/// - the accounts' shares and what they are owed are exactly what the positions say;
+/// - a settled contract holds at least what its positions will be paid;
+/// - a pool has both sides or neither, and nobody holds a Buy and a Sell share together.
+fn check_forward(s: &State) -> Result<(), Breach> {
+    use crate::forward::{buy_pay, sell_pay, set_of};
+    let f = &s.forward;
+    let bad = |what: &'static str| Err(Breach::Forward(what));
+    if !s.params.forward.on() {
+        return if f.contract == 0 && s.positions.is_empty() && s.settled.is_empty() {
+            Ok(())
+        } else {
+            bad("a forward exists where the chain has none")
+        };
+    }
+    if f.contract == 0 || f.floor == 0 || f.set != set_of(f.floor) || f.set == 0 {
+        return bad("the contract has no floor, or its set is not its floor's");
+    }
+    let sets_mine = f.sets.checked_mul(f.set);
+    if sets_mine.and_then(|mine| mine.checked_add(f.owed)) != Some(f.pot) {
+        return bad("the pot is not the sets outstanding and what is owed");
+    }
+    let buy = add(add(f.held_buy, f.pool_buy), add(f.kept_buy, f.bank.buy));
+    let sell = add(add(f.held_sell, f.pool_sell), add(f.kept_sell, f.bank.sell));
+    if buy != f.sets || sell != f.sets {
+        return bad("a set does not have one Buy share and one Sell share");
+    }
+    if (f.pool_buy == 0) != (f.pool_sell == 0) {
+        return bad("the pool has one empty side");
+    }
+    if (f.kept_buy > 0 && f.kept_sell > 0) || (f.bank.buy > 0 && f.bank.sell > 0) {
+        return bad("the maker or the bank holds a set as shares");
+    }
+    if !f.open && (f.sets != 0 || f.pot != 0) {
+        return bad("a contract that is not open holds MINE");
+    }
+    if f.prices.len() > s.params.forward.window_days as usize {
+        return bad("more daily prices are kept than the window");
+    }
+    // Positions: (buy, sell, owed for steps, payout) summed for each contract.
+    let mut sums: BTreeMap<u32, [Amount; 4]> = BTreeMap::new();
+    for pos in s.positions.values() {
+        if (pos.buy == 0 && pos.sell == 0) || (pos.buy > 0 && pos.sell > 0) {
+            return bad("a position is empty, or holds a set as shares");
+        }
+        let (set, pay) = if pos.contract == f.contract && f.open {
+            (f.set, 0)
+        } else {
+            let Some(record) = s.settled.get(&pos.contract) else {
+                return bad(
+                    "a position is of a contract that neither is open nor waits to be paid",
+                );
+            };
+            let pay = add(
+                buy_pay(pos.buy, record.set, record.floor, record.price),
+                sell_pay(pos.sell, record.set, record.floor, record.price),
+            );
+            (record.set, pay)
+        };
+        if pos.set < set {
+            return bad("a position's set is under its contract's");
+        }
+        let owed = pos.buy.saturating_mul(pos.set - set);
+        let sum = sums.entry(pos.contract).or_insert([0; 4]);
+        *sum = [
+            add(sum[0], pos.buy),
+            add(sum[1], pos.sell),
+            add(sum[2], owed),
+            add(sum[3], pay),
+        ];
+    }
+    let open = if f.open {
+        sums.remove(&f.contract).unwrap_or([0; 4])
+    } else {
+        [0; 4]
+    };
+    if open[0] != f.held_buy || open[1] != f.held_sell || open[2] != f.owed {
+        return bad("the accounts' shares or what they are owed is not what the positions say");
+    }
+    for (contract, record) in &s.settled {
+        let sum = sums.remove(contract).unwrap_or([0; 4]);
+        if sum[0] != record.buy
+            || sum[1] != record.sell
+            || sum[2] != record.owed
+            || (record.buy == 0 && record.sell == 0)
+            || *contract > f.contract
+            || (*contract == f.contract && f.open)
+        {
+            return bad("a settled contract's record is not what its positions say");
+        }
+        if record.pot < add(sum[2], sum[3]) {
+            return bad("a settled contract holds less than its positions will be paid");
+        }
+    }
+    if !sums.is_empty() {
+        return bad("a position is of a contract that neither is open nor waits to be paid");
+    }
+    Ok(())
 }
 
 /// All Embers the state holds, wherever they are.
@@ -322,9 +435,10 @@ pub fn check_state(s: &State) -> Result<(), Breach> {
         }
     }
     // 13. The pool keeps both reserves until the Ember ends.
-    if !s.ending.done && (s.pool.embers == 0 || s.pool.mine == 0) {
+    if !s.ember_ended() && (s.pool.embers == 0 || s.pool.mine == 0) {
         return Err(Breach::Pool);
     }
+    check_forward(s)?;
     // The batch is cleared in its block, and the index of waiting swaps mirrors the swaps.
     if !s.batch.is_empty()
         || s.waiting.len() != s.waiting_sell_embers.len() + s.waiting_sell_mine.len()
@@ -698,6 +812,43 @@ pub fn check_block(before: &State, after: &State, effects: &[Effect]) -> Result<
         ) == core::cmp::Ordering::Less
     {
         return Err(Breach::Pool);
+    }
+
+    // The forward. Its pool's product does not fall across a block, except where the maker made
+    // the pool again or put more into it, each of which has its effect; within a contract the
+    // floor never falls; and the rewards fall only by what a day paid, until incubation ends.
+    let remade = effects.iter().any(|e| {
+        matches!(
+            e,
+            Effect::FwdStepped { .. }
+                | Effect::FwdDeepened { .. }
+                | Effect::FwdSettled { .. }
+                | Effect::FwdListed { .. }
+        )
+    });
+    let (f0, f1) = (&before.forward, &after.forward);
+    if !remade
+        && cmp_products(f1.pool_buy, f1.pool_sell, f0.pool_buy, f0.pool_sell)
+            == core::cmp::Ordering::Less
+    {
+        return Err(Breach::Forward("the pool's product fell"));
+    }
+    if f1.contract < f0.contract || (f1.contract == f0.contract && f1.floor < f0.floor) {
+        return Err(Breach::Forward(
+            "the floor fell, or a contract's number did",
+        ));
+    }
+    let rewarded = effects.iter().fold(0, |sum: Amount, e| match e {
+        Effect::RewardsPaid {
+            newcomers, invites, ..
+        } => add(sum, add(*newcomers, *invites)),
+        _ => sum,
+    });
+    let ended = !before.ending.done && after.ending.done;
+    if !ended && add(after.rewards, rewarded) != before.rewards {
+        return Err(Breach::Forward(
+            "the rewards moved other than by a day's payment",
+        ));
     }
 
     // 5. A table the block did not pay or return is exactly as it was.

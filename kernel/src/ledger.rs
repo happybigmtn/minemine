@@ -128,6 +128,12 @@ impl State {
         self.supply.burned = add(self.supply.burned, amount);
     }
 
+    /// Whether no Ember can move: the last batch has run, or the chain never had any (decision
+    /// 97). Every path that would create or move an Ember asks this first.
+    pub(crate) fn ember_ended(&self) -> bool {
+        self.ending.done || self.supply.embers == 0
+    }
+
     /// Whether an account earns and holds no Embers.
     pub(crate) fn is_barred(&self, id: &AccountId) -> bool {
         self.barred.contains(id)

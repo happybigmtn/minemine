@@ -3,7 +3,7 @@
 
 use crate::num::Amount;
 use crate::state::Instructions;
-use crate::types::{AccountId, Asset, GameId, Lobby, Owner, PlaceHolder, TableId};
+use crate::types::{AccountId, Asset, GameId, Lobby, Owner, PlaceHolder, Side, TableId};
 
 /// Which key the node found a transaction signed by. The kernel checks no signature: the node
 /// verifies it over bytes that name the chain, the account and, for a session key, the key, and
@@ -187,6 +187,29 @@ pub enum TxBody {
     },
     /// Drop the account's waiting change.
     CancelOwnerChange,
+    /// Open a position in the forward (GDD 9.5): post MINE, which mints whole sets, and take
+    /// shares of one side from them and from the maker's pool.
+    FwdOpen {
+        /// The side taken.
+        side: Side,
+        /// The MINE offered, fee included. What does not make a whole set is not taken.
+        mine: Amount,
+        /// The least shares to accept. If the pool gives fewer, nothing moves.
+        least: Amount,
+    },
+    /// Close shares of a position: the pool takes some for shares of the other side, each pair
+    /// is a set, and the sets' MINE comes back less the fee.
+    FwdClose {
+        /// The side closed.
+        side: Side,
+        /// How many shares.
+        shares: Amount,
+        /// The least MINE to accept. If the close gives less, nothing moves.
+        least: Amount,
+    },
+    /// Take what the forward owes the account: a settled contract's payout, or the MINE between
+    /// the floors after a step.
+    FwdClaim,
     /// Ask for a session key on any terms a key may have, to be authorised after the same wait:
     /// how an owner that signs by a prompt grants more than a prompt may grant at once.
     AuthoriseLater {
@@ -393,6 +416,10 @@ pub struct BlockInputs {
     pub time_ms: u64,
     /// The hour's beacon, if it lands in this block.
     pub beacon: Option<Beacon>,
+    /// The chain's randomness for this block: 32 bytes nobody could choose, known once the block
+    /// before is certified. A staged forward's bank draws its trade from it (`forward.rs`); all
+    /// zero where the chain supplies none.
+    pub seed: [u8; 32],
     /// The block's items, in order.
     pub items: Vec<Item>,
 }

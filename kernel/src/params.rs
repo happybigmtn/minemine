@@ -333,10 +333,154 @@ pub struct Params {
     pub prompt_tips_buy_ins: u32,
     /// The most blocks ahead its expiry may be set then.
     pub prompt_life_blocks: u64,
+    /// The forward on MINE's launch price (GDD 9.5; `forward.rs`).
+    pub forward: ForwardParams,
+}
+
+/// The parameters of the forward on MINE's launch price (GDD 9.5, version 0.9.1; decisions 91
+/// to 116). Every number here is a hypothesis [H] until the staged launches have been played,
+/// except the fee, which is the owner's figure for trading and is `Params::swap_fee_bps`.
+///
+/// A price is in units of 10^-12 USDC for one MINE and is a unit of quotation only: no USDC
+/// exists on the chain. A unit of notional is 10^-9 USDC (`forward::SCALE`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ForwardParams {
+    /// The maker's MINE at the first block: 30 million (decision 111) [H]. Zero switches the
+    /// forward off, which is how the chain of versions 0.3 to 0.8 (the Ember's) is still built
+    /// by its tests.
+    pub maker_mine: Amount,
+    /// The bank's MINE at the first block: 5 million (decision 112) [H].
+    pub bank_mine: Amount,
+    /// The MINE to be paid as rewards: 5 million (decision 116) [H].
+    pub reward_mine: Amount,
+    /// The price the first contract opens at: 0.001 USDC a MINE, 10^9 units (decision 108) [H].
+    /// The floor is half of it.
+    pub open_price: Amount,
+    /// The floor steps up when the mean of the last `window_days` daily prices reaches this
+    /// many floors: 3 (decision 109) [H].
+    pub step_floors: u32,
+    /// The days a contract settles on, the days the floor's mean is taken over, and the days
+    /// before expiry in which the floor does not move: 30. The owner's for settlement.
+    pub window_days: u32,
+    /// The MINE of sets the maker keeps in the pool, in basis points of all MINE mined by
+    /// work: 200 (decision 110) [H].
+    pub depth_bps: u32,
+    /// Never under this: 1 million MINE [H].
+    pub depth_least: Amount,
+    /// Never over this: 5 million MINE [H].
+    pub depth_most: Amount,
+    /// The depth is brought up every this many of the forward's days: 30 [H].
+    pub depth_days: u32,
+    /// The maker's pool never holds more than this part of what the maker has, in basis
+    /// points: 4,000, two fifths (decision 110) [H].
+    pub maker_most_bps: u32,
+    /// A calm trade of the bank is sized to move the price by this many basis points: 20 [H].
+    pub bank_calm_bps: u32,
+    /// A busy one: 80 [H].
+    pub bank_busy_bps: u32,
+    /// No calm trade posts more than this many basis points of what the bank holds: 50 [H].
+    pub bank_own_calm_bps: u32,
+    /// Nor a busy one more than this: 200 [H].
+    pub bank_own_busy_bps: u32,
+    /// The bank's chance of buying the side it holds less of rises from even by this many
+    /// basis points: 4,000, to nine in ten (decision 112) [H].
+    pub bank_lean_bps: u32,
+    /// And reaches that when its net position is this part of what it holds, in basis points:
+    /// 2,000, a fifth [H].
+    pub bank_lean_at_bps: u32,
+    /// The least MINE a trade puts into sets or takes out of them: a tenth of a MINE [H]. A
+    /// close of a whole position may be smaller. It bounds what rounding can do to a day's
+    /// price (`docs/build/FORWARD-BUILD.md`).
+    pub min_trade: Amount,
+    /// One of the forward's days, in milliseconds, counted from genesis. The real rule is a
+    /// UTC day, 86,400,000. A staged launch on the test network compresses it.
+    pub day_ms: u64,
+    /// A contract's life in the forward's days. Zero is the real rule: one contract, which
+    /// expires when incubation ends (the Big Bang, or the backstop). Above zero the launch is
+    /// staged: the contract expires after that many days and the next opens at its settlement
+    /// price.
+    pub life_days: u64,
+    /// How often the bank trades, in milliseconds. Zero is the real rule: once an hour, in the
+    /// block where the hour's mining beacon lands, drawn from the beacon. Above zero the launch
+    /// is staged: in the first block of each such period, drawn from that block's seed.
+    pub bank_ms: u64,
+}
+
+impl ForwardParams {
+    /// The forward as GDD 9.5 sets it, on the real clock: a UTC day, one contract to the Big
+    /// Bang, the bank on the hour's beacon.
+    pub fn settled() -> ForwardParams {
+        ForwardParams {
+            maker_mine: 30_000_000 * MINE,
+            bank_mine: 5_000_000 * MINE,
+            reward_mine: 5_000_000 * MINE,
+            open_price: 1_000_000_000,
+            step_floors: 3,
+            window_days: 30,
+            depth_bps: 200,
+            depth_least: 1_000_000 * MINE,
+            depth_most: 5_000_000 * MINE,
+            depth_days: 30,
+            maker_most_bps: 4_000,
+            bank_calm_bps: 20,
+            bank_busy_bps: 80,
+            bank_own_calm_bps: 50,
+            bank_own_busy_bps: 200,
+            bank_lean_bps: 4_000,
+            bank_lean_at_bps: 2_000,
+            min_trade: MINE / 10,
+            day_ms: 86_400_000,
+            life_days: 0,
+            bank_ms: 0,
+        }
+    }
+
+    /// The staged launch for the test network (GDD 9.5, "Staged"): the same rules on a
+    /// compressed clock. A day is ten minutes, so the 30 days of the fixing take five hours;
+    /// a contract lives 432 days, which is three real days; the bank trades every 25 seconds,
+    /// a twenty-fourth of a day, from the block's seed. When a contract settles the next opens
+    /// at its settlement price.
+    pub fn staged() -> ForwardParams {
+        ForwardParams {
+            day_ms: 600_000,
+            life_days: 432,
+            bank_ms: 25_000,
+            ..ForwardParams::settled()
+        }
+    }
+
+    /// No forward: the chain of versions 0.3 to 0.8.
+    pub fn off() -> ForwardParams {
+        ForwardParams {
+            maker_mine: 0,
+            bank_mine: 0,
+            reward_mine: 0,
+            ..ForwardParams::settled()
+        }
+    }
+
+    /// Whether the chain has the forward.
+    pub fn on(&self) -> bool {
+        self.maker_mine > 0
+    }
 }
 
 impl Params {
-    /// The parameters as `GDD.md` settles them (decisions 1 to 71).
+    /// The chain of versions 0.3 to 0.8 of the design: the Ember with its pool, its bank and its
+    /// incentives, and no forward. Kept so that the Ember's rules stay under their tests until a
+    /// later lane deletes both (`docs/build/FORWARD-BUILD.md`, "What remains of the Ember").
+    pub fn with_ember(keys: ProjectKeys, genesis_ms: u64) -> Params {
+        Params {
+            pool_embers: 100_000 * EMBER,
+            bank_embers: 20_000 * EMBER,
+            incentive_embers: 80_000 * EMBER,
+            forward: ForwardParams::off(),
+            ..Params::settled(keys, genesis_ms)
+        }
+    }
+
+    /// The parameters as `GDD.md` settles them (version 0.9.1): the forward on MINE's launch
+    /// price, and no Ember (decision 97).
     pub fn settled(keys: ProjectKeys, genesis_ms: u64) -> Params {
         Params {
             keys,
@@ -397,9 +541,10 @@ impl Params {
             credit_keep_ppb: 998_102_795,
             boost_extra_bps: 10_000,
             treasury_cap_bps: 2_000,
-            pool_embers: 100_000 * EMBER,
-            bank_embers: 20_000 * EMBER,
-            incentive_embers: 80_000 * EMBER,
+            // No Ember exists (decision 97).
+            pool_embers: 0,
+            bank_embers: 0,
+            incentive_embers: 0,
             swap_fee_bps: 25,
             bank_calm_bps: 10,
             bank_busy_bps: 40,
@@ -449,6 +594,7 @@ impl Params {
             prompt_limit_buy_ins: 100,
             prompt_tips_buy_ins: 2,
             prompt_life_blocks: 7 * 432_000,
+            forward: ForwardParams::settled(),
         }
     }
 
@@ -480,8 +626,45 @@ impl Params {
         {
             return Err("the rake or the swap fee passes the whole");
         }
-        if self.pool_mine == 0 || self.pool_embers == 0 {
-            return Err("the pool needs both reserves");
+        let f = &self.forward;
+        if self.pool_mine == 0 || (self.pool_embers == 0) != f.on() {
+            return Err(
+                "the first block's MINE opens the Ember's pool or the forward, and one of them",
+            );
+        }
+        if f.on() {
+            let parts = f
+                .maker_mine
+                .checked_add(f.bank_mine)
+                .and_then(|v| v.checked_add(f.reward_mine));
+            if parts.is_none_or(|all| all > self.pool_mine)
+                || self.bank_embers != 0
+                || self.incentive_embers != 0
+            {
+                return Err("the maker, the bank and the rewards pass the first block's MINE, or Embers exist beside the forward");
+            }
+            // The floor is half the opening price, and a set must hold many units of MINE.
+            if f.open_price < 2
+                || !f.open_price.is_multiple_of(2)
+                || f.open_price / 2 > crate::forward::FLOOR_MOST
+                || f.step_floors < 2
+                || f.window_days == 0
+                || f.depth_days == 0
+                || f.day_ms == 0
+                || f.depth_least == 0
+                || f.depth_least > f.depth_most
+                || f.maker_most_bps > 10_000
+                || f.bank_lean_bps > 5_000
+                || f.bank_lean_at_bps == 0
+                || f.bank_calm_bps > 10_000
+                || f.bank_busy_bps > 10_000
+                || f.bank_own_calm_bps > 10_000
+                || f.bank_own_busy_bps > 10_000
+            {
+                return Err(
+                    "the forward's opening price, its periods or its bank are out of range",
+                );
+            }
         }
         // GDD 9.1: all MINE is the pool's part, what is mined by work, and the treasury's credit,
         // one for one with what is mined.

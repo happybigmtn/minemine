@@ -62,7 +62,7 @@ pub(crate) fn mine_arrived(
         staked = 0;
     }
     if swapped > 0 {
-        if !s.ending.done && s.debit(who, swapped).is_ok() {
+        if !s.ember_ended() && s.debit(who, swapped).is_ok() {
             s.batch.push(Order {
                 owner: OrderOwner::Account(who),
                 sell: Asset::Mine,
@@ -107,7 +107,7 @@ pub(crate) fn embers_arrived(
         return;
     };
     let i = account.instructions;
-    if arrived == 0 || s.ending.done {
+    if arrived == 0 || s.ember_ended() {
         return;
     }
     let (mut swapped, mut waiting) = (0, 0);

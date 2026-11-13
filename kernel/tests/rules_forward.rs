@@ -1,0 +1,1087 @@
+//! The forward on MINE's launch price (GDD 9.5; `docs/build/FORWARD-BUILD.md`): one rule a test.
+//!
+//! Every block here goes through `Chain::apply`, which runs `invariants::check_block`: supply,
+//! the pot against the sets outstanding, one Buy and one Sell share a set, and the pool's product.
+//! The figures written out as literals were computed apart from the kernel, in exact integers
+//! (`docs/build/forward/ref.py`), and by GDD 9.5's own worked table.
+
+mod common;
+
+use common::*;
+use mine_kernel::forward::{self, buy_pay, sell_pay, SCALE};
+use mine_kernel::invariants::total_mine;
+use mine_kernel::{
+    AccountId, Amount, Effect, Params, Refusal, RuleAccount, Side, State, TxBody, MINE,
+};
+
+const M: Amount = 1_000_000 * MINE;
+/// The opening floor: 0.0005 USDC a MINE.
+const FLOOR: Amount = 500_000_000;
+/// A set at the opening floor: 2 * 10^12 units of MINE for 10^-9 USDC, 2,000 MINE for one USDC.
+const SET: Amount = 2_000_000_000_000;
+/// The first pool: a million MINE of sets, each side.
+const POOL: Amount = 500_000_000_000;
+
+/// The forward as settled, on the real clock: a UTC day, one contract to the Big Bang.
+fn real() -> Params {
+    let mut p = Params::settled(mine_kernel::testkit::keys(), GENESIS_MS);
+    p.pool_top_bps = 0;
+    p
+}
+
+/// A staged launch for tests: a day of an hour, a contract of 35 days that settles on its last
+/// 30. The bank is left on the hour's beacon, so that it trades only where a test lands one.
+fn staged() -> Params {
+    let mut p = real();
+    p.forward.day_ms = HOUR;
+    p.forward.life_days = 35;
+    p
+}
+
+/// Accounts 1 to 8 with 250 MINE each of ordinary MINE; `rich` gives 1 to 4 a million each.
+fn chain(params: Params, rich: bool) -> Chain {
+    let mut c = Chain::new(params);
+    let players: Vec<(AccountId, u32)> = (1..=8).map(|n| (u(n), 1)).collect();
+    c.fund(&players);
+    if rich {
+        // By hand, out of the market's reserve, so that no sum changes.
+        for n in 1..=4 {
+            c.s.rule[RuleAccount::MarketReserve.index()] -= M;
+            c.s.accounts.get_mut(&u(n)).unwrap().mine += M;
+        }
+    }
+    c
+}
+
+fn open(side: Side, mine: Amount, least: Amount) -> TxBody {
+    TxBody::FwdOpen { side, mine, least }
+}
+
+fn close(side: Side, shares: Amount, least: Amount) -> TxBody {
+    TxBody::FwdClose {
+        side,
+        shares,
+        least,
+    }
+}
+
+fn shares_of(c: &Chain, who: AccountId) -> (Amount, Amount) {
+    c.s.positions.get(&who).map_or((0, 0), |p| (p.buy, p.sell))
+}
+
+/// `a * b / d` rounded up, by the tests' own arithmetic.
+fn ratio_up(a: u128, b: u128, d: u128) -> u128 {
+    let floor = ratio(a, b, d);
+    // Exact when the remainder is zero: checked by multiplying back in the small cases used here.
+    if floor.checked_mul(d) == a.checked_mul(b) {
+        floor
+    } else {
+        floor + 1
+    }
+}
+
+/// Moves to the first block of the forward's day `day` (counted from genesis).
+fn to_day(c: &mut Chain, day: u64) -> Vec<Effect> {
+    let p = &c.s.params;
+    let at = p.genesis_ms + day * p.forward.day_ms;
+    c.at(at.max(c.s.time_ms), None, vec![])
+}
+
+// ---- The first block ----
+
+#[test]
+fn the_first_contract_opens_at_a_thousandth_of_a_dollar_with_its_floor_at_half() {
+    let s = State::genesis(real()).unwrap();
+    let f = &s.forward;
+    assert_eq!((f.contract, f.open), (1, true));
+    assert_eq!((f.floor, f.set), (FLOOR, SET));
+    // A million MINE of sets, both sides in the pool: the price is twice the floor.
+    assert_eq!((f.pool_buy, f.pool_sell, f.sets), (POOL, POOL, POOL));
+    assert_eq!((f.pot, f.pool_in), (M, M));
+    assert_eq!(s.forward_price(), 1_000_000_000);
+    // The implied valuation of a billion MINE at 0.001 USDC: a million dollars.
+    assert_eq!(
+        s.forward_price() * 1_000_000_000 / 1_000_000_000_000,
+        1_000_000
+    );
+    // The maker 30 million, the bank 5 million, the rewards 5 million, 60 million kept.
+    assert_eq!(
+        (f.maker + f.pot, f.bank.mine, s.rewards),
+        (30 * M, 5 * M, 5 * M)
+    );
+    assert_eq!(s.rule_balance(RuleAccount::MarketReserve), 60 * M);
+    assert_eq!(total_mine(&s), 100 * M);
+}
+
+#[test]
+fn the_staged_launch_keeps_every_rule_and_compresses_only_the_clock() {
+    let (real, staged) = (
+        mine_kernel::ForwardParams::settled(),
+        mine_kernel::ForwardParams::staged(),
+    );
+    // A day of ten minutes, a contract of three real days, the bank every twenty-fourth of a day.
+    assert_eq!(staged.day_ms, 600_000);
+    assert_eq!(staged.life_days * staged.day_ms, 3 * DAY);
+    assert_eq!(staged.bank_ms * 24, staged.day_ms);
+    assert_eq!(u64::from(staged.window_days) * staged.day_ms, 5 * HOUR);
+    // And the real rule: a UTC day, one contract, the bank on the hour's beacon.
+    assert_eq!((real.day_ms, real.life_days, real.bank_ms), (DAY, 0, 0));
+    assert_eq!(
+        mine_kernel::ForwardParams {
+            day_ms: real.day_ms,
+            life_days: real.life_days,
+            bank_ms: real.bank_ms,
+            ..staged
+        },
+        real
+    );
+}
+
+// ---- The contract, as GDD 9.5 works it ----
+
+#[test]
+fn a_share_is_paid_as_the_design_works_it_at_every_settlement_price() {
+    // GDD 9.5, "Worked, at the opening": 1,000 MINE buys 1 USDC of notional on either side.
+    let usdc = 1_000_000_000; // units of notional
+    assert_eq!(usdc * SET, 2_000 * MINE);
+    let rows: [(Amount, Amount, Amount); 5] = [
+        // S, what 1,000 MINE of Buy becomes, what 1,000 MINE of Sell becomes.
+        (500_000_000, 0, 2_000 * MINE),
+        (
+            750_000_000,
+            666_666_666_666_666_666_666,
+            1_333_333_333_333_333_333_333,
+        ),
+        (2_000_000_000, 1_500 * MINE, 500 * MINE),
+        (10_000_000_000, 1_900 * MINE, 100 * MINE),
+        (1_000_000_000_000, 1_999 * MINE, MINE),
+    ];
+    for (price, buy, sell) in rows {
+        assert_eq!(buy_pay(usdc, SET, FLOOR, price), buy, "Buy at {price}");
+        assert_eq!(sell_pay(usdc, SET, FLOOR, price), sell, "Sell at {price}");
+    }
+}
+
+#[test]
+fn a_positions_worst_loss_is_what_was_posted_at_any_settlement_price() {
+    // Whatever the price, zero and the largest number among them: neither side is paid more
+    // than its sets, the two together are paid their sets less at most one unit, and neither
+    // is ever asked for anything.
+    for floor in [1, FLOOR, 123_456_789, forward::FLOOR_MOST] {
+        let set = forward::set_of(floor);
+        for shares in [1, 7, 1_000_000_007, POOL, 400_000_000_000_000] {
+            let all = shares * set;
+            for price in [
+                0,
+                1,
+                floor - 1,
+                floor,
+                floor + 1,
+                2 * floor,
+                3 * floor + 1,
+                forward::PRICE_MOST,
+                Amount::MAX,
+            ] {
+                let (buy, sell) = (
+                    buy_pay(shares, set, floor, price),
+                    sell_pay(shares, set, floor, price),
+                );
+                assert!(buy <= all && sell <= all);
+                assert!(
+                    buy + sell <= all && buy + sell + 1 >= all,
+                    "{shares} {price}"
+                );
+                if price <= floor {
+                    // At the floor or under it a Buy share is worth nothing, and no less.
+                    assert!(buy <= shares, "under the floor a Buy share keeps only dust");
+                    assert!(sell + shares >= all);
+                }
+            }
+            // At a very large price a Sell share keeps almost nothing, and still nothing is owed.
+            assert_eq!(sell_pay(shares, set, floor, Amount::MAX), 0);
+            assert_eq!(buy_pay(shares, set, floor, Amount::MAX), all - 1);
+        }
+    }
+}
+
+// ---- Opening a position ----
+
+#[test]
+fn a_buy_mints_whole_sets_and_takes_buy_shares_from_them_and_from_the_pool() {
+    let mut c = chain(real(), true);
+    let alice = u(1);
+    let (before, revenue) = (c.mine_of(alice), c.s.revenue.mine_today);
+    let fx = c.run(alice, open(Side::Buy, 1_000 * MINE, 0));
+    // By hand: the fee is 0.25% of the offer, 2.5 MINE; 997.5 MINE is 498,750,000 whole sets.
+    let (fee, cost, sets) = (25 * MINE / 10, 9_975 * MINE / 10, 498_750_000);
+    assert_eq!(sets * SET, cost);
+    // The pool takes the Sell shares and keeps its product: it keeps `ceil(b s / (s + x))`.
+    let kept = ratio_up(POOL, POOL, POOL + sets);
+    let shares = sets + (POOL - kept);
+    assert_eq!((kept, shares), (499_501_747_008, 997_002_992));
+    assert_eq!(
+        fx,
+        vec![Effect::FwdTraded {
+            account: Some(alice),
+            side: Side::Buy,
+            opened: true,
+            mine: cost,
+            shares,
+            fee,
+        }]
+    );
+    assert_eq!(c.mine_of(alice), before - cost - fee);
+    assert_eq!(shares_of(&c, alice), (shares, 0));
+    let f = &c.s.forward;
+    assert_eq!((f.pool_buy, f.pool_sell), (kept, POOL + sets));
+    assert_eq!((f.sets, f.pot, f.held_buy), (POOL + sets, M + cost, shares));
+    // The fee goes to stakers, and nowhere else.
+    assert_eq!(c.s.revenue.mine_today, revenue + fee);
+    // The price rose, and is what the pool's shares say.
+    assert_eq!(c.s.forward_price(), 1_000_997_997);
+    // The day's two sums: the notional, and what it cost in MINE at the trade's price.
+    assert_eq!((f.day_units, f.day_mine), (shares, shares * SET - cost));
+}
+
+#[test]
+fn a_sell_is_the_same_with_the_sides_changed_and_what_does_not_make_a_set_is_not_taken() {
+    let mut c = chain(real(), true);
+    let bob = u(2);
+    let before = c.mine_of(bob);
+    // 400 MINE and a little that makes no whole set.
+    let offer = 400 * MINE + SET / 2;
+    c.run(bob, open(Side::Sell, offer, 0));
+    let fee = offer * 25 / 10_000;
+    let sets = (offer - fee) / SET;
+    let kept = ratio_up(POOL, POOL, POOL + sets);
+    assert_eq!(shares_of(&c, bob), (0, sets + POOL - kept));
+    // Only whole sets and the fee left the account.
+    assert_eq!(c.mine_of(bob), before - sets * SET - fee);
+    assert!(offer - sets * SET - fee > 0);
+    let f = &c.s.forward;
+    assert_eq!((f.pool_buy, f.pool_sell), (POOL + sets, kept));
+    assert!(c.s.forward_price() < 1_000_000_000);
+    // A Sell share costs `1 / K`: the day's MINE notional is what was posted.
+    assert_eq!((f.day_units, f.day_mine), (sets + POOL - kept, sets * SET));
+}
+
+#[test]
+fn a_trade_that_gives_less_than_its_least_moves_nothing() {
+    let mut c = chain(real(), true);
+    // What the pool gives a lone buy of 1,000 MINE now, and one share more.
+    let gives = 997_002_992;
+    c.refuse_tx(
+        u(1),
+        open(Side::Buy, 1_000 * MINE, gives + 1),
+        Refusal::FwdUnmet,
+    );
+    c.run(u(1), open(Side::Buy, 1_000 * MINE, gives));
+    // A close likewise: the least is in MINE.
+    let (shares, _) = shares_of(&c, u(1));
+    c.refuse_tx(
+        u(1),
+        close(Side::Buy, shares, Amount::MAX),
+        Refusal::FwdUnmet,
+    );
+}
+
+#[test]
+fn a_trade_under_the_least_a_trade_may_be_is_refused() {
+    let mut c = chain(real(), true);
+    // No whole set.
+    c.refuse_tx(u(1), open(Side::Buy, SET / 2, 0), Refusal::FwdTooSmall);
+    // Whole sets, and under a tenth of a MINE of them.
+    c.refuse_tx(u(1), open(Side::Sell, MINE / 20, 0), Refusal::FwdTooSmall);
+    c.refuse_tx(u(1), open(Side::Sell, 0, 0), Refusal::ZeroAmount);
+    // A tenth of a MINE of sets, with its fee, is taken.
+    c.run(u(1), open(Side::Buy, MINE / 10 + MINE / 1_000, 0));
+}
+
+#[test]
+fn only_ordinary_mine_is_posted_and_no_more_than_the_account_holds() {
+    let mut c = chain(real(), false);
+    // Account 5 holds 250 ordinary MINE.
+    c.refuse_tx(u(5), open(Side::Buy, 251 * MINE, 0), Refusal::Insufficient);
+    // Mined MINE that has not been through a table is not ordinary MINE (GDD 9.1).
+    let account = c.s.accounts.get_mut(&u(6)).unwrap();
+    account.mined = core::mem::take(&mut account.mine);
+    c.refuse_tx(u(6), open(Side::Buy, 10 * MINE, 0), Refusal::Insufficient);
+}
+
+#[test]
+fn the_treasury_and_the_projects_keys_do_not_trade_the_forward() {
+    let mut c = chain(real(), false);
+    c.s.rule[RuleAccount::MarketReserve.index()] -= M;
+    c.s.accounts.get_mut(&treasury()).unwrap().mine += M;
+    c.refuse_tx(
+        treasury(),
+        open(Side::Buy, 10 * MINE, 0),
+        Refusal::NotAllowed,
+    );
+    c.refuse_tx(treasury(), TxBody::FwdClaim, Refusal::FwdNoPosition);
+}
+
+#[test]
+fn a_buy_share_and_a_sell_share_held_together_are_a_set_and_come_back_as_mine() {
+    let mut c = chain(real(), true);
+    let alice = u(1);
+    c.run(alice, open(Side::Buy, 1_000 * MINE, 0));
+    let (buy, _) = shares_of(&c, alice);
+    let before = c.mine_of(alice);
+    let pot = c.s.forward.pot;
+    // Selling for less than the Buy shares held: every Sell share pairs with a Buy share.
+    c.run(alice, open(Side::Sell, 300 * MINE, 0));
+    let (buy_after, sell_after) = shares_of(&c, alice);
+    assert_eq!(sell_after, 0);
+    let pairs = buy - buy_after;
+    let fee = 300 * MINE * 25 / 10_000;
+    let cost = (300 * MINE - fee) / SET * SET;
+    assert_eq!(c.mine_of(alice), before - cost - fee + pairs * SET);
+    assert_eq!(c.s.forward.pot, pot + cost - pairs * SET);
+}
+
+// ---- Closing ----
+
+#[test]
+fn a_close_sells_shares_back_for_mine_and_a_round_trip_loses_both_fees() {
+    let mut c = chain(real(), true);
+    let alice = u(1);
+    let start = c.mine_of(alice);
+    let pool_before = (c.s.forward.pool_buy, c.s.forward.pool_sell);
+    c.run(alice, open(Side::Buy, 1_000 * MINE, 0));
+    let (shares, _) = shares_of(&c, alice);
+    let fx = c.run(alice, close(Side::Buy, shares, 0));
+    let Effect::FwdTraded {
+        mine: gross, fee, ..
+    } = fx[0]
+    else {
+        panic!("{fx:?}")
+    };
+    // By the independent calculation: 498,749,999 sets come back, one set less than went in.
+    assert_eq!(gross, 498_749_999 * SET);
+    assert_eq!(fee, gross * 25 / 10_000);
+    assert_eq!(shares_of(&c, alice), (0, 0));
+    assert!(!c.s.positions.contains_key(&alice));
+    // The round trip cost the two fees and the one set rounding kept: 4.99 MINE of 1,000.
+    let lost = start - c.mine_of(alice);
+    assert_eq!(lost, 25 * MINE / 10 + fee + SET);
+    // And the pool kept what rounding left: its product did not fall.
+    let f = &c.s.forward;
+    assert!(f.pool_buy * f.pool_sell >= pool_before.0 * pool_before.1);
+    assert_eq!(f.held_buy, 0);
+}
+
+#[test]
+fn a_close_needs_the_shares_and_takes_out_the_least_a_trade_may_unless_it_is_the_whole_position() {
+    let mut c = chain(real(), true);
+    let alice = u(1);
+    c.refuse_tx(alice, close(Side::Buy, 1, 0), Refusal::FwdNoPosition);
+    c.run(alice, open(Side::Buy, 100 * MINE, 0));
+    let (shares, _) = shares_of(&c, alice);
+    c.refuse_tx(
+        alice,
+        close(Side::Buy, shares + 1, 0),
+        Refusal::FwdNoPosition,
+    );
+    c.refuse_tx(alice, close(Side::Sell, 1, 0), Refusal::FwdNoPosition);
+    c.refuse_tx(alice, close(Side::Buy, 0, 0), Refusal::ZeroAmount);
+    // A part too small to take a tenth of a MINE out.
+    c.refuse_tx(alice, close(Side::Buy, 1_000, 0), Refusal::FwdTooSmall);
+    // All but a little, then the little: the last close is the whole position, and may be small.
+    c.run(alice, close(Side::Buy, shares - 1_000, 0));
+    c.run(alice, close(Side::Buy, 1_000, 0));
+    assert!(!c.s.positions.contains_key(&alice));
+}
+
+#[test]
+fn no_trade_leaves_the_pool_with_an_empty_side_or_a_smaller_product() {
+    // The largest trades there can be, each way, and the smallest.
+    let whole = 400_000_000 * MINE;
+    for (buy, sell) in [(POOL, POOL), (1, POOL), (POOL, 1), (1, 1), (3, 7)] {
+        for side in [Side::Buy, Side::Sell] {
+            for offer in [2 * SET, 1_000 * MINE, whole] {
+                let Some(o) = forward::open(buy, sell, SET, side, offer, 25) else {
+                    panic!("an offer of a set or more opens a position")
+                };
+                assert!(o.pool_buy >= 1 && o.pool_sell >= 1);
+                assert!(o.pool_buy * o.pool_sell >= buy * sell);
+                assert!(o.cost + o.fee <= offer && o.shares >= o.sets);
+            }
+            for shares in [1, POOL / 3, POOL * 1_000] {
+                let c = forward::close(buy, sell, SET, side, shares, 25).unwrap();
+                assert!(c.pool_buy >= 1 && c.pool_sell >= 1);
+                assert!(c.pool_buy * c.pool_sell >= buy * sell);
+                assert!(c.sets <= shares && c.gross == c.sets * SET);
+            }
+        }
+    }
+    // The largest offer there is leaves one Buy share in the pool, and one whose sums cannot
+    // fit is refused: nothing wraps.
+    let most = forward::open(POOL, POOL, SET, Side::Buy, Amount::MAX, 25).unwrap();
+    assert!(most.pool_buy == 1 && most.cost + most.fee <= Amount::MAX);
+    assert_eq!(
+        forward::open(Amount::MAX, Amount::MAX, 1, Side::Buy, Amount::MAX, 0),
+        None
+    );
+    assert_eq!(forward::open(0, POOL, SET, Side::Buy, MINE, 25), None);
+    assert_eq!(forward::close(POOL, 0, SET, Side::Buy, 5, 25), None);
+}
+
+// ---- The day's price ----
+
+#[test]
+fn a_days_price_is_its_volume_weighted_average_by_the_integer_rule() {
+    let mut c = chain(staged(), true);
+    c.run(u(1), open(Side::Buy, 1_000 * MINE, 0));
+    c.run(u(2), open(Side::Sell, 400 * MINE, 0));
+    let f = &c.s.forward;
+    // U is the notional of both trades. M is what it cost in MINE at each trade's price: for
+    // the Buy shares their sets less what was paid, for the Sell shares what was paid.
+    let (a, b) = (997_002_992u128, 399_318_393u128);
+    let (units, mine) = (a + b, a * SET - 9_975 * MINE / 10 + 399 * MINE);
+    assert_eq!((f.day_units, f.day_mine), (units, mine));
+    let day = c.s.forward.day;
+    let fx = to_day(&mut c, day + 1);
+    // p = floor(U * 10^21 / M), and by the independent calculation 0.001000584304.
+    let price = ratio(units, SCALE, mine);
+    assert_eq!(price, 1_000_584_304);
+    assert!(fx.contains(&Effect::FwdDay { day, price }));
+    // (The days before the trade had none, and took the opening price.)
+    assert_eq!(c.s.forward.prices.last(), Some(&price));
+    assert!(c.s.forward.prices[..c.s.forward.prices.len() - 1]
+        .iter()
+        .all(|p| *p == 1_000_000_000));
+    // It lies between the two prices the pool showed, and is neither.
+    assert!(price > 1_000_000_000 && price < 1_000_997_997);
+    assert_eq!((c.s.forward.day_units, c.s.forward.day_mine), (0, 0));
+}
+
+#[test]
+fn a_day_with_no_trade_takes_the_pools_price_at_the_days_last_block() {
+    let mut c = chain(staged(), true);
+    c.run(u(1), open(Side::Buy, 1_000 * MINE, 0));
+    let day = c.s.forward.day;
+    to_day(&mut c, day + 1);
+    let showing = c.s.forward_price();
+    assert_eq!(showing, 1_000_997_997);
+    // Three days with no trade, two of them with no block at all.
+    to_day(&mut c, day + 4);
+    let prices = &c.s.forward.prices;
+    assert_eq!(prices[prices.len() - 3..], [showing, showing, showing]);
+    // The day of the trade took its traded price, which is not the pool's.
+    assert_eq!(prices[prices.len() - 4], 1_000_498_750);
+}
+
+#[test]
+fn a_trade_in_the_first_block_of_a_day_counts_in_that_day_and_not_the_one_before() {
+    let mut c = chain(staged(), true);
+    let day = c.s.forward.day;
+    let p = c.s.params.clone();
+    // The last millisecond of the day, then the first of the next with a trade in it.
+    c.at(
+        p.genesis_ms + (day + 1) * p.forward.day_ms - 1,
+        None,
+        vec![],
+    );
+    assert_eq!(c.s.forward.day, day);
+    let item = c.tx(u(1), open(Side::Buy, 1_000 * MINE, 0));
+    let fx = c.at(
+        p.genesis_ms + (day + 1) * p.forward.day_ms,
+        None,
+        vec![item],
+    );
+    // The day that closed had no trade: its price is the pool's before this block's trade.
+    assert!(fx.contains(&Effect::FwdDay {
+        day,
+        price: 1_000_000_000
+    }));
+    assert_eq!(c.s.forward.day, day + 1);
+    assert_eq!(c.s.forward.day_units, 997_002_992);
+}
+
+// ---- Settlement ----
+
+/// Alice buys with 1,000 MINE and Bob sells with 400 on the first day; both hold to expiry.
+fn held_to_expiry() -> (Chain, Amount, Amount) {
+    let mut c = chain(staged(), true);
+    c.run(u(1), open(Side::Buy, 1_000 * MINE, 0));
+    c.run(u(2), open(Side::Sell, 400 * MINE, 0));
+    let opened = c.s.forward.opened_day;
+    to_day(&mut c, opened + 34);
+    assert!(c.s.forward.open && c.s.forward.contract == 1);
+    (c, 997_002_992, 399_318_393)
+}
+
+#[test]
+fn a_contract_settles_on_the_plain_mean_of_its_last_thirty_daily_prices_and_pays_every_share() {
+    let (mut c, alice_shares, bob_shares) = held_to_expiry();
+    let (alice, bob) = (u(1), u(2));
+    let maker_before = c.s.forward.maker;
+    let total = total_mine(&c.s);
+    let opened = c.s.forward.opened_day;
+    let fx = to_day(&mut c, opened + 35);
+    // The last 30 days had no trade: each took the pool's price, so S is that price, and the
+    // first day's traded price is outside the window.
+    let s_price = 1_000_598_041;
+    let Some(Effect::FwdSettled {
+        contract: 1,
+        price,
+        maker,
+        bank: 0,
+        reserved,
+    }) = fx
+        .iter()
+        .find(|e| matches!(e, Effect::FwdSettled { .. }))
+        .cloned()
+    else {
+        panic!("{fx:?}")
+    };
+    assert_eq!(price, s_price);
+    // By the rule, computed apart: a Sell share of n units is paid floor(n * 10^21 / S), and a
+    // Buy share the rest of its set, rounded down.
+    let bob_paid = ratio(bob_shares, SCALE, s_price);
+    let alice_paid = alice_shares * SET - ratio_up(alice_shares, SCALE, s_price);
+    assert_eq!(alice_paid, 997_598_884_298_312_696_776);
+    assert_eq!(bob_paid, 399_079_726_961_008_511_508);
+    assert_eq!(reserved, alice_paid + bob_paid);
+    // Nobody is paid until they touch the forward; what is theirs is set aside.
+    let record = c.s.settled[&1];
+    assert_eq!(
+        (record.buy, record.sell, record.pot),
+        (alice_shares, bob_shares, reserved)
+    );
+    // Everything else in the pot returned to the maker, and no MINE was made or lost.
+    assert_eq!(total_mine(&c.s), total);
+    // Alice takes hers by a claim, Bob by trading the next contract.
+    let before = (c.mine_of(alice), c.mine_of(bob));
+    let fx = c.run(alice, TxBody::FwdClaim);
+    assert_eq!(
+        fx,
+        vec![Effect::FwdPaid {
+            account: alice,
+            mine: alice_paid
+        }]
+    );
+    assert_eq!(c.mine_of(alice), before.0 + alice_paid);
+    c.refuse_tx(alice, TxBody::FwdClaim, Refusal::FwdNoPosition);
+    let offer = 10 * MINE;
+    c.run(bob, open(Side::Buy, offer, 0));
+    let cost = (offer - offer * 25 / 10_000) / c.s.forward.set * c.s.forward.set;
+    assert_eq!(
+        c.mine_of(bob),
+        before.1 + bob_paid - cost - offer * 25 / 10_000
+    );
+    // The last position is paid: the record is gone and nothing of it is left anywhere.
+    assert!(c.s.settled.is_empty());
+    assert_eq!(total_mine(&c.s), total);
+    // Alice bought at 0.0010005 on average and it settled at 0.0010006: she ends a little
+    // behind what she posted only by the fee and the pool's spread, and Bob likewise.
+    assert!(alice_paid < 9_975 * MINE / 10 + MINE && alice_paid > 997 * MINE);
+    assert!(bob_paid > 399 * MINE && bob_paid < 400 * MINE);
+    // What the maker took back is the pot less the two, so its loss is what they gained. (The
+    // pot held two million of the maker's: its first pool, and as much again for the last days.)
+    assert_eq!(
+        maker,
+        2 * M + 9_975 * MINE / 10 + 399 * MINE - alice_paid - bob_paid
+    );
+    assert!(c.s.forward.maker > maker_before);
+}
+
+#[test]
+fn the_next_contract_opens_at_the_settlement_price_with_its_floor_at_half() {
+    let (mut c, _, _) = held_to_expiry();
+    let opened = c.s.forward.opened_day;
+    let fx = to_day(&mut c, opened + 35);
+    let f = &c.s.forward;
+    let s_price = 1_000_598_041;
+    assert_eq!((f.contract, f.open, f.opened_day), (2, true, opened + 35));
+    assert_eq!(
+        (f.last_price, f.last_floor, f.last_set),
+        (s_price, FLOOR, SET)
+    );
+    // Half of S, rounded down, and both sides of the new pool equal: it shows twice its floor,
+    // which is S to within one unit of price.
+    assert_eq!(f.floor, s_price / 2);
+    assert_eq!(f.set, SCALE / f.floor);
+    assert_eq!(f.pool_buy, f.pool_sell);
+    assert_eq!(c.s.forward_price(), s_price - 1);
+    assert_eq!(f.pool_in, M / f.set * f.set);
+    assert!(f.prices.is_empty() && f.steps == 0);
+    assert!(fx.iter().any(|e| matches!(
+        e,
+        Effect::FwdListed {
+            contract: 2,
+            floor,
+            ..
+        } if *floor == s_price / 2
+    )));
+    // A position of the old contract cannot be closed in the new one: it is paid, not traded.
+    c.refuse_tx(u(1), close(Side::Buy, 5, 0), Refusal::FwdNoPosition);
+}
+
+#[test]
+fn a_contract_nobody_traded_settles_at_its_opening_price_and_returns_every_unit_to_the_maker() {
+    let mut c = chain(staged(), false);
+    let (maker, pot) = (c.s.forward.maker, c.s.forward.pot);
+    let opened = c.s.forward.opened_day;
+    let fx = to_day(&mut c, opened + 35);
+    assert!(fx.contains(&Effect::FwdSettled {
+        contract: 1,
+        price: 1_000_000_000,
+        maker: pot,
+        bank: 0,
+        reserved: 0,
+    }));
+    assert!(c.s.settled.is_empty());
+    // Not a unit of dust: the maker has what it had, less the next pool's sets.
+    let f = &c.s.forward;
+    assert_eq!(f.maker + f.pot, maker + pot);
+    assert_eq!((f.contract, f.floor), (2, FLOOR));
+}
+
+#[test]
+fn rounding_at_settlement_leaves_at_most_one_unit_a_position_and_it_goes_to_the_maker() {
+    let mut c = chain(staged(), true);
+    // Many positions of awkward sizes on both sides.
+    for (n, mine) in [(1u8, 777u128), (2, 1_313), (3, 91), (4, 20_011)] {
+        let side = if n % 2 == 0 { Side::Sell } else { Side::Buy };
+        c.run(u(n), open(side, mine * MINE + 12_345_678_901, 0));
+    }
+    let total = total_mine(&c.s);
+    let opened = c.s.forward.opened_day;
+    to_day(&mut c, opened + 35);
+    let record = c.s.settled[&1];
+    let mut paid = 0;
+    let maker_before = c.s.forward.maker;
+    for n in 1..=4 {
+        let before = c.mine_of(u(n));
+        c.run(u(n), TxBody::FwdClaim);
+        paid += c.mine_of(u(n)) - before;
+    }
+    // What was set aside covered every payout, and passed them by at most a unit a position.
+    let dust = record.pot - paid;
+    assert!(dust <= 4, "{dust}");
+    assert_eq!(c.s.forward.maker, maker_before + dust);
+    assert!(c.s.settled.is_empty());
+    assert_eq!(total_mine(&c.s), total);
+}
+
+#[test]
+fn a_position_opened_in_the_last_block_before_settlement_is_paid_by_the_same_rule() {
+    let (mut c, _, _) = held_to_expiry();
+    let carol = u(3);
+    // The last block of the last day: the settlement price is already all but fixed, at the
+    // price the pool shows, and a buyer pays that price and the fee.
+    let p = c.s.params.clone();
+    let opened = c.s.forward.opened_day;
+    let last = p.genesis_ms + (opened + 35) * p.forward.day_ms - 1;
+    let item = c.tx(carol, open(Side::Buy, 50_000 * MINE, 0));
+    let before = c.mine_of(carol);
+    c.at(last, None, vec![item]);
+    let (shares, _) = shares_of(&c, carol);
+    let posted = before - c.mine_of(carol);
+    to_day(&mut c, opened + 35);
+    let record = c.s.settled[&1];
+    // Its day's price is in the mean with a thirtieth's weight, and it moved S by that much.
+    assert!(record.price > 1_000_598_041 && record.price < 1_004_000_000);
+    c.run(carol, TxBody::FwdClaim);
+    let back = c.mine_of(carol) + posted - before;
+    assert_eq!(back, buy_pay(shares, SET, FLOOR, record.price));
+    // It paid the pool's rising price and the fee, and settled on a mean it moved by a
+    // thirtieth of that: it lost 1.4% of what it posted, to the maker and to stakers. Nothing
+    // was gained by being last.
+    assert!(
+        back < posted && posted - back > posted / 100,
+        "{posted} {back}"
+    );
+}
+
+// ---- The floor's step ----
+
+/// Pushes the price to about 3.5 times the floor with one large buy and holds it for 31 days of
+/// a long staged contract.
+fn pushed() -> (Chain, Amount) {
+    let mut p = staged();
+    p.forward.life_days = 200;
+    let mut c = chain(p, true);
+    c.run(u(1), open(Side::Buy, 600_000 * MINE, 0));
+    let (shares, _) = shares_of(&c, u(1));
+    assert!(c.s.forward_price() > 3 * FLOOR);
+    (c, shares)
+}
+
+#[test]
+fn the_floor_steps_up_when_the_thirty_day_mean_reaches_three_floors() {
+    let (mut c, _) = pushed();
+    let showing = c.s.forward_price();
+    assert_eq!(showing, 1_777_601_124);
+    let opened = c.s.forward.opened_day;
+    // Twenty-nine closed days: the mean is over three floors and the window is not yet full.
+    to_day(&mut c, opened + 29);
+    assert_eq!((c.s.forward.floor, c.s.forward.steps), (FLOOR, 0));
+    let fx = to_day(&mut c, opened + 30);
+    // The thirtieth: the floor moves to half the least of the mean, the last day's price and
+    // the price showing. The first day's traded price was lower than the rest, so the mean is
+    // the least.
+    let f = &c.s.forward;
+    let mean = f.prices.iter().sum::<Amount>() / 30;
+    assert!(mean < showing && mean >= 3 * FLOOR);
+    assert_eq!((f.floor, f.steps), (mean / 2, 1));
+    assert_eq!(f.set, SCALE / f.floor);
+    assert!(fx
+        .iter()
+        .any(|e| matches!(e, Effect::FwdStepped { floor, .. } if *floor == mean / 2)));
+    // The floor is under the price, and the pool was made again at the price then showing.
+    let now = c.s.forward_price();
+    assert!(f.floor * 2 <= now && now <= showing && showing - now < 10);
+}
+
+#[test]
+fn a_step_pays_each_buy_share_the_mine_between_the_floors_and_changes_nobodys_total() {
+    let (mut c, shares) = pushed();
+    let alice = u(1);
+    // Bob sells a little, so that there is a seller whose position the step must not touch.
+    c.run(u(2), open(Side::Sell, 1_000 * MINE, 0));
+    let (_, bob_shares) = shares_of(&c, u(2));
+    let total = total_mine(&c.s);
+    let opened = c.s.forward.opened_day;
+    to_day(&mut c, opened + 30);
+    let f = c.s.forward.clone();
+    assert_eq!(f.steps, 1);
+    let between = SET - f.set;
+    // Owed, not yet paid: the account is paid when it next touches the forward.
+    assert_eq!(f.owed, shares * between);
+    assert_eq!(c.s.positions[&alice].set, SET);
+    let before = c.mine_of(alice);
+    c.run(alice, TxBody::FwdClaim);
+    assert_eq!(c.mine_of(alice), before + shares * between);
+    assert_eq!((c.s.forward.owed, c.s.positions[&alice].set), (0, f.set));
+    assert_eq!(shares_of(&c, alice), (shares, 0));
+    // A buyer's total is unchanged at any settlement price over the new floor: what it was
+    // paid and what its smaller set can still pay add up to what the old set would have paid.
+    for price in [2 * f.floor, 3 * f.floor, 100 * f.floor] {
+        assert_eq!(
+            shares * between + buy_pay(shares, f.set, f.floor, price),
+            buy_pay(shares, SET, FLOOR, price)
+        );
+        // A seller's worst loss is unchanged, and so is what it is paid over the new floor.
+        assert_eq!(
+            sell_pay(bob_shares, f.set, f.floor, price),
+            sell_pay(bob_shares, SET, FLOOR, price)
+        );
+    }
+    // The most a seller can still win is less: at the new floor, not the old.
+    assert!(sell_pay(bob_shares, f.set, f.floor, 0) < sell_pay(bob_shares, SET, FLOOR, 0));
+    assert_eq!(shares_of(&c, u(2)), (0, bob_shares));
+    assert_eq!(total_mine(&c.s), total);
+}
+
+#[test]
+fn the_floor_never_steps_in_a_contracts_last_thirty_days() {
+    // A contract of 59 days: its thirtieth day is already inside its last thirty.
+    let mut p = staged();
+    p.forward.life_days = 59;
+    let mut c = chain(p, true);
+    c.run(u(1), open(Side::Buy, 600_000 * MINE, 0));
+    let opened = c.s.forward.opened_day;
+    for day in 30..59 {
+        to_day(&mut c, opened + day);
+        assert_eq!(
+            (c.s.forward.floor, c.s.forward.steps),
+            (FLOOR, 0),
+            "day {day}"
+        );
+    }
+    // And it settles over three floors with its floor where it opened.
+    to_day(&mut c, opened + 59);
+    assert_eq!(c.s.settled[&1].floor, FLOOR);
+    assert!(c.s.settled[&1].price > 3 * FLOOR);
+}
+
+// ---- The maker ----
+
+#[test]
+fn the_maker_can_lose_what_it_put_into_sets_and_no_more() {
+    // The worst case each way: one buyer takes the price as far as a whole account can, and it
+    // settles there; one seller takes it to the floor, and it settles there.
+    for side in [Side::Buy, Side::Sell] {
+        let mut c = chain(staged(), true);
+        let maker = c.s.forward.maker + c.s.forward.pot;
+        c.run(u(1), open(side, 1_000_000 * MINE, 0));
+        let opened = c.s.forward.opened_day;
+        to_day(&mut c, opened + 35);
+        c.run(u(1), TxBody::FwdClaim);
+        let f = &c.s.forward;
+        let now = f.maker + f.pot;
+        // It lost, and what it lost is less than the million it had in the pool.
+        assert!(
+            now < maker && maker - now < M,
+            "{side:?}: {}",
+            (maker - now) / MINE
+        );
+    }
+}
+
+#[test]
+fn the_depth_follows_the_supply_and_is_never_more_than_two_fifths_of_what_the_maker_holds() {
+    let mut p = staged();
+    p.forward.life_days = 200;
+    let mut c = chain(p, false);
+    assert_eq!(c.s.forward.pool_in, M);
+    // 2% of what is mined is under a million MINE: the depth stays at its least.
+    let opened = c.s.forward.opened_day;
+    to_day(&mut c, opened + 30);
+    assert_eq!(c.s.forward.pool_in, M);
+    // With 150 million mined, 2% is 3 million: at the next thirtieth day the maker adds 2.
+    c.s.supply.mined += 150 * M;
+    c.s.supply.treasury_credit += 150 * M;
+    c.s.rule[RuleAccount::HeldBack.index()] += 300 * M;
+    let fx = to_day(&mut c, opened + 60);
+    assert!(fx.iter().any(|e| matches!(e, Effect::FwdDeepened { .. })));
+    // (The eight accounts of this chain mined 2,000 MINE themselves: 40 MINE more.)
+    let depth = c.s.forward.pool_in;
+    assert!(depth >= 3 * M + 40 * MINE - SET && depth <= 3 * M + 40 * MINE);
+    assert_eq!(c.s.forward_price(), 1_000_000_000);
+    // When the last thirty days begin, as much again.
+    let fx = to_day(&mut c, opened + 170);
+    assert!(fx.iter().any(|e| matches!(e, Effect::FwdDeepened { .. })));
+    assert_eq!(c.s.forward.pool_in, 2 * depth);
+    // A maker with little left puts in two fifths of what it holds and no more.
+    let mut poor = real();
+    poor.forward.maker_mine = 2 * M;
+    poor.forward.bank_mine = 33 * M;
+    let s = State::genesis(poor).unwrap();
+    assert_eq!(s.forward.pool_in, 2 * M * 2 / 5);
+    assert!(s.forward_live());
+}
+
+// ---- The bank ----
+
+/// A seed or a beacon's value: the mood's byte and the direction's sixteen.
+fn drawn(mood: u8, direction: u128) -> [u8; 32] {
+    let mut value = [0u8; 32];
+    value[0] = mood;
+    value[1..17].copy_from_slice(&direction.to_be_bytes());
+    value
+}
+
+#[test]
+fn the_bank_trades_once_on_the_hours_beacon_within_both_of_its_sizes() {
+    let mut c = chain(real(), false);
+    // Mood byte 1 keeps it calm; a direction under 5,000 of 10,000 buys with nothing held.
+    let mut b = beacon(c.s.epoch, 1);
+    b.value = drawn(1, 1_234);
+    let fx = c.land(b);
+    let Some(Effect::FwdTraded {
+        account: None,
+        side: Side::Buy,
+        opened: true,
+        mine,
+        shares,
+        fee,
+    }) = fx.first().cloned()
+    else {
+        panic!("{fx:?}")
+    };
+    // A calm trade is sized to move the price 0.2%: (b + s) * 0.2% / 2 sets, a thousandth of
+    // the pool's sets, which is 2,000 MINE of a million. It is under 0.5% of what the bank holds.
+    assert_eq!(mine, POOL / 500 * SET);
+    assert_eq!(mine, 2_000 * MINE);
+    // The fee is 0.25% of what it offered, which is the sets' MINE over 0.9975.
+    assert_eq!(fee, 5_012_531_328_320_802_005);
+    assert_eq!(shares, 1_998_003_992);
+    let f = &c.s.forward;
+    assert_eq!((f.bank.buy, f.bank.sell, f.bank.busy), (shares, 0, false));
+    assert_eq!(f.bank.mine, 5 * M - mine - fee);
+    // The price moved by 0.2% to within the first order.
+    assert_eq!(c.s.forward_price(), 1_002_001_999);
+    // Its trade is in the day's sums like anyone's.
+    assert_eq!(f.day_units, shares);
+    // The same hour's beacon again is refused, and the bank does not trade twice.
+    c.refuse_beacon(b, Refusal::BadBeacon);
+}
+
+#[test]
+fn a_busy_trade_is_four_times_a_calm_one_and_the_mood_flips_one_time_in_eight() {
+    let mut c = chain(real(), false);
+    let mut b = beacon(c.s.epoch, 0);
+    // Mood byte 0 flips calm to busy.
+    b.value = drawn(0, 9_999);
+    let fx = c.land(b);
+    let Effect::FwdTraded { side, mine, .. } = fx[0] else {
+        panic!("{fx:?}")
+    };
+    // Busy: 0.8% of the price. With nothing held and a direction over 5,000 it sells; a sell of
+    // the same move from an even pool mints the same sets.
+    assert_eq!((side, mine), (Side::Sell, 8_000 * MINE));
+    assert!(c.s.forward.bank.busy);
+    // Never more than 2% of what the bank holds when busy: with 100,000 MINE it posts 2,000.
+    let mut c = chain(real(), false);
+    c.s.forward.bank.mine = 100_000 * MINE;
+    c.s.rule[RuleAccount::MarketReserve.index()] += 5 * M - 100_000 * MINE;
+    let fx = c.land(b);
+    let Effect::FwdTraded { mine, fee, .. } = fx[0] else {
+        panic!("{fx:?}")
+    };
+    assert!(mine + fee <= 2_000 * MINE && mine + fee > 2_000 * MINE - SET);
+}
+
+#[test]
+fn the_bank_takes_back_every_set_it_holds_as_a_pair_and_leans_against_its_own_position() {
+    let mut c = chain(real(), false);
+    let p = c.s.params.clone();
+    // It buys, then sells: the Sell shares pair with Buy shares it holds and come back as MINE.
+    let mut epoch = c.s.epoch;
+    let mut land = |c: &mut Chain, value: [u8; 32]| {
+        epoch += 1;
+        let mut b = beacon(epoch, 1);
+        b.value = value;
+        c.at(p.genesis_ms + epoch * p.epoch_ms, Some(b), vec![])
+    };
+    land(&mut c, drawn(1, 0));
+    let held = c.s.forward.bank.buy;
+    assert!(held > 0);
+    // With a small position the lean is small: a draw of 9,999 still buys more of what it holds.
+    land(&mut c, drawn(1, 9_999));
+    let f = &c.s.forward;
+    assert!(f.bank.buy > held && f.bank.sell == 0);
+    // Give it a net position of a fifth of what it holds: now nine draws in ten buy the other
+    // side. A draw of 8,999 sells; one of 9,000 buys.
+    let mut heavy = c.clone();
+    let f = &mut heavy.s.forward;
+    let more = 3 * M / f.set;
+    f.bank.buy += more;
+    f.kept_sell += more;
+    f.sets += more;
+    f.pot += more * SET;
+    f.bank.mine -= more * SET;
+    let mut sold = heavy.clone();
+    let fx = land(&mut sold, drawn(1, 8_999));
+    assert!(
+        matches!(
+            fx[0],
+            Effect::FwdTraded {
+                side: Side::Sell,
+                ..
+            }
+        ),
+        "{fx:?}"
+    );
+    // The Sell shares it bought paired at once: it holds one side only, and its MINE rose by
+    // the sets taken back.
+    assert_eq!(sold.s.forward.bank.sell, 0);
+    assert!(sold.s.forward.bank.buy < heavy.s.forward.bank.buy);
+    let fx = land(&mut heavy, drawn(1, 9_000));
+    assert!(
+        matches!(
+            fx[0],
+            Effect::FwdTraded {
+                side: Side::Buy,
+                ..
+            }
+        ),
+        "{fx:?}"
+    );
+}
+
+#[test]
+fn in_a_staged_launch_the_bank_trades_once_a_period_from_the_blocks_seed() {
+    let mut p = staged();
+    p.forward.bank_ms = 25_000;
+    let mut c = chain(p.clone(), false);
+    let block = |c: &mut Chain, dt: u64, seed: [u8; 32]| {
+        let inputs = mine_kernel::BlockInputs {
+            height: c.s.height + 1,
+            time_ms: c.s.time_ms + dt,
+            beacon: None,
+            seed,
+            items: vec![],
+        };
+        c.apply(&inputs)
+    };
+    let trades =
+        |fx: &[Effect]| count(fx, |e| matches!(e, Effect::FwdTraded { account: None, .. }));
+    // The first block of a period trades; later blocks of the same period do not.
+    let to_next = p.forward.bank_ms - (c.s.time_ms - p.genesis_ms) % p.forward.bank_ms;
+    assert_eq!(trades(&block(&mut c, to_next, drawn(1, 3))), 1);
+    assert_eq!(trades(&block(&mut c, 200, drawn(1, 3))), 0);
+    assert_eq!(trades(&block(&mut c, 24_000, drawn(1, 3))), 0);
+    assert_eq!(trades(&block(&mut c, 800, drawn(1, 7_000))), 1);
+    // A gap of many periods is one trade, not one for each.
+    assert_eq!(
+        trades(&block(&mut c, 10 * p.forward.bank_ms, drawn(1, 3))),
+        1
+    );
+    // And the hour's beacon moves nothing in a staged launch.
+    let b = beacon(c.s.epoch, 1);
+    assert_eq!(trades(&c.land(b)), 0);
+}
+
+// ---- The end of incubation ----
+
+#[test]
+fn at_the_big_bang_the_contract_settles_and_what_the_maker_and_the_bank_hold_joins_the_liquidity() {
+    let mut p = real();
+    p.backstop_epoch = 24 * 40;
+    let mut c = chain(p, true);
+    c.run(u(1), open(Side::Buy, 1_000 * MINE, 0));
+    let (shares, _) = shares_of(&c, u(1));
+    let total = total_mine(&c.s);
+    c.goto(40, 0, vec![]);
+    assert!(c.s.ending.done);
+    let f = &c.s.forward;
+    assert!(!f.open && f.maker == 0 && f.bank.mine == 0 && c.s.rewards == 0);
+    // The 30 days before the end had no trade: S is the price the pool showed.
+    let record = c.s.settled[&1];
+    assert_eq!(record.price, 1_000_997_997);
+    assert_eq!(f.prices.len(), 30);
+    // No contract is listed after it, and nobody can trade.
+    assert_eq!(f.contract, 1);
+    c.refuse_tx(u(2), open(Side::Buy, MINE, 0), Refusal::FwdShut);
+    // The position is still paid, and what rounding left then joins the liquidity too.
+    let (before, liquidity) = (c.mine_of(u(1)), c.rule(RuleAccount::Liquidity));
+    c.run(u(1), TxBody::FwdClaim);
+    let paid = buy_pay(shares, SET, FLOOR, record.price);
+    assert_eq!(c.mine_of(u(1)), before + paid);
+    assert_eq!(
+        c.rule(RuleAccount::Liquidity),
+        liquidity + record.pot - paid
+    );
+    assert_eq!(total_mine(&c.s), total);
+}
+
+// ---- What the Ember's removal leaves ----
+
+#[test]
+fn no_ember_exists_and_nothing_makes_or_moves_one() {
+    let mut c = chain(real(), true);
+    assert_eq!(mine_kernel::invariants::total_embers(&c.s), 0);
+    c.refuse_tx(
+        u(1),
+        swap(mine_kernel::Asset::Mine, MINE, 0),
+        Refusal::EmberEnded,
+    );
+    c.refuse_tx(
+        u(1),
+        swap(mine_kernel::Asset::Ember, 1, 0),
+        Refusal::EmberEnded,
+    );
+    c.refuse_tx(u(1), send_embers(u(2), 1), Refusal::EmberEnded);
+    c.refuse_tx(
+        u(1),
+        TxBody::SetWaiting {
+            sell: mine_kernel::Asset::Mine,
+            amount: MINE,
+            min_out: 1,
+            then_stake: false,
+        },
+        Refusal::EmberEnded,
+    );
+    // The hour's beacon trades the forward, never the Ember's pool.
+    let fx = c.land(beacon(c.s.epoch, 1));
+    assert!(fx
+        .iter()
+        .all(|e| !matches!(e, Effect::BankTraded { .. } | Effect::BatchCleared { .. })));
+    assert_eq!((c.s.pool.embers, c.s.pool.mine, c.s.bank.embers), (0, 0, 0));
+    assert_eq!(mine_kernel::invariants::total_embers(&c.s), 0);
+}

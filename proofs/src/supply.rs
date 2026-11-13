@@ -84,6 +84,7 @@ fn conserved_by(mut s: State, time_ms: u64, items: Vec<Item>) {
         height: 1,
         time_ms,
         beacon: None,
+        seed: [0; 32],
         items,
     };
     let _effects = apply_in_place(&mut s, &block);

@@ -473,6 +473,18 @@ fn a_passkey_signs_only_what_is_bounded_or_delayed() {
             then_stake: false,
         },
         TxBody::CancelWaiting,
+        // The forward: a passkey may not do there what it may not do with a swap.
+        TxBody::FwdOpen {
+            side: mine_kernel::Side::Buy,
+            mine: MINE,
+            least: 0,
+        },
+        TxBody::FwdClose {
+            side: mine_kernel::Side::Buy,
+            shares: 1,
+            least: 0,
+        },
+        TxBody::FwdClaim,
         TxBody::Delegate {
             key: k(5),
             budget: MINE,

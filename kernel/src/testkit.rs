@@ -15,7 +15,7 @@ use crate::invariants::{check_block, Breach};
 use crate::num::{part, Amount};
 use crate::params::{Params, ProjectKeys, EMBER, MINE};
 use crate::state::{EmberRule, Instructions, State};
-use crate::types::{AccountId, Asset, GameId, Lobby, Owner, PlaceHolder, TableId};
+use crate::types::{AccountId, Asset, GameId, Lobby, Owner, PlaceHolder, Side, TableId};
 
 /// A reader of the script. Past its end every read is zero.
 pub struct Script<'a> {
@@ -246,7 +246,96 @@ pub fn quick_params() -> Params {
     p.owners_most = 3;
     p.owner_wait_blocks = 30;
     p.prompt_life_blocks = 100;
+    // The forward, staged: a day of an hour, a contract of twelve of them that settles on its
+    // last five, the depth looked at every four, the bank every ten minutes. A script passes
+    // through listings, steps of the floor and settlements.
+    p.forward.day_ms = p.epoch_ms;
+    p.forward.life_days = 12;
+    p.forward.window_days = 5;
+    p.forward.depth_days = 4;
+    p.forward.bank_ms = 600_000;
+    p.forward.depth_least = 2_000 * MINE;
+    p.forward.depth_most = 20_000 * MINE;
+    p.forward.min_trade = MINE / 1_000;
     p
+}
+
+/// `quick_params` for the chain of versions 0.3 to 0.8: the Ember, and no forward.
+pub fn quick_params_ember() -> Params {
+    let quick = quick_params();
+    let ember = Params::with_ember(keys(), quick.genesis_ms);
+    Params {
+        pool_embers: ember.pool_embers,
+        bank_embers: ember.bank_embers,
+        incentive_embers: ember.incentive_embers,
+        forward: ember.forward,
+        ..quick
+    }
+}
+
+/// A trade with the forward: opening either side with some MINE, closing some shares, or
+/// taking what is owed.
+fn forward_body(g: &mut Script, s: &State, signer: AccountId, mine: Amount) -> TxBody {
+    let side = if g.below(2) == 0 {
+        Side::Buy
+    } else {
+        Side::Sell
+    };
+    let pos = s.positions.get(&signer);
+    // An account with shares closes about half the time.
+    let choice = match (pos.is_some(), g.below(8)) {
+        (true, 0..=1) => 0,
+        (true, 2..=6) => 4,
+        (_, n) => n,
+    };
+    match choice {
+        0..=3 => {
+            let offer = match g.below(4) {
+                0 => amount(g, mine),
+                1 => mine / 3,
+                2 => mine / 20,
+                _ => (1 + g.below(30) as Amount) * MINE / 4,
+            };
+            // The least accepted: nothing, a little under what the pool gives now, or far over.
+            let f = &s.forward;
+            let fair = crate::forward::open(
+                f.pool_buy,
+                f.pool_sell,
+                f.set,
+                side,
+                offer,
+                s.params.swap_fee_bps,
+            )
+            .map_or(0, |o| o.shares);
+            TxBody::FwdOpen {
+                side,
+                mine: offer,
+                least: match g.below(4) {
+                    0 | 1 => 0,
+                    2 => fair / 100 * 99,
+                    _ => fair.saturating_add(1),
+                },
+            }
+        }
+        4..=6 => {
+            let (side, held) = match pos {
+                Some(pos) if pos.buy > 0 => (Side::Buy, pos.buy),
+                Some(pos) => (Side::Sell, pos.sell),
+                None => (side, 0),
+            };
+            TxBody::FwdClose {
+                side,
+                shares: match g.below(4) {
+                    0 => held,
+                    1 => held / 2,
+                    2 => held.saturating_add(1),
+                    _ => 1 + g.word() as Amount,
+                },
+                least: if g.below(5) == 0 { Amount::MAX } else { 0 },
+            }
+        }
+        _ => TxBody::FwdClaim,
+    }
 }
 
 fn amount(g: &mut Script, held: Amount) -> Amount {
@@ -297,7 +386,10 @@ fn tx(g: &mut Script, s: &State) -> Tx {
     if g.below(40) == 0 {
         nonce += 1;
     }
-    let body = match g.below(26) {
+    // A chain with the forward trades it about a quarter of the time.
+    let kinds = if s.forward.contract != 0 { 36 } else { 26 };
+    let body = match g.below(kinds) {
+        26..=35 => forward_body(g, s, signer, mine),
         0 | 1 => TxBody::Transfer {
             to: anyone(g),
             asset: Asset::Mine,
@@ -437,7 +529,17 @@ fn tx(g: &mut Script, s: &State) -> Tx {
 /// a small sale or a small tip.
 fn small(g: &mut Script, s: &State) -> TxBody {
     let tier = g.below(2) as u8;
-    match g.below(8) {
+    match g.below(if s.forward.contract != 0 { 10 } else { 8 }) {
+        8 => TxBody::FwdOpen {
+            side: if g.below(2) == 0 {
+                Side::Buy
+            } else {
+                Side::Sell
+            },
+            mine: (1 + g.below(40) as Amount) * MINE / 8,
+            least: 0,
+        },
+        9 => TxBody::FwdClaim,
         0..=2 => TxBody::Enter {
             lobby: Lobby { tier, room: 0 },
         },
@@ -785,10 +887,18 @@ pub fn block(g: &mut Script, s: &State) -> BlockInputs {
     } else {
         time_ms
     };
+    // The seed's mood byte and the low bytes of its direction: all a staged bank reads.
+    let mut seed = [0u8; 32];
+    if s.forward.contract != 0 {
+        for i in [0, 15, 16] {
+            seed[i] = g.byte();
+        }
+    }
     BlockInputs {
         height,
         time_ms,
         beacon,
+        seed,
         items,
     }
 }
@@ -832,6 +942,18 @@ pub struct Reached {
     pub owner_txs: u64,
     /// Blocks after which some account had more than one owner.
     pub many_owners: u64,
+    /// Trades of accounts with the forward's pool.
+    pub fwd_trades: u64,
+    /// Of those, closes.
+    pub fwd_closes: u64,
+    /// Trades of the forward's bank.
+    pub fwd_bank_trades: u64,
+    /// Steps of the forward's floor.
+    pub fwd_steps: u64,
+    /// Contracts of the forward settled.
+    pub fwd_settled: u64,
+    /// Accounts paid what the forward owed them by a claim.
+    pub fwd_paid: u64,
 }
 
 /// A script failed an invariant.
@@ -904,6 +1026,16 @@ pub fn play(
                 Effect::Voided { .. } => reached.voided += 1,
                 Effect::LadderMoved { .. } => reached.ladder_moves += 1,
                 Effect::PoolPaid { paid, .. } if *paid > 0 => reached.pool_paid += 1,
+                Effect::FwdTraded { account: None, .. } => reached.fwd_bank_trades += 1,
+                Effect::FwdTraded { opened, .. } => {
+                    reached.fwd_trades += 1;
+                    if !*opened {
+                        reached.fwd_closes += 1;
+                    }
+                }
+                Effect::FwdStepped { .. } => reached.fwd_steps += 1,
+                Effect::FwdSettled { .. } => reached.fwd_settled += 1,
+                Effect::FwdPaid { .. } => reached.fwd_paid += 1,
                 _ => {}
             }
         }

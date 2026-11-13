@@ -211,6 +211,15 @@ pub(crate) fn price(s: &State, body: &TxBody) -> Result<(u8, Cost), Refusal> {
         } => return Err(Refusal::OutOfScope),
         TxBody::SetWaiting { sell, amount, .. } => (TRADE, Cost::spend(sold(s, *sell, *amount))),
         TxBody::CancelWaiting => (TRADE, Cost::FREE),
+        // The forward (GDD 9.5). Opening a position counts the MINE offered. Closing one takes
+        // nothing out of the account, but a close at a bad price gives the account's MINE to
+        // whoever is on the other side of it, so it counts what the shares are worth
+        // (`State::forward_worth`). Taking what the forward owes is free.
+        TxBody::FwdOpen { mine, .. } => (TRADE, Cost::spend(*mine)),
+        TxBody::FwdClose { side, shares, .. } => {
+            (TRADE, Cost::spend(s.forward_worth(*side, *shares)))
+        }
+        TxBody::FwdClaim => (TRADE, Cost::FREE),
         TxBody::Transfer {
             asset: Asset::Mine,
             amount,

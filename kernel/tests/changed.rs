@@ -59,6 +59,17 @@ fn leaves_that_differ(before: &State, after: &State) -> BTreeSet<Key> {
         Key::PlayedClosed,
         &mut keys,
     );
+    differing(
+        &before.positions,
+        &after.positions,
+        Key::Position,
+        &mut keys,
+    );
+    differing(&before.settled, &after.settled, Key::Settled, &mut keys);
+    // The forward and the rewards not yet paid are one leaf of their own.
+    if (&before.forward, before.rewards) != (&after.forward, after.rewards) {
+        keys.insert(Key::Forward);
+    }
     // Everything not kept by key: the two states with their keyed collections made equal.
     let mut rest = after.clone();
     rest.accounts = before.accounts.clone();
@@ -70,6 +81,10 @@ fn leaves_that_differ(before: &State, after: &State) -> BTreeSet<Key> {
     rest.waiting = before.waiting.clone();
     rest.revenue.played_today = before.revenue.played_today.clone();
     rest.revenue.played_closed = before.revenue.played_closed.clone();
+    rest.positions = before.positions.clone();
+    rest.settled = before.settled.clone();
+    rest.forward = before.forward.clone();
+    rest.rewards = before.rewards;
     if rest != *before {
         keys.insert(Key::Globals);
     }
@@ -147,6 +162,7 @@ fn a_block_names_the_accounts_of_a_transfer_and_the_globals_and_nothing_else() {
         height: 1,
         time_ms: 3 * 3_600_000,
         beacon: None,
+        seed: [0; 32],
         items: vec![Item::Mining(MiningClose {
             epoch: 0,
             shares: (1..=50)
@@ -165,6 +181,7 @@ fn a_block_names_the_accounts_of_a_transfer_and_the_globals_and_nothing_else() {
         height: 2,
         time_ms: 3 * 3_600_000,
         beacon: None,
+        seed: [0; 32],
         items: vec![Item::Tx(Tx {
             signer: id(100),
             nonce: 0,

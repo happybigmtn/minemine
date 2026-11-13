@@ -127,6 +127,7 @@ fn frame_checks(data: &[u8], pick: u16, fault: bool) -> Result<u32, String> {
             height: before.height + 1,
             time_ms: before.time_ms,
             beacon: None,
+            seed: [0; 32],
             items: vec![],
         };
         let loud = BlockInputs {

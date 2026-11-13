@@ -82,7 +82,7 @@ pub fn settled() -> Params {
 
 /// The parameters exactly as the design settles them, the proposed band included.
 pub fn banded() -> Params {
-    Params::settled(keys(), GENESIS_MS)
+    Params::with_ember(keys(), GENESIS_MS)
 }
 
 /// The mask of `count` minutes beginning at minute `from`.
@@ -289,6 +289,7 @@ impl Chain {
             height: self.s.height + 1,
             time_ms,
             beacon,
+            seed: [0; 32],
             items,
         };
         self.apply(&inputs)

@@ -190,6 +190,7 @@ impl Sim {
             height: self.kernel.height + 1,
             time_ms: self.time_ms,
             beacon: None,
+            seed: [0; 32],
             items,
         };
         self.effects = apply_in_place(&mut self.kernel, &inputs);
@@ -301,6 +302,7 @@ impl Sim {
             height: ctx.height,
             time_ms: self.time_ms,
             beacon: None,
+            seed: [0; 32],
             items,
         };
         self.effects = apply_in_place(&mut self.kernel, &inputs);

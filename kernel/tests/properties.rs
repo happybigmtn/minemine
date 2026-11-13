@@ -4,7 +4,7 @@
 //! second run.
 
 use mine_kernel::invariants::{check_state, issued_mine, total_embers, total_mine};
-use mine_kernel::testkit::{play, quick_params, Reached};
+use mine_kernel::testkit::{play, quick_params, quick_params_ember, Reached};
 use mine_kernel::{apply, Effect, Params, State};
 use proptest::collection::vec;
 use proptest::prelude::*;
@@ -26,6 +26,14 @@ proptest! {
     #[test]
     fn every_invariant_holds_after_every_block(data in scripts(90_000)) {
         let played = play(quick_params(), &data, 20_000, |_, _, _, _| {});
+        prop_assert!(played.is_ok(), "{:?}", played.err());
+    }
+
+    /// The same on the chain of versions 0.3 to 0.8, with the Ember and no forward: the rules a
+    /// later lane deletes stay under their checks until it does.
+    #[test]
+    fn every_invariant_holds_with_the_ember(data in scripts(60_000)) {
+        let played = play(quick_params_ember(), &data, 20_000, |_, _, _, _| {});
         prop_assert!(played.is_ok(), "{:?}", played.err());
     }
 
@@ -89,9 +97,9 @@ proptest! {
 fn the_generator_reaches_every_rule() {
     let mut all = Reached::default();
     let mut seed = 0x9e3779b97f4a7c15u64;
-    // 400 scripts: with session keys among the generator's transactions each script plays a
-    // little less of everything else, and 300 left the bot pool's payout under its hundred.
-    for _ in 0..400 {
+    // 800 scripts, half on each chain: with session keys and the forward among the generator's
+    // transactions each script plays a little less of everything else.
+    for script in 0..800 {
         let data: Vec<u8> = (0..90_000)
             .map(|_| {
                 seed ^= seed << 13;
@@ -100,8 +108,14 @@ fn the_generator_reaches_every_rule() {
                 (seed >> 24) as u8
             })
             .collect();
-        let (state, reached) = play(quick_params(), &data, 20_000, |_, _, _, _| {})
-            .unwrap_or_else(|f| panic!("{f:?}"));
+        // Half on the forward's chain and half on the Ember's.
+        let params = if script % 2 == 0 {
+            quick_params()
+        } else {
+            quick_params_ember()
+        };
+        let (state, reached) =
+            play(params, &data, 20_000, |_, _, _, _| {}).unwrap_or_else(|f| panic!("{f:?}"));
         check_state(&state).unwrap();
         all.blocks += reached.blocks;
         all.refused += reached.refused;
@@ -121,6 +135,12 @@ fn the_generator_reaches_every_rule() {
         all.session_refused += reached.session_refused;
         all.owner_txs += reached.owner_txs;
         all.many_owners += reached.many_owners;
+        all.fwd_trades += reached.fwd_trades;
+        all.fwd_closes += reached.fwd_closes;
+        all.fwd_bank_trades += reached.fwd_bank_trades;
+        all.fwd_steps += reached.fwd_steps;
+        all.fwd_settled += reached.fwd_settled;
+        all.fwd_paid += reached.fwd_paid;
     }
     println!("{all:?}");
     assert!(
@@ -149,11 +169,47 @@ fn the_generator_reaches_every_rule() {
         "{all:?}"
     );
     assert!(all.owner_txs > 1_000 && all.many_owners > 1_000, "{all:?}");
+    assert!(
+        all.fwd_trades > 1_000
+            && all.fwd_closes > 50
+            && all.fwd_bank_trades > 1_000
+            && all.fwd_steps > 0
+            && all.fwd_settled > 100
+            && all.fwd_paid > 100,
+        "{all:?}"
+    );
 }
 
 #[test]
 fn genesis_is_the_first_block_of_the_design() {
+    // GDD 9.1 and decision 115: of the first block's 100 million, 60 million kept for the
+    // crossing, 30 million the forward's maker, 5 million its bank, 5 million rewards in MINE.
+    // No Ember exists (decision 97).
+    let m = 1_000_000 * mine_kernel::MINE;
     let s = State::genesis(settled()).unwrap();
+    check_state(&s).unwrap();
+    assert_eq!(total_mine(&s), 100 * m);
+    assert_eq!(total_embers(&s), 0);
+    assert_eq!(
+        (s.pool.mine, s.pool.embers, s.bank.embers, s.incentives),
+        (0, 0, 0, 0)
+    );
+    assert_eq!(
+        s.rule_balance(mine_kernel::RuleAccount::MarketReserve),
+        60 * m
+    );
+    // The maker's 30 million: 1 million in the pot as the first pool's sets, the rest held.
+    let f = &s.forward;
+    assert_eq!(
+        (f.maker + f.pot, f.pot, f.bank.mine, s.rewards),
+        (30 * m, m, 5 * m, 5 * m)
+    );
+    assert!(s.accounts.values().all(|a| a.mine == 0 && a.embers == 0));
+}
+
+#[test]
+fn genesis_with_the_ember_is_the_first_block_of_versions_before_0_9() {
+    let s = State::genesis(Params::with_ember(mine_kernel::testkit::keys(), 1_000_000)).unwrap();
     check_state(&s).unwrap();
     assert_eq!(total_mine(&s), 100_000_000 * mine_kernel::MINE);
     assert_eq!(s.pool.mine, 100_000_000 * mine_kernel::MINE);
@@ -166,5 +222,6 @@ fn genesis_is_the_first_block_of_the_design() {
             80_000 * mine_kernel::EMBER
         )
     );
+    assert_eq!(s.forward.contract, 0);
     assert!(s.accounts.values().all(|a| a.mine == 0 && a.embers == 0));
 }

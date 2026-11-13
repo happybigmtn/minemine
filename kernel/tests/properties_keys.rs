@@ -58,6 +58,7 @@ fn run(params: Params, data: &[u8], most_blocks: usize) -> Seen {
                 height: state.height + 1,
                 time_ms: made.time_ms.max(state.time_ms),
                 beacon: beacon.take(),
+                seed: [0; 32],
                 items: item.into_iter().collect(),
             };
             let (next, effects) = apply(&state, &inputs);
@@ -150,7 +151,9 @@ proptest! {
 fn the_scripts_drive_session_keys_to_their_limits() {
     let mut seed = 0x51ed_270b_9f3a_11c7u64;
     let (mut carried, mut closest) = (0, 0u128);
-    for _ in 0..200 {
+    // 300 scripts: on the forward's chain the generator's swaps of Embers are refused, so each
+    // script carries out a little less than it did.
+    for _ in 0..300 {
         let data: Vec<u8> = (0..60_000)
             .map(|_| {
                 seed ^= seed << 13;

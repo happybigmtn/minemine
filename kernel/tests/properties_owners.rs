@@ -71,6 +71,7 @@ fn run(params: Params, data: &[u8], most_blocks: usize) -> Seen {
                 height: state.height + 1,
                 time_ms: made.time_ms.max(state.time_ms),
                 beacon: beacon.take(),
+                seed: [0; 32],
                 items: item.into_iter().collect(),
             };
             let (next, effects) = apply(&state, &inputs);
@@ -304,6 +305,7 @@ fn strongest_ends_alone(params: Params, data: &[u8], noise: &[u8]) -> Option<(Ac
                 height,
                 time_ms: state.time_ms,
                 beacon: None,
+                seed: [0; 32],
                 items,
             };
             let (next, effects) = apply(&state, &inputs);
@@ -406,6 +408,7 @@ fn one_passkey_takes_over(params: Params, data: &[u8], noise: &[u8]) -> Option<S
                         height,
                         time_ms: state.time_ms + 1_000,
                         beacon: None,
+                        seed: [0; 32],
                         items,
                     };
                     let (next, effects) = apply(&state, &inputs);
@@ -453,6 +456,7 @@ fn a_passkey_and_its_keys_drain(noise: &[u8]) -> (u128, Option<String>) {
             height: state.height + 1,
             time_ms: time,
             beacon: None,
+            seed: [0; 32],
             items,
         };
         let (after, effects) = apply(state, &inputs);

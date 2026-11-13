@@ -2,7 +2,7 @@
 //! checks; nothing in the kernel reads them back.
 
 use crate::num::Amount;
-use crate::types::{AccountId, Asset, TableId};
+use crate::types::{AccountId, Asset, Side, TableId};
 
 /// Why the kernel refused something. A refusal changes nothing but, for a transaction whose nonce
 /// was right, the signer's nonce and allowance.
@@ -58,6 +58,14 @@ pub enum Refusal {
     BadSeats,
     /// The game is suspended after a fault.
     GameSuspended,
+    /// No contract of the forward is open for trading.
+    FwdShut,
+    /// The trade mints no whole set, or is under the least a trade may be.
+    FwdTooSmall,
+    /// The trade would give less than the least the account said it would accept.
+    FwdUnmet,
+    /// The account has no such shares.
+    FwdNoPosition,
     /// The division does not add up to the pool less the rake.
     SplitDoesNotAddUp,
     /// Staking has not opened.
@@ -338,6 +346,80 @@ pub enum Effect {
     },
     /// An announced change of a parameter came into force.
     Changed(crate::input::Change),
+    /// A trade with the forward's pool (GDD 9.5).
+    FwdTraded {
+        /// Who traded; `None` is the bank.
+        account: Option<AccountId>,
+        /// The side of the shares.
+        side: Side,
+        /// Whether the shares were opened with MINE, or closed for MINE.
+        opened: bool,
+        /// The MINE that went into sets, or came out of them, before the fee.
+        mine: Amount,
+        /// The shares opened or closed.
+        shares: Amount,
+        /// The fee, to stakers.
+        fee: Amount,
+    },
+    /// One of the forward's days closed.
+    FwdDay {
+        /// The day.
+        day: u64,
+        /// Its price.
+        price: Amount,
+    },
+    /// The forward's floor stepped up.
+    FwdStepped {
+        /// The new floor.
+        floor: Amount,
+        /// What Buy shares were paid or are owed for it, in all.
+        paid: Amount,
+        /// The MINE the maker put into its new pool.
+        depth: Amount,
+    },
+    /// The maker put more MINE into its pool, by the depth schedule.
+    FwdDeepened {
+        /// How much.
+        mine: Amount,
+    },
+    /// A contract of the forward settled.
+    FwdSettled {
+        /// The contract.
+        contract: u32,
+        /// The settlement price.
+        price: Amount,
+        /// What returned to the maker.
+        maker: Amount,
+        /// What the bank's shares were paid.
+        bank: Amount,
+        /// What was set aside for accounts' shares.
+        reserved: Amount,
+    },
+    /// A contract of the forward was listed.
+    FwdListed {
+        /// The contract.
+        contract: u32,
+        /// Its floor: half its opening price.
+        floor: Amount,
+        /// The MINE the maker put into its pool.
+        depth: Amount,
+    },
+    /// An account was paid what the forward owed it.
+    FwdPaid {
+        /// The account.
+        account: AccountId,
+        /// How much.
+        mine: Amount,
+    },
+    /// Rewards in MINE were paid for a day (GDD 9.5; decision 116).
+    RewardsPaid {
+        /// The day's budget.
+        budget: Amount,
+        /// Paid to kept newcomers.
+        newcomers: Amount,
+        /// Paid to their inviters.
+        invites: Amount,
+    },
     /// The last batch ran and the Ember ceased to exist.
     LastBatch {
         /// Embers held by accounts and sold.

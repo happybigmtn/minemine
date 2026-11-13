@@ -22,6 +22,7 @@ fn covered_by(why: Refusal) -> (&'static str, &'static str) {
     const CREDITS: &str = "rules_credits.rs";
     const KEYS: &str = "rules_keys.rs";
     const OWNERS: &str = "rules_owners.rs";
+    const FORWARD: &str = "rules_forward.rs";
     match why {
         Refusal::WrongHeight => (ACCOUNTS, "a_block_with_the_wrong_height_is_refused_whole"),
         Refusal::TimeWentBack => (ACCOUNTS, "a_block_whose_time_went_back_is_refused_whole"),
@@ -100,6 +101,22 @@ fn covered_by(why: Refusal) -> (&'static str, &'static str) {
         Refusal::BadSeats => (
             TABLES,
             "seats_too_few_too_many_repeated_or_without_a_held_buy_in_are_refused",
+        ),
+        Refusal::FwdShut => (
+            FORWARD,
+            "at_the_big_bang_the_contract_settles_and_what_the_maker_and_the_bank_hold_joins_the_liquidity",
+        ),
+        Refusal::FwdTooSmall => (
+            FORWARD,
+            "a_trade_under_the_least_a_trade_may_be_is_refused",
+        ),
+        Refusal::FwdUnmet => (
+            FORWARD,
+            "a_trade_that_gives_less_than_its_least_moves_nothing",
+        ),
+        Refusal::FwdNoPosition => (
+            FORWARD,
+            "a_close_needs_the_shares_and_takes_out_the_least_a_trade_may_unless_it_is_the_whole_position",
         ),
         Refusal::GameSuspended => (
             TABLES,
@@ -208,7 +225,7 @@ fn covered_by(why: Refusal) -> (&'static str, &'static str) {
 
 /// Every refusal. `covered_by` keeps this honest: a variant missing here is still a compile error
 /// there, and the count below is checked against the kernel's own source.
-const ALL: [Refusal; 60] = [
+const ALL: [Refusal; 64] = [
     Refusal::WrongHeight,
     Refusal::TimeWentBack,
     Refusal::NoAccount,
@@ -234,6 +251,10 @@ const ALL: [Refusal; 60] = [
     Refusal::NoSuchTable,
     Refusal::BadSeats,
     Refusal::GameSuspended,
+    Refusal::FwdShut,
+    Refusal::FwdTooSmall,
+    Refusal::FwdUnmet,
+    Refusal::FwdNoPosition,
     Refusal::SplitDoesNotAddUp,
     Refusal::StakingShut,
     Refusal::BadTerm,

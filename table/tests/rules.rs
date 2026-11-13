@@ -126,6 +126,7 @@ fn a_table_kept_waiting_by_house_seats_sits_only_beside_a_grants_bound_mine() {
         height: sim.kernel.height + 1,
         time_ms: sim.time_ms + 200,
         beacon: None,
+        seed: [0; 32],
         items: vec![item],
     };
     let (_, effects) = mine_kernel::apply(&sim.kernel, &inputs(open(most + 1)));

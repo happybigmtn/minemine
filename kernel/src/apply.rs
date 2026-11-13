@@ -7,7 +7,7 @@ use crate::keys::{self, Counted};
 use crate::num::{add, Amount};
 use crate::state::{Instructions, Notice, State};
 use crate::types::{AccountId, Asset, Lobby, Owner, PlaceHolder, RuleAccount, TableId};
-use crate::{day, instruct, market, mining, owners, staking, tables};
+use crate::{day, forward, instruct, market, mining, owners, staking, tables};
 
 /// Applies one block to a state and returns the new state with what the block did.
 ///
@@ -64,6 +64,13 @@ pub enum Key {
     PlayedToday(AccountId),
     /// What an account played on closed days not yet paid, in `State::revenue.played_closed`.
     PlayedClosed(AccountId),
+    /// The forward on MINE's launch price and the rewards not yet paid: `State::forward` and
+    /// `State::rewards`.
+    Forward,
+    /// An account's shares of the forward, in `State::positions`.
+    Position(AccountId),
+    /// A settled contract of the forward that still has positions to pay, in `State::settled`.
+    Settled(u32),
     /// Everything else: the clock, the supply, the rule-bound accounts, the parameters, the
     /// latches, the pool, the bank, the day's sums, the ladder, the notices and the sets. The
     /// height is among them, so every block that is not refused whole changes this leaf.
@@ -88,6 +95,9 @@ pub fn apply_tracked(s: &mut State, inputs: &BlockInputs) -> (Vec<Effect>, Vec<K
     s.waiting.record();
     s.revenue.played_today.record();
     s.revenue.played_closed.record();
+    s.positions.record();
+    s.settled.record();
+    let forward_was = (s.forward.clone(), s.rewards);
     let effects = apply_in_place(s, inputs);
     let mut changed: Vec<Key> = Vec::new();
     changed.extend(s.accounts.changed().into_iter().map(Key::Account));
@@ -122,6 +132,11 @@ pub fn apply_tracked(s: &mut State, inputs: &BlockInputs) -> (Vec<Effect>, Vec<K
             .into_iter()
             .map(Key::PlayedClosed),
     );
+    if forward_was != (s.forward.clone(), s.rewards) {
+        changed.push(Key::Forward);
+    }
+    changed.extend(s.positions.changed().into_iter().map(Key::Position));
+    changed.extend(s.settled.changed().into_iter().map(Key::Settled));
     // A block refused whole changes nothing. Any other block moves the height.
     if !matches!(effects.as_slice(), [Effect::BlockRefused(_)]) {
         changed.push(Key::Globals);
@@ -173,9 +188,12 @@ pub(crate) fn step(s: &mut State, inputs: &BlockInputs) -> Vec<Effect> {
     changes_due(s, &mut fx);
     // 2. Tables that may not stay open: all of them across a gap, and any past its limit.
     tables::sweep(s, elapsed > s.params.gap_ms, &mut fx);
+    // The forward's days that closed, and in a staged launch the bank's trade.
+    forward::clock(s, &inputs.seed, &mut fx);
     // 3. The end of incubation, at the announced epoch or the backstop.
     if !s.ending.done && s.epoch >= s.ending_epoch() {
         market::last_batch(s, &mut fx);
+        forward::end(s, &mut fx);
     }
     // 4. The hour's beacon: the bank's trade, and the hour of the day's payment.
     if let Some(beacon) = &inputs.beacon {
@@ -187,9 +205,11 @@ pub(crate) fn step(s: &mut State, inputs: &BlockInputs) -> Vec<Effect> {
     let mut lanes = Lanes::default();
     for (i, item) in inputs.items.iter().enumerate() {
         let done = match item {
-            Item::Tx(tx) => transact(s, tx, Signed::Account, tx.signer, &mut lanes),
-            Item::Session { key, tx } => transact_for(s, *key, tx, &mut lanes),
-            Item::Owner { by, home, tx } => transact(s, tx, Signed::Owner(*by), *home, &mut lanes),
+            Item::Tx(tx) => transact(s, tx, Signed::Account, tx.signer, &mut lanes, &mut fx),
+            Item::Session { key, tx } => transact_for(s, *key, tx, &mut lanes, &mut fx),
+            Item::Owner { by, home, tx } => {
+                transact(s, tx, Signed::Owner(*by), *home, &mut lanes, &mut fx)
+            }
             Item::Table(input) => table(s, input, &mut fx),
             Item::Mining(close) => {
                 if lanes.mining >= s.params.mining_lane {
@@ -330,6 +350,7 @@ fn transact(
     signed: Signed,
     home: AccountId,
     lanes: &mut Lanes,
+    fx: &mut Vec<Effect>,
 ) -> Result<(), Refusal> {
     let who = tx.signer;
     let account = s.accounts.get(&who).ok_or(Refusal::NoAccount)?;
@@ -388,7 +409,7 @@ fn transact(
     if matches!(by, Owner::Passkey(_)) && !owners::may_prompt(s, &who, &tx.body) {
         return Err(Refusal::NeedsKey);
     }
-    carry_out(s, tx, signed)
+    carry_out(s, tx, signed, fx)
 }
 
 /// One transaction signed by a session key of the account it acts for (`keys.rs`).
@@ -399,7 +420,13 @@ fn transact(
 /// race what an owner sends; the allowance is one count for the account's owners and all its
 /// keys, and the strongest owner's spare allowance pays for a revocation once it is spent
 /// (`owners::spare`).
-fn transact_for(s: &mut State, key: AccountId, tx: &Tx, lanes: &mut Lanes) -> Result<(), Refusal> {
+fn transact_for(
+    s: &mut State,
+    key: AccountId,
+    tx: &Tx,
+    lanes: &mut Lanes,
+    fx: &mut Vec<Effect>,
+) -> Result<(), Refusal> {
     let who = tx.signer;
     if !s.accounts.contains_key(&who) {
         return Err(Refusal::NoAccount);
@@ -515,7 +542,7 @@ fn transact_for(s: &mut State, key: AccountId, tx: &Tx, lanes: &mut Lanes) -> Re
             }
         }
     }
-    carry_out(s, tx, Signed::Session(key))?;
+    carry_out(s, tx, Signed::Session(key), fx)?;
     // Counted only once the transaction's own rule has carried it out: a refusal moved nothing.
     let prompted = live.prompted;
     let live = session_key(s, who, key)?;
@@ -557,7 +584,7 @@ fn session_key(
 }
 
 /// A transaction's own rule, for the account it acts for.
-fn carry_out(s: &mut State, tx: &Tx, signed: Signed) -> Result<(), Refusal> {
+fn carry_out(s: &mut State, tx: &Tx, signed: Signed, fx: &mut Vec<Effect>) -> Result<(), Refusal> {
     let who = tx.signer;
     match &tx.body {
         TxBody::Transfer {
@@ -593,6 +620,13 @@ fn carry_out(s: &mut State, tx: &Tx, signed: Signed) -> Result<(), Refusal> {
             then_stake,
         } => market::set_waiting(s, who, *sell, *amount, *min_out, *then_stake),
         TxBody::CancelWaiting => market::cancel_waiting(s, who),
+        TxBody::FwdOpen { side, mine, least } => forward::trade(s, who, *side, *mine, *least, fx),
+        TxBody::FwdClose {
+            side,
+            shares,
+            least,
+        } => forward::close_shares(s, who, *side, *shares, *least, fx),
+        TxBody::FwdClaim => forward::claim(s, who, fx),
         TxBody::Instruct(i) => instruct::set(s, who, *i),
         TxBody::Authorise { by, grant } => keys::authorise(s, who, signed, *by, grant),
         TxBody::RevokeKey { by, key } => keys::revoke(s, who, signed, *by, *key),
@@ -640,7 +674,7 @@ fn transfer(
             s.credit(to, amount);
         }
         Asset::Ember => {
-            if s.ending.done {
+            if s.ember_ended() {
                 return Err(Refusal::EmberEnded);
             }
             if s.is_barred(&from) || s.is_barred(&to) {

@@ -305,6 +305,115 @@ pub struct Bank {
     pub traded_epoch: u64,
 }
 
+/// An account's shares of the forward (GDD 9.5; `forward.rs`). After any trade it holds shares
+/// of one side only: a Buy share and a Sell share together are a set, and are paid back at once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Position {
+    /// The contract the shares are of.
+    pub contract: u32,
+    /// Buy shares, in units of notional.
+    pub buy: Amount,
+    /// Sell shares.
+    pub sell: Amount,
+    /// The MINE of a set when this position was last paid. Where the contract's set is smaller,
+    /// the floor has stepped since and each Buy share is owed the difference.
+    pub set: Amount,
+}
+
+/// A contract that has settled and still has positions to pay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Settled {
+    /// The settlement price `S`: the plain mean of the contract's last daily prices.
+    pub price: Amount,
+    /// The floor it settled with.
+    pub floor: Amount,
+    /// The MINE of a set at settlement.
+    pub set: Amount,
+    /// Buy shares of accounts not yet paid.
+    pub buy: Amount,
+    /// Sell shares of accounts not yet paid.
+    pub sell: Amount,
+    /// What those Buy shares are still owed for steps of the floor.
+    pub owed: Amount,
+    /// The MINE held for them: at least what they will be paid. What is left when the last is
+    /// paid goes to the maker.
+    pub pot: Amount,
+}
+
+/// The forward's bank (GDD 9.5, "The bank"): a kernel account with no key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct FwdBank {
+    /// Its MINE.
+    pub mine: Amount,
+    /// Buy shares it holds. It never holds both sides after a trade.
+    pub buy: Amount,
+    /// Sell shares it holds.
+    pub sell: Amount,
+    /// Its mood: busy, or calm.
+    pub busy: bool,
+    /// In a staged launch, the period of its last trade, plus one; zero if none.
+    pub traded: u64,
+}
+
+/// The forward on MINE's launch price: the open contract, its pot, the maker's pool and the
+/// day's sums (GDD 9.5; `forward.rs`).
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct Forward {
+    /// The number of the contract listed last, from one. Zero: the chain has no forward.
+    pub contract: u32,
+    /// Whether that contract is open: listed and not yet settled.
+    pub open: bool,
+    /// The forward's day it was listed on.
+    pub opened_day: u64,
+    /// The forward's day of the last block.
+    pub day: u64,
+    /// The floor, in 10^-12 USDC for one MINE.
+    pub floor: Amount,
+    /// The MINE of one unit of notional's set: `SCALE / floor`.
+    pub set: Amount,
+    /// Sets outstanding: every set has exactly one Buy share and one Sell share.
+    pub sets: Amount,
+    /// The MINE held for the open contract: `sets * set + owed`.
+    pub pot: Amount,
+    /// What accounts' Buy shares are owed for steps of the floor and have not yet been paid.
+    pub owed: Amount,
+    /// Buy shares held by accounts.
+    pub held_buy: Amount,
+    /// Sell shares held by accounts.
+    pub held_sell: Amount,
+    /// The maker's pool: its Buy shares.
+    pub pool_buy: Amount,
+    /// The maker's pool: its Sell shares.
+    pub pool_sell: Amount,
+    /// Buy shares the maker holds outside the pool.
+    pub kept_buy: Amount,
+    /// Sell shares the maker holds outside the pool.
+    pub kept_sell: Amount,
+    /// The MINE the maker has put into sets for the pool as it stands: what the depth schedule
+    /// counts.
+    pub pool_in: Amount,
+    /// Whether the depth has been doubled for the contract's last days.
+    pub doubled: bool,
+    /// How many times the floor has stepped in this contract.
+    pub steps: u32,
+    /// The maker's MINE outside the pot.
+    pub maker: Amount,
+    /// The bank.
+    pub bank: FwdBank,
+    /// Today's notional traded with the pool, in units.
+    pub day_units: Amount,
+    /// Today's MINE notional: what the notional traded cost in MINE at each trade's price.
+    pub day_mine: Amount,
+    /// The contract's last daily prices, oldest first; at most `ForwardParams::window_days`.
+    pub prices: Vec<Amount>,
+    /// The settlement price of the contract before this one; zero if none.
+    pub last_price: Amount,
+    /// That contract's floor at settlement.
+    pub last_floor: Amount,
+    /// The MINE of its set at settlement.
+    pub last_set: Amount,
+}
+
 /// What exists and what was destroyed. The supply invariant is stated on these.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Supply {
@@ -529,6 +638,14 @@ pub struct State {
     /// Accounts young enough to be newcomers, by the day each was made: an index of `accounts`,
     /// pruned as accounts pass `Params::invite_to_day` (GDD 9.5, "A kept newcomer").
     pub born: Set<(u64, AccountId)>,
+    /// The forward on MINE's launch price.
+    pub forward: Forward,
+    /// Accounts' shares of the forward, by account.
+    pub positions: Map<AccountId, Position>,
+    /// Contracts that have settled and still have positions to pay, by contract.
+    pub settled: Map<u32, Settled>,
+    /// MINE not yet paid out as rewards (GDD 9.5, "Rewards in MINE"; decision 116).
+    pub rewards: Amount,
 }
 
 impl State {
@@ -560,7 +677,7 @@ impl State {
             embers: params.pool_embers + params.bank_embers + params.incentive_embers,
             embers_destroyed: 0,
         };
-        Ok(State {
+        let mut state = State {
             height: 0,
             time_ms: params.genesis_ms,
             epoch: 0,
@@ -579,9 +696,15 @@ impl State {
             sessions: Map::new(),
             keys: Map::new(),
             stakes: Map::new(),
+            // With the forward the first block's MINE is the maker's, the bank's, the rewards'
+            // and the market's reserve (`forward::genesis`), and no Ember exists.
             pool: Pool {
                 embers: params.pool_embers,
-                mine: params.pool_mine,
+                mine: if params.forward.on() {
+                    0
+                } else {
+                    params.pool_mine
+                },
             },
             bank: Bank {
                 embers: params.bank_embers,
@@ -601,8 +724,14 @@ impl State {
             ladder: Ladder::default(),
             notices: Vec::new(),
             born: Set::new(),
+            forward: Forward::default(),
+            positions: Map::new(),
+            settled: Map::new(),
+            rewards: 0,
             params,
-        })
+        };
+        crate::forward::genesis(&mut state);
+        Ok(state)
     }
 
     /// The balance of a rule-bound account.

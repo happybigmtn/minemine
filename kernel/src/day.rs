@@ -235,7 +235,10 @@ pub(crate) fn pay(s: &mut State, effects: &mut Vec<Effect>) {
     // is paid in proportion to rake, to minutes mined or to volume traded.
     let (mut embers_budget, mut embers_newcomers, mut embers_invites, mut embers_stakers) =
         (0, 0, 0, 0);
-    if !s.ending.done {
+    if s.params.forward.on() && !s.ending.done {
+        pay_rewards(s, effects);
+    }
+    if !s.ember_ended() {
         embers_budget = s.incentives / s.params.incentive_days as Amount;
         // The pool's average price over the days paid: MINE-milliseconds over Ember-milliseconds.
         let (pe, pm) = if price_mine > 0 && price_embers > 0 {
@@ -259,48 +262,7 @@ pub(crate) fn pay(s: &mut State, effects: &mut Vec<Effect>) {
                     .min(ASK_CAP)
             }
         };
-        // Each kept newcomer's ask, in MINE, with whoever invited it. The guards are proposed
-        // (`Params::newcomer_rake_cap_bps` and the three after it).
-        let mut wants: Vec<(Option<AccountId>, AccountId, Amount)> = Vec::new();
-        for id in kept_newcomers(s) {
-            let Some(account) = s.accounts.get(&id) else {
-                continue;
-            };
-            let mut want = cap_mine;
-            if s.params.newcomer_rake_cap_bps > 0 {
-                // Over its life, no more than a part of the rake it has itself paid.
-                want = want.min(
-                    part(account.rake_paid, s.params.newcomer_rake_cap_bps)
-                        .saturating_sub(account.newcomer_drawn),
-                );
-            }
-            wants.push((account.inviter, id, want));
-        }
-        // The newcomers one account invited ask for no more than a cap between them, each scaled
-        // down alike.
-        if s.params.inviter_cap_buy_ins > 0 {
-            let cap = s
-                .buy_in(0)
-                .unwrap_or(0)
-                .saturating_mul(s.params.inviter_cap_buy_ins as Amount);
-            wants.sort_by_key(|(inviter, id, _)| (*inviter, *id));
-            let mut from = 0;
-            while from < wants.len() {
-                let inviter = wants[from].0;
-                let mut to = from;
-                let mut sum: Amount = 0;
-                while to < wants.len() && wants[to].0 == inviter {
-                    sum = add(sum, wants[to].2);
-                    to += 1;
-                }
-                if inviter.is_some() && sum > cap {
-                    for want in &mut wants[from..to] {
-                        want.2 = mul_div(want.2, cap, sum);
-                    }
-                }
-                from = to;
-            }
-        }
+        let wants = newcomer_wants(s, cap_mine);
         let mut asks: Vec<(AccountId, Amount, bool)> = Vec::new();
         let mut asked: Amount = 0;
         for (inviter, id, want) in wants {
@@ -382,6 +344,118 @@ pub(crate) fn pay(s: &mut State, effects: &mut Vec<Effect>) {
         embers_newcomers,
         embers_invites,
         embers_stakers,
+    });
+}
+
+/// What each kept newcomer asks for today, in MINE, with whoever invited it: the cap in lowest
+/// buy-ins, held over its life to a part of the rake it has itself paid, and the newcomers one
+/// account invited held to a cap between them (the guards of `Params::newcomer_rake_cap_bps`
+/// and the three after it).
+fn newcomer_wants(s: &State, cap_mine: Amount) -> Vec<(Option<AccountId>, AccountId, Amount)> {
+    // Each kept newcomer's ask, in MINE, with whoever invited it. The guards are proposed
+    // (`Params::newcomer_rake_cap_bps` and the three after it).
+    let mut wants: Vec<(Option<AccountId>, AccountId, Amount)> = Vec::new();
+    for id in kept_newcomers(s) {
+        let Some(account) = s.accounts.get(&id) else {
+            continue;
+        };
+        let mut want = cap_mine;
+        if s.params.newcomer_rake_cap_bps > 0 {
+            // Over its life, no more than a part of the rake it has itself paid.
+            want = want.min(
+                part(account.rake_paid, s.params.newcomer_rake_cap_bps)
+                    .saturating_sub(account.newcomer_drawn),
+            );
+        }
+        wants.push((account.inviter, id, want));
+    }
+    // The newcomers one account invited ask for no more than a cap between them, each scaled
+    // down alike.
+    if s.params.inviter_cap_buy_ins > 0 {
+        let cap = s
+            .buy_in(0)
+            .unwrap_or(0)
+            .saturating_mul(s.params.inviter_cap_buy_ins as Amount);
+        wants.sort_by_key(|(inviter, id, _)| (*inviter, *id));
+        let mut from = 0;
+        while from < wants.len() {
+            let inviter = wants[from].0;
+            let mut to = from;
+            let mut sum: Amount = 0;
+            while to < wants.len() && wants[to].0 == inviter {
+                sum = add(sum, wants[to].2);
+                to += 1;
+            }
+            if inviter.is_some() && sum > cap {
+                for want in &mut wants[from..to] {
+                    want.2 = mul_div(want.2, cap, sum);
+                }
+            }
+            from = to;
+        }
+    }
+    wants
+}
+
+/// Rewards in MINE (GDD 9.5, "Rewards in MINE"; decision 116): each day one part in
+/// `incentive_days` of what is not yet paid, to kept newcomers and their inviters only. A
+/// newcomer is paid up to the cap in lowest buy-ins a day and, over its life, at most
+/// `newcomer_rake_cap_bps` of the rake it has itself paid; its inviter a quarter as much again,
+/// so the two together never draw more than that rake. All are scaled down alike if they ask
+/// for more than the budget. Nothing is paid by weight of stake, and what is not asked for
+/// stays unpaid.
+fn pay_rewards(s: &mut State, effects: &mut Vec<Effect>) {
+    let budget = s.rewards / s.params.incentive_days as Amount;
+    if budget == 0 {
+        return;
+    }
+    let cap_mine = s
+        .buy_in(0)
+        .unwrap_or(0)
+        .saturating_mul(s.params.newcomer_cap_buy_ins as Amount);
+    let mut asks: Vec<(AccountId, Amount, bool)> = Vec::new();
+    let mut asked: Amount = 0;
+    for (inviter, id, want) in newcomer_wants(s, cap_mine) {
+        asked = add(asked, want);
+        asks.push((id, want, false));
+        let Some(inviter) = inviter else {
+            continue;
+        };
+        let born = s.accounts.get(&id).map_or(0, |a| a.born_day);
+        let active = s
+            .accounts
+            .get(&inviter)
+            .is_some_and(|a| a.active_day != 0 && a.active_day - 1 < born);
+        if !s.is_barred(&inviter) && (active || !s.params.inviter_active_first) {
+            let invite_ask = part(want, s.params.invite_reward_bps);
+            asked = add(asked, invite_ask);
+            asks.push((inviter, invite_ask, true));
+        }
+    }
+    let (mut newcomers, mut invites) = (0, 0);
+    for (id, ask, invite) in asks {
+        let amount = if asked > budget {
+            mul_div(ask, budget, asked)
+        } else {
+            ask
+        };
+        if amount == 0 {
+            continue;
+        }
+        s.credit(id, amount);
+        if invite {
+            invites = add(invites, amount);
+        } else {
+            newcomers = add(newcomers, amount);
+            let account = s.account(id);
+            account.newcomer_drawn = account.newcomer_drawn.saturating_add(amount);
+        }
+    }
+    s.rewards = sub(s.rewards, add(newcomers, invites));
+    effects.push(Effect::RewardsPaid {
+        budget,
+        newcomers,
+        invites,
     });
 }
 

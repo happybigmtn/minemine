@@ -57,6 +57,15 @@ pub enum Asset {
     Ember,
 }
 
+/// A side of the forward on MINE's launch price (GDD 9.5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Side {
+    /// Paid more the higher the contract settles.
+    Buy,
+    /// Paid more the lower it settles.
+    Sell,
+}
+
 /// A table's number. The table layer chooses it; the kernel only requires that numbers rise.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct TableId(pub u64);

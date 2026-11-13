@@ -25,7 +25,7 @@ pub(crate) fn swap(
     amount: Amount,
     min_out: Amount,
 ) -> Result<(), Refusal> {
-    if s.ending.done {
+    if s.ember_ended() {
         return Err(Refusal::EmberEnded);
     }
     if s.is_barred(&who) {
@@ -80,7 +80,7 @@ pub(crate) fn set_waiting(
     min_out: Amount,
     then_stake: bool,
 ) -> Result<(), Refusal> {
-    if s.ending.done {
+    if s.ember_ended() {
         return Err(Refusal::EmberEnded);
     }
     if s.is_barred(&who) {
@@ -167,6 +167,14 @@ pub(crate) fn beacon(s: &mut State, b: &Beacon, effects: &mut Vec<Effect>) -> Re
     if s.revenue.pending && s.revenue.pay_epoch == 0 {
         let hour = u16::from_be_bytes([b.value[17], b.value[18]]) as u64 % s.params.day_epochs;
         s.revenue.pay_epoch = s.day * s.params.day_epochs + hour + 1;
+    }
+    // With the forward the bank trades its shares (GDD 9.5, "The bank"): under the real rule
+    // here, on the hour's beacon; in a staged launch from the block's seed (`forward::clock`).
+    if s.params.forward.on() {
+        if s.params.forward.bank_ms == 0 {
+            crate::forward::bank_trade(s, &b.value, effects);
+        }
+        return Ok(());
     }
     if s.ending.done || s.pool.embers == 0 || s.pool.mine == 0 {
         return Ok(());

@@ -544,6 +544,7 @@ impl Genesis {
                 height: 1,
                 time_ms: self.bootstrap_ms,
                 beacon: None,
+                seed: [0; 32],
                 items,
             };
             // The root is built from every leaf below, so nothing needs the changed keys here.
