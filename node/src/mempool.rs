@@ -259,7 +259,15 @@ impl Mempool {
             Call::Play(mine_table::PlayCall::Act { seq, .. }) => (tx.signer, *seq),
             _ => (tx.signer, 0),
         });
+        // One first check an account: anyone may send it, so copies under other signers would
+        // each take a place in the answers' lane, and execution refuses all but one.
+        let mut firsts = BTreeSet::new();
         for tx in uncounted {
+            if let Call::First { account, .. } = &tx.call {
+                if firsts.contains(account) {
+                    continue;
+                }
+            }
             // A call that is not always in order is picked only if it is in order on the state
             // the block builds on: execution would refuse it, and it would have taken a place
             // in its lane from one that counts.
@@ -267,6 +275,9 @@ impl Mempool {
                 && parent.may_sign(tx).is_ok()
                 && room(tx)
             {
+                if let Call::First { account, .. } = &tx.call {
+                    firsts.insert(*account);
+                }
                 txs.push(tx.clone());
             }
         }

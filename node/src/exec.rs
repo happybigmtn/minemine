@@ -1605,6 +1605,9 @@ impl Chain {
         let mut verdicts: Vec<Result<Option<usize>, String>> = Vec::with_capacity(block.txs.len());
         let mut entered: Vec<(usize, Lobby, AccountId, Commit, Option<GameId>)> = Vec::new();
         let mut plays: BTreeMap<Key, u32> = BTreeMap::new();
+        // The accounts whose first check this block carries: one each, so that a copy of a
+        // valid one under another signer costs no second proof check and no second place.
+        let mut firsts: BTreeSet<Key> = BTreeSet::new();
         let delay = HashDelay {
             steps: rules.delay_steps,
         };
@@ -1808,7 +1811,10 @@ impl Chain {
                         .map(|()| None)
                         .map_err(Into::into),
                     // A new account's first check: its proof is checked here, and the kernel
-                    // lands its waiting share, or refuses (decision 138).
+                    // lands its waiting share, or refuses (decision 138). One an account a block.
+                    Call::First { account, .. } if firsts.contains(account) => {
+                        Err("mining/first-already-in-block".into())
+                    }
                     Call::First {
                         account,
                         minute,
@@ -1825,6 +1831,7 @@ impl Chain {
                         next.newcomer(account),
                     ) {
                         Ok(()) => {
+                            firsts.insert(*account);
                             items.push(Item::FirstCheck(FirstCheck {
                                 account: AccountId(*account),
                             }));

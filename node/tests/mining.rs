@@ -1248,3 +1248,56 @@ fn a_new_account_lands_its_first_minute_once_it_proves_that_minute_whole_and_onl
     let back = sim.chain.restore(&sim.chain.state_bytes()).unwrap();
     assert_eq!(back.root(), sim.chain.root());
 }
+
+/// Review of decision 138: a first check is anyone's to send, so one valid answer copied under
+/// many signers would each be verified (the delay's proof, the costliest check a validator
+/// makes) and take a place in the answers' lane. One a block is carried for an account: a
+/// copy after it is refused before its proof is checked, and a proposer picks one.
+#[test]
+fn a_first_check_copied_by_other_signers_is_carried_once_a_block_and_picked_once() {
+    use mine_node::mempool::Mempool;
+    let mut sim = world(|_| {});
+    block(&mut sim, SECOND, Vec::new());
+    let m = minute_now(&sim);
+    let new = Miner::new(sim.local.newcomer_key(3));
+    let others: Vec<_> = (150..153).map(|i| sim.local.player_key(i)).collect();
+    let claim = new.mine(&sim, m);
+    assert!(block(&mut sim, SECOND, vec![(&new.key, claim)])
+        .receipts
+        .iter()
+        .all(|r| r.ok));
+    run_to_minute(&mut sim, m + 1);
+    while sim.chain.mining.next_minute <= m {
+        block(&mut sim, SECOND, Vec::new());
+    }
+    let pass = new.first(&sim, m);
+    // The mempool takes each copy (each signer's own), and a proposer picks one.
+    let mut pool = Mempool::default();
+    let height = sim.chain.head.height;
+    for tx in sim.sign(others.iter().map(|k| (k, pass.clone())).collect()) {
+        assert!(pool.admit(tx, &sim.chain, height));
+    }
+    let picked = pool.pick(&sim.chain);
+    assert_eq!(
+        picked
+            .iter()
+            .filter(|tx| matches!(tx.call, Call::First { .. }))
+            .count(),
+        1
+    );
+    // A block that carries three anyway: the first lands, the copies are refused by the node.
+    let outcome = block(
+        &mut sim,
+        SECOND,
+        others.iter().map(|k| (k, pass.clone())).collect(),
+    );
+    assert_eq!(
+        whys(&outcome),
+        [
+            "",
+            "mining/first-already-in-block",
+            "mining/first-already-in-block"
+        ]
+    );
+    assert_eq!(first_checked(&outcome).len(), 1);
+}
