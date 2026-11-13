@@ -6,9 +6,9 @@
 use crate::codec::{Reader, Writer};
 use mine_kernel::{
     state::{Hold, LaneUse, Notice, Seat, Session, Share, Table, Waiting},
-    Account, AccountId, Asset, Authoriser, Authority, Change, EmberRule, GameId, Instructions,
-    KeyGrant, KeyRing, Lobby, Owner, OwnerChange, OwnerSet, Payee, Pending, PlaceHolder, Prompted,
-    SessionKey, Stake, State, TableKind, TxBody,
+    Account, AccountId, Asset, Authoriser, Authority, Change, EmberRule, Forward, FwdBank, GameId,
+    Instructions, KeyGrant, KeyRing, Lobby, Owner, OwnerChange, OwnerSet, Payee, Pending,
+    PlaceHolder, Position, Prompted, SessionKey, Settled, Side, Stake, State, TableKind, TxBody,
 };
 
 /// The version of the leaf that holds an account's session keys. A leaf that begins with
@@ -420,7 +420,215 @@ pub fn tx_body(w: &mut Writer, body: &TxBody) {
             w.u8(20);
             grant(w, g);
         }
+        TxBody::FwdOpen {
+            side: s,
+            mine,
+            least,
+        } => {
+            w.u8(21);
+            side(w, *s);
+            w.u128(*mine);
+            w.u128(*least);
+        }
+        TxBody::FwdClose {
+            side: s,
+            shares,
+            least,
+        } => {
+            w.u8(22);
+            side(w, *s);
+            w.u128(*shares);
+            w.u128(*least);
+        }
+        TxBody::FwdClaim => w.u8(23),
     }
+}
+
+fn side(w: &mut Writer, s: Side) {
+    w.u8(match s {
+        Side::Buy => 0,
+        Side::Sell => 1,
+    });
+}
+
+fn read_side(r: &mut Reader<'_>) -> Option<Side> {
+    match r.u8()? {
+        0 => Some(Side::Buy),
+        1 => Some(Side::Sell),
+        _ => None,
+    }
+}
+
+/// The leaf of the forward on MINE's launch price: `State::forward`, field by field, and the
+/// rewards not yet paid. A client reads the contract, the pool, the daily prices and the bank
+/// from it ([`read_forward`]).
+pub fn forward(s: &State) -> Vec<u8> {
+    let Forward {
+        contract,
+        open,
+        opened_day,
+        day,
+        floor,
+        set,
+        sets,
+        pot,
+        owed,
+        held_buy,
+        held_sell,
+        pool_buy,
+        pool_sell,
+        kept_buy,
+        kept_sell,
+        pool_in,
+        doubled,
+        steps,
+        maker,
+        bank,
+        day_units,
+        day_mine,
+        prices,
+        last_price,
+        last_floor,
+        last_set,
+    } = &s.forward;
+    let mut w = Writer::default();
+    w.u32(*contract);
+    w.bool(*open);
+    w.u64(*opened_day);
+    w.u64(*day);
+    for v in [
+        floor, set, sets, pot, owed, held_buy, held_sell, pool_buy, pool_sell, kept_buy, kept_sell,
+        pool_in,
+    ] {
+        w.u128(*v);
+    }
+    w.bool(*doubled);
+    w.u32(*steps);
+    w.u128(*maker);
+    let FwdBank {
+        mine,
+        buy,
+        sell,
+        busy,
+        traded,
+    } = bank;
+    w.u128(*mine);
+    w.u128(*buy);
+    w.u128(*sell);
+    w.bool(*busy);
+    w.u64(*traded);
+    w.u128(*day_units);
+    w.u128(*day_mine);
+    w.count(prices.len());
+    for price in prices {
+        w.u128(*price);
+    }
+    w.u128(*last_price);
+    w.u128(*last_floor);
+    w.u128(*last_set);
+    w.u128(s.rewards);
+    w.0
+}
+
+/// The forward and the rewards not yet paid, from their leaf.
+pub fn read_forward(leaf: &[u8]) -> Option<(Forward, u128)> {
+    let mut r = Reader::new(leaf);
+    let (contract, open, opened_day, day) = (r.u32()?, r.bool()?, r.u64()?, r.u64()?);
+    let mut n = [0u128; 12];
+    for v in n.iter_mut() {
+        *v = r.u128()?;
+    }
+    let [floor, set, sets, pot, owed, held_buy, held_sell, pool_buy, pool_sell, kept_buy, kept_sell, pool_in] =
+        n;
+    let (doubled, steps, maker) = (r.bool()?, r.u32()?, r.u128()?);
+    let bank = FwdBank {
+        mine: r.u128()?,
+        buy: r.u128()?,
+        sell: r.u128()?,
+        busy: r.bool()?,
+        traded: r.u64()?,
+    };
+    let (day_units, day_mine) = (r.u128()?, r.u128()?);
+    let mut prices = Vec::new();
+    for _ in 0..r.count_of(16)? {
+        prices.push(r.u128()?);
+    }
+    let f = Forward {
+        contract,
+        open,
+        opened_day,
+        day,
+        floor,
+        set,
+        sets,
+        pot,
+        owed,
+        held_buy,
+        held_sell,
+        pool_buy,
+        pool_sell,
+        kept_buy,
+        kept_sell,
+        pool_in,
+        doubled,
+        steps,
+        maker,
+        bank,
+        day_units,
+        day_mine,
+        prices,
+        last_price: r.u128()?,
+        last_floor: r.u128()?,
+        last_set: r.u128()?,
+    };
+    let rewards = r.u128()?;
+    r.done().then_some((f, rewards))
+}
+
+/// An account's shares of the forward: its leaf.
+pub fn position(p: &Position) -> Vec<u8> {
+    let mut w = Writer::default();
+    w.u32(p.contract);
+    w.u128(p.buy);
+    w.u128(p.sell);
+    w.u128(p.set);
+    w.0
+}
+
+/// An account's shares of the forward, from their leaf.
+pub fn read_position(leaf: &[u8]) -> Option<Position> {
+    let mut r = Reader::new(leaf);
+    let p = Position {
+        contract: r.u32()?,
+        buy: r.u128()?,
+        sell: r.u128()?,
+        set: r.u128()?,
+    };
+    r.done().then_some(p)
+}
+
+/// A settled contract that still has positions to pay: its leaf.
+pub fn settled(x: &Settled) -> Vec<u8> {
+    let mut w = Writer::default();
+    for v in [x.price, x.floor, x.set, x.buy, x.sell, x.owed, x.pot] {
+        w.u128(v);
+    }
+    w.0
+}
+
+/// A settled contract, from its leaf.
+pub fn read_settled(leaf: &[u8]) -> Option<Settled> {
+    let mut r = Reader::new(leaf);
+    let x = Settled {
+        price: r.u128()?,
+        floor: r.u128()?,
+        set: r.u128()?,
+        buy: r.u128()?,
+        sell: r.u128()?,
+        owed: r.u128()?,
+        pot: r.u128()?,
+    };
+    r.done().then_some(x)
 }
 
 /// A kernel transaction's body from its bytes.
@@ -493,6 +701,17 @@ pub fn read_tx_body(r: &mut Reader<'_>) -> Option<TxBody> {
         20 => TxBody::AuthoriseLater {
             grant: read_grant(r)?,
         },
+        21 => TxBody::FwdOpen {
+            side: read_side(r)?,
+            mine: r.u128()?,
+            least: r.u128()?,
+        },
+        22 => TxBody::FwdClose {
+            side: read_side(r)?,
+            shares: r.u128()?,
+            least: r.u128()?,
+        },
+        23 => TxBody::FwdClaim,
         _ => return None,
     })
 }
@@ -936,6 +1155,12 @@ pub fn globals(s: &State) -> Vec<u8> {
         notices,
         born: _,
         keys: _,
+        // The forward and the rewards are a leaf of their own ([`forward`]), and positions and
+        // settled contracts are leaves by key.
+        forward: _,
+        positions: _,
+        settled: _,
+        rewards: _,
     } = s;
     let mut w = Writer::default();
     w.u64(*height);

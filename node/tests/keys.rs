@@ -52,10 +52,11 @@ fn grant(session: &ed25519::PrivateKey, scope: u8, limit: u128, tips: u128, expi
 }
 
 fn swap(amount: u128) -> Call {
-    Call::Kernel(TxBody::Swap {
-        sell: Asset::Mine,
-        amount,
-        min_out: 0,
+    // A trade: a position in the forward, which is what the trade scope covers now.
+    Call::Kernel(TxBody::FwdOpen {
+        side: mine_kernel::Side::Buy,
+        mine: amount,
+        least: 0,
     })
 }
 
@@ -328,7 +329,7 @@ fn a_key_nobody_authorised_takes_nothing_of_the_accounts_in_a_mempool_or_a_block
     ));
     assert_eq!(sim.chain.may_sign(&forged), Err("kernel/NoSuchKey".into()));
     // The account's own key always may.
-    let own = sim.sign(vec![(&a, swap(1))]).remove(0);
+    let own = sim.sign(vec![(&a, swap(MINE))]).remove(0);
     assert_eq!(sim.chain.may_sign(&own), Ok(()));
     // In a block, a stranger's transactions change nothing of the account: not its nonce, not
     // its allowance, not its key's nonce. The account's own transaction beside them goes through.

@@ -56,9 +56,10 @@ fn agrees(s: &State) {
 fn the_market_read_from_the_globals_leaf_is_the_kernels() {
     let chain = local().chain();
     let mut s = chain.kernel.clone();
-    // The genesis: the pool of GDD 9.5, the bank's endowment, nothing traded.
+    // The genesis: no Ember and no pool of them (decision 97); the leaf still carries the
+    // fields, which a later lane removes with the Ember's state.
     agrees(&s);
-    assert!(s.pool.embers > 0 && s.pool.mine > 0 && s.bank.embers > 0);
+    assert_eq!((s.pool.embers, s.pool.mine, s.bank.embers), (0, 0, 0));
     // Every field read, changed to a value of its own; and the two lists before the market
     // made longer, so the reader's steps are the writer's.
     s.mining.landed.push((7, 0b1011));
@@ -71,11 +72,11 @@ fn the_market_read_from_the_globals_leaf_is_the_kernels() {
     s.supply.embers_destroyed = 13;
     s.pool.embers += 14;
     s.pool.mine += 15;
-    s.bank.embers -= 16;
+    s.bank.embers += 16;
     s.bank.mine = 17;
     s.bank.busy = !s.bank.busy;
     s.bank.traded_epoch = 18;
-    s.incentives -= 19;
+    s.incentives += 19;
     agrees(&s);
     // A leaf cut short is not a market.
     let leaf = kcodec::globals(&s);

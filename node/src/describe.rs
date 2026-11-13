@@ -46,6 +46,39 @@ pub fn frozen(p: &Params) -> Json {
     ])
 }
 
+/// The forward's parameters (GDD 9.5; `mine_kernel::ForwardParams`). A price is in 10^-12 USDC
+/// for one MINE and a unit of notional is 10^-9 USDC.
+pub fn forward(p: &Params) -> Json {
+    let f = &p.forward;
+    let n = |v: u64| Json::from(v.to_string());
+    Json::obj([
+        ("on", Json::Bool(f.on())),
+        ("makerMine", amount(f.maker_mine)),
+        ("bankMine", amount(f.bank_mine)),
+        ("rewardMine", amount(f.reward_mine)),
+        ("openPrice", amount(f.open_price)),
+        ("feeBps", Json::from(p.swap_fee_bps)),
+        ("stepFloors", Json::from(f.step_floors)),
+        ("windowDays", Json::from(f.window_days)),
+        ("depthBps", Json::from(f.depth_bps)),
+        ("depthLeast", amount(f.depth_least)),
+        ("depthMost", amount(f.depth_most)),
+        ("depthDays", Json::from(f.depth_days)),
+        ("makerMostBps", Json::from(f.maker_most_bps)),
+        ("bankCalmBps", Json::from(f.bank_calm_bps)),
+        ("bankBusyBps", Json::from(f.bank_busy_bps)),
+        ("bankOwnCalmBps", Json::from(f.bank_own_calm_bps)),
+        ("bankOwnBusyBps", Json::from(f.bank_own_busy_bps)),
+        ("bankLeanBps", Json::from(f.bank_lean_bps)),
+        ("bankLeanAtBps", Json::from(f.bank_lean_at_bps)),
+        ("minTrade", amount(f.min_trade)),
+        ("dayMs", n(f.day_ms)),
+        ("lifeDays", n(f.life_days)),
+        ("bankBlocks", n(f.bank_blocks)),
+        ("allMine", amount(p.all_mine)),
+    ])
+}
+
 /// Every parameter of the kernel.
 pub fn params(p: &Params) -> Json {
     let s = &p.treasury_shares;
@@ -58,6 +91,7 @@ pub fn params(p: &Params) -> Json {
         ("genesisMs", Json::from(p.genesis_ms.to_string())),
         ("epochMs", Json::from(p.epoch_ms.to_string())),
         ("dayEpochs", Json::from(p.day_epochs.to_string())),
+        ("forward", forward(p)),
         (
             "treasuryShares",
             Json::obj([

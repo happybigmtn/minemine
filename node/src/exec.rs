@@ -354,6 +354,9 @@ fn kernel_key(key: &KernelKey) -> Vec<u8> {
         KernelKey::Waiting(id) => key2(b"kw", &id.0),
         KernelKey::PlayedToday(id) => revenue_key(0, id),
         KernelKey::PlayedClosed(id) => revenue_key(1, id),
+        KernelKey::Forward => forward_key(),
+        KernelKey::Position(id) => key2(b"kp", &id.0),
+        KernelKey::Settled(contract) => key2(b"kz", &contract.to_be_bytes()),
         KernelKey::Globals => b"kg".to_vec(),
     }
 }
@@ -379,8 +382,58 @@ fn kernel_leaf(k: &Kernel, key: &KernelKey) -> Option<Vec<u8>> {
             .played_closed
             .get(id)
             .map(|v| v.to_be_bytes().to_vec()),
+        KernelKey::Forward => k.params.forward.on().then(|| kcodec::forward(k)),
+        KernelKey::Position(id) => k.positions.get(id).map(kcodec::position),
+        KernelKey::Settled(contract) => k.settled.get(contract).map(kcodec::settled),
         KernelKey::Globals => Some(kcodec::globals(k)),
     }
+}
+
+/// The key of the leaf that holds the forward on MINE's launch price.
+pub fn forward_key() -> Vec<u8> {
+    b"kf".to_vec()
+}
+
+/// The key of the leaf that holds an account's shares of the forward.
+pub fn position_key(account: &Key) -> Vec<u8> {
+    key2(b"kp", account)
+}
+
+/// The key of a settled contract's leaf.
+pub fn settled_key(contract: u32) -> Vec<u8> {
+    key2(b"kz", &contract.to_be_bytes())
+}
+
+/// The draw the kernel is handed with a block (`BlockInputs::seed`), from which the forward's
+/// bank draws its trade: a hash, under a name of its own, of the chain's id, the forward's
+/// contract, the bank's period and the seed of the consensus view the block builds on.
+///
+/// **Who knows that seed, and when.** A seed is the threshold signature of a view's
+/// certificate: it is fixed by the view's number and the term's shared key, so nobody chooses
+/// it, and it does not exist until a quorum of validators has signed that view. The seed a
+/// block at height `h` is handed is that of its parent's view (`Chain::seeds_wanted`), or of
+/// the last view skipped since. So it is unknown to everyone, the parent's leader included,
+/// while the parent's transactions are ordered; it becomes known to every validator when the
+/// parent is certified; and the leader of `h` knows it before it proposes, but the kernel
+/// carries the bank's trade out before any transaction of `h`, so knowing it buys no place in
+/// front of it. With no seed (the first block) the draw is all zero and the bank does not
+/// trade.
+pub fn bank_draw(chain_id: &Hash, contract: u32, period: u64, seed: &Hash) -> Hash {
+    if seed.iter().all(|byte| *byte == 0) {
+        return [0; 32];
+    }
+    let mut w = Writer::default();
+    w.fixed(b"draupnir/forward/bank-draw/v1");
+    w.fixed(chain_id);
+    w.u32(contract);
+    w.u64(period);
+    w.fixed(seed);
+    let mut draw = keccak256(&w.0);
+    // A draw is never all zero, which the kernel reads as none.
+    if draw.iter().all(|byte| *byte == 0) {
+        draw[31] = 1;
+    }
+    draw
 }
 
 /// The key of an account's leaf.
@@ -1015,6 +1068,19 @@ impl Chain {
             );
         }
         out.push((b"kg".to_vec(), kcodec::globals(k)));
+        if k.params.forward.on() {
+            out.push((forward_key(), kcodec::forward(k)));
+        }
+        out.extend(
+            k.positions
+                .iter()
+                .map(|(id, p)| (key2(b"kp", &id.0), kcodec::position(p))),
+        );
+        out.extend(
+            k.settled
+                .iter()
+                .map(|(c, x)| (settled_key(*c), kcodec::settled(x))),
+        );
         for key in self.tables.leaf_keys() {
             if let Some(value) = self.tables.leaf(&key) {
                 out.push((key2(b"T", &key), value));
@@ -1077,6 +1143,12 @@ impl Chain {
                 .map(kcodec::table),
             [b'k', b'e', rest @ ..] => k.sessions.get(&account(rest)?).map(kcodec::session),
             [b'k', b'w', rest @ ..] => k.waiting.get(&account(rest)?).map(kcodec::waiting),
+            [b'k', b'f'] => k.params.forward.on().then(|| kcodec::forward(k)),
+            [b'k', b'p', rest @ ..] => k.positions.get(&account(rest)?).map(kcodec::position),
+            [b'k', b'z', rest @ ..] => k
+                .settled
+                .get(&u32::from_be_bytes(rest.try_into().ok()?))
+                .map(kcodec::settled),
             [b'k', b'k', rest @ ..] => k.keys.get(&account(rest)?).map(kcodec::keys),
             [b'k', b'r', kind, rest @ ..] => {
                 let r = &k.revenue;
@@ -1763,10 +1835,18 @@ impl Chain {
         }
 
         // Money: the kernel's apply, and nothing else.
+        // The block's draw, for the forward's bank (`bank_draw`).
+        let seed = bank_draw(
+            &self.config.chain_id,
+            next.kernel.forward.contract,
+            block.height / params.forward.bank_blocks.max(1),
+            &newest,
+        );
         let inputs = BlockInputs {
             height: block.height,
             time_ms: block.timestamp,
             beacon,
+            seed,
             items,
         };
         let (effects, changed) = apply_tracked(&mut next.kernel, &inputs);

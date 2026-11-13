@@ -91,6 +91,17 @@ impl KernelBytes for State {
             w.fixed(&id.0);
             w.bytes(&kcodec::keys(ring));
         }
+        w.bytes(&kcodec::forward(self));
+        w.count(self.positions.len());
+        for (id, p) in &self.positions {
+            w.fixed(&id.0);
+            w.bytes(&kcodec::position(p));
+        }
+        w.count(self.settled.len());
+        for (contract, x) in &self.settled {
+            w.u32(*contract);
+            w.bytes(&kcodec::settled(x));
+        }
         w.0
     }
 
@@ -156,6 +167,15 @@ impl KernelBytes for State {
         for _ in 0..r.count_of(36)? {
             s.keys
                 .insert(AccountId(r.arr()?), kcodec::read_keys(r.bytes()?)?);
+        }
+        (s.forward, s.rewards) = kcodec::read_forward(r.bytes()?)?;
+        for _ in 0..r.count_of(36)? {
+            s.positions
+                .insert(AccountId(r.arr()?), kcodec::read_position(r.bytes()?)?);
+        }
+        for _ in 0..r.count_of(8)? {
+            s.settled
+                .insert(r.u32()?, kcodec::read_settled(r.bytes()?)?);
         }
         r.done().then_some(s)
     }

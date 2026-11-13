@@ -15,8 +15,9 @@ use mine_kernel::{
         Bank, DayBudgets, Ending, Hold, Ladder, LaneUse, Mining, Notice, Opened, Pool, Revenue,
         Seat, Session, Share, Supply, Table, Waiting,
     },
-    Account, AccountId, Asset, Authoriser, Change, EmberRule, GameId, Instructions, KeyRing, Lobby,
-    Payee, PlaceHolder, SessionKey, Stake, State, TableId, TableKind, MINE,
+    Account, AccountId, Asset, Authoriser, Change, EmberRule, Forward, FwdBank, GameId,
+    Instructions, KeyRing, Lobby, Payee, PlaceHolder, Position, SessionKey, Settled, Stake, State,
+    TableId, TableKind, MINE,
 };
 use mine_node::{exec::Chain, kstate::KernelBytes, local::Local};
 
@@ -201,6 +202,28 @@ fn populated() -> Chain {
     });
     s.suspended.insert(GameId(44));
     s.barred.insert(a(19));
+    s.positions.insert(
+        a(21),
+        Position {
+            contract: 1,
+            buy: 3,
+            sell: 0,
+            set: s.forward.set,
+        },
+    );
+    s.settled.insert(
+        7,
+        Settled {
+            price: 9,
+            floor: 4,
+            set: 5,
+            buy: 1,
+            sell: 2,
+            owed: 3,
+            pot: 60,
+        },
+    );
+    s.forward.prices.push(1_000_000_000);
     chain
 }
 
@@ -261,7 +284,65 @@ fn mutations() -> Vec<Mutation> {
         notices => |s| {
             s.notices.pop();
         },
+        forward => |s| s.forward.pot += 1,
+        positions => |s| {
+            s.positions.remove(&a(21));
+        },
+        settled => |s| {
+            s.settled.remove(&7);
+        },
+        rewards => |s| s.rewards += 1,
     } not leaves: waiting_sell_embers, waiting_sell_mine, born, batch));
+    all.extend(fields!(Forward {
+        contract => |s| s.forward.contract += 1,
+        open => |s| s.forward.open = !s.forward.open,
+        opened_day => |s| s.forward.opened_day += 1,
+        day => |s| s.forward.day += 1,
+        floor => |s| s.forward.floor += 1,
+        set => |s| s.forward.set += 1,
+        sets => |s| s.forward.sets += 1,
+        pot => |s| s.forward.pot += 1,
+        owed => |s| s.forward.owed += 1,
+        held_buy => |s| s.forward.held_buy += 1,
+        held_sell => |s| s.forward.held_sell += 1,
+        pool_buy => |s| s.forward.pool_buy += 1,
+        pool_sell => |s| s.forward.pool_sell += 1,
+        kept_buy => |s| s.forward.kept_buy += 1,
+        kept_sell => |s| s.forward.kept_sell += 1,
+        pool_in => |s| s.forward.pool_in += 1,
+        doubled => |s| s.forward.doubled = !s.forward.doubled,
+        steps => |s| s.forward.steps += 1,
+        maker => |s| s.forward.maker += 1,
+        bank => |s| s.forward.bank.mine += 1,
+        day_units => |s| s.forward.day_units += 1,
+        day_mine => |s| s.forward.day_mine += 1,
+        prices => |s| s.forward.prices[0] += 1,
+        last_price => |s| s.forward.last_price += 1,
+        last_floor => |s| s.forward.last_floor += 1,
+        last_set => |s| s.forward.last_set += 1,
+    }));
+    all.extend(fields!(FwdBank {
+        mine => |s| s.forward.bank.mine += 1,
+        buy => |s| s.forward.bank.buy += 1,
+        sell => |s| s.forward.bank.sell += 1,
+        busy => |s| s.forward.bank.busy = !s.forward.bank.busy,
+        traded => |s| s.forward.bank.traded += 1,
+    }));
+    all.extend(fields!(Position {
+        contract => |s| s.positions.get_mut(&a(21)).unwrap().contract += 1,
+        buy => |s| s.positions.get_mut(&a(21)).unwrap().buy += 1,
+        sell => |s| s.positions.get_mut(&a(21)).unwrap().sell += 1,
+        set => |s| s.positions.get_mut(&a(21)).unwrap().set += 1,
+    }));
+    all.extend(fields!(Settled {
+        price => |s| s.settled.get_mut(&7).unwrap().price += 1,
+        floor => |s| s.settled.get_mut(&7).unwrap().floor += 1,
+        set => |s| s.settled.get_mut(&7).unwrap().set += 1,
+        buy => |s| s.settled.get_mut(&7).unwrap().buy += 1,
+        sell => |s| s.settled.get_mut(&7).unwrap().sell += 1,
+        owed => |s| s.settled.get_mut(&7).unwrap().owed += 1,
+        pot => |s| s.settled.get_mut(&7).unwrap().pot += 1,
+    }));
     // The two indexes of waiting swaps are a function of the waiting swaps, and the index of
     // young accounts of the accounts: each is built again from leaves. The batch is empty
     // between blocks, and a state with one is no snapshot.

@@ -86,6 +86,12 @@ pub struct Tuning {
     pub claims_per_minute: Option<u32>,
     /// Answers in a block.
     pub answers_per_block: Option<u32>,
+    /// One of the forward's days, in milliseconds (`ForwardParams::day_ms`).
+    pub fwd_day_ms: Option<u64>,
+    /// A contract's life, in the forward's days.
+    pub fwd_life_days: Option<u64>,
+    /// How often the forward's bank trades, in blocks.
+    pub fwd_bank_blocks: Option<u64>,
 }
 
 impl Tuning {
@@ -108,6 +114,9 @@ impl Tuning {
                 "claims_per_block" => t.claims_per_block = Some(n as u32),
                 "claims_per_minute" => t.claims_per_minute = Some(n as u32),
                 "answers_per_block" => t.answers_per_block = Some(n as u32),
+                "fwd_day_ms" => t.fwd_day_ms = Some(n.max(1)),
+                "fwd_life_days" => t.fwd_life_days = Some(n.max(1)),
+                "fwd_bank_blocks" => t.fwd_bank_blocks = Some(n.max(1)),
                 _ => return Err(format!("{name} is not a figure of mining")),
             }
         }
@@ -219,7 +228,13 @@ impl Local {
         let mut p = Params::settled(keys, self.start_ms - 5 * HOUR);
         p.faucet_opens_at = 100 * MINE;
         p.tables_open_at = 50 * MINE;
+        // The forward is staged on a test network (GDD 9.5, "Staged"): the settled rules on a
+        // compressed clock, so that openings, price finding and settlements are seen in days.
+        p.forward = mine_kernel::ForwardParams::staged();
         if let Some(t) = TUNING.get() {
+            p.forward.day_ms = t.fwd_day_ms.unwrap_or(p.forward.day_ms);
+            p.forward.life_days = t.fwd_life_days.unwrap_or(p.forward.life_days);
+            p.forward.bank_blocks = t.fwd_bank_blocks.unwrap_or(p.forward.bank_blocks);
             // The genesis stays five of the network's hours before its start.
             p.epoch_ms = t.hour_ms.unwrap_or(p.epoch_ms);
             p.genesis_ms = self.start_ms - 5 * p.epoch_ms;
