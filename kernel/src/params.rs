@@ -400,11 +400,14 @@ pub struct ForwardParams {
     /// staged: the contract expires after that many days and the next opens at its settlement
     /// price.
     pub life_days: u64,
-    /// How often the bank trades, in milliseconds: an hour under the real rule, a twenty-fourth
-    /// of a compressed day in a staged launch. It trades in the first block of each period, as
-    /// part of applying the block and before any of its transactions, from the block's own
-    /// draw (`BlockInputs::seed`). No transaction lands its trade and none can leave it out.
-    pub bank_ms: u64,
+    /// How often the bank trades, in blocks: 18,000, an hour at five blocks a second, under
+    /// the real rule; 125 in a staged launch, a twenty-fourth of a compressed day. Periods are
+    /// counted in heights and not in time, because a block's time is its leader's to set and
+    /// its height is nobody's: the bank trades at the head of the block after each multiple of
+    /// this height, as part of applying the block and before any of its transactions, from
+    /// that block's draw (`BlockInputs::seed`). No transaction lands its trade, none can leave
+    /// it out, and no leader can move it to another block.
+    pub bank_blocks: u64,
 }
 
 impl ForwardParams {
@@ -432,20 +435,20 @@ impl ForwardParams {
             min_trade: MINE / 10,
             day_ms: 86_400_000,
             life_days: 0,
-            bank_ms: 3_600_000,
+            bank_blocks: 18_000,
         }
     }
 
     /// The staged launch for the test network (GDD 9.5, "Staged"): the same rules on a
     /// compressed clock. A day is ten minutes, so the 30 days of the fixing take five hours;
-    /// a contract lives 432 days, which is three real days; the bank trades every 25 seconds,
-    /// a twenty-fourth of a day, from the block's seed. When a contract settles the next opens
+    /// a contract lives 432 days, which is three real days; the bank trades every 125 blocks,
+    /// 25 seconds at five blocks a second and a twenty-fourth of a day. When a contract settles the next opens
     /// at its settlement price.
     pub fn staged() -> ForwardParams {
         ForwardParams {
             day_ms: 600_000,
             life_days: 432,
-            bank_ms: 25_000,
+            bank_blocks: 125,
             ..ForwardParams::settled()
         }
     }
@@ -652,7 +655,7 @@ impl Params {
                 || f.window_days == 0
                 || f.depth_days == 0
                 || f.day_ms == 0
-                || f.bank_ms == 0
+                || f.bank_blocks == 0
                 || f.depth_least == 0
                 || f.depth_least > f.depth_most
                 || f.maker_most_bps > 10_000

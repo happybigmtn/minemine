@@ -247,13 +247,13 @@ pub fn quick_params() -> Params {
     p.owner_wait_blocks = 30;
     p.prompt_life_blocks = 100;
     // The forward, staged: a day of an hour, a contract of twelve of them that settles on its
-    // last five, the depth looked at every four, the bank every ten minutes. A script passes
+    // last five, the depth looked at every four, the bank every seven blocks. A script passes
     // through listings, steps of the floor and settlements.
     p.forward.day_ms = p.epoch_ms;
     p.forward.life_days = 12;
     p.forward.window_days = 5;
     p.forward.depth_days = 4;
-    p.forward.bank_ms = 600_000;
+    p.forward.bank_blocks = 7;
     p.forward.depth_least = 2_000 * MINE;
     p.forward.depth_most = 20_000 * MINE;
     p.forward.min_trade = MINE / 1_000;

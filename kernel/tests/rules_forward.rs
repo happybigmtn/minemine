@@ -26,6 +26,8 @@ const POOL: Amount = 500_000_000_000;
 fn real() -> Params {
     let mut p = Params::settled(mine_kernel::testkit::keys(), GENESIS_MS);
     p.pool_top_bps = 0;
+    // The bank every ten blocks, so that a test reaches its block without eighteen thousand.
+    p.forward.bank_blocks = 10;
     p
 }
 
@@ -122,15 +124,17 @@ fn the_staged_launch_keeps_every_rule_and_compresses_only_the_clock() {
     // A day of ten minutes, a contract of three real days, the bank every twenty-fourth of a day.
     assert_eq!(staged.day_ms, 600_000);
     assert_eq!(staged.life_days * staged.day_ms, 3 * DAY);
-    assert_eq!(staged.bank_ms * 24, staged.day_ms);
+    // At five blocks a second: 125 blocks are 25 seconds, and 18,000 an hour.
+    assert_eq!(staged.bank_blocks * 200 * 24, staged.day_ms);
+    assert_eq!(real.bank_blocks * 200, HOUR);
     assert_eq!(u64::from(staged.window_days) * staged.day_ms, 5 * HOUR);
     // And the real rule: a UTC day, one contract, the bank once an hour.
-    assert_eq!((real.day_ms, real.life_days, real.bank_ms), (DAY, 0, HOUR));
+    assert_eq!((real.day_ms, real.life_days), (DAY, 0));
     assert_eq!(
         mine_kernel::ForwardParams {
             day_ms: real.day_ms,
             life_days: real.life_days,
-            bank_ms: real.bank_ms,
+            bank_blocks: real.bank_blocks,
             ..staged
         },
         real
@@ -877,12 +881,18 @@ fn seeded(c: &mut Chain, dt: u64, seed: [u8; 32], items: Vec<mine_kernel::Item>)
     c.apply(&inputs)
 }
 
-/// The first block of the bank's next period, with a draw.
-fn next_period(c: &mut Chain, seed: [u8; 32]) -> Vec<Effect> {
-    let p = &c.s.params;
-    let every = p.forward.bank_ms;
-    let dt = every - (c.s.time_ms - p.genesis_ms) % every;
+/// Empty blocks up to the bank's next block, and then that block with a draw, `dt` after the
+/// one before it.
+fn bank_block(c: &mut Chain, dt: u64, seed: [u8; 32]) -> Vec<Effect> {
+    let every = c.s.params.forward.bank_blocks;
+    while (c.s.height + 1) % every != 1 % every {
+        c.block(vec![]);
+    }
     seeded(c, dt, seed, vec![])
+}
+
+fn next_period(c: &mut Chain, seed: [u8; 32]) -> Vec<Effect> {
+    bank_block(c, 200, seed)
 }
 
 fn bank_trades(fx: &[Effect]) -> usize {
@@ -890,7 +900,7 @@ fn bank_trades(fx: &[Effect]) -> usize {
 }
 
 #[test]
-fn the_bank_trades_in_the_first_block_of_each_hour_within_both_of_its_sizes() {
+fn the_bank_trades_at_the_head_of_the_block_after_each_period_within_both_of_its_sizes() {
     let mut c = chain(real(), false);
     // Mood byte 1 keeps it calm; a direction under 5,000 of 10,000 buys with nothing held.
     let fx = next_period(&mut c, drawn(1, 1_234));
@@ -919,28 +929,26 @@ fn the_bank_trades_in_the_first_block_of_each_hour_within_both_of_its_sizes() {
     assert_eq!(c.s.forward_price(), 1_002_001_999);
     // Its trade is in the day's sums like anyone's.
     assert_eq!(f.day_units, shares);
-    // Later blocks of the same hour do not trade, whatever they draw.
-    assert_eq!(
-        bank_trades(&seeded(&mut c, 200, drawn(1, 1_234), vec![])),
-        0
-    );
-    assert_eq!(
-        bank_trades(&seeded(&mut c, HOUR / 2, drawn(0, 7), vec![])),
-        0
-    );
-    // The next hour's first block does; and a gap of many hours is one trade, not one for each.
-    assert_eq!(bank_trades(&next_period(&mut c, drawn(1, 3))), 1);
-    assert_eq!(
-        bank_trades(&seeded(&mut c, 10 * HOUR, drawn(1, 3), vec![])),
-        1
-    );
+    // No other block of the period trades, whatever it draws and whatever time it carries.
+    let at = c.s.height;
+    assert_eq!(c.s.forward.bank.traded, at);
+    assert_eq!(at % 10, 1);
+    for dt in [200, HOUR, 0, 5 * HOUR, 200, 200, 200, 200, 200] {
+        assert_eq!(bank_trades(&seeded(&mut c, dt, drawn(1, 1_234), vec![])), 0);
+    }
+    // The block ten heights on does.
+    assert_eq!(bank_trades(&seeded(&mut c, 200, drawn(1, 3), vec![])), 1);
+    assert_eq!(c.s.forward.bank.traded, at + 10);
 }
 
 #[test]
 fn no_transaction_lands_the_banks_trade_and_a_beacon_moves_nothing() {
     let mut c = chain(real(), false);
     let before = c.s.forward.clone();
-    // The hour's mining beacon, landed in the first block of an hour with no draw: nothing.
+    // The hour's mining beacon, landed in a block that is not the bank's: nothing.
+    while (c.s.height + 1) % 10 == 1 {
+        c.block(vec![]);
+    }
     let p = c.s.params.clone();
     let at = p.genesis_ms + (c.s.epoch + 1) * p.epoch_ms;
     let mut b = beacon(c.s.epoch + 1, 1);
@@ -948,26 +956,57 @@ fn no_transaction_lands_the_banks_trade_and_a_beacon_moves_nothing() {
     let fx = c.at(at, Some(b), vec![]);
     assert_eq!(bank_trades(&fx), 0);
     assert_eq!(c.s.forward.bank, before.bank);
-    // A block with no draw does not trade and does not use the period up: the first block
-    // that has one trades.
+    // The bank's block with no draw does not trade, and the period's trade is not made later.
+    assert_eq!(bank_trades(&bank_block(&mut c, 200, [0; 32])), 0);
     assert_eq!(
         bank_trades(&seeded(&mut c, 200, drawn(1, 1_234), vec![])),
-        1
+        0
     );
+    assert_eq!(c.s.forward.bank, before.bank);
+}
+
+#[test]
+fn no_leaders_choice_of_times_changes_which_block_draws_the_banks_trade_or_what_it_is() {
+    // The same heights with every block's time chosen differently: as close as a block may
+    // follow its parent, an hour apart, and the bank's own block early or late.
+    let run = |before: u64, at_bank: u64| {
+        let mut c = chain(real(), false);
+        let mut trades = Vec::new();
+        for _ in 0..3 {
+            let every = c.s.params.forward.bank_blocks;
+            while (c.s.height + 1) % every != 1 {
+                seeded(&mut c, before, drawn(1, 9), vec![]);
+            }
+            let fx = seeded(&mut c, at_bank, drawn(1, 1_234), vec![]);
+            trades.push((c.s.height, fx[0].clone()));
+        }
+        (trades, c.s.forward.bank)
+    };
+    let base = run(200, 200);
+    assert_eq!(base.0.len(), 3);
+    assert!(base
+        .0
+        .iter()
+        .all(|(height, fx)| height % 10 == 1
+            && matches!(fx, Effect::FwdTraded { account: None, .. })));
+    for (before, at_bank) in [(1, 1), (200, 0), (0, 3_000), (40_000, 1), (1, 59_000)] {
+        assert_eq!(run(before, at_bank), base, "{before} {at_bank}");
+    }
 }
 
 #[test]
 fn the_banks_trade_is_the_same_whatever_the_block_carries_and_is_carried_out_before_all_of_it() {
     let base = chain(real(), true);
     let seed = drawn(1, 1_234);
-    // The same first block of an hour, empty and with a large buy in it.
+    // The bank's block, empty and with a large buy in it.
     let mut empty = base.clone();
     let alone = next_period(&mut empty, seed);
     let mut full = base.clone();
+    while (full.s.height + 1) % 10 != 1 {
+        full.block(vec![]);
+    }
     let item = full.tx(u(1), open(Side::Buy, 50_000 * MINE, 0));
-    let p = &full.s.params;
-    let dt = p.forward.bank_ms - (full.s.time_ms - p.genesis_ms) % p.forward.bank_ms;
-    let with = seeded(&mut full, dt, seed, vec![item]);
+    let with = seeded(&mut full, 200, seed, vec![item]);
     // The bank's trade is the block's first effect and is identical: the transaction came
     // after it and changed nothing of it.
     assert!(matches!(alone[0], Effect::FwdTraded { account: None, .. }));
@@ -1088,20 +1127,6 @@ fn the_bank_takes_back_every_set_it_holds_as_a_pair_and_leans_against_its_own_po
             }
         ),
         "{fx:?}"
-    );
-}
-
-#[test]
-fn in_a_staged_launch_the_bank_trades_every_twenty_fourth_of_a_compressed_day() {
-    let mut p = staged();
-    p.forward.bank_ms = 25_000;
-    let mut c = chain(p.clone(), false);
-    assert_eq!(bank_trades(&next_period(&mut c, drawn(1, 3))), 1);
-    assert_eq!(bank_trades(&seeded(&mut c, 200, drawn(1, 3), vec![])), 0);
-    assert_eq!(bank_trades(&seeded(&mut c, 24_000, drawn(1, 3), vec![])), 0);
-    assert_eq!(
-        bank_trades(&seeded(&mut c, 800, drawn(1, 7_000), vec![])),
-        1
     );
 }
 

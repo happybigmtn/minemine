@@ -964,12 +964,13 @@ pub(crate) fn clock(s: &mut State, seed: &[u8; 32], effects: &mut Vec<Effect>) {
             s.forward.day = today;
         }
     }
-    // The bank: in the first block of each period, here, before any of the block's
-    // transactions. Nothing lands its trade and nothing can leave it out or put itself in front
-    // of it. A block with no draw does not trade, and the period stays open for the next.
-    let period = s.time_ms.saturating_sub(s.params.genesis_ms) / p.bank_ms.max(1) + 1;
-    if period > s.forward.bank.traded && seed.iter().any(|byte| *byte != 0) {
-        s.forward.bank.traded = period;
+    // The bank: at the head of the block after each multiple of its period's height, here,
+    // before any of the block's transactions. The block is fixed by its height, which no leader
+    // sets; nothing lands the trade and nothing can leave it out or put itself in front of it.
+    // A block with no draw does not trade.
+    let every = p.bank_blocks.max(1);
+    if s.height % every == 1 % every && seed.iter().any(|byte| *byte != 0) {
+        s.forward.bank.traded = s.height;
         bank_trade(s, seed, effects);
     }
 }
