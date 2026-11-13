@@ -812,7 +812,10 @@ fn a_fault_in_a_later_round_pays_by_the_standings_at_the_last_completed_round() 
         .expect("the fault was paid by standings");
     // Two rounds were completed. Seats 0, 1 and 2 tapped in both and nobody else scored, so the
     // three of them share the pool less the rake and the rest are paid nothing.
-    assert_eq!(standings.iter().sum::<u128>(), 8 * MINE * 98 / 100);
+    // (Less the dust of a shared place: which seat a round's draw favours follows the seats'
+    // commitments, and seats level on score share places whose sum need not divide.)
+    let (paid, net) = (standings.iter().sum::<u128>(), 8 * MINE * 98 / 100);
+    assert!(paid <= net && paid + 8 >= net, "{paid} of {net}");
     assert!(standings[..3].iter().all(|s| *s > 0));
     assert!(standings[3..].iter().all(|s| *s == 0));
     for i in 0..8 {

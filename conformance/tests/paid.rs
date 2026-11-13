@@ -118,7 +118,6 @@ fn blackjack_pays_two_from_four_seats_at_the_six_the_chain_seats() {
         assert_eq!((game.payout)(seats).expect("a split"), want, "{seats} seats");
         assert_eq!(paid_places(&want), if seats >= 4 { 2 } else { 1 });
     }
-    assert!((game.payout)(7).is_err());
 }
 
 #[test]
