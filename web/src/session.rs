@@ -24,7 +24,7 @@
 //! Nothing here reads a clock or draws a random number. The key's 32 bytes come from the device.
 use commonware_cryptography::{ed25519, Signer as _};
 use mine_core::Action;
-use mine_core::{hex, keccak256, parse_hex, payouts, rank_by, Hash, Json};
+use mine_core::{hex, keccak256, parse_hex, payouts, Hash, Json};
 use mine_gateway::{
     agent::{proven_leaf, receipt},
     light::{Anchor, Light, LightError, Seen},
@@ -36,7 +36,8 @@ use mine_node::{
     types::{dec, key_of, Block, Call, Key, Tx, TX_NAMESPACE},
 };
 use mine_table::{
-    chain_root, entropy::MAX_LINKS, link_at, seal_and_reveal, Commit, PlayCall, MAX_SEALED,
+    chain_root, entropy::MAX_LINKS, link_at, seal_and_reveal, settle_places, Commit, PlayCall,
+    MAX_SEALED,
 };
 use std::collections::BTreeMap;
 
@@ -1793,7 +1794,7 @@ impl Session {
         ];
         if let Some((scores, penalties, split, keys)) = owed {
             let adjusted: Vec<i64> = scores.iter().zip(&penalties).map(|(s, p)| s - p).collect();
-            let places = rank_by(&adjusted, keys.as_deref()).places;
+            let places = settle_places(&adjusted, &scores, keys.as_deref());
             pairs.push(("scores", Json::arr(scores.iter().copied())));
             pairs.push(("penalties", Json::arr(penalties.iter().copied())));
             pairs.push((
@@ -1859,7 +1860,7 @@ fn settlement(
     // Seats level on score are ordered by the game's tie-break, read from the proven state.
     let keys = leaf.get("heat").and_then(|digest| (play.tiebreak)(digest));
     let split = payouts(
-        &rank_by(&adjusted, keys.as_deref()).places,
+        &settle_places(&adjusted, &scores, keys.as_deref()),
         &(play.payout)(n).ok()?,
         net,
     );

@@ -142,7 +142,10 @@ fn a_mining_read_is_believed_only_under_a_verified_root() {
 
     // The account's shares of hour 0 (what waits for its check): none, proven.
     let share = page.mining_key("share", 0).unwrap();
-    assert!(share.starts_with("0x6b6d"), "the kernel's share key: {share}");
+    assert!(
+        share.starts_with("0x6b6d"),
+        "the kernel's share key: {share}"
+    );
     let answer = page.read_mining("share", 0, &reply(&world, &share, None));
     assert_eq!(
         answer,

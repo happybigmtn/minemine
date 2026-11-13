@@ -224,6 +224,31 @@ pub fn house_draw(house_seed: &Hash, chain_seed: &Hash) -> Hash {
     keccak256(&data)
 }
 
+/// How a heat's seats are placed when its pool is divided: by `adjusted`, the game's `scores` less
+/// what missed openings took, and among seats level on that by the game's tie-break `keys`.
+///
+/// A skill table's tie round is played among seats level on the game's own scores
+/// (`kit::tied_for_paid`), so its keys order only seats that were level there too. Where a
+/// penalty brings a seat level with one it never played off, the keys of that whole group are
+/// set aside and the group shares the places it spans, as seats with no tie-break do.
+pub fn settle_places(adjusted: &[i64], scores: &[i64], keys: Option<&[i64]>) -> Vec<Vec<usize>> {
+    let Some(keys) = keys else {
+        return rank_by(adjusted, None).places;
+    };
+    let mut fair: Vec<i64> = (0..adjusted.len())
+        .map(|s| keys.get(s).copied().unwrap_or(0))
+        .collect();
+    for seat in 0..adjusted.len() {
+        let level = (0..adjusted.len()).filter(|&o| adjusted[o] == adjusted[seat]);
+        if level.clone().any(|o| scores.get(o) != scores.get(seat)) {
+            for o in level {
+                fair[o] = 0;
+            }
+        }
+    }
+    rank_by(adjusted, Some(&fair)).places
+}
+
 /// The most actions one seal may hold.
 pub const MAX_SEALED: usize = 16;
 
@@ -1189,7 +1214,11 @@ impl Tables {
                     let adjusted = table.adjusted();
                     // Seats level on score are ordered by the game's tie-break where it has one
                     // (the skill tables' tie round); otherwise they share the places they span.
-                    let places = rank_by(&adjusted, table.heat.tiebreak().as_deref()).places;
+                    let places = settle_places(
+                        &adjusted,
+                        &table.heat.scores(),
+                        table.heat.tiebreak().as_deref(),
+                    );
                     let split = payouts(&places, &payout, table.pool - rake(table.pool));
                     out.push(Event::Settled {
                         table: id,
@@ -1223,7 +1252,8 @@ impl Tables {
                     let keys = table.heat.tiebreak();
                     let standings = table.standings.as_ref().map(|s| {
                         payouts(
-                            &rank_by(s, keys.as_deref()).places,
+                            // `base` is the game's own scores at the same completed round.
+                            &settle_places(s, &table.base, keys.as_deref()),
                             &payout,
                             table.pool - rake(table.pool),
                         )
