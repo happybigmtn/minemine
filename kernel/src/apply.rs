@@ -197,7 +197,7 @@ pub(crate) fn step(s: &mut State, inputs: &BlockInputs) -> Vec<Effect> {
     }
     // 4. The hour's beacon: the bank's trade, and the hour of the day's payment.
     if let Some(beacon) = &inputs.beacon {
-        if let Err(why) = market::beacon(s, beacon, &mut fx) {
+        if let Err(why) = market::beacon(s, beacon, &inputs.seed, &mut fx) {
             fx.push(Effect::BeaconRefused(why));
         }
     }

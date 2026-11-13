@@ -157,7 +157,12 @@ pub(crate) fn add_waiting_embers(
 
 /// The hour's beacon lands: it draws the hour of the day's payment, and the bank's one trade
 /// (GDD 9.5, "The rule, in eight lines"). Each draw reads its own bytes of the beacon.
-pub(crate) fn beacon(s: &mut State, b: &Beacon, effects: &mut Vec<Effect>) -> Result<(), Refusal> {
+pub(crate) fn beacon(
+    s: &mut State,
+    b: &Beacon,
+    seed: &[u8; 32],
+    effects: &mut Vec<Effect>,
+) -> Result<(), Refusal> {
     // Once an hour and never more: a beacon is used once, and none from the future.
     if b.epoch > s.epoch || b.epoch < s.bank.traded_epoch {
         return Err(Refusal::BadBeacon);
@@ -172,7 +177,17 @@ pub(crate) fn beacon(s: &mut State, b: &Beacon, effects: &mut Vec<Effect>) -> Re
     // here, on the hour's beacon; in a staged launch from the block's seed (`forward::clock`).
     if s.params.forward.on() {
         if s.params.forward.bank_ms == 0 {
-            crate::forward::bank_trade(s, &b.value, effects);
+            // The draw is the beacon mixed with the seed of this block. The beacon's value is
+            // public from the moment its delay is computed, before the block that lands it;
+            // the block's seed is known only once the block before is certified, and the trade
+            // is carried out here, before any of this block's transactions. So nobody can take
+            // a position knowing which way the bank will trade
+            // (`docs/build/FORWARD-BUILD.md`, section 6).
+            let mut value = b.value;
+            for (byte, mix) in value.iter_mut().zip(seed) {
+                *byte ^= mix;
+            }
+            crate::forward::bank_trade(s, &value, effects);
         }
         return Ok(());
     }

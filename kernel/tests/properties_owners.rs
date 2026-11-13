@@ -543,10 +543,15 @@ fn a_passkey_and_its_keys_drain(noise: &[u8]) -> (u128, Option<String>) {
                         1 => TxBody::Enter {
                             lobby: Lobby { tier: 0, room: 0 },
                         },
-                        _ => TxBody::Swap {
-                            sell: Asset::Mine,
-                            amount: (1 + g.below(60) as u128) * MINE,
-                            min_out: 0,
+                        // A position in the forward, either side: the MINE offered counts.
+                        _ => TxBody::FwdOpen {
+                            side: if g.below(2) == 0 {
+                                mine_kernel::Side::Buy
+                            } else {
+                                mine_kernel::Side::Sell
+                            },
+                            mine: (1 + g.below(60) as u128) * MINE,
+                            least: 0,
                         },
                     };
                     items.push(Item::Session {

@@ -418,7 +418,7 @@ fn no_trade_leaves_the_pool_with_an_empty_side_or_a_smaller_product() {
     // The largest offer there is leaves one Buy share in the pool, and one whose sums cannot
     // fit is refused: nothing wraps.
     let most = forward::open(POOL, POOL, SET, Side::Buy, Amount::MAX, 25).unwrap();
-    assert!(most.pool_buy == 1 && most.cost + most.fee <= Amount::MAX);
+    assert!(most.pool_buy == 1 && most.cost.checked_add(most.fee).is_some());
     assert_eq!(
         forward::open(Amount::MAX, Amount::MAX, 1, Side::Buy, Amount::MAX, 0),
         None
@@ -840,7 +840,7 @@ fn the_depth_follows_the_supply_and_is_never_more_than_two_fifths_of_what_the_ma
     assert!(fx.iter().any(|e| matches!(e, Effect::FwdDeepened { .. })));
     // (The eight accounts of this chain mined 2,000 MINE themselves: 40 MINE more.)
     let depth = c.s.forward.pool_in;
-    assert!(depth >= 3 * M + 40 * MINE - SET && depth <= 3 * M + 40 * MINE);
+    assert!((3 * M + 40 * MINE - SET..=3 * M + 40 * MINE).contains(&depth));
     assert_eq!(c.s.forward_price(), 1_000_000_000);
     // When the last thirty days begin, as much again.
     let fx = to_day(&mut c, opened + 170);
@@ -1084,4 +1084,154 @@ fn no_ember_exists_and_nothing_makes_or_moves_one() {
         .all(|e| !matches!(e, Effect::BankTraded { .. } | Effect::BatchCleared { .. })));
     assert_eq!((c.s.pool.embers, c.s.pool.mine, c.s.bank.embers), (0, 0, 0));
     assert_eq!(mine_kernel::invariants::total_embers(&c.s), 0);
+}
+
+// ---- Session keys (`docs/build/KEYS.md`) ----
+
+fn key() -> AccountId {
+    mine_kernel::testkit::id(61)
+}
+
+fn grant(scope: u8, limit: Amount, expires: u64) -> TxBody {
+    TxBody::Authorise {
+        by: mine_kernel::Authority::AccountKey,
+        grant: mine_kernel::KeyGrant {
+            key: key(),
+            scope,
+            limit,
+            tips: 0,
+            expires,
+        },
+    }
+}
+
+/// One transaction of the session key for `account`, alone in a block. Returns its refusal.
+fn by_key(c: &mut Chain, account: AccountId, body: TxBody) -> Option<Refusal> {
+    let nonce = c.s.keys[&account].get(&key()).expect("the key").nonce;
+    let item = mine_kernel::Item::Session {
+        key: key(),
+        tx: mine_kernel::Tx {
+            signer: account,
+            nonce,
+            body,
+        },
+    };
+    let fx = c.block(vec![item]);
+    refusals(&fx).first().map(|(_, why)| *why)
+}
+
+#[test]
+fn a_session_key_trades_the_forward_inside_its_trade_scope_and_its_daily_limit() {
+    use mine_kernel::keys::{PLAY, TRADE};
+    let mut p = real();
+    p.key_day_blocks = 12;
+    p.key_life_blocks = 1_000;
+    let mut c = chain(p, false);
+    let alice = u(1);
+    c.run(alice, grant(TRADE, 10 * MINE, c.s.height + 500));
+    // To the start of a key's day, so that the whole test is inside one.
+    while !(c.s.height + 1).is_multiple_of(12) {
+        c.block(vec![]);
+    }
+    let before = c.mine_of(alice);
+    // Six MINE of the ten: carried out, and counted at what was offered.
+    assert_eq!(by_key(&mut c, alice, open(Side::Buy, 6 * MINE, 0)), None);
+    assert_eq!(c.s.keys[&alice].get(&key()).unwrap().spent, 6 * MINE);
+    let (shares, _) = shares_of(&c, alice);
+    assert!(shares > 0 && c.mine_of(alice) < before);
+    // Five more would pass the limit: refused, and nothing moved.
+    let held = (c.mine_of(alice), shares_of(&c, alice), c.s.forward.clone());
+    assert_eq!(
+        by_key(&mut c, alice, open(Side::Sell, 5 * MINE, 0)),
+        Some(Refusal::OverLimit)
+    );
+    assert_eq!(
+        held,
+        (c.mine_of(alice), shares_of(&c, alice), c.s.forward.clone())
+    );
+    assert_eq!(c.s.keys[&alice].get(&key()).unwrap().spent, 6 * MINE);
+    // A close moves nothing out of the account, but at a bad price it gives the account's MINE
+    // to whoever is on the other side: it counts what the shares are worth, about six MINE,
+    // and that is over what is left of the limit.
+    let worth = c.s.forward_worth(Side::Buy, shares);
+    assert!(worth > 59 * MINE / 10 && worth < 6 * MINE, "{worth}");
+    assert_eq!(
+        by_key(&mut c, alice, close(Side::Buy, shares, 0)),
+        Some(Refusal::OverLimit)
+    );
+    // Four MINE is inside it, exactly: one unit more is not.
+    assert_eq!(
+        by_key(&mut c, alice, open(Side::Buy, 4 * MINE + 1, 0)),
+        Some(Refusal::OverLimit)
+    );
+    assert_eq!(by_key(&mut c, alice, open(Side::Buy, 4 * MINE, 0)), None);
+    // The next day of the key the close passes, and taking what is owed is always free.
+    while !(c.s.height + 1).is_multiple_of(12) {
+        c.block(vec![]);
+    }
+    let (shares, _) = shares_of(&c, alice);
+    assert_eq!(by_key(&mut c, alice, close(Side::Buy, shares / 2, 0)), None);
+    assert_eq!(by_key(&mut c, alice, TxBody::FwdClaim), None);
+    // A key without the trade scope does none of it.
+    c.run(alice, grant(PLAY, 10 * MINE, c.s.height + 500));
+    for body in [
+        open(Side::Buy, MINE, 0),
+        close(Side::Buy, 1, 0),
+        TxBody::FwdClaim,
+    ] {
+        assert_eq!(by_key(&mut c, alice, body), Some(Refusal::OutOfScope));
+    }
+}
+
+#[test]
+fn a_close_by_a_session_key_counts_the_shares_at_the_better_of_the_pools_price_and_the_last_days() {
+    let mut c = chain(staged(), true);
+    c.run(u(1), open(Side::Buy, 1_000 * MINE, 0));
+    let (shares, _) = shares_of(&c, u(1));
+    let day = c.s.forward.day;
+    to_day(&mut c, day + 1);
+    let fair = c.s.forward_worth(Side::Buy, shares);
+    // Someone sells the price down toward the floor inside the day: at the pool's price the
+    // shares now look cheap.
+    c.run(u(2), open(Side::Sell, 500_000 * MINE, 0));
+    let f = &c.s.forward;
+    let cheap = forward::worth(Side::Buy, shares, f.set, f.floor, c.s.forward_price());
+    assert!(cheap < fair * 2 / 3, "{cheap} {fair}");
+    // The count is still what they were worth at the last day's price: moving the pool for a
+    // block does not let a thief's key close more of them inside its limit.
+    let f = &c.s.forward;
+    let at_last_day = forward::worth(Side::Buy, shares, f.set, f.floor, *f.prices.last().unwrap());
+    assert_eq!(c.s.forward_worth(Side::Buy, shares), at_last_day);
+    assert!(at_last_day > fair / 1_000 * 999 && at_last_day <= fair);
+    // And for Sell shares the same, the other way round.
+    c.run(u(3), open(Side::Sell, 1_000 * MINE, 0));
+    let (_, sold) = shares_of(&c, u(3));
+    let now = c.s.forward_worth(Side::Sell, sold);
+    c.run(u(4), open(Side::Buy, 900_000 * MINE, 0));
+    assert_eq!(c.s.forward_worth(Side::Sell, sold), now);
+}
+
+#[test]
+fn under_the_real_rule_the_banks_draw_is_the_beacon_mixed_with_the_blocks_seed() {
+    // The same beacon with two seeds trades two ways: the beacon alone does not say which.
+    let land = |seed: [u8; 32]| {
+        let mut c = chain(real(), false);
+        let mut b = beacon(c.s.epoch, 1);
+        b.value = drawn(1, 1_234);
+        let inputs = mine_kernel::BlockInputs {
+            height: c.s.height + 1,
+            time_ms: c.s.time_ms,
+            beacon: Some(b),
+            seed,
+            items: vec![],
+        };
+        c.apply(&inputs)
+    };
+    let side = |fx: &[Effect]| match fx[0] {
+        Effect::FwdTraded { side, .. } => side,
+        _ => panic!("{fx:?}"),
+    };
+    assert_eq!(side(&land([0; 32])), Side::Buy);
+    // A seed whose direction bytes turn 1,234 into a draw over 5,000.
+    assert_eq!(side(&land(drawn(0, 1_234 ^ 9_000))), Side::Sell);
 }
