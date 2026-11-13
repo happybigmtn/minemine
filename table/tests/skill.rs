@@ -106,10 +106,13 @@ fn act(sim: &mut Sim, who: AccountId, table: u64, action: &Action) -> Send {
     )
 }
 
+/// What a seat seals, from the proven state, the round and its seat.
+type Choose<'a> = dyn FnMut(&Json, u32, usize) -> Option<Vec<Action>> + 'a;
+
 /// How a test's seats play a heat: what each seals (from the proven state, the round and its
 /// seat), whether it reveals, and whether it opens its link.
 struct Script<'a> {
-    choose: &'a mut dyn FnMut(&Json, u32, usize) -> Option<Vec<Action>>,
+    choose: &'a mut Choose<'a>,
     reveal: &'a mut dyn FnMut(u32, usize) -> bool,
     open: &'a mut dyn FnMut(u32, usize) -> bool,
     /// Called after every block while the table stands.
@@ -206,7 +209,7 @@ fn person(play: GameId, state: &Json, round: u32, seat: usize) -> Option<Vec<Act
         let tie = !state.get("kit")?.get("tie")?.is_null();
         let played = ints(&state.get("played")?.as_arr()?[seat]);
         let card = (1..=8).find(|c| tie || !played.contains(c))?;
-        let side = if (seat + round as usize) % 2 == 0 {
+        let side = if (seat + round as usize).is_multiple_of(2) {
             'd'
         } else {
             't'

@@ -196,6 +196,9 @@ pub enum Error {
     /// The game seals some of its phases, and no proven leaf of the latest final block shows the
     /// phase in play taking actions: the move is not sent, in the clear or at all.
     NotOpen,
+    /// The game would refuse the action when the seals open, for this reason: it is not sealed,
+    /// and what the seat had sealed stands.
+    Refused(String),
 }
 
 impl Error {
@@ -210,6 +213,7 @@ impl Error {
             Error::BadAction => "the action is not well formed".into(),
             Error::NoSuchTier => "the chain has no such tier".into(),
             Error::NotOpen => "not taking actions now".into(),
+            Error::Refused(why) => why.clone(),
         }
     }
 }
@@ -1127,10 +1131,22 @@ impl Session {
                 Some(s) if s.table == id && s.phase == phase => s.actions.clone(),
                 _ => Vec::new(),
             };
-            if actions.len() >= MAX_SEALED {
+            actions.push(parsed);
+            // What goes under the seal is the game's own short form of the round's actions (a
+            // skill table's is the choice, once more for each spark): the engine is handed the
+            // list when the seals open, so a change of mind or an undo need not be in it.
+            let proven = self.table.as_ref().and_then(|t| t.leaf.as_ref());
+            let game = proven
+                .and_then(|(_, leaf)| leaf.get("summary"))
+                .and_then(|s| u32::try_from(int(s, "game")).ok())
+                .and_then(|g| mine_table::games::game(GameId(g)));
+            if let (Some(game), Some(heat)) = (game, proven.and_then(|(_, leaf)| leaf.get("heat")))
+            {
+                actions = (game.sealed_list)(heat, seat, &actions).map_err(Error::Refused)?;
+            }
+            if actions.is_empty() || actions.len() > MAX_SEALED {
                 return Err(Error::BadAction);
             }
-            actions.push(parsed);
             let salt = self.salt(id, phase);
             let (seal, _) = seal_and_reveal(id, phase as usize, seat, &salt, &actions);
             self.sealing = Some(Sealing {

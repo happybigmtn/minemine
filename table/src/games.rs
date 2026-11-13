@@ -96,6 +96,16 @@ where
     /// and a generator drawn from a seed fixed only after the close (`state.rs`, `house_draw`).
     /// Integer only.
     fn house(s: &Self::State, seat: Seat, ms_in: i64, rng: &mut Rng) -> Vec<Action>;
+    /// What a seat's device seals for the round in play, from every action the seat has taken in
+    /// it so far: by default the actions as taken. A game whose choice can be said in fewer
+    /// actions says so, and refuses, with its own reason, a newest action the engine would refuse.
+    fn sealed_list(
+        _s: &Self::State,
+        _seat: Seat,
+        actions: &[Action],
+    ) -> Result<Vec<Action>, String> {
+        Ok(actions.to_vec())
+    }
     /// What is played for a seat that sealed a choice in the current act phase and never revealed
     /// it (`Play::withheld`). Nothing by default: the game's idle move stands.
     fn withheld(_s: &Self::State, _seat: Seat, _rng: &mut Rng) -> Vec<Action> {
@@ -182,6 +192,20 @@ impl Port for SkillRoulette {
         mine_skill::house::roulette_withheld(s, seat, rng)
     }
 
+    fn sealed_list(s: &Self::State, seat: Seat, actions: &[Action]) -> Result<Vec<Action>, String> {
+        mine_skill::sealed_list(
+            &SkillRoulette,
+            s,
+            seat,
+            actions,
+            |s| &s.kit,
+            |key| {
+                let (spot, worth) = mine_skill::roulette::parse_key(Some(key))?;
+                Some(Action::new(spot.id).with_int("worth", worth))
+            },
+        )
+    }
+
     fn mark_sealed(table: &mut Json, sealed: &[Seat]) {
         mark(table, "placed", sealed);
         mark_kit(table, sealed);
@@ -201,6 +225,17 @@ impl Port for SkillDragonTiger {
         mine_skill::house::dragon_tiger_withheld(s, seat, rng)
     }
 
+    fn sealed_list(s: &Self::State, seat: Seat, actions: &[Action]) -> Result<Vec<Action>, String> {
+        mine_skill::sealed_list(
+            &SkillDragonTiger,
+            s,
+            seat,
+            actions,
+            |s| &s.kit,
+            |key| Some(Action::new(key)),
+        )
+    }
+
     fn mark_sealed(table: &mut Json, sealed: &[Seat]) {
         mark(table, "sealed", sealed);
         mark_kit(table, sealed);
@@ -214,6 +249,17 @@ impl Port for SkillCraps {
 
     fn house(s: &Self::State, seat: Seat, _: i64, rng: &mut Rng) -> Vec<Action> {
         mine_skill::house::craps(s, seat, rng)
+    }
+
+    fn sealed_list(s: &Self::State, seat: Seat, actions: &[Action]) -> Result<Vec<Action>, String> {
+        mine_skill::sealed_list(
+            &SkillCraps,
+            s,
+            seat,
+            actions,
+            |s| &s.kit,
+            |key| Some(Action::new(key)),
+        )
     }
 
     fn mark_sealed(table: &mut Json, sealed: &[Seat]) {
@@ -599,7 +645,29 @@ pub struct Game {
     pub payout: Payout,
     /// The game's tie-break keys from the heat a proven leaf commits to: [`tiebreak`] for this game.
     pub tiebreak: fn(&Json) -> Option<Vec<i64>>,
+    /// What a seat's device seals for the round in play: [`sealed_list`] for this game.
+    pub sealed_list: SealedList,
     make: Make,
+}
+
+/// A game's [`sealed_list`].
+pub type SealedList = fn(&Json, Seat, &[Action]) -> Result<Vec<Action>, String>;
+
+/// What a seat's device seals for the round in play at the heat a proven leaf commits to
+/// (`Play::digest`), from every action the seat has taken in the round so far
+/// (`Port::sealed_list`). A leaf that holds no state of this game leaves the actions as taken.
+pub fn sealed_list<G: Port>(
+    digest: &Json,
+    seat: Seat,
+    actions: &[Action],
+) -> Result<Vec<Action>, String>
+where
+    G::State: Clone + Send + Sync,
+{
+    match digest.get("state").and_then(G::state_from_json) {
+        Some(state) => G::sealed_list(&state, seat, actions),
+        None => Ok(actions.to_vec()),
+    }
 }
 
 /// The game's tie-break keys (`GameModule::tiebreak`) for the heat a proven leaf commits to
@@ -797,6 +865,7 @@ static CATALOGUE: &[Game] = &[
         preview: preview::<Roulette>,
         payout: payout::<Roulette>,
         tiebreak: tiebreak::<Roulette>,
+        sealed_list: sealed_list::<Roulette>,
         make: make::<Roulette>,
     },
     Game {
@@ -816,6 +885,7 @@ static CATALOGUE: &[Game] = &[
         preview: preview::<HighLow>,
         payout: payout::<HighLow>,
         tiebreak: tiebreak::<HighLow>,
+        sealed_list: sealed_list::<HighLow>,
         make: make::<HighLow>,
     },
     Game {
@@ -835,6 +905,7 @@ static CATALOGUE: &[Game] = &[
         preview: preview::<Craps>,
         payout: payout::<Craps>,
         tiebreak: tiebreak::<Craps>,
+        sealed_list: sealed_list::<Craps>,
         make: make::<Craps>,
     },
     Game {
@@ -854,6 +925,7 @@ static CATALOGUE: &[Game] = &[
         preview: preview::<DragonTiger>,
         payout: payout::<DragonTiger>,
         tiebreak: tiebreak::<DragonTiger>,
+        sealed_list: sealed_list::<DragonTiger>,
         make: make::<DragonTiger>,
     },
     Game {
@@ -873,6 +945,7 @@ static CATALOGUE: &[Game] = &[
         preview: preview::<DreamCatcher>,
         payout: payout::<DreamCatcher>,
         tiebreak: tiebreak::<DreamCatcher>,
+        sealed_list: sealed_list::<DreamCatcher>,
         make: make::<DreamCatcher>,
     },
     Game {
@@ -893,6 +966,7 @@ static CATALOGUE: &[Game] = &[
         preview: preview::<SkillRoulette>,
         payout: payout::<SkillRoulette>,
         tiebreak: tiebreak::<SkillRoulette>,
+        sealed_list: sealed_list::<SkillRoulette>,
         make: make::<SkillRoulette>,
     },
     Game {
@@ -913,6 +987,7 @@ static CATALOGUE: &[Game] = &[
         preview: preview::<SkillDragonTiger>,
         payout: payout::<SkillDragonTiger>,
         tiebreak: tiebreak::<SkillDragonTiger>,
+        sealed_list: sealed_list::<SkillDragonTiger>,
         make: make::<SkillDragonTiger>,
     },
     Game {
@@ -933,6 +1008,7 @@ static CATALOGUE: &[Game] = &[
         preview: preview::<SkillCraps>,
         payout: payout::<SkillCraps>,
         tiebreak: tiebreak::<SkillCraps>,
+        sealed_list: sealed_list::<SkillCraps>,
         make: make::<SkillCraps>,
     },
     #[cfg(feature = "testgames")]
@@ -953,6 +1029,7 @@ static CATALOGUE: &[Game] = &[
         preview: preview::<testgame::Breaks>,
         payout: payout::<testgame::Breaks>,
         tiebreak: tiebreak::<testgame::Breaks>,
+        sealed_list: sealed_list::<testgame::Breaks>,
         make: make::<testgame::Breaks>,
     },
 ];

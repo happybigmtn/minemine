@@ -21,3 +21,40 @@ pub mod roulette;
 pub use craps::Craps;
 pub use dragon_tiger::DragonTiger;
 pub use roulette::Roulette;
+
+use mine_core::{check_action, Action, GameModule, Seat};
+
+/// What a seat's device seals for a round at a skill table: the shortest list of actions that
+/// leaves the seat's choice and its sparks as `actions`, sent in order to the state the leaf
+/// proves, would leave them. A device seals every tap of a round, a change of mind and an undo
+/// among them; the engine is handed the list when the seals open, all at once, so the list is
+/// the choice itself and once more for each spark on it.
+///
+/// Refused, with the game's own reason, when the newest action is one the engine would refuse:
+/// the device then keeps what it had sealed. Earlier actions the engine would refuse are left out.
+pub fn sealed_list<G: GameModule>(
+    game: &G,
+    state: &G::State,
+    seat: Seat,
+    actions: &[Action],
+    kit_of: impl Fn(&G::State) -> &kit::Kit,
+    action_of: impl Fn(&str) -> Option<Action>,
+) -> Result<Vec<Action>, String> {
+    let mut state = state.clone();
+    let mut newest = Ok(());
+    for action in actions {
+        newest = match check_action(&game.legal(&state, seat), action) {
+            Some(why) => Err(why),
+            None => game
+                .apply(&state, seat, action, 0)
+                .map(|next| state = next)
+                .map_err(|r| r.refused),
+        };
+    }
+    newest?;
+    let kit = kit_of(&state);
+    let (Some(Some(key)), Some(&backed)) = (kit.choice.get(seat), kit.backed.get(seat)) else {
+        return Ok(Vec::new());
+    };
+    Ok(action_of(key).map_or_else(Vec::new, |a| kit::back_with(a, backed)))
+}
