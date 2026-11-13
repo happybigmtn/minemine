@@ -1,4 +1,4 @@
-//! The three skill tables played from a page through a gateway it does not trust
+//! The four skill tables played from a page through a gateway it does not trust
 //! (`docs/build/CHAIN-TABLES.md`). Every tap in a round goes out as a seal; what is under the seal
 //! is the table's short form of the round's taps (the choice, once more for each spark on it),
 //! whatever the page tapped on the way there; the page reveals it when the proven leaf opens the
@@ -10,7 +10,7 @@ use mine_gateway::hub::{block_message, Subscription};
 use mine_kernel::GameId;
 use mine_node::sim::secret_of;
 use mine_node::types::{key_of, Call, Tx};
-use mine_table::games::{game, SKILL_CRAPS, SKILL_DRAGON_TIGER, SKILL_ROULETTE};
+use mine_table::games::{game, SKILL_BLACKJACK, SKILL_CRAPS, SKILL_DRAGON_TIGER, SKILL_ROULETTE};
 use mine_table::{link_at, seal_and_reveal, PlayCall, Stage};
 use mine_web::{
     harness::{key_hex, local, World},
@@ -36,10 +36,22 @@ fn tx_of(signed: &str) -> Tx {
 }
 
 /// What a scripted seat plays, from the proven state: its lowest lantern or card, or a choice by
-/// its seat; one action, no sparks.
-fn scripted(play: GameId, state: &Json, seat: usize, round: usize) -> Action {
+/// its seat; one action, no sparks. At Blackjack, hit under 17 and else stand, and nothing for a
+/// seat no longer in the hand.
+fn scripted(play: GameId, state: &Json, seat: usize, round: usize) -> Option<Action> {
     let tie = !field(state, &["kit", "tie"]).is_null();
-    if play == SKILL_ROULETTE {
+    if play == SKILL_BLACKJACK {
+        if field(state, &["status"]).as_arr()?.get(seat)?.as_str()? != "in" {
+            return None;
+        }
+        let pips = |c: &i64| (c % 13 + 1).min(10);
+        let hand = ints(field(state, &["hands"]).as_arr()?.get(seat)?);
+        let hard: i64 = hand.iter().map(pips).sum();
+        let soft = hand.iter().any(|c| pips(c) == 1) && hard + 10 <= 21;
+        let total = if soft { hard + 10 } else { hard };
+        return Some(Action::new(if total < 17 { "hit" } else { "stand" }));
+    }
+    Some(if play == SKILL_ROULETTE {
         let left = ints(&field(state, &["left"]).as_arr().unwrap()[seat]);
         // (Asked for outside a round too, when every lantern is played: any worth then.)
         let worth = if tie {
@@ -54,12 +66,16 @@ fn scripted(play: GameId, state: &Json, seat: usize, round: usize) -> Action {
         let card = (1..=8).find(|c| tie || !played.contains(c)).unwrap_or(1);
         Action::new(&format!(
             "{}{card}",
-            if (seat + round).is_multiple_of(2) { 'd' } else { 't' }
+            if (seat + round).is_multiple_of(2) {
+                'd'
+            } else {
+                't'
+            }
         ))
     } else {
         let choices = ["pass", "dont", "y6", "n4", "y8", "n10", "y5"];
         Action::new(choices[(seat + round) % choices.len()])
-    }
+    })
 }
 
 /// Seven seats played by script: each seals one action in every sealed phase, reveals it, and
@@ -82,7 +98,8 @@ fn others(
     let seals = field(&leaf, &["seals"]).as_arr().unwrap().to_vec();
     let stage = t.stage.clone();
     let acting = t.summary().get("acting") == Some(&Json::Bool(true));
-    let round = field(&state, &["round"]).as_int().unwrap() as usize;
+    // (Blackjack numbers its hands, not rounds; its script does not need the number.)
+    let round = field(&state, &["round"]).as_int().unwrap_or(0) as usize;
     let mut calls: Vec<(&ed25519::PrivateKey, Call)> = Vec::new();
     for key in keys {
         let Some(seat) = t.seat_of(&mine_kernel::AccountId(key_of(&key.public_key()))) else {
@@ -104,7 +121,9 @@ fn others(
             Json::Null => true,
             tied => ints(tied).contains(&(seat as i64)),
         };
-        let action = scripted(play, &state, seat, round);
+        let Some(action) = scripted(play, &state, seat, round) else {
+            continue;
+        };
         let (seal, reveal) = seal_and_reveal(table, phase, seat, &salt, &[action]);
         let send = match (&stage, mine) {
             (Stage::Play, None) if sealed && acting && in_round => seal,
@@ -136,6 +155,19 @@ struct Taps {
 
 fn taps(play: GameId, view: &Json, me: usize) -> Taps {
     let table = field(view, &["table"]);
+    if play == SKILL_BLACKJACK {
+        // No sparks: the page first thinks of the other choice, then hits under 17 or stands.
+        // Backing the dealer after a hand's first decision round is refused on the page.
+        let total = ints(field(table, &["totals"]))[me];
+        let choice = Action::new(if total < 17 { "hit" } else { "stand" });
+        let first = Action::new(if total < 17 { "stand" } else { "hit" });
+        let late = field(table, &["step"]).as_int() != Some(0);
+        return Taps {
+            taps: vec![first, choice.clone()],
+            refused: late.then(|| (Action::new("dealer"), "not allowed now")),
+            sealed: vec![choice],
+        };
+    }
     let held = ints(field(table, &["kit", "held"]))[me] as usize;
     let tie = !field(table, &["kit", "tie"]).is_null();
     let (first, choice, refused) = if play == SKILL_ROULETTE {
@@ -189,8 +221,9 @@ fn a_page_plays(play: GameId) {
     let key = world.sim.local.player_key(0);
     let mut page = Page::new(&world.anchor(), &key_hex(&key)).unwrap();
     page.describe(&world.description().canonical()).unwrap();
+    let seats = if play == SKILL_BLACKJACK { 6 } else { 8 };
     let other_keys: Vec<ed25519::PrivateKey> =
-        (1..8).map(|i| world.sim.local.player_key(i)).collect();
+        (1..seats).map(|i| world.sim.local.player_key(i)).collect();
     let nonce =
         world.sim.chain.kernel.accounts[&mine_kernel::AccountId(key_of(&key.public_key()))].nonce;
     let mut pending = vec![tx_of(&page.enter_game(0, nonce, play.0))];
@@ -352,12 +385,26 @@ fn a_page_plays(play: GameId) {
         }
     }
     let settled = settled.expect("the heat settled");
-    assert!(rounds >= 8, "{rounds} rounds");
     assert!(saw_own, "the page saw its own sealed choice");
-    assert!(refusals >= 7, "a refused tap was tried in most rounds");
-    assert!(backed_rounds >= 5, "the page backed its choice with sparks");
-    // The page revealed in every round it sealed in (a tie round it is not in has no seal).
-    assert!(reveals_in >= 8, "{reveals_in} reveals were proven in");
+    if play == SKILL_BLACKJACK {
+        // A decision round for every hand the page was dealt into and not out of at once.
+        assert!(rounds >= 4, "{rounds} decision rounds");
+        assert!(
+            refusals >= 1,
+            "backing the dealer late was refused on the page"
+        );
+        assert_eq!(backed_rounds, 0, "no sparks at Blackjack");
+        assert!(
+            reveals_in >= rounds,
+            "{reveals_in} reveals for {rounds} rounds"
+        );
+    } else {
+        assert!(rounds >= 8, "{rounds} rounds");
+        assert!(refusals >= 7, "a refused tap was tried in most rounds");
+        assert!(backed_rounds >= 5, "the page backed its choice with sparks");
+        // The page revealed in every round it sealed in (a tie round it is not in has no seal).
+        assert!(reveals_in >= 8, "{reveals_in} reveals were proven in");
+    }
     // What the page worked out from the last proven leaf is what its proven balance changed by.
     let (owed, change) = (
         field(&settled, &["owed"]).as_str().map(str::to_string),
@@ -374,7 +421,7 @@ fn a_page_plays(play: GameId) {
         .iter()
         .map(|a| a.as_str().unwrap().parse().unwrap())
         .collect();
-    assert_eq!(split.len(), 8);
+    assert_eq!(split.len(), seats);
     assert!(world.sim.chain.kernel.tables.is_empty() && world.sim.chain.kernel.holds.is_empty());
 }
 
@@ -391,4 +438,9 @@ fn dragon_tiger_is_played_from_a_page() {
 #[test]
 fn craps_is_played_from_a_page() {
     a_page_plays(SKILL_CRAPS);
+}
+
+#[test]
+fn blackjack_is_played_from_a_page() {
+    a_page_plays(SKILL_BLACKJACK);
 }
