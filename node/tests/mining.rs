@@ -1115,7 +1115,10 @@ fn a_new_account_lands_its_first_minute_once_it_proves_that_minute_whole_and_onl
         (&second.key, second.mine(&sim, m)),
         (&old.key, old.mine(&sim, m)),
     ];
-    assert!(block(&mut sim, SECOND, claims).receipts.iter().all(|r| r.ok));
+    assert!(block(&mut sim, SECOND, claims)
+        .receipts
+        .iter()
+        .all(|r| r.ok));
 
     // Before the minute's list is fixed there is no share to land: refused at the mempool and
     // in a block.
@@ -1136,7 +1139,10 @@ fn a_new_account_lands_its_first_minute_once_it_proves_that_minute_whole_and_onl
         (&slow.key, slow.mine(&sim, m + 1)),
         (&second.key, second.mine(&sim, m + 1)),
     ];
-    assert!(block(&mut sim, SECOND, claims).receipts.iter().all(|r| r.ok));
+    assert!(block(&mut sim, SECOND, claims)
+        .receipts
+        .iter()
+        .all(|r| r.ok));
     // Minute m's list is fixed: every new account's share waits (decision 71).
     while sim.chain.mining.next_minute <= m {
         block(&mut sim, SECOND, Vec::new());
@@ -1212,7 +1218,10 @@ fn a_new_account_lands_its_first_minute_once_it_proves_that_minute_whole_and_onl
     // others wait. A first check must prove the first minute claimed, and covers at most two.
     run_to_minute(&mut sim, m + 2);
     let claims = vec![(&slow.key, slow.mine(&sim, m + 2))];
-    assert!(block(&mut sim, SECOND, claims).receipts.iter().all(|r| r.ok));
+    assert!(block(&mut sim, SECOND, claims)
+        .receipts
+        .iter()
+        .all(|r| r.ok));
     while sim.chain.mining.next_minute <= m + 1 {
         block(&mut sim, SECOND, Vec::new());
     }

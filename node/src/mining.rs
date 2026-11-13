@@ -792,7 +792,11 @@ impl Mining {
             .filter_map(|(&hr, h)| Some((hr, h.claims_of(account)?.marks)))
             .map(|(hr, marks)| {
                 let fixed = self.next_minute.saturating_sub(hr * clock.minutes);
-                let mask = if fixed >= 64 { u64::MAX } else { (1u64 << fixed) - 1 };
+                let mask = if fixed >= 64 {
+                    u64::MAX
+                } else {
+                    (1u64 << fixed) - 1
+                };
                 (marks & mask).count_ones()
             })
             .sum();
@@ -823,8 +827,7 @@ impl Mining {
         self.first_answerable(clock, account, minute, output, newcomer)?;
         let opened = self.opened.get(&minute).ok_or("mining/minute-not-open")?;
         let input = piece::input(chain, &opened.seed, &opened.beacon, minute, account);
-        piece::verify(&input, rules.piece_squarings, output, proof)
-            .map_err(|_| "mining/bad-proof")
+        piece::verify(&input, rules.piece_squarings, output, proof).map_err(|_| "mining/bad-proof")
     }
 
     fn globals(&self) -> Vec<u8> {
