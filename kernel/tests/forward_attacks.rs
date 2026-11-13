@@ -362,3 +362,45 @@ fn a_held_push_is_a_position_and_its_cost_is_the_pools_spread() {
     assert!(paid > 95_000 * MINE && paid < 96_000 * MINE);
     assert!(result > 3_800 * MINE as i128 && result < 4_000 * MINE as i128);
 }
+
+#[test]
+fn buying_a_step_of_the_floor_takes_a_push_of_half_held_for_two_windows() {
+    // The floor steps when the mean of thirty daily prices has stood at three floors at thirty
+    // daily closes, one after another (decision 124). From a price of two floors that is the
+    // price held half as high again for thirty days to bring the mean there, and thirty more
+    // while it stands: 59 days, where one window sufficed before.
+    let start = Pool::first().price();
+    let (mut low, mut high) = (0u128, 2_000_000 * MINE);
+    while high - low > MINE {
+        let mid = low + (high - low) / 2;
+        let mut q = Pool::first();
+        q.open(Side::Buy, mid);
+        if q.price() * 2 >= start * 3 {
+            high = mid;
+        } else {
+            low = mid;
+        }
+    }
+    let mut p = Pool::first();
+    let (shares, paid) = p.open(Side::Buy, high);
+    // If the price then falls back to where it began, what the push is left with: the MINE
+    // between the floors the step paid it, and its smaller sets at the old price.
+    let floor_after = p.price() / 2;
+    let set_after = forward::set_of(floor_after);
+    let stepped = shares * (SET - set_after);
+    let back = stepped + buy_pay(shares, set_after, floor_after, start);
+    println!(
+        "buying a step: {:.0} MINE posted and held 59 days; if the price falls back it keeps {:.0} MINE, a loss of {:.0}%",
+        mine(paid),
+        mine(back),
+        (paid - back) as f64 * 100.0 / paid as f64
+    );
+    // 415,000 MINE in a pool of a million, held twice as long as before; and if the price
+    // returns to where it began, 15% of it is lost.
+    assert!(
+        paid > 400_000 * MINE && paid < 430_000 * MINE,
+        "{}",
+        mine(paid)
+    );
+    assert!(back < paid && (13..=17).contains(&((paid - back) * 100 / paid)));
+}

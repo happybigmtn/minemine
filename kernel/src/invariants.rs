@@ -833,6 +833,18 @@ pub fn check_block(before: &State, after: &State, effects: &[Effect]) -> Result<
     {
         return Err(Breach::Forward("the pool's product fell"));
     }
+    // A position that a block changed is at its contract's set: what a step owes is paid, and
+    // the set brought down, before anything else is done with a position, so shares added to
+    // it are never owed a step they did not hold through. (A position no transaction has
+    // touched since a step keeps the old set until one does: a step walks no account.)
+    for (id, pos) in &after.positions {
+        let live = pos.contract == f1.contract && f1.open;
+        if live && before.positions.get(id) != Some(pos) && pos.set != f1.set {
+            return Err(Breach::Forward(
+                "a position was changed and left at an old set",
+            ));
+        }
+    }
     if f1.contract < f0.contract || (f1.contract == f0.contract && f1.floor < f0.floor) {
         return Err(Breach::Forward(
             "the floor fell, or a contract's number did",

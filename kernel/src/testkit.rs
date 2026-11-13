@@ -967,6 +967,14 @@ pub struct Failure {
     pub block: BlockInputs,
 }
 
+/// One block applied to a copy of a state, with no check of the invariants: for a test that
+/// begins from a state made wrong by hand, to show what the kernel does with it.
+pub fn step_unchecked(state: &State, inputs: &BlockInputs) -> (State, Vec<Effect>) {
+    let mut next = state.clone();
+    let effects = crate::apply::step(&mut next, inputs);
+    (next, effects)
+}
+
 /// Plays a script from genesis, checking every invariant after every block. `watch` sees each
 /// block with the states around it and its effects, for properties stated outside the kernel.
 pub fn play(

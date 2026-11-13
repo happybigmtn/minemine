@@ -392,6 +392,22 @@ pub struct ForwardParams {
     /// close of a whole position may be smaller. It bounds what rounding can do to a day's
     /// price (`docs/build/FORWARD-BUILD.md`).
     pub min_trade: Amount,
+    /// The maker adds depth, and the floor steps, only while the pool shows a price within
+    /// this many basis points of the last closed day's: 50 (decision 125) [H]. A push of the
+    /// price by `p` that has the maker add at the pushed price gains about `p` times its size
+    /// over two, and costs half a percent in fees: under a push of one percent it loses. A
+    /// push made in a day's last block moves that day's price half as far as the pool, so the
+    /// band is half of that.
+    pub depth_band_bps: u32,
+    /// Depth the schedule asks for is added over this many blocks: 100 [H].
+    pub depth_blocks: u32,
+    /// A session key's trade is refused if its own price is further than this many basis
+    /// points from the last closed day's: 200 (decision 122) [H]. An owner's key is not bound.
+    pub key_band_bps: u32,
+    /// The time the first contract's clock begins: until then no day of it closes and the bank
+    /// does not trade, and its life is counted from the first block at or after it. Zero is
+    /// genesis. A test network whose genesis sits before its start sets it to the start.
+    pub open_ms: u64,
     /// One of the forward's days, in milliseconds, counted from genesis. The real rule is a
     /// UTC day, 86,400,000. A staged launch on the test network compresses it.
     pub day_ms: u64,
@@ -433,6 +449,10 @@ impl ForwardParams {
             bank_lean_bps: 4_000,
             bank_lean_at_bps: 2_000,
             min_trade: MINE / 10,
+            depth_band_bps: 50,
+            depth_blocks: 100,
+            key_band_bps: 200,
+            open_ms: 0,
             day_ms: 86_400_000,
             life_days: 0,
             bank_blocks: 18_000,
@@ -656,6 +676,10 @@ impl Params {
                 || f.depth_days == 0
                 || f.day_ms == 0
                 || f.bank_blocks == 0
+                || f.depth_blocks == 0
+                || f.depth_band_bps > 10_000
+                || f.key_band_bps > 10_000
+                || f.maker_mine < f.depth_least
                 || f.depth_least == 0
                 || f.depth_least > f.depth_most
                 || f.maker_most_bps > 10_000

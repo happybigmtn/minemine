@@ -66,6 +66,11 @@ pub enum Refusal {
     FwdUnmet,
     /// The account has no such shares.
     FwdNoPosition,
+    /// A session key's trade whose own price is too far from the last closed day's.
+    FwdBand,
+    /// A sum of the forward's did not fit or would have gone below nothing, or the step left
+    /// one of its invariants broken. Everything the step changed was put back.
+    FwdFault,
     /// The division does not add up to the pool less the rake.
     SplitDoesNotAddUp,
     /// Staking has not opened.
@@ -410,6 +415,13 @@ pub enum Effect {
         account: AccountId,
         /// How much.
         mine: Amount,
+    },
+    /// A part of the forward's clock could not be carried out in this block and was left as
+    /// it was: 1 a day's close, 2 a step of the floor, 3 a slice of depth, 4 the bank's trade,
+    /// 5 the end of incubation.
+    FwdFaulted {
+        /// Which part.
+        part: u8,
     },
     /// Rewards in MINE were paid for a day (GDD 9.5; decision 116).
     RewardsPaid {

@@ -174,8 +174,10 @@ fn a_block_names_the_accounts_of_a_transfer_and_the_globals_and_nothing_else() {
         })],
     };
     let (_, changed) = apply_tracked(&mut state, &mine);
-    // Fifty miners and the treasury's key, and the globals.
-    assert_eq!(changed.len(), 52);
+    // Fifty miners and the treasury's key, the globals, and the forward's leaf, whose first
+    // contract's clock begins with the chain's first block.
+    assert_eq!(changed.len(), 53);
+    assert!(changed.contains(&Key::Forward));
     // The treasury sends one MINE to an account that exists: two accounts, and the globals.
     let send = BlockInputs {
         height: 2,

@@ -169,11 +169,12 @@ fn the_generator_reaches_every_rule() {
         "{all:?}"
     );
     assert!(all.owner_txs > 1_000 && all.many_owners > 1_000, "{all:?}");
+    // Steps of the floor need a price held for two windows, which these scripts' small accounts
+    // do not do: `properties_forward_scripts.rs` reaches them, with accounts that can.
     assert!(
         all.fwd_trades > 1_000
             && all.fwd_closes > 50
             && all.fwd_bank_trades > 1_000
-            && all.fwd_steps > 0
             && all.fwd_settled > 100
             && all.fwd_paid > 100,
         "{all:?}"

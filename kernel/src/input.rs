@@ -210,6 +210,13 @@ pub enum TxBody {
     /// Take what the forward owes the account: a settled contract's payout, or the MINE between
     /// the floors after a step.
     FwdClaim,
+    /// Have the forward pay another account what it owes it, into that account's own balance.
+    /// Anyone may: nothing can be taken by it, and it clears a settled contract's record when a
+    /// holder does not come back.
+    FwdPayOut {
+        /// The account paid.
+        account: AccountId,
+    },
     /// Ask for a session key on any terms a key may have, to be authorised after the same wait:
     /// how an owner that signs by a prompt grants more than a prompt may grant at once.
     AuthoriseLater {

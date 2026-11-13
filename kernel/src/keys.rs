@@ -219,7 +219,7 @@ pub(crate) fn price(s: &State, body: &TxBody) -> Result<(u8, Cost), Refusal> {
         TxBody::FwdClose { side, shares, .. } => {
             (TRADE, Cost::spend(s.forward_worth(*side, *shares)))
         }
-        TxBody::FwdClaim => (TRADE, Cost::FREE),
+        TxBody::FwdClaim | TxBody::FwdPayOut { .. } => (TRADE, Cost::FREE),
         TxBody::Transfer {
             asset: Asset::Mine,
             amount,

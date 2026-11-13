@@ -446,6 +446,10 @@ fn a_passkey_and_its_keys_drain(noise: &[u8]) -> (u128, Option<String>) {
     params.key_day_blocks = 25;
     params.key_life_blocks = 400;
     params.prompt_life_blocks = 200;
+    // The forward's pool at its settled depth: a session key trades only near the last day's
+    // price, and sixty MINE must not be a move of the price.
+    params.forward.depth_least = 1_000_000 * MINE;
+    params.forward.depth_most = 5_000_000 * MINE;
     let mut state = State::genesis(params).expect("the parameters begin a chain");
     let hour = state.params.epoch_ms;
     let (who, payer) = (id(8), id(1));

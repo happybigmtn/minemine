@@ -394,6 +394,22 @@ pub struct Forward {
     pub pool_in: Amount,
     /// Whether the depth has been doubled for the contract's last days.
     pub doubled: bool,
+    /// Whether the first contract's clock has begun (`ForwardParams::open_ms`).
+    pub started: bool,
+    /// The price the contract was listed at: twice its first floor. It stands for the last
+    /// closed day's price until the contract's first day has closed.
+    pub listed: Amount,
+    /// MINE the depth schedule has asked for and the maker has not yet put into the pool. It is
+    /// added a slice a block, while the pool shows a price near the last closed day's.
+    pub depth_due: Amount,
+    /// The most one block adds of it.
+    pub depth_slice: Amount,
+    /// Daily closes, one after another, at which the mean of a full window stood at the step's
+    /// threshold.
+    pub step_days: u32,
+    /// Whether a step of the floor is due: it is carried out in the first block where the pool
+    /// shows a price near the last closed day's.
+    pub step_due: bool,
     /// How many times the floor has stepped in this contract.
     pub steps: u32,
     /// The maker's MINE outside the pot.
