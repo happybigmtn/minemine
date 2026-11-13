@@ -932,3 +932,61 @@ fn the_vectors_on_file_are_what_this_node_makes() {
         "run with WRITE_VECTORS=1 to write them again"
     );
 }
+
+/// What headless Chromium really wrote, in the end-to-end run (`client/e2e/passkey.mjs`): every
+/// `clientDataJSON` is taken by the fixed-shape check for its own challenge and origin, and is
+/// refused for any other origin or challenge.
+#[test]
+fn what_chromium_wrote_has_the_fixed_shape() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../client/e2e/evidence/passkey/chromium-clientdata.json");
+    let kept = Json::parse(&std::fs::read_to_string(path).expect("the samples")).unwrap();
+    let origin = kept.get("origin").and_then(Json::as_str).unwrap();
+    let samples = kept.get("samples").and_then(Json::as_arr).unwrap();
+    assert!(samples.len() >= 6);
+    let unbase64 = |text: &str| -> [u8; 32] {
+        let value = |c: u8| match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'-' => 62,
+            _ => 63,
+        };
+        let mut bits = 0u32;
+        let mut have = 0;
+        let mut out = Vec::new();
+        for c in text.bytes() {
+            bits = bits << 6 | u32::from(value(c));
+            have += 6;
+            if have >= 8 {
+                have -= 8;
+                out.push((bits >> have) as u8);
+            }
+        }
+        out.try_into().expect("32 bytes")
+    };
+    for sample in samples {
+        let client =
+            mine_core::parse_hex(sample.get("clientData").and_then(Json::as_str).unwrap()).unwrap();
+        let text = String::from_utf8(client.clone()).unwrap();
+        let at = text.find("\"challenge\":\"").unwrap() + 13;
+        let challenge = unbase64(&text[at..at + 43]);
+        assert_eq!(
+            wallet::check_client_data(&client, &challenge, [origin].into_iter()),
+            Ok(()),
+            "{text}"
+        );
+        assert_eq!(
+            wallet::check_client_data(&client, &challenge, ["https://prrp.fun"].into_iter()),
+            Err(Refused::BadOrigin)
+        );
+        assert_eq!(
+            wallet::check_client_data(&client, &[7; 32], [origin].into_iter()),
+            Err(Refused::BadChallenge)
+        );
+        // The authenticator said the user was present and verified.
+        let auth =
+            mine_core::parse_hex(sample.get("authData").and_then(Json::as_str).unwrap()).unwrap();
+        assert_eq!(auth[32] & 5, 5);
+    }
+}

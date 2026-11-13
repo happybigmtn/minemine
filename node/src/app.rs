@@ -78,7 +78,7 @@ fn admissible_uncounted(state: &Chain, tx: &Tx, held: usize) -> bool {
 /// its own, and so a queue of its own: nothing it sends takes room from the account's key.
 /// An owner that signs by its proof has a queue of its own too, named by the account that
 /// owner names by itself, though it counts on the account's nonce: so no owner of an account
-/// can take another's place in a queue, and the strongest is picked first ([`Actor::pick`]).
+/// can take another's place in a queue, and the strongest is picked first ([`App::pick`]).
 type Queue = (Key, Option<Key>, Option<Key>, bool);
 /// A queue with how strong the owner that signed its transactions is among its account's.
 type Ranked<'a> = (&'a Queue, &'a BTreeMap<u64, Tx>, (u8, usize));
