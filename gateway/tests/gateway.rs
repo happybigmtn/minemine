@@ -746,9 +746,9 @@ fn a_tables_state_is_taken_only_from_its_own_leaf_at_the_verified_height() {
     );
 }
 
-/// Eight agents (as many as the game seats, if fewer) ask for `game` at the lobby and play a whole heat of it through the gateway, one
-/// of them a light client that checks every block and its table's proven leaf. Returns the
-/// agents' reports, the light agent's first.
+/// Eight agents (as many as the game seats, if fewer) ask for `game` at the lobby and play a
+/// whole heat of it through the gateway, each a light client that checks every block and its
+/// table's proven leaf. Returns the agents' reports.
 fn a_heat_of(game: mine_kernel::GameId) -> Vec<mine_gateway::agent::HeatReport> {
     let local = local(4);
     let genesis = Arc::new(local.genesis());
@@ -788,7 +788,8 @@ fn a_heat_of(game: mine_kernel::GameId) -> Vec<mine_gateway::agent::HeatReport> 
         .map(|i| {
             let (genesis, local) = (genesis.clone(), local.clone());
             thread::spawn(move || {
-                let mut agent = Agent::new(&genesis, vec![addr], 0, local.player_key(i), i == 0);
+                // Every agent a light client: only an agent that proves its table's leaf seals.
+                let mut agent = Agent::new(&genesis, vec![addr], 0, local.player_key(i), true);
                 agent.game = Some(game);
                 agent.play_heat(0, 0, i)
             })
@@ -1192,4 +1193,73 @@ fn the_standing_counts_no_more_mine_than_the_proven_supply_leaves_outside_the_po
         held > without,
         "{held} in accounts, {without} by the figure the page used"
     );
+}
+
+/// An agent releases its salt only on a leaf it proved that shows the table in the reveal window of
+/// the phase it sealed in, with its seal in the table's list. A gateway that claims the window
+/// early, by its word or by a leaf of another moment, gets nothing.
+#[test]
+fn an_agent_reveals_only_on_a_proven_leaf_of_its_own_reveal_window() {
+    use mine_gateway::agent::reveal_now;
+    let leaf = |stage: &str, phase: i64, seat: i64, hash: &str| {
+        Json::obj([
+            (
+                "summary",
+                Json::obj([
+                    ("table", Json::from("7")),
+                    ("stage", Json::obj([("t", Json::from(stage))])),
+                ]),
+            ),
+            ("heat", Json::obj([("phaseIndex", Json::Int(phase))])),
+            (
+                "seals",
+                Json::Arr(vec![Json::obj([
+                    ("seat", Json::Int(seat)),
+                    ("hash", Json::from(hash)),
+                ])]),
+            ),
+        ])
+    };
+    let good = leaf("reveal", 4, 2, "0xab");
+    assert!(reveal_now(Some(&good), 7, 2, 4, "0xab"));
+    // No proven leaf: what a gateway states, however it reads, releases nothing.
+    assert!(!reveal_now(None, 7, 2, 4, "0xab"));
+    // The window claimed early: the proven leaf still shows the sealing phase in play.
+    assert!(!reveal_now(
+        Some(&leaf("play", 4, 2, "0xab")),
+        7,
+        2,
+        4,
+        "0xab"
+    ));
+    assert!(!reveal_now(
+        Some(&leaf("house", 4, 2, "0xab")),
+        7,
+        2,
+        4,
+        "0xab"
+    ));
+    // Another phase's window, another table, a seal the chain did not take, another seat's seal.
+    assert!(!reveal_now(
+        Some(&leaf("reveal", 3, 2, "0xab")),
+        7,
+        2,
+        4,
+        "0xab"
+    ));
+    assert!(!reveal_now(Some(&good), 8, 2, 4, "0xab"));
+    assert!(!reveal_now(
+        Some(&leaf("reveal", 4, 2, "0xcd")),
+        7,
+        2,
+        4,
+        "0xab"
+    ));
+    assert!(!reveal_now(
+        Some(&leaf("reveal", 4, 1, "0xab")),
+        7,
+        2,
+        4,
+        "0xab"
+    ));
 }

@@ -258,6 +258,9 @@ fn a_page_plays(play: GameId) {
     let mut expected: Option<Vec<Action>> = None;
     let (mut rounds, mut reveals_in, mut refusals, mut backed_rounds) = (0, 0, 0, 0);
     let mut saw_own = false;
+    let mut lost_rounds = 0;
+    let mut lost_now = false;
+    let mut tried = 0;
     let mut settled = None;
     for _ in 0..4_000 {
         let mut txs = std::mem::take(&mut pending);
@@ -335,7 +338,9 @@ fn a_page_plays(play: GameId) {
                 let own = ["pick", "mine"]
                     .iter()
                     .any(|k| !field(table, &[k]).is_null());
-                if let (true, Some(list)) = (own, &expected) {
+                // (In the round whose last seal was lost the page shows its last tap, which the
+                // chain never took.)
+                if let (true, Some(list), false) = (own, &expected, lost_now) {
                     saw_own = true;
                     let want = list.len() as i64 - 1;
                     assert_eq!(field(table, &["kit", "backing"]).as_int(), Some(want));
@@ -349,7 +354,16 @@ fn a_page_plays(play: GameId) {
                 called = round;
                 rounds += 1;
                 let plan = taps(play, view, me);
-                for tap in &plan.taps {
+                // In the third round the last tap's seal never reaches the chain (it missed the
+                // close): the chain holds the seal before it, and the page must reveal that one.
+                let lost_last = rounds == 3;
+                let mut before_last = None;
+                for (i, tap) in plan.taps.iter().enumerate() {
+                    let last = i + 1 == plan.taps.len();
+                    if last && lost_last {
+                        let held = Json::parse(&page.sealing()).unwrap();
+                        before_last = Some(field(&held, &["actions"]).clone());
+                    }
                     let signed = page.act(&tap.to_json().canonical()).unwrap();
                     let json = Json::parse(&signed).unwrap();
                     assert!(field(&json, &["sealed"]).as_int().is_some());
@@ -361,8 +375,11 @@ fn a_page_plays(play: GameId) {
                         action.starts_with(r#"{"hash":"0x"#) && !action.contains(&tap.kind),
                         "a tap goes out as a seal that shows nothing of it: {action}"
                     );
-                    pending.push(tx);
+                    if !(last && lost_last) {
+                        pending.push(tx);
+                    }
                 }
+                tried += usize::from(plan.refused.is_some());
                 if let Some((bad, why)) = &plan.refused {
                     // The table would refuse it when the seals open: the page says why, sends
                     // nothing, and what it had sealed stands.
@@ -374,7 +391,17 @@ fn a_page_plays(play: GameId) {
                 if plan.sealed.len() > 1 {
                     backed_rounds += 1;
                 }
-                expected = Some(plan.sealed);
+                expected = Some(match before_last {
+                    Some(list) => list
+                        .as_arr()
+                        .unwrap()
+                        .iter()
+                        .map(|a| Action::from_json(a).unwrap())
+                        .collect(),
+                    None => plan.sealed,
+                });
+                lost_rounds += usize::from(lost_last);
+                lost_now = lost_last;
             }
             if !field(block, &["settled"]).is_null() {
                 settled = Some(field(block, &["settled"]).clone());
@@ -386,12 +413,18 @@ fn a_page_plays(play: GameId) {
     }
     let settled = settled.expect("the heat settled");
     assert!(saw_own, "the page saw its own sealed choice");
+    assert_eq!(
+        lost_rounds, 1,
+        "a round whose last seal missed the close was played"
+    );
     if play == SKILL_BLACKJACK {
         // A decision round for every hand the page was dealt into and not out of at once.
         assert!(rounds >= 4, "{rounds} decision rounds");
-        assert!(
-            refusals >= 1,
-            "backing the dealer late was refused on the page"
+        // Backing the dealer after a hand's first decision round was refused on the page every
+        // time it was tried (only in a hand the page stayed in past its first round).
+        assert_eq!(
+            refusals, tried,
+            "a late back of the dealer was refused on the page"
         );
         assert_eq!(backed_rounds, 0, "no sparks at Blackjack");
         assert!(

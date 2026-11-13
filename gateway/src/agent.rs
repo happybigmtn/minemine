@@ -517,10 +517,7 @@ impl Agent {
             let mut pairs = vec![
                 ("t", Json::from("sub")),
                 ("full", Json::Bool(light)),
-                // A table's leaf comes with every block once a table is named: a light agent
-                // proves it, and one that is not takes it on the gateway's word, as it takes the
-                // view. A sealed phase's number and state are read from it.
-                ("proofs", Json::Bool(light || table.is_some())),
+                ("proofs", Json::Bool(light)),
             ];
             if let Some(table) = table {
                 pairs.push(("table", Json::Int(table as i64)));
@@ -551,8 +548,9 @@ impl Agent {
         let mut started: Option<(Instant, i64)> = None;
         let mut acting = 0usize;
         let mut gate = OpenGate::new(MAX_LINKS, Duration::from_millis(ROUND_FLOOR_MS));
-        // The sealed phase it last sealed in, and the reveal it owes for it, once sent.
-        let mut sealed: Option<(i64, Action, bool)> = None;
+        // The sealed phase it last sealed in, the seal's hash, the reveal it owes, and whether
+        // it was sent.
+        let mut sealed: Option<(i64, String, Action, bool)> = None;
         loop {
             let Some(message) = self.conn.until("block") else {
                 // What was sent to a gateway that died may never have reached a block.
@@ -653,20 +651,16 @@ impl Agent {
             // came with no certificate, or with no proof of the table, moves it to nothing. An
             // agent that is not a light client has only the gateway's word, and says so.
             let stated = table_view.get("summary").unwrap_or(&Json::Null);
-            let stated_leaf = message
-                .get("leaf")
-                .and_then(Json::as_str)
-                .and_then(parse_hex)
-                .and_then(|b| String::from_utf8(b).ok())
-                .and_then(|t| Json::parse(&t).ok());
-            let (summary, leaf) = match (&self.light, &verified) {
-                (None, _) => (stated, stated_leaf.as_ref()),
+            // The leaf is the one proven under the root of a final block this agent verified,
+            // and nothing a gateway states: a seal is built and a salt released only from it.
+            let (summary, proven) = match (&self.light, &verified) {
+                (None, _) => (stated, None),
                 (Some(_), Some((Seen::Final(_), Some(leaf)))) => {
                     (leaf.get("summary").unwrap_or(&Json::Null), Some(leaf))
                 }
                 (Some(_), _) => continue,
             };
-            let heat = leaf.and_then(|l| l.get("heat")).unwrap_or(&Json::Null);
+            let heat = proven.and_then(|l| l.get("heat")).unwrap_or(&Json::Null);
             let phase_index = heat.get("phaseIndex").and_then(Json::as_int);
             if str_field(summary, "table") != id.to_string() {
                 continue;
@@ -680,8 +674,8 @@ impl Agent {
             match str_field(stage, "t") {
                 "reveal" => {
                     // The reveal of what it sealed, once, when the window for its phase opens.
-                    if let Some((phase, reveal, sent @ false)) = &mut sealed {
-                        if phase_index == Some(*phase) {
+                    if let Some((phase, hash, reveal, sent @ false)) = &mut sealed {
+                        if reveal_now(proven, id, my_seat, *phase, hash) {
                             *sent = true;
                             self.seq += 1;
                             report.tx_bytes += self.submit(Call::Play(PlayCall::Act {
@@ -724,7 +718,9 @@ impl Agent {
                     if view.phase.sealed {
                         let game =
                             mine_table::games::game(GameId(int_field(summary, "game") as u32));
-                        let (Some(game), Some(phase)) = (game, phase_index) else {
+                        // Only an agent that proves the table's leaf seals: an agent on a gateway's
+                        // word sends nothing in a sealed phase, as a move in the clear would show.
+                        let (Some(game), Some(phase), Some(_)) = (game, phase_index, proven) else {
                             continue;
                         };
                         if sealed.as_ref().is_some_and(|(p, ..)| *p == phase)
@@ -748,7 +744,8 @@ impl Agent {
                         let salt = draw(b"draupnir/agent/salt");
                         let (seal, reveal) =
                             seal_and_reveal(id, phase as usize, my_seat, &salt, &list);
-                        sealed = Some((phase, reveal, false));
+                        let hash = seal.str("hash").unwrap_or("").to_string();
+                        sealed = Some((phase, hash, reveal, false));
                         self.seq += 1;
                         report.tx_bytes += self.submit(Call::Play(PlayCall::Act {
                             table: id,
@@ -789,6 +786,33 @@ impl Agent {
             }
         }
     }
+}
+
+/// Whether an agent releases the salt of its seal for `phase` at `table`: only when `proven`, a
+/// table leaf proven under a final block this agent verified, shows that very table in its
+/// reveal window for that phase (`Stage::Reveal`, entered by the chain only once the phase's clock
+/// has ended), with this seat's seal of `hash` taken into the table's list. A gateway's word, a
+/// stale leaf of the sealing phase, another phase's window or a seal the chain never took
+/// releases nothing.
+pub fn reveal_now(proven: Option<&Json>, table: u64, seat: usize, phase: i64, hash: &str) -> bool {
+    let Some(leaf) = proven else {
+        return false;
+    };
+    let summary = leaf.get("summary").unwrap_or(&Json::Null);
+    let stage = summary.get("stage").unwrap_or(&Json::Null);
+    let heat = leaf.get("heat").unwrap_or(&Json::Null);
+    str_field(summary, "table") == table.to_string()
+        && str_field(stage, "t") == "reveal"
+        && heat.get("phaseIndex").and_then(Json::as_int) == Some(phase)
+        && leaf
+            .get("seals")
+            .and_then(Json::as_arr)
+            .unwrap_or(&[])
+            .iter()
+            .any(|s| {
+                s.get("seat").and_then(Json::as_int) == Some(seat as i64)
+                    && s.get("hash").and_then(Json::as_str) == Some(hash)
+            })
 }
 
 /// The value at a percentile of a sorted list.

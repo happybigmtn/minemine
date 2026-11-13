@@ -62,6 +62,10 @@ pub struct Sealing {
     pub phase: u64,
     /// Every action sealed so far in the phase, in order: the last seal covers them all.
     pub actions: Vec<Action>,
+    /// Every list this device sealed in the phase, the last one last. The chain may have taken an
+    /// earlier seal than the last (a tap whose seal missed the close): the reveal is of the list
+    /// whose hash the proven leaf holds.
+    earlier: Vec<Vec<Action>>,
     /// The height of each reveal sent, at most two.
     reveals: Vec<u64>,
     /// Whether a proven leaf has shown this seat's seal taken.
@@ -95,6 +99,7 @@ impl Sealing {
                 .iter()
                 .map(|a| Action::from_json(a).ok())
                 .collect::<Option<Vec<_>>>()?,
+            earlier: Vec::new(),
             reveals: Vec::new(),
             held: false,
             outcome: None,
@@ -1127,10 +1132,18 @@ impl Session {
         // In a sealed phase the action does not go out: a seal of every action of the phase so
         // far does, and replaces the last one. The actions are revealed when the window opens.
         if let Some((phase, true)) = now {
-            let mut actions = match &self.sealing {
-                Some(s) if s.table == id && s.phase == phase => s.actions.clone(),
-                _ => Vec::new(),
+            let (mut actions, mut earlier) = match &self.sealing {
+                Some(s) if s.table == id && s.phase == phase => {
+                    let mut earlier = s.earlier.clone();
+                    earlier.push(s.actions.clone());
+                    (s.actions.clone(), earlier)
+                }
+                _ => (Vec::new(), Vec::new()),
             };
+            // A bounded record: a phase has at most a handful of taps that matter.
+            if earlier.len() > 32 {
+                earlier.remove(0);
+            }
             actions.push(parsed);
             // What goes under the seal is the game's own short form of the round's actions (a
             // skill table's is the choice, once more for each spark): the engine is handed the
@@ -1153,6 +1166,7 @@ impl Session {
                 table: id,
                 phase,
                 actions,
+                earlier,
                 reveals: Vec::new(),
                 held: false,
                 outcome: None,
@@ -1648,8 +1662,19 @@ impl Session {
             };
             if due {
                 let salt = self.salt(id, sealing.phase);
-                let (_, reveal) =
-                    seal_and_reveal(id, sealing.phase as usize, seat, &salt, &sealing.actions);
+                // The list under the seal the chain took: the last one sealed, or an earlier one
+                // when the last seal missed the close.
+                let taken = mine.and_then(|s| s.get("hash")).and_then(Json::as_str);
+                let hash_of = |list: &[Action]| {
+                    let (seal, _) = seal_and_reveal(id, sealing.phase as usize, seat, &salt, list);
+                    seal.str("hash").map(str::to_string)
+                };
+                let list = std::iter::once(&sealing.actions)
+                    .chain(sealing.earlier.iter().rev())
+                    .find(|l| taken.is_some() && hash_of(l).as_deref() == taken)
+                    .unwrap_or(&sealing.actions)
+                    .clone();
+                let (_, reveal) = seal_and_reveal(id, sealing.phase as usize, seat, &salt, &list);
                 self.seq += 1;
                 let call = Call::Play(PlayCall::Act {
                     table: id,
