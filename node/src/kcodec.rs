@@ -845,6 +845,8 @@ pub struct Market {
     pub genesis: u128,
     /// MINE mined and checked.
     pub mined: u128,
+    /// MINE credited to the treasury: one for one with what is mined.
+    pub treasury_credit: u128,
     /// MINE burned.
     pub burned: u128,
     /// Embers made.
@@ -853,6 +855,8 @@ pub struct Market {
     pub embers_destroyed: u128,
     /// MINE of mining shares not yet checked.
     pub unchecked: u128,
+    /// MINE of voided shares that could not be taken back, owed by the accounts that claimed it.
+    pub owed: u128,
     /// Whether staking has opened.
     pub staking_open: bool,
     /// The pool's Embers.
@@ -876,8 +880,8 @@ pub struct Market {
 pub fn read_market(leaf: &[u8]) -> Option<Market> {
     let mut r = Reader::new(leaf);
     let (height, time_ms, epoch, day) = (r.u64()?, r.u64()?, r.u64()?, r.u64()?);
-    let (genesis, mined, _treasury_credit, burned) = (r.u128()?, r.u128()?, r.u128()?, r.u128()?);
-    let (embers, embers_destroyed, unchecked, _owed) = (r.u128()?, r.u128()?, r.u128()?, r.u128()?);
+    let (genesis, mined, treasury_credit, burned) = (r.u128()?, r.u128()?, r.u128()?, r.u128()?);
+    let (embers, embers_destroyed, unchecked, owed) = (r.u128()?, r.u128()?, r.u128()?, r.u128()?);
     // The rule-bound accounts, one balance each.
     for _ in 0..RULE_ACCOUNTS {
         r.u128()?;
@@ -911,10 +915,12 @@ pub fn read_market(leaf: &[u8]) -> Option<Market> {
         day,
         genesis,
         mined,
+        treasury_credit,
         burned,
         embers,
         embers_destroyed,
         unchecked,
+        owed,
         staking_open,
         pool_embers: r.u128()?,
         pool_mine: r.u128()?,

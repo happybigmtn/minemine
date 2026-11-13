@@ -1121,3 +1121,45 @@ fn which_accounts_an_owner_has_is_one_read_however_many_accounts_there_are() {
     }
     assert!(refused);
 }
+
+/// What a page holds a gateway's standing to. A local network's players hold ordinary MINE the
+/// treasury sent them out of its credit, which is issued one for one with what is mined: so the
+/// MINE in accounts is inside the kernel's whole issue less the pool and the bank, and outside
+/// a figure that leaves the treasury's credit out. The page used that smaller figure and so
+/// called every honest gateway's count wrong (`client/src/island.ts`, `standingRefuted`).
+#[test]
+fn the_standing_counts_no_more_mine_than_the_proven_supply_leaves_outside_the_pool() {
+    // The devnet's shape: 256 players, of whom the first 60 are paid by the treasury.
+    let chain = Local {
+        players: 256,
+        ..local(4)
+    }
+    .chain();
+    let s = &chain.kernel;
+    let standing = mine_gateway::island::standing(s);
+    let held: u128 = standing
+        .get("mine")
+        .and_then(|m| m.get("held"))
+        .and_then(Json::as_str)
+        .expect("enough holders for a total")
+        .parse()
+        .unwrap();
+    assert!(held > 0);
+    let m = mine_node::kcodec::read_market(&mine_node::kcodec::globals(s)).expect("the leaf reads");
+    assert_eq!(m.treasury_credit, m.mined);
+    assert_eq!(m.treasury_credit, s.supply.treasury_credit);
+    assert_eq!(m.owed, s.supply.owed);
+    let issued = m.genesis + m.mined + m.treasury_credit + m.unchecked + m.owed - m.burned;
+    assert_eq!(issued, mine_kernel::invariants::issued_mine(s));
+    let outside = issued - m.pool_mine - m.bank_mine;
+    assert!(
+        held <= outside,
+        "{held} in accounts, {outside} outside the pool"
+    );
+    // Without the treasury's credit the bound is too small for an honest count.
+    let without = outside - m.treasury_credit;
+    assert!(
+        held > without,
+        "{held} in accounts, {without} by the figure the page used"
+    );
+}
