@@ -198,7 +198,7 @@ fn taps(play: GameId, view: &Json, me: usize, variant: usize) -> Taps {
             Action::new(&format!("d{high}")),
             Action::new(&format!(
                 "{}{low}",
-                if variant % 2 == 0 { 't' } else { 'd' }
+                if variant.is_multiple_of(2) { 't' } else { 'd' }
             )),
             spent.map(|c| (Action::new(&format!("d{c}")), "not allowed now")),
         )
