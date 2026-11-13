@@ -54,7 +54,7 @@ fn scripted(play: GameId, state: &Json, seat: usize, round: usize) -> Action {
         let card = (1..=8).find(|c| tie || !played.contains(c)).unwrap_or(1);
         Action::new(&format!(
             "{}{card}",
-            if (seat + round) % 2 == 0 { 'd' } else { 't' }
+            if (seat + round).is_multiple_of(2) { 'd' } else { 't' }
         ))
     } else {
         let choices = ["pass", "dont", "y6", "n4", "y8", "n10", "y5"];
