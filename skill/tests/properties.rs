@@ -280,11 +280,21 @@ impl Table for Sprint {
         let more: &[(&str, i64)] = match pick % 7 {
             0 => &[],
             1 => &[("ante", 2)],
-            2 => &[("ante", 100_000), ("kick", 8), ("floorLo", 9), ("floorHi", 16)],
+            2 => &[
+                ("ante", 100_000),
+                ("kick", 8),
+                ("floorLo", 9),
+                ("floorHi", 16),
+            ],
             3 => &[("floorLo", 0), ("floorHi", 0)],
             4 => &[("rounds", 4), ("places", 1), ("finish", 6), ("early", 3)],
             5 => &[("places", 2), ("kick", 0), ("ante", 33)],
-            _ => &[("rounds", 5), ("floorLo", 1), ("floorHi", 1), ("ante", 99_991)],
+            _ => &[
+                ("rounds", 5),
+                ("floorLo", 1),
+                ("floorHi", 1),
+                ("ante", 99_991),
+            ],
         };
         obj(&[&quick[..], more].concat())
     }
@@ -754,11 +764,24 @@ fn sprint_level(seed: i32) -> bool {
         tally: None,
         room: None,
         // Places pay one part each when level: no slip and no floor, so equal cards stay level.
-        options: obj(&[("pickMs", 1000), ("openMs", 10), ("payMs", 10), ("kick", 0), ("floorLo", 0), ("floorHi", 0)]),
+        options: obj(&[
+            ("pickMs", 1000),
+            ("openMs", 10),
+            ("payMs", 10),
+            ("kick", 0),
+            ("floorLo", 0),
+            ("floorHi", 0),
+        ]),
     };
     let mut heat = Heat::new(game, "h", config, SeedSource::Local(seed.to_string())).unwrap();
     for i in 0..3 {
-        heat.join(SeatInit { name: format!("s{i}"), bot: false, key: None, paid: None }).unwrap();
+        heat.join(SeatInit {
+            name: format!("s{i}"),
+            bot: false,
+            key: None,
+            paid: None,
+        })
+        .unwrap();
     }
     let mut rng = Rng::seeded(seed);
     let mut now = 0;

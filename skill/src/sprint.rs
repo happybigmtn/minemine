@@ -347,9 +347,7 @@ fn floor_of(o: &Options, rng: &mut Rng) -> i64 {
 
 /// A seat's cards left, low to high.
 pub fn hand_of(s: &State, seat: Seat) -> Vec<i64> {
-    (1..=HAND)
-        .filter(|r| !s.played[seat].contains(r))
-        .collect()
+    (1..=HAND).filter(|r| !s.played[seat].contains(r)).collect()
 }
 
 /// The rules of Sprint with mutation `M` (0: the table as it is).
@@ -632,10 +630,7 @@ impl<const M: u8> GameModule for Rules<M> {
             ("measure", Json::Int(s.measure)),
             ("purse", Json::Int(1)),
             ("floor", Json::Int(s.floor)),
-            (
-                "floors",
-                Json::arr([s.o.floor_lo, s.o.floor_hi]),
-            ),
+            ("floors", Json::arr([s.o.floor_lo, s.o.floor_hi])),
             ("kick", Json::Int(s.o.kick)),
             ("parts", read::ints_json(parts_for(s.o.places))),
             (
@@ -764,9 +759,16 @@ pub fn state_from_json(j: &Json) -> Option<State> {
         })
         && s.sealed.iter().all(|&c| c == 0 || card(&c))
         && s.out.as_ref().is_none_or(|out| {
-            [&out.cards, &out.kicks, &out.totals, &out.place, &out.parts, &out.gains]
-                .iter()
-                .all(|v| v.len() == n)
+            [
+                &out.cards,
+                &out.kicks,
+                &out.totals,
+                &out.place,
+                &out.parts,
+                &out.gains,
+            ]
+            .iter()
+            .all(|v| v.len() == n)
         });
     let bounded = (0..=most).contains(&s.pot)
         && s.measure == 1

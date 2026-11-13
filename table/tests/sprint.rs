@@ -252,7 +252,10 @@ fn a_lone_newcomers_sprint_table_is_seated_at_once_and_plays_to_settlement() {
     assert_eq!(rounds.len(), 8, "{rounds:?}");
     assert!(floors.iter().all(|f| (5..=11).contains(f)) && floors.len() > 1);
     let (scores, penalties, split) = settled(&all, table).expect("the heat settled");
-    assert_eq!(sim.tables.stats.missed, 0, "nobody missed a reveal or a link");
+    assert_eq!(
+        sim.tables.stats.missed, 0,
+        "nobody missed a reveal or a link"
+    );
     assert!(penalties.iter().all(|p| *p == 0));
     // Two places are paid, to the best two scores (a level score shares by the last draw).
     let mut best = scores.clone();
@@ -265,7 +268,10 @@ fn a_lone_newcomers_sprint_table_is_seated_at_once_and_plays_to_settlement() {
             assert_eq!(*paid, 0, "{scores:?} {split:?}");
         }
     }
-    assert!(scores.iter().zip(&seats).any(|(s, h)| *h && *s > 0), "the house moved");
+    assert!(
+        scores.iter().zip(&seats).any(|(s, h)| *h && *s > 0),
+        "the house moved"
+    );
     // MINE is conserved through the kernel: six buy-ins in, the pool less the rake and at most
     // two units of dust a seat out, and the bot pool and the newcomer hold exactly what they won.
     let n = seats.len() as u128;
@@ -367,7 +373,11 @@ fn a_sprint_seat_that_seals_and_stays_silent_has_its_biggest_card_spent_and_scor
     let s = state(&sim, table);
     let played = lists(s.get("played").unwrap());
     assert_eq!(played[0], [3]);
-    assert_eq!(played[1], [8], "the silent seat's 8 is spent, not the 1 it sealed");
+    assert_eq!(
+        played[1],
+        [8],
+        "the silent seat's 8 is spent, not the 1 it sealed"
+    );
     assert_eq!(
         played[2],
         [1],
@@ -375,7 +385,11 @@ fn a_sprint_seat_that_seals_and_stays_silent_has_its_biggest_card_spent_and_scor
     );
     let t = sim.tables.table(table).unwrap();
     assert_eq!(ints(t.summary().get("misses").unwrap()), [0, 1, 0]);
-    assert_eq!(t.adjusted()[1], 0, "the silent seat scores nothing that round");
+    assert_eq!(
+        t.adjusted()[1],
+        0,
+        "the silent seat scores nothing that round"
+    );
 }
 
 #[test]
@@ -385,7 +399,10 @@ fn a_device_seals_its_newest_card_once_and_keeps_its_seal_when_a_tap_is_refused(
     let digest = leaf(&sim, table).get("heat").unwrap().clone();
     assert!((g.sealed_now)(&digest));
     let taps = [Action::new("c8"), Action::new("c2"), Action::new("c5")];
-    assert_eq!((g.sealed_list)(&digest, 0, &taps), Ok(vec![Action::new("c5")]));
+    assert_eq!(
+        (g.sealed_list)(&digest, 0, &taps),
+        Ok(vec![Action::new("c5")])
+    );
     assert_eq!((g.sealed_list)(&digest, 0, &[]), Ok(Vec::new()));
     // A card that is not a card is refused with the game's reason; the device keeps its seal.
     let bad = [Action::new("c5"), Action::new("c9")];
@@ -408,7 +425,14 @@ fn first_slips(salt: Option<(u64, u8)>) -> (u64, Vec<u8>, Vec<i64>, i64) {
     let (mut sim, table) = people_table(3);
     sim.salt = salt;
     let reveals: Vec<Action> = (0..3)
-        .map(|seat| seal(&mut sim, table, seat, &[Action::new(&format!("c{}", seat + 2))]))
+        .map(|seat| {
+            seal(
+                &mut sim,
+                table,
+                seat,
+                &[Action::new(&format!("c{}", seat + 2))],
+            )
+        })
         .collect();
     until(&mut sim, table, "reveal");
     for (seat, r) in reveals.iter().enumerate() {
@@ -432,7 +456,12 @@ fn first_slips(salt: Option<(u64, u8)>) -> (u64, Vec<u8>, Vec<i64>, i64) {
         }
         if let Some(k) = &slips {
             if s.get("round").unwrap().as_int() == Some(1) {
-                return (named, at_close, k.clone(), s.get("floor").unwrap().as_int().unwrap());
+                return (
+                    named,
+                    at_close,
+                    k.clone(),
+                    s.get("floor").unwrap().as_int().unwrap(),
+                );
             }
         }
         sim.block(200, Vec::new());
@@ -451,13 +480,24 @@ fn nothing_fixed_before_the_windows_close_names_the_slips_or_the_next_floor() {
     for salt in 0..40u8 {
         let (n, l, k, f) = first_slips(Some((named, salt)));
         assert_eq!(n, named);
-        assert_eq!(l, leaf, "the worlds are the same until the window has closed");
+        assert_eq!(
+            l, leaf,
+            "the worlds are the same until the window has closed"
+        );
         seen.insert(k);
         floors.insert(f);
     }
     // 125 sets of three slips; 41 worlds draw many of them, and several next floors.
-    assert!(seen.len() >= 20, "41 worlds drew {} sets of slips", seen.len());
-    assert!(floors.len() >= 4, "41 worlds drew {} next floors", floors.len());
+    assert!(
+        seen.len() >= 20,
+        "41 worlds drew {} sets of slips",
+        seen.len()
+    );
+    assert!(
+        floors.len() >= 4,
+        "41 worlds drew {} next floors",
+        floors.len()
+    );
     // A world that differs only in a seed after the named view draws the same slips.
     let (_, l, k, f) = first_slips(Some((named + 1, 9)));
     assert_eq!((l, k, f), (leaf, slips, floor));
