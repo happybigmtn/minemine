@@ -106,6 +106,10 @@ pub enum Refusal {
     BadMinute,
     /// The hour is already final or cannot yet be, or the accounts that passed are out of order.
     BadCheck,
+    /// A first check for an account that has passed a check, that is the fleet's or the
+    /// project's, that has nothing waiting, or that has been credited more minutes than a first
+    /// check covers.
+    BadFirstCheck,
     /// A change announced with too little notice, out of range, or with too many already waiting.
     BadNotice,
     /// The key that signed is not a session key of the account, or the key to revoke is not one.
@@ -203,6 +207,15 @@ pub enum Effect {
         /// What waits for the hour's check without having landed, with what was kept back
         /// against debts.
         waiting: Amount,
+    },
+    /// A new account's first check passed and its waiting shares landed.
+    FirstChecked {
+        /// The account.
+        account: AccountId,
+        /// What landed in it as provisional MINE, with what was kept back against a debt.
+        landed: Amount,
+        /// The minutes it was for.
+        minutes: u8,
     },
     /// An hour's check voided shares.
     Voided {

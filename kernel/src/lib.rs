@@ -49,8 +49,8 @@ pub mod types;
 pub use apply::{apply, apply_in_place, apply_tracked, Key};
 pub use effect::{Effect, Refusal, Returned};
 pub use input::{
-    Authority, Beacon, BlockInputs, ChainInput, Change, HourCheck, Item, KeyGrant, MinerShare,
-    MiningClose, MinuteShares, Signed, TableInput, Tx, TxBody,
+    Authority, Beacon, BlockInputs, ChainInput, Change, FirstCheck, HourCheck, Item, KeyGrant,
+    MinerShare, MiningClose, MinuteShares, Signed, TableInput, Tx, TxBody,
 };
 pub use keys::{Authoriser, KeyRing, Prompted, SessionKey};
 pub use num::Amount;

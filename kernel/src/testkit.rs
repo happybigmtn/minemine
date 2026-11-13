@@ -8,8 +8,8 @@
 
 use crate::effect::Effect;
 use crate::input::{
-    Authority, Beacon, BlockInputs, ChainInput, Change, HourCheck, Item, KeyGrant, MinerShare,
-    MiningClose, MinuteShares, TableInput, Tx, TxBody,
+    Authority, Beacon, BlockInputs, ChainInput, Change, FirstCheck, HourCheck, Item, KeyGrant,
+    MinerShare, MiningClose, MinuteShares, TableInput, Tx, TxBody,
 };
 use crate::invariants::{check_block, Breach};
 use crate::num::{part, Amount};
@@ -874,6 +874,9 @@ pub fn block(g: &mut Script, s: &State) -> BlockInputs {
             12 => Item::Mining(mining(g, s)),
             13 => Item::Minute(minute(g, s)),
             14 => Item::Check(check(g, s)),
+            15 if g.below(2) == 0 => Item::FirstCheck(FirstCheck {
+                account: miners(g).first().copied().unwrap_or(id(1)),
+            }),
             _ => Item::Chain(chain(g, s)),
         });
     }

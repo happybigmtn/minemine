@@ -8,7 +8,8 @@ mod common;
 use common::*;
 use mine_kernel::state::Share;
 use mine_kernel::{
-    AccountId, Asset, Effect, HourCheck, Item, MiningClose, MinuteShares, Refusal, TxBody, MINE,
+    AccountId, Asset, Effect, FirstCheck, HourCheck, Item, MiningClose, MinuteShares, Refusal,
+    TxBody, MINE,
 };
 
 fn landing(epoch: u64, minute: u8, accounts: &[AccountId]) -> Item {
@@ -436,4 +437,196 @@ fn a_fleet_accounts_shares_wait_for_the_check_and_go_to_the_faucet_and_the_bots(
         c.rule(mine_kernel::RuleAccount::Bots) - bots,
         250 * MINE - ratio(250 * MINE, 2, 3) + 25 * MINE
     );
+}
+
+fn first(account: AccountId) -> Item {
+    Item::FirstCheck(FirstCheck { account })
+}
+
+#[test]
+fn a_first_check_lands_a_new_accounts_share_at_once_and_its_hour_counts_it_once() {
+    let mut c = Chain::settled();
+    c.after(MINUTE, vec![]);
+    c.ok(vec![landing(0, 0, &[u(1)])]);
+    // Nothing lands before a check passes (decision 71).
+    assert!(!c.s.accounts.contains_key(&u(1)));
+    let effects = c.ok(vec![first(u(1))]);
+    assert_eq!(
+        effects,
+        vec![Effect::FirstChecked {
+            account: u(1),
+            landed: 250 * MINE,
+            minutes: 1,
+        }]
+    );
+    // It is in the account at once, provisional, and counted as checked (decision 75).
+    assert_eq!(c.mined_of(u(1)), (0, 250 * MINE));
+    let a = &c.s.accounts[&u(1)];
+    assert_eq!((a.checked, a.open_shares), (250 * MINE, 1));
+    assert_eq!(c.s.mining.pending, 0);
+    assert_eq!(c.s.supply.unchecked, 250 * MINE);
+    // Nothing is created by it: no MINE is mined and the treasury is credited nothing yet.
+    assert_eq!((c.s.supply.mined, c.s.supply.treasury_credit), (0, 0));
+    assert_eq!(
+        c.s.shares[&(0, u(1))],
+        Share {
+            minutes: 1,
+            landed: 250 * MINE,
+            first: 250 * MINE,
+            ..Share::default()
+        }
+    );
+    // Its next minute lands as the minute closes (decision 68).
+    let effects = c.at(
+        c.time_of(0, 0) + 2 * MINUTE,
+        None,
+        vec![landing(0, 1, &[u(1)])],
+    );
+    assert_clean(&effects);
+    assert_eq!(c.mined_of(u(1)), (0, 500 * MINE));
+    // The hour's check makes both final, and pays neither twice.
+    to_check(&mut c, 0);
+    let effects = c.ok(vec![check(0, &[u(1)])]);
+    assert_eq!(
+        effects,
+        vec![Effect::Mined {
+            epoch: 0,
+            miners: 500 * MINE,
+            treasury: 500 * MINE,
+            builders: 250 * MINE,
+            shares: 2,
+        }]
+    );
+    assert_eq!(c.mined_of(u(1)), (500 * MINE, 0));
+    assert_eq!(c.s.accounts[&u(1)].checked, 500 * MINE);
+    assert_eq!(c.s.supply.unchecked, 0);
+    assert_eq!(c.s.supply.mined, 500 * MINE);
+}
+
+#[test]
+fn a_first_check_lands_exactly_the_minutes_equal_share_and_the_others_keep_theirs() {
+    let mut c = Chain::settled();
+    c.after(MINUTE, vec![]);
+    c.ok(vec![landing(0, 0, &[u(1), u(2), u(3), u(4)])]);
+    c.ok(vec![first(u(2))]);
+    assert_eq!(c.mined_of(u(2)), (0, 625 * MINE / 10));
+    for n in [1, 3, 4] {
+        assert_eq!(c.s.shares[&(0, u(n))].waiting, 625 * MINE / 10);
+        assert!(!c.s.accounts.contains_key(&u(n)));
+    }
+    // What waits and what landed is the minute's pool, no more.
+    assert_eq!(add_up(&c), 250 * MINE);
+    to_check(&mut c, 0);
+    c.ok(vec![check(0, &[u(1), u(2), u(3), u(4)])]);
+    assert_eq!(c.s.supply.mined, 250 * MINE);
+    for n in 1..=4 {
+        assert_eq!(c.credited_of(u(n)), 625 * MINE / 10);
+    }
+}
+
+/// Everything credited to miners and not yet final: what landed, what waits, what was kept back.
+fn add_up(c: &Chain) -> u128 {
+    c.s.supply.unchecked + c.s.mining.pending + c.s.supply.owed
+}
+
+#[test]
+fn a_first_check_is_refused_twice_after_a_check_for_the_projects_keys_with_nothing_waiting_or_too_late(
+) {
+    let mut c = Chain::settled();
+    // Nothing credited: nothing to check.
+    c.refuse_item(first(u(1)), Refusal::BadFirstCheck);
+    c.after(MINUTE, vec![]);
+    let mut four = [u(1), u(2), fleet(0), treasury()];
+    four.sort();
+    c.ok(vec![landing(0, 0, &four)]);
+    // The fleet's shares always wait for the hour; the project's other keys mine nothing.
+    c.refuse_item(first(fleet(0)), Refusal::BadFirstCheck);
+    c.refuse_item(first(treasury()), Refusal::BadFirstCheck);
+    c.ok(vec![first(u(1))]);
+    // Once only: the answer replayed, in a later block or the same one.
+    c.refuse_item(first(u(1)), Refusal::BadFirstCheck);
+    let effects = c.block(vec![first(u(2)), first(u(2))]);
+    assert_eq!(refusals(&effects), vec![(1, Refusal::BadFirstCheck)]);
+    // An account with three minutes credited is past what a first check covers: it waits for
+    // its hour's check.
+    c.at(
+        c.time_of(0, 0) + 2 * MINUTE,
+        None,
+        vec![landing(0, 1, &[u(3)])],
+    );
+    c.at(
+        c.time_of(0, 0) + 3 * MINUTE,
+        None,
+        vec![landing(0, 2, &[u(3)])],
+    );
+    c.ok(vec![first(u(3))]);
+    c.at(
+        c.time_of(0, 0) + 4 * MINUTE,
+        None,
+        vec![landing(0, 3, &[u(4)])],
+    );
+    c.at(
+        c.time_of(0, 0) + 5 * MINUTE,
+        None,
+        vec![landing(0, 4, &[u(4)])],
+    );
+    c.at(
+        c.time_of(0, 0) + 6 * MINUTE,
+        None,
+        vec![landing(0, 5, &[u(4)])],
+    );
+    c.refuse_item(first(u(4)), Refusal::BadFirstCheck);
+    // An account that passed an hour's check has no first check.
+    let mut d = Chain::settled();
+    d.mine(&[(u(5), minutes(0, 1))]);
+    d.after(MINUTE, vec![landing(3, 0, &[u(5)])]);
+    d.refuse_item(first(u(5)), Refusal::BadFirstCheck);
+}
+
+#[test]
+fn a_failed_hour_after_a_first_check_takes_its_share_back_and_creates_nothing() {
+    let mut c = Chain::settled();
+    c.after(MINUTE, vec![]);
+    c.ok(vec![landing(0, 0, &[u(1)])]);
+    c.ok(vec![first(u(1))]);
+    c.at(
+        c.time_of(0, 0) + 2 * MINUTE,
+        None,
+        vec![landing(0, 1, &[u(1)])],
+    );
+    assert_eq!(c.mined_of(u(1)), (0, 500 * MINE));
+    to_check(&mut c, 0);
+    let effects = c.ok(vec![check(0, &[])]);
+    assert_eq!(
+        count(&effects, |e| matches!(
+            e,
+            Effect::Voided { accounts: 1, taken, owed: 0, .. } if *taken == 500 * MINE
+        )),
+        1
+    );
+    assert_eq!(c.credited_of(u(1)), 0);
+    assert_eq!((c.s.supply.mined, c.s.supply.unchecked), (0, 0));
+    assert_eq!(c.s.supply.treasury_credit, 0);
+}
+
+#[test]
+fn after_a_first_check_an_account_has_in_play_unchecked_no_more_than_that_check_landed() {
+    let mut c = Chain::settled();
+    c.open_tables();
+    let epoch = c.s.epoch + 1;
+    c.goto(epoch / 24, epoch % 24, vec![]);
+    let start = c.s.time_ms;
+    // Five accounts share a minute: 50 MINE each, and account 1 alone has a first check.
+    let five = [u(1), u(2), u(3), u(4), u(5)];
+    c.at(start + MINUTE, None, vec![landing(epoch, 0, &five)]);
+    c.ok(vec![first(u(1))]);
+    c.at(start + 2 * MINUTE, None, vec![landing(epoch, 1, &[u(1)])]);
+    assert_eq!(c.mined_of(u(1)), (0, 300 * MINE));
+    assert_eq!(c.s.accounts[&u(1)].checked, 50 * MINE);
+    // It may put 50 of its 300 unchecked MINE into play, and no more.
+    c.refuse_tx(u(1), enter(batched(2)), Refusal::Insufficient);
+    c.run(u(1), enter(batched(1)));
+    assert_eq!(c.s.accounts[&u(1)].in_play, 10 * MINE);
+    let hold = c.s.holds[&(batched(1), u(1))];
+    assert_eq!((hold.mined, hold.fresh), (0, 10 * MINE));
 }

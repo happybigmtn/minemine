@@ -308,6 +308,17 @@ pub struct HourCheck {
     pub passed: Vec<AccountId>,
 }
 
+/// A new account's first check passed (GDD decision 138): the mining layer verified, by its proof,
+/// the whole piece of the first minute the account was credited for. The account's waiting shares
+/// land as they would have had it passed a check before, provisional until their hour's check,
+/// and from then on its shares land as their minutes close (decision 68).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FirstCheck {
+    /// The account. It has never passed a check, and has been credited at most
+    /// `mining::FIRST_CHECK_MINUTES` minutes, all of them waiting.
+    pub account: AccountId,
+}
+
 /// What the chain's own rules ask of the kernel. The node raises these; no account can.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ChainInput {
@@ -401,6 +412,8 @@ pub enum Item {
     Minute(MinuteShares),
     /// The hour's check: the hour is made final.
     Check(HourCheck),
+    /// A new account's first check passed: its waiting shares land.
+    FirstCheck(FirstCheck),
     /// A decision of the chain's own rules.
     Chain(ChainInput),
 }

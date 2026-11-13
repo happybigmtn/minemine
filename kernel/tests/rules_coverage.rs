@@ -176,6 +176,10 @@ fn covered_by(why: Refusal) -> (&'static str, &'static str) {
             CREDITS,
             "a_check_is_refused_before_the_close_of_the_second_hour_after_or_twice_or_out_of_order",
         ),
+        Refusal::BadFirstCheck => (
+            CREDITS,
+            "a_first_check_is_refused_twice_after_a_check_for_the_projects_keys_with_nothing_waiting_or_too_late",
+        ),
         Refusal::BadNotice => (
             LADDER,
             "a_change_with_too_little_notice_or_out_of_range_is_refused",
@@ -233,7 +237,7 @@ fn covered_by(why: Refusal) -> (&'static str, &'static str) {
 
 /// Every refusal. `covered_by` keeps this honest: a variant missing here is still a compile error
 /// there, and the count below is checked against the kernel's own source.
-const ALL: [Refusal; 66] = [
+const ALL: [Refusal; 67] = [
     Refusal::WrongHeight,
     Refusal::TimeWentBack,
     Refusal::NoAccount,
@@ -283,6 +287,7 @@ const ALL: [Refusal; 66] = [
     Refusal::BadNotice,
     Refusal::BadMinute,
     Refusal::BadCheck,
+    Refusal::BadFirstCheck,
     Refusal::NoSuchKey,
     Refusal::KeyExpired,
     Refusal::OutOfScope,
