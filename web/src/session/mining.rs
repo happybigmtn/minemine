@@ -16,6 +16,8 @@ use super::{Session, Signed};
 use draupnir_mining::{entropy::vdf::Elem, minute::Proven};
 use mine_core::{hex, Hash, Json};
 use mine_node::{
+    exec::share_key,
+    kcodec::read_share,
     mining::{claims_key, hour_key, opened_key, Claims, Hour, Opened},
     types::Call,
 };
@@ -102,8 +104,14 @@ pub fn account_claims_key(hour: u64, account: &[u8; 32]) -> Vec<u8> {
     claims_key(hour, account)
 }
 
+/// The key of an account's shares of an hour, as the kernel holds them until the hour is final.
+pub fn account_share_key(hour: u64, account: &[u8; 32]) -> Vec<u8> {
+    share_key(hour, &mine_kernel::types::AccountId(*account))
+}
+
 /// A mining leaf read as JSON: `opened` gives `{seed, beacon}`, `hour` gives `{closed, beacon,
-/// beaconAtMs, done}`, `claims` gives `{marks, minutes, passed}`. `null` for no leaf; an error
+/// beaconAtMs, done}`, `claims` gives `{marks, minutes, passed}`, `share` gives `{minutes, landed, waiting,
+/// withheld, held}`. `null` for no leaf; an error
 /// for bytes that are not such a leaf.
 pub fn decode(kind: &str, leaf: Option<&[u8]>) -> Result<Json, String> {
     let Some(bytes) = leaf else {
@@ -120,6 +128,19 @@ pub fn decode(kind: &str, leaf: Option<&[u8]>) -> Result<Json, String> {
         }
         "hour" => hour_json(&Hour::decode(bytes).ok_or_else(bad)?),
         "claims" => claims_json(&Claims::decode(bytes).ok_or_else(bad)?),
+        // Amounts in the smallest unit, as decimals. `waiting` is what is not in the balance yet
+        // (an account that has not passed a check, or kept back against a debt as `withheld`);
+        // `landed` is in the balance, provisional until the hour is final.
+        "share" => {
+            let s = read_share(bytes).ok_or_else(bad)?;
+            Json::obj([
+                ("minutes", Json::Int(i64::from(s.minutes))),
+                ("landed", Json::from(s.landed.to_string())),
+                ("waiting", Json::from(s.waiting.to_string())),
+                ("withheld", Json::from(s.withheld.to_string())),
+                ("held", Json::from(s.held.to_string())),
+            ])
+        }
         _ => return Err(format!("no leaf kind {kind}")),
     })
 }

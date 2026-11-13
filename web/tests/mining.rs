@@ -140,6 +140,30 @@ fn a_mining_read_is_believed_only_under_a_verified_root() {
         format!("{{\"height\":{height},\"leaf\":null,\"status\":\"proven\"}}")
     );
 
+    // The account's shares of hour 0 (what waits for its check): none, proven.
+    let share = page.mining_key("share", 0).unwrap();
+    assert!(share.starts_with("0x6b6d"), "the kernel's share key: {share}");
+    let answer = page.read_mining("share", 0, &reply(&world, &share, None));
+    assert_eq!(
+        answer,
+        format!("{{\"height\":{height},\"leaf\":null,\"status\":\"proven\"}}")
+    );
+    // A share leaf decodes to its amounts; one made up is refused.
+    let made = mine_node::kcodec::share(&mine_kernel::state::Share {
+        minutes: 2,
+        landed: 0,
+        waiting: 500,
+        withheld: 0,
+        held: 0,
+    });
+    let decoded = mine_web::session::mining::decode("share", Some(&made)).unwrap();
+    assert_eq!(
+        decoded.canonical(),
+        "{\"held\":\"0\",\"landed\":\"0\",\"minutes\":2,\"waiting\":\"500\",\"withheld\":\"0\"}"
+    );
+    let lie = reply(&world, &share, Some(hex(&made)));
+    assert_eq!(status(&page.read_mining("share", 0, &lie)), "bad");
+
     // A leaf the gateway made up is refused; so is the right answer to another key.
     let lie = reply(&world, &opened, Some(format!("0x{}", "11".repeat(64))));
     assert_eq!(status(&page.read_mining("opened", minute, &lie)), "bad");
