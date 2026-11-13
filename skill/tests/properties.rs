@@ -8,7 +8,8 @@ use mine_core::{
 };
 use mine_skill::kit::{part_of, pot_weight, shape_of, Part};
 use mine_skill::{
-    blackjack, craps, dragon_tiger, house, roulette, Blackjack, Craps, DragonTiger, Roulette,
+    blackjack, craps, dragon_tiger, house, roulette, sprint, Blackjack, Craps, DragonTiger,
+    Roulette, Sprint,
 };
 use proptest::prelude::*;
 use std::collections::BTreeMap;
@@ -250,11 +251,50 @@ impl Table for Blackjack {
     }
 }
 
+impl Table for Sprint {
+    fn from_json(j: &Json) -> Option<sprint::State> {
+        sprint::state_from_json(j)
+    }
+    fn house(s: &sprint::State, seat: Seat, rng: &mut Rng) -> Vec<Action> {
+        sprint::house(s, seat, rng)
+    }
+    fn withheld(s: &sprint::State, seat: Seat, _: &mut Rng) -> Vec<Action> {
+        sprint::withheld(s, seat)
+    }
+    fn ledger(s: &sprint::State) -> (i64, i64, bool) {
+        let paid_in: i64 = (0..=s.round.min(s.o.rounds as u32 - 1))
+            .map(|r| s.o.ante * sprint::weight(&s.o, r) * s.n as i64)
+            .sum();
+        let out = match (s.stage, &s.out) {
+            (sprint::Stage::Pay | sprint::Stage::Done, Some(out)) => out.carried + out.lost,
+            _ => s.pot,
+        };
+        // Sprint has no tie round: a level paid place is ordered by a draw that moves no score.
+        (paid_in, out, false)
+    }
+    fn antes(s: &sprint::State) -> i64 {
+        sprint::antes(&s.o, s.n)
+    }
+    fn options(pick: u8) -> Json {
+        let quick = [("pickMs", 1000), ("openMs", 10), ("payMs", 10)];
+        let more: &[(&str, i64)] = match pick % 7 {
+            0 => &[],
+            1 => &[("ante", 2)],
+            2 => &[("ante", 100_000), ("kick", 8), ("floorLo", 9), ("floorHi", 16)],
+            3 => &[("floorLo", 0), ("floorHi", 0)],
+            4 => &[("rounds", 4), ("places", 1), ("finish", 6), ("early", 3)],
+            5 => &[("places", 2), ("kick", 0), ("ante", 33)],
+            _ => &[("rounds", 5), ("floorLo", 1), ("floorHi", 1), ("ante", 99_991)],
+        };
+        obj(&[&quick[..], more].concat())
+    }
+}
+
 /// An action no table lists, or one it lists with something wrong about it.
 fn garbage(rng: &mut Rng) -> Action {
     let kinds = [
         "", "undo", "day", "dozen-9", "d0", "d9", "t8", "x1", "y7", "n12", "pass", "seal",
-        "reveal", "day/5", "\u{0}", "dont", "hit", "stand", "dealer",
+        "reveal", "day/5", "\u{0}", "dont", "hit", "stand", "dealer", "c0", "c5", "c9", "c",
     ];
     let mut a = Action::new(kinds[rng.int(kinds.len() as u64) as usize]);
     for _ in 0..rng.int(3) {
@@ -601,6 +641,50 @@ proptest! {
     fn blackjack_conserves_points_and_never_panics(seats in 2usize..=8, pick: u8, seed: i32, mood: u8) {
         play::<Blackjack>(seats, pick, seed, mood)?;
     }
+
+    #[test]
+    fn sprint_conserves_points_and_never_panics(seats in 2usize..=6, pick: u8, seed: i32, mood: u8) {
+        play::<Sprint>(seats, pick, seed, mood)?;
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 48, .. ProptestConfig::default() })]
+
+    #[test]
+    fn a_damaged_sprint_state_is_refused_or_played_without_a_panic(seats in 2usize..=6, pick: u8, seed: i32) {
+        damaged::<Sprint>(seats, pick, seed)?;
+    }
+
+    /// A round never pays more than its pot, never a total past the floor, and never a seat
+    /// below a deeper seat that is paid nothing.
+    #[test]
+    fn a_sprint_round_conserves_its_pot_and_pays_nothing_past_the_floor(
+        cards in proptest::collection::vec(0i64..=8, 2..=6),
+        seed: i32,
+        pot in 0i64..=30_000_000,
+        floor in 0i64..=16,
+        places in 1i64..=3,
+        last: bool,
+    ) {
+        let mut rng = Rng::seeded(seed);
+        let kicks: Vec<i64> = cards.iter().map(|_| rng.int(9) as i64).collect();
+        let out = sprint::settle(&cards, &kicks, pot, sprint::parts_for(places), last, floor);
+        prop_assert_eq!(out.gains.iter().sum::<i64>() + out.carried + out.lost, pot);
+        let rolled = if last { out.carried } else { out.lost };
+        prop_assert_eq!(rolled, 0);
+        for s in 0..cards.len() {
+            prop_assert!(out.gains[s] >= 0);
+            if floor > 0 && out.totals[s] > floor {
+                prop_assert_eq!((out.gains[s], out.place[s]), (0, 0));
+            }
+            for t in 0..cards.len() {
+                if out.place[s] > 0 && out.place[t] > 0 && out.totals[s] > out.totals[t] {
+                    prop_assert!(out.gains[s] >= out.gains[t]);
+                }
+            }
+        }
+    }
 }
 
 proptest! {
@@ -643,10 +727,64 @@ fn every_table_reaches_its_tie_round_in_some_heat_and_the_damaged_states_are_not
         ties[2] += play::<Craps>(2, 3, seed, 0).unwrap() as u32;
     }
     assert!(ties.iter().all(|t| *t > 0), "tie rounds played: {ties:?}");
-    let accepted = damaged::<Roulette>(5, 0, 7).unwrap()
+    // Sprint orders a level paid place by a draw: two seats on the same cards often end level.
+    let mut drawn = 0;
+    for seed in 0..200 {
+        drawn += sprint_level(seed) as u32;
+    }
+    assert!(drawn > 0, "no Sprint heat ended level for a paid place");
+    let accepted = damaged::<Sprint>(4, 0, 7).unwrap()
+        + damaged::<Roulette>(5, 0, 7).unwrap()
         + damaged::<DragonTiger>(5, 0, 7).unwrap()
         + damaged::<Craps>(5, 0, 7).unwrap();
     assert!(accepted > 10, "{accepted} damaged states were read back");
+}
+
+/// A Sprint heat of three seats; whether a level paid place was ordered by the last draw, its
+/// keys all different and given only to the level seats.
+fn sprint_level(seed: i32) -> bool {
+    let game = Sprint::default();
+    let config = HeatConfig {
+        game: game.id().to_string(),
+        seats: 3,
+        buy_in: "0".into(),
+        payout_bps: mine_core::payout_for(&game, 3).unwrap(),
+        scheme: None,
+        heats: None,
+        tally: None,
+        room: None,
+        // Places pay one part each when level: no slip and no floor, so equal cards stay level.
+        options: obj(&[("pickMs", 1000), ("openMs", 10), ("payMs", 10), ("kick", 0), ("floorLo", 0), ("floorHi", 0)]),
+    };
+    let mut heat = Heat::new(game, "h", config, SeedSource::Local(seed.to_string())).unwrap();
+    for i in 0..3 {
+        heat.join(SeatInit { name: format!("s{i}"), bot: false, key: None, paid: None }).unwrap();
+    }
+    let mut rng = Rng::seeded(seed);
+    let mut now = 0;
+    heat.start(now).unwrap();
+    while heat.status() != HeatStatus::Over {
+        // Seats 0 and 1 play the same card every round; seat 2 a card drawn.
+        let s = heat.state().unwrap().clone();
+        if s.stage == sprint::Stage::Pick && s.sealed.iter().all(|&c| c == 0) {
+            let hand = sprint::hand_of(&s, 2);
+            let common = sprint::hand_of(&s, 0)[0];
+            heat.act(0, &Action::new(&format!("c{common}")), now);
+            heat.act(1, &Action::new(&format!("c{common}")), now);
+            let other = hand[rng.int(hand.len() as u64) as usize];
+            heat.act(2, &Action::new(&format!("c{other}")), now);
+        }
+        now = heat.next_at().unwrap_or(now).max(now) + 1;
+        heat.tick(now);
+    }
+    let s = heat.state().unwrap();
+    let order = Sprint::default().tiebreak(s).unwrap();
+    let tied = mine_skill::kit::tied_for_paid(&s.scores, 2);
+    let mut keys: Vec<i64> = tied.iter().map(|&k| order[k]).collect();
+    keys.sort_unstable();
+    assert_eq!(keys, (1..=tied.len() as i64).collect::<Vec<_>>());
+    assert!((0..3).all(|k| tied.contains(&k) || order[k] == 0));
+    !tied.is_empty()
 }
 
 #[test]

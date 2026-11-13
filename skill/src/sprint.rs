@@ -707,6 +707,11 @@ impl<const M: u8> GameModule for Rules<M> {
     }
 }
 
+/// What round `round`'s pot is multiplied by: `finish` in the last third, `early` before it.
+pub fn weight(o: &Options, round: u32) -> i64 {
+    weight_of::<0>(o, shape_of(o.rounds as u32), round)
+}
+
 /// The sum of every seat's ante over the heat: the most the scores can add up to.
 pub fn antes(o: &Options, seats: usize) -> i64 {
     let shape = shape_of(o.rounds as u32);
