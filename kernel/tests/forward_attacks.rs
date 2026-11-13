@@ -195,8 +195,8 @@ fn the_banks_trade_cannot_be_led_inside_its_block_and_leading_it_from_before_pay
     assert!(best(calm, 10_000).0 < 0);
     // A busy trade moves it 0.8%. With its side known, leading it pays: 220 MINE at best, with
     // a position of 167,500 MINE held across the bank's block. This is why
-    // the bank's draw is the beacon mixed with the seed of the block it trades in (`apply.rs`):
-    // the beacon alone is public before the block that lands it.
+    // the bank's draw is the block's own (`forward::clock`) and never a value a transaction
+    // lands: its side is then known to nobody while an earlier block can still be built.
     let known = best(busy, 10_000);
     assert!(
         known.0 > 200 * MINE as i128 && known.0 < 240 * MINE as i128,

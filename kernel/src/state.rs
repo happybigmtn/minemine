@@ -351,7 +351,7 @@ pub struct FwdBank {
     pub sell: Amount,
     /// Its mood: busy, or calm.
     pub busy: bool,
-    /// In a staged launch, the period of its last trade, plus one; zero if none.
+    /// The period of its last trade, plus one; zero if none.
     pub traded: u64,
 }
 

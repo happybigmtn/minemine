@@ -400,15 +400,16 @@ pub struct ForwardParams {
     /// staged: the contract expires after that many days and the next opens at its settlement
     /// price.
     pub life_days: u64,
-    /// How often the bank trades, in milliseconds. Zero is the real rule: once an hour, in the
-    /// block where the hour's mining beacon lands, drawn from the beacon. Above zero the launch
-    /// is staged: in the first block of each such period, drawn from that block's seed.
+    /// How often the bank trades, in milliseconds: an hour under the real rule, a twenty-fourth
+    /// of a compressed day in a staged launch. It trades in the first block of each period, as
+    /// part of applying the block and before any of its transactions, from the block's own
+    /// draw (`BlockInputs::seed`). No transaction lands its trade and none can leave it out.
     pub bank_ms: u64,
 }
 
 impl ForwardParams {
     /// The forward as GDD 9.5 sets it, on the real clock: a UTC day, one contract to the Big
-    /// Bang, the bank on the hour's beacon.
+    /// Bang, the bank once an hour.
     pub fn settled() -> ForwardParams {
         ForwardParams {
             maker_mine: 30_000_000 * MINE,
@@ -431,7 +432,7 @@ impl ForwardParams {
             min_trade: MINE / 10,
             day_ms: 86_400_000,
             life_days: 0,
-            bank_ms: 0,
+            bank_ms: 3_600_000,
         }
     }
 
@@ -651,6 +652,7 @@ impl Params {
                 || f.window_days == 0
                 || f.depth_days == 0
                 || f.day_ms == 0
+                || f.bank_ms == 0
                 || f.depth_least == 0
                 || f.depth_least > f.depth_most
                 || f.maker_most_bps > 10_000

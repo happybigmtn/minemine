@@ -729,9 +729,9 @@ fn bank_worth(s: &State) -> Amount {
     )
 }
 
-/// The bank's one trade of a period (GDD 9.5, "The bank", lines 1 to 8), drawn from 32 bytes
-/// nobody knew before: the hour's mining beacon under the real rule, the block's seed in a
-/// staged launch. Byte 0 keeps or flips the mood; bytes 1 to 16 draw the direction.
+/// The bank's one trade of a period (GDD 9.5, "The bank", lines 1 to 8), drawn from the block's
+/// own draw (`BlockInputs::seed`). Byte 0 keeps or flips the mood; bytes 1 to 16 draw the
+/// direction.
 pub(crate) fn bank_trade(s: &mut State, value: &[u8; 32], effects: &mut Vec<Effect>) {
     if !s.forward_live() {
         return;
@@ -949,7 +949,7 @@ fn settle(s: &mut State, effects: &mut Vec<Effect>) {
 
 /// The forward's clock, at the head of a block: the days that closed since the last block, with
 /// what a closed day can set off (expiry and the next listing, a step of the floor, the depth),
-/// and in a staged launch the bank's trade for the period.
+/// and the bank's trade for the period.
 pub(crate) fn clock(s: &mut State, seed: &[u8; 32], effects: &mut Vec<Effect>) {
     if s.forward.contract == 0 {
         return;
@@ -964,16 +964,13 @@ pub(crate) fn clock(s: &mut State, seed: &[u8; 32], effects: &mut Vec<Effect>) {
             s.forward.day = today;
         }
     }
-    if let Some(periods) = s
-        .time_ms
-        .saturating_sub(s.params.genesis_ms)
-        .checked_div(p.bank_ms)
-    {
-        let period = periods + 1;
-        if period > s.forward.bank.traded {
-            s.forward.bank.traded = period;
-            bank_trade(s, seed, effects);
-        }
+    // The bank: in the first block of each period, here, before any of the block's
+    // transactions. Nothing lands its trade and nothing can leave it out or put itself in front
+    // of it. A block with no draw does not trade, and the period stays open for the next.
+    let period = s.time_ms.saturating_sub(s.params.genesis_ms) / p.bank_ms.max(1) + 1;
+    if period > s.forward.bank.traded && seed.iter().any(|byte| *byte != 0) {
+        s.forward.bank.traded = period;
+        bank_trade(s, seed, effects);
     }
 }
 

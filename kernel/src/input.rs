@@ -416,9 +416,11 @@ pub struct BlockInputs {
     pub time_ms: u64,
     /// The hour's beacon, if it lands in this block.
     pub beacon: Option<Beacon>,
-    /// The chain's randomness for this block: 32 bytes nobody could choose, known once the block
-    /// before is certified. A staged forward's bank draws its trade from it (`forward.rs`); all
-    /// zero where the chain supplies none.
+    /// The block's draw: 32 bytes nobody could choose, and nobody knew when the block before
+    /// was built. The forward's bank draws its trade from it (`forward.rs`). The node derives
+    /// it by a domain-separated hash of the chain's id, the forward's contract, the bank's
+    /// period and the seed of the consensus view this block builds on (the kernel does no
+    /// hashing). All zero where the chain supplies none: the bank then does not trade.
     pub seed: [u8; 32],
     /// The block's items, in order.
     pub items: Vec<Item>,

@@ -157,12 +157,7 @@ pub(crate) fn add_waiting_embers(
 
 /// The hour's beacon lands: it draws the hour of the day's payment, and the bank's one trade
 /// (GDD 9.5, "The rule, in eight lines"). Each draw reads its own bytes of the beacon.
-pub(crate) fn beacon(
-    s: &mut State,
-    b: &Beacon,
-    seed: &[u8; 32],
-    effects: &mut Vec<Effect>,
-) -> Result<(), Refusal> {
+pub(crate) fn beacon(s: &mut State, b: &Beacon, effects: &mut Vec<Effect>) -> Result<(), Refusal> {
     // Once an hour and never more: a beacon is used once, and none from the future.
     if b.epoch > s.epoch || b.epoch < s.bank.traded_epoch {
         return Err(Refusal::BadBeacon);
@@ -173,22 +168,10 @@ pub(crate) fn beacon(
         let hour = u16::from_be_bytes([b.value[17], b.value[18]]) as u64 % s.params.day_epochs;
         s.revenue.pay_epoch = s.day * s.params.day_epochs + hour + 1;
     }
-    // With the forward the bank trades its shares (GDD 9.5, "The bank"): under the real rule
-    // here, on the hour's beacon; in a staged launch from the block's seed (`forward::clock`).
+    // With the forward there is no Ember for the bank to trade, and the forward's bank does not
+    // trade on a beacon: a beacon is landed by a transaction, which someone chooses when to
+    // send. It trades from the block's own draw (`forward::clock`).
     if s.params.forward.on() {
-        if s.params.forward.bank_ms == 0 {
-            // The draw is the beacon mixed with the seed of this block. The beacon's value is
-            // public from the moment its delay is computed, before the block that lands it;
-            // the block's seed is known only once the block before is certified, and the trade
-            // is carried out here, before any of this block's transactions. So nobody can take
-            // a position knowing which way the bank will trade
-            // (`docs/build/FORWARD-BUILD.md`, section 6).
-            let mut value = b.value;
-            for (byte, mix) in value.iter_mut().zip(seed) {
-                *byte ^= mix;
-            }
-            crate::forward::bank_trade(s, &value, effects);
-        }
         return Ok(());
     }
     if s.ending.done || s.pool.embers == 0 || s.pool.mine == 0 {

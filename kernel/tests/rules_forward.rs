@@ -30,7 +30,7 @@ fn real() -> Params {
 }
 
 /// A staged launch for tests: a day of an hour, a contract of 35 days that settles on its last
-/// 30. The bank is left on the hour's beacon, so that it trades only where a test lands one.
+/// 30. A block of these tests carries no draw unless it says so, and the bank trades only on one.
 fn staged() -> Params {
     let mut p = real();
     p.forward.day_ms = HOUR;
@@ -124,8 +124,8 @@ fn the_staged_launch_keeps_every_rule_and_compresses_only_the_clock() {
     assert_eq!(staged.life_days * staged.day_ms, 3 * DAY);
     assert_eq!(staged.bank_ms * 24, staged.day_ms);
     assert_eq!(u64::from(staged.window_days) * staged.day_ms, 5 * HOUR);
-    // And the real rule: a UTC day, one contract, the bank on the hour's beacon.
-    assert_eq!((real.day_ms, real.life_days, real.bank_ms), (DAY, 0, 0));
+    // And the real rule: a UTC day, one contract, the bank once an hour.
+    assert_eq!((real.day_ms, real.life_days, real.bank_ms), (DAY, 0, HOUR));
     assert_eq!(
         mine_kernel::ForwardParams {
             day_ms: real.day_ms,
@@ -857,7 +857,7 @@ fn the_depth_follows_the_supply_and_is_never_more_than_two_fifths_of_what_the_ma
 
 // ---- The bank ----
 
-/// A seed or a beacon's value: the mood's byte and the direction's sixteen.
+/// A block's draw: the mood's byte and the direction's sixteen.
 fn drawn(mood: u8, direction: u128) -> [u8; 32] {
     let mut value = [0u8; 32];
     value[0] = mood;
@@ -865,13 +865,35 @@ fn drawn(mood: u8, direction: u128) -> [u8; 32] {
     value
 }
 
+/// The next block, `dt` later, with a draw and some items.
+fn seeded(c: &mut Chain, dt: u64, seed: [u8; 32], items: Vec<mine_kernel::Item>) -> Vec<Effect> {
+    let inputs = mine_kernel::BlockInputs {
+        height: c.s.height + 1,
+        time_ms: c.s.time_ms + dt,
+        beacon: None,
+        seed,
+        items,
+    };
+    c.apply(&inputs)
+}
+
+/// The first block of the bank's next period, with a draw.
+fn next_period(c: &mut Chain, seed: [u8; 32]) -> Vec<Effect> {
+    let p = &c.s.params;
+    let every = p.forward.bank_ms;
+    let dt = every - (c.s.time_ms - p.genesis_ms) % every;
+    seeded(c, dt, seed, vec![])
+}
+
+fn bank_trades(fx: &[Effect]) -> usize {
+    count(fx, |e| matches!(e, Effect::FwdTraded { account: None, .. }))
+}
+
 #[test]
-fn the_bank_trades_once_on_the_hours_beacon_within_both_of_its_sizes() {
+fn the_bank_trades_in_the_first_block_of_each_hour_within_both_of_its_sizes() {
     let mut c = chain(real(), false);
     // Mood byte 1 keeps it calm; a direction under 5,000 of 10,000 buys with nothing held.
-    let mut b = beacon(c.s.epoch, 1);
-    b.value = drawn(1, 1_234);
-    let fx = c.land(b);
+    let fx = next_period(&mut c, drawn(1, 1_234));
     let Some(Effect::FwdTraded {
         account: None,
         side: Side::Buy,
@@ -883,8 +905,8 @@ fn the_bank_trades_once_on_the_hours_beacon_within_both_of_its_sizes() {
     else {
         panic!("{fx:?}")
     };
-    // A calm trade is sized to move the price 0.2%: (b + s) * 0.2% / 2 sets, a thousandth of
-    // the pool's sets, which is 2,000 MINE of a million. It is under 0.5% of what the bank holds.
+    // A calm trade is sized to move the price 0.2%: (b + s) * 0.2% / 2 sets, which is 2,000
+    // MINE of a million. It is under 0.5% of what the bank holds.
     assert_eq!(mine, POOL / 500 * SET);
     assert_eq!(mine, 2_000 * MINE);
     // The fee is 0.25% of what it offered, which is the sets' MINE over 0.9975.
@@ -897,17 +919,111 @@ fn the_bank_trades_once_on_the_hours_beacon_within_both_of_its_sizes() {
     assert_eq!(c.s.forward_price(), 1_002_001_999);
     // Its trade is in the day's sums like anyone's.
     assert_eq!(f.day_units, shares);
-    // The same hour's beacon again is refused, and the bank does not trade twice.
-    c.refuse_beacon(b, Refusal::BadBeacon);
+    // Later blocks of the same hour do not trade, whatever they draw.
+    assert_eq!(
+        bank_trades(&seeded(&mut c, 200, drawn(1, 1_234), vec![])),
+        0
+    );
+    assert_eq!(
+        bank_trades(&seeded(&mut c, HOUR / 2, drawn(0, 7), vec![])),
+        0
+    );
+    // The next hour's first block does; and a gap of many hours is one trade, not one for each.
+    assert_eq!(bank_trades(&next_period(&mut c, drawn(1, 3))), 1);
+    assert_eq!(
+        bank_trades(&seeded(&mut c, 10 * HOUR, drawn(1, 3), vec![])),
+        1
+    );
+}
+
+#[test]
+fn no_transaction_lands_the_banks_trade_and_a_beacon_moves_nothing() {
+    let mut c = chain(real(), false);
+    let before = c.s.forward.clone();
+    // The hour's mining beacon, landed in the first block of an hour with no draw: nothing.
+    let p = c.s.params.clone();
+    let at = p.genesis_ms + (c.s.epoch + 1) * p.epoch_ms;
+    let mut b = beacon(c.s.epoch + 1, 1);
+    b.value = drawn(1, 1_234);
+    let fx = c.at(at, Some(b), vec![]);
+    assert_eq!(bank_trades(&fx), 0);
+    assert_eq!(c.s.forward.bank, before.bank);
+    // A block with no draw does not trade and does not use the period up: the first block
+    // that has one trades.
+    assert_eq!(
+        bank_trades(&seeded(&mut c, 200, drawn(1, 1_234), vec![])),
+        1
+    );
+}
+
+#[test]
+fn the_banks_trade_is_the_same_whatever_the_block_carries_and_is_carried_out_before_all_of_it() {
+    let base = chain(real(), true);
+    let seed = drawn(1, 1_234);
+    // The same first block of an hour, empty and with a large buy in it.
+    let mut empty = base.clone();
+    let alone = next_period(&mut empty, seed);
+    let mut full = base.clone();
+    let item = full.tx(u(1), open(Side::Buy, 50_000 * MINE, 0));
+    let p = &full.s.params;
+    let dt = p.forward.bank_ms - (full.s.time_ms - p.genesis_ms) % p.forward.bank_ms;
+    let with = seeded(&mut full, dt, seed, vec![item]);
+    // The bank's trade is the block's first effect and is identical: the transaction came
+    // after it and changed nothing of it.
+    assert!(matches!(alone[0], Effect::FwdTraded { account: None, .. }));
+    assert_eq!(with[0], alone[0]);
+    assert!(matches!(
+        with[1],
+        Effect::FwdTraded {
+            account: Some(_),
+            ..
+        }
+    ));
+    assert_eq!(full.s.forward.bank, empty.s.forward.bank);
+    // And the account bought at the price the bank left, not before it.
+    let Effect::FwdTraded { shares, .. } = with[1] else {
+        panic!()
+    };
+    let f = &empty.s.forward;
+    let after_bank = forward::open(f.pool_buy, f.pool_sell, f.set, Side::Buy, 50_000 * MINE, 25);
+    assert_eq!(shares, after_bank.unwrap().shares);
+}
+
+#[test]
+fn a_replay_of_the_same_blocks_gives_the_same_trades_of_the_bank() {
+    let run = || {
+        let mut c = chain(real(), true);
+        let mut all = Vec::new();
+        for hour in 0..48u128 {
+            // A draw that differs each hour, and now and then an account's trade beside it.
+            let seed = drawn((hour * 37 % 251) as u8, hour * 7_919 % 10_000 + 1);
+            all.extend(next_period(&mut c, seed));
+            if hour % 5 == 0 {
+                all.extend(c.run(u(1), open(Side::Sell, 3_000 * MINE, 0)));
+            }
+        }
+        (all, c.s)
+    };
+    let (first, state) = run();
+    let (again, state_again) = run();
+    assert_eq!(first, again);
+    assert_eq!(state, state_again);
+    // Forty-eight hours, forty-eight trades, both ways and both moods among them.
+    assert_eq!(bank_trades(&first), 48);
+    let side = |s: Side| {
+        count(
+            &first,
+            |e| matches!(e, Effect::FwdTraded { account: None, side, .. } if *side == s),
+        )
+    };
+    assert!(side(Side::Buy) > 5 && side(Side::Sell) > 5);
 }
 
 #[test]
 fn a_busy_trade_is_four_times_a_calm_one_and_the_mood_flips_one_time_in_eight() {
     let mut c = chain(real(), false);
-    let mut b = beacon(c.s.epoch, 0);
-    // Mood byte 0 flips calm to busy.
-    b.value = drawn(0, 9_999);
-    let fx = c.land(b);
+    // Mood byte 0 flips calm to busy; of 256 values, the 32 multiples of eight flip.
+    let fx = next_period(&mut c, drawn(0, 9_999));
     let Effect::FwdTraded { side, mine, .. } = fx[0] else {
         panic!("{fx:?}")
     };
@@ -915,11 +1031,12 @@ fn a_busy_trade_is_four_times_a_calm_one_and_the_mood_flips_one_time_in_eight() 
     // the same move from an even pool mints the same sets.
     assert_eq!((side, mine), (Side::Sell, 8_000 * MINE));
     assert!(c.s.forward.bank.busy);
+    assert_eq!((0..=255u8).filter(|b| b.is_multiple_of(8)).count(), 32);
     // Never more than 2% of what the bank holds when busy: with 100,000 MINE it posts 2,000.
     let mut c = chain(real(), false);
     c.s.forward.bank.mine = 100_000 * MINE;
     c.s.rule[RuleAccount::MarketReserve.index()] += 5 * M - 100_000 * MINE;
-    let fx = c.land(b);
+    let fx = next_period(&mut c, drawn(0, 9_999));
     let Effect::FwdTraded { mine, fee, .. } = fx[0] else {
         panic!("{fx:?}")
     };
@@ -929,20 +1046,11 @@ fn a_busy_trade_is_four_times_a_calm_one_and_the_mood_flips_one_time_in_eight() 
 #[test]
 fn the_bank_takes_back_every_set_it_holds_as_a_pair_and_leans_against_its_own_position() {
     let mut c = chain(real(), false);
-    let p = c.s.params.clone();
-    // It buys, then sells: the Sell shares pair with Buy shares it holds and come back as MINE.
-    let mut epoch = c.s.epoch;
-    let mut land = |c: &mut Chain, value: [u8; 32]| {
-        epoch += 1;
-        let mut b = beacon(epoch, 1);
-        b.value = value;
-        c.at(p.genesis_ms + epoch * p.epoch_ms, Some(b), vec![])
-    };
-    land(&mut c, drawn(1, 0));
+    // It buys, then buys again: with a small position the lean is small.
+    next_period(&mut c, drawn(1, 1));
     let held = c.s.forward.bank.buy;
     assert!(held > 0);
-    // With a small position the lean is small: a draw of 9,999 still buys more of what it holds.
-    land(&mut c, drawn(1, 9_999));
+    next_period(&mut c, drawn(1, 9_999));
     let f = &c.s.forward;
     assert!(f.bank.buy > held && f.bank.sell == 0);
     // Give it a net position of a fifth of what it holds: now nine draws in ten buy the other
@@ -956,7 +1064,7 @@ fn the_bank_takes_back_every_set_it_holds_as_a_pair_and_leans_against_its_own_po
     f.pot += more * SET;
     f.bank.mine -= more * SET;
     let mut sold = heavy.clone();
-    let fx = land(&mut sold, drawn(1, 8_999));
+    let fx = next_period(&mut sold, drawn(1, 8_999));
     assert!(
         matches!(
             fx[0],
@@ -967,11 +1075,10 @@ fn the_bank_takes_back_every_set_it_holds_as_a_pair_and_leans_against_its_own_po
         ),
         "{fx:?}"
     );
-    // The Sell shares it bought paired at once: it holds one side only, and its MINE rose by
-    // the sets taken back.
+    // The Sell shares it bought paired at once: it holds one side only.
     assert_eq!(sold.s.forward.bank.sell, 0);
     assert!(sold.s.forward.bank.buy < heavy.s.forward.bank.buy);
-    let fx = land(&mut heavy, drawn(1, 9_000));
+    let fx = next_period(&mut heavy, drawn(1, 9_000));
     assert!(
         matches!(
             fx[0],
@@ -985,36 +1092,17 @@ fn the_bank_takes_back_every_set_it_holds_as_a_pair_and_leans_against_its_own_po
 }
 
 #[test]
-fn in_a_staged_launch_the_bank_trades_once_a_period_from_the_blocks_seed() {
+fn in_a_staged_launch_the_bank_trades_every_twenty_fourth_of_a_compressed_day() {
     let mut p = staged();
     p.forward.bank_ms = 25_000;
     let mut c = chain(p.clone(), false);
-    let block = |c: &mut Chain, dt: u64, seed: [u8; 32]| {
-        let inputs = mine_kernel::BlockInputs {
-            height: c.s.height + 1,
-            time_ms: c.s.time_ms + dt,
-            beacon: None,
-            seed,
-            items: vec![],
-        };
-        c.apply(&inputs)
-    };
-    let trades =
-        |fx: &[Effect]| count(fx, |e| matches!(e, Effect::FwdTraded { account: None, .. }));
-    // The first block of a period trades; later blocks of the same period do not.
-    let to_next = p.forward.bank_ms - (c.s.time_ms - p.genesis_ms) % p.forward.bank_ms;
-    assert_eq!(trades(&block(&mut c, to_next, drawn(1, 3))), 1);
-    assert_eq!(trades(&block(&mut c, 200, drawn(1, 3))), 0);
-    assert_eq!(trades(&block(&mut c, 24_000, drawn(1, 3))), 0);
-    assert_eq!(trades(&block(&mut c, 800, drawn(1, 7_000))), 1);
-    // A gap of many periods is one trade, not one for each.
+    assert_eq!(bank_trades(&next_period(&mut c, drawn(1, 3))), 1);
+    assert_eq!(bank_trades(&seeded(&mut c, 200, drawn(1, 3), vec![])), 0);
+    assert_eq!(bank_trades(&seeded(&mut c, 24_000, drawn(1, 3), vec![])), 0);
     assert_eq!(
-        trades(&block(&mut c, 10 * p.forward.bank_ms, drawn(1, 3))),
+        bank_trades(&seeded(&mut c, 800, drawn(1, 7_000), vec![])),
         1
     );
-    // And the hour's beacon moves nothing in a staged launch.
-    let b = beacon(c.s.epoch, 1);
-    assert_eq!(trades(&c.land(b)), 0);
 }
 
 // ---- The end of incubation ----
@@ -1077,7 +1165,7 @@ fn no_ember_exists_and_nothing_makes_or_moves_one() {
         },
         Refusal::EmberEnded,
     );
-    // The hour's beacon trades the forward, never the Ember's pool.
+    // The hour's beacon trades nothing: no Ember's pool, and the forward's bank is not on it.
     let fx = c.land(beacon(c.s.epoch, 1));
     assert!(fx
         .iter()
@@ -1203,35 +1291,19 @@ fn a_close_by_a_session_key_counts_the_shares_at_the_better_of_the_pools_price_a
     let at_last_day = forward::worth(Side::Buy, shares, f.set, f.floor, *f.prices.last().unwrap());
     assert_eq!(c.s.forward_worth(Side::Buy, shares), at_last_day);
     assert!(at_last_day > fair / 1_000 * 999 && at_last_day <= fair);
-    // And for Sell shares the same, the other way round.
+    // And for Sell shares the same, the other way round: buying the price up for a block does
+    // not make them count for less than they were worth at the last day's price.
+    let mut c = chain(staged(), true);
     c.run(u(3), open(Side::Sell, 1_000 * MINE, 0));
     let (_, sold) = shares_of(&c, u(3));
-    let now = c.s.forward_worth(Side::Sell, sold);
+    let day = c.s.forward.day;
+    to_day(&mut c, day + 1);
+    let f = &c.s.forward;
+    let at_last_day = forward::worth(Side::Sell, sold, f.set, f.floor, *f.prices.last().unwrap());
     c.run(u(4), open(Side::Buy, 900_000 * MINE, 0));
-    assert_eq!(c.s.forward_worth(Side::Sell, sold), now);
-}
-
-#[test]
-fn under_the_real_rule_the_banks_draw_is_the_beacon_mixed_with_the_blocks_seed() {
-    // The same beacon with two seeds trades two ways: the beacon alone does not say which.
-    let land = |seed: [u8; 32]| {
-        let mut c = chain(real(), false);
-        let mut b = beacon(c.s.epoch, 1);
-        b.value = drawn(1, 1_234);
-        let inputs = mine_kernel::BlockInputs {
-            height: c.s.height + 1,
-            time_ms: c.s.time_ms,
-            beacon: Some(b),
-            seed,
-            items: vec![],
-        };
-        c.apply(&inputs)
-    };
-    let side = |fx: &[Effect]| match fx[0] {
-        Effect::FwdTraded { side, .. } => side,
-        _ => panic!("{fx:?}"),
-    };
-    assert_eq!(side(&land([0; 32])), Side::Buy);
-    // A seed whose direction bytes turn 1,234 into a draw over 5,000.
-    assert_eq!(side(&land(drawn(0, 1_234 ^ 9_000))), Side::Sell);
+    assert_eq!(c.s.forward_worth(Side::Sell, sold), at_last_day);
+    let f = &c.s.forward;
+    assert!(
+        forward::worth(Side::Sell, sold, f.set, f.floor, c.s.forward_price()) < at_last_day / 2
+    );
 }
