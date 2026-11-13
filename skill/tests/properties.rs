@@ -275,11 +275,21 @@ impl Table for HoldTheLine {
         let more: Vec<(&str, Json)> = match pick % 7 {
             0 => vec![],
             1 => vec![("rounds", Json::Int(1))],
-            2 => vec![("rounds", Json::Int(12)), ("finish", Json::Int(5)), ("light", Json::Int(100_000))],
+            2 => vec![
+                ("rounds", Json::Int(12)),
+                ("finish", Json::Int(5)),
+                ("light", Json::Int(100_000)),
+            ],
             3 => vec![("light", Json::Int(1))],
             4 => vec![("levels", Json::Int(2)), ("out", Json::arr([1i64, 1]))],
-            5 => vec![("levels", Json::Int(9)), ("out", Json::arr([1i64, 0, 2, 0, 3, 0, 4, 0, 5]))],
-            _ => vec![("light", Json::Int(7)), ("out", Json::arr([0i64, 0, 0, 0, 0, 1]))],
+            5 => vec![
+                ("levels", Json::Int(9)),
+                ("out", Json::arr([1i64, 0, 2, 0, 3, 0, 4, 0, 5])),
+            ],
+            _ => vec![
+                ("light", Json::Int(7)),
+                ("out", Json::arr([0i64, 0, 0, 0, 0, 1])),
+            ],
         };
         Json::obj(quick.iter().map(|(k, v)| (*k, Json::Int(*v))).chain(more))
     }
@@ -817,7 +827,9 @@ fn hold_the_line_reaches_its_tie_ride_and_its_damaged_states_are_not_all_refused
     }
     assert!(ties > 0, "no tie ride was played");
     // A heat is short (six rides), so fewer damaged states are near enough to whole to be read.
-    let accepted: usize = (0..8).map(|seed| damaged::<HoldTheLine>(5, seed as u8, seed).unwrap()).sum();
+    let accepted: usize = (0..8)
+        .map(|seed| damaged::<HoldTheLine>(5, seed as u8, seed).unwrap())
+        .sum();
     assert!(accepted > 5, "{accepted} damaged states were read back");
 }
 

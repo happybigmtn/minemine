@@ -16,11 +16,11 @@ use mine_dream_catcher::DreamCatcher;
 use mine_highlow::HighLow;
 use mine_kernel::GameId;
 use mine_roulette::Roulette;
+use mine_skill::HoldTheLine as SkillHoldTheLine;
 use mine_skill::{
     Blackjack as SkillBlackjack, Craps as SkillCraps, DragonTiger as SkillDragonTiger,
     Roulette as SkillRoulette,
 };
-use mine_skill::HoldTheLine as SkillHoldTheLine;
 
 /// A running heat, as the table layer may touch it.
 pub trait Play: Send + Sync {

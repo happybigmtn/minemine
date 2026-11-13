@@ -48,8 +48,14 @@ pub mod mutants {
         (4, "the finish doubles the light, not triples it"),
         (5, "the lamp goes out one level early"),
         (6, "the tie ride adds to the scores"),
-        (7, "the odd units of a split go to the first seat on the level"),
-        (8, "a seat steps off one level early when counting who is on"),
+        (
+            7,
+            "the odd units of a split go to the first seat on the level",
+        ),
+        (
+            8,
+            "a seat steps off one level early when counting who is on",
+        ),
         (9, "three places are paid from six seats"),
         (10, "the odds are read bottom first"),
     ];
@@ -774,7 +780,10 @@ impl GameModule for HoldTheLine {
                 "depths",
                 s.depths.as_ref().map_or(Json::Null, |d| read::ints_json(d)),
             ),
-            ("result", s.result.as_ref().map_or(Json::Null, Ride::to_json)),
+            (
+                "result",
+                s.result.as_ref().map_or(Json::Null, Ride::to_json),
+            ),
             ("scores", read::ints_json(&s.scores)),
             ("lost", Json::Int(s.lost)),
             ("last", s.last.as_ref().map_or(Json::Null, Last::to_json)),
@@ -824,12 +833,16 @@ pub fn state_from_json(j: &Json) -> Option<State> {
             && r.on.iter().all(|c| (0..=n as i64).contains(c))
             && r.each.iter().all(|v| (0..=level_light).contains(v))
             && r.left.iter().all(|v| (0..=level_light).contains(v))
-            && r.held.iter().all(|v| (0..=levels as i64 * level_light).contains(v))
+            && r.held
+                .iter()
+                .all(|v| (0..=levels as i64 * level_light).contains(v))
             && r.gains.iter().zip(&r.held).all(|(g, h)| *g == 0 || g == h)
     };
     let sized = s.scores.len() == n
         && s.light.len() == levels
-        && s.depths.as_ref().is_none_or(|d| d.len() == n && d.iter().all(depth_ok))
+        && s.depths
+            .as_ref()
+            .is_none_or(|d| d.len() == n && d.iter().all(depth_ok))
         && s.last
             .as_ref()
             .is_none_or(|l| l.depths.len() == n && l.depths.iter().all(depth_ok) && out_ok(l.out));

@@ -10,8 +10,8 @@ use mine_gateway::hub::{block_message, Subscription};
 use mine_kernel::GameId;
 use mine_node::sim::secret_of;
 use mine_node::types::{key_of, Call, Tx};
-use mine_table::games::{game, SKILL_BLACKJACK, SKILL_CRAPS, SKILL_DRAGON_TIGER, SKILL_ROULETTE};
 use mine_table::games::SKILL_HOLD_THE_LINE;
+use mine_table::games::{game, SKILL_BLACKJACK, SKILL_CRAPS, SKILL_DRAGON_TIGER, SKILL_ROULETTE};
 use mine_table::{link_at, seal_and_reveal, PlayCall, Stage};
 use mine_web::{
     harness::{key_hex, local, World},
@@ -454,7 +454,10 @@ fn a_page_plays(play: GameId) {
         );
     } else if play == SKILL_HOLD_THE_LINE {
         assert!(rounds >= 6, "{rounds} rides");
-        assert!(refusals >= 5, "a depth past the shaft was refused on the page");
+        assert!(
+            refusals >= 5,
+            "a depth past the shaft was refused on the page"
+        );
         assert_eq!(backed_rounds, 0, "no sparks at Hold the Line");
         assert!(reveals_in >= 6, "{reveals_in} reveals were proven in");
     } else {

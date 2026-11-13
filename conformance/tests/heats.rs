@@ -358,9 +358,14 @@ fn the_skill_tables_match_the_typescript_rules() {
 /// a tie ride.
 #[test]
 fn hold_the_line_matches_the_typescript_rules() {
-    let _one = HOLD.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _one = HOLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     mine_skill::hold_the_line::mutants::set(0);
-    let heats = compare("skill-hold-the-line.jsonl", "skill-hold-the-line-counts.json");
+    let heats = compare(
+        "skill-hold-the-line.jsonl",
+        "skill-hold-the-line-counts.json",
+    );
     assert!(heats >= 300 || std::env::var("MINE_VECTORS").is_ok());
 }
 
@@ -374,14 +379,20 @@ static HOLD: std::sync::Mutex<()> = std::sync::Mutex::new(());
 #[test]
 fn the_heats_catch_every_mutation_of_hold_the_line() {
     use mine_skill::hold_the_line::mutants;
-    let _one = HOLD.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _one = HOLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let text = read("skill-hold-the-line.jsonl");
     let lines: Vec<&str> = text.lines().collect();
     let mut missed = Vec::new();
     for &(n, what) in mutants::ALL {
         mutants::set(n);
         let (_, failures) = play_all(&lines);
-        println!("fault {n} ({what}): {} of {} heats differ", failures.len(), lines.len());
+        println!(
+            "fault {n} ({what}): {} of {} heats differ",
+            failures.len(),
+            lines.len()
+        );
         if failures.is_empty() {
             missed.push(what);
         }

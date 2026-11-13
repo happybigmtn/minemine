@@ -13,8 +13,8 @@ mod common;
 use common::*;
 use mine_core::{keccak256, rank_by, Action, Json};
 use mine_kernel::{AccountId, GameId, RuleAccount, TxBody, MINE};
-use mine_table::games::{game, SKILL_BLACKJACK, SKILL_CRAPS, SKILL_DRAGON_TIGER, SKILL_ROULETTE};
 use mine_table::games::SKILL_HOLD_THE_LINE;
+use mine_table::games::{game, SKILL_BLACKJACK, SKILL_CRAPS, SKILL_DRAGON_TIGER, SKILL_ROULETTE};
 use mine_table::{seal_and_reveal, Event, PlayCall};
 use std::collections::BTreeSet;
 
@@ -224,7 +224,10 @@ fn person(play: GameId, state: &Json, round: u32, seat: usize) -> Option<Vec<Act
     }
     if play == SKILL_HOLD_THE_LINE {
         // A depth by its seat and round, 1 to 6: no sparks to back it with.
-        return Some(vec![Action::new(&format!("d{}", (seat + round as usize) % 6 + 1))]);
+        return Some(vec![Action::new(&format!(
+            "d{}",
+            (seat + round as usize) % 6 + 1
+        ))]);
     }
     let action = if play == SKILL_ROULETTE {
         let tie = !state.get("kit")?.get("tie")?.is_null();
@@ -1055,7 +1058,13 @@ fn a_hold_the_line_seat_that_seals_and_stays_silent_steps_off_at_level_1_and_sco
     let _kept = seal(&mut sim, table, 1, &[Action::new("d6")]);
     // While the ride can still be chosen the state holds no depth, only that two seats sealed.
     let kit = state(&sim, table).get("kit").unwrap().clone();
-    assert!(kit.get("choice").unwrap().as_arr().unwrap().iter().all(Json::is_null));
+    assert!(kit
+        .get("choice")
+        .unwrap()
+        .as_arr()
+        .unwrap()
+        .iter()
+        .all(Json::is_null));
     until(&mut sim, table, "reveal");
     assert_eq!(reveal(&mut sim, table, 0, &open), Ok(()));
     finish_round(&mut sim, table);
@@ -1068,7 +1077,11 @@ fn a_hold_the_line_seat_that_seals_and_stays_silent_steps_off_at_level_1_and_sco
     );
     let t = sim.tables.table(table).unwrap();
     assert_eq!(ints(t.summary().get("misses").unwrap()), [0, 1, 0]);
-    assert_eq!(t.adjusted()[1], 0, "the silent seat scores nothing for the ride");
+    assert_eq!(
+        t.adjusted()[1],
+        0,
+        "the silent seat scores nothing for the ride"
+    );
     // Level 1 is always lit: the seat that sealed nothing kept its share, the silent one did not.
     assert!(ints(s.get("scores").unwrap())[2] > 0);
 }
