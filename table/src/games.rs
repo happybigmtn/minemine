@@ -1155,6 +1155,7 @@ static CATALOGUE: &[Game] = &[
         payout: payout::<testgame::Breaks>,
         tiebreak: tiebreak::<testgame::Breaks>,
         sealed_list: sealed_list::<testgame::Breaks>,
+        house_move: house_move::<testgame::Breaks>,
         make: make::<testgame::Breaks>,
     },
 ];
