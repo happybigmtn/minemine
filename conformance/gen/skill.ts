@@ -5,6 +5,8 @@
 //
 //   node --import ./hooks.mjs skill.ts            # writes ../vectors/skill.jsonl and skill-counts.json
 //   OUT=<dir> HEATS=<n per game> ONLY=<0, 1 or 2> FULL_VIEWS=1 node --import ./hooks.mjs skill.ts
+//   TABLE=the-well [WELL_HEATS=<n>] node --import ./hooks.mjs skill.ts   # The Well alone: ../vectors/well.jsonl,
+//                                                                          # well-counts.json and well-paid.json
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { keccak_256 } from '@noble/hashes/sha3.js';
@@ -24,10 +26,14 @@ import { craps } from '../../../app/games/craps/src/game.ts';
 import { CHOICE_IDS } from '../../../app/games/craps/src/rules.ts';
 import { HOUSE_TIMING as CRAPS_TIMING } from '../../../app/games/craps/src/strategies.ts';
 import { HOUSE_TIMING as BJ_TIMING, type BlState, blackjack } from '../../../app/games/blackjack/src/game.ts';
+import { theWell } from '../../../app/games/the-well/src/game.ts';
 
 const OUT = process.env.OUT ? pathToFileURL(`${process.env.OUT}/`) : new URL('../vectors/', import.meta.url);
 /** Heats of each table. */
 const HEATS = Number(process.env.HEATS ?? 100);
+/** The Well is recorded on its own (`TABLE=the-well`), into its own files, so the four tables' vectors stay as they are. */
+const WELL = process.env.TABLE === 'the-well';
+const WELL_HEATS = Number(process.env.WELL_HEATS ?? 320);
 const RAKE_BPS = 200n;
 const UNIT = 10n ** 18n;
 
@@ -54,9 +60,12 @@ const GAMES: readonly { game: AnyGame; from: AnyGame }[] = [
   { game: named(dragonTiger as AnyGame, 'skill-dragon-tiger'), from: dragonTiger as AnyGame },
   { game: named(craps as AnyGame, 'skill-craps'), from: craps as AnyGame },
   { game: named(blackjackByOpening, 'skill-blackjack'), from: blackjack as AnyGame },
+  { game: named(theWell as AnyGame, 'skill-the-well'), from: theWell as AnyGame },
 ];
+/** Where The Well sits in GAMES. */
+const WELL_AT = 4;
 /** The first two heats of each table are small and written out in full, so a mismatch can be read. */
-const isFull = (index: number): boolean => index % HEATS < 2;
+const isFull = (n: number): boolean => n < 2;
 
 /** gen.ts's `canon`: canonical JSON, a fraction as its value in millionths under `ppm`. */
 function canon(value: unknown): string {
@@ -102,6 +111,8 @@ function eventJson(e: HeatEvent, payoutBps: readonly number[]): unknown {
 
 interface Spec {
   index: number;
+  /** The heat's number among its table's. */
+  n: number;
   game: AnyGame;
   seed: number;
   seats: number;
@@ -115,10 +126,12 @@ interface Spec {
 }
 
 const pickOf = <V>(items: readonly V[], rng: Rng): V => items[rng.int(items.length)]!;
+/** The Well's bots tap inside the first half of the window, as the other tables' house seats do. */
+const WELL_TIMING = { firstFrom: 0.1, firstTo: 0.5 } as const;
 
 /** The options a heat is played with: the table's own, then every lever the Rust port takes. */
-function optionsFor(which: number, index: number, rng: Rng): Record<string, unknown> {
-  const n = index % HEATS;
+function optionsFor(which: number, n: number, rng: Rng): Record<string, unknown> {
+  if (n < 2 && which === WELL_AT) return [{ rounds: 3, askMs: 4000, pourMs: 300, payMs: 300 }, { rounds: 4, top: 5, askMs: 3000, pourMs: 0, payMs: 0 }][n]!;
   if (n < 2) return [{ spins: 3, betMs: 4000, spinMs: 600, revealMs: 50, payMs: 300 }, { pickMs: 4000, openMs: 300, turnMs: 400, payMs: 300 }, { rounds: 3, betMs: 4000, openMs: 200, rollMs: 100, payMs: 300 }, { hands: 3, dealMs: 300, decideMs: 4000, againMs: 2000, revealMs: 50, dealerMs: 50, payMs: 300 }][which]!;
   if (n < 30) return {};
   const lists: Record<string, unknown>[][] = [
@@ -138,17 +151,20 @@ function optionsFor(which: number, index: number, rng: Rng): Record<string, unkn
       {}, { hands: 3 }, { hands: 10, ante: 7, finish: 5 }, { cap: 1 }, { cap: 9, ante: 1000000 }, { push: 0 }, { finish: 1, ante: 1 },
       { dealMs: 0, decideMs: 2000, againMs: 900, revealMs: 0, dealerMs: 0, payMs: 0 }, { hands: 4, push: 0, cap: 2, revealMs: 777, dealerMs: 13 },
     ],
+    [
+      {}, { hi: 16 }, { hi: 36, lo: 4 }, { finish: 3 }, { finish: 1, ante: 1 }, { ante: 100000, finish: 5 }, { top: 9, rounds: 9, hi: 40 },
+      { top: 2, rounds: 2, hi: 3 }, { rounds: 1 }, { lo: 7, hi: 7 }, { lo: 0, hi: 0 }, { askMs: 2000, pourMs: 0, payMs: 0 }, { pourMs: 1337, payMs: 13, ante: 7 },
+    ],
   ];
   return pickOf(lists[which]!, rng);
 }
 
-function specFor(index: number): Spec {
-  const which = Math.floor(index / HEATS);
+function specFor(index: number, which: number, n: number): Spec {
   const { game, from } = GAMES[which]!;
-  const n = index % HEATS;
   const rng = seededRng(Math.imul(index + 1, 0x9e3779b1));
-  const seats = n < 2 ? 3 + n : n < 30 ? 8 : 2 + rng.int(7);
-  const options = optionsFor(which, index, rng);
+  // The Well seats at most six.
+  const seats = which === WELL_AT ? (n < 2 ? 3 + n : n < 30 ? 6 : 2 + rng.int(5)) : n < 2 ? 3 + n : n < 30 ? 8 : 2 + rng.int(7);
+  const options = optionsFor(which, n, rng);
   // The presets the table's own strategy file names, less the slow ones in most heats.
   const quick = from.presets!.filter((d) => !['calc', 'house', 'reader', 'pair'].includes(d.preset) || (which === 0 && d.preset === 'house'));
   const all = from.presets!.filter((d) => d.preset !== 'pair');
@@ -156,8 +172,8 @@ function specFor(index: number): Spec {
   const pool = kind === 3 && n % 20 === 3 ? all : quick;
   const field = (kind === 0 ? [...pool] : Array.from({ length: seats }, () => pickOf(pool, rng))).map((d) => ({ ...d, game: game.id }));
   return {
-    index, game, seed: (Math.imul(index, 0x85ebca6b) + 17) | 0, seats, field,
-    timing: kind === 0 || rng.int(3) === 0 ? [ROULETTE_TIMING, DT_TIMING, CRAPS_TIMING, BJ_TIMING][which] : undefined,
+    index, n, game, seed: (Math.imul(index, 0x85ebca6b) + 17) | 0, seats, field,
+    timing: kind === 0 || rng.int(3) === 0 ? [ROULETTE_TIMING, DT_TIMING, CRAPS_TIMING, BJ_TIMING, WELL_TIMING][which] : undefined,
     options,
     buyIn: n % 5 === 4 ? '1000000000000000000' : '0',
     inject: n % 3 === 2 ? 0.1 : 0,
@@ -196,6 +212,18 @@ function injected(heat: Heat<any, any>, rng: Rng, seats: number): { seat: number
       default: return { seat, action: { type: play } };
     }
   }
+  if (heat.game.id === 'skill-the-well') {
+    switch (rng.int(12)) {
+      case 0: return { seat, action: { type: 'a0' } };
+      case 1: return { seat, action: { type: 'a8' } };
+      case 2: return { seat, action: { type: `a${1 + rng.int(7)}`, extra: 1 } };
+      case 3: return { seat: 99, action: { type: 'a1' } };
+      case 4: return { seat, action: { type: 'undo' } };
+      case 5: return { seat, action: { type: 'spill', bucket: 7 } };
+      case 6: case 7: return { seat, action: { type: 'spill' } };
+      default: return { seat, action: { type: `a${1 + rng.int(9)}` } };
+    }
+  }
   if (heat.game.id === 'skill-blackjack') {
     switch (rng.int(10)) {
       case 0: return { seat, action: { type: 'double' } };
@@ -226,7 +254,7 @@ function playRecorded(spec: Spec) {
   const seeds: SeedSource = spec.delaySeeds ? { init: () => local.init(), round: (r) => (released.has(r) ? local.round(r) : null) } : local;
   const config: HeatConfig = { game: spec.game.id, seats: spec.seats, buyIn: spec.buyIn, payoutBps: payoutFor(spec.game, spec.seats), room: null, options: spec.options };
   const heat = new Heat(spec.game, { id, config, seeds });
-  const anyAction: Action = spec.game.id === 'skill-roulette' ? { type: 'day', worth: 1 } : spec.game.id === 'skill-dragon-tiger' ? { type: 'd1' } : spec.game.id === 'skill-blackjack' ? { type: 'stand' } : { type: 'pass' };
+  const anyAction: Action = spec.game.id === 'skill-roulette' ? { type: 'day', worth: 1 } : spec.game.id === 'skill-dragon-tiger' ? { type: 'd1' } : spec.game.id === 'skill-blackjack' ? { type: 'stand' } : spec.game.id === 'skill-the-well' ? { type: 'a1' } : { type: 'pass' };
   const bots = new Bots(heat, spec.timing);
   const rng = seededRng(spec.seed ^ 0x1234567);
   const inputs: unknown[][] = [];
@@ -274,7 +302,7 @@ function playRecorded(spec: Spec) {
     counts.events += events.length;
     counts.views += views.length;
     inputs.push([...input, bytesToHex(digest).slice(2, 8)]);
-    if (isFull(spec.index)) full.push({ e: out.e, s: out.s, c: out.c, ...(process.env.FULL_VIEWS ? { v: out.v } : {}) });
+    if (isFull(spec.n)) full.push({ e: out.e, s: out.s, c: out.c, ...(process.env.FULL_VIEWS ? { v: out.v } : {}) });
     events = [];
   };
   heat.act = (seat, action, now) => {
@@ -355,25 +383,30 @@ function playRecorded(spec: Spec) {
     roundScores: replayed.roundScores,
     pool: pool.toString(),
     payouts: payouts(r.places, payoutBps, pool).map(String),
-    ...(isFull(spec.index) ? { full, log: r.log } : {}),
+    ...(isFull(spec.n) ? { full, log: r.log } : {}),
   };
   return { vector, counts, tie: state.kit.tie !== null };
 }
 
 mkdirSync(OUT, { recursive: true });
 const paid: Record<string, Record<string, number[]>> = {};
-for (const { game } of GAMES) {
+for (const { game } of WELL ? [GAMES[WELL_AT]!] : GAMES.slice(0, WELL_AT)) {
   const bySeats: Record<string, number[]> = {};
   for (let seats = game.seats.min; seats <= game.seats.max; seats++) bySeats[String(seats)] = payoutFor(game, seats);
   paid[game.id] = bySeats;
 }
-writeFileSync(new URL('skill-paid.json', OUT), `${JSON.stringify(paid, null, 1)}\n`);
+const FILE = WELL ? 'well' : 'skill';
+writeFileSync(new URL(`${FILE}-paid.json`, OUT), `${JSON.stringify(paid, null, 1)}\n`);
 const ONLY = process.env.ONLY === undefined ? null : Number(process.env.ONLY);
 const lines: string[] = [];
 const totals = { heats: 0, inputs: 0, events: 0, refusals: 0, views: 0, ties: 0 };
-for (let index = 0; index < GAMES.length * HEATS; index++) {
-  if (ONLY !== null && Math.floor(index / HEATS) !== ONLY) continue;
-  const { vector, counts, tie } = playRecorded(specFor(index));
+const specs: Spec[] = WELL
+  ? Array.from({ length: WELL_HEATS }, (_, n) => specFor(WELL_AT * HEATS + n, WELL_AT, n))
+  : Array.from({ length: WELL_AT * HEATS }, (_, index) => index)
+      .filter((index) => ONLY === null || Math.floor(index / HEATS) === ONLY)
+      .map((index) => specFor(index, Math.floor(index / HEATS), index % HEATS));
+for (const spec of specs) {
+  const { vector, counts, tie } = playRecorded(spec);
   lines.push(JSON.stringify(vector, fractions));
   totals.heats++;
   totals.inputs += counts.inputs;
@@ -382,6 +415,6 @@ for (let index = 0; index < GAMES.length * HEATS; index++) {
   totals.views += counts.views;
   if (tie) totals.ties++;
 }
-writeFileSync(new URL('skill.jsonl', OUT), `${lines.join('\n')}\n`);
-writeFileSync(new URL('skill-counts.json', OUT), `${JSON.stringify(totals, null, 1)}\n`);
+writeFileSync(new URL(`${FILE}.jsonl`, OUT), `${lines.join('\n')}\n`);
+writeFileSync(new URL(`${FILE}-counts.json`, OUT), `${JSON.stringify(totals, null, 1)}\n`);
 console.log(JSON.stringify(totals));

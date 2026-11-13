@@ -160,6 +160,7 @@ fn play(v: &Json) -> Result<Counts, String> {
         "skill-dragon-tiger" => play_game(v, mine_skill::DragonTiger),
         "skill-craps" => play_game(v, mine_skill::Craps),
         "skill-blackjack" => play_game(v, mine_skill::Blackjack),
+        "skill-the-well" => play_game(v, mine_skill::Well::default()),
         "high-card" => play_game(
             v,
             HighCard {
@@ -350,6 +351,50 @@ fn rust_heats_match_the_typescript_engine() {
 fn the_skill_tables_match_the_typescript_rules() {
     let heats = compare("skill.jsonl", "skill-counts.json");
     assert!(heats >= 200 || std::env::var("MINE_VECTORS").is_ok());
+}
+
+/// The Well (`chain/skill/src/well.rs`), held to `app/games/the-well` by its own recorded heats
+/// (`TABLE=the-well` in `gen/skill.ts`): at least 300, byte for byte.
+#[test]
+fn the_well_matches_the_typescript_rules() {
+    let heats = compare("well.jsonl", "well-counts.json");
+    assert!(heats >= 300 || std::env::var("MINE_VECTORS").is_ok());
+}
+
+/// Each deliberate mutation of The Well's rules is caught by the recorded heats: some heat
+/// differs from the TypeScript. A mutation they all pass would be a rule the vectors do not hold.
+#[test]
+fn every_mutation_of_the_wells_rules_is_caught() {
+    use mine_skill::well::{mutant, WellWith};
+    let text = read("well.jsonl");
+    let heats: Vec<Json> = text
+        .lines()
+        .map(|l| Json::parse(l).expect("a vector is JSON"))
+        .collect();
+    // How many heats differ under the mutation.
+    let caught = |play: &dyn Fn(&Json) -> Result<Counts, String>| -> usize {
+        heats.iter().filter(|v| play(v).is_err()).count()
+    };
+    let mut missed = Vec::new();
+    for m in mutant::ALL {
+        let differ = match m {
+            1 => caught(&|v| play_game(v, WellWith::<1>)),
+            2 => caught(&|v| play_game(v, WellWith::<2>)),
+            3 => caught(&|v| play_game(v, WellWith::<3>)),
+            4 => caught(&|v| play_game(v, WellWith::<4>)),
+            5 => caught(&|v| play_game(v, WellWith::<5>)),
+            6 => caught(&|v| play_game(v, WellWith::<6>)),
+            7 => caught(&|v| play_game(v, WellWith::<7>)),
+            8 => caught(&|v| play_game(v, WellWith::<8>)),
+            9 => caught(&|v| play_game(v, WellWith::<9>)),
+            _ => unreachable!("a mutation without a test"),
+        };
+        println!("mutation {m}: {differ} of {} heats differ", heats.len());
+        if differ == 0 {
+            missed.push(m);
+        }
+    }
+    assert!(missed.is_empty(), "mutations no recorded heat catches: {missed:?}");
 }
 
 /// Play every heat of a vector file and require the counts its generator wrote. Returns the heats.
