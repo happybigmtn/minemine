@@ -153,14 +153,15 @@ struct Taps {
     sealed: Vec<Action>,
 }
 
-fn taps(play: GameId, view: &Json, me: usize) -> Taps {
+fn taps(play: GameId, view: &Json, me: usize, variant: usize) -> Taps {
     let table = field(view, &["table"]);
     if play == SKILL_BLACKJACK {
         // No sparks: the page first thinks of the other choice, then hits under 17 or stands.
         // Backing the dealer after a hand's first decision round is refused on the page.
         let total = ints(field(table, &["totals"]))[me];
-        let choice = Action::new(if total < 17 { "hit" } else { "stand" });
-        let first = Action::new(if total < 17 { "stand" } else { "hit" });
+        let hit = total < 12 + (variant % 7) as i64;
+        let choice = Action::new(if hit { "hit" } else { "stand" });
+        let first = Action::new(if hit { "stand" } else { "hit" });
         let late = field(table, &["step"]).as_int() != Some(0);
         return Taps {
             taps: vec![first, choice.clone()],
@@ -181,7 +182,12 @@ fn taps(play: GameId, view: &Json, me: usize) -> Taps {
         let spent = (1..=8).find(|w| !tie && !left.contains(w));
         (
             Action::new("day").with_int("worth", high),
-            Action::new("dozen-2").with_int("worth", low),
+            Action::new(
+                [
+                    "dozen-2", "night", "odd", "low", "dozen-3", "even", "high", "dozen-1",
+                ][variant % 8],
+            )
+            .with_int("worth", low),
             spent.map(|w| (Action::new("even").with_int("worth", w), "bad worth")),
         )
     } else if play == SKILL_DRAGON_TIGER {
@@ -190,13 +196,16 @@ fn taps(play: GameId, view: &Json, me: usize) -> Taps {
         let spent = (1..=8).find(|c| !hand.contains(c));
         (
             Action::new(&format!("d{high}")),
-            Action::new(&format!("t{low}")),
+            Action::new(&format!(
+                "{}{low}",
+                if variant % 2 == 0 { 't' } else { 'd' }
+            )),
             spent.map(|c| (Action::new(&format!("d{c}")), "not allowed now")),
         )
     } else {
         (
             Action::new("y2"),
-            Action::new("pass"),
+            Action::new(["pass", "dont", "y6", "y8", "n4", "n10", "y5", "n9"][variant % 8]),
             Some((Action::new("y7"), "not allowed now")),
         )
     };
@@ -216,7 +225,9 @@ fn taps(play: GameId, view: &Json, me: usize) -> Taps {
     }
 }
 
-fn a_page_plays(play: GameId) {
+/// A heat played from a page; returns what the page was paid. `variant` changes the page's
+/// choices, so that some heat of each table pays it.
+fn a_page_plays(play: GameId, variant: usize) -> u128 {
     let mut world = World::new(local());
     let key = world.sim.local.player_key(0);
     let mut page = Page::new(&world.anchor(), &key_hex(&key)).unwrap();
@@ -353,7 +364,7 @@ fn a_page_plays(play: GameId) {
             if sealed_phase && open && round.is_some() && called != round {
                 called = round;
                 rounds += 1;
-                let plan = taps(play, view, me);
+                let plan = taps(play, view, me, variant);
                 // In the third round the last tap's seal never reaches the chain (it missed the
                 // close): the chain holds the seal before it, and the page must reveal that one.
                 let lost_last = rounds == 3;
@@ -372,7 +383,16 @@ fn a_page_plays(play: GameId) {
                         panic!()
                     };
                     assert!(
-                        action.starts_with(r#"{"hash":"0x"#) && !action.contains(&tap.kind),
+                        {
+                            // Nothing but a hash: no field of the tap is in it.
+                            let sent = Json::parse(action).unwrap();
+                            sent == Json::obj([
+                                ("hash", field(&sent, &["hash"]).clone()),
+                                ("type", Json::from("seal")),
+                            ]) && field(&sent, &["hash"])
+                                .as_str()
+                                .is_some_and(|h| h.len() == 66)
+                        },
                         "a tap goes out as a seal that shows nothing of it: {action}"
                     );
                     if !(last && lost_last) {
@@ -456,24 +476,38 @@ fn a_page_plays(play: GameId) {
         .collect();
     assert_eq!(split.len(), seats);
     assert!(world.sim.chain.kernel.tables.is_empty() && world.sim.chain.kernel.holds.is_empty());
+    owed.unwrap().parse().unwrap()
+}
+
+/// Heats of a table from a page with its choices varied until one pays the page: the page's own
+/// arithmetic matches what the chain paid in every heat, a win among them.
+fn a_page_plays_and_is_paid(play: GameId) {
+    let mut paid = Vec::new();
+    for variant in 0..8 {
+        paid.push(a_page_plays(play, variant));
+        if paid.last() > Some(&0) {
+            return;
+        }
+    }
+    panic!("no heat paid the page: {paid:?}");
 }
 
 #[test]
 fn roulette_with_lanterns_is_played_from_a_page() {
-    a_page_plays(SKILL_ROULETTE);
+    a_page_plays_and_is_paid(SKILL_ROULETTE);
 }
 
 #[test]
 fn dragon_tiger_is_played_from_a_page() {
-    a_page_plays(SKILL_DRAGON_TIGER);
+    a_page_plays_and_is_paid(SKILL_DRAGON_TIGER);
 }
 
 #[test]
 fn craps_is_played_from_a_page() {
-    a_page_plays(SKILL_CRAPS);
+    a_page_plays_and_is_paid(SKILL_CRAPS);
 }
 
 #[test]
 fn blackjack_is_played_from_a_page() {
-    a_page_plays(SKILL_BLACKJACK);
+    a_page_plays_and_is_paid(SKILL_BLACKJACK);
 }
