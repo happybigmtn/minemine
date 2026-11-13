@@ -51,7 +51,7 @@ pub use input::{
     Authority, Beacon, BlockInputs, ChainInput, Change, HourCheck, Item, KeyGrant, MinerShare,
     MiningClose, MinuteShares, Signed, TableInput, Tx, TxBody,
 };
-pub use keys::{Authoriser, KeyRing, SessionKey};
+pub use keys::{Authoriser, KeyRing, Prompted, SessionKey};
 pub use num::Amount;
 pub use owners::{OwnerChange, OwnerSet, Pending};
 pub use params::{Params, PoolPayout, ProjectKeys, TreasuryShares, EMBER, MINE};

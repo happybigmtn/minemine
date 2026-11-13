@@ -385,7 +385,7 @@ fn transact(
     }
     // A change that waited and whose height has come is written down before anything is asked.
     owners::settle(s, who);
-    if matches!(by, Owner::Passkey(_)) && !owners::may_prompt(&tx.body) {
+    if matches!(by, Owner::Passkey(_)) && !owners::may_prompt(s, &who, &tx.body) {
         return Err(Refusal::NeedsKey);
     }
     carry_out(s, tx, signed)
@@ -471,26 +471,63 @@ fn transact_for(s: &mut State, key: AccountId, tx: &Tx, lanes: &mut Lanes) -> Re
         return Err(Refusal::OutOfScope);
     }
     let amount = cost.amount;
+    // A key a passkey granted at once is also held, with every other such key of the account,
+    // to what one prompt may grant: the account's count for the day (`keys::Prompted`).
+    let (all_spent, all_tipped) = match s.keys.get(&who).map(|ring| ring.prompted) {
+        Some(all) if all.day == day => (all.spent, all.tipped),
+        _ => (0, 0),
+    };
+    let (most_spent, most_tipped) = if live.prompted {
+        s.prompt_ceilings()
+    } else {
+        (Amount::MAX, Amount::MAX)
+    };
     match cost.kind {
         Counted::Free => {}
         Counted::Spend => {
-            if spent.checked_add(amount).is_none_or(|all| all > limit) {
+            if spent.checked_add(amount).is_none_or(|all| all > limit)
+                || all_spent
+                    .checked_add(amount)
+                    .is_none_or(|all| all > most_spent)
+            {
                 return Err(Refusal::OverLimit);
             }
         }
         Counted::Tip => {
-            if tipped.checked_add(amount).is_none_or(|all| all > tips) {
+            if tipped.checked_add(amount).is_none_or(|all| all > tips)
+                || all_tipped
+                    .checked_add(amount)
+                    .is_none_or(|all| all > most_tipped)
+            {
                 return Err(Refusal::OverTips);
             }
         }
     }
     carry_out(s, tx, Signed::Session(key))?;
     // Counted only once the transaction's own rule has carried it out: a refusal moved nothing.
+    let prompted = live.prompted;
     let live = session_key(s, who, key)?;
     match cost.kind {
         Counted::Free => {}
         Counted::Spend => live.spent = add(live.spent, amount),
         Counted::Tip => live.tipped = add(live.tipped, amount),
+    }
+    if prompted && cost.kind != Counted::Free {
+        if let Some(ring) = s.keys.get_mut(&who) {
+            let all = &mut ring.prompted;
+            if all.day != day {
+                *all = keys::Prompted {
+                    day,
+                    spent: 0,
+                    tipped: 0,
+                };
+            }
+            match cost.kind {
+                Counted::Free => {}
+                Counted::Spend => all.spent = add(all.spent, amount),
+                Counted::Tip => all.tipped = add(all.tipped, amount),
+            }
+        }
     }
     Ok(())
 }

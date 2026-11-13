@@ -143,23 +143,36 @@ impl OwnerSet {
 /// Whether a passkey may sign this at all. Its prompt names the site and not what is signed,
 /// so one tap that script in the page has turned to its own use must be able to take only
 /// what is bounded (a session key inside the ceilings, which `keys::authorise` holds it to)
-/// or what waits and can be cancelled. A stake with no term and a notice to unstake move
-/// nothing out of the account and bind it to no term.
-pub(crate) fn may_prompt(body: &TxBody) -> bool {
-    matches!(
-        body,
+/// or what waits and can be cancelled. A notice to unstake moves nothing out of the account.
+/// A stake that names no term binds the account to none only while its stake has none: MINE
+/// added to a stake joins that stake's term and its lock, so once the account's stake has a
+/// chosen term or a running lock a passkey may add nothing to it, or one tap could lock the
+/// whole balance for as long as that stake is locked.
+pub(crate) fn may_prompt(s: &State, account: &AccountId, body: &TxBody) -> bool {
+    match body {
         TxBody::Authorise { .. }
-            | TxBody::RevokeKey { .. }
-            | TxBody::AddOwner { .. }
-            | TxBody::RemoveOwner { .. }
-            | TxBody::CancelOwnerChange
-            | TxBody::AuthoriseLater { .. }
-            | TxBody::Stake { months: 0, .. }
-            | TxBody::Unstake { .. }
-    )
+        | TxBody::RevokeKey { .. }
+        | TxBody::AddOwner { .. }
+        | TxBody::RemoveOwner { .. }
+        | TxBody::CancelOwnerChange
+        | TxBody::AuthoriseLater { .. }
+        | TxBody::Unstake { .. } => true,
+        TxBody::Stake { months: 0, .. } => s
+            .stakes
+            .get(account)
+            .is_none_or(|stake| stake.months == 0 && stake.lock_end_day == 0),
+        _ => false,
+    }
 }
 
 impl State {
+    /// Whether a transaction of `by` for `account` would be paid for from the strongest owner's
+    /// spare allowance, were the account's own spent ([`spare`]). The node asks, so that it
+    /// puts in a block nothing the kernel would refuse for a spent allowance.
+    pub fn has_spare(&self, account: &AccountId, by: &Owner, body: &TxBody) -> bool {
+        spare(self, account, by, body)
+    }
+
     /// An account's written owners, if it has written any. An account that has not is owned
     /// by the one it is named by.
     pub fn owner_set(&self, account: &AccountId) -> Option<&OwnerSet> {
@@ -203,7 +216,8 @@ pub(crate) fn settle(s: &mut State, account: AccountId) {
         set.pending = None;
     }
     if let OwnerChange::Grant(grant) = change {
-        // A grant that no longer fits (the ring is full, its expiry has passed) is dropped.
+        // A grant that no longer fits (the ring is full, its expiry has passed) is dropped,
+        // and `State::key_may` never honoured it.
         let _ = keys::grant(s, account, &grant);
     }
 }
@@ -296,7 +310,8 @@ pub(crate) fn cancel(s: &mut State, account: AccountId, by: Owner) -> Result<(),
 }
 
 /// Whether a transaction may be paid for from the strongest owner's spare allowance once the
-/// account's allowance of general transactions is spent: a removal or a cancelling, sent by
+/// account's allowance of general transactions is spent: the removal of an owner, a cancelling
+/// or the revocation of a session key, sent by
 /// the account's strongest owner, while fewer than `owner_spare_allowance` have been this
 /// epoch.
 ///
@@ -305,15 +320,17 @@ pub(crate) fn cancel(s: &mut State, account: AccountId, by: Owner) -> Result<(),
 /// and not an exemption: a transaction that changes nothing costs one of it like any other,
 /// and past it the strongest owner is refused as anyone is.
 pub(crate) fn spare(s: &State, account: &AccountId, by: &Owner, body: &TxBody) -> bool {
-    matches!(body, TxBody::RemoveOwner { .. } | TxBody::CancelOwnerChange)
-        && s.owner_set(account).is_some_and(|set| {
-            let used = if set.spare_epoch == s.epoch {
-                set.spare
-            } else {
-                0
-            };
-            set.strongest(s.height) == Some(*by) && used < s.params.owner_spare_allowance
-        })
+    matches!(
+        body,
+        TxBody::RemoveOwner { .. } | TxBody::CancelOwnerChange | TxBody::RevokeKey { .. }
+    ) && s.owner_set(account).is_some_and(|set| {
+        let used = if set.spare_epoch == s.epoch {
+            set.spare
+        } else {
+            0
+        };
+        set.strongest(s.height) == Some(*by) && used < s.params.owner_spare_allowance
+    })
 }
 
 /// Counts one transaction against the strongest owner's spare allowance.

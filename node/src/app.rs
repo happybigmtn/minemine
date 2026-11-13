@@ -59,31 +59,6 @@ const WIRE_REQUEST: u8 = 1;
 const CLOCK_SLACK_MS: u64 = 500;
 /// A block further ahead of this validator's clock than this is refused outright.
 const CLOCK_REFUSE_MS: u64 = 5_000;
-const MAX_MEMPOOL_PER_SIGNER: usize = 64;
-/// Uncounted transactions of one signer the mempool holds at a time. They carry no nonce to
-/// order or bound them, so this is their bound: a seat sends at most sixteen play calls a block.
-const MAX_UNCOUNTED_PER_SIGNER: usize = 64;
-
-/// Whether an uncounted transaction is taken into the mempool on the finalized state `state`,
-/// when its signer already has `held` there. Its nonce is zero; its signer is under the limit;
-/// and a call that is not always in order (a notice, a mining claim, an answer to the lot, a
-/// beacon) is one execution would carry out on that state, proofs included (`Chain::admits`),
-/// so that nobody can fill those calls' lanes with transactions execution will refuse.
-fn admissible_uncounted(state: &Chain, tx: &Tx, held: usize) -> bool {
-    tx.nonce == 0 && held < MAX_UNCOUNTED_PER_SIGNER && state.admits(&tx.signer, &tx.call).is_ok()
-}
-
-/// The queue a counted transaction waits in: its signer, the session key that signed if one
-/// did, and whether its nonce is an account's or an operator's. A session key has a nonce of
-/// its own, and so a queue of its own: nothing it sends takes room from the account's key.
-/// An owner that signs by its proof has a queue of its own too, named by the account that
-/// owner names by itself, though it counts on the account's nonce: so no owner of an account
-/// can take another's place in a queue, and the strongest is picked first ([`App::pick`]).
-type Queue = (Key, Option<Key>, Option<Key>, bool);
-/// A queue with how strong the owner that signed its transactions is among its account's.
-type Ranked<'a> = (&'a Queue, &'a BTreeMap<u64, Tx>, (u8, usize));
-/// Blocks an uncounted transaction stays in the mempool before it is dropped.
-const UNCOUNTED_LIFE: u64 = 100;
 /// A block asked for is sent with this many of its ancestors, so that a validator catching up
 /// asks once for many blocks and not once for each.
 const SENT_WITH_ANCESTORS: usize = 32;
@@ -356,10 +331,8 @@ pub struct App<
     seeds: BTreeMap<SeedId, Seed>,
     schemes: BTreeMap<u64, Scheme>,
     shares: BTreeMap<u64, Share>,
-    /// Counted transactions by signer and kind of nonce, then by nonce.
-    counted: BTreeMap<Queue, BTreeMap<u64, Tx>>,
-    /// Uncounted transactions by id, with the finalized height they arrived at.
-    uncounted: BTreeMap<Digest, (Tx, u64)>,
+    /// The transactions held for blocks (`mempool.rs`).
+    pool: Mempool,
     verified: BTreeSet<Digest>,
     /// The proposal each term's engine waits for: one at a time for each.
     proposals: BTreeMap<u64, (Context<Digest, PublicKey>, oneshot::Sender<Digest>)>,
@@ -509,9 +482,7 @@ impl<
             seeds: BTreeMap::new(),
             schemes: BTreeMap::from([(0, scheme)]),
             shares,
-            counted: BTreeMap::new(),
-            uncounted: BTreeMap::new(),
-            verified: BTreeSet::new(),
+            pool: Mempool::default(),
             proposals: BTreeMap::new(),
             verifying: Vec::new(),
             finalizing: Vec::new(),
@@ -925,55 +896,8 @@ impl<
     }
 
     fn admit(&mut self, tx: Tx) -> bool {
-        let id = tx.id();
-        let config = &self.genesis.config;
-        if self.verified.contains(&id) || !tx.verify(&config.chain_id, &config.wallet) {
-            return false;
-        }
-        // A session key the account does not have, or one that may not sign this, takes no room:
-        // anybody can make a key and sign for an account that never authorised it. Nor does a
-        // proof by an owner that is not the account's.
-        if self.finalized_state().may_sign(&tx).is_err() {
-            return false;
-        }
-        if tx.call.counted() {
-            let state = self.finalized_state();
-            if tx.nonce < state.next_nonce(&tx.signer, tx.session.as_ref(), &tx.call) {
-                return false;
-            }
-            let account = matches!(
-                tx.call,
-                Call::Kernel(_) | Call::Enter { .. } | Call::AddOwner { .. }
-            );
-            let queue = self
-                .counted
-                .entry((
-                    tx.signer,
-                    tx.session,
-                    tx.proved().map(|(_, home)| home.0),
-                    account,
-                ))
-                .or_default();
-            if queue.len() >= MAX_MEMPOOL_PER_SIGNER || queue.contains_key(&tx.nonce) {
-                return false;
-            }
-            queue.insert(tx.nonce, tx);
-        } else {
-            let held = self
-                .uncounted
-                .values()
-                .filter(|(held, _)| held.signer == tx.signer && held.session == tx.session)
-                .count();
-            if !admissible_uncounted(&self.finalized_state(), &tx, held) {
-                return false;
-            }
-            self.uncounted.insert(id, (tx, self.finalized_height));
-        }
-        if self.verified.len() > 200_000 {
-            self.verified.clear();
-        }
-        self.verified.insert(id);
-        true
+        let state = self.finalized_state();
+        self.pool.admit(tx, &state, self.finalized_height)
     }
 
     /// Sign a call with this validator's identity key and put it in the mempool and on the wire.
@@ -1124,7 +1048,7 @@ impl<
             config: &parent.config,
             seeds: &self.seeds,
             schemes: &self.schemes,
-            verified: &self.verified,
+            verified: &self.pool.verified,
         };
         let began = std::time::Instant::now();
         let result = parent.execute(block, &checks);
@@ -1249,88 +1173,6 @@ impl<
         }
     }
 
-    /// The transactions a block on `parent` would carry: each signer's counted ones in order from
-    /// its next nonce, then the uncounted, each lane up to its space.
-    fn pick(&self, parent: &Chain) -> Vec<Tx> {
-        let params = parent.params();
-        let (mut general, mut play, mut chain, mut mining, mut answers) = (
-            params.general_lane as usize,
-            params.play_lane as usize,
-            CHAIN_LANE,
-            parent.config.node.claims_per_block as usize,
-            parent.config.node.answers_per_block as usize,
-        );
-        let mut room = |tx: &Tx| {
-            let left = match tx.call.lane() {
-                Lane::General => &mut general,
-                Lane::Play => &mut play,
-                Lane::Chain => &mut chain,
-                Lane::Mining => &mut mining,
-                Lane::Answers => &mut answers,
-            };
-            if *left == 0 {
-                return false;
-            }
-            *left -= 1;
-            true
-        };
-        let mut txs = Vec::new();
-        // The owners of one account count on one nonce, each from a queue of its own. The
-        // strongest owner's queue is taken first and the next goes on from where it stopped, so
-        // that no owner's transactions can keep a stronger owner's out of a block.
-        let mut queues: Vec<Ranked<'_>> = self
-            .counted
-            .iter()
-            .filter_map(|(key, queue)| {
-                let first = queue.values().next()?;
-                Some((key, queue, parent.owner_rank(first)))
-            })
-            .collect();
-        queues.sort_by_key(|((signer, session, _, account), _, rank)| {
-            (*signer, *session, *account, *rank)
-        });
-        let mut reached: BTreeMap<Key, u64> = BTreeMap::new();
-        for ((signer, session, _, account), queue, _) in queues {
-            let Some(first) = queue.values().next() else {
-                continue;
-            };
-            let shared = session.is_none() && *account;
-            let mut nonce = parent.next_nonce(signer, session.as_ref(), &first.call);
-            if shared {
-                nonce = nonce.max(reached.get(signer).copied().unwrap_or(0));
-            }
-            while let Some(tx) = queue.get(&nonce) {
-                if !room(tx) {
-                    break;
-                }
-                txs.push(tx.clone());
-                nonce += 1;
-            }
-            if shared {
-                reached.insert(*signer, nonce);
-            }
-        }
-        // A seat's actions carry a sequence number the table layer wants rising, so they go in
-        // that order; everything else that is uncounted is in no order.
-        let mut uncounted: Vec<&Tx> = self.uncounted.values().map(|(tx, _)| tx).collect();
-        uncounted.sort_by_key(|tx| match &tx.call {
-            Call::Play(mine_table::PlayCall::Act { seq, .. }) => (tx.signer, *seq),
-            _ => (tx.signer, 0),
-        });
-        for tx in uncounted {
-            // A call that is not always in order is picked only if it is in order on the state
-            // the block builds on: execution would refuse it, and it would have taken a place
-            // in its lane from one that counts.
-            if parent.sendable(&tx.signer, &tx.call).is_ok()
-                && parent.may_sign(tx).is_ok()
-                && room(tx)
-            {
-                txs.push(tx.clone());
-            }
-        }
-        txs
-    }
-
     fn try_propose(&mut self) {
         for term in self.proposals.keys().copied().collect::<Vec<_>>() {
             if let Some((context, response)) = self.proposals.remove(&term) {
@@ -1388,7 +1230,7 @@ impl<
             leader: self.me,
             seeds,
             state_root: [0; 32],
-            txs: self.pick(&parent),
+            txs: self.pool.pick(&parent),
         };
         let (next, outcome) = match self.run_block(&parent, &block) {
             Ok(done) => done,
@@ -1545,19 +1387,8 @@ impl<
 
     fn prune(&mut self) {
         let state = self.finalized_state();
-        self.counted.retain(|(signer, session, _, _), queue| {
-            let next = queue
-                .values()
-                .next()
-                .map(|tx| state.next_nonce(signer, session.as_ref(), &tx.call));
-            if let Some(next) = next {
-                queue.retain(|nonce, _| *nonce >= next);
-            }
-            !queue.is_empty()
-        });
         let floor = self.finalized_height;
-        self.uncounted
-            .retain(|_, (_, at)| *at + UNCOUNTED_LIFE > floor);
+        self.pool.prune(&state, floor);
         let finalized = self.finalized;
         self.executed
             .retain(|digest, done| done.block.height > floor || *digest == finalized);
@@ -1583,11 +1414,8 @@ impl<
         outcome: &Outcome,
         digest: Digest,
     ) {
-        for tx in &block.txs {
-            if !tx.call.counted() {
-                self.uncounted.remove(&tx.id());
-            }
-        }
+        // What the block carried leaves the mempool, what it carried for nothing included.
+        self.pool.carried(block, state);
         // A term that is over signs nothing more: its share is destroyed, in memory and on disk.
         if block.term > self.tidied {
             self.tidied = block.term;
@@ -1892,7 +1720,8 @@ pub fn pump<E: Spawner, R: Receiver<PublicKey = PublicKey>>(
 
 #[cfg(test)]
 mod tests {
-    use super::{admissible_uncounted, timestamp_verdict, vote_verdict, MAX_UNCOUNTED_PER_SIGNER};
+    use super::{timestamp_verdict, vote_verdict};
+    use crate::mempool::{admissible_uncounted, MAX_UNCOUNTED_PER_SIGNER};
     use crate::{
         local::Local,
         types::{Call, Tx},

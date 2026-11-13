@@ -67,6 +67,25 @@ pub struct SessionKey {
     pub general_epoch: u64,
     /// General-lane transactions it has sent in that epoch.
     pub general: u32,
+    /// Whether a passkey granted it at once, by a prompt. What such keys take is also counted
+    /// together, for the whole account ([`Prompted`]).
+    pub prompted: bool,
+}
+
+/// What every session key a passkey granted at once has spent and tipped in one day, together,
+/// for one account. The ceilings on what a prompt may grant bound one grant; without this a
+/// passkey could grant a key, let it spend, revoke it and grant another, each new key beginning
+/// at nothing. This count is the account's, so it stands across a revocation, new terms, a key
+/// that expires and a key that takes its place, and it is held to the same ceilings: what one
+/// passkey can hand out by any number of taps in a day is what one tap can.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct Prompted {
+    /// The day the two count in: the height over `Params::key_day_blocks`.
+    pub day: u64,
+    /// Spent in that day by keys a passkey granted at once.
+    pub spent: Amount,
+    /// Tipped in that day by such keys.
+    pub tipped: Amount,
 }
 
 /// An account's session keys.
@@ -79,12 +98,20 @@ pub struct KeyRing {
     pub floor: u64,
     /// The keys, in the order they were added. At most `Params::keys_most`.
     pub keys: Vec<SessionKey>,
+    /// What the keys a passkey granted at once have taken today, together.
+    pub prompted: Prompted,
 }
 
 impl KeyRing {
     /// The session key `key`, if the ring holds it.
     pub fn get(&self, key: &AccountId) -> Option<&SessionKey> {
         self.keys.iter().find(|k| k.key == *key)
+    }
+
+    /// Whether `key` is in the ring or could be put in it in the block at `height`: keys past
+    /// their expiry make room, as they do when a key is authorised.
+    pub fn has_room(&self, key: &AccountId, height: u64, most: usize) -> bool {
+        self.get(key).is_some() || self.keys.iter().filter(|k| height <= k.expires).count() < most
     }
 
     /// The grant that waited and holds in the block at `height`, if one does and it has not
@@ -247,6 +274,18 @@ pub(crate) fn well_formed(
 }
 
 impl State {
+    /// The most a passkey may grant a session key at once, as the ladder stands: its daily
+    /// limit and its daily tip allowance. Also the most every key a passkey granted may take
+    /// from the account in a day, together ([`Prompted`]).
+    pub fn prompt_ceilings(&self) -> (Amount, Amount) {
+        let p = &self.params;
+        let lowest = self.buy_in(0).unwrap_or(0);
+        (
+            lowest.saturating_mul(Amount::from(p.prompt_limit_buy_ins)),
+            lowest.saturating_mul(Amount::from(p.prompt_tips_buy_ins)),
+        )
+    }
+
     /// The day a session key's limits count in at the state's height.
     pub fn key_day(&self) -> u64 {
         self.height / self.params.key_day_blocks.max(1)
@@ -266,8 +305,13 @@ impl State {
         let ring = self.keys.get(account).ok_or(Refusal::NoSuchKey)?;
         // A grant that waited and whose height has come holds from that height, though it is
         // written into the ring only by the key's first transaction (`owners::settle`).
+        // But only if it would be: a grant that finds the ring full when it comes due is
+        // dropped, and must not sign in the meantime.
+        let most = self.params.keys_most as usize;
         let (expires, has) = match (ring.due_grant(height), ring.get(key)) {
-            (Some(grant), _) if grant.key == *key => (grant.expires, grant.scope),
+            (Some(grant), _) if grant.key == *key && ring.has_room(key, height, most) => {
+                (grant.expires, grant.scope)
+            }
             (_, Some(live)) => (live.expires, live.scope),
             _ => return Err(Refusal::NoSuchKey),
         };
@@ -300,27 +344,33 @@ pub(crate) fn authorise(
         return Err(Refusal::NotAllowed);
     }
     well_formed(&account, grant, s.height, s.params.key_life_blocks)?;
-    if let Owner::Passkey(_) = owner {
-        let p = &s.params;
-        let lowest = s.buy_in(0).unwrap_or(0);
-        if grant.limit > lowest.saturating_mul(Amount::from(p.prompt_limit_buy_ins))
-            || grant.tips > lowest.saturating_mul(Amount::from(p.prompt_tips_buy_ins))
-            || grant.expires > s.height.saturating_add(p.prompt_life_blocks)
+    let prompted = matches!(owner, Owner::Passkey(_));
+    if prompted {
+        let (limit, tips) = s.prompt_ceilings();
+        if grant.limit > limit
+            || grant.tips > tips
+            || grant.expires > s.height.saturating_add(s.params.prompt_life_blocks)
         {
             return Err(Refusal::OverCeiling);
         }
     }
-    grant_now(s, account, grant)
+    grant_now(s, account, grant, prompted)
 }
 
 /// Authorises a waiting grant whose height has come (`owners::settle`).
 pub(crate) fn grant(s: &mut State, account: AccountId, grant: &KeyGrant) -> Result<(), Refusal> {
     well_formed(&account, grant, s.height, s.params.key_life_blocks)?;
-    grant_now(s, account, grant)
+    // It waited and could be cancelled, so it is not held to what a prompt grants at once.
+    grant_now(s, account, grant, false)
 }
 
 /// Puts a well-formed grant in the account's ring.
-fn grant_now(s: &mut State, account: AccountId, grant: &KeyGrant) -> Result<(), Refusal> {
+fn grant_now(
+    s: &mut State,
+    account: AccountId,
+    grant: &KeyGrant,
+    prompted: bool,
+) -> Result<(), Refusal> {
     let height = s.height;
     let most = s.params.keys_most as usize;
     let mut ring = s.keys.get(&account).cloned().unwrap_or_default();
@@ -340,6 +390,7 @@ fn grant_now(s: &mut State, account: AccountId, grant: &KeyGrant) -> Result<(), 
         live.limit = grant.limit;
         live.tips = grant.tips;
         live.expires = grant.expires;
+        live.prompted = prompted;
     } else {
         if ring.keys.len() >= most {
             return Err(Refusal::KeysFull);
@@ -356,6 +407,7 @@ fn grant_now(s: &mut State, account: AccountId, grant: &KeyGrant) -> Result<(), 
             tipped: 0,
             general_epoch: s.epoch,
             general: 0,
+            prompted,
         });
     }
     s.keys.insert(account, ring);

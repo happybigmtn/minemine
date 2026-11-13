@@ -730,6 +730,8 @@ fn the_strongest_owner_has_a_small_allowance_of_its_own_for_removals_and_no_more
     let (first, thief) = (own(u(1)), plain(1));
     c.run(u(1), add(thief.0));
     c.written(u(1), first);
+    let stolen = grant(k(9), MINE, 0, c.s.height + 900);
+    c.run_by(u(1), thief, authorise(stolen));
     // A weaker owner spends the account's whole allowance of general transactions.
     let most = c.s.params.general_allowance;
     while c.s.accounts.get(&u(1)).unwrap().lane.general < most {
@@ -747,6 +749,8 @@ fn the_strongest_owner_has_a_small_allowance_of_its_own_for_removals_and_no_more
         let item = c.by(u(1), thief, body);
         c.refuse_item(item, Refusal::AllowanceSpent);
     }
+    // A session key the weaker owner authorised before the allowance ran out.
+    assert!(c.s.keys.get(&u(1)).unwrap().get(&k(9)).is_some());
     // The strongest still removes it and cancels, from its spare allowance, which counts every
     // such transaction: one that changes something, and one that is refused and changes nothing.
     let spare = c.s.params.owner_spare_allowance;
@@ -754,7 +758,18 @@ fn the_strongest_owner_has_a_small_allowance_of_its_own_for_removals_and_no_more
     let used = |c: &Chain| c.s.owner_set(&u(1)).unwrap().spare;
     c.run_by(u(1), first, remove(thief.0));
     c.run_by(u(1), first, TxBody::CancelOwnerChange);
-    assert_eq!(used(&c), 2);
+    // And revokes the session key the weaker owner authorised: nobody who burns the account's
+    // allowance can keep a key from being revoked.
+    c.run_by(
+        u(1),
+        first,
+        TxBody::RevokeKey {
+            by: Authority::AccountKey,
+            key: k(9),
+        },
+    );
+    assert!(c.s.keys.get(&u(1)).unwrap().get(&k(9)).is_none());
+    assert_eq!(used(&c), 3);
     let general = c.s.accounts.get(&u(1)).unwrap().lane.general;
     while used(&c) < spare - 1 {
         // Nothing waits: refused, and counted.
@@ -793,4 +808,169 @@ fn the_strongest_owner_has_a_small_allowance_of_its_own_for_removals_and_no_more
         let item = c.tx(u(2), body);
         c.refuse_item(item, Refusal::AllowanceSpent);
     }
+}
+
+#[test]
+fn a_passkey_adds_to_a_stake_only_while_the_stake_has_no_term() {
+    let mut c = chain();
+    c.open_staking();
+    let who = u(3);
+    let me = named(who);
+    let stake = |amount| TxBody::Stake { amount, months: 0 };
+    c.run_by(who, me, stake(MINE));
+    c.run_by(who, me, stake(MINE));
+    // The stake comes to have a chosen term, as it does in the window, or a running lock, as
+    // it does at the crossing: MINE added to it would be bound for as long. A passkey adds none.
+    c.s.stakes.get_mut(&who).unwrap().months = 48;
+    c.refuse_by(who, me, stake(MINE), Refusal::NeedsKey);
+    c.s.stakes.get_mut(&who).unwrap().months = 0;
+    c.s.stakes.get_mut(&who).unwrap().lock_end_day = c.s.day + 900;
+    c.refuse_by(who, me, stake(MINE), Refusal::NeedsKey);
+    assert_eq!(c.s.stakes.get(&who).unwrap().staked, 2 * MINE);
+    // A plain key that owns the account still may: its holder sees what it signs.
+    c.s.stakes.get_mut(&who).unwrap().lock_end_day = 0;
+    c.run_by(who, me, stake(MINE));
+}
+
+#[test]
+fn what_a_passkeys_keys_take_in_a_day_is_bounded_together_whatever_is_revoked_and_granted_again() {
+    // A day long enough for everything below to happen inside one.
+    let mut p = params();
+    p.key_day_blocks = 400;
+    let mut c = Chain::new(p);
+    c.open_tables();
+    let players: Vec<(AccountId, u32)> = (1..=8).map(|n| (u(n), 1)).collect();
+    c.fund(&players);
+    let who = u(3);
+    let me = named(who);
+    let (limit, tips) = c.ceiling();
+    let at_ceiling = |c: &Chain, key| grant(key, limit, tips, c.s.height + 1 + PROMPT_LIFE);
+    let by_key = |c: &Chain, key: AccountId, body: TxBody| Item::Session {
+        key,
+        tx: Tx {
+            signer: who,
+            nonce: c
+                .s
+                .keys
+                .get(&who)
+                .and_then(|r| r.get(&key))
+                .map_or(0, |k| k.nonce),
+            body,
+        },
+    };
+    let revoke = |key| TxBody::RevokeKey {
+        by: Authority::AccountKey,
+        key,
+    };
+    // The first key takes all the tips a prompt may grant, and most of the limit.
+    let first = at_ceiling(&c, k(1));
+    c.run_by(who, me, authorise(first));
+    let item = by_key(&c, k(1), transfer(u(2), tips));
+    c.ok(vec![item]);
+    let item = by_key(&c, k(1), swap(Asset::Mine, limit - 10 * MINE, 0));
+    c.ok(vec![item]);
+    // Revoked, and another granted on the same terms: it begins at nothing of its own, and
+    // still may take only what is left of the account's day.
+    c.run_by(who, me, revoke(k(1)));
+    let second = at_ceiling(&c, k(2));
+    c.run_by(who, me, authorise(second));
+    assert_eq!(c.s.keys.get(&who).unwrap().get(&k(2)).unwrap().spent, 0);
+    let before = c.s.clone();
+    for (body, why) in [
+        (transfer(u(2), 1), Refusal::OverTips),
+        (swap(Asset::Mine, 10 * MINE + 1, 0), Refusal::OverLimit),
+    ] {
+        let item = by_key(&c, k(2), body);
+        let effects = c.block(vec![item]);
+        assert_eq!(effects, vec![Effect::Refused { item: 0, why }]);
+    }
+    assert_eq!(c.mine_of(who), before.accounts.get(&who).unwrap().mine);
+    let item = by_key(&c, k(2), swap(Asset::Mine, 10 * MINE, 0));
+    c.ok(vec![item]);
+    // New terms for the same key, and a third key beside it, change nothing.
+    let again = at_ceiling(&c, k(2));
+    c.run_by(who, me, authorise(again));
+    let third = at_ceiling(&c, k(3));
+    c.run_by(who, me, authorise(third));
+    for key in [k(2), k(3)] {
+        let item = by_key(&c, key, swap(Asset::Mine, 1, 0));
+        let effects = c.block(vec![item]);
+        assert_eq!(
+            effects,
+            vec![Effect::Refused {
+                item: 0,
+                why: Refusal::OverLimit
+            }]
+        );
+    }
+    assert_eq!(
+        c.s.keys.get(&who).unwrap().prompted,
+        mine_kernel::Prompted {
+            day: c.s.key_day(),
+            spent: limit,
+            tipped: tips
+        }
+    );
+    // The next day begins the account's count again.
+    while c.s.key_day() == before.key_day() {
+        c.block(vec![]);
+    }
+    let fresh = at_ceiling(&c, k(3));
+    c.run_by(who, me, authorise(fresh));
+    let item = by_key(&c, k(3), swap(Asset::Mine, MINE, 0));
+    c.ok(vec![item]);
+    // A key a plain key granted is that key's own affair: it is not counted with these.
+    let wide = grant(k(5), 1_000 * MINE, 50 * MINE, c.s.height + 900);
+    c.run(u(1), authorise(wide));
+    let item = Item::Session {
+        key: k(5),
+        tx: Tx {
+            signer: u(1),
+            nonce: 0,
+            body: swap(Asset::Mine, limit + MINE, 0),
+        },
+    };
+    c.ok(vec![item]);
+    assert_eq!(c.s.keys.get(&u(1)).unwrap().prompted.spent, 0);
+}
+
+#[test]
+fn a_grant_that_waited_and_finds_the_ring_full_is_never_honoured() {
+    let mut c = chain();
+    let who = u(1);
+    assert_eq!(c.s.params.keys_most, 4);
+    let lands = c.s.height + 1 + WAIT;
+    let waited = grant(k(9), 1_000 * MINE, 0, lands + 500);
+    c.run(who, TxBody::AuthoriseLater { grant: waited });
+    // Before it comes due the ring is filled.
+    for n in 1..=4 {
+        let fill = grant(k(n), MINE, 0, c.s.height + 900);
+        c.run(who, authorise(fill));
+    }
+    c.skip(WAIT);
+    assert!(c.s.height + 1 >= lands);
+    // The node is told the key is nobody's, and its transaction changes nothing but the
+    // waiting place, which is cleared.
+    assert_eq!(
+        c.s.key_may(&who, &k(9), 0, c.s.height + 1),
+        Err(Refusal::NoSuchKey)
+    );
+    let item = Item::Session {
+        key: k(9),
+        tx: Tx {
+            signer: who,
+            nonce: 0,
+            body: transfer(u(2), 1),
+        },
+    };
+    let effects = c.block(vec![item]);
+    assert_eq!(
+        effects,
+        vec![Effect::Refused {
+            item: 0,
+            why: Refusal::NoSuchKey
+        }]
+    );
+    assert!(c.s.keys.get(&who).unwrap().get(&k(9)).is_none());
+    assert_eq!(c.s.keys.get(&who).unwrap().keys.len(), 4);
 }

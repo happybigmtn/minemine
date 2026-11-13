@@ -430,6 +430,188 @@ fn one_passkey_takes_over(params: Params, data: &[u8], noise: &[u8]) -> Option<S
     None
 }
 
+/// One passkey and the session keys it grants, against the account it names. From a funded
+/// account whose only owner is a passkey, `noise` signs any sequence of the passkey's grants (at
+/// the ceilings, under them and over them), its revocations, and the session keys' tips, sales
+/// and buy-ins, a few a block, across several of a key's days. Returns a breach: the account
+/// held less at the end of one of its days than at that day's start by more than the two
+/// ceilings together.
+fn a_passkey_and_its_keys_drain(noise: &[u8]) -> (u128, Option<String>) {
+    use mine_kernel::testkit::{id, passkey};
+    use mine_kernel::{Asset, Authority, KeyGrant, Lobby, MinerShare, MiningClose, Tx, MINE};
+    let mut params = quick_params();
+    params.key_day_blocks = 25;
+    params.key_life_blocks = 400;
+    params.prompt_life_blocks = 200;
+    let mut state = State::genesis(params).expect("the parameters begin a chain");
+    let hour = state.params.epoch_ms;
+    let (who, payer) = (id(8), id(1));
+    let _ = hour;
+    let owner = passkey(8);
+    let next = |state: &State, time: u64, items: Vec<Item>| {
+        let inputs = BlockInputs {
+            height: state.height + 1,
+            time_ms: time,
+            beacon: None,
+            items,
+        };
+        let (after, effects) = apply(state, &inputs);
+        check_block(state, &after, &effects).unwrap_or_else(|b| panic!("{b:?}"));
+        after
+    };
+    // The fleet mines until the tables are open; then the account mines an hour's first
+    // minutes itself. Mined MINE arrives bound, so it is freed by hand, as the rule tests do:
+    // moved from one field of the account to the other, which changes no sum. It is far more
+    // than a day's ceilings.
+    let mine = |state: &State, who: AccountId, minutes: u64| {
+        let p = &state.params;
+        let epoch = state.mining.next_epoch;
+        let ready = p.genesis_ms + (epoch + p.credit_after_epochs) * p.epoch_ms;
+        let shares = vec![MinerShare {
+            account: who,
+            minutes,
+        }];
+        let item = Item::Mining(MiningClose { epoch, shares });
+        next(state, state.time_ms.max(ready), vec![item])
+    };
+    while state.opened.tables_day == 0 || !state.opened.faucet {
+        state = mine(&state, id(120), (1 << 60) - 1);
+    }
+    state = mine(&state, who, 0xff);
+    {
+        let account = state.accounts.get_mut(&who).expect("it was credited");
+        account.mine += core::mem::take(&mut account.mined);
+    }
+    let rich = state.accounts.get(&who).map_or(0, |a| a.mine);
+    assert!(rich >= 1_000 * MINE, "the account holds {rich}");
+    let held = |s: &State| {
+        s.accounts
+            .get(&who)
+            .map_or(0, |a| a.mine + a.bound + a.mined + a.fresh)
+    };
+    let (limit, tips) = state.prompt_ceilings();
+    let mut g = Script::new(noise);
+    let mut day = state.key_day();
+    let mut at_start = held(&state);
+    // The most that left in one day, in thousandths of the two ceilings together.
+    let mut worst = 0u128;
+    while !g.done() && state.height < 400 {
+        let mut items = Vec::new();
+        let mut nonce = state.accounts.get(&who).unwrap().nonce;
+        let mut key_nonces: std::collections::BTreeMap<u8, u64> = Default::default();
+        for _ in 0..g.below(4) {
+            let n = 60 + g.below(6) as u8;
+            let key = id(n);
+            let body = match g.below(10) {
+                0..=2 => TxBody::Authorise {
+                    by: Authority::AccountKey,
+                    grant: KeyGrant {
+                        key,
+                        scope: 15,
+                        limit: match g.below(4) {
+                            0 => limit + 1,
+                            1 => limit / 2,
+                            _ => limit,
+                        },
+                        tips: if g.below(5) == 0 { tips + 1 } else { tips },
+                        expires: state.height + 2 + g.below(150) as u64,
+                    },
+                },
+                3 => TxBody::RevokeKey {
+                    by: Authority::AccountKey,
+                    key,
+                },
+                _ => {
+                    // A session key's transaction, with that key's nonce.
+                    let live = state
+                        .keys
+                        .get(&who)
+                        .and_then(|r| r.get(&key))
+                        .map(|k| k.nonce);
+                    let at = key_nonces.entry(n).or_insert(live.unwrap_or(0));
+                    let body = match g.below(4) {
+                        0 => TxBody::Transfer {
+                            to: payer,
+                            asset: Asset::Mine,
+                            amount: (1 + g.below(3) as u128) * MINE,
+                            tag: 0,
+                        },
+                        1 => TxBody::Enter {
+                            lobby: Lobby { tier: 0, room: 0 },
+                        },
+                        _ => TxBody::Swap {
+                            sell: Asset::Mine,
+                            amount: (1 + g.below(60) as u128) * MINE,
+                            min_out: 0,
+                        },
+                    };
+                    items.push(Item::Session {
+                        key,
+                        tx: Tx {
+                            signer: who,
+                            nonce: *at,
+                            body,
+                        },
+                    });
+                    *at += 1;
+                    continue;
+                }
+            };
+            items.push(Item::Owner {
+                by: owner,
+                home: who,
+                tx: Tx {
+                    signer: who,
+                    nonce,
+                    body,
+                },
+            });
+            nonce += 1;
+        }
+        let before = state.clone();
+        state = next(&state, state.time_ms, items);
+        if state.key_day() != day {
+            // The day ended with the block before this one.
+            let lost = at_start.saturating_sub(held(&before));
+            worst = worst.max(lost * 1_000 / (limit + tips));
+            if lost > limit + tips {
+                let over = format!("day {day}: {lost} left the account, over {}", limit + tips);
+                return (worst, Some(over));
+            }
+            day = state.key_day();
+            at_start = held(&before);
+        }
+    }
+    let lost = at_start.saturating_sub(held(&state));
+    worst = worst.max(lost * 1_000 / (limit + tips));
+    let breach = (lost > limit + tips)
+        .then(|| format!("day {day}: {lost} left the account, over {}", limit + tips));
+    (worst, breach)
+}
+
+/// The property below is only worth its name if the scripts make the keys spend: over seeded
+/// scripts some day comes to within a tenth of everything a prompt may grant.
+#[test]
+fn the_scripts_drive_a_passkeys_keys_to_the_ceilings() {
+    let mut seed = 0x7c15_93a1_be02_d4e9u64;
+    let mut closest = 0;
+    for _ in 0..100 {
+        let noise: Vec<u8> = (0..6_000)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                (seed >> 24) as u8
+            })
+            .collect();
+        let (worst, breach) = a_passkey_and_its_keys_drain(&noise);
+        assert!(breach.is_none(), "{breach:?}");
+        closest = closest.max(worst);
+    }
+    println!("closest {closest} per mille of a day's ceilings");
+    assert!((900..=1_000).contains(&closest), "{closest}");
+}
+
 fn scripts(most: usize) -> impl Strategy<Value = Vec<u8>> {
     vec(any::<u8>(), 0..most)
 }
@@ -475,6 +657,18 @@ proptest! {
     ) {
         let stuck = strongest_ends_alone(quick_params(), &data, &noise);
         prop_assert!(stuck.is_none(), "{:?}", stuck);
+    }
+
+    /// No sequence of transactions signed by a passkey and by the session keys it grants moves
+    /// more out of an account in one of a key's days than the ceilings on one grant: its daily
+    /// limit and its tip allowance. Revoking a key and granting another, new terms for a key,
+    /// and several keys at once all count on the one sum.
+    #[test]
+    fn a_passkey_and_its_keys_never_take_more_in_a_day_than_one_prompt_may_grant(
+        noise in scripts(6_000),
+    ) {
+        let (_, breach) = a_passkey_and_its_keys_drain(&noise);
+        prop_assert!(breach.is_none(), "{:?}", breach);
     }
 
     /// No sequence of transactions signed by one passkey alone gives its holder sole control of
