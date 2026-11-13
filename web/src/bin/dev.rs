@@ -97,6 +97,22 @@ mod native {
             #[arg(long, default_value_t = 0)]
             index: usize,
         },
+        /// Send ordinary MINE from one of the local network's funded players to an address:
+        /// for a test that needs an account to hold MINE it can trade.
+        Pay {
+            /// The address, hex.
+            #[arg(long)]
+            to: String,
+            /// How many MINE.
+            #[arg(long, default_value_t = 5)]
+            mine: u64,
+            /// The funded player that pays.
+            #[arg(long, default_value_t = 0)]
+            from: usize,
+            /// The validator whose gateway is tried first.
+            #[arg(long, default_value_t = 0)]
+            index: usize,
+        },
         /// Write the local network's faucet operator key to a new file, mode 600. Nothing is
         /// printed but the path.
         FaucetKey {
@@ -189,6 +205,25 @@ mod native {
                     });
                 println!("{}", if granted { "granted" } else { "refused" });
                 if !granted {
+                    std::process::exit(1);
+                }
+            }
+            Command::Pay {
+                to,
+                mine,
+                from,
+                index,
+            } => {
+                let key = local.player_key(from);
+                let paid = Agent::new(&local.genesis(), gateways(&local), index, key, false)
+                    .kernel(TxBody::Transfer {
+                        to: address(&to),
+                        asset: mine_kernel::Asset::Mine,
+                        amount: u128::from(mine) * mine_kernel::MINE,
+                        tag: 0,
+                    });
+                println!("{}", if paid { "paid" } else { "refused" });
+                if !paid {
                     std::process::exit(1);
                 }
             }
