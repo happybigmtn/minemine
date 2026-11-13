@@ -159,6 +159,15 @@ pub enum Call {
         /// Its proof.
         proof: Box<Elem>,
     },
+    /// Ask for an owner to be added to the signer's account, with that owner's agreement
+    /// (`wallet::Accept`). The node checks the agreement and hands the kernel
+    /// `TxBody::AddOwner`; the same body sent bare is refused, as a bare buy-in is.
+    AddOwner {
+        /// The owner to add.
+        owner: Owner,
+        /// Its agreement.
+        accept: wallet::Accept,
+    },
     /// A change of one of the parameters a notice can change, announced for an epoch (GDD 10.6).
     /// Sent by a seated operator; the kernel holds it to the notice the parameter needs.
     Notice {
@@ -189,7 +198,7 @@ impl Call {
     pub fn lane(&self) -> Lane {
         match self {
             Call::Kernel(TxBody::Enter { .. } | TxBody::Leave { .. }) => Lane::Play,
-            Call::Kernel(_) => Lane::General,
+            Call::Kernel(_) | Call::AddOwner { .. } => Lane::General,
             Call::Enter { .. } | Call::Play(_) => Lane::Play,
             Call::Claim { .. } => Lane::Mining,
             Call::Answer { .. } => Lane::Answers,
@@ -342,6 +351,22 @@ impl Call {
                 w.fixed(output.as_bytes());
                 w.fixed(proof.as_bytes());
             }
+            Call::AddOwner { owner, accept } => {
+                w.u8(18);
+                kcodec::owner(w, owner);
+                match accept {
+                    wallet::Accept::Key { signature } => w.fixed(signature),
+                    wallet::Accept::Passkey {
+                        auth_data,
+                        client_data,
+                        signature,
+                    } => {
+                        w.bytes(auth_data);
+                        w.bytes(client_data);
+                        w.fixed(signature);
+                    }
+                }
+            }
             Call::Notice { change, epoch } => {
                 w.u8(14);
                 kcodec::write_change(w, change);
@@ -429,6 +454,31 @@ impl Call {
                 output: Box::new(elem(r)?),
                 proof: Box::new(elem(r)?),
             },
+            18 => {
+                let owner = kcodec::read_owner(r)?;
+                let accept = match owner {
+                    Owner::Key(_) => wallet::Accept::Key {
+                        signature: r.fixed(64)?.to_vec(),
+                    },
+                    Owner::Passkey(_) => {
+                        let auth_data = r.bytes()?;
+                        let client_data = r.bytes()?;
+                        if !(wallet::AUTH_DATA_MIN..=wallet::AUTH_DATA_MAX)
+                            .contains(&auth_data.len())
+                            || client_data.is_empty()
+                            || client_data.len() > wallet::CLIENT_DATA_MAX
+                        {
+                            return None;
+                        }
+                        wallet::Accept::Passkey {
+                            auth_data: auth_data.to_vec(),
+                            client_data: client_data.to_vec(),
+                            signature: r.fixed(64)?.to_vec(),
+                        }
+                    }
+                };
+                Call::AddOwner { owner, accept }
+            }
             14 => Call::Notice {
                 change: kcodec::read_change(r)?,
                 epoch: r.u64()?,
@@ -608,6 +658,11 @@ impl Tx {
     /// here: the state decides them.
     pub fn check(&self, chain_id: &Hash, rules: &WalletRules) -> Result<(), &'static str> {
         const BAD: &str = "node/bad-signature";
+        // An owner being added agreed to it: its own signature, whoever signs the transaction.
+        if let Call::AddOwner { owner, accept } = &self.call {
+            wallet::check_accept(rules, chain_id, &self.signer, owner, accept)
+                .map_err(|_| "wallet/NotAccepted")?;
+        }
         match &self.owner {
             Some(proof) => {
                 if self.session.is_some() {

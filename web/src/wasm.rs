@@ -101,6 +101,38 @@ impl WebSession {
         js(self.0.owner_tx_own(call, nonce as u64))
     }
 
+    /// The call that adds a plain key as an owner of this account, with its agreement.
+    #[wasm_bindgen(js_name = addOwnerByKey)]
+    pub fn add_owner_by_key(&self, secret: &str) -> Result<String, JsError> {
+        js(self.0.add_owner_by_key(secret))
+    }
+
+    /// The challenge a passkey signs to agree to be an owner of this account.
+    #[wasm_bindgen(js_name = acceptChallenge)]
+    pub fn accept_challenge(&self) -> String {
+        self.0.accept_challenge()
+    }
+
+    /// The call that adds a passkey as an owner of this account, with its agreement.
+    #[wasm_bindgen(js_name = addOwnerPasskey)]
+    pub fn add_owner_passkey(
+        &self,
+        pk: &str,
+        auth_data: &str,
+        client_data: &str,
+        signature: &str,
+    ) -> Result<String, JsError> {
+        js(self
+            .0
+            .add_owner_passkey(pk, auth_data, client_data, signature))
+    }
+
+    /// Whether `account` exists, proven from a gateway's `read`.
+    #[wasm_bindgen(js_name = readAccount)]
+    pub fn read_account(&mut self, account: &str, reply: &str) -> String {
+        self.0.read_account(account, reply)
+    }
+
     /// The owners and session keys of `account`, proven from a gateway's `read`.
     #[wasm_bindgen(js_name = readKeys)]
     pub fn read_keys(&mut self, account: &str, reply: &str) -> String {
@@ -318,12 +350,6 @@ pub fn call_revoke(session: &str) -> Result<String, JsError> {
     js(owner::revoke(session))
 }
 
-/// A call that asks for an owner to be added.
-#[wasm_bindgen(js_name = callAddOwner)]
-pub fn call_add_owner(owner: &str) -> Result<String, JsError> {
-    js(owner::add_owner(owner))
-}
-
 /// A call that asks for an owner to be removed.
 #[wasm_bindgen(js_name = callRemoveOwner)]
 pub fn call_remove_owner(owner: &str) -> Result<String, JsError> {
@@ -386,4 +412,10 @@ pub fn phrase_words(entropy: &str) -> Result<String, JsError> {
 #[wasm_bindgen(js_name = phraseKey)]
 pub fn phrase_key(words: &str) -> Result<String, JsError> {
     js(owner::phrase_key(words))
+}
+
+/// The key of an account's leaf.
+#[wasm_bindgen(js_name = accountLeafOf)]
+pub fn account_leaf_of(account: &str) -> Result<String, JsError> {
+    js(Page::account_leaf_of(account))
 }

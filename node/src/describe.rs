@@ -356,6 +356,7 @@ pub fn schema() -> Json {
                 call(15, "claim", "mining", "minute:u64 commitment:32; the signer is the account; nonce 0"),
                 call(16, "answer", "answers", "hour:u64 account:32 proven:count*(minute:u8 output:256 proof:256), in the lot's order; from anyone; nonce 0"),
                 call(17, "beacon", "chain", "hour:u64 output:256 proof:256; from anyone; nonce 0"),
+                call(18, "addOwner", "general", "owner:(kind:u8 key) accept; only an owner of the signer's account sends it, and accept is the agreement of the owner being added: for a plain key (kind 1) its ed25519 signature:64 under namespace DRAUPNIR_ACCEPT over chainId:32 signer:32; for a passkey (kind 2) authData:bytes clientData:bytes signature:64, an assertion whose challenge is sha256(0x0F \"DRAUPNIR_ACCEPT\" chainId:32 signer:32). Holds after ownerWaitBlocks"),
                 call(14, "notice", "chain", "change:(tag:u8 value) epoch:u64; from a seated operator. Tags: 0 firstGrantsADay:u32, 1 dailyLightsADay:u32, 2 botsDailyBudget:u128, 3 rakeSplit placesBps:u32 stakersBps:u32, 4 creditKeepPpb:u64, 5 boostExtraBps:u32"),
                 call(10, "handoff", "chain", "handoff:bytes"),
             ]),
@@ -381,7 +382,7 @@ pub fn schema() -> Json {
                     "14 instruct miningStakeBps:u16 miningSwapBps:u16 winStakeBps:u16 winSwapBps:u16 winSendBps:u16 winSendTo:opt32 embers:u8 embersThenStake:bool embersLevel:u128 stakeMonths:u8",
                     "15 authorise by:u8 (0: the signature of an owner of the account on this transaction) key:32 scope:u8 limit:u128 tips:u128 expires:u64; only an owner; from a passkey the limit, the tips and the expiry are held to the prompt's ceilings",
                     "16 revokeKey by:u8 (0, as in authorise) key:32; only an owner",
-                    "17 addOwner owner:(kind:u8 key) where kind 1 is a plain ed25519 key:32 and kind 2 a passkey's compressed P-256 key:33; only an owner; holds after ownerWaitBlocks",
+                    "17 addOwner owner:(kind:u8 key) where kind 1 is a plain ed25519 key:32 and kind 2 a passkey's compressed P-256 key:33 (use call 18 instead: a bare kernel addOwner carries no agreement of the owner added and is refused)",
                     "18 removeOwner owner:(kind:u8 key); only an owner; holds after ownerWaitBlocks; never the last owner",
                     "19 cancelOwnerChange; only an owner; drops the waiting change, unless it removes this owner or a stronger owner asked for it",
                     "20 authoriseLater key:32 scope:u8 limit:u128 tips:u128 expires:u64; only an owner; authorised after ownerWaitBlocks, on any terms a key may have",
@@ -496,6 +497,14 @@ pub const NODE_REFUSALS: &[(&str, &str)] = &[
     (
         "node/owner-form",
         "An owner's proof came with a call that is not a kernel transaction or a buy-in.",
+    ),
+    (
+        "node/bare-add-owner",
+        "A kernel addOwner without the agreement of the owner added: use the addOwner call.",
+    ),
+    (
+        "wallet/NotAccepted",
+        "The owner to be added did not sign its agreement to own this account on this chain.",
     ),
     (
         "node/bad-signature",

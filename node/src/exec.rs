@@ -707,12 +707,12 @@ impl Chain {
     /// registry input.
     pub fn next_nonce(&self, signer: &Key, session: Option<&Key>, call: &Call) -> u64 {
         match (call, session) {
-            (Call::Kernel(_) | Call::Enter { .. }, None) => self
+            (Call::Kernel(_) | Call::Enter { .. } | Call::AddOwner { .. }, None) => self
                 .kernel
                 .accounts
                 .get(&AccountId(*signer))
                 .map_or(0, |a| a.nonce),
-            (Call::Kernel(_) | Call::Enter { .. }, Some(key)) => self
+            (Call::Kernel(_) | Call::Enter { .. } | Call::AddOwner { .. }, Some(key)) => self
                 .kernel
                 .keys
                 .get(&AccountId(*signer))
@@ -743,7 +743,10 @@ impl Chain {
         let (account, height) = (AccountId(tx.signer), self.head.height + 1);
         let not_owner = || format!("kernel/{:?}", mine_kernel::Refusal::NotOwner);
         if let Some((owner, home)) = tx.proved() {
-            if !matches!(tx.call, Call::Kernel(_) | Call::Enter { .. }) {
+            if !matches!(
+                tx.call,
+                Call::Kernel(_) | Call::Enter { .. } | Call::AddOwner { .. }
+            ) {
                 return Err("node/owner-form".into());
             }
             return if self.kernel.accounts.contains_key(&account)
@@ -764,7 +767,7 @@ impl Chain {
             };
         };
         let scope = match &tx.call {
-            Call::Kernel(_) | Call::Enter { .. } => 0,
+            Call::Kernel(_) | Call::Enter { .. } | Call::AddOwner { .. } => 0,
             Call::Play(_) | Call::Delay { .. } => mine_kernel::keys::PLAY,
             Call::Claim { .. } | Call::Answer { .. } | Call::Beacon { .. } => {
                 mine_kernel::keys::MINE
@@ -1415,7 +1418,10 @@ impl Chain {
             // place in the block. Anything else a session key signs moves no money, and is
             // judged here on the state the block builds on: so a key authorised in this block
             // plays and mines from the next, and one revoked in this block until its end.
-            let kernels = matches!(tx.call, Call::Kernel(_) | Call::Enter { .. });
+            let kernels = matches!(
+                tx.call,
+                Call::Kernel(_) | Call::Enter { .. } | Call::AddOwner { .. }
+            );
             let proved = tx.proved();
             let by = |tx: mine_kernel::Tx| match (tx_session, proved) {
                 (Some(key), _) => Item::Session { key, tx },
@@ -1429,6 +1435,17 @@ impl Chain {
             } else {
                 match &tx.call {
                     Call::Kernel(TxBody::Enter { .. }) => Err("node/bare-enter".into()),
+                    // An owner is added only with its agreement, which the call that carries
+                    // it had checked with the transaction's signature.
+                    Call::Kernel(TxBody::AddOwner { .. }) => Err("node/bare-add-owner".into()),
+                    Call::AddOwner { owner, .. } => {
+                        items.push(by(mine_kernel::Tx {
+                            signer,
+                            nonce: tx.nonce,
+                            body: TxBody::AddOwner { owner: *owner },
+                        }));
+                        Ok(Some(items.len() - 1))
+                    }
                     Call::Kernel(body) => {
                         items.push(by(mine_kernel::Tx {
                             signer,

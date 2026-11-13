@@ -125,7 +125,10 @@ impl Sim {
             .map(|(key, call)| {
                 let signer = key_of(&key.public_key());
                 let nonce = if call.counted() {
-                    let account = matches!(call, Call::Kernel(_) | Call::Enter { .. });
+                    let account = matches!(
+                        call,
+                        Call::Kernel(_) | Call::Enter { .. } | Call::AddOwner { .. }
+                    );
                     let n = used
                         .entry((signer, account))
                         .or_insert_with(|| self.chain.next_nonce(&signer, None, &call));

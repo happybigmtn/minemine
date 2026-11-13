@@ -351,6 +351,113 @@ impl Page {
         Ok(signed(self.0.sign_as_owner(nonce, parsed, kind)))
     }
 
+    /// The call that adds the plain key whose 32 bytes are `secret` (hex) as an owner of this
+    /// account, with that key's agreement, which only its holder can give
+    /// (`mine_node::wallet::Accept`). The key is used and not kept.
+    pub fn add_owner_by_key(&self, secret: &str) -> Result<String, String> {
+        let secret = parse_hex(secret)
+            .filter(|s| s.len() == 32)
+            .and_then(|s| mine_node::types::dec::<commonware_cryptography::ed25519::PrivateKey>(&s))
+            .ok_or_else(|| Error::BadKey.text())?;
+        let chain = self.0.light().chain_id();
+        let account = self.0.address();
+        let public = {
+            use commonware_cryptography::Signer as _;
+            mine_node::types::key_of(&secret.public_key())
+        };
+        Ok(hex(&mine_node::types::Call::AddOwner {
+            owner: mine_kernel::Owner::Key(public),
+            accept: mine_node::wallet::accept_by_key(&chain, &account, &secret),
+        }
+        .encode()))
+    }
+
+    /// The WebAuthn challenge a passkey signs to agree to be an owner of this account, hex.
+    pub fn accept_challenge(&self) -> String {
+        hex(&mine_node::wallet::accept_challenge(
+            &self.0.light().chain_id(),
+            &self.0.address(),
+        ))
+    }
+
+    /// The call that adds a passkey as an owner of this account, with its agreement: the
+    /// assertion the browser returned over [`Page::accept_challenge`], all hex.
+    pub fn add_owner_passkey(
+        &self,
+        pk: &str,
+        auth_data: &str,
+        client_data: &str,
+        signature: &str,
+    ) -> Result<String, String> {
+        let bytes = |text: &str| parse_hex(text).ok_or_else(|| "not hex".to_string());
+        let pk: [u8; 33] = bytes(pk)?
+            .try_into()
+            .map_err(|_| "not a passkey's key".to_string())?;
+        let signature = mine_node::wallet::signature_from_der(&bytes(signature)?)
+            .ok_or_else(|| "not a signature".to_string())?;
+        Ok(hex(&mine_node::types::Call::AddOwner {
+            owner: mine_kernel::Owner::Passkey(pk),
+            accept: mine_node::wallet::Accept::Passkey {
+                auth_data: bytes(auth_data)?,
+                client_data: bytes(client_data)?,
+                signature: signature.to_vec(),
+            },
+        }
+        .encode()))
+    }
+
+    /// Whether `account` (hex) exists, with its nonce, from a gateway's `read` of its leaf,
+    /// proven under a root this session verified: `{"status":"proven","height":…,"exists":…,
+    /// "nonce":…}`, or `later`, `stale` or `bad` as [`Page::read_keys`] answers.
+    pub fn read_account(&mut self, account: &str, reply: &str) -> String {
+        let status = |s: &str| ("status", Json::from(s));
+        let out = (|| -> Result<Json, String> {
+            let leaf_key = mine_node::exec::account_key(&key(account)?);
+            let reply = Json::parse(reply).map_err(|_| "not JSON".to_string())?;
+            let reply = mine_light::mining::Reply::parse(&reply, &leaf_key)?;
+            use crate::session::mining::Read;
+            Ok(
+                match self.0.read_mining(
+                    reply.height,
+                    &leaf_key,
+                    reply.leaf.as_deref(),
+                    &reply.proof,
+                ) {
+                    Read::Proven { leaf, height } => {
+                        let nonce = match &leaf {
+                            None => 0,
+                            Some(bytes) => {
+                                mine_node::kcodec::read_account(bytes)
+                                    .ok_or_else(|| "the leaf is not an account".to_string())?
+                                    .nonce
+                            }
+                        };
+                        Json::obj([
+                            status("proven"),
+                            ("height", Json::Int(height as i64)),
+                            ("exists", Json::Bool(leaf.is_some())),
+                            ("nonce", Json::Int(nonce as i64)),
+                        ])
+                    }
+                    Read::Later => Json::obj([status("later")]),
+                    Read::Stale { height, top } => Json::obj([
+                        status("stale"),
+                        ("height", Json::Int(height as i64)),
+                        ("top", Json::Int(top as i64)),
+                    ]),
+                    Read::Bad(e) => Json::obj([status("bad"), ("error", Json::from(e))]),
+                },
+            )
+        })();
+        out.unwrap_or_else(|e| Json::obj([status("bad"), ("error", Json::from(e))]))
+            .canonical()
+    }
+
+    /// The key of the leaf of `account` (hex), hex.
+    pub fn account_leaf_of(account: &str) -> Result<String, String> {
+        Ok(hex(&mine_node::exec::account_key(&key(account)?)))
+    }
+
     /// The key of the leaf that holds the owners and session keys of `account` (hex), hex.
     pub fn keys_leaf_of(account: &str) -> Result<String, String> {
         Ok(hex(&mine_node::exec::keys_key(&key(account)?)))
@@ -502,13 +609,6 @@ pub mod owner {
         Ok(kernel(TxBody::RevokeKey {
             by: Authority::AccountKey,
             key: AccountId(key(session)?),
-        }))
-    }
-
-    /// Ask for an owner to be added: `owner` is a plain key's 32 bytes or a passkey's 33, hex.
-    pub fn add_owner(owner: &str) -> Result<String, String> {
-        Ok(kernel(TxBody::AddOwner {
-            owner: owner_of(owner)?,
         }))
     }
 

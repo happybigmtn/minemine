@@ -1033,7 +1033,12 @@ fn which_accounts_an_owner_has_is_one_read_however_many_accounts_there_are() {
     let hub = Hub::new(w.sim.chain.clone());
     let player = w.sim.local.player_key(0);
     let account = key_of(&player.public_key());
-    let add = Call::Kernel(TxBody::AddOwner { owner: shared });
+    let phrase = ed25519::PrivateKey::from_seed(88_001);
+    let phrase_key = key_of(&phrase.public_key());
+    let add = Call::AddOwner {
+        owner: Owner::Key(phrase_key),
+        accept: mine_node::wallet::accept_by_key(&w.sim.chain.config.chain_id, &account, &phrase),
+    };
     let txs = w.sim.sign(vec![(&player, add)]);
     let outcome = w.sim.block(200, txs);
     assert!(outcome.receipts.iter().all(|r| r.ok));
@@ -1041,7 +1046,7 @@ fn which_accounts_an_owner_has_is_one_read_however_many_accounts_there_are() {
     let mut reads = Allowance::new(now);
     let ask = Json::parse(&format!(
         r#"{{"t":"owned","owner":"{}"}}"#,
-        hex(&[0xaa; 32])
+        hex(&phrase_key)
     ))
     .unwrap();
     let before = hub.answer(&ask, &subscription(), &mut reads, now).unwrap();

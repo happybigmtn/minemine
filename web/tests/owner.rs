@@ -207,7 +207,31 @@ fn a_session_with_no_key_of_the_account_has_owners_sign_outside_it() {
     // A secret phrase's key signs as an owner of the same account, under the owner's namespace.
     let words = phrase::words(&[5; 16]);
     let secret = owner::phrase_key(&words).unwrap();
-    let add = owner::add_owner(&hex(&pk)).unwrap();
+    // The call that adds an owner carries that owner's own agreement: a plain key's signature,
+    // or a passkey's assertion over the account's challenge.
+    let add = page.add_owner_by_key(&secret).unwrap();
+    let challenge: [u8; 32] = parse_hex(&page.accept_challenge())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let agreed = passkey.assert("prrp.fun", "https://prrp.fun", &challenge);
+    let by_passkey = page
+        .add_owner_passkey(
+            &hex(&pk),
+            &hex(&agreed.auth_data),
+            &hex(&agreed.client_data),
+            &hex(&der_of(&agreed.signature, false)),
+        )
+        .unwrap();
+    for call in [&add, &by_passkey] {
+        let signed = Json::parse(&page.owner_tx_key(call, 1, &secret).unwrap()).unwrap();
+        let tx = Tx::decode(&parse_hex(signed.get("tx").unwrap().as_str().unwrap()).unwrap());
+        assert_eq!(
+            tx.unwrap()
+                .check(&chain.config.chain_id, &WalletRules::settled()),
+            Ok(())
+        );
+    }
     let signed = Json::parse(&page.owner_tx_key(&add, 1, &secret).unwrap()).unwrap();
     assert_eq!(signed.get("kind").and_then(Json::as_str), Some("owner"));
     let tx = Tx::decode(&parse_hex(signed.get("tx").unwrap().as_str().unwrap()).unwrap()).unwrap();

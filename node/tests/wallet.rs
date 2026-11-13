@@ -66,6 +66,14 @@ fn grant(key: Key, limit: u128, tips: u128, expires: u64) -> Call {
     })
 }
 
+/// The call that adds a plain key as an owner of `account`, with the key's agreement.
+fn add_key(sim: &Sim, account: Key, key: &ed25519::PrivateKey) -> Call {
+    Call::AddOwner {
+        owner: Owner::Key(public(key)),
+        accept: wallet::accept_by_key(&sim.chain.config.chain_id, &account, key),
+    }
+}
+
 fn transfer(to: Key, amount: u128) -> Call {
     Call::Kernel(TxBody::Transfer {
         to: AccountId(to),
@@ -221,9 +229,7 @@ fn an_owner_that_is_not_the_accounts_costs_it_nothing() {
     // Another passkey, and a plain key, each with a proof that verifies.
     let stranger = self::passkey(10);
     let key = ed25519::PrivateKey::from_seed(9_200);
-    let call = Call::Kernel(TxBody::AddOwner {
-        owner: Owner::Key(public(&key)),
-    });
+    let call = add_key(&sim, account, &key);
     let txs = vec![
         prompt(&sim, account, &stranger, call.clone()),
         as_owner(&sim, account, &key, call.clone()),
@@ -236,7 +242,7 @@ fn an_owner_that_is_not_the_accounts_costs_it_nothing() {
     assert_eq!(sim.chain.kernel.accounts[&AccountId(account)], before);
     // An account that does not exist has no owner.
     let nowhere = wallet::passkey_account(&stranger.public());
-    let tx = prompt(&sim, nowhere, &stranger, call);
+    let tx = prompt(&sim, nowhere, &stranger, add_key(&sim, nowhere, &key));
     assert_eq!(sim.chain.may_sign(&tx), Err("kernel/NotOwner".into()));
     assert_eq!(whys(&mut sim, vec![tx]), ["kernel/NoAccount"]);
     let _ = passkey;
@@ -246,9 +252,59 @@ fn an_owner_that_is_not_the_accounts_costs_it_nothing() {
 fn a_secret_phrases_key_is_added_after_the_wait_and_then_owns() {
     let (mut sim, passkey, account) = with_account(11);
     let phrase = ed25519::PrivateKey::from_seed(9_300);
-    let add = Call::Kernel(TxBody::AddOwner {
-        owner: Owner::Key(public(&phrase)),
-    });
+    // An owner is added only with its own agreement, for this account on this chain: not
+    // bare, not with nobody's signature, not with an agreement to own another account, and not
+    // with another key's.
+    let owner = Owner::Key(public(&phrase));
+    let bare = prompt(
+        &sim,
+        account,
+        &passkey,
+        Call::Kernel(TxBody::AddOwner { owner }),
+    );
+    assert_eq!(whys(&mut sim, vec![bare]), ["node/bare-add-owner"]);
+    let elsewhere = public(&sim.local.player_key(3));
+    let other = ed25519::PrivateKey::from_seed(9_399);
+    for accept in [
+        wallet::Accept::Key {
+            signature: vec![0; 64],
+        },
+        wallet::accept_by_key(&sim.chain.config.chain_id, &elsewhere, &phrase),
+        wallet::accept_by_key(&[3; 32], &account, &phrase),
+        wallet::accept_by_key(&sim.chain.config.chain_id, &account, &other),
+    ] {
+        let forged = prompt(&sim, account, &passkey, Call::AddOwner { owner, accept });
+        assert_eq!(check(&sim, &forged), Err("wallet/NotAccepted"));
+        assert!(sim.try_block(200, 1, vec![forged]).is_err());
+    }
+    // So nobody writes a key into an account of their own without that key's holder.
+    let squatter = sim.local.player_key(3);
+    let squat = Call::AddOwner {
+        owner,
+        accept: wallet::accept_by_key(&sim.chain.config.chain_id, &account, &phrase),
+    };
+    let tx = Tx::sign(&sim.chain.config.chain_id, &squatter, 0, squat);
+    assert_eq!(check(&sim, &tx), Err("wallet/NotAccepted"));
+    // A passkey agrees by an assertion over the account's challenge.
+    let device = self::passkey(13);
+    let challenge = wallet::accept_challenge(&sim.chain.config.chain_id, &account);
+    let agreed = device.assert(RP, ORIGIN, &challenge);
+    let add_device = |assertion: Assertion| Call::AddOwner {
+        owner: Owner::Passkey(device.public()),
+        accept: wallet::Accept::Passkey {
+            auth_data: assertion.auth_data,
+            client_data: assertion.client_data,
+            signature: assertion.signature,
+        },
+    };
+    let tx = prompt(&sim, account, &passkey, add_device(agreed));
+    assert_eq!(check(&sim, &tx), Ok(()));
+    assert_eq!(Tx::decode(&tx.encode()), Some(tx));
+    let wrong = device.assert(RP, ORIGIN, &[1; 32]);
+    let tx = prompt(&sim, account, &passkey, add_device(wrong));
+    assert_eq!(check(&sim, &tx), Err("wallet/NotAccepted"));
+
+    let add = add_key(&sim, account, &phrase);
     let tx = prompt(&sim, account, &passkey, add);
     assert_eq!(whys(&mut sim, vec![tx]), ["ok"]);
     let lands = sim.chain.head.height + WAIT;
@@ -307,9 +363,7 @@ fn a_secret_phrases_key_is_added_after_the_wait_and_then_owns() {
         account,
         &session,
         0,
-        Call::Kernel(TxBody::AddOwner {
-            owner: Owner::Key(public(&session)),
-        }),
+        add_key(&sim, account, &session),
     );
     assert_eq!(whys(&mut sim, vec![grab]), ["kernel/NotOwner"]);
 }
@@ -817,9 +871,15 @@ fn vectors() -> String {
     let by_passkey = Tx::with_assertion(account, pk, 3, call.clone(), assertion);
     assert_eq!(by_passkey.check(&chain_id, &WalletRules::settled()), Ok(()));
     assert_eq!(by_key.check(&chain_id, &WalletRules::settled()), Ok(()));
-    let add = Call::Kernel(TxBody::AddOwner {
+    let accept = wallet::accept_by_key(&chain_id, &account, &key);
+    let wallet::Accept::Key { signature: agreed } = &accept else {
+        panic!("a plain key's agreement");
+    };
+    let agreed = agreed.clone();
+    let add = Call::AddOwner {
         owner: Owner::Key(public(&key)),
-    });
+        accept,
+    };
     Json::obj([
         ("chainId", Json::from(hex(&chain_id))),
         ("passkey", Json::from(hex(&pk))),
@@ -842,6 +902,16 @@ fn vectors() -> String {
             "addOwnerChallenge",
             Json::from(hex(&Tx::owner_challenge(&chain_id, &account, 4, &add))),
         ),
+        (
+            "acceptBytes",
+            Json::from(hex(&wallet::accept_bytes(&chain_id, &account))),
+        ),
+        ("acceptSignature", Json::from(hex(&agreed))),
+        (
+            "acceptChallenge",
+            Json::from(hex(&wallet::accept_challenge(&chain_id, &account))),
+        ),
+        ("addOwnerCall", Json::from(hex(&add.encode()))),
         ("cases", Json::Arr(cases().iter().map(json_case).collect())),
     ])
     .canonical()

@@ -113,6 +113,98 @@ impl WalletRules {
     }
 }
 
+/// The namespace an owner being added signs under to say it agrees.
+pub const ACCEPT_NAMESPACE: &[u8] = b"DRAUPNIR_ACCEPT";
+
+/// The agreement of an owner being added to an account: its own signature over the chain and
+/// the account, under a namespace of its own. Without it anyone could write anyone's key into
+/// an account of their own, and a player looking for "the account my key owns" could be led
+/// into one that a stranger owns too. It names no nonce: it says "this key agrees to be an
+/// owner of this account on this chain", and says it for as long as the key exists.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Accept {
+    /// A plain key's ed25519 signature.
+    Key {
+        /// 64 bytes.
+        signature: Vec<u8>,
+    },
+    /// A passkey's assertion, as in a proof.
+    Passkey {
+        /// The assertion's authenticator data.
+        auth_data: Vec<u8>,
+        /// The assertion's `clientDataJSON`.
+        client_data: Vec<u8>,
+        /// `r ‖ s`, low `s`.
+        signature: Vec<u8>,
+    },
+}
+
+/// The bytes an owner being added to `account` agrees to.
+pub fn accept_bytes(chain_id: &[u8; 32], account: &Key) -> Vec<u8> {
+    [&chain_id[..], &account[..]].concat()
+}
+
+/// The WebAuthn challenge a passkey being added to `account` signs.
+pub fn accept_challenge(chain_id: &[u8; 32], account: &Key) -> [u8; 32] {
+    sha256(&[&union_unique(
+        ACCEPT_NAMESPACE,
+        &accept_bytes(chain_id, account),
+    )])
+}
+
+/// A plain key's agreement to be an owner of `account`.
+pub fn accept_by_key(chain_id: &[u8; 32], account: &Key, key: &ed25519::PrivateKey) -> Accept {
+    use commonware_codec::Encode;
+    use commonware_cryptography::Signer as _;
+    Accept::Key {
+        signature: key
+            .sign(ACCEPT_NAMESPACE, &accept_bytes(chain_id, account))
+            .encode()
+            .to_vec(),
+    }
+}
+
+/// Whether `owner` agreed to be an owner of `account` on this chain.
+pub fn check_accept(
+    rules: &WalletRules,
+    chain_id: &[u8; 32],
+    account: &Key,
+    owner: &mine_kernel::Owner,
+    accept: &Accept,
+) -> Result<(), Refused> {
+    match (owner, accept) {
+        (mine_kernel::Owner::Key(pk), Accept::Key { signature }) => {
+            let key = dec::<ed25519::PublicKey>(pk).ok_or(Refused::BadProof)?;
+            let signature = dec::<ed25519::Signature>(signature).ok_or(Refused::BadSignature)?;
+            if key.verify(
+                ACCEPT_NAMESPACE,
+                &accept_bytes(chain_id, account),
+                &signature,
+            ) {
+                Ok(())
+            } else {
+                Err(Refused::BadSignature)
+            }
+        }
+        (
+            mine_kernel::Owner::Passkey(pk),
+            Accept::Passkey {
+                auth_data,
+                client_data,
+                signature,
+            },
+        ) => check_assertion(
+            rules,
+            pk,
+            &accept_challenge(chain_id, account),
+            auth_data,
+            client_data,
+            signature,
+        ),
+        _ => Err(Refused::BadProof),
+    }
+}
+
 /// An owner's proof, as a transaction carries it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Proof {

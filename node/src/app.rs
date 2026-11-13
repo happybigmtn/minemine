@@ -80,6 +80,8 @@ fn admissible_uncounted(state: &Chain, tx: &Tx, held: usize) -> bool {
 /// owner names by itself, though it counts on the account's nonce: so no owner of an account
 /// can take another's place in a queue, and the strongest is picked first ([`Actor::pick`]).
 type Queue = (Key, Option<Key>, Option<Key>, bool);
+/// A queue with how strong the owner that signed its transactions is among its account's.
+type Ranked<'a> = (&'a Queue, &'a BTreeMap<u64, Tx>, (u8, usize));
 /// Blocks an uncounted transaction stays in the mempool before it is dropped.
 const UNCOUNTED_LIFE: u64 = 100;
 /// A block asked for is sent with this many of its ancestors, so that a validator catching up
@@ -939,7 +941,10 @@ impl<
             if tx.nonce < state.next_nonce(&tx.signer, tx.session.as_ref(), &tx.call) {
                 return false;
             }
-            let account = matches!(tx.call, Call::Kernel(_) | Call::Enter { .. });
+            let account = matches!(
+                tx.call,
+                Call::Kernel(_) | Call::Enter { .. } | Call::AddOwner { .. }
+            );
             let queue = self
                 .counted
                 .entry((
@@ -1273,7 +1278,7 @@ impl<
         // The owners of one account count on one nonce, each from a queue of its own. The
         // strongest owner's queue is taken first and the next goes on from where it stopped, so
         // that no owner's transactions can keep a stronger owner's out of a block.
-        let mut queues: Vec<(&Queue, &BTreeMap<u64, Tx>, (u8, usize))> = self
+        let mut queues: Vec<Ranked<'_>> = self
             .counted
             .iter()
             .filter_map(|(key, queue)| {
