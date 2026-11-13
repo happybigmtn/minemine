@@ -8,6 +8,7 @@ The harnesses of the proof trial that `docs/build/PROOF-TRIAL.md` defines. That 
 |---|---|
 | `src/table.rs` | Invariant 7, the table pool, on `mine_kernel::rules::divide` and `divide_pool`. Four harnesses, all proven |
 | `src/supply.rs` | Invariant 1, supply, on `mine_kernel::apply_in_place`. Twelve harnesses: a block with no item, which is proven; the store alone, which is proven; ten blocks with one item each, none proven. Two of the ten are the keys lane's: a session key's transfer, and an authorisation or revocation of one (`docs/build/KEYS.md`) |
+| `src/forward.rs` | The forward (`docs/build/FORWARD-BUILD.md`): a share is never paid more than the MINE of its set, at any settlement price and whatever the division rounds to. Two harnesses, both proven (2026-11-13, Kani 0.68.0: 26.9 s and 837.6 s). What they cannot state, and why, is at the head of the file |
 | `src/model.rs` | What the harnesses assume in place of 128-bit division, and why |
 | `src/pool.rs` | Empty: the batch's quote is next |
 | `bend/LAWS.bend`, `bend/PROOF.bend` | The smallest form of invariant 1 in Bend 2: a transfer conserves supply. Proven |
