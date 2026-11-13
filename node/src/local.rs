@@ -231,6 +231,9 @@ impl Local {
         // The forward is staged on a test network (GDD 9.5, "Staged"): the settled rules on a
         // compressed clock, so that openings, price finding and settlements are seen in days.
         p.forward = mine_kernel::ForwardParams::staged();
+        // The first contract's life begins when the network does, not at its genesis, which
+        // sits five of its hours before: the first block would close thirty days at once.
+        p.forward.open_ms = self.start_ms;
         if let Some(t) = TUNING.get() {
             p.forward.day_ms = t.fwd_day_ms.unwrap_or(p.forward.day_ms);
             p.forward.life_days = t.fwd_life_days.unwrap_or(p.forward.life_days);

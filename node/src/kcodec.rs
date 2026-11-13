@@ -441,6 +441,10 @@ pub fn tx_body(w: &mut Writer, body: &TxBody) {
             w.u128(*least);
         }
         TxBody::FwdClaim => w.u8(23),
+        TxBody::FwdPayOut { account } => {
+            w.u8(24);
+            w.fixed(&account.0);
+        }
     }
 }
 
@@ -481,6 +485,12 @@ pub fn forward(s: &State) -> Vec<u8> {
         kept_sell,
         pool_in,
         doubled,
+        started,
+        listed,
+        depth_due,
+        depth_slice,
+        step_days,
+        step_due,
         steps,
         maker,
         bank,
@@ -527,6 +537,13 @@ pub fn forward(s: &State) -> Vec<u8> {
     w.u128(*last_floor);
     w.u128(*last_set);
     w.u128(s.rewards);
+    // Added after the review of 2026-11-13, at the leaf's end.
+    w.bool(*started);
+    w.u128(*listed);
+    w.u128(*depth_due);
+    w.u128(*depth_slice);
+    w.u32(*step_days);
+    w.bool(*step_due);
     w.0
 }
 
@@ -553,7 +570,15 @@ pub fn read_forward(leaf: &[u8]) -> Option<(Forward, u128)> {
     for _ in 0..r.count_of(16)? {
         prices.push(r.u128()?);
     }
+    let (last_price, last_floor, last_set) = (r.u128()?, r.u128()?, r.u128()?);
+    let rewards = r.u128()?;
     let f = Forward {
+        started: r.bool()?,
+        listed: r.u128()?,
+        depth_due: r.u128()?,
+        depth_slice: r.u128()?,
+        step_days: r.u32()?,
+        step_due: r.bool()?,
         contract,
         open,
         opened_day,
@@ -577,11 +602,10 @@ pub fn read_forward(leaf: &[u8]) -> Option<(Forward, u128)> {
         day_units,
         day_mine,
         prices,
-        last_price: r.u128()?,
-        last_floor: r.u128()?,
-        last_set: r.u128()?,
+        last_price,
+        last_floor,
+        last_set,
     };
-    let rewards = r.u128()?;
     r.done().then_some((f, rewards))
 }
 
@@ -712,6 +736,9 @@ pub fn read_tx_body(r: &mut Reader<'_>) -> Option<TxBody> {
             least: r.u128()?,
         },
         23 => TxBody::FwdClaim,
+        24 => TxBody::FwdPayOut {
+            account: AccountId(r.arr()?),
+        },
         _ => return None,
     })
 }

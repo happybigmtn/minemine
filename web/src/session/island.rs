@@ -103,6 +103,10 @@ fn forward_json(height: u64, f: &Forward, rewards: u128) -> Json {
         ("lastPrice", dec(f.last_price)),
         ("lastFloor", dec(f.last_floor)),
         ("lastSet", dec(f.last_set)),
+        ("listed", dec(f.listed)),
+        ("depthDue", dec(f.depth_due)),
+        ("stepDays", Json::Int(i64::from(f.step_days))),
+        ("stepDue", Json::Bool(f.step_due)),
         ("rewards", dec(rewards)),
     ])
 }

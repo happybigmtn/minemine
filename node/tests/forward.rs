@@ -42,7 +42,17 @@ fn a_test_network_stages_the_forward_and_its_leaves_are_the_kernels_state() {
     let mut sim = Sim::new(local());
     let p = sim.chain.kernel.params.clone();
     // Staged: a day of ten minutes, a contract of three days, the bank every 125 blocks.
-    assert_eq!(p.forward, mine_kernel::ForwardParams::staged());
+    assert_eq!(
+        p.forward,
+        mine_kernel::ForwardParams {
+            open_ms: sim.local.start_ms,
+            ..mine_kernel::ForwardParams::staged()
+        }
+    );
+    // The first contract's life is whole: it began with the network, not five hours before.
+    let f = &sim.chain.kernel.forward;
+    assert_eq!(f.prices.len(), 0);
+    assert_eq!(sim.chain.kernel.forward_days_left(), 432);
     let a = sim.local.player_key(0);
     let account = AccountId(mine_node::types::key_of(
         &commonware_cryptography::Signer::public_key(&a),
@@ -50,6 +60,11 @@ fn a_test_network_stages_the_forward_and_its_leaves_are_the_kernels_state() {
     let txs = sim.sign(vec![(&a, buy(100 * MINE))]);
     let out = sim.block(200, txs);
     assert!(out.receipts.iter().all(|r| r.ok), "{:?}", out.receipts);
+    // After the network's first block the contract's life is still whole: its first day is the
+    // day of that block, and no day has closed.
+    let f = &sim.chain.kernel.forward;
+    assert!(f.started && f.opened_day == f.day && f.prices.is_empty());
+    assert_eq!(sim.chain.kernel.forward_days_left(), 432);
     // The forward's leaf reads back as the kernel's forward, and the position's as the position.
     let k = &sim.chain.kernel;
     let leaf = sim.chain.leaf(&forward_key()).expect("the forward's leaf");
@@ -96,6 +111,9 @@ fn the_forwards_transactions_are_their_bytes_and_back() {
             least: 9,
         },
         TxBody::FwdClaim,
+        TxBody::FwdPayOut {
+            account: AccountId([7; 32]),
+        },
     ] {
         let mut w = Writer::default();
         kcodec::tx_body(&mut w, &body);

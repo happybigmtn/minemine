@@ -110,14 +110,15 @@ fn a_buy_and_a_close_are_in_by_proven_state_and_receive_what_the_page_quoted() {
     assert_eq!(amount(&block, &["island", "market", "embers"]), 0);
     assert_eq!(amount(&block, &["account", "embers"]), 0);
     let mine0 = amount(&block, &["account", "mine"]);
-    // Half of the ordinary MINE player 0 holds, in whole MINE, on Buy. The fee is 0.25% of
-    // what is offered; the quote is the kernel's.
+    // Half of the ordinary MINE player 0 holds, in whole MINE, on Buy. The quote is the kernel's.
     let posted = mine0 / 2 / MINE * MINE;
     assert!(posted >= 10 * MINE, "player 0 holds ordinary MINE: {mine0}");
     let quote = Json::parse(&t.page.fwd_quote("buy", &posted.to_string()).unwrap()).unwrap();
-    let fee = posted / 400;
-    assert_eq!(amount(&quote, &["fee"]), fee);
     let (shares, cost) = (amount(&quote, &["shares"]), amount(&quote, &["cost"]));
+    // The fee is 0.25% of the sets' MINE, on top of it, and the two are within the offer.
+    let fee = cost / 400;
+    assert_eq!(amount(&quote, &["fee"]), fee);
+    assert!(cost + fee <= posted && posted - cost - fee < MINE / 1_000);
     let least = shares / 100 * 99;
     let nonce = t.nonce();
     let signed = t

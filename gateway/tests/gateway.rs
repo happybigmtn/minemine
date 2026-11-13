@@ -1156,8 +1156,11 @@ fn the_standing_counts_no_more_mine_than_the_proven_supply_leaves_outside_the_po
         held <= outside,
         "{held} in accounts, {outside} outside the pool"
     );
-    // Without the treasury's credit the bound is too small for an honest count.
-    let without = outside - m.treasury_credit;
+    // Without the treasury's credit the bound was too small for an honest count. (The figure
+    // the page used was what was mined and not burned: the first block's MINE was all in the
+    // earlier pool then, and was taken off. With the forward none of it is in that pool, so the
+    // old figure is written out here.)
+    let without = m.mined + m.unchecked + m.owed - m.burned;
     assert!(
         held > without,
         "{held} in accounts, {without} by the figure the page used"
