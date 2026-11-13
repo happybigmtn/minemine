@@ -446,7 +446,10 @@ fn settle(
         }
     } else if share.minutes > 0 {
         // Void: what landed is taken back from the account's bound MINE, then from what it won
-        // with unchecked MINE this hour; the rest is owed, and its later shares pay it.
+        // with unchecked MINE this hour; the rest is owed, and its later shares pay it. What a
+        // first check counted as checked (`share.first`) stays counted, as every earlier pass
+        // does: the first check proved its minute whole, so the allowance it gives (decision 75)
+        // stands for work done, although the MINE it landed is taken back with the hour.
         sum.voided += 1;
         if share.landed > 0 || share.withheld > 0 {
             let account = s.account(id);

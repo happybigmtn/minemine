@@ -70,6 +70,18 @@ impl Session {
         self.sign(0, call, "answer", hour)
     }
 
+    /// This account's first check (decision 138): the first minute it claimed, the piece's
+    /// result and the delay's proof of it.
+    pub fn first(&mut self, minute: u64, output: Elem, proof: Elem) -> Signed {
+        let call = Call::First {
+            account: self.address,
+            minute,
+            output: Box::new(output),
+            proof: Box::new(proof),
+        };
+        self.sign(0, call, "first", minute)
+    }
+
     /// A leaf a gateway's `read` gave at `height`, held against the root verified there, and
     /// refused as stale when well behind the newest block this session verified.
     pub fn read_mining(
@@ -111,7 +123,7 @@ pub fn account_share_key(hour: u64, account: &[u8; 32]) -> Vec<u8> {
 
 /// A mining leaf read as JSON: `opened` gives `{seed, beacon}`, `hour` gives `{closed, beacon,
 /// beaconAtMs, done}`, `claims` gives `{marks, minutes, passed}`, `share` gives `{minutes, landed, waiting,
-/// withheld, held}`. `null` for no leaf; an error
+/// withheld, held, first}`. `null` for no leaf; an error
 /// for bytes that are not such a leaf.
 pub fn decode(kind: &str, leaf: Option<&[u8]>) -> Result<Json, String> {
     let Some(bytes) = leaf else {
@@ -139,6 +151,7 @@ pub fn decode(kind: &str, leaf: Option<&[u8]>) -> Result<Json, String> {
                 ("waiting", Json::from(s.waiting.to_string())),
                 ("withheld", Json::from(s.withheld.to_string())),
                 ("held", Json::from(s.held.to_string())),
+                ("first", Json::from(s.first.to_string())),
             ])
         }
         _ => return Err(format!("no leaf kind {kind}")),

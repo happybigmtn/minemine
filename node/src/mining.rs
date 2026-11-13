@@ -21,6 +21,9 @@
 //!   Each result is held to the commitment in the state and to the piece's input.
 //! - **The hour's check** is made when the kernel's time for it has come and the answers
 //!   have had their time: the accounts with an accepted answer, in account order.
+//! - **A first check** is a new account's: the result of the first minute it claimed and the
+//!   delay's proof of it, accepted once that minute's list is fixed. Execution hands the
+//!   kernel `Item::FirstCheck`, which lands the account's waiting share (decision 138).
 //!
 //! The rules of the lot, the commitment and the proof are the mining crate's
 //! (`draupnir_mining::minute`); the delay is `draupnir_entropy`'s. Nothing here reads a clock
@@ -38,7 +41,7 @@ use draupnir_mining::{
     piece,
 };
 use mine_core::Hash;
-use mine_kernel::{AccountId, HourCheck, Item, MinuteShares, Params};
+use mine_kernel::{AccountId, HourCheck, Item, MinuteShares, Params, FIRST_CHECK_MINUTES};
 use std::{
     collections::{btree_map::Entry, BTreeMap, BTreeSet},
     sync::Arc,
@@ -745,6 +748,83 @@ impl Mining {
         }
         self.dirty.insert(claims_key(hour, account));
         Ok(())
+    }
+
+    /// Everything of a first check but the proof (decision 138): the account has never passed
+    /// a check (`newcomer`, the kernel's word); the minute's list is fixed and its hour not
+    /// final; the minute is the first the account claimed in any hour not final; at most
+    /// [`FIRST_CHECK_MINUTES`] of its claimed minutes have had their lists fixed; and the
+    /// result is the one its claim committed to.
+    pub fn first_answerable(
+        &self,
+        clock: &Clock,
+        account: &Key,
+        minute: u64,
+        output: &Elem,
+        newcomer: bool,
+    ) -> Result<(), &'static str> {
+        if !newcomer {
+            return Err("mining/already-checked");
+        }
+        if minute >= self.next_minute {
+            return Err("mining/minute-not-fixed");
+        }
+        let (hour, in_hour) = (clock.hour_of(minute), clock.in_hour(minute));
+        let h = self
+            .hours
+            .get(&hour)
+            .filter(|h| !h.done)
+            .ok_or("mining/hour-final")?;
+        let claims = h.claims_of(account).ok_or("mining/no-claim")?;
+        let committed = claims.commitment(in_hour).ok_or("mining/no-claim")?;
+        // The first claimed minute: none before it in this hour or an earlier one still open.
+        let earlier_hour = self
+            .hours
+            .range(..hour)
+            .any(|(_, h)| !h.done && h.claims_of(account).is_some());
+        if earlier_hour || claims.marks & ((1u64 << in_hour) - 1) != 0 {
+            return Err("mining/not-the-first-minute");
+        }
+        // The minutes credited so far: claimed, with their lists fixed.
+        let credited: u32 = self
+            .hours
+            .range(hour..)
+            .filter_map(|(&hr, h)| Some((hr, h.claims_of(account)?.marks)))
+            .map(|(hr, marks)| {
+                let fixed = self.next_minute.saturating_sub(hr * clock.minutes);
+                let mask = if fixed >= 64 { u64::MAX } else { (1u64 << fixed) - 1 };
+                (marks & mask).count_ones()
+            })
+            .sum();
+        if credited > u32::from(FIRST_CHECK_MINUTES) {
+            return Err("mining/first-check-too-late");
+        }
+        if *committed != minute::commitment(output) {
+            return Err("mining/not-the-committed-result");
+        }
+        Ok(())
+    }
+
+    /// The whole of a first check: [`Mining::first_answerable`], and the proof of the piece
+    /// against its input rebuilt from the state. A pass shows every squaring of the minute's
+    /// piece was done: there is no lot, since the whole minute is proven.
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_first(
+        &self,
+        chain: &Hash,
+        clock: &Clock,
+        rules: &NodeRules,
+        account: &Key,
+        minute: u64,
+        output: &Elem,
+        proof: &Elem,
+        newcomer: bool,
+    ) -> Result<(), &'static str> {
+        self.first_answerable(clock, account, minute, output, newcomer)?;
+        let opened = self.opened.get(&minute).ok_or("mining/minute-not-open")?;
+        let input = piece::input(chain, &opened.seed, &opened.beacon, minute, account);
+        piece::verify(&input, rules.piece_squarings, output, proof)
+            .map_err(|_| "mining/bad-proof")
     }
 
     fn globals(&self) -> Vec<u8> {

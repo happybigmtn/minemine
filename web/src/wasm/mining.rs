@@ -20,6 +20,11 @@ impl WebSession {
         js(self.0.answer(hour as u64, minutes, outputs, proofs))
     }
 
+    /// A signed first check of a minute: its result and proof as hex.
+    pub fn first(&mut self, minute: f64, output: &str, proof: &str) -> Result<String, JsError> {
+        js(self.0.first(minute as u64, output, proof))
+    }
+
     /// The key of a mining leaf: `opened`, `hour` or `claims`.
     #[wasm_bindgen(js_name = miningKey)]
     pub fn mining_key(&self, kind: &str, number: f64) -> Result<String, JsError> {

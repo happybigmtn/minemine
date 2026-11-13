@@ -1464,6 +1464,7 @@ impl Session {
                 // leaf, by the miner (`mining`), not here.
                 Call::Claim { .. } => ("claim", said.as_ref().map(|s| s.0), false),
                 Call::Answer { .. } => ("answer", said.as_ref().map(|s| s.0), false),
+                Call::First { .. } => ("first", said.as_ref().map(|s| s.0), false),
                 _ => ("transfer", said.as_ref().map(|s| s.0), false),
             };
             out.mine.push(Verdict {

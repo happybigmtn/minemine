@@ -149,6 +149,20 @@ pub enum Call {
         /// The picked minutes, in the lot's order.
         proven: Vec<Proven>,
     },
+    /// A new account's first check (GDD decision 138; `docs/build/MINING-CHAIN.md` 3A): the
+    /// result of the first minute the account claimed and the delay's proof of it, which shows
+    /// the whole piece was done. Anyone may send it for any account that has never passed a
+    /// check; a refused one changes nothing.
+    First {
+        /// The account.
+        account: Key,
+        /// The minute, counted from genesis: the first the account claimed.
+        minute: u64,
+        /// The piece's result.
+        output: Box<Elem>,
+        /// Its proof.
+        proof: Box<Elem>,
+    },
     /// An hour's beacon: the result of the delay on the seed the state holds for the hour,
     /// and its proof. Anyone may send it; the first that verifies is the beacon.
     Beacon {
@@ -203,7 +217,7 @@ impl Call {
             Call::Kernel(_) | Call::AddOwner { .. } => Lane::General,
             Call::Enter { .. } | Call::Play(_) => Lane::Play,
             Call::Claim { .. } => Lane::Mining,
-            Call::Answer { .. } => Lane::Answers,
+            Call::Answer { .. } | Call::First { .. } => Lane::Answers,
             _ => Lane::Chain,
         }
     }
@@ -219,6 +233,7 @@ impl Call {
                 | Call::Handoff(_)
                 | Call::Claim { .. }
                 | Call::Answer { .. }
+                | Call::First { .. }
                 | Call::Beacon { .. }
                 | Call::Notice { .. }
         )
@@ -343,6 +358,18 @@ impl Call {
                     w.fixed(p.proof.as_bytes());
                 }
             }
+            Call::First {
+                account,
+                minute,
+                output,
+                proof,
+            } => {
+                w.u8(19);
+                w.fixed(account);
+                w.u64(*minute);
+                w.fixed(output.as_bytes());
+                w.fixed(proof.as_bytes());
+            }
             Call::Beacon {
                 hour,
                 output,
@@ -456,6 +483,12 @@ impl Call {
                     proven,
                 }
             }
+            19 => Call::First {
+                account: r.arr()?,
+                minute: r.u64()?,
+                output: Box::new(elem(r)?),
+                proof: Box::new(elem(r)?),
+            },
             17 => Call::Beacon {
                 hour: r.u64()?,
                 output: Box::new(elem(r)?),

@@ -607,6 +607,56 @@ fn a_failed_hour_after_a_first_check_takes_its_share_back_and_creates_nothing() 
     assert_eq!(c.credited_of(u(1)), 0);
     assert_eq!((c.s.supply.mined, c.s.supply.unchecked), (0, 0));
     assert_eq!(c.s.supply.treasury_credit, 0);
+    assert_eq!((c.s.mining.pending, c.s.supply.owed), (0, 0));
+    // What the first check counted stays counted: it proved its minute whole, by the delay's
+    // proof, which no void unproves (decision 138). The allowance is that minute's share, the
+    // work it stands for, and not the hour's.
+    let a = &c.s.accounts[&u(1)];
+    assert_eq!(
+        (a.checked, a.in_play, a.debt, a.open_shares),
+        (250 * MINE, 0, 0, 0)
+    );
+    // So it is an account that has passed a check: its next share lands at once, and its
+    // next hour's check counts that hour only.
+    let hour = c.s.epoch;
+    let start = c.time_of(hour / 24, hour % 24);
+    c.at(start + MINUTE, None, vec![landing(hour, 0, &[u(1)])]);
+    assert_eq!(c.mined_of(u(1)), (0, 250 * MINE));
+    to_check(&mut c, hour);
+    c.ok(vec![check(hour, &[u(1)])]);
+    assert_eq!(c.mined_of(u(1)), (250 * MINE, 0));
+    assert_eq!(c.s.accounts[&u(1)].checked, 500 * MINE);
+    assert_eq!(c.s.supply.mined, 250 * MINE);
+}
+
+#[test]
+fn what_a_first_checked_account_played_before_its_hour_voids_is_taken_back_or_owed_and_never_more_than_its_check(
+) {
+    let mut c = Chain::settled();
+    c.open_tables();
+    let epoch = c.s.epoch + 1;
+    c.goto(epoch / 24, epoch % 24, vec![]);
+    let start = c.s.time_ms;
+    let five = [u(1), u(2), u(3), u(4), u(5)];
+    c.at(start + MINUTE, None, vec![landing(epoch, 0, &five)]);
+    c.ok(vec![first(u(1))]);
+    c.at(start + 2 * MINUTE, None, vec![landing(epoch, 1, &[u(1)])]);
+    let before = c.s.supply;
+    // It plays 10 of its 300 unchecked MINE, inside the 50 its first check allows.
+    c.run(u(1), enter(batched(1)));
+    assert_eq!(c.s.accounts[&u(1)].in_play, 10 * MINE);
+    to_check(&mut c, epoch);
+    // The hour voids for account 1 alone; the four others pass.
+    c.ok(vec![check(epoch, &[u(2), u(3), u(4), u(5)])]);
+    let a = c.s.accounts[&u(1)].clone();
+    // 290 was in the account and is taken back; the 10 at the table is owed.
+    assert_eq!((a.fresh, a.mined, a.in_play), (0, 0, 0));
+    assert_eq!(a.debt, 10 * MINE);
+    assert_eq!(a.checked, 50 * MINE);
+    // Only the four who passed were mined: nothing of account 1's 300 was created.
+    assert_eq!(c.s.supply.mined, before.mined + 200 * MINE);
+    assert_eq!(c.s.supply.treasury_credit, c.s.supply.mined);
+    assert_eq!(c.s.supply.owed, 10 * MINE);
 }
 
 #[test]

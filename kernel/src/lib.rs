@@ -53,6 +53,7 @@ pub use input::{
     MinerShare, MiningClose, MinuteShares, Signed, TableInput, Tx, TxBody,
 };
 pub use keys::{Authoriser, KeyRing, Prompted, SessionKey};
+pub use mining::FIRST_CHECK_MINUTES;
 pub use num::Amount;
 pub use owners::{OwnerChange, OwnerSet, Pending};
 pub use params::{ForwardParams, Params, PoolPayout, ProjectKeys, TreasuryShares, EMBER, MINE};

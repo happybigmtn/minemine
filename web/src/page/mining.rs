@@ -33,6 +33,17 @@ impl Page {
         Ok(signed(self.0.answer(hour, proven)))
     }
 
+    /// A signed first check of minute `minute`: the piece's result and its proof (hex, 256 bytes
+    /// each).
+    pub fn first(&mut self, minute: u64, output: &str, proof: &str) -> Result<String, String> {
+        let elem = |text: &str, what: &str| {
+            draupnir_mining::entropy::vdf::Elem::from_slice(&bytes(text, what)?)
+                .map_err(|_| format!("{what} is not an element of the group"))
+        };
+        let (output, proof) = (elem(output, "the result")?, elem(proof, "the proof")?);
+        Ok(signed(self.0.first(minute, output, proof)))
+    }
+
     /// The key (hex) of a mining leaf: `opened` (a minute's opening, by minute), `hour` (by hour)
     /// `claims` (this account's claims of an hour, by hour) or `share` (this account's shares of an hour
     /// not yet final, by hour).

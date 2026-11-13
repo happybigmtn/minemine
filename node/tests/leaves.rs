@@ -551,6 +551,7 @@ fn mutations() -> Vec<Mutation> {
         waiting => |s| share(s).waiting += 1,
         withheld => |s| share(s).withheld += 1,
         held => |s| share(s).held += 1,
+        first => |s| share(s).first += 1,
     }));
     all.extend(fields!(Supply {
         genesis => |s| s.supply.genesis += 1,

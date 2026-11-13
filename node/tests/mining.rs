@@ -1058,3 +1058,184 @@ fn a_notice_is_taken_only_from_a_project_place_while_the_project_runs_alone() {
         [""]
     );
 }
+
+impl Miner {
+    /// The first check of a new account: the piece of `minute` again, with its proof.
+    fn first(&self, sim: &Sim, minute: u64) -> Call {
+        let p = piece::work_with_proof(&self.input(sim, minute), PIECE, 1 << 16);
+        Call::First {
+            account: self.id(),
+            minute,
+            output: Box::new(p.y),
+            proof: Box::new(p.proof),
+        }
+    }
+}
+
+fn first_checked(outcome: &Outcome) -> Vec<(Key, u128, u8)> {
+    effects(outcome)
+        .into_iter()
+        .filter_map(|e| match e {
+            Effect::FirstChecked {
+                account,
+                landed,
+                minutes,
+            } => Some((account.0, *landed, *minutes)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_new_account_lands_its_first_minute_once_it_proves_that_minute_whole_and_only_then() {
+    let mut sim = world(|_| {});
+    block(&mut sim, SECOND, Vec::new());
+    let m = minute_now(&sim);
+    let c = clock(&sim);
+    let hour = c.hour_of(m);
+    let new = Miner::new(sim.local.newcomer_key(3));
+    let liar = Miner::new(sim.local.newcomer_key(4));
+    let slow = Miner::new(sim.local.newcomer_key(5));
+    let second = Miner::new(sim.local.newcomer_key(6));
+    let old = Miner::new(sim.local.player_key(150));
+
+    // The liar claims with a commitment to a result it did not work for its own input: the
+    // delay of something else.
+    let nothing = piece::work_with_proof(&[7; 32], PIECE, 1 << 16);
+    let claims = vec![
+        (&new.key, new.mine(&sim, m)),
+        (
+            &liar.key,
+            Call::Claim {
+                minute: m,
+                commitment: minute::commitment(&nothing.y),
+            },
+        ),
+        (&slow.key, slow.mine(&sim, m)),
+        (&second.key, second.mine(&sim, m)),
+        (&old.key, old.mine(&sim, m)),
+    ];
+    assert!(block(&mut sim, SECOND, claims).receipts.iter().all(|r| r.ok));
+
+    // Before the minute's list is fixed there is no share to land: refused at the mempool and
+    // in a block.
+    let early = new.first(&sim, m);
+    assert_eq!(
+        sim.chain.admits(&new.id(), &early),
+        Err("mining/minute-not-fixed")
+    );
+    assert_eq!(
+        whys(&block(&mut sim, SECOND, vec![(&new.key, early)])),
+        ["mining/minute-not-fixed"]
+    );
+
+    // The next minute's claims, before the first check: new and second claim it too.
+    run_to_minute(&mut sim, m + 1);
+    let claims = vec![
+        (&new.key, new.mine(&sim, m + 1)),
+        (&slow.key, slow.mine(&sim, m + 1)),
+        (&second.key, second.mine(&sim, m + 1)),
+    ];
+    assert!(block(&mut sim, SECOND, claims).receipts.iter().all(|r| r.ok));
+    // Minute m's list is fixed: every new account's share waits (decision 71).
+    while sim.chain.mining.next_minute <= m {
+        block(&mut sim, SECOND, Vec::new());
+    }
+    let each = sim.chain.kernel.params.minute_pool(hour) / 5;
+    assert!(account(&sim, &new.id()).is_none());
+    let pending = sim.chain.kernel.mining.pending;
+    assert_eq!(pending, 4 * each);
+
+    // The first check, sent by another key as a relay would: the next block lands the share.
+    let pass = new.first(&sim, m);
+    assert_eq!(sim.chain.admits(&old.id(), &pass), Ok(()));
+    let tx = sim.sign(vec![(&old.key, pass.clone())]);
+    assert_eq!(tx[0].encode().len(), 105 + 32 + 8 + 2 * 256);
+    let outcome = block(&mut sim, SECOND, vec![(&old.key, pass.clone())]);
+    assert_eq!(whys(&outcome), [""]);
+    assert_eq!(first_checked(&outcome), [(new.id(), each, 1)]);
+    let a = account(&sim, &new.id()).expect("the first check makes the account");
+    assert_eq!((a.fresh, a.mined, a.checked), (each, 0, each));
+    assert_eq!(sim.chain.kernel.mining.pending, pending - each);
+    // Nothing is mined by it: the hour's check still decides.
+    assert_eq!(sim.chain.kernel.supply.unchecked, each + each);
+
+    // Replayed, by anyone, it is refused: the account has passed a check.
+    assert_eq!(
+        sim.chain.sendable(&new.id(), &pass),
+        Err("mining/already-checked")
+    );
+    assert_eq!(
+        whys(&block(&mut sim, SECOND, vec![(&new.key, pass)])),
+        ["mining/already-checked"]
+    );
+
+    // A false key fails: what it committed to is not the delay of its own input. Nor can it
+    // take another account's proof, or prove a result it did not commit to.
+    let lie = Call::First {
+        account: liar.id(),
+        minute: m,
+        output: Box::new(nothing.y),
+        proof: Box::new(nothing.proof),
+    };
+    assert_eq!(sim.chain.admits(&liar.id(), &lie), Err("mining/bad-proof"));
+    let borrowed = match slow.first(&sim, m) {
+        Call::First { output, proof, .. } => Call::First {
+            account: liar.id(),
+            minute: m,
+            output,
+            proof,
+        },
+        _ => unreachable!(),
+    };
+    let late_work = liar.first(&sim, m);
+    let outcome = block(
+        &mut sim,
+        SECOND,
+        vec![
+            (&liar.key, lie),
+            (&liar.key, borrowed),
+            (&liar.key, late_work),
+        ],
+    );
+    assert_eq!(
+        whys(&outcome),
+        [
+            "mining/bad-proof",
+            "mining/not-the-committed-result",
+            "mining/not-the-committed-result",
+        ]
+    );
+    assert!(account(&sim, &liar.id()).is_none());
+
+    // Minute m + 1 closes: the checked account's share lands as it closes (decision 68); the
+    // others wait. A first check must prove the first minute claimed, and covers at most two.
+    run_to_minute(&mut sim, m + 2);
+    let claims = vec![(&slow.key, slow.mine(&sim, m + 2))];
+    assert!(block(&mut sim, SECOND, claims).receipts.iter().all(|r| r.ok));
+    while sim.chain.mining.next_minute <= m + 1 {
+        block(&mut sim, SECOND, Vec::new());
+    }
+    let next = sim.chain.kernel.params.minute_pool(c.hour_of(m + 1)) / 3;
+    assert_eq!(account(&sim, &new.id()).unwrap().fresh, each + next);
+    let (wrong, right) = (second.first(&sim, m + 1), second.first(&sim, m));
+    let outcome = block(
+        &mut sim,
+        SECOND,
+        vec![(&second.key, wrong), (&second.key, right)],
+    );
+    assert_eq!(whys(&outcome), ["mining/not-the-first-minute", ""]);
+    assert_eq!(first_checked(&outcome), [(second.id(), each + next, 2)]);
+    // Three minutes credited: too late for a first check; it waits for its hour's check.
+    run_to_minute(&mut sim, m + 3);
+    while sim.chain.mining.next_minute <= m + 2 {
+        block(&mut sim, SECOND, Vec::new());
+    }
+    let late = slow.first(&sim, m);
+    let outcome = block(&mut sim, SECOND, vec![(&slow.key, late)]);
+    assert_eq!(whys(&outcome), ["mining/first-check-too-late"]);
+    assert!(account(&sim, &slow.id()).is_none());
+    mine_kernel::invariants::check_state(&sim.chain.kernel).expect("the kernel's invariants hold");
+    let back = sim.chain.restore(&sim.chain.state_bytes()).unwrap();
+    assert_eq!(back.root(), sim.chain.root());
+}

@@ -79,6 +79,22 @@ fn a_claim_and_an_answer_are_signed_in_the_chains_bytes() {
             .is_err(),
         "two results for one minute"
     );
+
+    // A first check (decision 138): one minute, its result and proof, for this account.
+    let first = tx_of(&page.first(3, &y, &pi).unwrap());
+    assert_eq!((first.signer, first.nonce), (address, 0));
+    assert_eq!(
+        first.call,
+        Call::First {
+            account: address,
+            minute: 3,
+            output: Box::new(proved.y),
+            proof: Box::new(proved.proof),
+        }
+    );
+    assert!(first.verify(&chain, &mine_node::wallet::WalletRules::settled()));
+    assert_eq!(first.encode().len(), 105 + 32 + 8 + 512);
+    assert!(page.first(3, "0x00", &pi).is_err());
 }
 
 #[test]
