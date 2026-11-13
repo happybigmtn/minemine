@@ -394,7 +394,10 @@ fn every_mutation_of_the_wells_rules_is_caught() {
             missed.push(m);
         }
     }
-    assert!(missed.is_empty(), "mutations no recorded heat catches: {missed:?}");
+    assert!(
+        missed.is_empty(),
+        "mutations no recorded heat catches: {missed:?}"
+    );
 }
 
 /// Play every heat of a vector file and require the counts its generator wrote. Returns the heats.

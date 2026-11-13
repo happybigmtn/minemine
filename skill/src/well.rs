@@ -173,7 +173,13 @@ fn pour_with<const M: u8>(asks: &[Option<i64>], water: i64) -> Poured {
             (Some(a), Some(s)) if a == s && M != mutant::SHORT_GETS_NOTHING => short_left,
             _ => 0,
         })
-        .map(|p| if M == mutant::EVEN_SHARES { p.min(1) } else { p })
+        .map(|p| {
+            if M == mutant::EVEN_SHARES {
+                p.min(1)
+            } else {
+                p
+            }
+        })
         .collect();
     Poured {
         parts,
@@ -473,9 +479,8 @@ impl<const M: u8> WellWith<M> {
         let poured = pour_with::<M>(&asks, water);
         let pot = if tie_round(s) { 0 } else { s.pot };
         let (gains, rest) = split_with::<M>(pot, &poured.parts);
-        let last = !tie_round(s)
-            && i64::from(s.round) == s.o.rounds - 1
-            && M != mutant::ROLL_AFTER_LAST;
+        let last =
+            !tie_round(s) && i64::from(s.round) == s.o.rounds - 1 && M != mutant::ROLL_AFTER_LAST;
         let p = Pour {
             round: s.round,
             water,
@@ -647,8 +652,8 @@ impl<const M: u8> GameModule for WellWith<M> {
         if hand.is_empty() {
             return Vec::new();
         }
-        let spec = |kind: String, label: String, keys: &str, group: &str, target: String| {
-            ActionSpec {
+        let spec =
+            |kind: String, label: String, keys: &str, group: &str, target: String| ActionSpec {
                 kind,
                 label,
                 keys: keys.into(),
@@ -657,8 +662,7 @@ impl<const M: u8> GameModule for WellWith<M> {
                 targets: Some(vec![target]),
                 target_labels: None,
                 blocked: None,
-            }
-        };
+            };
         let mut specs: Vec<ActionSpec> = hand
             .iter()
             .map(|&b| {
@@ -1015,8 +1019,38 @@ pub fn house(s: &State, seat: Seat, rng: &mut Rng) -> Vec<Action> {
 /// spent and poured nowhere. It takes no water from any seat, so silence cannot be aimed at one;
 /// and it scores nothing for the round (the table layer's missed-opening rule).
 pub fn withheld(s: &State, seat: Seat, _: &mut Rng) -> Vec<Action> {
-    if s.stage != Stage::Ask || seat >= s.n || !kit_plays(&s.kit, seat) || hand_of(s, seat).is_empty() {
+    if s.stage != Stage::Ask
+        || seat >= s.n
+        || !kit_plays(&s.kit, seat)
+        || hand_of(s, seat).is_empty()
+    {
         return Vec::new();
     }
     vec![Action::new(SPILL)]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_design_example_pours_and_splits_in_whole_parts() {
+        // Ada 1, Bo 2, Cy and Di 4, Eve 5, Fen 7; water 10. Cy and Di share the 7 left: 3.5
+        // measures each, 7 parts at scale 2.
+        let asks = [1, 2, 4, 4, 5, 7].map(Some);
+        let p = pour(&asks, 10);
+        assert_eq!(p.parts, [2, 4, 7, 7, 0, 0]);
+        assert_eq!((p.scale, p.dry_at, p.left), (2, Some(4), 0));
+        assert_eq!(split(600, &p.parts), (vec![60, 120, 210, 210, 0, 0], 0));
+    }
+
+    #[test]
+    fn a_spill_takes_no_water_and_an_empty_well_keeps_the_pot() {
+        let p = pour(&[None, Some(7), Some(2)], 9);
+        assert_eq!(p.parts, [0, 7, 2]);
+        assert_eq!(
+            split(300, &pour(&[Some(1), Some(2)], 0).parts),
+            (vec![0, 0], 300)
+        );
+    }
 }
