@@ -337,6 +337,7 @@ fn supply_is_conserved_by_a_voided_hour() {
             withheld,
             held,
             first: 0,
+            earliest: 0,
         },
     );
     s.supply.unchecked = landed;

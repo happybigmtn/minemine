@@ -120,6 +120,11 @@ fn land(s: &mut State, epoch: u64, minute: u8, accounts: &[AccountId], effects: 
         let mut share = s.shares.get(&(epoch, *id)).copied().unwrap_or_default();
         share.minutes += 1;
         if !proven {
+            // The share of the hour's first minute that waited: what a first check would prove
+            // (decision 138).
+            if share.waiting == 0 && share.landed == 0 && share.withheld == 0 {
+                share.earliest = each;
+            }
             share.waiting = add(share.waiting, each);
             s.mining.pending = add(s.mining.pending, each);
             waiting = add(waiting, each);
@@ -171,9 +176,9 @@ pub const FIRST_CHECK_MINUTES: u8 = 2;
 
 /// A new account's first check passed (decision 138): its waiting shares land as a checked
 /// account's would have, provisional until their hour's check, which still voids them if it
-/// fails. One minute's worth of them counts as checked now, toward what the account may have
-/// in play unchecked (decision 75): the proof is of one minute, and a second minute credited
-/// before it landed is not proven. The hour's check counts the rest of the hour.
+/// fails. The proven minute's own share counts as checked now, toward what the account may
+/// have in play unchecked (decision 75): a second minute credited before it landed is not
+/// proven, and its share may be larger. The hour's check counts the rest of the hour.
 ///
 /// Refused, changing nothing, for an account that has passed a check (so never twice), for the
 /// fleet's and the project's keys, and for an account with nothing waiting or with more than
@@ -201,10 +206,16 @@ pub(crate) fn first_check(
     if waiting == 0 || minutes > FIRST_CHECK_MINUTES as u32 {
         return Err(Refusal::BadFirstCheck);
     }
-    // The proof is of one minute: one minute's worth is counted as checked, the average of the
-    // minutes credited, never the unproven second minute's too (decision 75 bounds unchecked
-    // play by what was checked). It goes to the earliest share, the proven minute's.
-    let mut counted = waiting / minutes.max(1) as Amount;
+    // The proof is of one minute, the first the account claimed: exactly that minute's share is
+    // counted as checked, never an unproven second minute's (decision 75 bounds unchecked play
+    // by what was checked). It is the earliest open hour's first waiting minute.
+    let mut counted = open
+        .iter()
+        .find(|(_, share)| share.waiting > 0)
+        .map_or(0, |(_, share)| share.earliest.min(share.waiting));
+    if counted == 0 {
+        return Err(Refusal::BadFirstCheck);
+    }
     // Checked first, so that an instruction that stakes what lands sees the account as checked.
     let account = s.account(id);
     account.checked = add(account.checked, counted);

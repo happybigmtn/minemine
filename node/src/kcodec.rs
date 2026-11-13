@@ -1008,10 +1008,11 @@ pub fn share(s: &Share) -> Vec<u8> {
         withheld,
         held,
         first,
+        earliest,
     } = *s;
     let mut w = Writer::default();
     w.u8(minutes);
-    for v in [landed, waiting, withheld, held, first] {
+    for v in [landed, waiting, withheld, held, first, earliest] {
         w.u128(v);
     }
     w.0
@@ -1027,6 +1028,7 @@ pub fn read_share(leaf: &[u8]) -> Option<Share> {
         withheld: r.u128()?,
         held: r.u128()?,
         first: r.u128()?,
+        earliest: r.u128()?,
     };
     r.done().then_some(share)
 }

@@ -85,6 +85,7 @@ fn a_new_accounts_shares_wait_for_its_first_check() {
         Share {
             minutes: 1,
             waiting: 250 * MINE,
+            earliest: 250 * MINE,
             ..Share::default()
         }
     );
@@ -473,6 +474,7 @@ fn a_first_check_lands_a_new_accounts_share_at_once_and_its_hour_counts_it_once(
             minutes: 1,
             landed: 250 * MINE,
             first: 250 * MINE,
+            earliest: 250 * MINE,
             ..Share::default()
         }
     );
@@ -684,9 +686,10 @@ fn after_a_first_check_an_account_has_in_play_unchecked_no_more_than_that_check_
 /// Review of decision 138: a first check proves one minute whole, so it counts one minute's
 /// share as checked (decision 75), even when a second minute closed before it landed. The
 /// second minute lands with it, provisional, but is not proven and gives no allowance; its
-/// hour's check counts it if it passes, and a void leaves only the proven minute counted.
+/// hour's check counts it if it passes, and a void leaves only the proven minute counted. The
+/// count is the proven minute's own share, which may be smaller than the second's.
 #[test]
-fn a_first_check_over_two_minutes_counts_one_minute_as_checked() {
+fn a_first_check_over_two_unequal_minutes_counts_exactly_the_proven_minutes_share() {
     let mut c = Chain::settled();
     c.open_tables();
     let epoch = c.s.epoch + 1;
@@ -706,15 +709,17 @@ fn a_first_check_over_two_minutes_counts_one_minute_as_checked() {
     );
     // Both minutes landed, provisional.
     assert_eq!(c.mined_of(u(1)), (0, 300 * MINE));
-    // One minute counted as checked: the average of the two, no more than what was proven
-    // could be worth on its own once spread over the minutes credited.
+    // Exactly the proven minute's share counts as checked: 50, its own, and not the average
+    // (150) with the unproven, larger second minute, nor both (300).
     let a = c.s.accounts[&u(1)].clone();
-    assert_eq!(a.checked, 150 * MINE);
-    assert_eq!(c.s.shares[&(epoch, u(1))].first, 150 * MINE);
+    assert_eq!(a.checked, 50 * MINE);
+    assert_eq!(c.s.shares[&(epoch, u(1))].first, 50 * MINE);
+    // So it may put 50 of its 300 into play, no more.
+    c.refuse_tx(u(1), enter(batched(2)), Refusal::Insufficient);
     // The hour voids: the count of the one proven minute stands, not the unproven one's.
     to_check(&mut c, epoch);
     c.ok(vec![check(epoch, &[u(2), u(3), u(4), u(5)])]);
-    assert_eq!(c.s.accounts[&u(1)].checked, 150 * MINE);
+    assert_eq!(c.s.accounts[&u(1)].checked, 50 * MINE);
 }
 
 #[test]

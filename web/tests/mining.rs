@@ -175,6 +175,7 @@ fn a_mining_read_is_believed_only_under_a_verified_root() {
         withheld: 0,
         held: 0,
         first: 0,
+        earliest: 0,
     });
     let decoded = mine_web::session::mining::decode("share", Some(&made)).unwrap();
     assert_eq!(
