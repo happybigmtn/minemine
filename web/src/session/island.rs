@@ -203,7 +203,7 @@ impl Session {
 
     /// Take what the forward owes the account.
     pub fn fwd_claim(&mut self, nonce: u64) -> Signed {
-        self.sign(nonce, Call::Kernel(TxBody::FwdClaim), "claim", nonce)
+        self.sign(nonce, Call::Kernel(TxBody::FwdClaim), "collect", nonce)
     }
 
     /// Stake MINE. During incubation a stake has no term (GDD 9.6).
@@ -460,8 +460,8 @@ pub(super) fn verdict(
                 .filter(|_| alone)
                 .and_then(|((a, b), (was, now))| (was != now && b.mine > a.mine).then_some(true));
             match moved {
-                Some(ok) => ("claim", Some(ok), true),
-                None => ("claim", said, false),
+                Some(ok) => ("collect", Some(ok), true),
+                None => ("collect", said, false),
             }
         }
         TxBody::Swap {

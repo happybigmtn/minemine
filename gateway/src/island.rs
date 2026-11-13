@@ -7,8 +7,9 @@
 //!   proven supply. It takes no account and gives the same answer to everyone; it names no
 //!   account; no bucket holds fewer than [`MIN_BUCKET`] accounts, and the last is open-ended,
 //!   so no account's balance can be read from it.
-//! - **`market`**: the pool's recent path and the bank's last trade, as this gateway saw them
-//!   while it ran. The price now is in the kernel's globals leaf, which a client proves.
+//! - **`market`**: the forward's recent path, its bank's trades and its settlements, as this
+//!   gateway saw them while it ran. The price now, the daily prices and the last settlement
+//!   are in the forward's leaf, which a client proves.
 //!
 //! Neither can be used to make the gateway work: the standing is worked out at most once in
 //! [`STANDING_EVERY`] whatever is asked, and the path is a fixed number of samples kept as
@@ -161,25 +162,34 @@ pub fn standing(s: &State) -> Json {
     ])
 }
 
-/// The bank's last trade, as the difference in what it held across the block it traded in.
+/// A trade of the forward's bank, as the difference in what it held across the block it
+/// traded in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct BankTrade {
     time_ms: u64,
     height: u64,
-    /// Embers it sold (and MINE it bought), or MINE it sold (and Embers it bought).
-    sold_embers: bool,
-    embers: u128,
+    /// Whether it bought Buy shares; otherwise Sell shares.
+    bought_buy: bool,
+    /// The MINE it posted, fee included, less what pairs gave back at once.
     mine: u128,
     busy: bool,
 }
 
+/// How many of the bank's trades and of the settlements seen are kept.
+const KEPT: usize = 48;
+
 #[derive(Default)]
 struct Path {
-    /// `(time, height, the pool's Embers, the pool's MINE)`, oldest first.
-    samples: VecDeque<(u64, u64, u128, u128)>,
-    /// The bank as of the last block seen: its Embers, its MINE, and the hour it traded on.
-    bank: Option<(u128, u128, u64)>,
-    trade: Option<BankTrade>,
+    /// `(time, height, the contract, the price the pool showed)`, oldest first.
+    samples: VecDeque<(u64, u64, u32, u128)>,
+    /// The bank as of the last block seen: its shares each side, its MINE, and the height it
+    /// last traded at.
+    bank: Option<(u128, u128, u128, u64)>,
+    trades: VecDeque<BankTrade>,
+    /// The contract as of the last block seen, and the settlements since this gateway began:
+    /// `(time, height, the contract, its settlement price)`.
+    contract: Option<(u32, bool)>,
+    settled: VecDeque<(u64, u64, u32, u128)>,
 }
 
 /// What the gateway keeps for the two reads.
@@ -190,38 +200,55 @@ pub struct Island {
 }
 
 impl Island {
-    /// A block is final: sample the pool if it moved and the last sample is old enough, and
-    /// note the bank's trade if this is the block it traded in.
+    /// A block is final: sample the forward's price if it moved and the last sample is old
+    /// enough, note the bank's trade if this is the block it traded in, and note a settlement.
     pub fn observe(&self, published: &Published) {
         let k = &published.chain.kernel;
+        let f = &k.forward;
         let mut path = self.path.lock().unwrap();
-        let pool = (k.pool.embers, k.pool.mine);
+        let price = k.forward_price();
         let fresh = match path.samples.back() {
             None => true,
-            Some((at, _, x, y)) => (*x, *y) != pool && k.time_ms >= at.saturating_add(SAMPLE_MS),
+            Some((at, _, contract, was)) => {
+                *contract != f.contract
+                    || (*was != price && k.time_ms >= at.saturating_add(SAMPLE_MS))
+            }
         };
-        if fresh {
+        if fresh && f.contract != 0 {
             if path.samples.len() >= SAMPLES {
                 path.samples.pop_front();
             }
             path.samples
-                .push_back((k.time_ms, k.height, pool.0, pool.1));
+                .push_back((k.time_ms, k.height, f.contract, price));
         }
-        let now = (k.bank.embers, k.bank.mine, k.bank.traded_epoch);
-        if let Some((embers, mine, epoch)) = path.bank {
-            if epoch != now.2 {
-                let sold_embers = now.0 < embers;
-                path.trade = Some(BankTrade {
+        let now = (f.bank.buy, f.bank.sell, f.bank.mine, f.bank.traded);
+        if let Some((buy, sell, mine, traded)) = path.bank {
+            if traded != now.3 {
+                // Its net position rose toward Buy, or toward Sell.
+                let bought_buy = now.0 + sell > buy + now.1;
+                if path.trades.len() >= KEPT {
+                    path.trades.pop_front();
+                }
+                path.trades.push_back(BankTrade {
                     time_ms: k.time_ms,
                     height: k.height,
-                    sold_embers,
-                    embers: now.0.abs_diff(embers),
-                    mine: now.1.abs_diff(mine),
-                    busy: k.bank.busy,
+                    bought_buy,
+                    mine: now.2.abs_diff(mine),
+                    busy: f.bank.busy,
                 });
             }
         }
         path.bank = Some(now);
+        let contract = (f.contract, f.open);
+        if path.contract.is_some_and(|was| was != contract) && f.last_price > 0 {
+            if path.settled.len() >= KEPT {
+                path.settled.pop_front();
+            }
+            let settled = f.contract - u32::from(f.open);
+            path.settled
+                .push_back((k.time_ms, k.height, settled, f.last_price));
+        }
+        path.contract = Some(contract);
     }
 
     /// The standing, worked out at most once in [`STANDING_EVERY`].
@@ -237,28 +264,36 @@ impl Island {
         (*json).clone()
     }
 
-    /// The pool's path and the bank's last trade, as this gateway saw them.
+    /// The forward's recent path, the bank's trades and the settlements, as this gateway saw
+    /// them. A price is in 10^-12 USDC for one MINE.
     pub fn market(&self, s: &State) -> Json {
         let path = self.path.lock().unwrap();
-        let samples = path.samples.iter().map(|(at, height, x, y)| {
+        let samples = path.samples.iter().map(|(at, height, contract, price)| {
             Json::arr([
                 num(*at),
                 num(*height),
-                Json::from(x.to_string()),
-                Json::from(y.to_string()),
+                num(u64::from(*contract)),
+                Json::from(price.to_string()),
             ])
         });
-        let trade = path.trade.map_or(Json::Null, |t| {
+        let trade = |t: &BankTrade| {
             Json::obj([
                 ("timeMs", num(t.time_ms)),
                 ("height", num(t.height)),
                 (
-                    "sold",
-                    Json::from(if t.sold_embers { "ember" } else { "mine" }),
+                    "side",
+                    Json::from(if t.bought_buy { "buy" } else { "sell" }),
                 ),
-                ("embers", Json::from(t.embers.to_string())),
                 ("mine", Json::from(t.mine.to_string())),
                 ("busy", Json::Bool(t.busy)),
+            ])
+        };
+        let settled = path.settled.iter().map(|(at, height, contract, price)| {
+            Json::arr([
+                num(*at),
+                num(*height),
+                num(u64::from(*contract)),
+                Json::from(price.to_string()),
             ])
         });
         Json::obj([
@@ -266,7 +301,12 @@ impl Island {
             ("height", num(s.height)),
             ("timeMs", num(s.time_ms)),
             ("path", Json::Arr(samples.collect())),
-            ("bankTrade", trade),
+            ("bankTrade", path.trades.back().map_or(Json::Null, trade)),
+            (
+                "bankTrades",
+                Json::Arr(path.trades.iter().map(trade).collect()),
+            ),
+            ("settled", Json::Arr(settled.collect())),
         ])
     }
 }

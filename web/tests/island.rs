@@ -1,12 +1,12 @@
-//! A page trades at the island's pool against a chain driven in one process: what it signs the
-//! chain takes, what it believes of the pool, its Embers and its stake is proven, and how a
-//! swap fared is read from what the proven leaves show moved.
+//! A page trades the forward against a chain driven in one process: what it signs the chain
+//! takes, what it believes of the contract, its position and its stake is proven, and how a
+//! trade fared is read from what the proven leaves show moved.
 use commonware_cryptography::Signer as _;
 use mine_core::{hex, parse_hex, Json};
 use mine_gateway::hub::{block_message, Subscription};
 use mine_kernel::{AccountId, MINE};
 use mine_node::{
-    exec::{globals_key, stake_key},
+    exec::{forward_key, globals_key, position_key, stake_key},
     types::{key_of, Tx},
 };
 use mine_web::{
@@ -71,116 +71,153 @@ impl Trader {
 }
 
 #[test]
-fn the_page_watches_the_market_and_its_stake_beside_its_account() {
+fn the_page_watches_the_market_its_stake_the_forward_and_its_position_beside_its_account() {
     let t = Trader::new();
     let watch = t.page.0.watch();
-    assert_eq!(watch.len(), 3);
+    assert_eq!(watch.len(), 5);
     assert!(watch.contains(&globals_key()) && watch.contains(&stake_key(&t.id.0)));
+    assert!(watch.contains(&forward_key()) && watch.contains(&position_key(&t.id.0)));
 }
 
 #[test]
-fn a_swap_each_way_is_in_by_proven_state_and_receives_what_the_page_quoted() {
+fn a_buy_and_a_close_are_in_by_proven_state_and_receive_what_the_page_quoted() {
     let mut t = Trader::new();
     let block = t.next(Vec::new(), |_| {});
     assert_eq!(field(&block, &["faults"]).as_arr().unwrap().len(), 0);
-    // The pool of GDD 9.5, proven: 100,000 Embers against 100 million MINE.
-    let pool = t.world.sim.chain.kernel.pool;
+    // The forward of GDD 9.5, proven: it opens at 0.001 USDC a MINE with its floor at half,
+    // and a million MINE of sets in the pool.
+    let f = t.world.sim.chain.kernel.forward.clone();
     assert_eq!(
-        amount(&block, &["island", "market", "poolEmbers"]),
-        pool.embers
+        amount(&block, &["island", "forward", "price"]),
+        1_000_000_000
     );
-    assert_eq!(amount(&block, &["island", "market", "poolMine"]), pool.mine);
-    assert_eq!(pool.mine / pool.embers, 1000);
-    // No stake: proven absent, read as a stake of nothing.
-    assert_eq!(amount(&block, &["island", "stake", "staked"]), 0);
-    let mine0 = amount(&block, &["account", "mine"]);
+    assert_eq!(amount(&block, &["island", "forward", "floor"]), 500_000_000);
+    assert_eq!(
+        amount(&block, &["island", "forward", "poolBuy"]),
+        f.pool_buy
+    );
+    assert_eq!(
+        amount(&block, &["island", "forward", "poolIn"]),
+        1_000_000 * MINE
+    );
+    assert_eq!(
+        field(&block, &["island", "forward", "contract"]).as_int(),
+        Some(1)
+    );
+    // No position: proven absent.
+    assert_eq!(field(&block, &["island", "position"]), &Json::Null);
+    // No Ember exists, and none is in the account.
+    assert_eq!(amount(&block, &["island", "market", "embers"]), 0);
     assert_eq!(amount(&block, &["account", "embers"]), 0);
-    // Half of the ordinary MINE player 0 holds, in whole MINE, for Embers. The fee is 0.25% of
-    // what is sold; the quote is the kernel's.
-    let sold = mine0 / 2 / MINE * MINE;
-    assert!(sold >= 10 * MINE, "player 0 holds ordinary MINE: {mine0}");
-    let quote = Json::parse(&t.page.quote("mine", &sold.to_string()).unwrap()).unwrap();
-    let fee = sold / 400;
+    let mine0 = amount(&block, &["account", "mine"]);
+    // Half of the ordinary MINE player 0 holds, in whole MINE, on Buy. The fee is 0.25% of
+    // what is offered; the quote is the kernel's.
+    let posted = mine0 / 2 / MINE * MINE;
+    assert!(posted >= 10 * MINE, "player 0 holds ordinary MINE: {mine0}");
+    let quote = Json::parse(&t.page.fwd_quote("buy", &posted.to_string()).unwrap()).unwrap();
+    let fee = posted / 400;
     assert_eq!(amount(&quote, &["fee"]), fee);
-    let out = amount(&quote, &["out"]);
-    let least = out / 100 * 99;
+    let (shares, cost) = (amount(&quote, &["shares"]), amount(&quote, &["cost"]));
+    let least = shares / 100 * 99;
     let nonce = t.nonce();
     let signed = t
         .page
-        .swap("mine", &sold.to_string(), &least.to_string(), nonce)
+        .fwd_open("buy", &posted.to_string(), &least.to_string(), nonce)
         .unwrap();
     let block = t.next(vec![Trader::tx(&signed)], |_| {});
     let verdict = &field(&block, &["mine"]).as_arr().unwrap()[0];
-    assert_eq!(field(verdict, &["kind"]).as_str(), Some("swap"));
+    assert_eq!(field(verdict, &["kind"]).as_str(), Some("trade"));
     assert_eq!(field(verdict, &["ok"]).as_bool(), Some(true));
     assert_eq!(field(verdict, &["proven"]).as_bool(), Some(true));
-    assert_eq!(amount(&block, &["account", "mine"]), mine0 - sold);
-    // Alone in its batch, the swap received exactly the quote.
-    let embers = amount(&block, &["account", "embers"]);
-    assert_eq!(embers, out);
-    assert!(embers > sold / 1000 / 100 * 99 && embers < sold / 1000);
-    // The pool moved, proven: its MINE rose by what was sold less the fee.
+    // Whole sets and the fee left the account, and the position is exactly the quote.
+    assert_eq!(amount(&block, &["account", "mine"]), mine0 - cost - fee);
+    assert_eq!(amount(&block, &["island", "position", "buy"]), shares);
+    assert_eq!(amount(&block, &["island", "position", "sell"]), 0);
     assert_eq!(
-        amount(&block, &["island", "market", "poolMine"]),
-        pool.mine + sold - fee
+        field(&block, &["island", "position", "live"]).as_bool(),
+        Some(true)
     );
+    // The price moved up, proven, to what the quote said the pool would show.
+    assert_eq!(
+        amount(&block, &["island", "forward", "price"]),
+        amount(&quote, &["price"])
+    );
+    // What the position is paid at a settlement price is the kernel's rule: nothing at the
+    // floor, and at the price it was bought at a little under what was posted.
+    let pay = |t: &Trader, price: u128| -> u128 {
+        let text = t
+            .page
+            .fwd_pay("buy", &shares.to_string(), &price.to_string())
+            .unwrap();
+        Json::parse(&text)
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap()
+    };
+    assert_eq!(pay(&t, 500_000_000), 0);
+    assert!(pay(&t, 1_000_000_000) < cost && pay(&t, 1_000_000_000) > cost / 100 * 99);
+    assert!(pay(&t, 1_000_000_000_000) > cost * 199 / 100);
 
-    // And back: all the Embers for MINE.
-    let quote = Json::parse(&t.page.quote("ember", &embers.to_string()).unwrap()).unwrap();
+    // And back: every share closed for MINE.
+    let quote = Json::parse(&t.page.fwd_quote_close("buy", &shares.to_string()).unwrap()).unwrap();
     let back = amount(&quote, &["out"]);
     let nonce = t.nonce();
     let signed = t
         .page
-        .swap("ember", &embers.to_string(), &back.to_string(), nonce)
+        .fwd_close("buy", &shares.to_string(), &back.to_string(), nonce)
         .unwrap();
     let block = t.next(vec![Trader::tx(&signed)], |_| {});
     let verdict = &field(&block, &["mine"]).as_arr().unwrap()[0];
+    assert_eq!(field(verdict, &["kind"]).as_str(), Some("close"));
     assert_eq!(field(verdict, &["ok"]).as_bool(), Some(true));
     assert_eq!(field(verdict, &["proven"]).as_bool(), Some(true));
-    assert_eq!(amount(&block, &["account", "embers"]), 0);
-    assert_eq!(amount(&block, &["account", "mine"]), mine0 - sold + back);
-    // Two fees of a quarter of a percent, the second on what the first left: the round trip
-    // cost just under half a percent.
-    let cost = sold - back;
-    assert!(cost > sold / 201 && cost < sold / 199, "{cost}");
+    assert_eq!(field(&block, &["island", "position"]), &Json::Null);
+    assert_eq!(
+        amount(&block, &["account", "mine"]),
+        mine0 - cost - fee + back
+    );
+    // Two fees of a quarter of a percent: the round trip cost just over half a percent.
+    let lost = cost + fee - back;
+    assert!(lost > posted / 201 && lost < posted / 195, "{lost}");
 }
 
 #[test]
-fn a_swap_whose_least_is_not_met_is_refused_by_proven_state_whatever_the_receipt_says() {
+fn a_trade_whose_least_is_not_met_is_refused_by_proven_state() {
     let mut t = Trader::new();
     let before = t.next(Vec::new(), |_| {});
-    let sold = 100 * MINE;
-    // It asks for ten times what the pool gives.
+    let posted = 100 * MINE;
+    // It asks for ten times the shares the pool gives.
+    let quote = Json::parse(&t.page.fwd_quote("sell", &posted.to_string()).unwrap()).unwrap();
+    let least = amount(&quote, &["shares"]) * 10;
     let nonce = t.nonce();
     let signed = t
         .page
-        .swap("mine", &sold.to_string(), &MINE.to_string(), nonce)
+        .fwd_open("sell", &posted.to_string(), &least.to_string(), nonce)
         .unwrap();
     let block = t.next(vec![Trader::tx(&signed)], |_| {});
     let verdict = &field(&block, &["mine"]).as_arr().unwrap()[0];
-    assert_eq!(field(verdict, &["kind"]).as_str(), Some("swap"));
+    assert_eq!(field(verdict, &["kind"]).as_str(), Some("trade"));
     assert_eq!(field(verdict, &["ok"]).as_bool(), Some(false));
     assert_eq!(field(verdict, &["proven"]).as_bool(), Some(true));
-    assert_eq!(
-        field(verdict, &["why"]).as_str(),
-        Some("market/least-not-met")
-    );
+    assert_eq!(field(verdict, &["why"]).as_str(), Some("kernel/FwdUnmet"));
     assert_eq!(
         amount(&block, &["account", "mine"]),
         amount(&before, &["account", "mine"])
     );
-    assert_eq!(amount(&block, &["account", "embers"]), 0);
+    assert_eq!(field(&block, &["island", "position"]), &Json::Null);
 }
 
 #[test]
-fn a_swap_of_more_than_the_account_holds_is_refused_and_a_grants_mine_cannot_be_sold() {
+fn a_trade_of_more_than_the_account_holds_is_refused_and_a_grants_mine_cannot_be_posted() {
     let mut t = Trader::new();
     let before = t.next(Vec::new(), |_| {});
     let all = amount(&before, &["account", "mine"]);
     let nonce = t.nonce();
     let signed = t
         .page
-        .swap("mine", &(all + 1).to_string(), "1", nonce)
+        .fwd_open("buy", &(all * 2).to_string(), "1", nonce)
         .unwrap();
     let block = t.next(vec![Trader::tx(&signed)], |_| {});
     let verdict = &field(&block, &["mine"]).as_arr().unwrap()[0];
@@ -223,7 +260,9 @@ fn a_swap_of_more_than_the_account_holds_is_refused_and_a_grants_mine_cannot_be_
     assert_eq!(amount(&block, &["account", "mine"]), 0);
     assert_eq!(amount(&block, &["account", "grant"]), 20 * MINE);
     assert_eq!(amount(&block, &["account", "bound"]), 20 * MINE);
-    let signed = page.swap("mine", &(5 * MINE).to_string(), "1", 0).unwrap();
+    let signed = page
+        .fwd_open("buy", &(5 * MINE).to_string(), "1", 0)
+        .unwrap();
     let block = take(world, &mut page, vec![Trader::tx(&signed)]);
     let verdict = &field(&block, &["mine"]).as_arr().unwrap()[0];
     assert_eq!(field(verdict, &["ok"]).as_bool(), Some(false));
@@ -350,27 +389,42 @@ fn the_gateways_standing_names_no_account_counts_only_players_and_is_worked_out_
 }
 
 #[test]
-fn the_gateways_market_read_keeps_the_pools_path_as_blocks_arrive() {
+fn the_gateways_market_read_keeps_the_forwards_path_and_the_banks_trades_as_blocks_arrive() {
     let mut t = Trader::new();
     let before = ask(&t.world, "market", std::time::Instant::now());
     let path = field(&before, &["path"]).as_arr().unwrap().len();
-    assert_eq!(path, 1, "the pool as the first block seen left it");
-    assert!(field(&before, &["bankTrade"]).is_null());
-    // A swap moves the pool; a sample is kept once the last is half a minute old.
+    assert_eq!(path, 1, "the price as the first block seen left it");
+    // A trade moves the price; a sample is kept once the last is half a minute old.
     let block = t.next(Vec::new(), |_| {});
-    let sold = amount(&block, &["account", "mine"]) / 4;
+    let posted = amount(&block, &["account", "mine"]) / 4;
     let nonce = t.nonce();
-    let signed = t.page.swap("mine", &sold.to_string(), "1", nonce).unwrap();
+    let signed = t
+        .page
+        .fwd_open("buy", &posted.to_string(), "1", nonce)
+        .unwrap();
     t.next(vec![Trader::tx(&signed)], |_| {});
     for _ in 0..160 {
         t.world.step(Vec::new(), true);
     }
     let after = ask(&t.world, "market", std::time::Instant::now());
     let path = field(&after, &["path"]).as_arr().unwrap();
-    assert_eq!(path.len(), 2);
-    let last = path[1].as_arr().unwrap();
+    assert!(path.len() >= 2);
+    let last = path[path.len() - 1].as_arr().unwrap();
     assert_eq!(
         last[3].as_str().unwrap().parse::<u128>().unwrap(),
-        t.world.sim.chain.kernel.pool.mine
+        t.world.sim.chain.kernel.forward_price()
     );
+    assert_eq!(last[2].as_int(), Some(1));
+    // The bank traded in those blocks, at its fixed heights: each trade is listed with its
+    // side, and the last is what the kernel's bank last did.
+    let trades = field(&after, &["bankTrades"]).as_arr().unwrap();
+    assert!(!trades.is_empty());
+    let bank = t.world.sim.chain.kernel.forward.bank;
+    let last = &trades[trades.len() - 1];
+    assert_eq!(field(last, &["height"]).as_int(), Some(bank.traded as i64));
+    assert!(matches!(
+        field(last, &["side"]).as_str(),
+        Some("buy") | Some("sell")
+    ));
+    assert_eq!(field(&after, &["bankTrade"]), last);
 }

@@ -104,7 +104,7 @@ pub struct Subscription {
 pub const PASSKEY_SUBMIT_READS: u32 = 10;
 
 /// The most leaves one subscription may watch.
-pub const MAX_WATCH: usize = 4;
+pub const MAX_WATCH: usize = 6;
 
 /// What the gateway has counted, for the measurements.
 #[derive(Default)]
