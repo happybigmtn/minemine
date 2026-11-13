@@ -56,4 +56,8 @@ fn main() {
         "cargo:rustc-env=MINE_DREAM_CATCHER_SOURCE_HASH={}",
         hash_dir(&chain.join("dream-catcher/src"))
     );
+    println!(
+        "cargo:rustc-env=MINE_SKILL_SOURCE_HASH={}",
+        hash_dir(&chain.join("skill/src"))
+    );
 }

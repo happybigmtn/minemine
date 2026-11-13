@@ -56,7 +56,7 @@ pub fn roulette(s: &roulette::State, seat: Seat, rng: &mut Rng) -> Vec<Action> {
     if rng.int(10) == 0 {
         let spot = roulette::SPOTS[rng.int(roulette::SPOTS.len() as u64) as usize];
         let worth = any(&worths, rng).unwrap_or(low);
-        return place(&spot, worth, rng.int(held as u64 + 1) as i64);
+        return place(&spot, worth, rng.int(held.max(0) as u64 + 1) as i64);
     }
     let halves: Vec<roulette::Spot> = roulette::SPOTS
         .iter()
@@ -101,7 +101,7 @@ pub fn dragon_tiger(s: &dragon_tiger::State, seat: Seat, rng: &mut Rng) -> Vec<A
         let card = any(&hand, rng).unwrap_or(top);
         return back_with(
             Action::new(&play_key(card, side)),
-            rng.int(held as u64 + 1) as i64,
+            rng.int(held.max(0) as u64 + 1) as i64,
         );
     }
     let small: Vec<i64> = hand.iter().copied().filter(|&c| c < 7).collect();
@@ -128,7 +128,7 @@ pub fn craps(s: &craps::State, seat: Seat, rng: &mut Rng) -> Vec<Action> {
     if rng.int(5) == 0 {
         let all = craps::choices();
         let c = all[rng.int(all.len() as u64) as usize];
-        return back_with(Action::new(&c.id()), rng.int(held as u64 + 1) as i64);
+        return back_with(Action::new(&c.id()), rng.int(held.max(0) as u64 + 1) as i64);
     }
     let taken = |id: &str| {
         s.kit

@@ -955,6 +955,9 @@ pub fn state_from_json(j: &Json) -> Option<State> {
     };
     let sized = s.scores.len() == n
         && s.played.len() == n
+        && s.played.iter().all(|p| {
+            p.len() <= HAND as usize && p.iter().all(|c| (1..=i64::from(HAND)).contains(c))
+        })
         && s.opened.as_ref().is_none_or(|p| p.len() == n)
         && s.out
             .as_ref()

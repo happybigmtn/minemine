@@ -24,7 +24,7 @@
 //! Nothing here reads a clock or draws a random number. The key's 32 bytes come from the device.
 use commonware_cryptography::{ed25519, Signer as _};
 use mine_core::Action;
-use mine_core::{hex, keccak256, parse_hex, payouts, rank, Hash, Json};
+use mine_core::{hex, keccak256, parse_hex, payouts, rank_by, Hash, Json};
 use mine_gateway::{
     agent::{proven_leaf, receipt},
     light::{Anchor, Light, LightError, Seen},
@@ -1750,9 +1750,9 @@ impl Session {
             ("seat", seat.map(Json::from).unwrap_or(Json::Null)),
             ("change", change.map(Json::from).unwrap_or(Json::Null)),
         ];
-        if let Some((scores, penalties, split)) = owed {
+        if let Some((scores, penalties, split, keys)) = owed {
             let adjusted: Vec<i64> = scores.iter().zip(&penalties).map(|(s, p)| s - p).collect();
-            let places = rank(&adjusted).places;
+            let places = rank_by(&adjusted, keys.as_deref()).places;
             pairs.push(("scores", Json::arr(scores.iter().copied())));
             pairs.push(("penalties", Json::arr(penalties.iter().copied())));
             pairs.push((
@@ -1783,7 +1783,11 @@ impl Session {
 /// scores, what missed openings took (the leaf's count, and the round in play if it was missed),
 /// and the pool less the rake divided by place. This is `Tables::handle` for a heat that is
 /// over, on the leaf alone.
-fn settlement(leaf: &Json, rake: Option<Rake>) -> Option<(Vec<i64>, Vec<i64>, Vec<u128>)> {
+#[allow(clippy::type_complexity)]
+fn settlement(
+    leaf: &Json,
+    rake: Option<Rake>,
+) -> Option<(Vec<i64>, Vec<i64>, Vec<u128>, Option<Vec<i64>>)> {
     let rake = rake?;
     let summary = leaf.get("summary")?;
     let scores = leaf_scores(leaf)?;
@@ -1811,6 +1815,12 @@ fn settlement(leaf: &Json, rake: Option<Rake>) -> Option<(Vec<i64>, Vec<i64>, Ve
     let pool: u128 = text(summary, "pool").parse().ok()?;
     let taken = rake_of(pool, rake.burn, rake.places, rake.stakers);
     let net = pool - (taken.burned + taken.places + taken.stakers);
-    let split = payouts(&rank(&adjusted).places, &(play.payout)(n).ok()?, net);
-    Some((scores, penalties, split))
+    // Seats level on score are ordered by the game's tie-break, read from the proven state.
+    let keys = leaf.get("heat").and_then(|digest| (play.tiebreak)(digest));
+    let split = payouts(
+        &rank_by(&adjusted, keys.as_deref()).places,
+        &(play.payout)(n).ok()?,
+        net,
+    );
+    Some((scores, penalties, split, keys))
 }

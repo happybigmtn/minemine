@@ -520,6 +520,8 @@ impl Kit {
         let bounded = (1..=5).contains(&kit.cap)
             && kit.held.iter().all(|h| (0..=kit.cap).contains(h))
             && kit.backed.iter().all(|b| (0..=kit.cap).contains(b))
+            // While a round is sealed a seat backs with no more than it holds.
+            && (kit.opened.is_some() || kit.backed.iter().zip(&kit.held).all(|(b, h)| b <= h))
             && kit
                 .opened
                 .as_ref()

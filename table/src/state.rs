@@ -18,7 +18,7 @@ use crate::rules::{Event, FaultKind, Refusal, Rules};
 use crate::seating::{seat, Entrant as TickEntrant, SeatingRules};
 use crate::snapshot::Fed;
 use mine_core::{
-    hash_log, hex, keccak256, payouts, rank, Action, Hash, HeatEvent, HeatStatus, Json,
+    hash_log, hex, keccak256, payouts, rank_by, Action, Hash, HeatEvent, HeatStatus, Json,
 };
 use mine_kernel::{
     rules::rake_of, AccountId, GameId, Item, Lobby, Payee, State as Kernel, TableId, TableInput,
@@ -969,7 +969,13 @@ impl Tables {
                 let mut seals = std::mem::take(&mut table.seals);
                 seals.sort_by_key(|s| s.at);
                 for seal in seals {
-                    for action in seal.actions.unwrap_or_default() {
+                    // A seat that sealed and did not reveal has what it could have committed
+                    // played for it, at its worst, by the game's rule and from the same draw
+                    // (GDD 10.5, "anything it committed is spent"); its round scores nothing.
+                    let actions = seal
+                        .actions
+                        .unwrap_or_else(|| table.heat.withheld(seal.seat, &draw));
+                    for action in actions {
                         events.extend(table.act(seal.seat, &action, seal.at.min(end - 1)).1);
                     }
                 }
@@ -1140,7 +1146,9 @@ impl Tables {
                 HeatEvent::Over { result, .. } => {
                     Self::complete_round(table, worst);
                     let adjusted = table.adjusted();
-                    let places = rank(&adjusted).places;
+                    // Seats level on score are ordered by the game's tie-break where it has one
+                    // (the skill tables' tie round); otherwise they share the places they span.
+                    let places = rank_by(&adjusted, table.heat.tiebreak().as_deref()).places;
                     let split = payouts(&places, &payout, table.pool - rake(table.pool));
                     out.push(Event::Settled {
                         table: id,
@@ -1171,10 +1179,14 @@ impl Tables {
                 HeatEvent::Fault { .. } => {
                     // Paid by the standings at the last completed round, or returned in full if
                     // no round was completed (invariant 8).
-                    let standings = table
-                        .standings
-                        .as_ref()
-                        .map(|s| payouts(&rank(s).places, &payout, table.pool - rake(table.pool)));
+                    let keys = table.heat.tiebreak();
+                    let standings = table.standings.as_ref().map(|s| {
+                        payouts(
+                            &rank_by(s, keys.as_deref()).places,
+                            &payout,
+                            table.pool - rake(table.pool),
+                        )
+                    });
                     out.push(Event::Faulted {
                         table: id,
                         kind: FaultKind::Game,

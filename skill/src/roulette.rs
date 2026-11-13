@@ -938,6 +938,10 @@ pub fn state_from_json(j: &Json) -> Option<State> {
     let most = antes(&s.o, seats);
     let sized = s.scores.len() == seats
         && s.left.len() == seats
+        && s.left
+            .iter()
+            .all(|l| l.len() as i64 <= s.o.spins && l.iter().all(|w| (1..=s.o.spins).contains(w)))
+        && s.pockets.iter().all(|p| (1..=POCKETS as i64).contains(p))
         && s.spin.as_ref().is_none_or(|spin| {
             spin.picks.len() == seats
                 && spin.sparks.len() == seats

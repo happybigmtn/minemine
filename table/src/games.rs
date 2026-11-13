@@ -7,7 +7,7 @@
 //! what the validators run.
 use mine_core::heat::over_phase;
 use mine_core::{
-    keccak256, paid_places, payout_for, rank, Action, GameModule, Hash, Heat, HeatConfig,
+    keccak256, paid_places, payout_for, rank_by, Action, GameModule, Hash, Heat, HeatConfig,
     HeatEvent, HeatStatus, Json, Refusal as GameRefusal, Rng, Seat, SeatInit, SeedSource,
 };
 use mine_craps::Craps;
@@ -16,6 +16,7 @@ use mine_dream_catcher::DreamCatcher;
 use mine_highlow::HighLow;
 use mine_kernel::GameId;
 use mine_roulette::Roulette;
+use mine_skill::{Craps as SkillCraps, DragonTiger as SkillDragonTiger, Roulette as SkillRoulette};
 
 /// A running heat, as the table layer may touch it.
 pub trait Play: Send + Sync {
@@ -63,6 +64,13 @@ pub trait Play: Send + Sync {
     /// `seed` (GDD decisions 62 and 64). The table layer calls it at a phase's close with a seed
     /// nobody knew before the close.
     fn house(&self, seat: Seat, now: i64, seed: &Hash) -> Vec<Action>;
+    /// What is played for a seat that sealed a choice in the current act phase and did not reveal
+    /// it, drawing only from `seed`: the worst the round allows of what it could have committed
+    /// (GDD 10.5, "A missed opening"). Nothing for a game with nothing to commit.
+    fn withheld(&self, seat: Seat, seed: &Hash) -> Vec<Action>;
+    /// The game's tie-break keys as the heat stands: among seats level on score the higher key
+    /// ranks first. None for a game without one.
+    fn tiebreak(&self) -> Option<Vec<i64>>;
     /// What one seat, or a spectator, may see.
     fn view(&self, seat: Option<Seat>, now: i64) -> Option<Json>;
     /// The heat as the state root commits to it: status, phase, the seats as the table shows
@@ -88,6 +96,11 @@ where
     /// and a generator drawn from a seed fixed only after the close (`state.rs`, `house_draw`).
     /// Integer only.
     fn house(s: &Self::State, seat: Seat, ms_in: i64, rng: &mut Rng) -> Vec<Action>;
+    /// What is played for a seat that sealed a choice in the current act phase and never revealed
+    /// it (`Play::withheld`). Nothing by default: the game's idle move stands.
+    fn withheld(_s: &Self::State, _seat: Seat, _rng: &mut Rng) -> Vec<Action> {
+        Vec::new()
+    }
     /// Mark in the game's view of a seat's table that `sealed` seats have sealed a move in the
     /// sealed phase in play, where the board shows that (High or Low's `locked`). The view is the
     /// game's own; this only says what the leaf's list of seals proves. Nothing by default.
@@ -153,6 +166,68 @@ impl Port for DreamCatcher {
 
     fn mark_sealed(table: &mut Json, sealed: &[Seat]) {
         mark(table, "ready", sealed);
+    }
+}
+
+impl Port for SkillRoulette {
+    fn state_from_json(j: &Json) -> Option<Self::State> {
+        mine_skill::roulette::state_from_json(j)
+    }
+
+    fn house(s: &Self::State, seat: Seat, _: i64, rng: &mut Rng) -> Vec<Action> {
+        mine_skill::house::roulette(s, seat, rng)
+    }
+
+    fn withheld(s: &Self::State, seat: Seat, rng: &mut Rng) -> Vec<Action> {
+        mine_skill::house::roulette_withheld(s, seat, rng)
+    }
+
+    fn mark_sealed(table: &mut Json, sealed: &[Seat]) {
+        mark(table, "placed", sealed);
+        mark_kit(table, sealed);
+    }
+}
+
+impl Port for SkillDragonTiger {
+    fn state_from_json(j: &Json) -> Option<Self::State> {
+        mine_skill::dragon_tiger::state_from_json(j)
+    }
+
+    fn house(s: &Self::State, seat: Seat, _: i64, rng: &mut Rng) -> Vec<Action> {
+        mine_skill::house::dragon_tiger(s, seat, rng)
+    }
+
+    fn withheld(s: &Self::State, seat: Seat, rng: &mut Rng) -> Vec<Action> {
+        mine_skill::house::dragon_tiger_withheld(s, seat, rng)
+    }
+
+    fn mark_sealed(table: &mut Json, sealed: &[Seat]) {
+        mark(table, "sealed", sealed);
+        mark_kit(table, sealed);
+    }
+}
+
+impl Port for SkillCraps {
+    fn state_from_json(j: &Json) -> Option<Self::State> {
+        mine_skill::craps::state_from_json(j)
+    }
+
+    fn house(s: &Self::State, seat: Seat, _: i64, rng: &mut Rng) -> Vec<Action> {
+        mine_skill::house::craps(s, seat, rng)
+    }
+
+    fn mark_sealed(table: &mut Json, sealed: &[Seat]) {
+        mark(table, "sealed", sealed);
+        mark_kit(table, sealed);
+    }
+}
+
+/// The kit's own list of who has sealed, inside a skill table's view.
+fn mark_kit(table: &mut Json, sealed: &[Seat]) {
+    if let Json::Obj(fields) = table {
+        if let Some(kit) = fields.get_mut("kit") {
+            mark(kit, "sealed", sealed);
+        }
     }
 }
 
@@ -322,6 +397,25 @@ where
         G::house(state, seat, now - Heat::phase_started_at(self), &mut rng)
     }
 
+    fn withheld(&self, seat: Seat, seed: &Hash) -> Vec<Action> {
+        let Some(state) = self.state() else {
+            return Vec::new();
+        };
+        if !self.acting() {
+            return Vec::new();
+        }
+        let mut data = b"draupnir/withheld/v1".to_vec();
+        data.extend_from_slice(seed);
+        data.extend_from_slice(&(Heat::phase_index(self) as u64).to_be_bytes());
+        data.extend_from_slice(&(seat as u32).to_be_bytes());
+        let mut rng = Rng::from_seed(&keccak256(&data));
+        G::withheld(state, seat, &mut rng)
+    }
+
+    fn tiebreak(&self) -> Option<Vec<i64>> {
+        Heat::tiebreak(self)
+    }
+
     fn view(&self, seat: Option<Seat>, now: i64) -> Option<Json> {
         Heat::view(self, seat, now).map(|v| v.to_json())
     }
@@ -428,7 +522,7 @@ where
         }
     }
     let scores = game.scores(&state);
-    let ranks = rank(&scores).ranks;
+    let ranks = rank_by(&scores, game.tiebreak(&state).as_deref()).ranks;
     let named = digest.get("seats").and_then(Json::as_arr).unwrap_or(&[]);
     let shown = field("seats")?.as_arr().unwrap_or(&[]);
     if shown.len() != scores.len() || named.len() != scores.len() {
@@ -503,7 +597,20 @@ pub struct Game {
     pub preview: Preview,
     /// How a table of this many seats splits the pool by place: [`payout`] for this game.
     pub payout: Payout,
+    /// The game's tie-break keys from the heat a proven leaf commits to: [`tiebreak`] for this game.
+    pub tiebreak: fn(&Json) -> Option<Vec<i64>>,
     make: Make,
+}
+
+/// The game's tie-break keys (`GameModule::tiebreak`) for the heat a proven leaf commits to
+/// (`Play::digest`): what orders seats level on score when the pool is divided. None for a game
+/// without one, or a leaf that holds no state of this game.
+pub fn tiebreak<G: Port>(digest: &Json) -> Option<Vec<i64>>
+where
+    G::State: Clone + Send + Sync,
+{
+    let state = digest.get("state").and_then(G::state_from_json)?;
+    G::default().tiebreak(&state)
 }
 
 /// A game's [`check_view`].
@@ -624,6 +731,20 @@ fn dream_catcher_options(t: Timing) -> Json {
     ])
 }
 
+// The skill tables keep their own show and pay phases (the reveal of each lantern, card and roll
+// is the table's design); a tier's timing sets only how long a seat has to choose.
+fn skill_roulette_options(t: Timing) -> Json {
+    Json::obj([("betMs", Json::Int(t.act_ms.clamp(100, 120_000)))])
+}
+
+fn skill_dragon_tiger_options(t: Timing) -> Json {
+    Json::obj([("pickMs", Json::Int(t.act_ms.clamp(100, 60_000)))])
+}
+
+fn skill_craps_options(t: Timing) -> Json {
+    Json::obj([("betMs", Json::Int(t.act_ms.clamp(100, 60_000)))])
+}
+
 /// Roulette's number in the catalogue.
 pub const ROULETTE: GameId = GameId(1);
 /// High or Low's number in the catalogue.
@@ -634,6 +755,19 @@ pub const CRAPS: GameId = GameId(3);
 pub const DRAGON_TIGER: GameId = GameId(4);
 /// Dream Catcher's number in the catalogue.
 pub const DREAM_CATCHER: GameId = GameId(5);
+
+/// Roulette with lanterns' number in the catalogue (GDD decision 128).
+pub const SKILL_ROULETTE: GameId = GameId(6);
+/// Dragon Tiger on two sides' number in the catalogue (GDD section 7).
+pub const SKILL_DRAGON_TIGER: GameId = GameId(7);
+/// Craps, a shooter's outcome, its number in the catalogue (GDD decisions 134 to 137).
+pub const SKILL_CRAPS: GameId = GameId(8);
+
+const SKILL_ROULETTE_RULES: &str = "Roulette with lanterns. Eight spins in three parts, 3, 3 and 2. Every seat holds eight lanterns worth 1 to 8 and plays each once. Each spin every seat puts 100 points in the pot, 300 in the last two spins, and seals one lantern on one of nine spots: day, night, even, odd, 1-18 and 19-36 are halves, the three dozens are thirds. The wheel has 36 pockets and no zero, and is spun after the seals open. Every seat on a winning spot takes a part of the pot in proportion to its lantern's worth times its spot's number, 2 on a half and 3 on a third, rounded down; what rounding leaves, and a pot nobody won, rolls into the next spin. From the second spin one spark lands on every seat each spin, two in the last two, to at most three held; a spark sealed on a lantern counts the lantern again and is spent won or lost. A seat that places nothing keeps its lanterns and takes nothing; a seat that seals and does not reveal has its largest lantern played on a drawn spot and scores nothing that spin. Scores level for a paid place are played off in one more spin with a spare lantern worth 1. The best three scores share the pool.";
+
+const SKILL_DRAGON_TIGER_RULES: &str = "Dragon Tiger. Eight rounds in three parts, 3, 3 and 2. Every seat holds the same eight cards, 1 to 8, in the open, and plays each once. Each round every seat puts 100 points in the pot, 200 in the last two rounds, and seals one card on Dragon or on Tiger. After the seals open a card is turned for each side, two different cards of one suit, ace to king: the higher side wins, and its seats split the pot in proportion to the cards they played, rounded down; what rounding leaves, and a pot whose side nobody played, rolls into the next round, except after the last. From the second round one spark lands on every seat each round, two in the last two, to at most three held; a spark sealed on a card counts the card again and is spent won or lost. A seat that plays nothing plays its lowest card on Dragon; a seat that seals and does not reveal has its highest card played on a drawn side and scores nothing that round. Scores level for a paid place are played off in one more round. The best three scores share the pool.";
+
+const SKILL_CRAPS_RULES: &str = "Craps. Eight rounds in three parts, 3, 3 and 2. Each round every seat puts 100 points in the pot, 200 in the last two rounds, and seals one choice of 22: Pass, Don't Pass, or Yes or No on a number from 2 to 6 or 8 to 12. After the seals open the shooter rolls two dice: the come-out, then, if it set a point (4, 5, 6, 8, 9 or 10), rolls until the point or a 7. Pass wins on a come-out 7 or 11 or a point made; Don't Pass on a come-out 2, 3 or 12 or a seven out. Yes on a number wins if it is rolled before a 7; No wins if a 7 comes first; one the outcome never decides takes its 100 or 200 back. The winners split the rest of the pot in proportion to their choices' exact fair weights, (win + lose) / win from the shooter's chances (Pass 495/244, Yes 2 exactly 7), rounded down; what rounding leaves, and a pot nobody won, rolls into the next round, except after the last. From the second round one spark lands on every seat each round, two in the last two, to at most three held; a spark sealed on a choice counts its weight again and is spent won or lost. A seat that chooses nothing, or seals and does not reveal, sits the round out. Scores level for a paid place are played off on one more shooter. The best two scores share the pool.";
 
 const ROULETTE_RULES: &str = "Roulette. Six spins that count x1, x1, x2, x2, x3, x3. Each spin every seat is dealt five chips of 100 points and has nine seconds to place them, one chip a tap, at most three on a spot, on nine spots: day, night, even, odd, 1-18 and 19-36 pay double, the three dozens pay triple. Betting ends early once every seat has placed all five. A winning spot pays what its largest bet would have returned alone, shared among the bets on it in proportion to their chips, rounded down. On 0 and 00 nobody scores. A seat that places nothing gets one chip placed for it on its last spot. The score is the points won, times the spin's multiplier. The best three scores share the pool.";
 
@@ -662,6 +796,7 @@ static CATALOGUE: &[Game] = &[
         sealed_now: sealed_now::<Roulette>,
         preview: preview::<Roulette>,
         payout: payout::<Roulette>,
+        tiebreak: tiebreak::<Roulette>,
         make: make::<Roulette>,
     },
     Game {
@@ -680,6 +815,7 @@ static CATALOGUE: &[Game] = &[
         sealed_now: sealed_now::<HighLow>,
         preview: preview::<HighLow>,
         payout: payout::<HighLow>,
+        tiebreak: tiebreak::<HighLow>,
         make: make::<HighLow>,
     },
     Game {
@@ -698,6 +834,7 @@ static CATALOGUE: &[Game] = &[
         sealed_now: sealed_now::<Craps>,
         preview: preview::<Craps>,
         payout: payout::<Craps>,
+        tiebreak: tiebreak::<Craps>,
         make: make::<Craps>,
     },
     Game {
@@ -716,6 +853,7 @@ static CATALOGUE: &[Game] = &[
         sealed_now: sealed_now::<DragonTiger>,
         preview: preview::<DragonTiger>,
         payout: payout::<DragonTiger>,
+        tiebreak: tiebreak::<DragonTiger>,
         make: make::<DragonTiger>,
     },
     Game {
@@ -734,7 +872,68 @@ static CATALOGUE: &[Game] = &[
         sealed_now: sealed_now::<DreamCatcher>,
         preview: preview::<DreamCatcher>,
         payout: payout::<DreamCatcher>,
+        tiebreak: tiebreak::<DreamCatcher>,
         make: make::<DreamCatcher>,
+    },
+    Game {
+        id: SKILL_ROULETTE,
+        name: mine_skill::roulette::ID,
+        pitch: mine_skill::roulette::PITCH,
+        seats: (2, 8),
+        // Eight rounds, and the tie round for a paid place.
+        openings: 9,
+        worst_round: 0,
+        source_hash: env!("MINE_SKILL_SOURCE_HASH"),
+        rules: SKILL_ROULETTE_RULES,
+        options: skill_roulette_options,
+        house_min: 4,
+        check_view: check_view::<SkillRoulette>,
+        sealed_phases: true,
+        sealed_now: sealed_now::<SkillRoulette>,
+        preview: preview::<SkillRoulette>,
+        payout: payout::<SkillRoulette>,
+        tiebreak: tiebreak::<SkillRoulette>,
+        make: make::<SkillRoulette>,
+    },
+    Game {
+        id: SKILL_DRAGON_TIGER,
+        name: mine_skill::dragon_tiger::ID,
+        pitch: mine_skill::dragon_tiger::PITCH,
+        seats: (2, 8),
+        // Eight rounds, and the tie round for a paid place.
+        openings: 9,
+        worst_round: 0,
+        source_hash: env!("MINE_SKILL_SOURCE_HASH"),
+        rules: SKILL_DRAGON_TIGER_RULES,
+        options: skill_dragon_tiger_options,
+        house_min: 4,
+        check_view: check_view::<SkillDragonTiger>,
+        sealed_phases: true,
+        sealed_now: sealed_now::<SkillDragonTiger>,
+        preview: preview::<SkillDragonTiger>,
+        payout: payout::<SkillDragonTiger>,
+        tiebreak: tiebreak::<SkillDragonTiger>,
+        make: make::<SkillDragonTiger>,
+    },
+    Game {
+        id: SKILL_CRAPS,
+        name: mine_skill::craps::ID,
+        pitch: mine_skill::craps::PITCH,
+        seats: (2, 8),
+        // Eight rounds, and the tie round for a paid place.
+        openings: 9,
+        worst_round: 0,
+        source_hash: env!("MINE_SKILL_SOURCE_HASH"),
+        rules: SKILL_CRAPS_RULES,
+        options: skill_craps_options,
+        house_min: 3,
+        check_view: check_view::<SkillCraps>,
+        sealed_phases: true,
+        sealed_now: sealed_now::<SkillCraps>,
+        preview: preview::<SkillCraps>,
+        payout: payout::<SkillCraps>,
+        tiebreak: tiebreak::<SkillCraps>,
+        make: make::<SkillCraps>,
     },
     #[cfg(feature = "testgames")]
     Game {
@@ -753,6 +952,7 @@ static CATALOGUE: &[Game] = &[
         sealed_now: sealed_now::<testgame::Breaks>,
         preview: preview::<testgame::Breaks>,
         payout: payout::<testgame::Breaks>,
+        tiebreak: tiebreak::<testgame::Breaks>,
         make: make::<testgame::Breaks>,
     },
 ];
