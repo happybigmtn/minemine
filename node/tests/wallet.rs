@@ -944,6 +944,10 @@ fn what_chromium_wrote_has_the_fixed_shape() {
     let origin = kept.get("origin").and_then(Json::as_str).unwrap();
     let samples = kept.get("samples").and_then(Json::as_arr).unwrap();
     assert!(samples.len() >= 6);
+    let bytes = |sample: &Json, name: &str| {
+        let text = sample.get(name).and_then(Json::as_str).unwrap();
+        mine_core::parse_hex(&format!("0x{}", text.trim_start_matches("0x"))).unwrap()
+    };
     let unbase64 = |text: &str| -> [u8; 32] {
         let value = |c: u8| match c {
             b'A'..=b'Z' => c - b'A',
@@ -966,8 +970,7 @@ fn what_chromium_wrote_has_the_fixed_shape() {
         out.try_into().expect("32 bytes")
     };
     for sample in samples {
-        let client =
-            mine_core::parse_hex(sample.get("clientData").and_then(Json::as_str).unwrap()).unwrap();
+        let client = bytes(sample, "clientData");
         let text = String::from_utf8(client.clone()).unwrap();
         let at = text.find("\"challenge\":\"").unwrap() + 13;
         let challenge = unbase64(&text[at..at + 43]);
@@ -985,8 +988,7 @@ fn what_chromium_wrote_has_the_fixed_shape() {
             Err(Refused::BadChallenge)
         );
         // The authenticator said the user was present and verified.
-        let auth =
-            mine_core::parse_hex(sample.get("authData").and_then(Json::as_str).unwrap()).unwrap();
+        let auth = bytes(sample, "authData");
         assert_eq!(auth[32] & 5, 5);
     }
 }
