@@ -195,12 +195,22 @@ fn write_stage(w: &mut W, stage: &Stage) {
             w.u64(target.view);
             w.u64(*closed);
         }
-        Stage::Revealed { round, end, target } => {
-            w.u8(8);
+        Stage::Revealed {
+            round,
+            end,
+            target,
+            withheld,
+        } => {
+            // 8 as it always was; 9 when a seat was silent and its play waits for a later seed.
+            w.u8(if withheld.is_some() { 9 } else { 8 });
             w.u32(*round);
             w.i64(*end);
             w.u64(target.term);
             w.u64(target.view);
+            if let Some(late) = withheld {
+                w.u64(late.term);
+                w.u64(late.view);
+            }
         }
     }
 }
@@ -246,12 +256,20 @@ fn read_stage(r: &mut R<'_>) -> Option<Stage> {
             },
             closed: r.u64()?,
         },
-        8 => Stage::Revealed {
+        tag @ (8 | 9) => Stage::Revealed {
             round: r.u32()?,
             end: r.i64()?,
             target: SeedId {
                 term: r.u64()?,
                 view: r.u64()?,
+            },
+            withheld: if tag == 9 {
+                Some(SeedId {
+                    term: r.u64()?,
+                    view: r.u64()?,
+                })
+            } else {
+                None
             },
         },
         _ => return None,

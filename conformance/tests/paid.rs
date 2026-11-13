@@ -1,7 +1,8 @@
 //! The table layer pays each game by the game's own paid places and split, as its TypeScript
 //! module declares them (`paid`, through `payoutFor`), at every seat count the game allows.
-//! `vectors/paid.json` is written by the TypeScript; the catalogue's split and a heat the table
-//! layer makes must equal it.
+//! `vectors/paid.json` is written by the TypeScript, and `vectors/skill-paid.json` for the three
+//! skill tables (`gen/skill.ts`); the catalogue's split and a heat the table layer makes must
+//! equal them.
 use mine_conformance::{field, int, list, read_json};
 use mine_core::{paid_places, Json};
 use mine_table::games::{self, Timing};
@@ -12,10 +13,22 @@ const TIMING: Timing = Timing {
     pay_ms: 1_250,
 };
 
+/// Every game's split by seat count, as the TypeScript wrote it: the five older games and the
+/// three skill tables.
+fn vectors() -> Json {
+    let (Json::Obj(mut all), Json::Obj(skill)) =
+        (read_json("paid.json"), read_json("skill-paid.json"))
+    else {
+        panic!("the paid vectors are not objects")
+    };
+    all.extend(skill);
+    Json::Obj(all)
+}
+
 /// Check one game's split at every seat count against the TypeScript's, and return the number of
 /// places it pays at each seat count from its fewest to its most.
 fn check(name: &str) -> Vec<usize> {
-    let vectors = read_json("paid.json");
+    let vectors = vectors();
     let by_seats = field(&vectors, name)
         .as_obj()
         .unwrap_or_else(|| panic!("{name}: not an object"));
@@ -73,8 +86,23 @@ fn dream_catcher_pays_two_at_every_seat_count() {
 }
 
 #[test]
+fn roulette_with_lanterns_pays_the_frameworks_default_three_at_eight() {
+    assert_eq!(check("skill-roulette"), [1, 1, 2, 2, 3, 3, 3]);
+}
+
+#[test]
+fn dragon_tiger_on_two_sides_pays_by_seat_count() {
+    assert_eq!(check("skill-dragon-tiger"), [1, 1, 2, 2, 3, 3, 3]);
+}
+
+#[test]
+fn craps_a_shooters_outcome_pays_two_from_four_seats() {
+    assert_eq!(check("skill-craps"), [1, 1, 2, 2, 2, 2, 2]);
+}
+
+#[test]
 fn every_game_in_the_catalogue_is_in_the_vectors() {
-    let vectors = read_json("paid.json");
+    let vectors = vectors();
     let named: Vec<&str> = games::catalogue()
         .iter()
         .map(|g| g.name)

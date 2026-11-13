@@ -137,6 +137,11 @@ pub enum Stage {
         end: i64,
         /// The view whose seed the house seats draw from.
         target: SeedId,
+        /// When a seat sealed and did not reveal: the view after the block that ended the reveal
+        /// window. What is played for such a seat (`Play::withheld`) is drawn from its seed, which
+        /// did not exist while any seat could still choose between revealing and staying silent,
+        /// so a seat cannot know where its silence would put its lantern or card.
+        withheld: Option<SeedId>,
     },
     /// The window is over. The round waits for the seed of the view after the opening block's.
     Seed {
@@ -375,13 +380,25 @@ fn stage_json(stage: &Stage) -> Json {
             ("term", Json::from(target.term.to_string())),
             ("view", Json::from(target.view.to_string())),
         ]),
-        Stage::Revealed { round, end, target } => Json::obj([
-            ("t", Json::from("revealed")),
-            ("round", Json::from(*round)),
-            ("end", Json::Int(*end)),
-            ("term", Json::from(target.term.to_string())),
-            ("view", Json::from(target.view.to_string())),
-        ]),
+        Stage::Revealed {
+            round,
+            end,
+            target,
+            withheld,
+        } => {
+            let mut fields = vec![
+                ("t", Json::from("revealed")),
+                ("round", Json::from(*round)),
+                ("end", Json::Int(*end)),
+                ("term", Json::from(target.term.to_string())),
+                ("view", Json::from(target.view.to_string())),
+            ];
+            if let Some(w) = withheld {
+                fields.push(("withheldTerm", Json::from(w.term.to_string())));
+                fields.push(("withheldView", Json::from(w.view.to_string())));
+            }
+            Json::obj(fields)
+        }
         Stage::Done => Json::obj([("t", Json::from("done"))]),
         Stage::Broken => Json::obj([("t", Json::from("broken"))]),
     }
@@ -957,9 +974,21 @@ impl Tables {
                     table.held = false;
                 }
             }
-            Stage::Revealed { end, target, .. } => {
+            Stage::Revealed {
+                end,
+                target,
+                withheld,
+                ..
+            } => {
                 let Some(seed) = ctx.seeds.get(&target) else {
                     return;
+                };
+                // What is played for a silent seat waits for the seed of the view after the
+                // window's last block: one more block, and only in a round where a seat was silent.
+                let late = match withheld.map(|w| ctx.seeds.get(&w)) {
+                    Some(None) => return,
+                    Some(Some(seed)) => Some(house_draw(&table.house_seed, seed)),
+                    None => None,
                 };
                 // The house seats' choices first, from the state as the phase ended and a draw
                 // fixed after the sealing closed; then every revealed action at the time it was
@@ -970,11 +999,14 @@ impl Tables {
                 seals.sort_by_key(|s| s.at);
                 for seal in seals {
                     // A seat that sealed and did not reveal has what it could have committed
-                    // played for it, at its worst, by the game's rule and from the same draw
-                    // (GDD 10.5, "anything it committed is spent"); its round scores nothing.
-                    let actions = seal
-                        .actions
-                        .unwrap_or_else(|| table.heat.withheld(seal.seat, &draw));
+                    // played for it, at its worst, by the game's rule (GDD 10.5, "anything it
+                    // committed is spent"), from a draw fixed only after the window closed; its
+                    // round scores nothing.
+                    let actions = match (seal.actions, &late) {
+                        (Some(actions), _) => actions,
+                        (None, Some(draw)) => table.heat.withheld(seal.seat, draw),
+                        (None, None) => Vec::new(),
+                    };
                     for action in actions {
                         events.extend(table.act(seal.seat, &action, seal.at.min(end - 1)).1);
                     }
@@ -2010,7 +2042,14 @@ impl Tables {
                             });
                         }
                     }
-                    table.stage = Stage::Revealed { round, end, target };
+                    // A silent seat's play is drawn from the view after this block's.
+                    let silent = table.seals.iter().any(|s| s.actions.is_none());
+                    table.stage = Stage::Revealed {
+                        round,
+                        end,
+                        target,
+                        withheld: silent.then_some(ctx.next),
+                    };
                     self.dirty.insert(table_key(id));
                 }
                 continue;

@@ -5,7 +5,8 @@
 //! What is held here: a lone newcomer's table of each is seated with house seats and plays to
 //! settlement, every view checked against the leaf; nothing of a sealed choice is in the state
 //! while it can still be made; a seat that seals and stays silent loses what it could have
-//! committed and scores nothing; a seal cannot be copied, replayed or reused; the round's luck
+//! committed, scores nothing, and cannot know where its silence puts it; a seal cannot be copied,
+//! replayed or reused; the round's luck
 //! cannot be read from anything fixed before the windows close; a level score for a paid place is
 //! played off, and the pool follows the tie round.
 mod common;
@@ -678,6 +679,61 @@ fn nothing_fixed_before_the_windows_close_names_the_pocket() {
     // reads that one view's seed and no newer one, so a skipped or added view changes nothing.
     let (_, l, p) = first_pocket(Some((named + 1, 9)));
     assert_eq!((l, p), (leaf, pocket));
+}
+
+/// One Roulette round in which seat 1 seals and stays silent, in a world whose seeds differ from
+/// `from` on when `salt` is given. Returns the view the block that ended the reveal window named,
+/// the leaf at that block, and where the silent seat's lantern was put.
+fn silent_lantern(salt: Option<(u64, u8)>) -> (u64, Vec<u8>, String) {
+    let (mut sim, table) = people_table(3, SKILL_ROULETTE);
+    sim.salt = salt;
+    let open = seal(
+        &mut sim,
+        table,
+        0,
+        &[Action::new("day").with_int("worth", 1)],
+    );
+    let _kept = seal(
+        &mut sim,
+        table,
+        1,
+        &[Action::new("night").with_int("worth", 2)],
+    );
+    until(&mut sim, table, "reveal");
+    assert_eq!(reveal(&mut sim, table, 0, &open), Ok(()));
+    until(&mut sim, table, "revealed");
+    let named = sim.view + 1;
+    let at_close = sim.tables.table(table).unwrap().leaf();
+    finish_round(&mut sim, table);
+    let history = state(&sim, table).get("history").unwrap().as_arr().unwrap()[0].clone();
+    let put = history.as_arr().unwrap()[1].as_str().unwrap().to_string();
+    (named, at_close, put)
+}
+
+#[test]
+fn a_silent_seat_cannot_know_where_its_silence_puts_its_lantern() {
+    let (named, leaf, put) = silent_lantern(None);
+    assert!(put.ends_with("/8"), "its largest lantern was played: {put}");
+    // Worlds identical until the reveal window has closed, when the seat can no longer reveal,
+    // that differ only in the chain's seeds from the view that block named: the spot differs. So
+    // while a seat can still choose between revealing and silence it cannot know where silence
+    // would put its lantern, and cannot aim it at another seat's spot.
+    let mut spots = BTreeSet::from([put]);
+    for salt in 0..40u8 {
+        let (n, l, p) = silent_lantern(Some((named, salt)));
+        assert_eq!(n, named);
+        assert_eq!(
+            l, leaf,
+            "the worlds are the same until the window has closed"
+        );
+        assert!(p.ends_with("/8"));
+        spots.insert(p);
+    }
+    assert!(
+        spots.len() >= 6,
+        "41 worlds put the lantern on {} spots",
+        spots.len()
+    );
 }
 
 #[test]
