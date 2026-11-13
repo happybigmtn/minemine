@@ -433,19 +433,29 @@ fn transact_for(s: &mut State, key: AccountId, tx: &Tx, lanes: &mut Lanes) -> Re
         if lanes.general >= s.params.general_lane {
             return Err(Refusal::LaneFull);
         }
-        let used = if live.general_epoch == s.epoch {
-            live.general
-        } else {
-            0
-        };
+        // The allowance is the account's, one count for its owners and every session key
+        // together: what MINE at stake buys, it buys once.
+        let used = s
+            .accounts
+            .get(&who)
+            .filter(|account| account.lane.general_epoch == s.epoch)
+            .map_or(0, |account| account.lane.general);
         if used >= s.allowance_of(&who) {
             return Err(Refusal::AllowanceSpent);
         }
     }
     let (epoch, day) = (s.epoch, s.key_day());
+    if !play {
+        let account = s.account(who);
+        if account.lane.general_epoch != epoch {
+            account.lane.general_epoch = epoch;
+            account.lane.general = 0;
+        }
+        account.lane.general += 1;
+    }
     let (limit, tips, scope) = (live.limit, live.tips, live.scope);
-    // The key's nonce, its allowance and its day move here, in the one place a session key's
-    // record changes outside `keys::authorise` and `keys::revoke`.
+    // The key's nonce, its own count of what it sent this epoch and its day move here, in the
+    // one place a session key's record changes outside `keys::authorise` and `keys::revoke`.
     let (spent, tipped) = {
         let live = session_key(s, who, key)?;
         live.nonce += 1;

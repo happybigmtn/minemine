@@ -59,11 +59,6 @@ pub struct OwnerSet {
     pub owners: Vec<Owner>,
     /// The one change that may wait at a time.
     pub pending: Option<Pending>,
-    /// The epoch `spare` counts in.
-    pub spare_epoch: u64,
-    /// Removals and cancellings the strongest owner has sent in that epoch after the account's
-    /// allowance of general transactions was spent (`Params::owner_spare_allowance`).
-    pub spare: u32,
 }
 
 impl OwnerSet {
@@ -228,8 +223,6 @@ fn set_of(s: &State, account: &AccountId, by: Owner) -> OwnerSet {
     s.owner_set(account).cloned().unwrap_or(OwnerSet {
         owners: vec![by],
         pending: None,
-        spare_epoch: 0,
-        spare: 0,
     })
 }
 
@@ -311,37 +304,47 @@ pub(crate) fn cancel(s: &mut State, account: AccountId, by: Owner) -> Result<(),
 
 /// Whether a transaction may be paid for from the strongest owner's spare allowance once the
 /// account's allowance of general transactions is spent: the removal of an owner, a cancelling
-/// or the revocation of a session key, sent by
-/// the account's strongest owner, while fewer than `owner_spare_allowance` have been this
-/// epoch.
+/// or the revocation of a session key, sent by the account's strongest owner (the one it is
+/// named by, while it has written no others), while fewer than `owner_spare_allowance` have
+/// been this epoch.
 ///
-/// Every owner of an account spends its one allowance, so without this a weaker owner could
-/// spend it each hour and the strongest could never remove it. It is a small count of its own
-/// and not an exemption: a transaction that changes nothing costs one of it like any other,
-/// and past it the strongest owner is refused as anyone is.
+/// The account's allowance is one count for its owners and all its session keys. Without this
+/// a weaker owner, or a stolen session key, could spend it each hour, and then neither it nor
+/// any key could be removed or revoked. It is a small count of its own (kept in the ring, so an
+/// account with neither a session key nor a second owner has none and needs none) and not an
+/// exemption: a transaction that changes nothing costs one of it like any other, and past it
+/// the strongest owner is refused as anyone is.
 pub(crate) fn spare(s: &State, account: &AccountId, by: &Owner, body: &TxBody) -> bool {
-    matches!(
+    if !matches!(
         body,
         TxBody::RemoveOwner { .. } | TxBody::CancelOwnerChange | TxBody::RevokeKey { .. }
-    ) && s.owner_set(account).is_some_and(|set| {
-        let used = if set.spare_epoch == s.epoch {
-            set.spare
-        } else {
-            0
-        };
-        set.strongest(s.height) == Some(*by) && used < s.params.owner_spare_allowance
-    })
+    ) {
+        return false;
+    }
+    let Some(ring) = s.keys.get(account) else {
+        return false;
+    };
+    let used = if ring.spare_epoch == s.epoch {
+        ring.spare
+    } else {
+        0
+    };
+    // Whoever signs here is an owner (`transact` asked): the only one, or one of those written.
+    let strongest = s
+        .owner_set(account)
+        .is_none_or(|set| set.strongest(s.height) == Some(*by));
+    strongest && used < s.params.owner_spare_allowance
 }
 
 /// Counts one transaction against the strongest owner's spare allowance.
 pub(crate) fn spend_spare(s: &mut State, account: AccountId) {
     let epoch = s.epoch;
-    if let Some(Authoriser::Owners(set)) = s.keys.get_mut(&account).map(|r| &mut r.authoriser) {
-        if set.spare_epoch != epoch {
-            set.spare_epoch = epoch;
-            set.spare = 0;
+    if let Some(ring) = s.keys.get_mut(&account) {
+        if ring.spare_epoch != epoch {
+            ring.spare_epoch = epoch;
+            ring.spare = 0;
         }
-        set.spare += 1;
+        ring.spare += 1;
     }
 }
 

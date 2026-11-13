@@ -947,6 +947,22 @@ fn an_accounts_allowance_grows_with_the_mine_it_has_at_stake_as_the_hour_began()
     c.after(HOUR, vec![]);
     assert_eq!(c.s.allowance_of(&u(2)), base + extra(whole - sent));
     assert_eq!(c.s.allowance_of(&u(3)), base + extra(whole + sent));
+    // Mined MINE that is staked does not count either: account 1 stakes all it mined, and the
+    // next hour still has the base. Only the part of a stake that was ordinary MINE counts.
+    let mined = c.s.accounts.get(&u(1)).unwrap().mined;
+    assert!(mined > 10 * MINE);
+    c.run(
+        u(1),
+        TxBody::Stake {
+            amount: mined,
+            months: 0,
+        },
+    );
+    c.after(HOUR, vec![]);
+    let stake = c.s.stakes.get(&u(1)).unwrap();
+    assert_eq!((stake.staked, stake.bound), (mined, mined));
+    assert_eq!(c.s.allowance_of(&u(1)), base);
+    assert_eq!(c.s.allowance_of(&u(3)), base + extra(whole + sent));
     // At most 540 more, however much is held.
     c.s.accounts.get_mut(&u(2)).unwrap().mine = 1_000_000 * MINE;
     assert_eq!(c.s.allowance_of(&u(2)), base + most);

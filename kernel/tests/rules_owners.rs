@@ -755,7 +755,7 @@ fn the_strongest_owner_has_a_small_allowance_of_its_own_for_removals_and_no_more
     // such transaction: one that changes something, and one that is refused and changes nothing.
     let spare = c.s.params.owner_spare_allowance;
     assert_eq!(spare, 8);
-    let used = |c: &Chain| c.s.owner_set(&u(1)).unwrap().spare;
+    let used = |c: &Chain| c.s.keys.get(&u(1)).unwrap().spare;
     c.run_by(u(1), first, remove(thief.0));
     c.run_by(u(1), first, TxBody::CancelOwnerChange);
     // And revokes the session key the weaker owner authorised: nobody who burns the account's

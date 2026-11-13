@@ -8,7 +8,7 @@ use mine_kernel::{state::Account, Amount, Stake, State, MINE};
 use proptest::prelude::*;
 
 /// A state with accounts `1..=parts.len()`, each holding its part as ordinary MINE, or as a
-/// stake where `staked` says so.
+/// stake of what was ordinary MINE where `staked` says so.
 fn split(parts: &[Amount], staked: &[bool]) -> State {
     let mut s = State::genesis(settled()).unwrap();
     for (i, part) in parts.iter().enumerate() {

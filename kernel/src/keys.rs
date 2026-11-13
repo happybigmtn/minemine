@@ -100,6 +100,12 @@ pub struct KeyRing {
     pub keys: Vec<SessionKey>,
     /// What the keys a passkey granted at once have taken today, together.
     pub prompted: Prompted,
+    /// The epoch `spare` counts in.
+    pub spare_epoch: u64,
+    /// Removals of an owner, cancellings and revocations of a session key the strongest owner
+    /// has sent in that epoch after the account's allowance of general transactions was spent
+    /// (`Params::owner_spare_allowance`; `owners::spare`).
+    pub spare: u32,
 }
 
 impl KeyRing {

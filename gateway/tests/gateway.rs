@@ -1032,15 +1032,12 @@ fn which_accounts_an_owner_has_is_one_read_however_many_accounts_there_are() {
             chain.kernel.keys.insert(
                 AccountId(id(n)),
                 KeyRing {
-                    authoriser: Authoriser::Owners(OwnerSet {
-                        owners,
-                        pending,
-                        spare_epoch: 0,
-                        spare: 0,
-                    }),
+                    authoriser: Authoriser::Owners(OwnerSet { owners, pending }),
                     floor: 0,
                     keys: Vec::new(),
                     prompted: mine_kernel::Prompted::default(),
+                    spare_epoch: 0,
+                    spare: 0,
                 },
             );
         }

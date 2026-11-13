@@ -72,8 +72,9 @@ fn run(params: Params, data: &[u8], most_blocks: usize) -> Seen {
                 if !refused {
                     seen.carried += 1;
                 }
-                // The account's own nonce and allowance are never a session key's to spend.
-                let lane = |s: &State| s.accounts.get(&account).map(|a| (a.nonce, a.lane.general));
+                // The account's own nonce is never a session key's to spend. (Its allowance is
+                // one count for the account and its keys: `State::allowance_of`.)
+                let lane = |s: &State| s.accounts.get(&account).map(|a| a.nonce);
                 if lane(&state) != lane(&next) {
                     seen.touched = Some(next.height);
                 }

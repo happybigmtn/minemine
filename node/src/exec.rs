@@ -810,15 +810,14 @@ impl Chain {
             .ok_or("kernel/NoAccount")?;
         let allowance = self.kernel.allowance_of(&account);
         let general = tx.call.lane() == Lane::General;
-        if let Some(key) = tx.session {
-            // Whether the key is the account's was asked already (`may_sign`).
-            let used = self
-                .kernel
-                .keys
-                .get(&account)
-                .and_then(|ring| ring.get(&AccountId(key)))
-                .filter(|live| live.general_epoch == self.kernel.epoch)
-                .map_or(0, |live| live.general);
+        let used = if record.lane.general_epoch == self.kernel.epoch {
+            record.lane.general
+        } else {
+            0
+        };
+        if tx.session.is_some() {
+            // Whether the key is the account's was asked already (`may_sign`). The allowance
+            // is the account's, one count for its owners and its session keys together.
             return if general && used >= allowance {
                 Err(SPENT)
             } else {
@@ -831,11 +830,6 @@ impl Chain {
         if !self.kernel.owns(&account, &owner, &home, height) {
             return Err("kernel/NotOwner");
         }
-        let used = if record.lane.general_epoch == self.kernel.epoch {
-            record.lane.general
-        } else {
-            0
-        };
         let spare = body
             .as_ref()
             .is_some_and(|body| self.kernel.has_spare(&account, &owner, body));
@@ -843,6 +837,35 @@ impl Chain {
             return Err(SPENT);
         }
         Ok(())
+    }
+
+    /// Whether the strongest owner's spare allowance would pay for `tx` were the account's own
+    /// spent (the kernel's `owners::spare`): an owner's removal of an owner, cancelling or
+    /// revocation of a session key.
+    pub fn carriable_by_spare(&self, tx: &Tx) -> bool {
+        let account = AccountId(tx.signer);
+        let (Call::Kernel(body), None) = (&tx.call, tx.session) else {
+            return false;
+        };
+        let owner = tx
+            .proved()
+            .map_or(mine_kernel::Owner::Key(tx.signer), |(owner, _)| owner);
+        self.kernel.has_spare(&account, &owner, body)
+    }
+
+    /// How many more general-lane transactions the kernel would take this hour from whoever
+    /// signed `tx`: what is left of the account's allowance (`State::allowance_of`), which is
+    /// one count for its owners and its session keys together. A proposer lines up no more of an account's than this.
+    pub fn general_left(&self, tx: &Tx) -> usize {
+        let account = AccountId(tx.signer);
+        let allowance = self.kernel.allowance_of(&account);
+        let used = self
+            .kernel
+            .accounts
+            .get(&account)
+            .filter(|record| record.lane.general_epoch == self.kernel.epoch)
+            .map_or(0, |record| record.lane.general);
+        allowance.saturating_sub(used) as usize
     }
 
     /// How strong the owner that signed a transaction is among its account's owners, lower

@@ -407,7 +407,7 @@ pub fn schema() -> Json {
                     "kh+tier:u8+room:u64+key:32 -> a held buy-in",
                     "kt+table:u64 -> a seated table's pool and payees",
                     "ke+key:32 -> a delegation",
-                    "kk+account:32 -> version:u8 (1) authoriser:u8 (0: the owner the account is named by; 2: its written owners, which follow as count:u8 owners, then waiting:u8 (0 nothing, 1 add owner, 2 remove owner, 3 grant key:32 scope:u8 limit:u128 tips:u128 expires:u64) and, if something waits, lands:u64 by:owner; then spareEpoch:u64 spare:u32) floor:u64 keys:count*(key:32 scope:u8 limit:u128 tips:u128 expires:u64 nonce:u64 day:u64 spent:u128 tipped:u128 generalEpoch:u64 general:u32)",
+                    "kk+account:32 -> version:u8 (1) authoriser:u8 (0: the owner the account is named by; 2: its written owners, which follow as count:u8 owners, then waiting:u8 (0 nothing, 1 add owner, 2 remove owner, 3 grant key:32 scope:u8 limit:u128 tips:u128 expires:u64) and, if something waits, lands:u64 by:owner) floor:u64 promptedDay:u64 promptedSpent:u128 promptedTipped:u128 spareEpoch:u64 spare:u32 keys:count*(key:32 scope:u8 limit:u128 tips:u128 expires:u64 nonce:u64 day:u64 spent:u128 tipped:u128 generalEpoch:u64 general:u32 prompted:bool)",
                     "kw+account:32 -> a waiting swap",
                     "kr+kind:u8+account:32 -> a day's rake by account",
                     "kg -> the kernel's globals",

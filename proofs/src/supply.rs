@@ -433,7 +433,11 @@ fn ring(s: &mut State) -> AccountId {
                 tipped: kani::any(),
                 general_epoch: 0,
                 general: 0,
+                prompted: kani::any(),
             }],
+            prompted: Default::default(),
+            spare_epoch: 0,
+            spare: 0,
         },
     );
     key

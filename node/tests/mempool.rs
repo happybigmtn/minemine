@@ -166,8 +166,10 @@ fn an_account_whose_allowance_is_spent_takes_no_more_room_until_the_next_hour() 
     let spender = sim.local.player_key(2);
     let account = AccountId(public(&spender));
     let to = public(&sim.local.player_key(1));
-    let allowance = u64::from(sim.chain.params().general_allowance);
-    // It spends its hour's allowance, a mempool's worth at a time.
+    // What it was sent at the network's start came in this hour, so it has the base.
+    let allowance = u64::from(sim.chain.kernel.allowance_of(&account));
+    assert_eq!(allowance, u64::from(sim.chain.params().general_allowance));
+    // It spends its hour's allowance, a mempool's worth at a time and a turn's length a block.
     let mut sent = 0;
     while sent < allowance {
         let upto = (sent + MAX_MEMPOOL_PER_SIGNER as u64).min(allowance);
@@ -178,7 +180,10 @@ fn an_account_whose_allowance_is_spent_takes_no_more_room_until_the_next_hour() 
                 sim.chain.head.height
             ));
         }
-        assert!(turn(&mut sim, &mut pool).iter().all(|(_, why)| why == "ok"));
+        while !pool.is_empty() {
+            let block = turn(&mut sim, &mut pool);
+            assert!(!block.is_empty() && block.iter().all(|(_, why)| why == "ok"));
+        }
         sent = upto;
     }
     assert_eq!(sim.chain.kernel.accounts[&account].nonce, allowance);
@@ -235,4 +240,164 @@ fn a_proposer_that_misorders_an_accounts_transactions_removes_neither_from_anoth
     assert_eq!(sim.chain.kernel.accounts[&account].nonce, 2);
     assert!(pool.is_empty());
     let _ = wallet::OWNER_MARK;
+}
+
+fn crowd(players: usize) -> Sim {
+    let mut sim = Sim::new(Local {
+        validators: 4,
+        players,
+        base_port: 0,
+        start_ms: 1_800_000_000_000,
+        tick_ms: 60_000,
+        delay_steps: 300,
+        ceremony_blocks: 30,
+        takeover_blocks: 10,
+        hosts: Vec::new(),
+        house_min: false,
+        window_ms: None,
+    });
+    sim.check_root = false;
+    sim
+}
+
+#[test]
+fn under_a_flood_from_funded_accounts_every_account_has_its_turn_and_an_honest_revocation_lands_at_once(
+) {
+    use mine_node::mempool::PER_ACCOUNT_PER_BLOCK;
+    use std::collections::BTreeMap;
+    // More accounts than the lane has turns for: 160 accounts at sixteen a block want 2,560
+    // places of 2,000. The first sixty hold ordinary MINE; the rest hold mined MINE, which
+    // cannot be sent, so what they sign is refused by its own rule and costs them allowance.
+    const ACCOUNTS: usize = 160;
+    let mut sim = crowd(ACCOUNTS);
+    let mut pool = Mempool::default();
+    let lane = sim.chain.params().general_lane as usize;
+    assert!(ACCOUNTS * PER_ACCOUNT_PER_BLOCK > lane);
+    let honest = sim.local.player_key(ACCOUNTS - 1);
+    let session = ed25519::PrivateKey::from_seed(52_000);
+    let height = sim.chain.head.height;
+    let grant = Call::Kernel(TxBody::Authorise {
+        by: Authority::AccountKey,
+        grant: KeyGrant {
+            key: AccountId(public(&session)),
+            scope: EVERY_SCOPE,
+            limit: MINE,
+            tips: 0,
+            expires: height + 5_000,
+        },
+    });
+    assert!(pool.admit(signed(&sim, &honest, 0, grant), &sim.chain, height));
+    assert_eq!(turn(&mut sim, &mut pool)[0].1, "ok");
+
+    // An hour on, what the funded accounts hold counts toward their allowance.
+    sim.block(3_600_000, vec![]);
+    // Every other account floods: a mempool's worth each, 10,176 transactions.
+    let to = public(&sim.local.player_key(0));
+    let before: BTreeMap<Key, u32> = (0..ACCOUNTS - 1)
+        .map(|i| {
+            let key = public(&sim.local.player_key(i));
+            (key, sim.chain.kernel.allowance_of(&AccountId(key)))
+        })
+        .collect();
+    for i in 0..ACCOUNTS - 1 {
+        let key = sim.local.player_key(i);
+        let from = sim.chain.next_nonce(&public(&key), None, &transfer(to, 1));
+        for nonce in from..from + MAX_MEMPOOL_PER_SIGNER as u64 {
+            let tx = signed(&sim, &key, nonce, transfer(to, 1));
+            assert!(pool.admit(tx, &sim.chain, sim.chain.head.height));
+        }
+    }
+    // The honest account's revocation arrives last, behind all of it.
+    let revoke = Call::Kernel(TxBody::RevokeKey {
+        by: Authority::AccountKey,
+        key: AccountId(public(&session)),
+    });
+    let nonce = sim.chain.next_nonce(&public(&honest), None, &revoke);
+    let revocation = signed(&sim, &honest, nonce, revoke);
+    assert!(pool.admit(revocation.clone(), &sim.chain, sim.chain.head.height));
+
+    // The very next block carries it: one from each account before a second from any.
+    let block = turn(&mut sim, &mut pool);
+    assert_eq!(block.len(), lane);
+    let place = block.iter().position(|(tx, _)| tx.id() == revocation.id());
+    assert!(place.is_some_and(|at| at < ACCOUNTS), "{place:?}");
+    assert!(sim.chain.kernel.keys[&AccountId(public(&honest))]
+        .get(&AccountId(public(&session)))
+        .is_none());
+    // And the block is shared evenly: every account that asked has within one turn of every
+    // other, and none more than a turn's length.
+    let mut carried: BTreeMap<Key, usize> = BTreeMap::new();
+    for (tx, _) in &block {
+        *carried.entry(tx.signer).or_default() += 1;
+    }
+    let flooders: Vec<usize> = before
+        .keys()
+        .map(|k| carried.get(k).copied().unwrap_or(0))
+        .collect();
+    let (least, most) = (
+        flooders.iter().min().unwrap(),
+        flooders.iter().max().unwrap(),
+    );
+    assert!(
+        *least >= lane / ACCOUNTS && *most <= PER_ACCOUNT_PER_BLOCK && most - least <= 1,
+        "{least}..{most}"
+    );
+
+    // The flood runs out: what an account can have carried in the hour is its allowance, which
+    // is a base and what its MINE at stake adds. After that its transactions take no place.
+    let mut all = carried;
+    let mut blocks = 1;
+    loop {
+        let block = turn(&mut sim, &mut pool);
+        if block.is_empty() {
+            break;
+        }
+        for (tx, _) in &block {
+            *all.entry(tx.signer).or_default() += 1;
+        }
+        blocks += 1;
+        assert!(blocks < 20, "the flood did not end");
+    }
+    for (key, allowance) in &before {
+        let got = all.get(key).copied().unwrap_or(0);
+        assert!(
+            got <= *allowance as usize && got <= MAX_MEMPOOL_PER_SIGNER,
+            "{got} of {allowance}"
+        );
+    }
+    // An account with nothing at stake had the base, and one that holds MINE had more.
+    let base = sim.chain.params().general_allowance;
+    assert!(before.values().any(|a| *a == base) && before.values().any(|a| *a > base));
+    assert!(
+        blocks <= MAX_MEMPOOL_PER_SIGNER / PER_ACCOUNT_PER_BLOCK + 2,
+        "{blocks} blocks"
+    );
+}
+
+#[test]
+fn whose_turn_is_first_is_drawn_from_the_seed_and_not_from_the_keys() {
+    let mut sim = crowd(40);
+    let mut pool = Mempool::default();
+    let to = public(&sim.local.player_key(0));
+    let mut firsts = std::collections::BTreeSet::new();
+    for round in 0..8u64 {
+        for i in 1..40 {
+            let key = sim.local.player_key(i);
+            let nonce = sim.chain.next_nonce(&public(&key), None, &transfer(to, 1));
+            assert!(pool.admit(
+                signed(&sim, &key, nonce, transfer(to, 1)),
+                &sim.chain,
+                sim.chain.head.height
+            ));
+        }
+        let block = turn(&mut sim, &mut pool);
+        assert_eq!(block.len(), 39, "round {round}");
+        firsts.insert(block[0].0.signer);
+    }
+    // In key order the same account would be first in all eight blocks.
+    assert!(
+        firsts.len() >= 4,
+        "{} different accounts were first",
+        firsts.len()
+    );
 }

@@ -55,8 +55,6 @@ fn written(s: &mut State) -> &mut mine_kernel::OwnerSet {
         ring.authoriser = Authoriser::Owners(mine_kernel::OwnerSet {
             owners: vec![mine_kernel::Owner::Key([1; 32])],
             pending: None,
-            spare_epoch: 0,
-            spare: 0,
         });
     }
     match &mut ring.authoriser {
@@ -133,6 +131,8 @@ fn populated() -> Chain {
                 prompted: false,
             }],
             prompted: mine_kernel::Prompted::default(),
+            spare_epoch: 0,
+            spare: 0,
         },
     );
     s.stakes.insert(a(3), Stake::default());
@@ -346,6 +346,8 @@ fn mutations() -> Vec<Mutation> {
             ring(s).keys.pop();
         },
         prompted => |s| ring(s).prompted.day += 1,
+        spare_epoch => |s| ring(s).spare_epoch += 1,
+        spare => |s| ring(s).spare += 1,
     }));
     {
         use mine_kernel::Prompted;
@@ -363,8 +365,6 @@ fn mutations() -> Vec<Mutation> {
             lands: 77,
             by: mine_kernel::Owner::Key([1; 32]),
         }),
-        spare_epoch => |s| written(s).spare_epoch += 1,
-        spare => |s| written(s).spare += 1,
     }));
     all.extend(fields!(SessionKey {
         key => |s| ring(s).keys[0].key = a(41),
@@ -399,6 +399,8 @@ fn mutations() -> Vec<Mutation> {
         enters => |s| account(s).lane.enters += 1,
         leave_window => |s| account(s).lane.leave_window += 1,
         leaves => |s| account(s).lane.leaves += 1,
+        received_epoch => |s| account(s).lane.received_epoch += 1,
+        received => |s| account(s).lane.received += 1,
     }));
     all.extend(fields!(Stake {
         staked => |s| stake(s).staked += 1,

@@ -96,8 +96,6 @@ fn owner_set(w: &mut Writer, set: &OwnerSet) {
             owner(w, by);
         }
     }
-    w.u64(set.spare_epoch);
-    w.u32(set.spare);
 }
 
 fn read_owner_set(r: &mut Reader<'_>) -> Option<OwnerSet> {
@@ -120,12 +118,7 @@ fn read_owner_set(r: &mut Reader<'_>) -> Option<OwnerSet> {
             by: read_owner(r)?,
         }),
     };
-    Some(OwnerSet {
-        owners,
-        pending,
-        spare_epoch: r.u64()?,
-        spare: r.u32()?,
-    })
+    Some(OwnerSet { owners, pending })
 }
 
 fn authority(w: &mut Writer, by: &Authority) {
@@ -157,6 +150,8 @@ pub fn keys(ring: &KeyRing) -> Vec<u8> {
     w.u64(ring.prompted.day);
     w.u128(ring.prompted.spent);
     w.u128(ring.prompted.tipped);
+    w.u64(ring.spare_epoch);
+    w.u32(ring.spare);
     w.count(ring.keys.len());
     for k in &ring.keys {
         w.fixed(&k.key.0);
@@ -195,6 +190,7 @@ pub fn read_keys(leaf: &[u8]) -> Option<KeyRing> {
         spent: r.u128()?,
         tipped: r.u128()?,
     };
+    let (spare_epoch, spare) = (r.u64()?, r.u32()?);
     let mut keys = Vec::new();
     for _ in 0..r.count_of(SESSION_KEY_BYTES)? {
         keys.push(SessionKey {
@@ -217,6 +213,8 @@ pub fn read_keys(leaf: &[u8]) -> Option<KeyRing> {
         floor,
         keys,
         prompted,
+        spare_epoch,
+        spare,
     })
 }
 

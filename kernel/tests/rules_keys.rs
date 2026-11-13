@@ -123,6 +123,19 @@ impl Keys for Chain {
         let mut expected = before;
         expected.height += 1;
         let (epoch, day) = (expected.epoch, expected.key_day());
+        if !play {
+            // The allowance is the account's: one count for its owners and its keys together.
+            let lane = &mut expected
+                .accounts
+                .get_mut(&account)
+                .expect("an account")
+                .lane;
+            if lane.general_epoch != epoch {
+                lane.general_epoch = epoch;
+                lane.general = 0;
+            }
+            lane.general += 1;
+        }
         let ring = expected.keys.get_mut(&account).expect("a ring");
         let live = ring
             .keys
@@ -144,7 +157,7 @@ impl Keys for Chain {
         }
         assert_eq!(
             self.s, expected,
-            "a refused session transaction changed more than the key's own record"
+            "a refused session transaction changed more than the key's own record and the account's count"
         );
     }
 
@@ -330,27 +343,65 @@ fn a_session_key_cannot_use_up_the_accounts_allowance_or_delay_a_revocation() {
     let mut c = chain();
     let body = full(&c, k(1));
     c.run(u(1), body);
-    // A session key may send as many as its account may: the account's allowance, counted
-    // for the key by itself.
-    let allowance = c.s.allowance_of(&u(1));
-    let used = c.s.accounts[&u(1)].lane.general;
     let nonce = c.nonce_of(u(1));
-    // The key sends refused transactions until its own allowance for the epoch is gone.
-    for _ in 0..allowance {
+    // The allowance is the account's, one count for its own key and its session keys together.
+    // The key sends refused transactions until the account's allowance for the epoch is gone.
+    let mut sent = 0;
+    while c.s.accounts[&u(1)].lane.general < c.s.allowance_of(&u(1)) {
         c.refuse_by(u(1), k(1), tip(u(2), 6 * MINE), Refusal::OverTips);
+        sent += 1;
     }
+    assert!(sent > 50);
     let spent = c.by(u(1), k(1), tip(u(2), MINE));
     c.refuse_item(spent, Refusal::AllowanceSpent);
-    // None of it was the account's: its nonce and its allowance are where they were, and its
-    // revocation lands in the same epoch at the nonce it would have had.
+    // The account's own key is refused the same for anything else: the count is one.
+    let own = c.tx(u(1), tip(u(2), MINE));
+    c.refuse_item(own, Refusal::AllowanceSpent);
+    // But the key's nonce is its own, so the account's is where it was, and the account's
+    // revocation of the key is paid for from its spare allowance: it lands in the same epoch.
     assert_eq!(c.nonce_of(u(1)), nonce);
-    assert_eq!(c.s.accounts[&u(1)].lane.general, used);
     c.run(u(1), revoke(k(1)));
     assert!(c.s.keys[&u(1)].keys.is_empty());
-    // A second key's allowance is its own too.
-    let body = full(&c, k(2));
-    c.run(u(1), body);
-    c.run_by(u(1), k(2), tip(u(2), MINE));
+    assert_eq!(c.s.keys[&u(1)].spare, 1);
+}
+
+#[test]
+fn an_accounts_session_keys_together_send_no_more_than_the_accounts_allowance() {
+    let mut c = chain();
+    for n in 1..=4 {
+        let body = full(&c, k(n));
+        c.run(u(1), body);
+    }
+    // A new hour, so that the four authorisations are not in the count.
+    c.after(HOUR, vec![]);
+    let allowance = c.s.allowance_of(&u(1));
+    // The four keys take turns, each sending what is refused by its own rule, until none may.
+    let mut sent = [0u32; 4];
+    let mut turn = 0;
+    loop {
+        let key = k(turn as u8 % 4 + 1);
+        let item = c.by(u(1), key, tip(u(2), 6 * MINE));
+        let effects = c.block(vec![item]);
+        match effects.as_slice() {
+            [Effect::Refused {
+                why: Refusal::OverTips,
+                ..
+            }] => sent[turn % 4] += 1,
+            [Effect::Refused {
+                why: Refusal::AllowanceSpent,
+                ..
+            }] => break,
+            other => panic!("{other:?}"),
+        }
+        turn += 1;
+    }
+    // Together they sent exactly the account's allowance: not four of them.
+    assert_eq!(sent.iter().sum::<u32>(), allowance);
+    assert!(sent.iter().all(|n| *n >= allowance / 4));
+    for n in 1..=4 {
+        let item = c.by(u(1), k(n), tip(u(2), MINE));
+        c.refuse_item(item, Refusal::AllowanceSpent);
+    }
 }
 
 #[test]

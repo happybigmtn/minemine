@@ -619,8 +619,8 @@ impl State {
     /// the same extra in all as it gives one account, and N bases: what a farm of accounts
     /// gains is the base, which is small.
     ///
-    /// **What counts:** ordinary MINE and staked MINE, both of which the account loses if it
-    /// is lost. Not a grant's play-only MINE, which the faucet gives every new account, and
+    /// **What counts:** ordinary MINE, and staked MINE that was ordinary, both of which the
+    /// account loses if it is lost. Not a grant's play-only MINE, which the faucet gives every new account, and
     /// not mined MINE that has not been through a table, checked or not: they are what a farm
     /// of fresh accounts holds, and the unchecked part can still be voided.
     ///
@@ -638,7 +638,15 @@ impl State {
         } else {
             0
         };
-        let staked = self.stakes.get(id).map_or(0, |stake| stake.staked);
+        // A stake may hold mined MINE that has not been through a table (`Stake::bound`): that
+        // part is no more at stake than it was before it was staked, and is left out, or a farm
+        // of fresh accounts would raise its allowance by staking exactly what does not count.
+        // A grant's MINE cannot be staked at all. MINE held as a buy-in or in a waiting swap
+        // has left the account and is not counted either.
+        let staked = self
+            .stakes
+            .get(id)
+            .map_or(0, |stake| stake.staked - stake.bound.min(stake.staked));
         let weight = account.mine.saturating_add(staked).saturating_sub(received);
         let extra = (weight / p.allowance_step.max(1)).min(Amount::from(p.allowance_extra_most));
         p.general_allowance.saturating_add(extra as u32)

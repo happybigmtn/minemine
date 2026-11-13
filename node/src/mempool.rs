@@ -27,6 +27,10 @@ pub const MAX_MEMPOOL_PER_SIGNER: usize = 64;
 /// Uncounted transactions of one signer the mempool holds at a time. They carry no nonce to
 /// order or bound them, so this is their bound: a seat sends at most sixteen play calls a block.
 pub const MAX_UNCOUNTED_PER_SIGNER: usize = 64;
+/// Counted transactions of one account a proposer puts in one block: a turn's length **[H]**. It
+/// is a proposer's own rule and not the chain's: a block with more is valid. With 2,000 places
+/// in the general lane, 125 accounts can each have their sixteen in one block.
+pub const PER_ACCOUNT_PER_BLOCK: usize = 16;
 /// Blocks an uncounted transaction stays in the mempool before it is dropped.
 pub const UNCOUNTED_LIFE: u64 = 100;
 
@@ -129,9 +133,21 @@ impl Mempool {
         true
     }
 
-    /// The transactions a block on `parent` would carry: each signer's counted ones in order from
-    /// its next nonce, then the uncounted, each lane up to its space, and no more passkeys'
-    /// signatures than a block may carry.
+    /// The transactions a block on `parent` would carry.
+    ///
+    /// **Counted transactions take turns.** Each account's are lined up in the order the
+    /// kernel will take them (its strongest owner's queue first and the next owner's going on
+    /// from where that stopped, since they count on one nonce; then each session key's, on
+    /// its own), as far as the account's allowance for the hour goes and no further than
+    /// [`PER_ACCOUNT_PER_BLOCK`]. Then one is taken from each account in turn, round after
+    /// round, until a lane is full. The turn begins at an account drawn from the newest seed
+    /// the state holds, which nobody chose, so no key is first by its bytes. An account's place
+    /// in a block is therefore what any other's is, however many transactions it has waiting,
+    /// and what it can have carried in an hour is its allowance, which it pays for in MINE at
+    /// stake (`State::allowance_of`).
+    ///
+    /// Then the uncounted, each lane up to its space, and no more passkeys' signatures than a
+    /// block may carry.
     pub fn pick(&self, parent: &Chain) -> Vec<Tx> {
         let params = parent.params();
         let (mut general, mut play, mut chain, mut mining, mut answers, mut passkeys) = (
@@ -158,10 +174,7 @@ impl Mempool {
             passkeys -= checks;
             true
         };
-        let mut txs = Vec::new();
-        // The owners of one account count on one nonce, each from a queue of its own. The
-        // strongest owner's queue is taken first and the next goes on from where it stopped, so
-        // that no owner's transactions can keep a stronger owner's out of a block.
+        // Each account's queues, its owners' strongest first and then its session keys'.
         let mut queues: Vec<Ranked<'_>> = self
             .counted
             .iter()
@@ -171,28 +184,72 @@ impl Mempool {
             })
             .collect();
         queues.sort_by_key(|((signer, session, _, account), _, rank)| {
-            (*signer, *session, *account, *rank)
+            (*signer, *account, *session, *rank)
         });
-        let mut reached: BTreeMap<Key, u64> = BTreeMap::new();
+        // Each account's line for this block.
+        let mut lines: Vec<Vec<&Tx>> = Vec::new();
+        let mut at: Option<(Key, bool)> = None;
+        let mut reached = 0u64;
+        let mut left = 0usize;
         for ((signer, session, _, account), queue, _) in queues {
             let Some(first) = queue.values().next() else {
                 continue;
             };
+            if at != Some((*signer, *account)) {
+                at = Some((*signer, *account));
+                reached = 0;
+                // What is left of the account's allowance for the hour: one count for its
+                // owners and its session keys together.
+                left = parent.general_left(first);
+                lines.push(Vec::new());
+            }
+            let line = lines.last_mut().expect("just pushed");
             let shared = session.is_none() && *account;
             let mut nonce = parent.next_nonce(signer, session.as_ref(), &first.call);
             if shared {
-                nonce = nonce.max(reached.get(signer).copied().unwrap_or(0));
+                nonce = nonce.max(reached);
             }
             while let Some(tx) = queue.get(&nonce) {
+                let general = tx.call.lane() == Lane::General;
                 // What the kernel would refuse for nothing on this state takes no place.
-                if parent.carriable(tx).is_err() || !room(tx) {
+                if line.len() >= PER_ACCOUNT_PER_BLOCK
+                    || (general && left == 0 && !parent.carriable_by_spare(tx))
+                    || parent.carriable(tx).is_err()
+                {
                     break;
                 }
-                txs.push(tx.clone());
+                left = left.saturating_sub(usize::from(general));
+                line.push(tx);
                 nonce += 1;
             }
             if shared {
-                reached.insert(*signer, nonce);
+                reached = nonce;
+            }
+        }
+        lines.retain(|line| !line.is_empty());
+        // Whose turn is first: drawn from the newest seed, which no proposer and no sender chose.
+        let start = match (parent.seeds.values().next_back(), lines.len()) {
+            (Some(seed), n) if n > 0 => {
+                let mut word = [0u8; 8];
+                word.copy_from_slice(&seed[..8]);
+                (u64::from_be_bytes(word) % n as u64) as usize
+            }
+            _ => 0,
+        };
+        lines.rotate_left(start);
+        let mut txs = Vec::new();
+        let mut stopped = vec![false; lines.len()];
+        for round in 0..PER_ACCOUNT_PER_BLOCK {
+            for (line, stopped) in lines.iter().zip(stopped.iter_mut()) {
+                let Some(tx) = line.get(round).filter(|_| !*stopped) else {
+                    continue;
+                };
+                // An account's transactions go in order: one that has no room ends its turn.
+                if room(tx) {
+                    txs.push((*tx).clone());
+                } else {
+                    *stopped = true;
+                }
             }
         }
         // A seat's actions carry a sequence number the table layer wants rising, so they go in
