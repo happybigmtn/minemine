@@ -174,11 +174,12 @@ fn a_mining_read_is_believed_only_under_a_verified_root() {
         waiting: 500,
         withheld: 0,
         held: 0,
+        first: 0,
     });
     let decoded = mine_web::session::mining::decode("share", Some(&made)).unwrap();
     assert_eq!(
         decoded.canonical(),
-        "{\"held\":\"0\",\"landed\":\"0\",\"minutes\":2,\"waiting\":\"500\",\"withheld\":\"0\"}"
+        "{\"first\":\"0\",\"held\":\"0\",\"landed\":\"0\",\"minutes\":2,\"waiting\":\"500\",\"withheld\":\"0\"}"
     );
     let lie = reply(&world, &share, Some(hex(&made)));
     assert_eq!(status(&page.read_mining("share", 0, &lie)), "bad");
