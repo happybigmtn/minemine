@@ -16,12 +16,15 @@ const TIMING: Timing = Timing {
 /// Every game's split by seat count, as the TypeScript wrote it: the five older games and the
 /// three skill tables.
 fn vectors() -> Json {
-    let (Json::Obj(mut all), Json::Obj(skill)) =
-        (read_json("paid.json"), read_json("skill-paid.json"))
-    else {
+    let (Json::Obj(mut all), Json::Obj(skill), Json::Obj(sprint)) = (
+        read_json("paid.json"),
+        read_json("skill-paid.json"),
+        read_json("sprint-paid.json"),
+    ) else {
         panic!("the paid vectors are not objects")
     };
     all.extend(skill);
+    all.extend(sprint);
     Json::Obj(all)
 }
 
@@ -118,6 +121,11 @@ fn blackjack_pays_two_from_four_seats_at_the_six_the_chain_seats() {
         assert_eq!((game.payout)(seats).expect("a split"), want, "{seats} seats");
         assert_eq!(paid_places(&want), if seats >= 4 { 2 } else { 1 });
     }
+}
+
+#[test]
+fn sprint_pays_two_at_every_seat_count() {
+    assert_eq!(check("skill-sprint"), [2; 5]);
 }
 
 #[test]

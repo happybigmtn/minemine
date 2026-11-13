@@ -18,7 +18,7 @@ use mine_kernel::GameId;
 use mine_roulette::Roulette;
 use mine_skill::{
     Blackjack as SkillBlackjack, Craps as SkillCraps, DragonTiger as SkillDragonTiger,
-    Roulette as SkillRoulette,
+    Roulette as SkillRoulette, Sprint as SkillSprint,
 };
 
 /// A running heat, as the table layer may touch it.
@@ -305,6 +305,28 @@ impl Port for SkillBlackjack {
     fn mark_sealed(table: &mut Json, sealed: &[Seat]) {
         mark(table, "sealed", sealed);
         mark_kit(table, sealed);
+    }
+}
+
+impl Port for SkillSprint {
+    fn state_from_json(j: &Json) -> Option<Self::State> {
+        mine_skill::sprint::state_from_json(j)
+    }
+
+    fn house(s: &Self::State, seat: Seat, _: i64, rng: &mut Rng) -> Vec<Action> {
+        mine_skill::sprint::house(s, seat, rng)
+    }
+
+    fn withheld(s: &Self::State, seat: Seat, _: &mut Rng) -> Vec<Action> {
+        mine_skill::sprint::withheld(s, seat)
+    }
+
+    fn sealed_list(s: &Self::State, seat: Seat, actions: &[Action]) -> Result<Vec<Action>, String> {
+        mine_skill::sprint::sealed_list(s, seat, actions)
+    }
+
+    fn mark_sealed(table: &mut Json, sealed: &[Seat]) {
+        mark(table, "sealed", sealed);
     }
 }
 
@@ -886,6 +908,10 @@ fn skill_craps_options(t: Timing) -> Json {
     Json::obj([("betMs", Json::Int(t.act_ms.clamp(100, 60_000)))])
 }
 
+fn skill_sprint_options(t: Timing) -> Json {
+    Json::obj([("pickMs", Json::Int(t.act_ms.clamp(100, 60_000)))])
+}
+
 fn skill_blackjack_options(t: Timing) -> Json {
     Json::obj([
         ("decideMs", Json::Int(t.act_ms.clamp(100, 120_000))),
@@ -913,6 +939,9 @@ pub const SKILL_CRAPS: GameId = GameId(8);
 
 /// Blackjack on the owner's rules, its number in the catalogue (GDD decision 135).
 pub const SKILL_BLACKJACK: GameId = GameId(9);
+/// Sprint's number in the catalogue (docs/games/next/sprint.md; table 5 of the ten).
+pub const SKILL_SPRINT: GameId = GameId(10);
+const SKILL_SPRINT_RULES: &str = "Sprint. Six seats at most, eight rounds in three parts, 3, 3 and 2. Every seat holds the same eight cards, 1 to 8, in the open, and plays each once. Each round has a floor from 5 to 11, drawn when the round before it settles (the first when the table opens) and shown before anyone chooses. Each round every seat puts 100 points in the pot, 200 in the last two rounds, and seals one card. After the seals open every card slips 0 to 4 deeper, a slip drawn for each seat; a card whose depth is past the floor is out. The three deepest left take 5, 3 and 2 parts of the pot, rounded down; seats level on a depth pool the parts of the places they span and share them. A place nobody takes, and what rounding leaves, rolls into the next round, except after the last. A seat that plays nothing plays its lowest card; a seat that seals and does not reveal has its highest card played and scores nothing that round. The best two scores share the pool; scores level for a paid place are ordered by one last draw.";
 
 const SKILL_BLACKJACK_RULES: &str = "Blackjack. Six seats, six hands in three parts, 2, 2 and 2. Each hand every seat puts 100 points in the pot, 300 in the last two hands, and is dealt two cards face up; the dealer shows one. Every card is drawn on its own, in a full deck's proportions. Then decision rounds: every seat still in seals Hit or Stand, and in a hand's first round may instead seal Back the dealer; the seals open together and each hit's card is drawn after they open. Over 21 is out; a seat on 21, a two-card 21 and a seat that has hit five times stand; a seat that seals nothing stands. When nobody is still in, the dealer draws to 17 and stands on every 17. Of the seats that stood and beat the dealer, the best hand takes the whole pot, shared equally, rounded down, by seats level on it; a two-card 21 beats any other 21. If none beats the dealer, the seats that backed it share the pot, unless a standing hand is level with the dealer: a push. A pot nobody takes, and what rounding leaves, rolls into the next hand, except after the last. A seat that seals and does not reveal stands and scores nothing that hand. Scores level for a paid place are played off in one more hand, Hit or Stand only: a hand over the dealer ranks first, then the better hand. The best two scores share the pool.";
 
@@ -1134,6 +1163,29 @@ static CATALOGUE: &[Game] = &[
         sealed_list: sealed_list::<SkillBlackjack>,
         house_move: house_move::<SkillBlackjack>,
         make: make::<SkillBlackjack>,
+    },
+    Game {
+        id: SKILL_SPRINT,
+        name: mine_skill::sprint::ID,
+        pitch: mine_skill::sprint::PITCH,
+        seats: (2, 6),
+        // Eight rounds; a level paid place is settled by a draw, not a round.
+        openings: 8,
+        round_span: 1,
+        worst_round: 0,
+        source_hash: env!("MINE_SKILL_SOURCE_HASH"),
+        rules: SKILL_SPRINT_RULES,
+        options: skill_sprint_options,
+        house_min: 3,
+        check_view: check_view::<SkillSprint>,
+        sealed_phases: true,
+        sealed_now: sealed_now::<SkillSprint>,
+        preview: preview::<SkillSprint>,
+        payout: payout::<SkillSprint>,
+        tiebreak: tiebreak::<SkillSprint>,
+        sealed_list: sealed_list::<SkillSprint>,
+        house_move: house_move::<SkillSprint>,
+        make: make::<SkillSprint>,
     },
     #[cfg(feature = "testgames")]
     Game {

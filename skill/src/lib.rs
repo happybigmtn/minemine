@@ -18,11 +18,13 @@ pub mod house;
 pub mod kit;
 pub mod read;
 pub mod roulette;
+pub mod sprint;
 
 pub use blackjack::Blackjack;
 pub use craps::Craps;
 pub use dragon_tiger::DragonTiger;
 pub use roulette::Roulette;
+pub use sprint::Sprint;
 
 use mine_core::{check_action, Action, GameModule, Seat};
 

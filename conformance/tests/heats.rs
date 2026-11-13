@@ -160,6 +160,7 @@ fn play(v: &Json) -> Result<Counts, String> {
         "skill-dragon-tiger" => play_game(v, mine_skill::DragonTiger),
         "skill-craps" => play_game(v, mine_skill::Craps),
         "skill-blackjack" => play_game(v, mine_skill::Blackjack),
+        "skill-sprint" => play_game(v, mine_skill::Sprint::default()),
         "high-card" => play_game(
             v,
             HighCard {
@@ -350,6 +351,46 @@ fn rust_heats_match_the_typescript_engine() {
 fn the_skill_tables_match_the_typescript_rules() {
     let heats = compare("skill.jsonl", "skill-counts.json");
     assert!(heats >= 200 || std::env::var("MINE_VECTORS").is_ok());
+}
+
+/// Sprint (`gen/skill.ts`, `NAME=sprint ONLY=4 HEATS=300`), held to the app's rules as they stand.
+#[test]
+fn sprint_matches_the_typescript_rules() {
+    let heats = compare("sprint.jsonl", "sprint-counts.json");
+    assert!(heats >= 300 || std::env::var("MINE_VECTORS").is_ok());
+}
+
+/// How many of Sprint's recorded heats differ when played on the rules with mutation `M`.
+fn sprint_caught<const M: u8>() -> usize {
+    read("sprint.jsonl")
+        .lines()
+        .filter(|line| {
+            let v = Json::parse(line).expect("a vector is JSON");
+            play_game(&v, mine_skill::sprint::Rules::<M>).is_err()
+        })
+        .count()
+}
+
+/// Every deliberate break of one of Sprint's rules (`mine_skill::sprint::mutant`) is caught by
+/// the recorded heats: without this, a heat that passed would say little.
+#[test]
+fn the_sprint_vectors_catch_every_mutant() {
+    use mine_skill::sprint::mutant::*;
+    let caught = [
+        (FLOOR_EDGE, sprint_caught::<FLOOR_EDGE>()),
+        (SHORT_SLIP, sprint_caught::<SHORT_SLIP>()),
+        (NO_POOL, sprint_caught::<NO_POOL>()),
+        (NO_CARRY, sprint_caught::<NO_CARRY>()),
+        (FLOOR_FIRST, sprint_caught::<FLOOR_FIRST>()),
+        (FLAT_FINISH, sprint_caught::<FLAT_FINISH>()),
+        (IDLE_HIGH, sprint_caught::<IDLE_HIGH>()),
+        (NO_TIE_DRAW, sprint_caught::<NO_TIE_DRAW>()),
+    ];
+    assert_eq!(caught.len(), ALL.len());
+    println!("mutant, heats that differ: {caught:?}");
+    for (m, n) in caught {
+        assert!(n > 0, "mutant {m} passed every recorded heat");
+    }
 }
 
 /// Play every heat of a vector file and require the counts its generator wrote. Returns the heats.
