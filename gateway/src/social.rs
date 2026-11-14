@@ -124,7 +124,14 @@ impl Ledger {
     }
 
     /// A table settled on chain day `day`: count it for every account at it.
-    pub fn settled(&mut self, table: u64, day: u64, scores: &[i64], penalties: &[i64], split: &[u128]) {
+    pub fn settled(
+        &mut self,
+        table: u64,
+        day: u64,
+        scores: &[i64],
+        penalties: &[i64],
+        split: &[u128],
+    ) {
         let Some(seating) = self.open.remove(&table) else {
             return;
         };
@@ -133,7 +140,8 @@ impl Ledger {
             return;
         }
         let key = |i: usize| {
-            let score = scores.get(i).copied().unwrap_or(0) - penalties.get(i).copied().unwrap_or(0);
+            let score =
+                scores.get(i).copied().unwrap_or(0) - penalties.get(i).copied().unwrap_or(0);
             (split[i], score)
         };
         let season = day / SEASON_DAYS;
@@ -246,7 +254,13 @@ impl Ledger {
                 let placed = row.heats >= PLACED_AFTER;
                 let strip = strips.get(&(*game, buy_in));
                 let others: Vec<i128> = strip
-                    .map(|s| s.placed.iter().filter(|(_, a)| *a != who).map(|(n, _)| *n).collect())
+                    .map(|s| {
+                        s.placed
+                            .iter()
+                            .filter(|(_, a)| *a != who)
+                            .map(|(n, _)| *n)
+                            .collect()
+                    })
                     .unwrap_or_default();
                 let ahead = (placed && !others.is_empty()).then(|| {
                     let below = others.iter().filter(|n| **n < row.net()).count();
@@ -278,11 +292,17 @@ impl Ledger {
         let line = self
             .daily
             .range((who, day.saturating_sub(LINE_DAYS))..=(who, day))
-            .map(|((_, d), (heats, net))| Json::arr([num(*d), num(*heats), Json::from(net.to_string())]));
+            .map(|((_, d), (heats, net))| {
+                Json::arr([num(*d), num(*heats), Json::from(net.to_string())])
+            });
         // Days in a row with a heat, up to today, or up to yesterday while today is still open.
         let played = |d: u64| self.daily.contains_key(&(who, d));
         let mut streak = 0u64;
-        let mut d = if played(day) { day } else { day.wrapping_sub(1) };
+        let mut d = if played(day) {
+            day
+        } else {
+            day.wrapping_sub(1)
+        };
         while d != u64::MAX && played(d) {
             streak += 1;
             d = d.wrapping_sub(1);
@@ -290,11 +310,19 @@ impl Ledger {
         let mut rivals: Vec<(u32, AccountId)> = self
             .met
             .get(&(who, season))
-            .map(|m| m.iter().filter(|(_, n)| **n >= RIVAL_HEATS).map(|(a, n)| (*n, *a)).collect())
+            .map(|m| {
+                m.iter()
+                    .filter(|(_, n)| **n >= RIVAL_HEATS)
+                    .map(|(a, n)| (*n, *a))
+                    .collect()
+            })
             .unwrap_or_default();
         rivals.sort_by(|a, b| b.cmp(a));
         let rivals = rivals.iter().take(5).map(|(n, a)| {
-            Json::obj([("who", Json::from(mine_core::hex(&a.0))), ("heats", num(*n))])
+            Json::obj([
+                ("who", Json::from(mine_core::hex(&a.0))),
+                ("heats", num(*n)),
+            ])
         });
         Json::obj([
             ("games", Json::Arr(games.collect())),
@@ -321,14 +349,21 @@ impl Ledger {
         }
         all.sort_by(|a, b| b.cmp(a));
         let at = all.iter().position(|(_, a)| *a == who).unwrap_or(0);
-        let from = at.saturating_sub(CIRCLE / 2).min(all.len().saturating_sub(CIRCLE));
-        let rows = all.iter().enumerate().skip(from).take(CIRCLE).map(|(i, (p, a))| {
-            Json::obj([
-                ("rank", num(i + 1)),
-                ("who", Json::from(mine_core::hex(&a.0))),
-                ("points", num(*p)),
-            ])
-        });
+        let from = at
+            .saturating_sub(CIRCLE / 2)
+            .min(all.len().saturating_sub(CIRCLE));
+        let rows = all
+            .iter()
+            .enumerate()
+            .skip(from)
+            .take(CIRCLE)
+            .map(|(i, (p, a))| {
+                Json::obj([
+                    ("rank", num(i + 1)),
+                    ("who", Json::from(mine_core::hex(&a.0))),
+                    ("points", num(*p)),
+                ])
+            });
         Json::Arr(rows.collect())
     }
 }
@@ -381,7 +416,9 @@ impl Social {
         let across = {
             let mut cached = self.cached.lock().unwrap();
             match cached.as_ref() {
-                Some((at, was, a)) if *was == season && now.duration_since(*at) < SOCIAL_EVERY => a.clone(),
+                Some((at, was, a)) if *was == season && now.duration_since(*at) < SOCIAL_EVERY => {
+                    a.clone()
+                }
                 _ => {
                     let ledger = self.ledger.lock().unwrap();
                     let a = Arc::new((ledger.across(season), ledger.strips(season)));
@@ -474,7 +511,12 @@ mod tests {
         assert_eq!(game.get("ahead").unwrap().as_int(), Some(100));
         // Two placed: each its own bar.
         let across = l.across(0);
-        let tenths = across.as_arr().unwrap()[0].get("tenths").unwrap().as_arr().unwrap().to_vec();
+        let tenths = across.as_arr().unwrap()[0]
+            .get("tenths")
+            .unwrap()
+            .as_arr()
+            .unwrap()
+            .to_vec();
         assert_eq!(tenths, vec![Json::from("200"), Json::from("-60")]);
         // Twenty heats together: rivals.
         let rivals = you.get("rivals").unwrap().as_arr().unwrap();
@@ -485,7 +527,14 @@ mod tests {
     fn an_unplaced_account_has_no_percentile_and_a_fault_is_not_counted() {
         let mut l = Ledger::default();
         heat(&mut l, 1, 0, &[20, 7, 2]);
-        l.seated(2, Seating { game: G, buy_in: 10, who: vec![Some(A)] });
+        l.seated(
+            2,
+            Seating {
+                game: G,
+                buy_in: 10,
+                who: vec![Some(A)],
+            },
+        );
         l.dropped(2);
         l.settled(2, 0, &[1], &[0], &[10]);
         let you = l.you(A, 0, &l.strips(0));

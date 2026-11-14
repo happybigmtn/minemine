@@ -835,15 +835,42 @@ fn a_heat_of(game: mine_kernel::GameId) -> Vec<mine_gateway::agent::HeatReport> 
                 Instant::now(),
             )
             .unwrap();
-        let rows = reply.get("you").unwrap().get("games").unwrap().as_arr().unwrap();
+        let rows = reply
+            .get("you")
+            .unwrap()
+            .get("games")
+            .unwrap()
+            .as_arr()
+            .unwrap();
         assert_eq!(rows.len(), 1, "{reply:?}");
-        assert_eq!(rows[0].get("game").unwrap().as_str(), Some(mine_table::games::game(game).unwrap().name));
+        assert_eq!(
+            rows[0].get("game").unwrap().as_str(),
+            Some(mine_table::games::game(game).unwrap().name)
+        );
         assert_eq!(rows[0].get("heats").unwrap().as_int(), Some(1));
-        let paid_in: u128 = rows[0].get("paidIn").unwrap().as_str().unwrap().parse().unwrap();
+        let paid_in: u128 = rows[0]
+            .get("paidIn")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
         assert!(paid_in > 0, "{reply:?}");
         paid_in_all += paid_in;
-        paid_out += rows[0].get("paidOut").unwrap().as_str().unwrap().parse::<u128>().unwrap();
-        let points = reply.get("you").unwrap().get("seasons").unwrap().as_arr().unwrap();
+        paid_out += rows[0]
+            .get("paidOut")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .parse::<u128>()
+            .unwrap();
+        let points = reply
+            .get("you")
+            .unwrap()
+            .get("seasons")
+            .unwrap()
+            .as_arr()
+            .unwrap();
         assert!(points[0].as_arr().unwrap()[1].as_int().unwrap() >= 4);
     }
     assert!(
