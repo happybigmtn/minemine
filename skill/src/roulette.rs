@@ -141,9 +141,9 @@ pub fn configure(o: &Json) -> Result<Options, String> {
         finish: read::option(o, "finish", 1, 5, 3)?,
         add: read::option(o, "add", 0, 1, 0)?,
         bet_ms: read::option(o, "betMs", 100, 120_000, 15_000)?,
-        spin_ms: read::option(o, "spinMs", 0, 60_000, 3600)?,
-        reveal_ms: read::option(o, "revealMs", 0, 5_000, 380)?,
-        pay_ms: read::option(o, "payMs", 0, 60_000, 4800)?,
+        spin_ms: read::option(o, "spinMs", 0, 60_000, 6000)?,
+        reveal_ms: read::option(o, "revealMs", 0, 5_000, 150)?,
+        pay_ms: read::option(o, "payMs", 0, 60_000, 4200)?,
     })
 }
 
@@ -626,7 +626,7 @@ impl GameModule for Roulette {
                 if tie {
                     "TIED: ONE MORE SPIN".to_string()
                 } else {
-                    "PLACE A LANTERN".to_string()
+                    "CHOOSE".to_string()
                 },
                 s.o.bet_ms,
             ),
@@ -638,7 +638,7 @@ impl GameModule for Roulette {
                 (
                     "spin",
                     PhaseKind::Show,
-                    "NO MORE BETS".to_string(),
+                    "SEALED".to_string(),
                     400 + landing_ms(&s.o, placed as i64) + s.o.spin_ms,
                 )
             }

@@ -525,7 +525,7 @@ pub fn configure(o: &Json) -> Result<Options, String> {
         bet_ms: read::option(o, "betMs", 100, 60_000, 12_000)?,
         open_ms: read::option(o, "openMs", 0, 60_000, 1500)?,
         roll_ms: read::option(o, "rollMs", 0, 60_000, 420)?,
-        pay_ms: read::option(o, "payMs", 0, 60_000, 4000)?,
+        pay_ms: read::option(o, "payMs", 0, 60_000, 4200)?,
     })
 }
 
@@ -653,7 +653,7 @@ fn open_cues(picks: &[Option<String>], phase_ms: i64, sparks: &[i64]) -> Vec<Cue
     let mut cues: Vec<Cue> = Vec::new();
     for (seat, p) in picks.iter().enumerate() {
         if let Some(p) = p {
-            let mut cue = Cue::new("reach", cues.len() as i64 * 40, 360)
+            let mut cue = Cue::new("reach", 100 + cues.len() as i64 * 150, 300)
                 .seat(seat)
                 .target(p.clone());
             if sparks[seat] > 0 {
@@ -679,29 +679,39 @@ fn roll_cues(d: [i64; 2], phase_ms: i64, roll_ms: i64) -> Vec<Cue> {
     )
 }
 
+/// `Math.round` for the non-negative times here: a half rounds up.
+fn js_round(x: f64) -> i64 {
+    (x + 0.5).floor() as i64
+}
+
+/// The pay on the pour's timeline: the verdict for the first second; the seats that stood off get
+/// their light back first; each winner's light lands on the gauge. The times are for a 4.2 s pay
+/// and shrink with a shorter one.
 fn pay_cues(out: &Outcome, phase_ms: i64) -> Vec<Cue> {
+    let k = (phase_ms as f64 / 4200.0).min(1.0);
+    let at = |ms: f64| js_round(ms * k);
     let mut cues = vec![Cue::new("callout", 0, 900).text(out.end.words())];
     if !out.results.contains(&Some(Outcome3::Win)) {
         cues.push(
-            Cue::new("carry", 200, 700)
+            Cue::new("carry", at(1000.0), 700)
                 .target("pot")
                 .amount(out.carried + out.lost),
         );
     }
     for (seat, r) in out.results.iter().enumerate() {
         let gain = out.gains[seat];
-        match (r, &out.picks[seat]) {
-            (Some(Outcome3::Win), Some(pick)) if gain > 0 => {
+        match r {
+            Some(Outcome3::Win) if gain > 0 => {
                 cues.push(
-                    Cue::new("win", 260, 700)
+                    Cue::new("win", at(2400.0), 700)
                         .seat(seat)
-                        .target(pick.clone())
+                        .target("trough")
                         .amount(gain),
                 );
-                cues.push(Cue::new("score", 700, 500).seat(seat).amount(gain));
+                cues.push(Cue::new("score", at(2400.0), 900).seat(seat).amount(gain));
             }
-            (Some(Outcome3::Off), _) if gain > 0 => cues.push(
-                Cue::new("score", 700, 500)
+            Some(Outcome3::Off) if gain > 0 => cues.push(
+                Cue::new("score", at(300.0), 500)
                     .seat(seat)
                     .amount(gain)
                     .data(Json::obj([("tone", Json::from("plain"))])),
@@ -709,7 +719,7 @@ fn pay_cues(out: &Outcome, phase_ms: i64) -> Vec<Cue> {
             _ => {}
         }
     }
-    cues.push(Cue::new("rank", 1200, 400));
+    cues.push(Cue::new("rank", at(3500.0), 400));
     fit(cues, phase_ms)
 }
 
@@ -814,7 +824,7 @@ impl GameModule for Craps {
                 if tie {
                     "TIED: ONE MORE SHOOTER"
                 } else {
-                    "TAP ONE BET"
+                    "CHOOSE"
                 }
                 .to_string(),
                 s.o.bet_ms,
@@ -823,7 +833,7 @@ impl GameModule for Craps {
             Stage::Open => (
                 "open".to_string(),
                 PhaseKind::Show,
-                if tie { "CHOICES OPEN" } else { "BETS OPEN" }.to_string(),
+                "SEALED".to_string(),
                 s.o.open_ms,
                 false,
             ),

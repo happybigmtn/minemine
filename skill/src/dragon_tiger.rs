@@ -121,9 +121,9 @@ pub fn configure(o: &Json) -> Result<Options, String> {
         sparks: read::option(o, "sparks", 1, 5, 3)?,
         spark_card: read::option(o, "sparkCard", 0, 1, 1)?,
         pick_ms: read::option(o, "pickMs", 100, 60_000, 13_000)?,
-        open_ms: read::option(o, "openMs", 0, 60_000, 2500)?,
-        turn_ms: read::option(o, "turnMs", 0, 60_000, 3500)?,
-        pay_ms: read::option(o, "payMs", 0, 60_000, 5000)?,
+        open_ms: read::option(o, "openMs", 0, 60_000, 1200)?,
+        turn_ms: read::option(o, "turnMs", 0, 60_000, 4000)?,
+        pay_ms: read::option(o, "payMs", 0, 60_000, 3800)?,
     })
 }
 
@@ -365,7 +365,9 @@ fn fit(cues: Vec<Cue>, ms: i64) -> Vec<Cue> {
 }
 
 fn open_cues(opened: &[Option<Play>], phase_ms: i64) -> Vec<Cue> {
-    let step = phase_ms / (2 * (opened.len() as i64).max(1));
+    // `Math.min(130, Math.floor(phaseMs * 0.8 / n))` in the TypeScript.
+    let n = (opened.len() as f64).max(1.0);
+    let step = ((phase_ms as f64 * 0.8) / n).floor().min(130.0) as i64;
     opened
         .iter()
         .enumerate()
@@ -382,22 +384,95 @@ fn open_cues(opened: &[Option<Play>], phase_ms: i64) -> Vec<Cue> {
         .collect()
 }
 
+/// Levels in a shaft of the reveal's picture: ace at the top, king at the bottom.
+const LEVELS: f64 = 13.0;
+/// A step's drop in the reveal's picture.
+const DROP_MS: f64 = 90.0;
+
+/// `Math.round` for the non-negative times here: a half rounds up.
+fn js_round(x: f64) -> i64 {
+    (x + 0.5).floor() as i64
+}
+
+/// The reveal's schedule (`app/games/dragon-tiger/src/reveal.ts`, `plan`), in the TypeScript's
+/// floating-point steps: when the lamps are let down, when the lower card's lamp stops, and the
+/// strike. Display only: the cards were turned when the turn phase began.
+struct TurnPlan {
+    hold: f64,
+    low: i64,
+    loser: Side,
+    winner: Side,
+    stop: f64,
+    strike: f64,
+}
+
+fn plan(dragon: i64, tiger: i64, turn_ms: i64) -> TurnPlan {
+    let winner = if dragon > tiger {
+        Side::Dragon
+    } else {
+        Side::Tiger
+    };
+    let loser = if winner == Side::Dragon {
+        Side::Tiger
+    } else {
+        Side::Dragon
+    };
+    let low = dragon.min(tiger).min(LEVELS as i64 - 1).max(1);
+    let t = turn_ms as f64;
+    let full = turn_ms >= 3900;
+    let hold = if full { 400.0 } else { (t * 0.09).min(250.0) };
+    let fall_ms = if full { 400.0 } else { (t * 0.11).min(300.0) };
+    let even = ((t - 300.0 - hold - fall_ms) / LEVELS).min(150.0).max(0.0);
+    let step_of = |i: i64| {
+        if full {
+            240.0 - 7.0 * (i - 1) as f64
+        } else {
+            even
+        }
+    };
+    let mut at = hold;
+    for i in 1..=low + 1 {
+        at += step_of(i);
+    }
+    let drop = DROP_MS.min(step_of(low + 1));
+    TurnPlan {
+        hold,
+        low,
+        loser,
+        winner,
+        stop: at - drop,
+        strike: at + fall_ms,
+    }
+}
+
 fn turn_cues(out: &Outcome, phase_ms: i64) -> Vec<Cue> {
-    let gap = (phase_ms / 4).min(700);
+    let p = plan(out.dragon, out.tiger, phase_ms);
+    let turned = |side: Side| {
+        if side == Side::Dragon {
+            out.dragon
+        } else {
+            out.tiger
+        }
+    };
     vec![
-        Cue::new("turn", 0, 420)
-            .target(Side::Dragon.target())
-            .amount(out.dragon),
-        Cue::new("turn", gap, 420)
-            .target(Side::Tiger.target())
-            .amount(out.tiger),
-        Cue::new("result", (phase_ms - 1).min(2 * gap + 200), 400)
+        Cue::new("lower", js_round(p.hold), js_round(p.strike - p.hold)).amount(p.low),
+        Cue::new("turn", js_round(p.stop), 420)
+            .target(p.loser.target())
+            .amount(turned(p.loser)),
+        Cue::new("turn", js_round(p.strike), 420)
+            .target(p.winner.target())
+            .amount(turned(p.winner)),
+        Cue::new("result", js_round(p.strike), 400)
             .target(out.winner.target())
             .text(format!("{} wins", out.winner.name())),
     ]
 }
 
-fn pay_cues(out: &Outcome) -> Vec<Cue> {
+/// The pay beat follows the pour: the first 1.8 s (at the default 3.8 s pay), then each winner's
+/// light rises on the gauge. At a shorter pay it is shorter.
+fn pay_cues(out: &Outcome, phase_ms: i64) -> Vec<Cue> {
+    let k = (phase_ms as f64 / 3800.0).min(1.0);
+    let land = js_round(1800.0 * k);
     let mut cues = Vec::new();
     if out.parts == 0 {
         cues.push(
@@ -409,7 +484,7 @@ fn pay_cues(out: &Outcome) -> Vec<Cue> {
     for (seat, &g) in out.gains.iter().enumerate() {
         if let (true, Some(p)) = (g > 0, out.plays[seat]) {
             cues.push(
-                Cue::new("win", 60 + seat as i64 * 30, 600)
+                Cue::new("win", land + seat as i64 * 30, 600)
                     .seat(seat)
                     .amount(g)
                     .target(out.winner.target())
@@ -419,10 +494,14 @@ fn pay_cues(out: &Outcome) -> Vec<Cue> {
     }
     for (seat, &g) in out.gains.iter().enumerate() {
         if g > 0 {
-            cues.push(Cue::new("score", 700, 500).seat(seat).amount(g));
+            cues.push(
+                Cue::new("score", land + 50, js_round(900.0 * k))
+                    .seat(seat)
+                    .amount(g),
+            );
         }
     }
-    cues.push(Cue::new("rank", 1200, 400));
+    cues.push(Cue::new("rank", js_round(2700.0 * k), 400));
     cues
 }
 
@@ -522,20 +601,11 @@ impl GameModule for DragonTiger {
         };
         let line = match s.stage {
             Stage::Pay | Stage::Done => s.out.as_ref().map_or_else(String::new, |r| {
-                format!(
-                    "{} {}",
-                    r.winner.name().to_uppercase(),
-                    if r.parts > 0 {
-                        "WINS"
-                    } else {
-                        "WINS: NOBODY ON IT"
-                    }
-                )
+                format!("{} WINS", r.winner.name().to_uppercase())
             }),
             Stage::Pick if tie_round(s) => TIE_LINE.to_string(),
-            Stage::Pick => "PLAY A CARD ON A SIDE".to_string(),
-            Stage::Open => "CARDS DOWN".to_string(),
-            Stage::Turn => "CARDS TURN".to_string(),
+            Stage::Pick => "CHOOSE".to_string(),
+            Stage::Open | Stage::Turn => "SEALED".to_string(),
         };
         kit_phase(
             &s.kit,
@@ -698,7 +768,7 @@ impl GameModule for DragonTiger {
                         .collect(),
                     ..s.clone()
                 };
-                (next, fit(pay_cues(out), s.o.pay_ms))
+                (next, fit(pay_cues(out, s.o.pay_ms), s.o.pay_ms))
             }
             Stage::Pay => {
                 let done = |played: Vec<Vec<i64>>| State {
