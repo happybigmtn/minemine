@@ -442,6 +442,59 @@ impl Port for SkillWell {
     }
 }
 
+/// Hold the Line's cues against the ride the state played. A ride's phase (`show`) must carry the
+/// one `result` the state drew (the level the lamp went out at, or the bottom); every `draw` is a
+/// lit level above it and names that level's split; every `score` is a seat's gain from the ride.
+/// The only other cues are the place board's `rank` there and the tie ride's `callout` as a ride
+/// is chosen. Anything else names luck the table does not hold.
+fn hold_the_line_cues_hold(
+    s: &mine_skill::hold_the_line::State,
+    phase: &str,
+    cues: &[Json],
+) -> bool {
+    let kind = |c: &Json| c.get("kind").and_then(Json::as_str).map(str::to_string);
+    let target = |c: &Json| c.get("target").and_then(Json::as_str).map(str::to_string);
+    if phase != "show" {
+        return cues.iter().all(|c| kind(c).as_deref() == Some("callout"));
+    }
+    let Some(r) = s.result.as_ref() else {
+        return false;
+    };
+    let levels = s.o.levels;
+    let bottom = r.out > levels;
+    let landed = if bottom {
+        "bottom".to_string()
+    } else {
+        format!("level:{}", r.out)
+    };
+    let mut results = 0;
+    let fair = cues.iter().all(|c| match kind(c).as_deref() {
+        Some("result") => {
+            results += 1;
+            target(c).as_deref() == Some(landed.as_str())
+        }
+        Some("draw") => {
+            let level = target(c)
+                .and_then(|t| t.strip_prefix("level:").and_then(|n| n.parse::<i64>().ok()));
+            level.is_some_and(|k| {
+                k >= 1
+                    && k < r.out
+                    && k <= levels
+                    && cue_amount(c) == r.each.get((k - 1) as usize).copied()
+            })
+        }
+        Some("score") => {
+            let seat = c.get("seat").and_then(Json::as_int);
+            seat.and_then(|i| usize::try_from(i).ok())
+                .and_then(|i| r.gains.get(i).copied())
+                .is_some_and(|g| g > 0 && cue_amount(c) == Some(g))
+        }
+        Some("rank") => true,
+        _ => false,
+    });
+    fair && results == 1
+}
+
 impl Port for SkillHoldTheLine {
     fn state_from_json(j: &Json) -> Option<Self::State> {
         mine_skill::hold_the_line::state_from_json(j)
@@ -453,6 +506,10 @@ impl Port for SkillHoldTheLine {
 
     // A silent seat plays nothing more: the idle depth (level 1) stands, and the missed-opening
     // rule scores the seat nothing for the ride. Its light on level 1 goes to nobody.
+
+    fn cues_hold(s: &Self::State, phase: &str, cues: &[Json]) -> bool {
+        hold_the_line_cues_hold(s, phase, cues)
+    }
 
     fn sealed_list(s: &Self::State, seat: Seat, actions: &[Action]) -> Result<Vec<Action>, String> {
         mine_skill::sealed_list(
@@ -1632,5 +1689,127 @@ pub mod testgame {
                 ("broken", Json::Bool(s.broken)),
             ])
         }
+    }
+}
+
+#[cfg(test)]
+mod hold_the_line_cues {
+    use super::*;
+    use mine_core::Cue;
+
+    /// Every ride of a heat, its phase id and the cues the game gave as it began, with the state.
+    fn heat() -> Vec<(String, mine_skill::hold_the_line::State, Vec<Json>)> {
+        let g = SkillHoldTheLine;
+        let config = HeatConfig {
+            game: "hold-the-line".into(),
+            seats: 6,
+            buy_in: "0".into(),
+            payout_bps: vec![6500, 3500],
+            scheme: None,
+            heats: None,
+            tally: None,
+            room: None,
+            options: Json::obj::<&str>([]),
+        };
+        let mut rng = Rng::seeded(7);
+        let mut s = g.init(&config, &mut rng).unwrap();
+        let mut out = Vec::new();
+        for ride in 0..40 {
+            if g.done(&s) {
+                break;
+            }
+            for seat in 0..6 {
+                if !g.legal(&s, seat).is_empty() {
+                    let d = (seat + ride) % 6 + 1;
+                    s = g
+                        .apply(&s, seat, &Action::new(&format!("d{d}")), 0)
+                        .unwrap();
+                }
+            }
+            let (next, cues) = g.advance(&s, &mut rng);
+            s = next;
+            let phase = g.phase(&s).id;
+            out.push((phase, s.clone(), cues.iter().map(|c| c.to_json()).collect()));
+        }
+        out
+    }
+
+    fn with(cue: &Json, key: &str, value: Json) -> Json {
+        let Json::Obj(mut m) = cue.clone() else {
+            panic!()
+        };
+        m.insert(key.into(), value);
+        Json::Obj(m)
+    }
+
+    #[test]
+    fn the_cues_a_ride_gives_hold_and_any_other_draw_or_result_does_not() {
+        let played = heat();
+        assert!(played.iter().filter(|(p, ..)| p == "show").count() >= 6);
+        for (phase, s, cues) in &played {
+            assert!(hold_the_line_cues_hold(s, phase, cues), "{phase}: {cues:?}");
+            if phase != "show" {
+                continue;
+            }
+            let r = s.result.as_ref().unwrap();
+            for (i, c) in cues.iter().enumerate() {
+                let kind = c.get("kind").and_then(Json::as_str).unwrap();
+                let mut bad = cues.clone();
+                match kind {
+                    // The lamp out at another level, or at the bottom when it went out.
+                    "result" => {
+                        let other = if r.out > s.o.levels {
+                            "level:2".to_string()
+                        } else {
+                            "bottom".to_string()
+                        };
+                        bad[i] = with(c, "target", Json::from(other.as_str()));
+                    }
+                    "draw" => bad[i] = with(c, "amount", Json::Int(cue_amount(c).unwrap() + 1)),
+                    "score" => bad[i] = with(c, "amount", Json::Int(cue_amount(c).unwrap() + 1)),
+                    _ => continue,
+                }
+                assert!(
+                    !hold_the_line_cues_hold(s, phase, &bad),
+                    "{kind} changed and still held"
+                );
+            }
+            // No result at all, two results, a lit level under the dark one, a kind it never gives.
+            let none: Vec<Json> = cues
+                .iter()
+                .filter(|c| c.get("kind").and_then(Json::as_str) != Some("result"))
+                .cloned()
+                .collect();
+            assert!(!hold_the_line_cues_hold(s, phase, &none));
+            let res = cues
+                .iter()
+                .find(|c| c.get("kind").and_then(Json::as_str) == Some("result"))
+                .unwrap();
+            assert!(!hold_the_line_cues_hold(
+                s,
+                phase,
+                &[cues.clone(), vec![res.clone()]].concat()
+            ));
+            if r.out <= s.o.levels {
+                let under = Cue::new("draw", 0, 100)
+                    .target(format!("level:{}", r.out))
+                    .amount(0)
+                    .to_json();
+                assert!(!hold_the_line_cues_hold(
+                    s,
+                    phase,
+                    &[cues.clone(), vec![under]].concat()
+                ));
+            }
+            let odd = Cue::new("spin", 0, 100).amount(3).to_json();
+            assert!(!hold_the_line_cues_hold(
+                s,
+                phase,
+                &[cues.clone(), vec![odd]].concat()
+            ));
+        }
+        // A ride's cues in a phase that plays no ride.
+        let (_, s, cues) = played.iter().find(|(p, ..)| p == "show").unwrap();
+        assert!(!hold_the_line_cues_hold(s, "pick", cues));
     }
 }
