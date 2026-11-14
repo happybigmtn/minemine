@@ -1361,6 +1361,7 @@ static CATALOGUE: &[Game] = &[
         tiebreak: tiebreak::<SkillSprint>,
         sealed_list: sealed_list::<SkillSprint>,
         house_move: house_move::<SkillSprint>,
+        cues_hold: cues_hold::<SkillSprint>,
         make: make::<SkillSprint>,
     },
     Game {
@@ -1384,6 +1385,7 @@ static CATALOGUE: &[Game] = &[
         tiebreak: tiebreak::<SkillWell>,
         sealed_list: sealed_list::<SkillWell>,
         house_move: house_move::<SkillWell>,
+        cues_hold: cues_hold::<SkillWell>,
         make: make::<SkillWell>,
     },
     Game {
@@ -1407,6 +1409,7 @@ static CATALOGUE: &[Game] = &[
         tiebreak: tiebreak::<SkillHoldTheLine>,
         sealed_list: sealed_list::<SkillHoldTheLine>,
         house_move: house_move::<SkillHoldTheLine>,
+        cues_hold: cues_hold::<SkillHoldTheLine>,
         make: make::<SkillHoldTheLine>,
     },
     #[cfg(feature = "testgames")]
