@@ -131,13 +131,11 @@ fn land(s: &mut State, epoch: u64, minute: u8, accounts: &[AccountId], effects: 
             s.shares.insert((epoch, *id), share);
             continue;
         }
+        // What lands is unchecked: an instruction to stake it acts when its hour passes.
         let rest = land_in(s, *id, &mut share, each);
         waiting = add(waiting, each - rest);
         landed = add(landed, rest);
         s.shares.insert((epoch, *id), share);
-        if rest > 0 {
-            instruct::mine_arrived(s, *id, rest, true, effects);
-        }
     }
     effects.push(Effect::MinuteLanded {
         epoch,
@@ -216,7 +214,6 @@ pub(crate) fn first_check(
     if counted == 0 {
         return Err(Refusal::BadFirstCheck);
     }
-    // Checked first, so that an instruction that stakes what lands sees the account as checked.
     let account = s.account(id);
     account.checked = add(account.checked, counted);
     for (epoch, mut share) in open {
@@ -228,11 +225,9 @@ pub(crate) fn first_check(
         let here = counted.min(amount);
         counted -= here;
         share.first = add(share.first, here);
-        let rest = land_in(s, id, &mut share, amount);
+        // Unchecked until its hour passes, when an instruction to stake it acts.
+        land_in(s, id, &mut share, amount);
         s.shares.insert((epoch, id), share);
-        if rest > 0 {
-            instruct::mine_arrived(s, id, rest, true, effects);
-        }
     }
     effects.push(Effect::FirstChecked {
         account: id,
@@ -459,7 +454,12 @@ fn settle(
             account.checked = add(account.checked, sub(all, share.first));
             if share.waiting > 0 {
                 s.credit_mined(id, share.waiting);
-                instruct::mine_arrived(s, id, share.waiting, true, effects);
+            }
+            // What waited and what landed and is still here are checked now: an instruction
+            // acts on them, the first time it can stake them (`take_for_stake`).
+            let arrived = add(share.waiting, here);
+            if arrived > 0 {
+                instruct::mine_arrived(s, id, arrived, true, effects);
             }
         }
     } else if share.minutes > 0 {

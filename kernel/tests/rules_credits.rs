@@ -741,3 +741,102 @@ fn a_first_check_over_two_minutes_then_a_pass_counts_the_hour_once() {
     assert_eq!(c.mined_of(u(1)), (500 * MINE, 0));
     assert_eq!(c.s.supply.mined, 500 * MINE);
 }
+
+/// Review: a stake is never reached by a void (decision 75: "never a stake"), so it may take only
+/// checked MINE. A fresh key that passes its first check, has unworked minutes land at once and
+/// stakes them would otherwise move into a stake what its hour's void must take back, and leave
+/// that as a debt a throwaway key never pays.
+#[test]
+fn a_stake_takes_no_unchecked_mine_so_a_void_takes_back_everything_that_landed() {
+    let mut c = Chain::settled();
+    c.open_tables();
+    c.fund(&[(u(1), 4)]);
+    c.open_staking();
+    // Account 6 holds ordinary MINE before it mines.
+    c.run(u(1), transfer(u(6), 100 * MINE));
+    let epoch = c.s.epoch + 1;
+    c.goto(epoch / 24, epoch % 24, vec![]);
+    let start = c.s.time_ms;
+    c.at(start + MINUTE, None, vec![landing(epoch, 0, &[u(5), u(6)])]);
+    c.ok(vec![first(u(5)), first(u(6))]);
+    for m in 1..3u8 {
+        c.at(
+            start + (m as u64 + 1) * MINUTE,
+            None,
+            vec![landing(epoch, m, &[u(5), u(6)])],
+        );
+    }
+    assert_eq!(c.mined_of(u(5)), (0, 375 * MINE));
+    // Account 5 has only unchecked MINE: a stake of it is refused, by hand or by any amount.
+    c.refuse_tx(
+        u(5),
+        TxBody::Stake {
+            amount: 375 * MINE,
+            months: 0,
+        },
+        Refusal::Insufficient,
+    );
+    c.refuse_tx(
+        u(5),
+        TxBody::Stake {
+            amount: 1,
+            months: 0,
+        },
+        Refusal::Insufficient,
+    );
+    // Account 6's stake takes its ordinary MINE and leaves its unchecked MINE where it is.
+    c.run(
+        u(6),
+        TxBody::Stake {
+            amount: 100 * MINE,
+            months: 0,
+        },
+    );
+    assert_eq!(c.mined_of(u(6)), (0, 375 * MINE));
+    assert_eq!(c.s.stakes[&u(6)].bound, 0);
+    // The hour voids for both: everything that landed is taken back, nothing is owed.
+    to_check(&mut c, epoch);
+    c.ok(vec![check(epoch, &[])]);
+    for n in [5, 6] {
+        let a = &c.s.accounts[&u(n)];
+        assert_eq!((a.fresh, a.debt), (0, 0));
+    }
+    assert_eq!(c.s.supply.owed, 0);
+    assert_eq!(c.s.stakes[&u(6)].staked, 100 * MINE);
+}
+
+/// An instruction to stake a mining share stakes it once it is checked: a share that lands
+/// provisional is staked when its hour passes, and one whose hour voids is never staked.
+#[test]
+fn an_instruction_stakes_a_provisional_share_only_once_its_hour_passes() {
+    let mut c = Chain::settled();
+    c.open_tables();
+    c.fund(&[(u(1), 4), (u(2), 4)]);
+    c.open_staking();
+    for n in [1, 2] {
+        c.run(
+            u(n),
+            TxBody::Instruct(mine_kernel::Instructions {
+                mining_stake_bps: 10_000,
+                ..mine_kernel::Instructions::default()
+            }),
+        );
+    }
+    let epoch = c.s.epoch + 1;
+    c.goto(epoch / 24, epoch % 24, vec![]);
+    let start = c.s.time_ms;
+    // Accounts 1 and 2 have passed a check: their shares land at once, provisional.
+    c.at(start + MINUTE, None, vec![landing(epoch, 0, &[u(1), u(2)])]);
+    assert_eq!(c.mined_of(u(1)).1, 125 * MINE);
+    assert!(!c.s.stakes.contains_key(&u(2)));
+    let before = c.s.stakes.get(&u(1)).map_or(0, |x| x.staked);
+    assert_eq!(before, 0);
+    to_check(&mut c, epoch);
+    c.ok(vec![check(epoch, &[u(1)])]);
+    // Account 1's hour passed: its share is checked and staked as instructed.
+    assert_eq!(c.s.stakes[&u(1)].staked, 125 * MINE);
+    assert_eq!(c.s.stakes[&u(1)].bound, 125 * MINE);
+    // Account 2's voided: nothing of it was staked, and nothing is owed.
+    assert!(!c.s.stakes.contains_key(&u(2)));
+    assert_eq!(c.s.accounts[&u(2)].debt, 0);
+}
