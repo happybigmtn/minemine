@@ -818,6 +818,65 @@ fn a_heat_of(game: mine_kernel::GameId) -> Vec<mine_gateway::agent::HeatReport> 
     );
     assert_eq!(sim.chain.tables.stats.settled, 1);
     assert!(sim.chain.kernel.tables.is_empty() && sim.chain.kernel.holds.is_empty());
+    // The gateway counted the heat for every seat (docs/build/SOCIAL.md): one heat each at its
+    // game, what was paid in all is the pool less the rake, and the house is no account.
+    let mut reads = Allowance::new(Instant::now());
+    let (mut paid_in_all, mut paid_out) = (0u128, 0u128);
+    for i in 0..n {
+        let address = hex(&key_of(&local.player_key(i).public_key()));
+        let reply = hub
+            .answer(
+                &Json::obj([
+                    ("t", Json::from("social")),
+                    ("address", Json::from(address.as_str())),
+                ]),
+                &subscription(),
+                &mut reads,
+                Instant::now(),
+            )
+            .unwrap();
+        let rows = reply
+            .get("you")
+            .unwrap()
+            .get("games")
+            .unwrap()
+            .as_arr()
+            .unwrap();
+        assert_eq!(rows.len(), 1, "{reply:?}");
+        assert_eq!(
+            rows[0].get("game").unwrap().as_str(),
+            Some(mine_table::games::game(game).unwrap().name)
+        );
+        assert_eq!(rows[0].get("heats").unwrap().as_int(), Some(1));
+        let paid_in: u128 = rows[0]
+            .get("paidIn")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(paid_in > 0, "{reply:?}");
+        paid_in_all += paid_in;
+        paid_out += rows[0]
+            .get("paidOut")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .parse::<u128>()
+            .unwrap();
+        let points = reply
+            .get("you")
+            .unwrap()
+            .get("seasons")
+            .unwrap()
+            .as_arr()
+            .unwrap();
+        assert!(points[0].as_arr().unwrap()[1].as_int().unwrap() >= 4);
+    }
+    assert!(
+        paid_out <= paid_in_all && paid_out * 100 >= paid_in_all * 95,
+        "{paid_out} of {paid_in_all}"
+    );
     reports
 }
 

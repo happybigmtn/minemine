@@ -8,6 +8,8 @@
 //!   every read against a certified state root.
 //! - [`island`]: two reads no proof covers, served as the gateway's own figures: how MINE and
 //!   Embers are spread over players, and the pool's recent path.
+//! - [`social`]: what each account has won and lost at the public tables by game and season,
+//!   and the figures across accounts the Social tab places it among: the gateway's own count.
 //! - [`ws`]: the same hub for a browser, over WebSocket and plain HTTP.
 //! - [`agent`]: a bot that plays whole heats through a gateway the way any agent would.
 #![forbid(unsafe_code)]
@@ -20,6 +22,8 @@ pub mod agent;
 pub mod hub;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod island;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod social;
 /// The light client lives in `mine-light`, so that a device links it without the hub.
 pub use mine_light::light;
 #[cfg(not(target_arch = "wasm32"))]
