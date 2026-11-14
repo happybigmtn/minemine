@@ -223,6 +223,52 @@ pub struct Table {
     pub opened_ms: u64,
 }
 
+/// The house bank (GDD decision 143; `docs/build/HOUSE-MODE.md`, section 3): a rule-bound account
+/// that covers house rounds. Nothing can sign for it: it cannot stake, send or trade, earns no rake
+/// credits, and its MINE moves only by house rounds, by the treasury's held-back 3% and by the
+/// day-one loan. `free + covers + lost = credited + won` always (`invariants.rs`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct HouseBank {
+    /// Its MINE that covers no open round.
+    pub free: Amount,
+    /// What it has put up as cover for the rounds now open: the sum of their covers.
+    pub covers: Amount,
+    /// The day-one loan taken from the market's reserve.
+    pub loaned: Amount,
+    /// What of the loan the held-back 3% has paid back to the reserve.
+    pub repaid: Amount,
+    /// All MINE it has been credited: the loan, and the held-back 3% once the loan is repaid.
+    pub credited: Amount,
+    /// All it has won: over settled rounds, the stake less what came back, where that is above zero.
+    pub won: Amount,
+    /// All it has lost: what came back less the stake, where above zero. The fee is in it.
+    pub lost: Amount,
+    /// All the fees settled rounds paid to stakers.
+    pub fees: Amount,
+    /// The lowest number the next round may carry.
+    pub next_round: u64,
+}
+
+/// An open house round: a table of two seats, the player and the bank, whose pool is the stake
+/// and the cover (`docs/build/HOUSE-MODE.md`, section 6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HouseRound {
+    /// The account that bet. A round pays only it.
+    pub account: AccountId,
+    /// The game, kept to suspend it on a fault.
+    pub game: GameId,
+    /// What the account staked, in all.
+    pub stake: Amount,
+    /// What the bank put up: the most the round can return, less the stake.
+    pub cover: Amount,
+    /// The part of the stake that was checked mined MINE. What comes back of it is mined MINE.
+    pub mined: Amount,
+    /// The part that was unchecked mined MINE. What comes back of it is held to its hour.
+    pub fresh: Amount,
+    /// The time of the block that opened it.
+    pub opened_ms: u64,
+}
+
 /// A session key or a mandate: a key that may only buy in, with a budget set aside for it
 /// (GDD 10.7, invariant 9; 11A, "Mandates").
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -670,6 +716,10 @@ pub struct State {
     pub settled: Map<u32, Settled>,
     /// MINE not yet paid out as rewards (GDD 9.5, "Rewards in MINE"; decision 116).
     pub rewards: Amount,
+    /// The house bank.
+    pub house: HouseBank,
+    /// Open house rounds, by number.
+    pub house_rounds: Map<u64, HouseRound>,
 }
 
 impl State {
@@ -752,9 +802,12 @@ impl State {
             positions: Map::new(),
             settled: Map::new(),
             rewards: 0,
+            house: HouseBank::default(),
+            house_rounds: Map::new(),
             params,
         };
         crate::forward::genesis(&mut state);
+        crate::house::genesis(&mut state);
         Ok(state)
     }
 

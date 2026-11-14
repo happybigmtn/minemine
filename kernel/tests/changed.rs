@@ -70,6 +70,16 @@ fn leaves_that_differ(before: &State, after: &State) -> BTreeSet<Key> {
     if (&before.forward, before.rewards) != (&after.forward, after.rewards) {
         keys.insert(Key::Forward);
     }
+    // The house bank is a leaf of its own, and each open round one.
+    if before.house != after.house {
+        keys.insert(Key::HouseBank);
+    }
+    differing(
+        &before.house_rounds,
+        &after.house_rounds,
+        Key::HouseRound,
+        &mut keys,
+    );
     // Everything not kept by key: the two states with their keyed collections made equal.
     let mut rest = after.clone();
     rest.accounts = before.accounts.clone();
@@ -85,6 +95,8 @@ fn leaves_that_differ(before: &State, after: &State) -> BTreeSet<Key> {
     rest.settled = before.settled.clone();
     rest.forward = before.forward.clone();
     rest.rewards = before.rewards;
+    rest.house = before.house;
+    rest.house_rounds = before.house_rounds.clone();
     if rest != *before {
         keys.insert(Key::Globals);
     }
@@ -174,9 +186,11 @@ fn a_block_names_the_accounts_of_a_transfer_and_the_globals_and_nothing_else() {
         })],
     };
     let (_, changed) = apply_tracked(&mut state, &mine);
-    // Fifty miners and the treasury's key, the globals, and the forward's leaf, whose first
-    // contract's clock begins with the chain's first block.
-    assert_eq!(changed.len(), 53);
+    // Fifty miners and the treasury's key, the globals, the forward's leaf, whose first
+    // contract's clock begins with the chain's first block, and the house bank, whose loan the
+    // held-back share repays.
+    assert_eq!(changed.len(), 54);
+    assert!(changed.contains(&Key::HouseBank));
     assert!(changed.contains(&Key::Forward));
     // The treasury sends one MINE to an account that exists: two accounts, and the globals.
     let send = BlockInputs {

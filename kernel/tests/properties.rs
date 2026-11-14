@@ -185,7 +185,8 @@ fn the_generator_reaches_every_rule() {
 fn genesis_is_the_first_block_of_the_design() {
     // GDD 9.1 and decision 115: of the first block's 100 million, 60 million kept for the
     // crossing, 30 million the forward's maker, 5 million its bank, 5 million rewards in MINE.
-    // No Ember exists (decision 97).
+    // No Ember exists (decision 97). Of the 60 million, 1 million is lent to the house bank
+    // (decision 144, (2)).
     let m = 1_000_000 * mine_kernel::MINE;
     let s = State::genesis(settled()).unwrap();
     check_state(&s).unwrap();
@@ -197,8 +198,9 @@ fn genesis_is_the_first_block_of_the_design() {
     );
     assert_eq!(
         s.rule_balance(mine_kernel::RuleAccount::MarketReserve),
-        60 * m
+        59 * m
     );
+    assert_eq!((s.house.free, s.house.loaned), (m, m));
     // The maker's 30 million: 1 million in the pot as the first pool's sets, the rest held.
     let f = &s.forward;
     assert_eq!(

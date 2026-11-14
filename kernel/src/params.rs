@@ -335,6 +335,49 @@ pub struct Params {
     pub prompt_life_blocks: u64,
     /// The forward on MINE's launch price (GDD 9.5; `forward.rs`).
     pub forward: ForwardParams,
+    /// House mode: one player against the house bank at exact true odds (GDD decision 143;
+    /// `docs/build/HOUSE-MODE.md`; `house.rs`).
+    pub house: HouseParams,
+}
+
+/// The parameters of house mode (GDD decision 143 and its amendment, decision 144;
+/// `docs/build/HOUSE-MODE.md`). Every price is exact and the bank's expectation is zero; what the
+/// player pays is the fee on a round's net winnings, and all of it goes to stakers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HouseParams {
+    /// The fee on a settled round's net winnings (what came back less what was staked, when that
+    /// is above zero), in basis points: 200, the owner's 2% (2026-11-14). Rounded down. All of
+    /// it goes to stakers by the rake's staker share's path (GDD 9.6).
+    pub fee_bps: u32,
+    /// c, the limit on a round: its stake times its cover is at most (c times the free bank)
+    /// squared, in parts per million of the free bank: 100, which is 0.01% (decision 144, (3)).
+    /// For one bet returning m this is stake x sqrt(m - 1) <= c x free.
+    pub limit_ppm: u32,
+    /// Open covers together are at most this share of the bank, in basis points: 500.
+    pub covers_bps: u32,
+    /// The least a round may stake: 0.01 MINE.
+    pub min_stake: Amount,
+    /// The day-one loan from the market's reserve to the bank: 1,000,000 MINE, repaid from the
+    /// treasury's held-back 3% before anything else of it reaches the bank (decision 144, (2)).
+    /// Taken at genesis, as much of it as the reserve then holds.
+    pub loan: Amount,
+    /// A round still open this long after its bet is returned in full: ten minutes. A round
+    /// settles in seconds; this only bounds a fault of the house layer.
+    pub round_max_ms: u64,
+}
+
+impl HouseParams {
+    /// The settled house mode.
+    pub fn settled() -> HouseParams {
+        HouseParams {
+            fee_bps: 200,
+            limit_ppm: 100,
+            covers_bps: 500,
+            min_stake: MINE / 100,
+            loan: 1_000_000 * MINE,
+            round_max_ms: 600_000,
+        }
+    }
 }
 
 /// The parameters of the forward on MINE's launch price (GDD 9.5, version 0.9.1; decisions 91
@@ -619,6 +662,7 @@ impl Params {
             prompt_tips_buy_ins: 2,
             prompt_life_blocks: 7 * 432_000,
             forward: ForwardParams::settled(),
+            house: HouseParams::settled(),
         }
     }
 
@@ -640,6 +684,16 @@ impl Params {
         {
             return Err(
                 "the bot pool's band needs a floor under its top, and both under the whole",
+            );
+        }
+        let h = &self.house;
+        if h.fee_bps > 10_000
+            || h.covers_bps > 10_000
+            || h.limit_ppm > 1_000_000
+            || h.min_stake == 0
+        {
+            return Err(
+                "house mode's fee, covers or limit passes the whole, or its least stake is zero",
             );
         }
         if self.treasury_shares.total() > 10_000 {

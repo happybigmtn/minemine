@@ -2,7 +2,7 @@
 //! checks; nothing in the kernel reads them back.
 
 use crate::num::Amount;
-use crate::types::{AccountId, Asset, Side, TableId};
+use crate::types::{AccountId, Asset, GameId, Side, TableId};
 
 /// Why the kernel refused something. A refusal changes nothing but, for a transaction whose nonce
 /// was right, the signer's nonce and allowance.
@@ -152,6 +152,13 @@ pub enum Refusal {
     /// The waiting change is not this owner's to cancel: it removes this owner, or a stronger
     /// owner asked for it.
     Outranked,
+    /// A house round's number is taken, or no such house round is open.
+    HouseRound,
+    /// A house round stakes less than the least, or names more than the stake and the cover.
+    HouseStake,
+    /// The house bank cannot cover the round: its cover is over what is free, over the share of
+    /// the bank open covers may take, or the round's stake times its cover is over the limit.
+    HouseLimit,
 }
 
 /// Why a table's buy-ins went back in full.
@@ -163,6 +170,8 @@ pub enum Returned {
     TooOld,
     /// Its game faulted before a round was completed.
     Fault,
+    /// The house layer returned a house round whole.
+    House,
 }
 
 /// One thing a block did.
@@ -444,6 +453,35 @@ pub enum Effect {
         newcomers: Amount,
         /// Paid to their inviters.
         invites: Amount,
+    },
+    /// A house round was settled. `returned` is the round's return before the fee; the account
+    /// was paid `returned - fee`, stakers `fee`, and the bank `stake + cover - returned`.
+    HouseSettled {
+        /// The round.
+        round: u64,
+        /// Who bet.
+        account: AccountId,
+        /// The game.
+        game: GameId,
+        /// What was staked.
+        stake: Amount,
+        /// What the bank had put up.
+        cover: Amount,
+        /// What came back, before the fee.
+        returned: Amount,
+        /// The fee: 2% of `returned - stake` when above zero, rounded down.
+        fee: Amount,
+    },
+    /// A house round went back whole: the stake to the account, the cover to the bank.
+    HouseReturned {
+        /// The round.
+        round: u64,
+        /// The account.
+        account: AccountId,
+        /// The stake returned.
+        stake: Amount,
+        /// Why.
+        why: Returned,
     },
     /// The last batch ran and the Ember ceased to exist.
     LastBatch {

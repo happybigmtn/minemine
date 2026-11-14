@@ -80,6 +80,12 @@ pub enum Breach {
     Owners(AccountId),
     /// The forward (GDD 9.5; `forward.rs`): which of its rules does not hold.
     Forward(&'static str),
+    /// House mode (GDD decision 143; `house.rs`): which of its rules does not hold.
+    House(&'static str),
+}
+
+fn sub_or_zero(a: Amount, b: Amount) -> Amount {
+    a.saturating_sub(b)
 }
 
 /// All MINE the state holds, wherever it is.
@@ -125,10 +131,44 @@ pub fn total_mine(s: &State) -> Amount {
     for record in s.settled.values() {
         total = add(total, record.pot);
     }
+    // The house bank's free MINE, and every open round's stake and cover.
+    total = add(total, s.house.free);
+    for round in s.house_rounds.values() {
+        total = add(total, add(round.stake, round.cover));
+    }
     add(
         add(total, add(s.pool.mine, s.bank.mine)),
         add(s.revenue.mine_today, s.revenue.mine_closed),
     )
+}
+
+/// House mode's own invariants (GDD decision 143; `house.rs`):
+///
+/// - the bank's put-up covers are exactly the open rounds' covers;
+/// - its free MINE, its covers and all it has lost are exactly all it was credited and has won,
+///   so its MINE moves only by rounds and credits;
+/// - it has repaid no more of the loan than it took;
+/// - no open round has a number at or past the next, or staked more mined MINE than its stake.
+fn check_house(s: &State) -> Result<(), Breach> {
+    let bank = &s.house;
+    let bad = |what: &'static str| Err(Breach::House(what));
+    let mut covers: Amount = 0;
+    for (id, round) in &s.house_rounds {
+        covers = add(covers, round.cover);
+        if *id >= bank.next_round || add(round.mined, round.fresh) > round.stake {
+            return bad("a round is numbered past the next, or its kinds pass its stake");
+        }
+    }
+    if covers != bank.covers {
+        return bad("the bank's covers are not its open rounds'");
+    }
+    if add(add(bank.free, bank.covers), bank.lost) != add(bank.credited, bank.won) {
+        return bad("the bank's MINE moved other than by rounds and credits");
+    }
+    if bank.repaid > bank.loaned || bank.loaned > bank.credited {
+        return bad("more of the loan was repaid than taken");
+    }
+    Ok(())
 }
 
 /// The forward's own invariants (GDD 9.5; `docs/build/FORWARD-BUILD.md`, section 4):
@@ -292,6 +332,7 @@ pub fn check_state(s: &State) -> Result<(), Breach> {
     if held != issued {
         return Err(Breach::Supply { held, issued });
     }
+    check_house(s)?;
     // 1. Never more than all MINE: one billion (GDD 9.1).
     if issued > p.all_mine || s.supply.genesis != p.pool_mine {
         return Err(Breach::Supply { held, issued });
@@ -645,6 +686,31 @@ pub fn check_block(before: &State, after: &State, effects: &[Effect]) -> Result<
                     return Err(Breach::Wall(*table));
                 }
             }
+            Effect::HouseSettled {
+                round,
+                stake,
+                cover,
+                returned,
+                fee,
+                ..
+            } => {
+                // A round returns at most its pool, and pays exactly its fee, to stakers.
+                let was = before.house_rounds.get(round);
+                let opened = was.is_none();
+                let pool = was.map_or(add(*stake, *cover), |r| add(r.stake, r.cover));
+                if *returned > pool
+                    || *fee != crate::house::fee_of(*stake, *returned, p.house.fee_bps)
+                    || after.house_rounds.contains_key(round)
+                    || (!opened && was.is_some_and(|r| r.stake != *stake || r.cover != *cover))
+                {
+                    return Err(Breach::House("a round paid other than its pool and fee"));
+                }
+            }
+            Effect::HouseReturned { round, .. } => {
+                if after.house_rounds.contains_key(round) {
+                    return Err(Breach::House("a returned round is still open"));
+                }
+            }
             Effect::Instructed {
                 account,
                 arrived,
@@ -875,6 +941,32 @@ pub fn check_block(before: &State, after: &State, effects: &[Effect]) -> Result<
                 }
             }
         }
+    }
+
+    // House mode. A round the block did not settle or return is exactly as it was, and the bank
+    // was credited only by the loan and the held-back share of what was mined.
+    for (id, round) in &before.house_rounds {
+        match after.house_rounds.get(id) {
+            Some(same) if same == round => {}
+            Some(_) => return Err(Breach::House("an open round changed")),
+            None => {
+                let accounted = effects.iter().any(|e| matches!(e, Effect::HouseSettled { round, .. } | Effect::HouseReturned { round, .. } if round == id));
+                if !accounted {
+                    return Err(Breach::House("a round vanished unpaid"));
+                }
+            }
+        }
+    }
+    let credited = sub_or_zero(after.house.credited, before.house.credited);
+    let repaid = sub_or_zero(after.house.repaid, before.house.repaid);
+    if add(credited, repaid) > part(add(s1.mined, 0) - s0.mined, p.treasury_shares.held_back) + 1
+        || after.house.loaned != before.house.loaned
+        || after.house.next_round < before.house.next_round
+        || after.house.credited < before.house.credited
+    {
+        return Err(Breach::House(
+            "the bank was credited other than by its share",
+        ));
     }
 
     // 11. A lock cannot be shortened; a stake leaves only after its notice or at the end of its lock.

@@ -378,7 +378,10 @@ impl Chain {
     /// same time. Asserts the exact refusal, and that the state changed in nothing but what the
     /// kernel documents: the height, the signer's nonce, and the signer's count in its lane.
     pub fn refuse_tx(&mut self, signer: AccountId, body: TxBody, why: Refusal) {
-        let play = matches!(body, TxBody::Enter { .. } | TxBody::Leave { .. });
+        let play = matches!(
+            body,
+            TxBody::Enter { .. } | TxBody::Leave { .. } | TxBody::HouseBet { .. }
+        );
         let before = self.s.clone();
         let item = self.tx(signer, body);
         let effects = self.block(vec![item]);

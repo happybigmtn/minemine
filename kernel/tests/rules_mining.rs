@@ -32,7 +32,9 @@ fn one_account_alone_in_a_minute_is_credited_250_mine_and_the_treasury_the_same_
     assert_eq!(c.rule(RuleAccount::Places), 50 * MINE);
     assert_eq!(c.rule(RuleAccount::Bench), 10 * MINE);
     assert_eq!(c.rule(RuleAccount::Evidence), 125 * MINE / 10);
-    assert_eq!(c.rule(RuleAccount::HeldBack), 75 * MINE / 10);
+    // The 3% held back is the house bank's (decision 144, (2)): this chain lent it nothing.
+    assert_eq!(c.rule(RuleAccount::HeldBack), 0);
+    assert_eq!(c.s.house.free, 75 * MINE / 10);
     assert_eq!(c.rule(RuleAccount::Faucet), 10 * MINE);
     // The bot pool: the 8% for funded seats and the 2% for project bots (GDD 9.9).
     assert_eq!(c.rule(RuleAccount::Bots), 25 * MINE);

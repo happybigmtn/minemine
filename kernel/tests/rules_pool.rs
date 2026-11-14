@@ -59,19 +59,20 @@ fn the_treasurys_credit_to_the_pool_stops_while_the_pool_is_at_or_over_its_floor
     // Under the floor: the fleet's third, and the treasury's 8% and 2%.
     c.mine(&[(fleet(0), ALL_MINUTES)]);
     assert_eq!(c.rule(RuleAccount::Bots), 6_500 * MINE);
-    assert_eq!(c.rule(RuleAccount::HeldBack), 450 * MINE);
+    // The 3% held back is the house bank's (decision 144, (2)); what is stored with it here is
+    // the pool's stopped credit.
+    assert_eq!(c.rule(RuleAccount::HeldBack), 0);
+    assert_eq!(c.s.house.free, 450 * MINE);
     // The fleet's next 5,000 takes the pool to 11,500, over the floor of about 10,003: the
     // treasury's 1,500 is stored with what is held back. What the fleet mines still goes to the
     // pool: decision 69 stops the treasury's credit.
     c.mine(&[(fleet(0), ALL_MINUTES)]);
     assert_eq!(c.rule(RuleAccount::Bots), 11_500 * MINE);
-    assert_eq!(c.rule(RuleAccount::HeldBack), 2 * 450 * MINE + 1_500 * MINE);
+    assert_eq!(c.rule(RuleAccount::HeldBack), 1_500 * MINE);
     c.mine(&[(fleet(0), ALL_MINUTES)]);
     assert_eq!(c.rule(RuleAccount::Bots), 16_500 * MINE);
-    assert_eq!(
-        c.rule(RuleAccount::HeldBack),
-        3 * 450 * MINE + 2 * 1_500 * MINE
-    );
+    assert_eq!(c.rule(RuleAccount::HeldBack), 2 * 1_500 * MINE);
+    assert_eq!(c.s.house.free, 3 * 450 * MINE);
 }
 
 #[test]

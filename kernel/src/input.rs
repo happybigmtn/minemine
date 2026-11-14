@@ -217,6 +217,21 @@ pub enum TxBody {
         /// The account paid.
         account: AccountId,
     },
+    /// Open a house round against the house bank (GDD decision 143). The node makes this from a
+    /// player's house bet once the house layer has checked the bets and worked out the cover,
+    /// as it makes `Enter` from a buy-in; the same body sent bare is refused. The kernel takes
+    /// the stake from the account, the cover from the bank, and holds both until the house
+    /// layer settles the round.
+    HouseBet {
+        /// The round's number, at least `HouseBank::next_round`.
+        round: u64,
+        /// The game.
+        game: GameId,
+        /// What the account stakes, all its bets together.
+        stake: Amount,
+        /// What the bank puts up: the most the round can return, less the stake.
+        cover: Amount,
+    },
     /// Ask for a session key on any terms a key may have, to be authorised after the same wait:
     /// how an owner that signs by a prompt grants more than a prompt may grant at once.
     AuthoriseLater {
@@ -262,6 +277,21 @@ pub enum TableInput {
         table: TableId,
         /// The division by the last standings, if a round was completed.
         standings: Option<Vec<Amount>>,
+    },
+    /// A house round is decided: `returned` is what comes back to the account before the fee,
+    /// and the rest of the round's stake and cover goes to the bank. It can be no more than the
+    /// stake and the cover, and it can pay only the account that bet.
+    HouseSettle {
+        /// The round.
+        round: u64,
+        /// What the round returns, the stake included, before the fee.
+        returned: Amount,
+    },
+    /// A house round is returned whole: the stake to the account, as the kinds it was, and the
+    /// cover to the bank.
+    HouseReturn {
+        /// The round.
+        round: u64,
     },
 }
 

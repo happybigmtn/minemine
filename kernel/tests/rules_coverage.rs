@@ -23,6 +23,7 @@ fn covered_by(why: Refusal) -> (&'static str, &'static str) {
     const KEYS: &str = "rules_keys.rs";
     const OWNERS: &str = "rules_owners.rs";
     const FORWARD: &str = "rules_forward.rs";
+    const HOUSE: &str = "rules_house.rs";
     match why {
         Refusal::WrongHeight => (ACCOUNTS, "a_block_with_the_wrong_height_is_refused_whole"),
         Refusal::TimeWentBack => (ACCOUNTS, "a_block_whose_time_went_back_is_refused_whole"),
@@ -232,12 +233,18 @@ fn covered_by(why: Refusal) -> (&'static str, &'static str) {
             OWNERS,
             "any_owner_cancels_a_waiting_change_and_only_a_waiting_one",
         ),
+        Refusal::HouseRound => (
+            HOUSE,
+            "a_rounds_number_is_new_and_a_settlement_names_an_open_round",
+        ),
+        Refusal::HouseStake => (HOUSE, "a_round_stakes_at_least_the_least"),
+        Refusal::HouseLimit => (HOUSE, "the_bank_covers_a_round_only_inside_the_limit"),
     }
 }
 
 /// Every refusal. `covered_by` keeps this honest: a variant missing here is still a compile error
 /// there, and the count below is checked against the kernel's own source.
-const ALL: [Refusal; 67] = [
+const ALL: [Refusal; 70] = [
     Refusal::WrongHeight,
     Refusal::TimeWentBack,
     Refusal::NoAccount,
@@ -305,6 +312,9 @@ const ALL: [Refusal; 67] = [
     Refusal::LastOwner,
     Refusal::NothingPending,
     Refusal::Outranked,
+    Refusal::HouseRound,
+    Refusal::HouseStake,
+    Refusal::HouseLimit,
 ];
 
 /// The text of one test function in a test file: from its `fn` line to the next line that is a
