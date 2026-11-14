@@ -922,6 +922,50 @@ fn a_silent_seat_cannot_know_where_its_silence_puts_its_lantern() {
     );
 }
 
+/// One Dragon Tiger round in which seat 1 seals and stays silent, in a world whose seeds differ
+/// from `from` on when `salt` is given. Returns the view the block that ended the reveal window
+/// named, the leaf at that block, and the side the silent seat's card was put on.
+fn silent_card(salt: Option<(u64, u8)>) -> (u64, Vec<u8>, String) {
+    let (mut sim, table) = people_table(3, SKILL_DRAGON_TIGER);
+    sim.salt = salt;
+    let open = seal(&mut sim, table, 0, &[Action::new("d3")]);
+    let _kept = seal(&mut sim, table, 1, &[Action::new("t1")]);
+    until(&mut sim, table, "reveal");
+    assert_eq!(reveal(&mut sim, table, 0, &open), Ok(()));
+    until(&mut sim, table, "revealed");
+    let named = sim.view + 1;
+    let at_close = sim.tables.table(table).unwrap().leaf();
+    finish_round(&mut sim, table);
+    // The choices of the round that last opened: the silent seat's is its 8 on a side.
+    let last = state(&sim, table)
+        .get("kit")
+        .unwrap()
+        .get("last")
+        .unwrap()
+        .clone();
+    let put = last.as_arr().unwrap()[1].as_str().unwrap().to_string();
+    assert!(put.ends_with('8'), "its highest card was played: {put}");
+    (named, at_close, put)
+}
+
+/// Review (`lane/review-chain-tables`): a mutant that always put a silent Dragon Tiger seat's card
+/// on Dragon passed every test. The side, like Roulette's spot, is drawn after the window closed.
+#[test]
+fn a_silent_dragon_tiger_seat_cannot_know_which_side_its_card_goes_to() {
+    let (named, leaf, put) = silent_card(None);
+    let mut sides = BTreeSet::from([put]);
+    for salt in 0..24u8 {
+        let (n, l, p) = silent_card(Some((named, salt)));
+        assert_eq!(n, named);
+        assert_eq!(
+            l, leaf,
+            "the worlds are the same until the window has closed"
+        );
+        sides.insert(p);
+    }
+    assert_eq!(sides.len(), 2, "25 worlds put the card on {sides:?}");
+}
+
 #[test]
 fn a_level_score_for_the_paid_place_is_played_off_and_the_pool_follows_the_tie_round() {
     // Two seats pay one place. Both play the same lantern on the same spot every spin, so they
