@@ -443,10 +443,17 @@ fn settle(
             s.rule_add(RuleAccount::Faucet, faucet);
             s.rule_add(RuleAccount::Bots, share.waiting - faucet);
         } else if all > 0 {
+            // Unchecked MINE is one sum over the account's open hours. What landed in this hour
+            // and is still here becomes checked, but only what cannot be another open hour's:
+            // what was played is counted as this hour's first, so no MINE a later void must take
+            // back becomes checked (where it could be staked, out of that void's reach).
+            let others = (s.mining.next_epoch..=s.epoch)
+                .filter_map(|e| s.shares.get(&(e, id)))
+                .fold(0, |sum: Amount, other| add(sum, other.landed));
             let account = s.account(id);
             // What landed is no longer provisional. What is not in the account any more was
-            // played or staked, and is no longer unchecked MINE in play.
-            let here = share.landed.min(account.fresh);
+            // played, and is no longer unchecked MINE in play.
+            let here = share.landed.min(account.fresh.saturating_sub(others));
             account.fresh -= here;
             account.mined = add(account.mined, here);
             account.in_play -= account.in_play.min(share.landed - here);

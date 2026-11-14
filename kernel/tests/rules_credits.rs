@@ -840,3 +840,48 @@ fn an_instruction_stakes_a_provisional_share_only_once_its_hour_passes() {
     assert!(!c.s.stakes.contains_key(&u(2)));
     assert_eq!(c.s.accounts[&u(2)].debt, 0);
 }
+
+/// Review: unchecked MINE (`fresh`) is one sum over every open hour. When an hour passes, only
+/// what cannot belong to another open hour becomes checked: otherwise an hour that passes after
+/// some of its MINE was played would take a later, still-open hour's unchecked MINE as its own,
+/// an instruction (or the account by hand) would stake it, and that hour's void could not reach
+/// it.
+#[test]
+fn an_hour_that_passes_takes_none_of_a_later_open_hours_unchecked_mine() {
+    let mut c = Chain::settled();
+    c.open_tables();
+    c.fund(&[(u(1), 4)]);
+    c.open_staking();
+    c.run(
+        u(1),
+        TxBody::Instruct(mine_kernel::Instructions {
+            mining_stake_bps: 10_000,
+            ..mine_kernel::Instructions::default()
+        }),
+    );
+    let a = c.s.epoch + 1;
+    c.goto(a / 24, a % 24, vec![]);
+    let start = c.s.time_ms;
+    // Hour A: 250 lands, and 10 of it is played.
+    c.at(start + MINUTE, None, vec![landing(a, 0, &[u(1)])]);
+    c.run(u(1), enter(batched(1)));
+    assert_eq!(c.s.accounts[&u(1)].in_play, 10 * MINE);
+    // Hour B: 250 lands, unchecked.
+    let b = a + 1;
+    c.goto(b / 24, b % 24, vec![]);
+    let start = c.s.time_ms;
+    c.at(start + MINUTE, None, vec![landing(b, 0, &[u(1)])]);
+    assert_eq!(c.mined_of(u(1)), (0, 490 * MINE));
+    // A passes: what is checked is A's 250 less the 10 played, no more.
+    to_check(&mut c, a);
+    c.ok(vec![check(a, &[u(1)])]);
+    assert_eq!(c.s.stakes[&u(1)].staked, 240 * MINE);
+    assert_eq!(c.mined_of(u(1)), (0, 250 * MINE));
+    // B voids: all of B is still unchecked and is taken back; nothing is owed.
+    to_check(&mut c, b);
+    c.ok(vec![check(b, &[])]);
+    let acct = &c.s.accounts[&u(1)];
+    assert_eq!((acct.fresh, acct.mined, acct.debt), (0, 0, 0));
+    assert_eq!(c.s.supply.owed, 0);
+    assert_eq!(c.s.stakes[&u(1)].staked, 240 * MINE);
+}
