@@ -387,7 +387,6 @@ impl Chain {
             TxBody::Enter { .. }
                 | TxBody::Leave { .. }
                 | TxBody::HouseBet { .. }
-                | TxBody::HouseClaim
         );
         let before = self.s.clone();
         let item = self.tx(signer, body);

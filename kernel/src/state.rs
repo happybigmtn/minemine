@@ -267,6 +267,8 @@ pub struct HouseBank {
     pub committed: Amount,
     /// MINE holders have claimed.
     pub claimed: Amount,
+    /// The casino games switched on: bit `i` is game `house::CASINO_FIRST + i`.
+    pub games: u32,
 }
 
 /// An open house book: the account's stake locked, and what the house may have to pay.

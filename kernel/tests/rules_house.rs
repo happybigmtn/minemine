@@ -13,8 +13,8 @@ use mine_kernel::{
     AccountId, Amount, Effect, GameId, Item, Params, Refusal, TableInput, TxBody, MINE,
 };
 
-const ROULETTE: GameId = GameId(6);
-const CRAPS: GameId = GameId(8);
+const ROULETTE: GameId = GameId(100);
+const CRAPS: GameId = GameId(101);
 
 /// Tables open on the settled parameters with a house of `allocation`, and accounts 1 to 4
 /// with 250 MINE each.
@@ -140,7 +140,7 @@ fn a_book_stakes_at_least_the_least_and_costs_no_more_than_its_stake() {
     let mut c = house();
     c.refuse_tx(
         u(1),
-        bet(0, ROULETTE, MINE / 100 - 1, 0, 0),
+        bet(0, ROULETTE, MINE / 10 - 1, 0, 0),
         Refusal::HouseStake,
     );
     c.refuse_tx(
@@ -148,7 +148,7 @@ fn a_book_stakes_at_least_the_least_and_costs_no_more_than_its_stake() {
         bet(0, ROULETTE, MINE, MINE, MINE + 1),
         Refusal::HouseStake,
     );
-    c.run(u(1), bet(0, ROULETTE, MINE / 100, 0, 0));
+    c.run(u(1), bet(0, ROULETTE, MINE / 10, 0, 0));
 }
 
 #[test]
@@ -168,7 +168,10 @@ fn a_books_number_is_new_and_a_settlement_names_an_open_book() {
 #[test]
 fn admission_refuses_a_whole_book_over_a1_to_a4() {
     // K = max(K_min, E) = 1,000,000 MINE: A1 20,000 a book, A2 and A3 100,000 a table, A4 all of K.
-    let mut c = house();
+    let mut p = settled();
+    p.house.allocation = 1_000_000 * MINE;
+    p.house.k_min = 250_000 * MINE;
+    let mut c = house_with(p);
     assert_eq!(house::capacity(&c.s), 1_000_000 * MINE);
     c.refuse_tx(
         u(1),
@@ -198,8 +201,9 @@ fn admission_refuses_a_whole_book_over_a1_to_a4() {
     let mut p = settled();
     p.house.allocation = 0;
     let c = house_with(p);
-    assert_eq!(house::capacity(&c.s), 250_000 * MINE);
-    assert_eq!(house::admission(&c.s, CRAPS, 25_000 * MINE), Some(1));
+    assert_eq!(house::capacity(&c.s), 1_750_000 * MINE);
+    assert_eq!(house::admission(&c.s, CRAPS, 35_000 * MINE), None);
+    assert_eq!(house::admission(&c.s, CRAPS, 35_000 * MINE + 1), Some(1));
 }
 
 #[test]
@@ -442,15 +446,112 @@ fn the_projects_keys_and_a_delegated_key_play_no_book_and_tables_must_be_open() 
         },
     );
     c.refuse_tx(u(7), bet(0, ROULETTE, MINE, MINE, 0), Refusal::NotAllowed);
+    // A tournament game's fault does not shut the casino: their numbers are apart.
     c.s.suspended.insert(ROULETTE);
-    c.refuse_tx(
-        u(1),
-        bet(0, ROULETTE, MINE, MINE, 0),
-        Refusal::GameSuspended,
-    );
+    c.s.suspended.insert(GameId(6));
+    c.run(u(1), bet(0, ROULETTE, MINE, MINE, 0));
     let mut c = Chain::settled();
     c.fund(&[(u(1), 1)]);
     c.refuse_tx(u(1), bet(0, ROULETTE, MINE, 0, 0), Refusal::TablesShut);
+}
+
+#[test]
+fn a_casino_game_takes_books_only_while_switched_on() {
+    let mut c = house();
+    // The settled genesis switches on American Roulette and Dragon Tiger only.
+    assert!(house::is_on(&c.s, GameId(100)) && house::is_on(&c.s, GameId(101)));
+    assert!(!house::is_on(&c.s, GameId(102)));
+    c.refuse_tx(u(1), bet(0, GameId(102), MINE, MINE, 0), Refusal::HouseShut);
+    // A tournament game's number is no casino game.
+    c.refuse_tx(u(1), bet(0, GameId(6), MINE, MINE, 0), Refusal::HouseShut);
+    c.refuse_item(
+        Item::Chain(mine_kernel::ChainInput::HouseGame {
+            game: GameId(6),
+            on: true,
+        }),
+        Refusal::HouseShut,
+    );
+    // The team switches Roulette off: no new book, and an open one still settles.
+    c.run(u(1), bet(0, ROULETTE, MINE, 35 * MINE, 0));
+    c.ok(vec![Item::Chain(mine_kernel::ChainInput::HouseGame {
+        game: ROULETTE,
+        on: false,
+    })]);
+    c.refuse_tx(u(2), bet(1, ROULETTE, MINE, MINE, 0), Refusal::HouseShut);
+    c.ok(vec![settle(0, 36 * MINE)]);
+    c.ok(vec![Item::Chain(mine_kernel::ChainInput::HouseGame {
+        game: GameId(102),
+        on: true,
+    })]);
+    c.run(u(2), bet(1, GameId(102), MINE, MINE, 0));
+}
+
+/// A day's close that pays holders, with account 1 holding EDGE from a book lost the day before.
+fn with_accrual() -> Chain {
+    let mut c = house_of(120_000_000 * MINE);
+    c.run(u(1), bet(0, ROULETTE, 100 * MINE, 3_500 * MINE, 5 * MINE));
+    c.ok(vec![settle(0, 0)]);
+    next_day(&mut c);
+    c.run(u(2), bet(1, ROULETTE, 100 * MINE, 3_500 * MINE, 0));
+    c.ok(vec![settle(1, 0)]);
+    next_day(&mut c);
+    assert!(house::edge_of(&c.s, &u(1)).accrued > 0);
+    c
+}
+
+#[test]
+fn a_claim_costs_no_more_than_the_claiming_accounts_own_record() {
+    let mut c = with_accrual();
+    let before = c.mine_of(u(1));
+    let owed = house::edge_of(&c.s, &u(1)).accrued;
+    let others = (c.s.house_edge.get(&u(2)).cloned(), c.s.house_closes.clone());
+    let item = c.tx(u(1), TxBody::HouseClaim);
+    let inputs = mine_kernel::BlockInputs {
+        height: c.s.height + 1,
+        time_ms: c.s.time_ms,
+        beacon: None,
+        seed: [0; 32],
+        items: vec![item],
+    };
+    let mut s = c.s.clone();
+    let (effects, changed) = mine_kernel::apply_tracked(&mut s, &inputs);
+    assert_clean(&effects);
+    c.s = s;
+    assert_eq!(c.mine_of(u(1)), before + owed);
+    // It writes the account, its EDGE record and the house's totals, and reads only the index and
+    // the closes its own entries name: nothing of any other account moves.
+    for key in &changed {
+        assert!(
+            matches!(
+                key,
+                mine_kernel::Key::Account(a) | mine_kernel::Key::HouseEdge(a) if *a == u(1)
+            ) || matches!(key, mine_kernel::Key::HouseBank | mine_kernel::Key::Globals),
+            "a claim wrote {key:?}"
+        );
+    }
+    assert_eq!(
+        (c.s.house_edge.get(&u(2)).cloned(), c.s.house_closes.clone()),
+        others
+    );
+    // A second claim has nothing to take and changes nothing.
+    c.refuse_tx(u(1), TxBody::HouseClaim, Refusal::ZeroAmount);
+}
+
+#[test]
+fn a_claim_runs_in_the_general_lane_with_the_accounts_allowance() {
+    let mut c = with_accrual();
+    // Spend the account's allowance for the epoch on ordinary transfers.
+    let mut sent = 0;
+    loop {
+        let item = c.tx(u(1), transfer(u(2), 1));
+        if !refusals(&c.block(vec![item])).is_empty() {
+            break;
+        }
+        sent += 1;
+        assert!(sent < 10_000, "an allowance runs out");
+    }
+    assert!(sent > 0);
+    c.refuse_item(c.tx(u(1), TxBody::HouseClaim), Refusal::AllowanceSpent);
 }
 
 #[test]

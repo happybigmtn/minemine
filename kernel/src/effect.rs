@@ -159,6 +159,8 @@ pub enum Refusal {
     /// The house bank cannot cover the round: its cover is over what is free, over the share of
     /// the bank open covers may take, or the round's stake times its cover is over the limit.
     HouseLimit,
+    /// The casino game is switched off, or is not a casino game.
+    HouseShut,
 }
 
 /// Why a table's buy-ins went back in full.

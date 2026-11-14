@@ -242,12 +242,13 @@ fn covered_by(why: Refusal) -> (&'static str, &'static str) {
             "a_book_stakes_at_least_the_least_and_costs_no_more_than_its_stake",
         ),
         Refusal::HouseLimit => (HOUSE, "admission_refuses_a_whole_book_over_a1_to_a4"),
+        Refusal::HouseShut => (HOUSE, "a_casino_game_takes_books_only_while_switched_on"),
     }
 }
 
 /// Every refusal. `covered_by` keeps this honest: a variant missing here is still a compile error
 /// there, and the count below is checked against the kernel's own source.
-const ALL: [Refusal; 70] = [
+const ALL: [Refusal; 71] = [
     Refusal::WrongHeight,
     Refusal::TimeWentBack,
     Refusal::NoAccount,
@@ -318,6 +319,7 @@ const ALL: [Refusal; 70] = [
     Refusal::HouseRound,
     Refusal::HouseStake,
     Refusal::HouseLimit,
+    Refusal::HouseShut,
 ];
 
 /// The text of one test function in a test file: from its `fn` line to the next line that is a

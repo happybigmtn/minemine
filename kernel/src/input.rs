@@ -235,7 +235,8 @@ pub enum TxBody {
         /// The rest of C, in 10^-18 of a unit, rounded down.
         cost_frac: u128,
     },
-    /// Take the MINE the reward index has accrued to the account's EDGE.
+    /// Take the MINE the reward index has accrued to the account's EDGE. It runs in the general
+    /// lane with the account's allowance (the claim finding of `docs/build/CASINO-GRILL.md`).
     HouseClaim,
     /// Ask for a session key on any terms a key may have, to be authorised after the same wait:
     /// how an owner that signs by a prompt grants more than a prompt may grant at once.
@@ -379,6 +380,15 @@ pub enum ChainInput {
     GameReleased {
         /// The game.
         game: GameId,
+    },
+    /// The team switches a casino game on or off (`docs/build/CASINO-SPEC.md`, G24): the node
+    /// raises it from a release of the binary, as it raises `GameReleased`. A game switched off
+    /// takes no new book; its open books settle as they would have.
+    HouseGame {
+        /// The casino game, `house::CASINO_FIRST` and up.
+        game: GameId,
+        /// On or off.
+        on: bool,
     },
     /// A parameter that may change on notice is announced to change (GDD 10.6). The node raises it
     /// from a release of the binary; the kernel holds it to the notice and to what may change.

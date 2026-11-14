@@ -35,11 +35,41 @@ use crate::types::{AccountId, GameId};
 /// 10^18: the scale of the reward index and of every sub-unit remainder.
 pub const SCALE: u128 = 1_000_000_000_000_000_000;
 
+/// The first casino game's number. Casino games are numbered from here, apart from every
+/// tournament game, so that a tournament's fault never suspends a casino game or the reverse:
+/// `CASINO_FIRST + i` is switched on by bit `i` of `HouseBank::games` (at most 32 games).
+pub const CASINO_FIRST: u32 = 100;
+
+/// The bit of a casino game in `HouseBank::games`, if it is one.
+pub fn game_bit(game: GameId) -> Option<u32> {
+    game.0
+        .checked_sub(CASINO_FIRST)
+        .filter(|i| *i < 32)
+        .map(|i| 1u32 << i)
+}
+
+/// Whether a casino game takes books now.
+pub fn is_on(s: &State, game: GameId) -> bool {
+    game_bit(game).is_some_and(|b| s.house.games & b != 0)
+}
+
+/// The team switches a casino game on or off.
+pub(crate) fn switch(s: &mut State, game: GameId, on: bool) -> Result<(), Refusal> {
+    let bit = game_bit(game).ok_or(Refusal::HouseShut)?;
+    if on {
+        s.house.games |= bit;
+    } else {
+        s.house.games &= !bit;
+    }
+    Ok(())
+}
+
 /// The genesis allocation into house cash.
 pub(crate) fn genesis(s: &mut State) {
     let a = s.params.house.allocation;
     s.house.cash = a;
     s.house.allocation = a;
+    s.house.games = s.params.house.games;
 }
 
 /// House equity E: house cash less queue debt, at least zero (a negative E is in the first tier).
@@ -106,8 +136,8 @@ pub(crate) fn bet(
     if s.opened.tables_day == 0 {
         return Err(Refusal::TablesShut);
     }
-    if s.suspended.contains(&game) {
-        return Err(Refusal::GameSuspended);
+    if !is_on(s, game) {
+        return Err(Refusal::HouseShut);
     }
     if round < s.house.next_round || round == u64::MAX || s.house_rounds.contains_key(&round) {
         return Err(Refusal::HouseRound);
@@ -299,14 +329,15 @@ fn accrue(units: Amount, delta: u128) -> (Amount, u128) {
     div_rem_wide(hi, lo, SCALE).unwrap_or((Amount::MAX, 0))
 }
 
-/// Brings an account's EDGE up to date with every close since its last touch: pending units
+/// An account's EDGE brought up to date with every close since its last touch: pending units
 /// whose activation close has passed join its eligible units, each collecting the index from the
 /// close it was finalized at, and everything eligible collects the index since the checkpoint.
-fn settle_account(s: &mut State, who: AccountId) {
-    let index = s.house.index;
-    let Some(mut a) = s.house_edge.get(&who).cloned() else {
-        return;
-    };
+///
+/// A pure function of the account's own record, the index and the closes it names: settling one
+/// account reads nothing else and copies no state (the claim finding of `CASINO-GRILL.md`). Its
+/// work is one step for each pending entry, and an account has at most one entry a day.
+pub fn settled(a: &EdgeAccount, index: u128, closes: &crate::store::Map<u64, u128>) -> EdgeAccount {
+    let mut a = a.clone();
     let add_accrual = |a: &mut EdgeAccount, (q, r): (Amount, u128)| {
         a.accrued = add(a.accrued, q);
         a.accrued_frac += r;
@@ -320,7 +351,7 @@ fn settle_account(s: &mut State, who: AccountId) {
     a.checkpoint = index;
     let mut still = Vec::new();
     for (day, units) in std::mem::take(&mut a.pending) {
-        match (s.house_closes.get(&(day + 1)), s.house_closes.get(&day)) {
+        match (closes.get(&(day + 1)), closes.get(&day)) {
             (Some(_), Some(at)) => {
                 let since = accrue(units, index - at);
                 add_accrual(&mut a, since);
@@ -330,7 +361,15 @@ fn settle_account(s: &mut State, who: AccountId) {
         }
     }
     a.pending = still;
-    s.house_edge.insert(who, a);
+    a
+}
+
+/// Writes an account's settled EDGE back, if it has any.
+fn settle_account(s: &mut State, who: AccountId) {
+    if let Some(a) = s.house_edge.get(&who) {
+        let a = settled(a, s.house.index, &s.house_closes);
+        s.house_edge.insert(who, a);
+    }
 }
 
 /// Issues `kappa x C` EDGE to an account for a settled book; returns the whole units issued.
@@ -486,18 +525,19 @@ fn close(s: &mut State, day: u64, first: bool, fx: &mut Vec<Effect>) {
     });
 }
 
-/// An account takes what the index has accrued to its EDGE, into its ordinary MINE.
+/// An account takes what the index has accrued to its EDGE, into its ordinary MINE. It costs
+/// one settlement of the account's own record (`settled`) and nothing else.
 pub(crate) fn claim(s: &mut State, who: AccountId, fx: &mut Vec<Effect>) -> Result<(), Refusal> {
+    let a = s.house_edge.get(&who).ok_or(Refusal::ZeroAmount)?;
+    let mut a = settled(a, s.house.index, &s.house_closes);
     // A refused claim changes nothing, not even the account's checkpoint.
-    if edge_of(s, &who).accrued == 0 {
+    if a.accrued == 0 {
         return Err(Refusal::ZeroAmount);
     }
-    settle_account(s, who);
-    let amount = s.house_edge.get(&who).map_or(0, |a| a.accrued);
-    if let Some(a) = s.house_edge.get_mut(&who) {
-        a.accrued = 0;
-        a.claimed = add(a.claimed, amount);
-    }
+    let amount = a.accrued;
+    a.accrued = 0;
+    a.claimed = add(a.claimed, amount);
+    s.house_edge.insert(who, a);
     s.house.claimed = add(s.house.claimed, amount);
     // Unreachable short of a broken index: every claim is inside what closes committed.
     let _ = sub(s.house.committed, s.house.claimed);
@@ -511,14 +551,8 @@ pub(crate) fn claim(s: &mut State, who: AccountId, fx: &mut Vec<Effect>) -> Resu
 
 /// An account's EDGE as it stands now, with every close applied: what a read shows.
 pub fn edge_of(s: &State, who: &AccountId) -> EdgeAccount {
-    // The account's settlement reads only the index, its record and the closes.
-    let mut copy = State {
-        house_edge: crate::store::Map::new(),
-        ..s.clone()
-    };
-    if let Some(a) = s.house_edge.get(who) {
-        copy.house_edge.insert(*who, a.clone());
-    }
-    settle_account(&mut copy, *who);
-    copy.house_edge.get(who).cloned().unwrap_or_default()
+    s.house_edge
+        .get(who)
+        .map(|a| settled(a, s.house.index, &s.house_closes))
+        .unwrap_or_default()
 }

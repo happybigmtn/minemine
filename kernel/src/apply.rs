@@ -402,7 +402,7 @@ fn transact(
     }
     let play = matches!(
         tx.body,
-        TxBody::Enter { .. } | TxBody::Leave { .. } | TxBody::HouseBet { .. } | TxBody::HouseClaim
+        TxBody::Enter { .. } | TxBody::Leave { .. } | TxBody::HouseBet { .. }
     );
     // Once the allowance the account's owners share is spent, the strongest owner's removals
     // and cancellings are paid for from a small allowance of its own (`owners::spare`).
@@ -494,7 +494,7 @@ fn transact_for(
     }
     let play = matches!(
         tx.body,
-        TxBody::Enter { .. } | TxBody::Leave { .. } | TxBody::HouseBet { .. } | TxBody::HouseClaim
+        TxBody::Enter { .. } | TxBody::Leave { .. } | TxBody::HouseBet { .. }
     );
     if play {
         if lanes.play >= s.params.play_lane {
@@ -892,6 +892,7 @@ fn chain(s: &mut State, input: &ChainInput) -> Result<(), Refusal> {
         ChainInput::GameReleased { game } => {
             s.suspended.remove(game);
         }
+        ChainInput::HouseGame { game, on } => crate::house::switch(s, *game, *on)?,
         ChainInput::Notice { change, epoch } => announce(s, *change, *epoch)?,
     }
     Ok(())

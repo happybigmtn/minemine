@@ -357,13 +357,16 @@ pub struct HouseParams {
     /// From this equity it pays all its earnings to EDGE holders (tier 3); between the two it
     /// splits them evenly (tier 2): the allocation, 100,000,000 MINE.
     pub tier3_from: Amount,
-    /// The donated floor K0, the achieved floor A at stage 1 (no buffer): EDGE's 500,000,
-    /// 5,000,000 MINE. No staker share is paid that would leave the house below A + R.
+    /// The protected floor K0, the achieved floor A at stage 1 (no buffer): 5,000,000 MINE [H],
+    /// sized to the casino demand forecast (`docs/build/HOUSE-API.md`, "Sizing"): 285 days of
+    /// the forecast's C and 428 of its daily spread. No holders' share is paid that would leave
+    /// the house below A + R.
     pub floor: Amount,
-    /// The least capacity K: EDGE's 25,000, 250,000 MINE.
+    /// The least capacity K: 1,750,000 MINE [H], at which A1 still admits a straight-up of the
+    /// top buy-in, 1,000 MINE (35,000 of profit), whatever the house's equity.
     pub k_min: Amount,
     /// The genesis stake S_v, the virtual holder that dilutes the first players until the
-    /// sunset: EDGE's 306,250 EDGE, 3,062,500 EDGE here [H].
+    /// sunset: EDGE's rule, 2.76 years of the launch forecast's C, 17,680,000 EDGE [H].
     pub genesis_stake: Amount,
     /// The day from which holders receive the whole staker share: 1,825.
     pub sunset_day: u64,
@@ -375,8 +378,11 @@ pub struct HouseParams {
     pub table_open_bps: u32,
     /// A4: all open maximum profit at most this share of K: 10,000.
     pub open_bps: u32,
-    /// The least a book may stake: 0.01 MINE.
+    /// The least a book may stake: 0.1 MINE (G29).
     pub min_stake: Amount,
+    /// The casino games switched on at genesis: bit `i` is game `house::CASINO_FIRST + i`
+    /// (G24). Each later slice of the casino switches its game on here when it lands.
+    pub games: u32,
     /// A book still open this long after acceptance is returned whole: an hour. Books settle in
     /// seconds; this bounds a fault of the house layer only.
     pub round_max_ms: u64,
@@ -390,14 +396,16 @@ impl HouseParams {
             tier2_from: 33_333_334 * MINE,
             tier3_from: 100_000_000 * MINE,
             floor: 5_000_000 * MINE,
-            k_min: 250_000 * MINE,
-            genesis_stake: 3_062_500 * MINE,
+            k_min: 1_750_000 * MINE,
+            genesis_stake: 17_680_000 * MINE,
             sunset_day: 1_825,
             book_bps: 200,
             table_hour_bps: 1_000,
             table_open_bps: 1_000,
             open_bps: 10_000,
-            min_stake: MINE / 100,
+            min_stake: MINE / 10,
+            // American Roulette (100) and Dragon Tiger (101).
+            games: 0b11,
             round_max_ms: 3_600_000,
         }
     }
