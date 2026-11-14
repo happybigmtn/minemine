@@ -1,9 +1,11 @@
-//! Roulette with valued lanterns (GDD decision 128; `app/games/roulette/src`). Every seat holds
-//! lanterns worth 1 to the number of spins and plays each once. Each spin every seat puts the same
-//! in and seals one lantern on one of nine spots; the wheel spins after the seal; every seat on a
-//! winning spot takes a part of the pot in proportion to its lantern's worth times its spot's
-//! number (2 a half, 3 a third), each spark counting the lantern again. A pot nobody wins rolls
-//! over. A tie for a paid place is played off in one more spin with a spare lantern worth 1.
+//! Roulette with valued lanterns (GDD decisions 128 and 141; `app/games/roulette/src`). Every seat
+//! holds lanterns worth 1 to the number of spins and plays each once. Each spin every seat puts the
+//! same in and seals one lantern on one of fifteen spots (`long: 1`, the table's rule since
+//! 2026-11-14: six halves, three thirds and six sixths; `long: 0`, the nine without the sixths); the
+//! wheel spins after the seal; every seat on a winning spot takes a part of the pot in proportion to
+//! its lantern's worth times its spot's number (2 a half, 3 a third, 6 a sixth), each spark counting
+//! the lantern again (the table's rule has none since 2026-11-14: `sparks: 0`). A pot nobody wins
+//! rolls over. A tie for a paid place is played off in one more spin with a spare lantern worth 1.
 use crate::kit::{
     can_take, kit_choose, kit_init, kit_open, kit_phase, kit_plays, kit_ready, kit_round,
     kit_settle_tie, kit_tie, kit_undo, kit_view, part_of, pot_weight, rounds_of, shape_of,
@@ -22,8 +24,9 @@ pub const PITCH: &str =
 pub const POCKETS: u64 = 36;
 /// In the tie spin each tied seat plays one spare lantern worth 1.
 const TIE_WORTH: i64 = 1;
-/// The table's rule for the long shots (`long`), the TypeScript's default.
-const LONG: i64 = 0;
+/// The table's rule for the long shots (`long`), the TypeScript's default: the six sixths, since
+/// 2026-11-14.
+const LONG: i64 = 1;
 
 const DAY: [i64; 18] = [
     1, 3, 5, 7, 9, 12, 14, 16, 18, 19, 21, 23, 25, 27, 30, 32, 34, 36,
@@ -153,7 +156,7 @@ pub struct Options {
     pub spins: i64,
     /// What every seat puts into the pot each spin; times `finish` in the finish.
     pub ante: i64,
-    /// The most sparks a seat holds.
+    /// The most sparks a seat holds: none, the table's rule since 2026-11-14.
     pub sparks: i64,
     /// What the pot is multiplied by in the finish.
     pub finish: i64,
@@ -181,7 +184,7 @@ pub fn configure(o: &Json) -> Result<Options, String> {
     Ok(Options {
         spins: read::option(o, "spins", 3, 9, 8)?,
         ante: read::option(o, "ante", 1, 1_000_000, 100)?,
-        sparks: read::option(o, "sparks", 1, 5, 3)?,
+        sparks: read::option(o, "sparks", 0, 5, 0)?,
         finish: read::option(o, "finish", 1, 5, 3)?,
         add: read::option(o, "add", 0, 1, 0)?,
         long: read::option(o, "long", 0, 1, LONG)?,

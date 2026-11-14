@@ -517,7 +517,7 @@ impl Kit {
                 .as_ref()
                 .is_none_or(|t| t.iter().all(|&s| s < seats));
         // The sums a table takes of these stay far inside an i64 (a held count is at most the cap).
-        let bounded = (1..=5).contains(&kit.cap)
+        let bounded = (0..=5).contains(&kit.cap)
             && kit.held.iter().all(|h| (0..=kit.cap).contains(h))
             && kit.backed.iter().all(|b| (0..=kit.cap).contains(b))
             // While a round is sealed a seat backs with no more than it holds.
