@@ -420,6 +420,13 @@ impl Port for SkillWell {
         mine_skill::well::withheld(s, seat, rng)
     }
 
+    fn cues_hold(s: &Self::State, _: &str, cues: &[Json]) -> bool {
+        // The lamp rests at the water the state drew for this round's pour.
+        cues.iter()
+            .filter(|c| c.get("kind").and_then(Json::as_str) == Some("result"))
+            .all(|c| cue_amount(c).is_some() && cue_amount(c) == s.pour.as_ref().map(|p| p.water))
+    }
+
     fn sealed_list(s: &Self::State, seat: Seat, actions: &[Action]) -> Result<Vec<Action>, String> {
         mine_skill::sealed_list(
             &SkillWell::default(),
@@ -1361,6 +1368,7 @@ static CATALOGUE: &[Game] = &[
         tiebreak: tiebreak::<SkillSprint>,
         sealed_list: sealed_list::<SkillSprint>,
         house_move: house_move::<SkillSprint>,
+        cues_hold: cues_hold::<SkillSprint>,
         make: make::<SkillSprint>,
     },
     Game {
@@ -1384,6 +1392,7 @@ static CATALOGUE: &[Game] = &[
         tiebreak: tiebreak::<SkillWell>,
         sealed_list: sealed_list::<SkillWell>,
         house_move: house_move::<SkillWell>,
+        cues_hold: cues_hold::<SkillWell>,
         make: make::<SkillWell>,
     },
     Game {
@@ -1407,6 +1416,7 @@ static CATALOGUE: &[Game] = &[
         tiebreak: tiebreak::<SkillHoldTheLine>,
         sealed_list: sealed_list::<SkillHoldTheLine>,
         house_move: house_move::<SkillHoldTheLine>,
+        cues_hold: cues_hold::<SkillHoldTheLine>,
         make: make::<SkillHoldTheLine>,
     },
     #[cfg(feature = "testgames")]
