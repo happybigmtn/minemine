@@ -11,6 +11,7 @@ use mine_skill::{
     blackjack, craps, dragon_tiger, house, roulette, sprint, well, Blackjack, Craps,
     DragonTiger, Roulette, Sprint, Well,
 };
+use mine_skill::{hold_the_line, HoldTheLine};
 use proptest::prelude::*;
 use std::collections::BTreeMap;
 
@@ -345,6 +346,50 @@ impl Table for Well {
             _ => &[("ante", 99_991), ("lo", 9), ("hi", 9)],
         };
         obj(&[&quick[..], more].concat())
+    }
+}
+
+impl Table for HoldTheLine {
+    fn from_json(j: &Json) -> Option<hold_the_line::State> {
+        hold_the_line::state_from_json(j)
+    }
+    fn house(s: &hold_the_line::State, seat: Seat, rng: &mut Rng) -> Vec<Action> {
+        house::hold_the_line(s, seat, rng)
+    }
+    fn withheld(_: &hold_the_line::State, _: Seat, _: &mut Rng) -> Vec<Action> {
+        Vec::new()
+    }
+    // Light, not antes: the light of the rides begun, and the light not in a score (what was
+    // lost, and all of a ride not yet played).
+    fn ledger(s: &hold_the_line::State) -> (i64, i64, bool) {
+        let (begun, outstanding) = s.ledger();
+        (begun, outstanding, s.kit.tie.is_some())
+    }
+    fn antes(s: &hold_the_line::State) -> i64 {
+        hold_the_line::light_in_heat(&s.o)
+    }
+    fn options(pick: u8) -> Json {
+        let quick = [("pickMs", 1000), ("showMs", 10)];
+        let more: Vec<(&str, Json)> = match pick % 7 {
+            0 => vec![],
+            1 => vec![("rounds", Json::Int(1))],
+            2 => vec![
+                ("rounds", Json::Int(12)),
+                ("finish", Json::Int(5)),
+                ("light", Json::Int(100_000)),
+            ],
+            3 => vec![("light", Json::Int(1))],
+            4 => vec![("levels", Json::Int(2)), ("out", Json::arr([1i64, 1]))],
+            5 => vec![
+                ("levels", Json::Int(9)),
+                ("out", Json::arr([1i64, 0, 2, 0, 3, 0, 4, 0, 5])),
+            ],
+            _ => vec![
+                ("light", Json::Int(7)),
+                ("out", Json::arr([0i64, 0, 0, 0, 0, 1])),
+            ],
+        };
+        Json::obj(quick.iter().map(|(k, v)| (*k, Json::Int(*v))).chain(more))
     }
 }
 
@@ -710,6 +755,11 @@ proptest! {
     fn the_well_conserves_points_and_never_panics(seats in 2usize..=6, pick: u8, seed: i32, mood: u8) {
         play::<Well>(seats, pick, seed, mood)?;
     }
+
+    #[test]
+    fn hold_the_line_conserves_light_and_never_panics(seats in 2usize..=6, pick: u8, seed: i32, mood: u8) {
+        play::<HoldTheLine>(seats, pick, seed, mood)?;
+    }
 }
 
 proptest! {
@@ -761,6 +811,7 @@ proptest! {
         damaged::<Craps>(seats, pick, seed)?;
         damaged::<Blackjack>(seats, pick, seed)?;
         damaged::<Well>(seats.min(6), pick, seed)?;
+        damaged::<HoldTheLine>(seats.min(6), pick, seed)?;
     }
 
     #[test]
@@ -984,4 +1035,42 @@ fn the_double_sum_is_the_machines() {
         let want = (float / 2.0 + 0.5).floor() as i64;
         assert_eq!(exact.half_rounded(), want, "{float}");
     }
+}
+
+#[test]
+fn hold_the_line_reaches_its_tie_ride_and_its_damaged_states_are_not_all_refused() {
+    let mut ties = 0;
+    for seed in 0..200 {
+        // At one unit of light a level most splits round to nothing: seats end level.
+        ties += play::<HoldTheLine>(4, 3, seed, 0).unwrap() as u32;
+    }
+    assert!(ties > 0, "no tie ride was played");
+    // A heat is short (six rides), so fewer damaged states are near enough to whole to be read.
+    let accepted: usize = (0..8)
+        .map(|seed| damaged::<HoldTheLine>(5, seed as u8, seed).unwrap())
+        .sum();
+    assert!(accepted > 5, "{accepted} damaged states were read back");
+}
+
+/// Hold the Line's options as the configure of any shape takes them, and only those.
+#[test]
+fn hold_the_line_takes_its_own_options_and_refuses_the_rest() {
+    let take = |o: Json| HoldTheLine.configure(&o);
+    assert!(take(Json::obj([("levels", Json::Int(6))])).is_ok());
+    for bad in [
+        Json::obj([("hand", Json::Int(1))]),
+        Json::obj([("roll", Json::Int(1))]),
+        Json::obj([("levels", Json::Int(10))]),
+        Json::obj([("levels", Json::Int(3))]),
+        Json::obj([("out", Json::arr([0i64, 0, 0, 0, 0, 0]))]),
+        Json::obj([("out", Json::arr([1i64, 1001, 1, 1, 1, 1]))]),
+        Json::obj([("out", Json::arr([-1i64, 2, 1, 1, 1, 1]))]),
+        Json::obj([("out", Json::from("4,3,3,2,2,2"))]),
+        Json::obj([("light", Json::Int(0))]),
+        Json::Null,
+    ] {
+        assert!(take(bad.clone()).is_err(), "{}", bad.canonical());
+    }
+    let taken = take(Json::obj::<&str>([])).unwrap();
+    assert_eq!(take(taken.clone()), Ok(taken));
 }

@@ -162,6 +162,7 @@ fn play(v: &Json) -> Result<Counts, String> {
         "skill-blackjack" => play_game(v, mine_skill::Blackjack),
         "skill-sprint" => play_game(v, mine_skill::Sprint::default()),
         "skill-the-well" => play_game(v, mine_skill::Well::default()),
+        "skill-hold-the-line" => play_game(v, mine_skill::HoldTheLine),
         "high-card" => play_game(
             v,
             HighCard {
@@ -441,11 +442,95 @@ fn every_mutation_of_the_wells_rules_is_caught() {
     );
 }
 
+/// Hold the Line (`chain/skill/src/hold_the_line.rs`), held to `app/games/hold-the-line` by its
+/// own vector file (`gen/skill.ts`, `GROUP=skill-hold-the-line`): 300 heats, a third of them with
+/// a tie ride.
+#[test]
+fn hold_the_line_matches_the_typescript_rules() {
+    let _one = HOLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    mine_skill::hold_the_line::mutants::set(0);
+    let heats = compare(
+        "skill-hold-the-line.jsonl",
+        "skill-hold-the-line-counts.json",
+    );
+    assert!(heats >= 300 || std::env::var("MINE_VECTORS").is_ok());
+}
+
+/// The two tests that play Hold the Line take turns: one of them puts faults in its rules.
+static HOLD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Each deliberate fault in Hold the Line's Rust rules (`hold_the_line::mutants`) makes some
+/// recorded heat differ from the TypeScript: the comparison is strong enough to see a wrong
+/// split, a wrong dark level, a wrong idle seat, a wrong finish, a tie ride that scores, odd
+/// units handed out, a miscount of who is on, a wrong number of paid places and misread odds.
+#[test]
+fn the_heats_catch_every_mutation_of_hold_the_line() {
+    use mine_skill::hold_the_line::mutants;
+    let _one = HOLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let text = read("skill-hold-the-line.jsonl");
+    let lines: Vec<&str> = text.lines().collect();
+    let mut missed = Vec::new();
+    for &(n, what) in mutants::ALL {
+        mutants::set(n);
+        let (_, failures) = play_all(&lines);
+        println!(
+            "fault {n} ({what}): {} of {} heats differ",
+            failures.len(),
+            lines.len()
+        );
+        if failures.is_empty() {
+            missed.push(what);
+        }
+    }
+    mutants::set(0);
+    assert!(missed.is_empty(), "the heats did not catch: {missed:?}");
+    assert_eq!(play_all(&lines).1.len(), 0, "the rules are whole again");
+}
+
 /// Play every heat of a vector file and require the counts its generator wrote. Returns the heats.
 fn compare(file: &str, counts: &str) -> usize {
     let started = std::time::Instant::now();
     let text = read(file);
     let lines: Vec<&str> = text.lines().collect();
+    let (total, failures) = play_all(&lines);
+    println!(
+        "{} heats, {} inputs, {} events, {} refusals, {} views compared in {:?}; {} heats failed",
+        total.heats,
+        total.inputs,
+        total.events,
+        total.refusals,
+        total.views,
+        started.elapsed(),
+        failures.len()
+    );
+    for f in failures.iter().take(3) {
+        println!("{}", &f[..f.len().min(3000)]);
+    }
+    assert!(
+        failures.is_empty(),
+        "{} heats differ from the TypeScript engine",
+        failures.len()
+    );
+    let counts = read_json(counts);
+    for (key, got) in [
+        ("heats", total.heats),
+        ("inputs", total.inputs),
+        ("events", total.events),
+        ("refusals", total.refusals),
+        ("views", total.views),
+    ] {
+        assert_eq!(int(field(&counts, key)) as usize, got, "{key}");
+    }
+    total.heats
+}
+
+/// Play every heat of a vector file on as many threads as there are cores: the counts of the
+/// heats that matched, and why each other heat did not, sorted.
+fn play_all(lines: &[&str]) -> (Counts, Vec<String>) {
     let workers = std::thread::available_parallelism()
         .map_or(4, |n| n.get())
         .min(16);
@@ -483,33 +568,5 @@ fn compare(file: &str, counts: &str) -> usize {
         }
     }
     failures.sort();
-    println!(
-        "{} heats, {} inputs, {} events, {} refusals, {} views compared in {:?}; {} heats failed",
-        total.heats,
-        total.inputs,
-        total.events,
-        total.refusals,
-        total.views,
-        started.elapsed(),
-        failures.len()
-    );
-    for f in failures.iter().take(3) {
-        println!("{}", &f[..f.len().min(3000)]);
-    }
-    assert!(
-        failures.is_empty(),
-        "{} heats differ from the TypeScript engine",
-        failures.len()
-    );
-    let counts = read_json(counts);
-    for (key, got) in [
-        ("heats", total.heats),
-        ("inputs", total.inputs),
-        ("events", total.events),
-        ("refusals", total.refusals),
-        ("views", total.views),
-    ] {
-        assert_eq!(int(field(&counts, key)) as usize, got, "{key}");
-    }
-    total.heats
+    (total, failures)
 }

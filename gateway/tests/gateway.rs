@@ -878,6 +878,18 @@ fn agents_seal_and_play_a_heat_of_each_skill_table_through_the_gateway() {
     }
 }
 
+/// Hold the Line (catalogue id 10) the same way: six agents, six rides, each a sealed depth.
+#[test]
+fn agents_seal_and_play_a_heat_of_hold_the_line_through_the_gateway() {
+    let reports = a_heat_of(mine_table::games::SKILL_HOLD_THE_LINE);
+    let rides = 6;
+    assert!(
+        reports.iter().all(|r| r.txs >= 1 + rides + 2 * (rides - 2)),
+        "{:?}",
+        reports.iter().map(|r| r.txs).collect::<Vec<_>>()
+    );
+}
+
 #[test]
 fn an_owners_proof_is_answered_with_its_reason_and_counted_by_the_owner() {
     use mine_kernel::{AccountId, Owner};
