@@ -53,8 +53,10 @@ pub mod mutant {
     pub const NO_TIE_DRAW: u8 = 8;
     /// A burned card is ranked as if played.
     pub const BURN_RANKED: u8 = 9;
+    /// The last draw's keys handed to the tied seats from the last seat back.
+    pub const TIE_KEYS_REVERSED: u8 = 10;
     /// Every mutant.
-    pub const ALL: [u8; 9] = [
+    pub const ALL: [u8; 10] = [
         FLOOR_EDGE,
         SHORT_SLIP,
         NO_POOL,
@@ -64,6 +66,7 @@ pub mod mutant {
         IDLE_HIGH,
         NO_TIE_DRAW,
         BURN_RANKED,
+        TIE_KEYS_REVERSED,
     ];
 }
 
@@ -608,7 +611,12 @@ impl<const M: u8> GameModule for Rules<M> {
                             keys.swap(i, j);
                         }
                         for (i, &seat) in tied.iter().enumerate() {
-                            order[seat] = keys[i];
+                            let at = if M == mutant::TIE_KEYS_REVERSED {
+                                tied.len() - 1 - i
+                            } else {
+                                i
+                            };
+                            order[seat] = keys[at];
                         }
                     }
                     return (

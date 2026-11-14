@@ -55,7 +55,9 @@ pub mod mutant {
     pub const ROLL_AFTER_LAST: u8 = 8;
     /// A spilled bucket poured as an ask.
     pub const SPILL_POURED: u8 = 9;
-    pub const ALL: [u8; 9] = [1, 2, 3, 4, 5, 6, 7, 8, 9];
+    /// A spill spends the smallest bucket, not the biggest.
+    pub const SPILL_SPENDS_SMALLEST: u8 = 10;
+    pub const ALL: [u8; 10] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
 }
 
 /// The key and action type of an ask: `a3` asks with the 3.
@@ -471,7 +473,12 @@ impl<const M: u8> WellWith<M> {
             } else {
                 Some(bucket_of(choice).unwrap_or(low))
             };
-            spent.push(Some(ask.unwrap_or(high)));
+            let burnt = if M == mutant::SPILL_SPENDS_SMALLEST {
+                low
+            } else {
+                high
+            };
+            spent.push(Some(ask.unwrap_or(burnt)));
             asks.push(ask);
         }
         let draw = rng.int((s.o.hi - s.o.lo + 1) as u64) as i64;

@@ -388,6 +388,7 @@ fn the_sprint_vectors_catch_every_mutant() {
         (IDLE_HIGH, sprint_caught::<IDLE_HIGH>()),
         (NO_TIE_DRAW, sprint_caught::<NO_TIE_DRAW>()),
         (BURN_RANKED, sprint_caught::<BURN_RANKED>()),
+        (TIE_KEYS_REVERSED, sprint_caught::<TIE_KEYS_REVERSED>()),
     ];
     assert_eq!(caught.len(), ALL.len());
     println!("mutant, heats that differ: {caught:?}");
@@ -430,6 +431,7 @@ fn every_mutation_of_the_wells_rules_is_caught() {
             7 => caught(&|v| play_game(v, WellWith::<7>)),
             8 => caught(&|v| play_game(v, WellWith::<8>)),
             9 => caught(&|v| play_game(v, WellWith::<9>)),
+            10 => caught(&|v| play_game(v, WellWith::<10>)),
             _ => unreachable!("a mutation without a test"),
         };
         println!("mutation {m}: {differ} of {} heats differ", heats.len());

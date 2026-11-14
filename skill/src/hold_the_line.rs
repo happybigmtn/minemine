@@ -58,6 +58,7 @@ pub mod mutants {
         ),
         (9, "three places are paid from six seats"),
         (10, "the odds are read bottom first"),
+        (11, "a seat outside the tie ride rides it at 1"),
     ];
 
     pub fn set(n: u8) {
@@ -594,7 +595,7 @@ impl GameModule for HoldTheLine {
                 let depths: Vec<i64> = (0..s.n)
                     .map(|seat| {
                         if !kit_plays(&s.kit, seat) {
-                            return 0;
+                            return i64::from(mutant(11));
                         }
                         match depth_of(s.kit.choice[seat].as_deref()) {
                             0 => 1,
