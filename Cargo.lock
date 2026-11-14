@@ -1947,6 +1947,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "mine-house"
+version = "0.1.0"
+dependencies = [
+ "mine-core",
+ "mine-kernel",
+ "mine-table",
+ "proptest",
+]
+
+[[package]]
 name = "mine-kernel"
 version = "0.1.0"
 

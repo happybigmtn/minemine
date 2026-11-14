@@ -1,7 +1,7 @@
 [workspace]
 resolver = "2"
 exclude = ["kernel", "proofs", "entropy", "mining", "bench"]
-members = ["core", "roulette", "highlow", "craps", "dragon-tiger", "dream-catcher", "skill", "bots", "conformance", "fair", "registry", "table", "node", "gateway", "light", "node/validator", "web"]
+members = ["core", "roulette", "highlow", "craps", "dragon-tiger", "dream-catcher", "skill", "bots", "conformance", "fair", "registry", "table", "node", "gateway", "light", "node/validator", "web", "house"]
 # The kernel keeps its own workspace (chain/kernel/LANE-REPORT.md); the node lane depends on it by path.
 # So do the delay function and mining (chain/entropy is their workspace's root); the node depends on
 # the mining crate by path for the feed from its results to the kernel's inputs (node/src/mining.rs).
@@ -28,6 +28,7 @@ mine-table = { path = "table" }
 mine-node = { path = "node" }
 mine-gateway = { path = "gateway" }
 mine-light = { path = "light" }
+mine-house = { path = "house" }
 commonware-codec = "2026.10.0"
 commonware-consensus = "2026.10.0"
 commonware-cryptography = { version = "2026.10.0", features = ["std"] }

@@ -392,7 +392,10 @@ fn craps_extremes(bets: &[Bet]) -> (u128, u128) {
                 _ => again,
             };
             let (mut hi, mut lo) = (0u128, 0u128);
-            for bet in bets.iter().filter(|b| b.kind == PASS || b.kind == DONT_PASS) {
+            for bet in bets
+                .iter()
+                .filter(|b| b.kind == PASS || b.kind == DONT_PASS)
+            {
                 let (a, b) = value(bet, pass == (bet.kind == PASS));
                 hi += a;
                 lo += b;
@@ -409,7 +412,10 @@ fn craps_extremes(bets: &[Bet]) -> (u128, u128) {
                 let (mut best, mut worst) = (0u128, u128::MAX);
                 for &came in choices {
                     let (mut a, mut b) = (0u128, 0u128);
-                    for bet in bets.iter().filter(|b| b.kind == YES + u64::from(n) || b.kind == NO + u64::from(n)) {
+                    for bet in bets
+                        .iter()
+                        .filter(|b| b.kind == YES + u64::from(n) || b.kind == NO + u64::from(n))
+                    {
                         let (x, y) = value(bet, came == (bet.kind == YES + u64::from(n)));
                         a += x;
                         b += y;

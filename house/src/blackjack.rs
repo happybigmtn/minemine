@@ -62,7 +62,12 @@ pub fn total(hard: u8, ace: bool) -> u8 {
 /// The dealer's final: index 0 a natural, 1 to 5 a total of 17 to 21, 6 a bust.
 type Final = [u128; 7];
 
-fn dealer_from(hard: u8, ace: bool, cards: u8, memo: &mut std::collections::BTreeMap<(u8, bool, u8), Final>) -> Final {
+fn dealer_from(
+    hard: u8,
+    ace: bool,
+    cards: u8,
+    memo: &mut std::collections::BTreeMap<(u8, bool, u8), Final>,
+) -> Final {
     let t = total(hard, ace);
     let mut out = [0u128; 7];
     if cards >= 2 && t >= 17 {
@@ -137,10 +142,7 @@ pub fn stand_price(t: u8, natural: bool, up: u8) -> Ratio {
 
 /// Of 13 cards, how many keep a hard sum at or under 21.
 pub fn survive(hard: u8) -> u128 {
-    (1..=10u8)
-        .filter(|v| hard + v <= 21)
-        .map(weight)
-        .sum()
+    (1..=10u8).filter(|v| hard + v <= 21).map(weight).sum()
 }
 
 /// A hand: its cards as values, and what the opening stake has grown to.
@@ -203,14 +205,12 @@ impl Hand {
             return false;
         }
         let grown = self.ride.mul(self.hit_price());
-        (1..=10u8)
-            .filter(|v| self.hard() + v <= 21)
-            .all(|v| {
-                let t = total(self.hard() + v, self.ace() || v == 1);
-                grown
-                    .mul(stand_price(t, false, self.up))
-                    .le(Ratio::whole(COVER_TIMES))
-            })
+        (1..=10u8).filter(|v| self.hard() + v <= 21).all(|v| {
+            let t = total(self.hard() + v, self.ace() || v == 1);
+            grown
+                .mul(stand_price(t, false, self.up))
+                .le(Ratio::whole(COVER_TIMES))
+        })
     }
 }
 
@@ -270,7 +270,10 @@ mod tests {
         // HOUSE-MODE.md 2.1: P(win) 1,561,634/4,826,809, P(push) 537,824/4,826,809, returns
         // 4,288,985/1,561,634.
         let scale = DEN / 4_826_809;
-        assert_eq!(stand_odds(18, false, 10), (1_561_634 * scale, 537_824 * scale));
+        assert_eq!(
+            stand_odds(18, false, 10),
+            (1_561_634 * scale, 537_824 * scale)
+        );
         assert_eq!(stand_price(18, false, 10), Ratio::new(4_288_985, 1_561_634));
     }
 
@@ -288,16 +291,12 @@ mod tests {
                 let (win, push) = stand_odds(t, false, up);
                 let price = stand_price(t, false, up);
                 // win/DEN x price + push/DEN = 1.
-                assert_eq!(price.num * (win / gcd_den(win, price.den)), (DEN - push) * (price.den / gcd_den(win, price.den)) / 1 * 1 / 1 * 1);
+                assert_eq!(win * price.num, (DEN - push) * price.den);
             }
         }
         for hard in 2..=20u8 {
             let c = survive(hard);
             assert_eq!(Ratio::new(c, 13).mul(Ratio::new(13, c)), Ratio::ONE);
         }
-    }
-
-    fn gcd_den(a: u128, b: u128) -> u128 {
-        crate::frac::gcd(a, b).max(1)
     }
 }
