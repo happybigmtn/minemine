@@ -13,7 +13,9 @@ mod common;
 use common::*;
 use mine_core::{keccak256, rank_by, Action, Json};
 use mine_kernel::{AccountId, GameId, RuleAccount, TxBody, MINE};
-use mine_table::games::{game, SKILL_BLACKJACK, SKILL_CRAPS, SKILL_DRAGON_TIGER, SKILL_ROULETTE};
+use mine_table::games::{
+    game, SKILL_BLACKJACK, SKILL_CRAPS, SKILL_DRAGON_TIGER, SKILL_ROULETTE, SKILL_THE_WELL,
+};
 use mine_table::{seal_and_reveal, Event, PlayCall};
 use std::collections::BTreeSet;
 
@@ -221,6 +223,14 @@ fn person(play: GameId, state: &Json, round: u32, seat: usize) -> Option<Vec<Act
         };
         return Some(vec![Action::new(choice)]);
     }
+    if play == SKILL_THE_WELL {
+        // A bucket by its seat and round, of those it holds (every one in the tie round).
+        let tie = !state.get("kit")?.get("tie")?.is_null();
+        let used = ints(&state.get("used")?.as_arr()?[seat]);
+        let hand: Vec<i64> = (1..=7).filter(|b| tie || !used.contains(b)).collect();
+        let b = hand[(seat + round as usize) % hand.len()];
+        return Some(vec![Action::new(&format!("a{b}"))]);
+    }
     let action = if play == SKILL_ROULETTE {
         let tie = !state.get("kit")?.get("tie")?.is_null();
         let worth = if tie {
@@ -330,7 +340,14 @@ fn a_lone_newcomer_plays(play: GameId, places: usize) {
     assert!(sealed_seen);
     let n = seats.len() as u128;
     assert!(
-        rounds.len() >= if play == SKILL_BLACKJACK { 12 } else { 8 },
+        rounds.len()
+            >= if play == SKILL_BLACKJACK {
+                12
+            } else if play == SKILL_THE_WELL {
+                6
+            } else {
+                8
+            },
         "{rounds:?}"
     );
     let (scores, penalties, split) = settled(&all, table).expect("the heat settled");
@@ -384,6 +401,11 @@ fn a_lone_newcomers_craps_table_is_seated_at_once_and_plays_to_settlement() {
 #[test]
 fn a_lone_newcomers_blackjack_table_of_six_is_seated_at_once_and_plays_to_settlement() {
     a_lone_newcomer_plays(SKILL_BLACKJACK, 2);
+}
+
+#[test]
+fn a_lone_newcomers_well_table_of_six_is_seated_at_once_and_plays_to_settlement() {
+    a_lone_newcomer_plays(SKILL_THE_WELL, 2);
 }
 
 /// One hand of Blackjack among three people who all hit in the first decision round, in a world
@@ -544,6 +566,7 @@ fn each_table_keeps_its_minimum_of_house_seats_beside_people_who_paid_with_their
         (SKILL_ROULETTE, 4, 4),
         (SKILL_DRAGON_TIGER, 4, 4),
         (SKILL_CRAPS, 5, 3),
+        (SKILL_THE_WELL, 3, 3),
     ] {
         let mut sim = with_house(8);
         let sends = (0..people - 1)
@@ -559,7 +582,7 @@ fn each_table_keeps_its_minimum_of_house_seats_beside_people_who_paid_with_their
         assert_eq!(seats.len(), 1);
         let house = house(&sim, seats[0].0);
         assert_eq!(house.iter().filter(|h| **h).count(), kept as usize);
-        assert_eq!(house.len(), 8);
+        assert_eq!(house.len(), game(play).unwrap().seats.1);
     }
 }
 
@@ -741,6 +764,120 @@ fn a_dragon_tiger_seat_that_seals_and_stays_silent_has_its_highest_card_played()
     let t = sim.tables.table(table).unwrap();
     assert_eq!(ints(t.summary().get("misses").unwrap()), [0, 1, 0]);
     assert_eq!(t.adjusted()[1], 0);
+}
+
+/// The pour as the proven state holds it, once the round has been played.
+fn last_pour(sim: &Sim, table: u64) -> Json {
+    let s = state(sim, table);
+    s.get("history").unwrap().as_arr().unwrap()[0].clone()
+}
+
+#[test]
+fn a_well_seat_that_seals_and_stays_silent_spills_its_biggest_bucket_and_scores_nothing() {
+    let (mut sim, table) = people_table(3, SKILL_THE_WELL);
+    // Seat 0 seals its 2 and reveals; seat 1 seals its 1 and stays silent; seat 2 seals nothing.
+    let open = seal(&mut sim, table, 0, &[Action::new("a2")]);
+    let _kept = seal(&mut sim, table, 1, &[Action::new("a1")]);
+    until(&mut sim, table, "reveal");
+    assert_eq!(reveal(&mut sim, table, 0, &open), Ok(()));
+    finish_round(&mut sim, table);
+    let s = state(&sim, table);
+    let used: Vec<Vec<i64>> = s
+        .get("used")
+        .unwrap()
+        .as_arr()
+        .unwrap()
+        .iter()
+        .map(ints)
+        .collect();
+    assert_eq!(used[0], [2]);
+    assert_eq!(
+        used[1],
+        [7],
+        "the silent seat's 7 is spent, not the 1 it sealed"
+    );
+    assert_eq!(
+        used[2],
+        [1],
+        "a seat that sealed nothing asks with its smallest, the game's idle move"
+    );
+    // The spill is poured nowhere: it takes no water from any seat and no part of the pot.
+    let pour = last_pour(&sim, table);
+    assert_eq!(
+        pour.get("asks").unwrap(),
+        &Json::Arr(vec![Json::Int(2), Json::Null, Json::Int(1)])
+    );
+    assert_eq!(ints(pour.get("parts").unwrap())[1], 0);
+    let t = sim.tables.table(table).unwrap();
+    assert_eq!(ints(t.summary().get("misses").unwrap()), [0, 1, 0]);
+    assert_eq!(t.adjusted()[1], 0);
+}
+
+/// One round of The Well among three people who all reveal, up to the block that ends the
+/// opening window and on to the pour, in a world whose seeds differ from `from` on when `salt` is
+/// given. Returns the view that block named, the leaf at that block and the water drawn.
+fn first_water(salt: Option<(u64, u8)>) -> (u64, Vec<u8>, i64) {
+    let (mut sim, table) = people_table(3, SKILL_THE_WELL);
+    sim.salt = salt;
+    let reveals: Vec<Action> = (0..3)
+        .map(|seat| {
+            seal(
+                &mut sim,
+                table,
+                seat,
+                &[Action::new(["a3", "a4", "a5"][seat])],
+            )
+        })
+        .collect();
+    until(&mut sim, table, "reveal");
+    for (seat, r) in reveals.iter().enumerate() {
+        assert_eq!(reveal(&mut sim, table, seat, r), Ok(()));
+    }
+    until(&mut sim, table, "opening");
+    let sends = keys(&sim, table)
+        .iter()
+        .map(|k| sim.open(*k, table, 0))
+        .collect();
+    sim.block(200, sends);
+    until(&mut sim, table, "seed");
+    let named = sim.view + 1;
+    let at_close = sim.tables.table(table).unwrap().leaf();
+    for _ in 0..50 {
+        if let Some(water) = state(&sim, table)
+            .get("pour")
+            .and_then(|p| p.get("water"))
+            .and_then(Json::as_int)
+        {
+            return (named, at_close, water);
+        }
+        sim.block(200, Vec::new());
+    }
+    panic!("no water was drawn");
+}
+
+#[test]
+fn nothing_fixed_before_the_windows_close_names_the_wells_water() {
+    let (named, leaf, water) = first_water(None);
+    // While the seals are open nothing of the water is in the state: it is drawn from the seed of
+    // the view the block that closed the opening window named, which no block before held.
+    let mut waters = BTreeSet::from([water]);
+    for salt in 0..40u8 {
+        let (n, l, w) = first_water(Some((named, salt)));
+        assert_eq!(n, named);
+        assert_eq!(
+            l, leaf,
+            "the worlds are the same until the window has closed"
+        );
+        assert!((0..=20).contains(&w));
+        waters.insert(w);
+    }
+    assert!(
+        waters.len() >= 10,
+        "41 worlds drew {} depths of water",
+        waters.len()
+    );
+    let (_, l, w) = first_water(Some((named + 1, 9)));
+    assert_eq!((l, w), (leaf, water));
 }
 
 #[test]
@@ -982,6 +1119,7 @@ fn a_table_restored_from_its_snapshot_in_every_block_plays_the_same_heat() {
         SKILL_DRAGON_TIGER,
         SKILL_CRAPS,
         SKILL_BLACKJACK,
+        SKILL_THE_WELL,
     ] {
         let run = |restore: bool| {
             let mut sim = with_house(1);

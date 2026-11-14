@@ -8,8 +8,8 @@ use mine_core::{
 };
 use mine_skill::kit::{part_of, pot_weight, shape_of, Part};
 use mine_skill::{
-    blackjack, craps, dragon_tiger, house, roulette, sprint, Blackjack, Craps, DragonTiger,
-    Roulette, Sprint,
+    blackjack, craps, dragon_tiger, house, roulette, sprint, well, Blackjack, Craps,
+    DragonTiger, Roulette, Sprint, Well,
 };
 use proptest::prelude::*;
 use std::collections::BTreeMap;
@@ -300,11 +300,60 @@ impl Table for Sprint {
     }
 }
 
+impl Table for Well {
+    fn from_json(j: &Json) -> Option<well::State> {
+        well::state_from_json(j)
+    }
+    fn house(s: &well::State, seat: Seat, rng: &mut Rng) -> Vec<Action> {
+        well::house(s, seat, rng)
+    }
+    fn withheld(s: &well::State, seat: Seat, rng: &mut Rng) -> Vec<Action> {
+        well::withheld(s, seat, rng)
+    }
+    fn ledger(s: &well::State) -> (i64, i64, bool) {
+        let shape = shape_of(s.o.rounds as u32);
+        let last = (s.o.rounds - 1) as u32;
+        let paid_in: i64 = (0..=s.round.min(last))
+            .map(|r| {
+                let w = if part_of(shape, r) == Part::Finish {
+                    s.o.finish
+                } else {
+                    1
+                };
+                s.o.ante * w * s.n as i64
+            })
+            .sum();
+        let out = match (s.stage, &s.pour) {
+            (well::Stage::Pay | well::Stage::Done, Some(p)) => p.rolled + p.lost,
+            _ => s.pot,
+        };
+        (paid_in, out, s.kit.tie.is_some())
+    }
+    fn antes(s: &well::State) -> i64 {
+        well::antes(&s.o, s.n)
+    }
+    fn options(pick: u8) -> Json {
+        let quick = [("askMs", 1000), ("pourMs", 10), ("payMs", 10)];
+        let more: &[(&str, i64)] = match pick % 8 {
+            0 => &[],
+            1 => &[("hi", 16)],
+            2 => &[("ante", 100_000), ("finish", 5), ("hi", 100)],
+            3 => &[("top", 9), ("rounds", 9), ("lo", 3), ("hi", 60)],
+            4 => &[("top", 2), ("rounds", 2), ("hi", 2)],
+            5 => &[("lo", 0), ("hi", 0), ("ante", 1)],
+            6 => &[("rounds", 1), ("finish", 3)],
+            _ => &[("ante", 99_991), ("lo", 9), ("hi", 9)],
+        };
+        obj(&[&quick[..], more].concat())
+    }
+}
+
 /// An action no table lists, or one it lists with something wrong about it.
 fn garbage(rng: &mut Rng) -> Action {
     let kinds = [
         "", "undo", "day", "dozen-9", "d0", "d9", "t8", "x1", "y7", "n12", "pass", "seal",
         "reveal", "day/5", "\u{0}", "dont", "hit", "stand", "dealer", "c0", "c5", "c9", "c",
+        "a0", "a1", "a7", "a9", "spill",
     ];
     let mut a = Action::new(kinds[rng.int(kinds.len() as u64) as usize]);
     for _ in 0..rng.int(3) {
@@ -656,6 +705,11 @@ proptest! {
     fn sprint_conserves_points_and_never_panics(seats in 2usize..=6, pick: u8, seed: i32, mood: u8) {
         play::<Sprint>(seats, pick, seed, mood)?;
     }
+
+    #[test]
+    fn the_well_conserves_points_and_never_panics(seats in 2usize..=6, pick: u8, seed: i32, mood: u8) {
+        play::<Well>(seats, pick, seed, mood)?;
+    }
 }
 
 proptest! {
@@ -706,6 +760,7 @@ proptest! {
         damaged::<DragonTiger>(seats, pick, seed)?;
         damaged::<Craps>(seats, pick, seed)?;
         damaged::<Blackjack>(seats, pick, seed)?;
+        damaged::<Well>(seats.min(6), pick, seed)?;
     }
 
     #[test]
@@ -729,12 +784,13 @@ proptest! {
 
 #[test]
 fn every_table_reaches_its_tie_round_in_some_heat_and_the_damaged_states_are_not_all_refused() {
-    let mut ties = [0, 0, 0];
+    let mut ties = [0, 0, 0, 0];
     for seed in 0..400 {
         // Two seats that play the same thing often end level.
         ties[0] += play::<Roulette>(2, 4, seed, 0).unwrap() as u32;
         ties[1] += play::<DragonTiger>(2, 1, seed, 0).unwrap() as u32;
         ties[2] += play::<Craps>(2, 3, seed, 0).unwrap() as u32;
+        ties[3] += play::<Well>(2, 0, seed, 3).unwrap() as u32;
     }
     assert!(ties.iter().all(|t| *t > 0), "tie rounds played: {ties:?}");
     // Sprint orders a level paid place by a draw: two seats on the same cards often end level.
@@ -748,6 +804,8 @@ fn every_table_reaches_its_tie_round_in_some_heat_and_the_damaged_states_are_not
         + damaged::<DragonTiger>(5, 0, 7).unwrap()
         + damaged::<Craps>(5, 0, 7).unwrap();
     assert!(accepted > 10, "{accepted} damaged states were read back");
+    let well = damaged::<Well>(5, 0, 7).unwrap();
+    assert!(well > 2, "{well} damaged Well states were read back");
 }
 
 /// A Sprint heat of three seats; whether a level paid place was ordered by the last draw, its
