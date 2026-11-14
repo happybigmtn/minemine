@@ -174,9 +174,9 @@ fn taps(play: GameId, view: &Json, me: usize, variant: usize) -> Taps {
         };
     }
     if play == SKILL_HOLD_THE_LINE {
-        // No sparks: the page thinks of the bottom, settles on 3, taps 3 again (which backs
-        // nothing), and a depth past the shaft is refused on the page.
-        let choice = Action::new("d3");
+        // No sparks: the page thinks of the bottom, settles on a depth by the variant (3 first),
+        // taps it again (which backs nothing), and a depth past the shaft is refused on the page.
+        let choice = Action::new(&format!("d{}", [3, 4, 2, 1, 5, 3, 4, 2][variant % 8]));
         return Taps {
             taps: vec![Action::new("d6"), choice.clone(), choice.clone()],
             refused: Some((Action::new("d7"), "not allowed now")),
@@ -535,7 +535,7 @@ fn craps_is_played_from_a_page() {
 
 #[test]
 fn hold_the_line_is_played_from_a_page() {
-    a_page_plays(SKILL_HOLD_THE_LINE, 0);
+    a_page_plays_and_is_paid(SKILL_HOLD_THE_LINE);
 }
 
 #[test]
