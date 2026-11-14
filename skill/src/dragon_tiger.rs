@@ -118,7 +118,7 @@ pub fn configure(o: &Json) -> Result<Options, String> {
     read::option(o, "shown", 0, 0, 0)?;
     Ok(Options {
         ante: read::option(o, "ante", 2, 100_000, 100)?,
-        sparks: read::option(o, "sparks", 1, 5, 3)?,
+        sparks: read::option(o, "sparks", 0, 5, 3)?,
         spark_card: read::option(o, "sparkCard", 0, 1, 1)?,
         pick_ms: read::option(o, "pickMs", 100, 60_000, 13_000)?,
         open_ms: read::option(o, "openMs", 0, 60_000, 1200)?,

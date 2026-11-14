@@ -165,11 +165,11 @@ function optionsFor(which: number, n: number, rng: Rng): Record<string, unknown>
     ],
     [
       {}, { ante: 2 }, { ante: 100000, sparks: 5 }, { sparkCard: 0 }, { sparks: 1 }, { pickMs: 2000, openMs: 0, turnMs: 0, payMs: 0 },
-      { openMs: 1337, turnMs: 1001, payMs: 999 }, { sparkCard: 0, sparks: 2, ante: 33 }, { pickMs: 700, turnMs: 3 },
+      { openMs: 1337, turnMs: 1001, payMs: 999 }, { sparkCard: 0, sparks: 2, ante: 33 }, { pickMs: 700, turnMs: 3 }, { sparks: 0 },
     ],
     [
       {}, { rounds: 1 }, { rounds: 3, ante: 1 }, { rounds: 9, sparks: 5, finish: 5 }, { finish: 1 }, { marks: 0 }, { sparks: 1, ante: 100000 },
-      { betMs: 2000, openMs: 0, rollMs: 0, payMs: 0 }, { rounds: 5, rollMs: 777, openMs: 13, payMs: 1 }, { rounds: 2, finish: 3 },
+      { betMs: 2000, openMs: 0, rollMs: 0, payMs: 0 }, { rounds: 5, rollMs: 777, openMs: 13, payMs: 1 }, { rounds: 2, finish: 3 }, { sparks: 0 },
     ],
     [
       {}, { hands: 3 }, { hands: 10, ante: 7, finish: 5 }, { cap: 1 }, { cap: 9, ante: 1000000 }, { push: 0 }, { finish: 1, ante: 1 },

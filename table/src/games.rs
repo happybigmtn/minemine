@@ -385,6 +385,79 @@ impl Port for SkillBlackjack {
     }
 }
 
+/// The Well's cues against the round the state played. A pour (`pour`) carries the one `result`,
+/// the lamp at the water the state drew, and a `reach` for each seat to the bucket it gave up (or
+/// the spill); the pay (`pay`) a `win` and a `score` for each seat's gain, a `carry` of the pot
+/// only when nobody gained, and the place board's `rank`; an ask (`ask`) each seat's `ante` of the
+/// round's stake, or the tie round's `callout`. Any other kind, or a figure the state does not
+/// hold, is a gateway's own.
+fn well_cues_hold(s: &mine_skill::well::State, phase: &str, cues: &[Json]) -> bool {
+    let kind = |c: &Json| c.get("kind").and_then(Json::as_str).map(str::to_string);
+    let target = |c: &Json| c.get("target").and_then(Json::as_str).map(str::to_string);
+    let seat = |c: &Json| {
+        c.get("seat")
+            .and_then(Json::as_int)
+            .and_then(|i| usize::try_from(i).ok())
+            .filter(|&i| i < s.n)
+    };
+    match phase {
+        "pour" => {
+            let Some(p) = s.pour.as_ref() else {
+                return false;
+            };
+            let mut results = 0;
+            let fair = cues.iter().all(|c| match kind(c).as_deref() {
+                Some("result") => {
+                    results += 1;
+                    target(c).as_deref() == Some("well") && cue_amount(c) == Some(p.water)
+                }
+                Some("reach") => seat(c).is_some_and(|i| {
+                    let Some(Some(b)) = p.spent.get(i) else {
+                        return false;
+                    };
+                    let want = match p.asks.get(i) {
+                        Some(Some(_)) => format!("bucket{b}"),
+                        _ => "spill".to_string(),
+                    };
+                    target(c).as_deref() == Some(want.as_str())
+                }),
+                _ => false,
+            });
+            fair && results == 1
+        }
+        "pay" => {
+            let Some(p) = s.pour.as_ref() else {
+                return false;
+            };
+            let gain = |c: &Json| {
+                seat(c)
+                    .and_then(|i| p.gains.get(i).copied())
+                    .is_some_and(|g| g > 0 && cue_amount(c) == Some(g))
+            };
+            cues.iter().all(|c| match kind(c).as_deref() {
+                Some("win") | Some("score") => gain(c),
+                Some("carry") => {
+                    p.gains.iter().all(|&g| g == 0) && cue_amount(c) == Some(p.rolled + p.lost)
+                }
+                Some("rank") => true,
+                _ => false,
+            })
+        }
+        "ask" => {
+            let rolled = s.history.last().map_or(0, |p| p.rolled);
+            cues.iter().all(|c| match kind(c).as_deref() {
+                Some("ante") => {
+                    seat(c).is_some()
+                        && cue_amount(c).is_some_and(|a| a > 0 && rolled + s.n as i64 * a == s.pot)
+                }
+                Some("callout") => true,
+                _ => false,
+            })
+        }
+        _ => cues.is_empty(),
+    }
+}
+
 impl Port for SkillSprint {
     fn state_from_json(j: &Json) -> Option<Self::State> {
         mine_skill::sprint::state_from_json(j)
@@ -400,6 +473,11 @@ impl Port for SkillSprint {
 
     fn sealed_list(s: &Self::State, seat: Seat, actions: &[Action]) -> Result<Vec<Action>, String> {
         mine_skill::sprint::sealed_list(s, seat, actions)
+    }
+
+    /// Sprint gives no cues: any a gateway tells of are its own.
+    fn cues_hold(_: &Self::State, _: &str, cues: &[Json]) -> bool {
+        cues.is_empty()
     }
 
     fn mark_sealed(table: &mut Json, sealed: &[Seat]) {
@@ -420,11 +498,8 @@ impl Port for SkillWell {
         mine_skill::well::withheld(s, seat, rng)
     }
 
-    fn cues_hold(s: &Self::State, _: &str, cues: &[Json]) -> bool {
-        // The lamp rests at the water the state drew for this round's pour.
-        cues.iter()
-            .filter(|c| c.get("kind").and_then(Json::as_str) == Some("result"))
-            .all(|c| cue_amount(c).is_some() && cue_amount(c) == s.pour.as_ref().map(|p| p.water))
+    fn cues_hold(s: &Self::State, phase: &str, cues: &[Json]) -> bool {
+        well_cues_hold(s, phase, cues)
     }
 
     fn sealed_list(s: &Self::State, seat: Seat, actions: &[Action]) -> Result<Vec<Action>, String> {
@@ -1818,5 +1893,119 @@ mod hold_the_line_cues {
         // A ride's cues in a phase that plays no ride.
         let (_, s, cues) = played.iter().find(|(p, ..)| p == "show").unwrap();
         assert!(!hold_the_line_cues_hold(s, "pick", cues));
+    }
+}
+
+#[cfg(test)]
+mod well_and_sprint_cues {
+    use super::*;
+    use mine_core::{Cue, GameModule};
+
+    fn config(game: &str) -> HeatConfig {
+        HeatConfig {
+            game: game.into(),
+            seats: 6,
+            buy_in: "0".into(),
+            payout_bps: vec![6500, 3500],
+            scheme: None,
+            heats: None,
+            tally: None,
+            room: None,
+            options: Json::obj::<&str>([]),
+        }
+    }
+
+    /// Every phase of a heat, its id and the cues the game gave as it began, with the state.
+    fn heat<G: GameModule>(g: &G, game: &str, seed: i32) -> Vec<(String, G::State, Vec<Json>)>
+    where
+        G::State: Clone,
+    {
+        let mut rng = Rng::seeded(seed);
+        let mut s = g.init(&config(game), &mut rng).unwrap();
+        let mut out = Vec::new();
+        for step in 0..80 {
+            if g.done(&s) {
+                break;
+            }
+            for seat in 0..6 {
+                let legal = g.legal(&s, seat);
+                if legal.is_empty() {
+                    continue;
+                }
+                let spec = &legal[(seat + step) % legal.len()];
+                if let Ok(next) = g.apply(&s, seat, &Action::new(&spec.kind), 0) {
+                    s = next;
+                }
+            }
+            let (next, cues) = g.advance(&s, &mut rng);
+            s = next;
+            let phase = g.phase(&s).id;
+            out.push((phase, s.clone(), cues.iter().map(|c| c.to_json()).collect()));
+        }
+        out
+    }
+
+    fn with(cue: &Json, key: &str, value: Json) -> Json {
+        let Json::Obj(mut m) = cue.clone() else {
+            panic!()
+        };
+        m.insert(key.into(), value);
+        Json::Obj(m)
+    }
+
+    #[test]
+    fn the_wells_cues_hold_and_any_changed_figure_or_other_kind_does_not() {
+        let g = SkillWell::default();
+        let mut checked = 0;
+        for seed in [3, 7, 11, 19] {
+            let played = heat(&g, "the-well", seed);
+            assert!(played.iter().filter(|(p, ..)| p == "pour").count() >= 6);
+            for (phase, s, cues) in &played {
+                assert!(well_cues_hold(s, phase, cues), "{phase}: {cues:?}");
+                for (i, c) in cues.iter().enumerate() {
+                    let kind = c.get("kind").and_then(Json::as_str).unwrap();
+                    let mut bad = cues.clone();
+                    match kind {
+                        "result" | "win" | "score" | "carry" | "ante" => {
+                            bad[i] = with(c, "amount", Json::Int(cue_amount(c).unwrap() + 1))
+                        }
+                        "reach" => bad[i] = with(c, "target", Json::from("bucket99")),
+                        _ => continue,
+                    }
+                    checked += 1;
+                    assert!(!well_cues_hold(s, phase, &bad), "{phase}: {kind} changed and still held");
+                }
+                let odd = Cue::new("spin", 0, 100).amount(3).to_json();
+                assert!(!well_cues_hold(s, phase, &[cues.clone(), vec![odd]].concat()));
+                if phase == "pour" {
+                    // A pour with no result, or with two.
+                    let none: Vec<Json> = cues
+                        .iter()
+                        .filter(|c| c.get("kind").and_then(Json::as_str) != Some("result"))
+                        .cloned()
+                        .collect();
+                    assert!(!well_cues_hold(s, phase, &none));
+                    let res = cues
+                        .iter()
+                        .find(|c| c.get("kind").and_then(Json::as_str) == Some("result"))
+                        .unwrap();
+                    assert!(!well_cues_hold(s, phase, &[cues.clone(), vec![res.clone()]].concat()));
+                }
+            }
+        }
+        assert!(checked > 50, "{checked} figures changed");
+    }
+
+    #[test]
+    fn sprint_gives_no_cues_so_any_cue_is_a_gateways_own() {
+        let g = SkillSprint::default();
+        let played = heat(&g, "sprint", 5);
+        assert!(played.len() >= 8);
+        for (phase, s, cues) in &played {
+            assert!(cues.is_empty(), "{phase}: {cues:?}");
+            assert!(<SkillSprint as Port>::cues_hold(s, phase, cues));
+            let odd = Cue::new("result", 0, 100).amount(3).to_json();
+            assert!(!<SkillSprint as Port>::cues_hold(s, phase, &[odd]));
+        }
     }
 }

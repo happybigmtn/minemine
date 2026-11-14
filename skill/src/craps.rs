@@ -496,7 +496,7 @@ pub fn configure(o: &Json) -> Result<Options, String> {
     Ok(Options {
         rounds: read::option(o, "rounds", 1, 30, 8)?,
         ante: read::option(o, "ante", 1, 100_000, 100)?,
-        sparks: read::option(o, "sparks", 1, 5, 3)?,
+        sparks: read::option(o, "sparks", 0, 5, 3)?,
         finish: read::option(o, "finish", 1, 5, 2)?,
         marks: read::option(o, "marks", 0, 1, 1)?,
         bet_ms: read::option(o, "betMs", 100, 60_000, 12_000)?,
