@@ -1958,9 +1958,11 @@ name = "mine-house"
 version = "0.1.0"
 dependencies = [
  "mine-core",
+ "mine-edge-rules",
  "mine-kernel",
  "mine-table",
  "proptest",
+ "serde_json",
 ]
 
 [[package]]
@@ -1998,6 +2000,7 @@ dependencies = [
  "commonware-utils",
  "draupnir-mining",
  "mine-core",
+ "mine-edge-rules",
  "mine-house",
  "mine-kernel",
  "mine-registry",

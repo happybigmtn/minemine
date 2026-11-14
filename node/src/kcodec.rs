@@ -424,14 +424,19 @@ pub fn tx_body(w: &mut Writer, body: &TxBody) {
             round,
             game,
             stake,
-            cover,
+            max_profit,
+            cost,
+            cost_frac,
         } => {
             w.u8(25);
             w.u64(*round);
             w.u32(game.0);
             w.u128(*stake);
-            w.u128(*cover);
+            w.u128(*max_profit);
+            w.u128(*cost);
+            w.u128(*cost_frac);
         }
+        TxBody::HouseClaim => w.u8(26),
         TxBody::FwdOpen {
             side: s,
             mine,
@@ -741,8 +746,11 @@ pub fn read_tx_body(r: &mut Reader<'_>) -> Option<TxBody> {
             round: r.u64()?,
             game: mine_kernel::GameId(r.u32()?),
             stake: r.u128()?,
-            cover: r.u128()?,
+            max_profit: r.u128()?,
+            cost: r.u128()?,
+            cost_frac: r.u128()?,
         },
+        26 => TxBody::HouseClaim,
         21 => TxBody::FwdOpen {
             side: read_side(r)?,
             mine: r.u128()?,
@@ -1226,9 +1234,16 @@ pub fn globals(s: &State) -> Vec<u8> {
         positions: _,
         settled: _,
         rewards: _,
-        // The house bank and its rounds are leaves of their own (`house_bank`, `house_round`).
+        // The house and each of its collections are leaves of their own (`house_bank`,
+        // `house_round`, `house_queued`, `house_exposure`, `edge_account`, `house_pending`,
+        // `house_close`).
         house: _,
         house_rounds: _,
+        house_queue: _,
+        house_tables: _,
+        house_edge: _,
+        house_pending: _,
+        house_closes: _,
     } = s;
     let mut w = Writer::default();
     w.u64(*height);
@@ -1614,57 +1629,176 @@ pub fn read_globals(s: &mut State, leaf: &[u8]) -> bool {
     go(s, &mut Reader::new(leaf)).is_some()
 }
 
-/// The house bank's leaf (`docs/build/HOUSE-API.md`, "Read paths"): free, covers, loaned, repaid,
-/// credited, won, lost and fees as 16 bytes each, then the next round's number as 8.
+/// The house's leaf (`docs/build/HOUSE-API.md`, "Leaves"): cash, retained, allocation, won,
+/// paid, queue debt (16 bytes each), queue head and tail (8 each), open profit (16), the next
+/// round (8), the day's won and lost (16 each), the last day closed plus one (8), eligible and
+/// issued EDGE (16 each), the index, its carry, committed and claimed (16 each), and the games
+/// switched on (4).
 pub fn house_bank(b: &mine_kernel::HouseBank) -> Vec<u8> {
     let mut w = Writer::default();
-    for v in [
-        b.free, b.covers, b.loaned, b.repaid, b.credited, b.won, b.lost, b.fees,
-    ] {
+    for v in [b.cash, b.retained, b.allocation, b.won, b.paid, b.queue_debt] {
         w.u128(v);
     }
+    w.u64(b.queue_head);
+    w.u64(b.queue_tail);
+    w.u128(b.open_profit);
     w.u64(b.next_round);
+    w.u128(b.day_won);
+    w.u128(b.day_lost);
+    w.u64(b.closed);
+    for v in [b.supply, b.issued, b.index, b.carry, b.committed, b.claimed] {
+        w.u128(v);
+    }
+    w.u32(b.games);
     w.0
 }
 
-/// The house bank from its leaf.
+/// The house from its leaf.
 pub fn read_house_bank(bytes: &[u8]) -> Option<mine_kernel::HouseBank> {
     let mut r = Reader::new(bytes);
     let b = mine_kernel::HouseBank {
-        free: r.u128()?,
-        covers: r.u128()?,
-        loaned: r.u128()?,
-        repaid: r.u128()?,
-        credited: r.u128()?,
+        cash: r.u128()?,
+        retained: r.u128()?,
+        allocation: r.u128()?,
         won: r.u128()?,
-        lost: r.u128()?,
-        fees: r.u128()?,
+        paid: r.u128()?,
+        queue_debt: r.u128()?,
+        queue_head: r.u64()?,
+        queue_tail: r.u64()?,
+        open_profit: r.u128()?,
         next_round: r.u64()?,
+        day_won: r.u128()?,
+        day_lost: r.u128()?,
+        closed: r.u64()?,
+        supply: r.u128()?,
+        issued: r.u128()?,
+        index: r.u128()?,
+        carry: r.u128()?,
+        committed: r.u128()?,
+        claimed: r.u128()?,
+        games: r.u32()?,
     };
     r.done().then_some(b)
 }
 
-/// An open house round's money, as the kernel holds it: the account, the game, the stake, the
-/// cover and the time it opened.
+/// An open book's money, as the kernel holds it: the account, the game, the stake, the frozen
+/// maximum profit, C whole and its remainder, and the time it opened.
 pub fn house_round(x: &mine_kernel::HouseRound) -> Vec<u8> {
     let mut w = Writer::default();
     w.fixed(&x.account.0);
     w.u32(x.game.0);
     w.u128(x.stake);
-    w.u128(x.cover);
+    w.u128(x.max_profit);
+    w.u128(x.cost);
+    w.u128(x.cost_frac);
     w.u64(x.opened_ms);
     w.0
 }
 
-/// An open house round's money from its leaf.
+/// An open book's money from its leaf.
 pub fn read_house_round(bytes: &[u8]) -> Option<mine_kernel::HouseRound> {
     let mut r = Reader::new(bytes);
     let x = mine_kernel::HouseRound {
         account: AccountId(r.arr()?),
         game: mine_kernel::GameId(r.u32()?),
         stake: r.u128()?,
-        cover: r.u128()?,
+        max_profit: r.u128()?,
+        cost: r.u128()?,
+        cost_frac: r.u128()?,
         opened_ms: r.u64()?,
     };
     r.done().then_some(x)
+}
+
+/// A waiting winner's leaf: the account, what is still owed, the book.
+pub fn house_queued(q: &mine_kernel::Queued) -> Vec<u8> {
+    let mut w = Writer::default();
+    w.fixed(&q.account.0);
+    w.u128(q.owed);
+    w.u64(q.round);
+    w.0
+}
+
+/// A waiting winner from its leaf.
+pub fn read_house_queued(bytes: &[u8]) -> Option<mine_kernel::Queued> {
+    let mut r = Reader::new(bytes);
+    let q = mine_kernel::Queued {
+        account: AccountId(r.arr()?),
+        owed: r.u128()?,
+        round: r.u64()?,
+    };
+    r.done().then_some(q)
+}
+
+/// A game's open exposure: open maximum profit (16), the hour (8), the hour's accepted maximum
+/// profit (16).
+pub fn house_exposure(x: &mine_kernel::Exposure) -> Vec<u8> {
+    let mut w = Writer::default();
+    w.u128(x.open);
+    w.u64(x.hour);
+    w.u128(x.hour_profit);
+    w.0
+}
+
+/// A game's open exposure from its leaf.
+pub fn read_house_exposure(bytes: &[u8]) -> Option<mine_kernel::Exposure> {
+    let mut r = Reader::new(bytes);
+    let x = mine_kernel::Exposure {
+        open: r.u128()?,
+        hour: r.u64()?,
+        hour_profit: r.u128()?,
+    };
+    r.done().then_some(x)
+}
+
+/// An account's EDGE leaf: its pending units by day (a count, then the day and units of each),
+/// eligible units, the credit's remainder, the checkpoint, MINE accrued and its remainder, and
+/// MINE claimed. As stored: a read settles it to the last close with `mine_kernel::house::settled`.
+pub fn edge_account(a: &mine_kernel::EdgeAccount) -> Vec<u8> {
+    let mut w = Writer::default();
+    w.count(a.pending.len());
+    for (day, units) in &a.pending {
+        w.u64(*day);
+        w.u128(*units);
+    }
+    for v in [
+        a.eligible,
+        a.frac,
+        a.checkpoint,
+        a.accrued,
+        a.accrued_frac,
+        a.claimed,
+    ] {
+        w.u128(v);
+    }
+    w.0
+}
+
+/// An account's EDGE from its leaf.
+pub fn read_edge_account(bytes: &[u8]) -> Option<mine_kernel::EdgeAccount> {
+    let mut r = Reader::new(bytes);
+    let mut pending = Vec::new();
+    for _ in 0..r.count_of(24)? {
+        pending.push((r.u64()?, r.u128()?));
+    }
+    let a = mine_kernel::EdgeAccount {
+        pending,
+        eligible: r.u128()?,
+        frac: r.u128()?,
+        checkpoint: r.u128()?,
+        accrued: r.u128()?,
+        accrued_frac: r.u128()?,
+        claimed: r.u128()?,
+    };
+    r.done().then_some(a)
+}
+
+/// A 16-byte amount's leaf: EDGE pending by day, or the index after a day's close.
+pub fn amount_leaf(v: u128) -> Vec<u8> {
+    v.to_be_bytes().to_vec()
+}
+
+/// A 16-byte amount from its leaf.
+pub fn read_amount_leaf(bytes: &[u8]) -> Option<u128> {
+    Some(u128::from_be_bytes(bytes.try_into().ok()?))
 }

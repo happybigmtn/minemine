@@ -1,16 +1,20 @@
-//! House mode as JSON, for the gateway and the web light client: an open round with its prices,
-//! a settled round, an account's totals and the bank (`docs/build/HOUSE-API.md`, "JSON").
-//! Amounts are decimal strings of the smallest unit; fractions are `"n/d"` strings.
+//! The casino as JSON, for the gateway, the agent catalogue and the web light client
+//! (`docs/build/HOUSE-API.md`, "JSON"). Amounts are decimal strings of the smallest unit (10^-18
+//! MINE, or of an EDGE); fractions are `"n/d"` strings. Everything here is computed from proven
+//! leaves or from the vendored rules, never from a figure the page sent.
 
-use crate::games::{self, Bet};
-use crate::round::Play;
+use crate::games::{self, Bet, Entry, QUANTUM};
+use crate::round::{self, Quote};
 use crate::state::{Record, Round, Stage, Totals};
 use mine_core::{hex, Json};
-use mine_kernel::state::HouseBank;
-use mine_kernel::HouseParams;
+use mine_kernel::{EdgeAccount, GameId, HouseBank, HouseParams, Queued, State as Kernel};
 
 fn amount(v: u128) -> Json {
     Json::Str(v.to_string())
+}
+
+fn frac(num: u128, den: u128) -> Json {
+    Json::Str(format!("{num}/{den}"))
 }
 
 fn bets(list: &[Bet]) -> Json {
@@ -18,7 +22,7 @@ fn bets(list: &[Bet]) -> Json {
         list.iter()
             .map(|b| {
                 Json::obj([
-                    ("kind", Json::Str(b.kind.to_string())),
+                    ("kind", Json::Int(b.kind as i64)),
                     ("amount", amount(b.amount)),
                 ])
             })
@@ -26,131 +30,221 @@ fn bets(list: &[Bet]) -> Json {
     )
 }
 
-/// An open round, with what each choice open to it pays.
+/// One catalogue row.
+pub fn entry(e: &Entry) -> Json {
+    Json::obj([
+        ("kind", Json::Int(e.kind as i64)),
+        ("label", Json::Str(e.label.clone())),
+        ("mnemonic", Json::Str(e.mnemonic.clone())),
+        ("wager", Json::Str(e.wager.into())),
+        ("pays", Json::Str(format!("{} to 1", e.pays))),
+        ("profitPerUnit", Json::Int(e.pays as i64)),
+        ("halfBackOnTie", Json::Bool(e.half_on_tie)),
+        ("edge", frac(e.edge.num, e.edge.den)),
+        ("removable", Json::Bool(e.removable)),
+    ])
+}
+
+/// A game's whole catalogue, with its limits: what an agent needs to play it.
+pub fn catalogue(game: GameId) -> Json {
+    Json::obj([
+        ("game", Json::Int(i64::from(game.0))),
+        (
+            "name",
+            Json::Str(games::name(game).unwrap_or("unknown").into()),
+        ),
+        ("leastBet", amount(games::LEAST_BET)),
+        ("quantum", amount(QUANTUM)),
+        ("mostBets", Json::Int(games::MOST_BETS as i64)),
+        (
+            "bets",
+            Json::Arr(games::catalogue(game).iter().map(entry).collect()),
+        ),
+    ])
+}
+
+/// A book's quote as the kernel would freeze it, or the reason it is refused.
+pub fn quote(game: GameId, list: &[Bet]) -> Json {
+    match round::quote(game, list) {
+        Ok(q) => quote_json(&q),
+        Err(e) => Json::obj([("error", Json::Str(e.into()))]),
+    }
+}
+
+fn quote_json(q: &Quote) -> Json {
+    Json::obj([
+        ("stake", amount(q.stake)),
+        ("maxProfit", amount(q.max_profit)),
+        ("cost", amount(q.cost)),
+        ("costFrac", amount(q.cost_frac)),
+    ])
+}
+
+/// An open round.
 pub fn round(r: &Round) -> Json {
     let stage = match r.stage {
-        Stage::Seed { target, .. } => Json::obj([
+        Stage::Seed { target } => Json::obj([
             ("is", Json::Str("seed".into())),
             ("term", Json::Str(target.term.to_string())),
             ("view", Json::Str(target.view.to_string())),
         ]),
-        Stage::Choose { until } => Json::obj([
-            ("is", Json::Str("choose".into())),
-            ("untilMs", Json::Str(until.to_string())),
-        ]),
         Stage::Settling => Json::obj([("is", Json::Str("settling".into()))]),
         Stage::Broken => Json::obj([("is", Json::Str("returning".into()))]),
     };
-    let play = match &r.play {
-        Play::Fresh => Json::Null,
-        Play::Floor(floor) => Json::obj([
-            ("floor", Json::Int(i64::from(*floor))),
-            (
-                "cards",
-                Json::Arr(
-                    (1..=8u8)
-                        .filter(|c| games::sprint_playable(*floor, *c))
-                        .map(|c| {
-                            let k = games::sprint_stays(*floor, c);
-                            Json::obj([
-                                ("card", Json::Int(i64::from(c))),
-                                ("stays", Json::Int(k as i64)),
-                                ("pays", Json::Str(crate::frac::Ratio::new(5, k).text())),
-                            ])
-                        })
-                        .collect(),
-                ),
-            ),
-            (
-                "default",
-                Json::Int(i64::from(games::sprint_default(*floor))),
-            ),
-        ]),
-        Play::Hand(h) => Json::obj([
-            (
-                "cards",
-                Json::Arr(h.cards.iter().map(|c| Json::Int(i64::from(*c))).collect()),
-            ),
-            ("up", Json::Int(i64::from(h.up))),
-            ("total", Json::Int(i64::from(h.total()))),
-            ("ride", Json::Str(h.ride.text())),
-            ("stand", Json::Str(h.stand_return().text())),
-            ("hit", Json::Str(h.hit_price().text())),
-            ("mayHit", Json::Bool(h.may_hit())),
-        ]),
-    };
     Json::obj([
-        ("round", Json::Str(r.id.to_string())),
+        ("id", Json::Str(r.id.to_string())),
         ("account", Json::Str(hex(&r.account.0))),
         ("game", Json::Int(i64::from(r.game.0))),
         ("bets", bets(&r.bets)),
-        ("stake", amount(r.stake)),
-        ("cover", amount(r.cover)),
-        ("step", Json::Int(i64::from(r.step))),
+        ("quote", quote_json(&r.quote)),
+        ("height", Json::Str(r.height.to_string())),
         ("stage", stage),
-        ("play", play),
     ])
 }
 
 /// A settled round.
 pub fn record(x: &Record) -> Json {
     Json::obj([
-        ("round", Json::Str(x.id.to_string())),
+        ("id", Json::Str(x.id.to_string())),
         ("game", Json::Int(i64::from(x.game.0))),
         ("bets", bets(&x.bets)),
         (
             "returns",
             Json::Arr(x.returns.iter().map(|v| amount(*v)).collect()),
         ),
-        ("returned", amount(x.returns.iter().sum())),
-        (
-            "outcome",
-            Json::Arr(x.outcome.iter().map(|v| Json::Int(i64::from(*v))).collect()),
-        ),
-        ("fee", amount(x.fee)),
-        ("saved", Json::Str(x.saved.to_string())),
+        ("outcome", Json::Str(hex(&x.outcome))),
+        ("edge", amount(x.edge)),
+        ("paid", amount(x.paid)),
+        ("queued", amount(x.queued)),
         ("height", Json::Str(x.height.to_string())),
     ])
 }
 
-/// An account's totals at a table.
+/// An account's totals at a game.
 pub fn totals(t: &Totals) -> Json {
     Json::obj([
         ("rounds", Json::Str(t.rounds.to_string())),
         ("staked", amount(t.staked)),
         ("returned", amount(t.returned)),
-        ("fees", amount(t.fees)),
-        ("saved", Json::Str(t.saved.to_string())),
+        ("edge", amount(t.edge)),
     ])
 }
 
-/// The bank, and the largest stake an even-money bet and a 36x bet may have against it now.
+/// The house: its money, its tier, its queue's length and its EDGE (from its leaf and the
+/// parameters).
 pub fn bank(b: &HouseBank, p: &HouseParams) -> Json {
-    let most = |num: u128, den: u128| {
-        amount(mine_kernel::house::largest_stake(
-            b.free,
-            b.covers,
-            num,
-            den,
-            p.limit_ppm,
-            p.covers_bps,
-        ))
+    let equity = b.cash.saturating_sub(b.queue_debt);
+    let tier = if equity < p.tier2_from {
+        1
+    } else if equity < p.tier3_from {
+        2
+    } else {
+        3
     };
     Json::obj([
-        ("free", amount(b.free)),
-        ("covers", amount(b.covers)),
-        ("loaned", amount(b.loaned)),
-        ("repaid", amount(b.repaid)),
-        ("credited", amount(b.credited)),
+        ("cash", amount(b.cash)),
+        ("equity", amount(equity)),
+        ("tier", Json::Int(tier)),
+        ("capacity", amount(equity.max(p.k_min))),
+        ("retained", amount(b.retained)),
+        ("allocation", amount(b.allocation)),
         ("won", amount(b.won)),
-        ("lost", amount(b.lost)),
-        ("fees", amount(b.fees)),
+        ("paid", amount(b.paid)),
+        ("queueDebt", amount(b.queue_debt)),
+        ("queueHead", Json::Str(b.queue_head.to_string())),
+        ("queueTail", Json::Str(b.queue_tail.to_string())),
+        ("openProfit", amount(b.open_profit)),
         ("nextRound", Json::Str(b.next_round.to_string())),
-        ("feeBps", Json::Int(i64::from(p.fee_bps))),
-        ("limitPpm", Json::Int(i64::from(p.limit_ppm))),
-        ("coversBps", Json::Int(i64::from(p.covers_bps))),
-        ("minStake", amount(p.min_stake)),
-        ("largestEven", most(2, 1)),
-        ("largest36", most(36, 1)),
+        ("dayWon", amount(b.day_won)),
+        ("dayLost", amount(b.day_lost)),
+        ("closed", Json::Str(b.closed.to_string())),
+        ("eligibleEdge", amount(b.supply)),
+        ("issuedEdge", amount(b.issued)),
+        ("index", amount(b.index)),
+        ("committed", amount(b.committed)),
+        ("claimed", amount(b.claimed)),
+        ("games", Json::Int(i64::from(b.games))),
+        ("tier2From", amount(p.tier2_from)),
+        ("tier3From", amount(p.tier3_from)),
+        ("floor", amount(p.floor)),
+        ("kMin", amount(p.k_min)),
+        ("genesisStake", amount(p.genesis_stake)),
+        ("sunsetDay", Json::Str(p.sunset_day.to_string())),
+        ("leastBook", amount(p.min_stake)),
+    ])
+}
+
+/// An account's EDGE, settled to the last close: pending by day, eligible, and the MINE it may
+/// claim.
+pub fn edge(a: &EdgeAccount) -> Json {
+    Json::obj([
+        (
+            "pending",
+            Json::Arr(
+                a.pending
+                    .iter()
+                    .map(|(day, units)| {
+                        Json::obj([
+                            ("day", Json::Str(day.to_string())),
+                            ("units", amount(*units)),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
+        (
+            "pendingTotal",
+            amount(a.pending.iter().map(|(_, u)| *u).sum()),
+        ),
+        ("eligible", amount(a.eligible)),
+        ("claimable", amount(a.accrued)),
+        ("claimableFrac", amount(a.accrued_frac)),
+        ("claimed", amount(a.claimed)),
+        ("checkpoint", amount(a.checkpoint)),
+    ])
+}
+
+/// A waiting winner.
+pub fn queued(entry: u64, q: &Queued, head: u64) -> Json {
+    Json::obj([
+        ("entry", Json::Str(entry.to_string())),
+        ("account", Json::Str(hex(&q.account.0))),
+        ("owed", amount(q.owed)),
+        ("round", Json::Str(q.round.to_string())),
+        ("place", Json::Str((entry - head.min(entry) + 1).to_string())),
+    ])
+}
+
+/// The largest stake one bet of `kind` alone would be accepted at now, by A1 to A4: the
+/// kernel's headroom divided by the bet's profit per unit, down to the quantum. `None` for an
+/// unknown bet; zero when the house takes none.
+pub fn largest_stake(k: &Kernel, game: GameId, kind: u64) -> Option<u128> {
+    let t = games::target(game, kind)?;
+    if !mine_kernel::house::is_on(k, game) {
+        return Some(0);
+    }
+    let room = mine_kernel::house::headroom(k, game);
+    let most = room / games::pays(t).max(1);
+    Some(most - most % QUANTUM)
+}
+
+/// The largest stake of every bet of a game now, in catalogue order.
+pub fn limits(k: &Kernel, game: GameId) -> Json {
+    Json::obj([
+        ("game", Json::Int(i64::from(game.0))),
+        ("on", Json::Bool(mine_kernel::house::is_on(k, game))),
+        (
+            "headroom",
+            amount(mine_kernel::house::headroom(k, game)),
+        ),
+        (
+            "largest",
+            Json::Arr(
+                games::catalogue(game)
+                    .iter()
+                    .map(|e| amount(largest_stake(k, game, e.kind).unwrap_or(0)))
+                    .collect(),
+            ),
+        ),
     ])
 }

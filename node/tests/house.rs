@@ -1,19 +1,27 @@
-//! House mode through the node (GDD decision 143; `docs/build/HOUSE-API.md`): a bet held by the
-//! kernel, drawn from the seed of the view after its block, settled with the fee to stakers, and
-//! the account's house leaf written, every leaf under the root; a bare kernel bet refused;
-//! Blackjack's choice; a snapshot with a round open.
+//! The casino through the node (`docs/build/CASINO-SPEC.md`; `docs/build/HOUSE-API.md`): a book
+//! quoted by the casino layer and held by the kernel, drawn from the seed of the view after its
+//! block, settled by the engine's rules, its EDGE issued, and every leaf under the root; a bare
+//! kernel book and a bad book refused; EDGE eligible after a close and claimed in the general
+//! lane; a snapshot with a round open.
 use commonware_cryptography::{ed25519, Signer as _};
-use mine_house::games::{BLACKJACK, ROULETTE};
-use mine_house::{Bet, HouseAct, HouseBet, Stage};
+use mine_house::games::{dt, DRAGON_TIGER, ROULETTE};
+use mine_house::{Bet, HouseAct, HouseBet};
 use mine_kernel::{AccountId, GameId, TxBody, MINE};
 use mine_node::{
     exec::Outcome,
-    local::Local,
+    local::{Local, Tuning},
     sim::Sim,
-    types::{key_of, Call},
+    types::{key_of, Call, Lane},
 };
 
+/// A day of 24 hours of 10 seconds: closes come within a test.
+const HOUR_MS: u64 = 10_000;
+
 fn sim() -> Sim {
+    mine_node::local::tune(Tuning {
+        hour_ms: Some(HOUR_MS),
+        ..Tuning::default()
+    });
     let mut sim = Sim::new(Local {
         validators: 4,
         players: 4,
@@ -35,10 +43,13 @@ fn account(key: &ed25519::PrivateKey) -> AccountId {
     AccountId(key_of(&key.public_key()))
 }
 
-fn bet(game: GameId, kind: u64, amount: u128) -> Call {
+fn book(game: GameId, bets: &[(u64, u128)]) -> Call {
     Call::HouseBet(HouseBet {
         game,
-        bets: vec![Bet { kind, amount }],
+        bets: bets
+            .iter()
+            .map(|&(kind, amount)| Bet { kind, amount })
+            .collect(),
     })
 }
 
@@ -48,160 +59,193 @@ fn ok(outcome: &Outcome) {
     }
 }
 
-#[test]
-fn a_house_bet_settles_from_the_next_views_seed_and_writes_the_leaf() {
-    let mut sim = sim();
-    let player = sim.local.player_key(0);
-    let who = account(&player);
-    assert!(
-        sim.chain.kernel.house.free >= 1_000_000 * MINE,
-        "the bank took its loan"
-    );
-    let before = sim.chain.kernel.accounts[&who].mine;
-    let txs = sim.sign(vec![(&player, bet(ROULETTE, (1 << 18) - 1, MINE))]);
-    let first = sim.block(200, txs);
-    ok(&first);
-    assert_eq!(sim.chain.kernel.accounts[&who].mine, before - MINE);
-    assert_eq!(sim.chain.houses.rounds().count(), 1);
-    // The next block carries the seed the round waits for, and settles it.
-    let mut settled = false;
-    for _ in 0..3 {
-        sim.block(200, vec![]);
+/// Blocks until the casino layer holds no open round.
+fn until_settled(sim: &mut Sim) {
+    for _ in 0..5 {
         if sim.chain.houses.rounds().count() == 0 {
-            settled = true;
-            break;
+            return;
         }
+        sim.block(200, vec![]);
     }
-    assert!(settled, "the round settled");
-    let record = &sim.chain.houses.recent(&who)[0];
-    let returned: u128 = record.returns.iter().sum();
-    assert!(returned == 0 || returned == 2 * MINE);
-    assert_eq!(record.fee, if returned > 0 { MINE / 50 } else { 0 });
-    assert_eq!(
-        sim.chain.kernel.accounts[&who].mine,
-        before - MINE + returned - record.fee
-    );
-    let totals = sim.chain.houses.totals(&who, ROULETTE);
-    assert_eq!(
-        (totals.rounds, totals.staked, totals.fees),
-        (1, MINE, record.fee)
-    );
-    // The leaves are under the root and read back.
-    for key in [
-        mine_house::state::totals_key(&who, ROULETTE),
-        mine_house::state::recent_key(&who),
-    ] {
-        let (leaf, _) = sim.chain.prove(&mine_node::exec::house_key(&key));
-        assert!(leaf.is_some());
-    }
-    assert!(sim
-        .chain
-        .prove(&mine_node::exec::house_bank_key())
-        .0
-        .is_some());
+    assert_eq!(sim.chain.houses.rounds().count(), 0, "the round settled");
 }
 
 #[test]
-fn a_bare_kernel_house_bet_is_refused() {
+fn a_roulette_book_settles_from_the_next_views_seed_and_earns_its_edge() {
+    let mut sim = sim();
+    let player = sim.local.player_key(0);
+    let who = account(&player);
+    assert_eq!(sim.chain.kernel.house.cash, 100_000_000 * MINE);
+    let before = sim.chain.kernel.accounts[&who].mine;
+    // Straight up on 17 and Red, a MINE each.
+    let seventeen = mine_house::games::roster()
+        .iter()
+        .position(|b| *b == mine_edge_rules::american_roulette::Bet::Straight(
+            mine_edge_rules::american_roulette::Pocket::Number(17),
+        ))
+        .unwrap() as u64;
+    let red = 153;
+    assert_eq!(mine_house::games::roster()[red as usize], mine_edge_rules::american_roulette::Bet::Red);
+    let txs = sim.sign(vec![(&player, book(ROULETTE, &[(seventeen, MINE), (red, MINE)]))]);
+    ok(&sim.block(200, txs));
+    assert_eq!(sim.chain.kernel.accounts[&who].mine, before - 2 * MINE);
+    let open = sim.chain.houses.rounds().next().expect("an open round").clone();
+    // C = 2 MINE x 1/19, frozen at acceptance.
+    assert_eq!(open.quote.cost, 2 * MINE / 19);
+    // 17 is black: a straight-up win less the Red stake.
+    assert_eq!(open.quote.max_profit, 34 * MINE);
+    until_settled(&mut sim);
+    let record = &sim.chain.houses.recent(&who)[0];
+    let returned: u128 = record.returns.iter().sum();
+    let pocket = mine_edge_rules::american_roulette::Pocket::from_index(record.outcome[0]);
+    let expect = mine_house::round::settle(
+        ROULETTE,
+        &[Bet { kind: seventeen, amount: MINE }, Bet { kind: red, amount: MINE }],
+        &mine_house::round::Drawn::Pocket(pocket),
+    )
+    .unwrap();
+    assert_eq!(record.returns, expect.returns, "the engine's settlement");
+    assert_eq!(record.edge, 2 * MINE / 19);
+    assert_eq!(sim.chain.kernel.accounts[&who].mine, before - 2 * MINE + returned);
+    let totals = sim.chain.houses.totals(&who, ROULETTE);
+    assert_eq!((totals.rounds, totals.staked, totals.edge), (1, 2 * MINE, 2 * MINE / 19));
+    // EDGE is pending, from the day it settled.
+    let edge = mine_kernel::house::edge_of(&sim.chain.kernel, &who);
+    assert_eq!(edge.pending.iter().map(|(_, u)| *u).sum::<u128>(), 2 * MINE / 19);
+    // The leaves are under the root and read back.
+    for key in [
+        mine_node::exec::house_key(&mine_house::state::totals_key(&who, ROULETTE)),
+        mine_node::exec::house_key(&mine_house::state::recent_key(&who)),
+        mine_node::exec::house_bank_key(),
+        mine_node::exec::edge_key(&who),
+        mine_node::exec::house_pending_key(sim.chain.kernel.day),
+    ] {
+        let (leaf, _) = sim.chain.prove(&key);
+        assert!(leaf.is_some(), "{key:?}");
+    }
+    let leaf = sim.chain.prove(&mine_node::exec::edge_key(&who)).0.unwrap();
+    assert_eq!(mine_node::kcodec::read_edge_account(&leaf), sim.chain.kernel.house_edge.get(&who).cloned());
+}
+
+#[test]
+fn a_dragon_tiger_book_settles_by_the_engines_rule() {
+    let mut sim = sim();
+    let player = sim.local.player_key(1);
+    let who = account(&player);
+    let bets = [(dt::DRAGON, 2 * MINE), (dt::TIGER, MINE), (dt::TIE, MINE / 2)];
+    let txs = sim.sign(vec![(&player, book(DRAGON_TIGER, &bets))]);
+    ok(&sim.block(200, txs));
+    until_settled(&mut sim);
+    let record = sim.chain.houses.recent(&who)[0].clone();
+    let o = &record.outcome;
+    let card = |rank, suit| mine_edge_rules::card::Card { rank, suit };
+    let drawn = mine_house::round::Drawn::Cards(mine_edge_rules::dragon_tiger::Round {
+        dragon: card(o[0], o[1]),
+        tiger: card(o[2], o[3]),
+    });
+    let list: Vec<Bet> = bets.iter().map(|&(kind, amount)| Bet { kind, amount }).collect();
+    assert_eq!(
+        record.returns,
+        mine_house::round::settle(DRAGON_TIGER, &list, &drawn).unwrap().returns
+    );
+    // C: 3 MINE x 31/830 and half a MINE x 43/415.
+    let q = mine_house::round::quote(DRAGON_TIGER, &list).unwrap();
+    assert_eq!(record.edge, q.cost);
+}
+
+#[test]
+fn a_bare_kernel_book_and_a_bad_book_are_refused() {
     let mut sim = sim();
     let player = sim.local.player_key(1);
     let body = TxBody::HouseBet {
         round: 0,
         game: ROULETTE,
         stake: MINE,
-        cover: 0,
+        max_profit: 0,
+        cost: MINE,
+        cost_frac: 0,
     };
     let txs = sim.sign(vec![(&player, Call::Kernel(body))]);
     let out = sim.block(200, txs);
     assert_eq!(out.receipts[0].why, "node/bare-house-bet");
-    let txs = sim.sign(vec![(&player, bet(ROULETTE, 0, MINE))]);
+    for (call, why) in [
+        (book(ROULETTE, &[(159, MINE)]), "house/no-such-bet"),
+        (book(ROULETTE, &[(0, MINE / 20)]), "house/stake"),
+        (book(GameId(6), &[(0, MINE)]), "house/no-such-game"),
+        (book(DRAGON_TIGER, &[(4, MINE)]), "house/no-such-bet"),
+    ] {
+        let txs = sim.sign(vec![(&player, call)]);
+        let out = sim.block(200, txs);
+        assert_eq!(out.receipts[0].why, why);
+    }
+    // No game of this slice takes a choice.
+    let txs = sim.sign(vec![(&player, book(ROULETTE, &[(0, MINE)]))]);
+    ok(&sim.block(200, txs));
+    let round = sim.chain.houses.rounds().next().unwrap().id;
+    let txs = sim.sign(vec![(
+        &player,
+        Call::HouseAct(HouseAct {
+            round,
+            step: 0,
+            action: 0,
+        }),
+    )]);
     let out = sim.block(200, txs);
-    assert_eq!(out.receipts[0].why, "house/bad-bets");
+    assert_eq!(out.receipts[0].why, "house/not-now");
 }
 
 #[test]
-fn blackjack_waits_for_a_choice_and_a_snapshot_keeps_the_round() {
+fn edge_becomes_eligible_after_a_close_and_a_claim_lands_in_the_balance() {
     let mut sim = sim();
     let player = sim.local.player_key(2);
     let who = account(&player);
-    // Deal until a hand that may hit is waiting for its choice.
-    let mut waiting = None;
-    for _ in 0..40 {
-        let txs = sim.sign(vec![(&player, bet(BLACKJACK, 0, MINE))]);
-        ok(&sim.block(200, txs));
-        for _ in 0..4 {
-            sim.block(200, vec![]);
-        }
-        waiting = sim
-            .chain
-            .houses
-            .rounds()
-            .find(|r| matches!(r.stage, Stage::Choose { .. }))
-            .map(|r| (r.id, r.step));
-        if waiting.is_some() {
-            break;
-        }
+    let claim = Call::Kernel(TxBody::HouseClaim);
+    assert_eq!(claim.lane(), Lane::General, "a claim runs in the general lane");
+    // Nothing to claim yet.
+    let txs = sim.sign(vec![(&player, claim.clone())]);
+    let out = sim.block(200, txs);
+    assert!(!out.receipts[0].ok);
+    // A losing-or-winning book on Red, then two days' closes: the first activates nothing and
+    // the second makes the EDGE eligible and pays the day's earnings to holders.
+    let txs = sim.sign(vec![(&player, book(ROULETTE, &[(153, 10 * MINE)]))]);
+    ok(&sim.block(200, txs));
+    until_settled(&mut sim);
+    let day_ms = 24 * HOUR_MS;
+    for _ in 0..2 {
+        sim.block(day_ms, vec![]);
     }
-    let (round, step) = waiting.expect("a hand that may hit");
-    // The snapshot holds the open round, and its root is the chain's.
+    // Another player loses books the house earns from, after the EDGE is eligible.
+    let other = sim.local.player_key(3);
+    for _ in 0..3 {
+        let txs = sim.sign(vec![(&other, book(ROULETTE, &[(37, 5 * MINE)]))]);
+        ok(&sim.block(200, txs));
+        until_settled(&mut sim);
+    }
+    sim.block(day_ms, vec![]);
+    let edge = mine_kernel::house::edge_of(&sim.chain.kernel, &who);
+    assert_eq!(edge.eligible, 10 * MINE / 19, "eligible after the next close");
+    // The run is deterministic: the other player's books lost, and the close paid holders.
+    assert!(sim.chain.kernel.house.committed > 0, "the close paid holders");
+    assert!(edge.accrued > 0);
+    let before = sim.chain.kernel.accounts[&who].mine;
+    let txs = sim.sign(vec![(&player, claim)]);
+    ok(&sim.block(200, txs));
+    assert_eq!(sim.chain.kernel.accounts[&who].mine, before + edge.accrued);
+    assert_eq!(mine_kernel::house::edge_of(&sim.chain.kernel, &who).accrued, 0);
+}
+
+#[test]
+fn a_snapshot_keeps_an_open_round_and_the_root() {
+    let mut sim = sim();
+    let player = sim.local.player_key(0);
+    let txs = sim.sign(vec![(&player, book(DRAGON_TIGER, &[(dt::TIE, MINE)]))]);
+    ok(&sim.block(200, txs));
+    let round = sim.chain.houses.rounds().next().expect("open").id;
     let back = sim
         .chain
         .restore(&sim.chain.state_bytes())
         .expect("restores");
     assert_eq!(back.root(), sim.chain.root());
     assert!(back.houses.round(round).is_some());
-    // Someone else's choice, and a choice for another step, are refused.
-    let other = sim.local.player_key(3);
-    let act = |step| {
-        Call::HouseAct(HouseAct {
-            round,
-            step,
-            action: 0,
-        })
-    };
-    let txs = sim.sign(vec![(&other, act(step)), (&player, act(step + 1))]);
-    let out = sim.block(200, txs);
-    assert_eq!(out.receipts[0].why, "house/not-your-round");
-    assert_eq!(out.receipts[1].why, "house/not-now");
-    let txs = sim.sign(vec![(&player, act(step))]);
-    ok(&sim.block(200, txs));
-    for _ in 0..3 {
-        sim.block(200, vec![]);
-    }
-    assert!(
-        sim.chain.houses.round(round).is_none(),
-        "the stand settled the hand"
-    );
-    assert!(sim.chain.houses.recent(&who).iter().any(|r| r.id == round));
-}
-
-#[test]
-fn a_choice_not_made_in_time_stands() {
-    let mut sim = sim();
-    let player = sim.local.player_key(0);
-    for _ in 0..40 {
-        let txs = sim.sign(vec![(&player, bet(BLACKJACK, 0, MINE))]);
-        ok(&sim.block(200, txs));
-        for _ in 0..4 {
-            sim.block(200, vec![]);
-        }
-        if sim
-            .chain
-            .houses
-            .rounds()
-            .any(|r| matches!(r.stage, Stage::Choose { .. }))
-        {
-            break;
-        }
-    }
-    assert!(sim
-        .chain
-        .houses
-        .rounds()
-        .any(|r| matches!(r.stage, Stage::Choose { .. })));
-    // Eleven seconds of blocks with no choice.
-    for _ in 0..60 {
-        sim.block(200, vec![]);
-    }
-    assert_eq!(sim.chain.houses.rounds().count(), 0);
+    assert!(back.kernel.house_rounds.contains_key(&round));
 }

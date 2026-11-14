@@ -121,6 +121,23 @@ pub fn admission(s: &State, game: GameId, max_profit: Amount) -> Option<u8> {
     }
 }
 
+/// The most profit one more book at `game` could have and be admitted now: the least room under
+/// A1 to A4. A read shows it, divided by a bet's profit per unit, as the largest stake.
+pub fn headroom(s: &State, game: GameId) -> Amount {
+    let p = s.params.house;
+    let k = capacity(s);
+    let table = s.house_tables.get(&game).copied().unwrap_or_default();
+    let hour = if table.hour == hour_of(s) {
+        table.hour_profit
+    } else {
+        0
+    };
+    part(k, p.book_bps)
+        .min(part(k, p.table_hour_bps).saturating_sub(hour))
+        .min(part(k, p.table_open_bps).saturating_sub(table.open))
+        .min(part(k, p.open_bps).saturating_sub(s.house.open_profit))
+}
+
 /// A book lands: admitted whole or refused whole, its stake locked and its quote frozen.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn bet(

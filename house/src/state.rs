@@ -1,67 +1,57 @@
-//! The house layer's state and what it does in a block, beside the table layer's (`mine-table`)
+//! The casino layer's state and what it does in a block, beside the table layer's (`mine-table`)
 //! and in the same order:
 //!
-//! 1. [`Houses::begin`]: rounds the kernel no longer holds are dropped; a choice not made in time
-//!    is made (Blackjack stands, Sprint plays the safest card); every round whose seed has
-//!    arrived takes its step, and a decided round's return goes to the kernel as
-//!    `TableInput::HouseSettle`.
-//! 2. [`Houses::prepare`] for each `HouseBet` (the node hands the kernel the `TxBody::HouseBet`
-//!    it returns, signed as the bet was), and [`Houses::act`] for each `HouseAct`.
+//! 1. [`Houses::begin`]: rounds the kernel no longer holds are dropped, and every round whose seed
+//!    has arrived is drawn and settled by the engine's rules (`round::play`); its return goes to
+//!    the kernel as `TableInput::HouseSettle`.
+//! 2. [`Houses::prepare`] for each `HouseBet`: the book is checked and quoted, and the node hands
+//!    the kernel the `TxBody::HouseBet` it returns, signed as the bet was. [`Houses::act`] for a
+//!    `HouseAct`: no game of this build takes a choice, so it is refused.
 //! 3. The node applies the block to the kernel, then calls [`Houses::after`] with what the kernel
-//!    refused and the kernel's effects: a bet it held opens its round, waiting for the seed of
-//!    the view after the bet's block; a settlement it carried out goes into the account's leaf.
+//!    refused and the kernel's effects: a book it accepted opens its round, waiting for the seed
+//!    of the view after the bet's block; a settlement it carried out goes into the account's leaf.
 //!
-//! Money never passes through here: the kernel holds the stake and the cover, refuses a return
-//! over them, and takes the fee.
+//! Money never passes through here: the kernel holds the stake, refuses a return over the stake
+//! and the frozen maximum profit, pays from house cash or the queue, and issues the EDGE.
 
 use crate::codec::{Reader, Writer};
-use crate::games::{Bet, SPRINT};
-use crate::round::{self, Move, Play, Settled, Stepped};
-use crate::{blackjack::Hand, frac::Ratio};
+use crate::games::Bet;
+use crate::round::{self, Quote, Settled};
 use mine_kernel::{AccountId, Effect, GameId, Item, State as Kernel, TableInput, TxBody};
 use mine_table::{Ctx, SeedId};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// How long a player has to choose, in milliseconds of block time: 10 s.
-pub const DECIDE_MS: u64 = 10_000;
-
 /// How many settled rounds an account's record keeps, newest first.
 pub const RECENT: usize = 8;
 
-/// A player's house bet: the call (`docs/build/HOUSE-API.md`, "Calls").
+/// A player's book: the call (`docs/build/HOUSE-API.md`, "Calls").
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HouseBet {
-    /// The table.
+    /// The game.
     pub game: GameId,
-    /// The bets, 1 to 16; one at Blackjack and Sprint, of kind 0.
+    /// The bets, 1 to `games::MOST_BETS`, no id twice.
     pub bets: Vec<Bet>,
 }
 
-/// A player's choice in an open round.
+/// A player's choice in an open round: Blackjack's decisions and Craps' rolls, in later slices.
+/// No game of this build takes one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HouseAct {
     /// The round.
     pub round: u64,
-    /// The round's step the choice is for: a choice sent twice, or late, is refused.
+    /// The round's step the choice is for.
     pub step: u32,
-    /// Blackjack: 0 stand, 1 hit. Sprint: the card, 1 to 8.
+    /// The choice.
     pub action: u8,
 }
 
 /// Where an open round stands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stage {
-    /// It waits for the seed of `target` to take `next`.
+    /// It waits for the seed of `target`.
     Seed {
-        /// The view whose seed draws the step.
+        /// The view whose seed draws the round.
         target: SeedId,
-        /// What the step resolves.
-        next: Move,
-    },
-    /// The player is to choose by `until` (block time).
-    Choose {
-        /// The deadline.
-        until: u64,
     },
     /// Its return was handed to the kernel in this block.
     Settling,
@@ -76,20 +66,14 @@ pub struct Round {
     pub id: u64,
     /// Who bet.
     pub account: AccountId,
-    /// The table.
+    /// The game.
     pub game: GameId,
     /// The bets.
     pub bets: Vec<Bet>,
-    /// All the bets' stakes.
-    pub stake: u128,
-    /// The bank's cover.
-    pub cover: u128,
-    /// The steps taken.
-    pub step: u32,
+    /// Its quote, as the kernel froze it.
+    pub quote: Quote,
     /// Where it stands.
     pub stage: Stage,
-    /// Its play between steps.
-    pub play: Play,
     /// The height of its bet's block.
     pub height: u64,
     /// What it drew and returns, once decided and until the kernel has paid it.
@@ -101,36 +85,35 @@ pub struct Round {
 pub struct Record {
     /// The round.
     pub id: u64,
-    /// The table.
+    /// The game.
     pub game: GameId,
     /// The bets.
     pub bets: Vec<Bet>,
-    /// What each bet returned, before the fee.
+    /// What each bet returned, the stake included.
     pub returns: Vec<u128>,
-    /// What was drawn.
+    /// What was drawn (`round::Settled::outcome`).
     pub outcome: Vec<u8>,
-    /// The fee paid to stakers.
-    pub fee: u128,
-    /// What zero edge saved: the reference cost less the fee. Below zero on a round whose fee is
-    /// more than a conventional casino's edge would have taken.
-    pub saved: i128,
+    /// The EDGE it earned, whole units.
+    pub edge: u128,
+    /// Of its profit, what was paid at once.
+    pub paid: u128,
+    /// Of its profit, what waits in the queue.
+    pub queued: u128,
     /// The height it settled at.
     pub height: u64,
 }
 
-/// An account's totals at one table: its house leaf.
+/// An account's totals at one game: its casino leaf.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Totals {
     /// Rounds settled.
     pub rounds: u64,
     /// All staked.
     pub staked: u128,
-    /// All returned, before the fee.
+    /// All returned, the stake included, paid or queued.
     pub returned: u128,
-    /// All the fees paid.
-    pub fees: u128,
-    /// All saved, the fee netted.
-    pub saved: i128,
+    /// All the EDGE earned, whole units.
+    pub edge: u128,
 }
 
 /// A bet prepared in this block, waiting for the kernel's word.
@@ -140,16 +123,11 @@ struct Prepared {
     round: Round,
 }
 
-/// What the house layer did in a block, for the gateway.
+/// What the casino layer did in a block, for the gateway.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HouseEvent {
-    /// A round's bet was held.
+    /// A book was accepted and its round opened.
     Opened {
-        /// The round.
-        round: u64,
-    },
-    /// A round's step was drawn and the player is to choose.
-    Choose {
         /// The round.
         round: u64,
     },
@@ -159,10 +137,12 @@ pub enum HouseEvent {
         round: u64,
         /// Its account.
         account: AccountId,
-        /// What it returned before the fee.
+        /// What it returned, the stake included.
         returned: u128,
-        /// The fee.
-        fee: u128,
+        /// The EDGE it earned.
+        edge: u128,
+        /// Of its profit, what waits in the queue.
+        queued: u128,
     },
     /// A round went back whole.
     Returned {
@@ -171,7 +151,7 @@ pub enum HouseEvent {
     },
 }
 
-/// The house layer's whole state.
+/// The casino layer's whole state.
 #[derive(Clone, Debug, Default)]
 pub struct Houses {
     rounds: BTreeMap<u64, Round>,
@@ -192,7 +172,7 @@ pub fn round_key(id: u64) -> Vec<u8> {
     k
 }
 
-/// The key of an account's totals at a table.
+/// The key of an account's totals at a game.
 pub fn totals_key(account: &AccountId, game: GameId) -> Vec<u8> {
     let mut k = vec![b'a'];
     k.extend_from_slice(&account.0);
@@ -227,7 +207,7 @@ impl Houses {
         self.rounds.values()
     }
 
-    /// An account's totals at a table.
+    /// An account's totals at a game.
     pub fn totals(&self, account: &AccountId, game: GameId) -> Totals {
         self.totals
             .get(&(*account, game))
@@ -305,75 +285,46 @@ impl Houses {
                     r.settled = None;
                     self.settling.push((items.len() - 1, id));
                     self.dirty.insert(round_key(id));
-                    continue;
                 }
-                Stage::Choose { until } if ctx.time_ms >= until => {
-                    let next = match (&r.play, r.game) {
-                        (Play::Floor(floor), SPRINT) => {
-                            Move::Card(crate::games::sprint_default(*floor))
-                        }
-                        _ => Move::Stand,
-                    };
-                    r.step += 1;
-                    r.stage = Stage::Seed {
-                        target: ctx.next,
-                        next,
+                Stage::Seed { target } => {
+                    let Some(seed) = ctx.seeds.get(&target).copied() else {
+                        continue;
                     };
                     self.dirty.insert(round_key(id));
+                    match round::play(r.game, r.id, &r.bets, &seed) {
+                        Some(settled) => {
+                            items.push(Item::Table(TableInput::HouseSettle {
+                                round: id,
+                                returned: settled.returned(),
+                            }));
+                            self.settling.push((items.len() - 1, id));
+                            r.settled = Some(settled);
+                            r.stage = Stage::Settling;
+                        }
+                        // Unreachable for a round this layer opened; returned whole if it ever is.
+                        None => r.stage = Stage::Broken,
+                    }
                 }
-                _ => {}
-            }
-            let Stage::Seed { target, next } = r.stage else {
-                continue;
-            };
-            let Some(seed) = ctx.seeds.get(&target).copied() else {
-                continue;
-            };
-            self.dirty.insert(round_key(id));
-            match round::step(r.game, r.id, &r.bets, &r.play, next, &seed) {
-                Some(Stepped::Choose(play)) => {
-                    r.play = play;
-                    r.stage = Stage::Choose {
-                        until: ctx.time_ms + DECIDE_MS,
-                    };
-                    self.events.push(HouseEvent::Choose { round: id });
-                }
-                Some(Stepped::Then(play, next)) => {
-                    r.play = play;
-                    r.step += 1;
-                    r.stage = Stage::Seed {
-                        target: ctx.next,
-                        next,
-                    };
-                }
-                Some(Stepped::Done(settled)) => {
-                    items.push(Item::Table(TableInput::HouseSettle {
-                        round: id,
-                        returned: settled.returned(),
-                    }));
-                    self.settling.push((items.len() - 1, id));
-                    r.settled = Some(settled);
-                    r.stage = Stage::Settling;
-                }
-                // Unreachable for a round this layer opened; returned whole if it ever is.
-                None => r.stage = Stage::Broken,
+                Stage::Settling => {}
             }
         }
     }
 
-    /// A player's bet: checked, its cover worked out and a number given. The node hands the
-    /// kernel the body, signed as the bet was, and says which item it is with [`Houses::placed`].
+    /// A player's book: checked, quoted and given a number. The node hands the kernel the body,
+    /// signed as the bet was, and says which item it is with [`Houses::placed`].
     pub fn prepare(&mut self, call: &HouseBet) -> Result<TxBody, &'static str> {
-        let (stake, cover) = round::cover(call.game, &call.bets)?;
+        let q = round::quote(call.game, &call.bets)?;
         Ok(TxBody::HouseBet {
             round: self.next_round,
             game: call.game,
-            stake,
-            cover,
+            stake: q.stake,
+            max_profit: q.max_profit,
+            cost: q.cost,
+            cost_frac: q.cost_frac,
         })
     }
 
-    /// The bet [`Houses::prepare`] made is item `item` of the block, by `account`.
+    /// The book [`Houses::prepare`] made is item `item` of the block, by `account`.
     pub fn placed(
         &mut self,
         item: usize,
@@ -385,7 +336,9 @@ impl Houses {
         let TxBody::HouseBet {
             round,
             stake,
-            cover,
+            max_profit,
+            cost,
+            cost_frac,
             ..
         } = *body
         else {
@@ -399,54 +352,34 @@ impl Houses {
                 account,
                 game: call.game,
                 bets: call.bets.clone(),
-                stake,
-                cover,
-                step: 0,
-                stage: Stage::Seed {
-                    target: ctx.next,
-                    next: Move::Open,
+                quote: Quote {
+                    stake,
+                    max_profit,
+                    cost,
+                    cost_frac,
                 },
-                play: Play::Fresh,
+                stage: Stage::Seed { target: ctx.next },
                 height: ctx.height,
                 settled: None,
             },
         });
     }
 
-    /// A player's choice. It moves no money.
+    /// A player's choice. No game of this build takes one.
     pub fn act(
         &mut self,
         signer: &AccountId,
         call: &HouseAct,
-        ctx: &Ctx,
+        _ctx: &Ctx,
     ) -> Result<(), &'static str> {
         let r = self
             .rounds
-            .get_mut(&call.round)
+            .get(&call.round)
             .ok_or("house/no-such-round")?;
         if r.account != *signer {
             return Err("house/not-your-round");
         }
-        if !matches!(r.stage, Stage::Choose { .. }) || call.step != r.step {
-            return Err("house/not-now");
-        }
-        let next = round::move_of(r.game, call.action).ok_or("house/bad-action")?;
-        let fits = match (&r.play, next) {
-            (Play::Hand(hand), Move::Hit) => hand.may_hit(),
-            (Play::Hand(_), Move::Stand) => true,
-            (Play::Floor(floor), Move::Card(c)) => crate::games::sprint_playable(*floor, c),
-            _ => false,
-        };
-        if !fits {
-            return Err("house/bad-action");
-        }
-        r.step += 1;
-        r.stage = Stage::Seed {
-            target: ctx.next,
-            next,
-        };
-        self.dirty.insert(round_key(call.round));
-        Ok(())
+        Err("house/not-now")
     }
 
     /// Step 3 of a block: the kernel's word.
@@ -474,21 +407,25 @@ impl Houses {
                 self.events.push(HouseEvent::Returned { round: id });
                 continue;
             };
-            let fee = effects
+            let (edge, paid, queued) = effects
                 .iter()
                 .find_map(|e| match e {
-                    Effect::HouseSettled { round, fee, .. } if *round == id => Some(*fee),
+                    Effect::HouseSettled {
+                        round,
+                        edge,
+                        paid,
+                        queued,
+                        ..
+                    } if *round == id => Some((*edge, *paid, *queued)),
                     _ => None,
                 })
-                .unwrap_or(0);
+                .unwrap_or_default();
             let returned = settled.returned();
-            let saved = settled.reference as i128 - fee as i128;
             let t = self.totals.entry((r.account, r.game)).or_default();
             t.rounds += 1;
-            t.staked += r.stake;
+            t.staked += r.quote.stake;
             t.returned += returned;
-            t.fees += fee;
-            t.saved += saved;
+            t.edge += edge;
             self.dirty.insert(totals_key(&r.account, r.game));
             let list = self.recent.entry(r.account).or_default();
             list.insert(
@@ -499,8 +436,9 @@ impl Houses {
                     bets: r.bets,
                     returns: settled.returns,
                     outcome: settled.outcome,
-                    fee,
-                    saved,
+                    edge,
+                    paid,
+                    queued,
                     height,
                 },
             );
@@ -510,7 +448,8 @@ impl Houses {
                 round: id,
                 account: r.account,
                 returned,
-                fee,
+                edge,
+                queued,
             });
         }
     }
@@ -578,77 +517,50 @@ fn read_bets(r: &mut Reader) -> Option<Vec<Bet>> {
     Some(out)
 }
 
-fn write_move(w: &mut Writer, m: Move) {
-    match m {
-        Move::Open => w.u8(0),
-        Move::Hit => w.u8(1),
-        Move::Stand => w.u8(2),
-        Move::Card(c) => {
-            w.u8(3);
-            w.u8(c);
-        }
+fn write_amounts(w: &mut Writer, list: &[u128]) {
+    w.u32(list.len() as u32);
+    for x in list {
+        w.u128(*x);
     }
 }
 
-fn read_move(r: &mut Reader) -> Option<Move> {
-    Some(match r.u8()? {
-        0 => Move::Open,
-        1 => Move::Hit,
-        2 => Move::Stand,
-        3 => Move::Card(r.u8()?),
-        _ => return None,
-    })
+fn read_amounts(r: &mut Reader) -> Option<Vec<u128>> {
+    let mut out = Vec::new();
+    for _ in 0..r.count(16)? {
+        out.push(r.u128()?);
+    }
+    Some(out)
 }
 
-/// An open round's leaf (`docs/build/HOUSE-API.md`, "Read paths").
+/// An open round's leaf (`docs/build/HOUSE-API.md`, "Leaves"): id, account, game, bets, the
+/// quote (stake, max profit, C whole and its remainder), the bet's height, the stage, and what
+/// it drew once decided.
 pub fn encode_round(r: &Round) -> Vec<u8> {
     let mut w = Writer::default();
     w.u64(r.id);
     w.fixed(&r.account.0);
     w.u32(r.game.0);
     write_bets(&mut w, &r.bets);
-    w.u128(r.stake);
-    w.u128(r.cover);
-    w.u32(r.step);
+    w.u128(r.quote.stake);
+    w.u128(r.quote.max_profit);
+    w.u128(r.quote.cost);
+    w.u128(r.quote.cost_frac);
     w.u64(r.height);
     match r.stage {
-        Stage::Seed { target, next } => {
+        Stage::Seed { target } => {
             w.u8(0);
             w.u64(target.term);
             w.u64(target.view);
-            write_move(&mut w, next);
         }
-        Stage::Choose { until } => {
-            w.u8(1);
-            w.u64(until);
-        }
-        Stage::Settling => w.u8(2),
-        Stage::Broken => w.u8(3),
-    }
-    match &r.play {
-        Play::Fresh => w.u8(0),
-        Play::Floor(f) => {
-            w.u8(1);
-            w.u8(*f);
-        }
-        Play::Hand(h) => {
-            w.u8(2);
-            w.bytes(&h.cards);
-            w.u8(h.up);
-            w.u128(h.ride.num);
-            w.u128(h.ride.den);
-        }
+        Stage::Settling => w.u8(1),
+        Stage::Broken => w.u8(2),
     }
     match &r.settled {
         None => w.u8(0),
         Some(s) => {
             w.u8(1);
             w.bytes(&s.outcome);
-            w.u32(s.returns.len() as u32);
-            for x in &s.returns {
-                w.u128(*x);
-            }
-            w.u128(s.reference);
+            write_amounts(&mut w, &s.returns);
         }
     }
     w.0
@@ -661,52 +573,30 @@ pub fn decode_round(bytes: &[u8]) -> Option<Round> {
     let account = AccountId(r.arr()?);
     let game = GameId(r.u32()?);
     let bets = read_bets(&mut r)?;
-    let (stake, cover, step, height) = (r.u128()?, r.u128()?, r.u32()?, r.u64()?);
+    let quote = Quote {
+        stake: r.u128()?,
+        max_profit: r.u128()?,
+        cost: r.u128()?,
+        cost_frac: r.u128()?,
+    };
+    let height = r.u64()?;
     let stage = match r.u8()? {
         0 => Stage::Seed {
             target: SeedId {
                 term: r.u64()?,
                 view: r.u64()?,
             },
-            next: read_move(&mut r)?,
         },
-        1 => Stage::Choose { until: r.u64()? },
-        2 => Stage::Settling,
-        3 => Stage::Broken,
-        _ => return None,
-    };
-    let play = match r.u8()? {
-        0 => Play::Fresh,
-        1 => Play::Floor(r.u8()?),
-        2 => {
-            let cards = r.bytes()?.to_vec();
-            let up = r.u8()?;
-            let (num, den) = (r.u128()?, r.u128()?);
-            if den == 0 {
-                return None;
-            }
-            Play::Hand(Hand {
-                cards,
-                up,
-                ride: Ratio { num, den },
-            })
-        }
+        1 => Stage::Settling,
+        2 => Stage::Broken,
         _ => return None,
     };
     let settled = match r.u8()? {
         0 => None,
-        1 => {
-            let outcome = r.bytes()?.to_vec();
-            let mut returns = Vec::new();
-            for _ in 0..r.count(16)? {
-                returns.push(r.u128()?);
-            }
-            Some(Settled {
-                outcome,
-                returns,
-                reference: r.u128()?,
-            })
-        }
+        1 => Some(Settled {
+            outcome: r.bytes()?.to_vec(),
+            returns: read_amounts(&mut r)?,
+        }),
         _ => return None,
     };
     r.done().then_some(Round {
@@ -714,24 +604,20 @@ pub fn decode_round(bytes: &[u8]) -> Option<Round> {
         account,
         game,
         bets,
-        stake,
-        cover,
-        step,
+        quote,
         stage,
-        play,
         height,
         settled,
     })
 }
 
-/// An account's totals at a table: rounds (8), staked, returned, fees (16 each), saved (16, signed).
+/// An account's totals at a game: rounds (8), staked, returned, EDGE (16 each).
 pub fn encode_totals(t: &Totals) -> Vec<u8> {
     let mut w = Writer::default();
     w.u64(t.rounds);
     w.u128(t.staked);
     w.u128(t.returned);
-    w.u128(t.fees);
-    w.i128(t.saved);
+    w.u128(t.edge);
     w.0
 }
 
@@ -740,8 +626,7 @@ fn read_totals(r: &mut Reader) -> Option<Totals> {
         rounds: r.u64()?,
         staked: r.u128()?,
         returned: r.u128()?,
-        fees: r.u128()?,
-        saved: r.i128()?,
+        edge: r.u128()?,
     })
 }
 
@@ -760,13 +645,11 @@ pub fn encode_records(list: &[Record]) -> Vec<u8> {
         w.u64(x.id);
         w.u32(x.game.0);
         write_bets(&mut w, &x.bets);
-        w.u32(x.returns.len() as u32);
-        for v in &x.returns {
-            w.u128(*v);
-        }
+        write_amounts(&mut w, &x.returns);
         w.bytes(&x.outcome);
-        w.u128(x.fee);
-        w.i128(x.saved);
+        w.u128(x.edge);
+        w.u128(x.paid);
+        w.u128(x.queued);
         w.u64(x.height);
     }
     w.0
@@ -777,21 +660,15 @@ pub fn decode_records(bytes: &[u8]) -> Option<Vec<Record>> {
     let mut r = Reader::new(bytes);
     let mut out = Vec::new();
     for _ in 0..r.count(8)? {
-        let id = r.u64()?;
-        let game = GameId(r.u32()?);
-        let bets = read_bets(&mut r)?;
-        let mut returns = Vec::new();
-        for _ in 0..r.count(16)? {
-            returns.push(r.u128()?);
-        }
         out.push(Record {
-            id,
-            game,
-            bets,
-            returns,
+            id: r.u64()?,
+            game: GameId(r.u32()?),
+            bets: read_bets(&mut r)?,
+            returns: read_amounts(&mut r)?,
             outcome: r.bytes()?.to_vec(),
-            fee: r.u128()?,
-            saved: r.i128()?,
+            edge: r.u128()?,
+            paid: r.u128()?,
+            queued: r.u128()?,
             height: r.u64()?,
         });
     }

@@ -1,6 +1,6 @@
 [package]
 name = "mine-house"
-description = "House mode: every table alone against the house bank at exact true odds. Exact u128 fractions, the drawn last unit, the limit and the cover, saved, the fee, the house leaf, and the HouseBet and HouseAct calls."
+description = "The casino: one player against the house at the EDGE engine's standard payouts. The catalogue, a book's quote (maximum profit and exact expected cost C), the draw from the chain's seed, settlement by the vendored engine, the casino leaves, and the HouseBet call."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -10,6 +10,8 @@ publish.workspace = true
 mine-core.workspace = true
 mine-kernel.workspace = true
 mine-table.workspace = true
+mine-edge-rules.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
+serde_json = "1"

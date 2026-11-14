@@ -1,266 +1,234 @@
-//! One house round, as pure functions of its bets, its choices and its seeds: what the chain runs
-//! (`state.rs`) and what the app's twins are held to by recorded rounds
-//! (`docs/build/HOUSE-API.md`, "Fixtures").
+//! One casino round as pure functions: a book's quote at acceptance, the round's draw from its
+//! seed, and its settlement by the engine's rules (`docs/build/HOUSE-API.md`, "A round"). This is
+//! the engine seam the chain runs and the page runs through WebAssembly; nothing else settles a
+//! casino book.
 //!
-//! A round moves in steps. Each step waits for one seed: the chain's seed of the view after the
-//! block that asked for the step (the bet, a choice, or the block a choice timed out in).
-//!
-//! - **Roulette, Dragon Tiger, Craps, The Well, Hold the Line**: one step. The seed draws the
-//!   outcome (`games::draw`) and the round settles.
-//! - **Sprint**: step 0 draws the floor, 5 to 11, and the player plays a card; step 1 draws the
-//!   slip, 0 to 4, and the round settles.
-//! - **Blackjack**: step 0 deals the player two cards and the dealer's up card; each hit's step
-//!   draws one card; the stand's step plays the dealer out and settles.
+//! - **The quote** (frozen at acceptance): the book's stake, its maximum profit over every outcome
+//!   (correlated bets netted: Red and Black together risk nothing on 1 to 36), and its expected
+//!   cost C = the sum of each bet's stake times its exact edge, as whole units and a remainder in
+//!   10^-18 of a unit, rounded down.
+//! - **The draw**: Roulette's pocket is draw 0 of the round on 38; Dragon Tiger's two cards are
+//!   the first two of a fresh 8-deck shoe shuffled by the seed (`deal`).
+//! - **The settlement**: each bet's gross by the engine's rule, the stake included.
 
-use crate::blackjack::{self, Hand};
 use crate::draw::int;
-use crate::frac::{pay, Ratio};
-use crate::games::{self, Bet, Decided, BLACKJACK, SPRINT};
+use crate::games::{self, Bet, Target, DRAGON_TIGER, LEAST_BET, MOST_BETS, QUANTUM, ROULETTE};
 use mine_core::Hash;
+use mine_edge_rules::american_roulette::{Pocket, Round as Spin};
+use mine_edge_rules::card::Card;
+use mine_edge_rules::dragon_tiger::{self, Round as Deal};
 use mine_kernel::num::{div_rem_wide, mul_wide};
 use mine_kernel::GameId;
 
-/// What a step resolves.
+/// 10^18: the scale of C's remainder.
+pub const SCALE: u128 = 1_000_000_000_000_000_000;
+
+/// A book's quote, frozen when the kernel accepts it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Quote {
+    /// All its bets' stakes.
+    pub stake: u128,
+    /// The most it can win, net, over every outcome.
+    pub max_profit: u128,
+    /// Its expected cost C in whole units, rounded down.
+    pub cost: u128,
+    /// The rest of C in 10^-18 of a unit, rounded down.
+    pub cost_frac: u128,
+}
+
+/// What a round drew.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Move {
-    /// The round's first step: the bet itself.
-    Open,
-    /// Blackjack: a card, the stake grown by 13 / c if it survives.
-    Hit,
-    /// Blackjack: stand; the dealer plays out.
-    Stand,
-    /// Sprint: this card, 1 to 8.
-    Card(u8),
+pub enum Drawn {
+    /// Roulette's pocket.
+    Pocket(Pocket),
+    /// Dragon Tiger's two cards.
+    Cards(Deal),
 }
 
-/// A choice's byte in `HouseAct` (`docs/build/HOUSE-API.md`): Blackjack's 0 stand and 1 hit;
-/// Sprint's card, 1 to 8.
-pub fn move_of(game: GameId, action: u8) -> Option<Move> {
-    match (game, action) {
-        (BLACKJACK, 0) => Some(Move::Stand),
-        (BLACKJACK, 1) => Some(Move::Hit),
-        (SPRINT, 1..=8) => Some(Move::Card(action)),
-        _ => None,
-    }
-}
-
-/// Where a round's play stands between steps.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Play {
-    /// Nothing drawn yet.
-    Fresh,
-    /// Sprint: the floor is shown.
-    Floor(u8),
-    /// Blackjack: the hand.
-    Hand(Hand),
-}
-
-/// What a step did.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Stepped {
-    /// The player is to choose.
-    Choose(Play),
-    /// The round goes on to another step by itself, with this move: a natural or a hand that may
-    /// not hit stands.
-    Then(Play, Move),
-    /// The round is decided.
-    Done(Settled),
-}
-
-/// A decided round: what it drew, and what each bet returns before the fee.
+/// A settled round.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settled {
-    /// What was drawn, as bytes (`docs/build/HOUSE-API.md`, "Outcomes").
+    /// What was drawn, as bytes: Roulette's pocket index (0 to 36, 37 for 00); Dragon Tiger's
+    /// Dragon rank and suit, then Tiger's.
     pub outcome: Vec<u8>,
-    /// What each bet returns, in units, before the fee.
+    /// What each bet returns, the stake included, in the book's order.
     pub returns: Vec<u128>,
-    /// The round's reference cost: what a conventional casino's same bets would have cost,
-    /// hedges netted, rounded down. Saved is this less the fee.
-    pub reference: u128,
 }
 
 impl Settled {
-    /// What the round returns in all.
+    /// What the book returns in all.
     pub fn returned(&self) -> u128 {
         self.returns.iter().sum()
     }
 }
 
-/// The reference cost of bets (`HOUSE-MODE.md`, section 5): `floor(sum of stake x edge x (S - G)
-/// / S)`, with `S` the round's stake and `G` the least it could return. The sum is exact; `G` is
-/// the least in units, each win rounded down.
-pub fn reference(game: GameId, bets: &[Bet], least: u128) -> u128 {
-    let stake: u128 = bets.iter().map(|b| b.amount).sum();
-    if stake == 0 || least >= stake {
-        return 0;
+/// The book's bets checked, with each one's target: a known game, 1 to `MOST_BETS` bets, no id
+/// twice, each at least `LEAST_BET` and a whole number of `QUANTUM`.
+pub fn targets(game: GameId, bets: &[Bet]) -> Result<Vec<Target>, &'static str> {
+    if !games::GAMES.contains(&game) {
+        return Err("house/no-such-game");
     }
-    // A common denominator of the edges' (each divides 9,900, or is 37, 830 or 200).
-    let edges: Vec<Ratio> = bets.iter().map(|b| games::edge(game, b.kind)).collect();
-    let mut den: u128 = 1;
-    for e in &edges {
-        den = den / crate::frac::gcd(den, e.den) * e.den;
+    if bets.is_empty() || bets.len() > MOST_BETS {
+        return Err("house/bets");
     }
-    let mut num: u128 = 0;
-    for (bet, e) in bets.iter().zip(&edges) {
-        num += bet.amount * e.num * (den / e.den);
+    let mut seen: Vec<u64> = bets.iter().map(|b| b.kind).collect();
+    seen.sort_unstable();
+    if seen.windows(2).any(|w| w[0] == w[1]) {
+        return Err("house/bet-twice");
     }
-    let (hi, lo) = mul_wide(num, stake - least);
-    div_rem_wide(hi, lo, den * stake).map_or(0, |(q, _)| q)
-}
-
-fn returns_of(
-    game: GameId,
-    bets: &[Bet],
-    drawn: &games::Drawn,
-    seed: &Hash,
-    round: u64,
-) -> Vec<u128> {
     bets.iter()
-        .enumerate()
-        .map(|(i, bet)| match games::decided(game, bet.kind, drawn) {
-            Decided::Pays(p) => pay(bet.amount, p, seed, round, i as u32),
-            Decided::Push => bet.amount,
-            Decided::Lose => 0,
+        .map(|b| {
+            if b.amount < LEAST_BET || b.amount % QUANTUM != 0 {
+                return Err("house/stake");
+            }
+            games::target(game, b.kind).ok_or("house/no-such-bet")
         })
         .collect()
 }
 
-/// One step of a round on its seed.
-pub fn step(
-    game: GameId,
-    round: u64,
-    bets: &[Bet],
-    play: &Play,
-    next: Move,
-    seed: &Hash,
-) -> Option<Stepped> {
-    let stake: u128 = bets.iter().map(|b| b.amount).sum();
-    let card = |i: u32| blackjack::value(int(seed, round, i, 13) as u8);
-    Some(match (game, play, next) {
-        (SPRINT, Play::Fresh, Move::Open) => {
-            Stepped::Choose(Play::Floor(5 + int(seed, round, 0, 7) as u8))
+/// Every outcome class of a game, one representative draw each: what a book's gross can depend on.
+fn classes(game: GameId) -> Vec<Drawn> {
+    match game {
+        ROULETTE => (0..38).map(|i| Drawn::Pocket(Pocket::from_index(i))).collect(),
+        // Dragon higher, Tiger higher, equal ranks of two suits, equal ranks of one suit.
+        DRAGON_TIGER => {
+            let c = |rank, suit| Card { rank, suit };
+            [(2, 0, 1, 0), (1, 0, 2, 0), (1, 0, 1, 1), (1, 0, 1, 0)]
+                .into_iter()
+                .map(|(a, s, b, t)| {
+                    Drawn::Cards(Deal {
+                        dragon: c(a, s),
+                        tiger: c(b, t),
+                    })
+                })
+                .collect()
         }
-        (SPRINT, Play::Floor(floor), Move::Card(c)) => {
-            if !games::sprint_playable(*floor, c) {
-                return None;
-            }
-            let slip = int(seed, round, 0, 5) as u8;
-            let k = games::sprint_stays(*floor, c);
-            let returned = if c + slip <= *floor {
-                pay(stake, Ratio::new(5, k), seed, round, 0)
-            } else {
-                0
-            };
-            Stepped::Done(Settled {
-                outcome: vec![*floor, c, slip],
-                returns: vec![returned],
-                reference: reference(game, bets, 0),
-            })
-        }
-        (BLACKJACK, Play::Fresh, Move::Open) => {
-            let hand = Hand {
-                cards: vec![card(0), card(1)],
-                up: card(2),
-                ride: Ratio::ONE,
-            };
-            after_card(hand)
-        }
-        (BLACKJACK, Play::Hand(hand), Move::Hit) => {
-            if !hand.may_hit() {
-                return None;
-            }
-            let mut hand = hand.clone();
-            hand.ride = hand.ride.mul(hand.hit_price());
-            hand.cards.push(card(0));
-            if hand.bust() {
-                return Some(Stepped::Done(Settled {
-                    outcome: bj_outcome(&hand, &[]),
-                    returns: vec![0],
-                    reference: reference(game, bets, 0),
-                }));
-            }
-            after_card(hand)
-        }
-        (BLACKJACK, Play::Hand(hand), Move::Stand) => {
-            let dealer = blackjack::dealer_play(hand.up, |i| int(seed, round, i, 13) as u8);
-            let ratio = blackjack::stand_settles(hand, &dealer);
-            Stepped::Done(Settled {
-                outcome: bj_outcome(hand, &dealer),
-                returns: vec![pay(stake, ratio, seed, round, 0)],
-                reference: reference(game, bets, 0),
-            })
-        }
-        (_, Play::Fresh, Move::Open) => {
-            let drawn = games::draw(game, seed, round, bets)?;
-            let (_, least) = games::extremes(game, bets);
-            Stepped::Done(Settled {
-                outcome: outcome_bytes(&drawn),
-                returns: returns_of(game, bets, &drawn, seed, round),
-                reference: reference(game, bets, least),
-            })
-        }
-        _ => return None,
-    })
-}
-
-/// After a Blackjack card: a hand that may still hit chooses; one that may not stands by itself.
-fn after_card(hand: Hand) -> Stepped {
-    if hand.may_hit() {
-        Stepped::Choose(Play::Hand(hand))
-    } else {
-        Stepped::Then(Play::Hand(hand), Move::Stand)
+        _ => Vec::new(),
     }
 }
 
-/// Blackjack's outcome bytes: the player's cards, 0, the dealer's cards (none if the player bust).
-fn bj_outcome(hand: &Hand, dealer: &[u8]) -> Vec<u8> {
-    let mut out = hand.cards.clone();
-    out.push(0);
-    if dealer.is_empty() {
-        out.push(hand.up);
-    } else {
-        out.extend_from_slice(dealer);
+/// One bet's gross on a draw, by the engine's rule.
+fn gross(t: Target, amount: u128, drawn: &Drawn) -> u128 {
+    match (t, drawn) {
+        (Target::Roulette(b), Drawn::Pocket(p)) => {
+            amount * u128::from(Spin { number: *p }.return_multiple(b))
+        }
+        (Target::DragonTiger(b), Drawn::Cards(d)) => dragon_tiger::settlement(b, amount, *d).gross,
+        _ => 0,
+    }
+}
+
+/// A book's quote: refused whole if any bet is.
+pub fn quote(game: GameId, bets: &[Bet]) -> Result<Quote, &'static str> {
+    let targets = targets(game, bets)?;
+    let stake: u128 = bets.iter().map(|b| b.amount).sum();
+    let max_profit = classes(game)
+        .iter()
+        .map(|d| {
+            let g: u128 = targets
+                .iter()
+                .zip(bets)
+                .map(|(t, b)| gross(*t, b.amount, d))
+                .sum();
+            g.saturating_sub(stake)
+        })
+        .max()
+        .unwrap_or(0);
+    // C = sum of amount x num / den over a common denominator, exactly.
+    let laws: Vec<_> = targets.iter().map(|t| games::law_of(*t).edge).collect();
+    let den = laws.iter().fold(1u128, |d, e| d / gcd(d, e.den) * e.den);
+    let num: u128 = laws
+        .iter()
+        .zip(bets)
+        .map(|(e, b)| b.amount * e.num * (den / e.den))
+        .sum();
+    let (cost, rest) = (num / den, num % den);
+    let (hi, lo) = mul_wide(rest, SCALE);
+    let cost_frac = div_rem_wide(hi, lo, den).map_or(0, |(q, _)| q);
+    Ok(Quote {
+        stake,
+        max_profit,
+        cost,
+        cost_frac,
+    })
+}
+
+fn gcd(mut a: u128, mut b: u128) -> u128 {
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    a
+}
+
+/// The card at position `x` of an ordered 8-deck shoe: rank `x mod 13 + 1`, suit
+/// `(x div 13) mod 4`.
+pub fn card_at(x: u128) -> Card {
+    Card {
+        rank: (x % 13) as u8 + 1,
+        suit: ((x / 13) % 4) as u8,
+    }
+}
+
+/// The first `n` cards of a fresh shoe of `decks` decks shuffled by the seed: the `i`-th is the
+/// draw `int(52 x decks - i)` among the positions not yet taken, in order.
+pub fn deal(seed: &Hash, round: u64, decks: u128, n: u32) -> Vec<Card> {
+    let mut taken: Vec<u128> = Vec::new();
+    let mut out = Vec::new();
+    for i in 0..n {
+        let mut x = int(seed, round, i, 52 * decks - u128::from(i));
+        // The x-th free position: step over every taken one at or below it, smallest first.
+        let mut sorted = taken.clone();
+        sorted.sort_unstable();
+        for t in sorted {
+            if t <= x {
+                x += 1;
+            }
+        }
+        taken.push(x);
+        out.push(card_at(x));
     }
     out
 }
 
-/// A one-seed table's outcome as bytes.
-pub fn outcome_bytes(drawn: &games::Drawn) -> Vec<u8> {
-    match drawn {
-        games::Drawn::Pocket(p) => vec![*p],
-        games::Drawn::Cards { dragon, tiger } => vec![dragon.rank, dragon.suit, tiger.rank, tiger.suit],
-        games::Drawn::Rolls(r) => r.iter().flat_map(|(a, b)| [*a, *b]).collect(),
-        games::Drawn::Baccarat(c) => c.player.iter().chain(&c.banker).flat_map(|x| [x.rank, x.suit]).collect(),
-        games::Drawn::Water(w) => vec![*w],
-        games::Drawn::Out(l) => vec![*l],
+/// What round `round` of a game draws from its seed.
+pub fn draw(game: GameId, seed: &Hash, round: u64) -> Option<Drawn> {
+    match game {
+        ROULETTE => Some(Drawn::Pocket(Pocket::from_index(
+            int(seed, round, 0, 38) as u8,
+        ))),
+        DRAGON_TIGER => {
+            let cards = deal(seed, round, 8, 2);
+            Some(Drawn::Cards(Deal {
+                dragon: cards[0],
+                tiger: cards[1],
+            }))
+        }
+        _ => None,
     }
 }
 
-/// Checks a bet and works out its cover: the most it can return, less its stake. `None` with the
-/// reason if the bet is not one.
-pub fn cover(game: GameId, bets: &[Bet]) -> Result<(u128, u128), &'static str> {
-    if !games::GAMES.contains(&game) {
-        return Err("house/no-such-game");
+/// The outcome's bytes.
+pub fn outcome_bytes(drawn: &Drawn) -> Vec<u8> {
+    match drawn {
+        Drawn::Pocket(p) => vec![p.index()],
+        Drawn::Cards(d) => vec![d.dragon.rank, d.dragon.suit, d.tiger.rank, d.tiger.suit],
     }
-    let single = matches!(game, BLACKJACK | SPRINT);
-    if bets.is_empty() || bets.len() > games::MOST_BETS || (single && bets.len() != 1) {
-        return Err("house/bad-bets");
-    }
-    let mut stake: u128 = 0;
-    for bet in bets {
-        if bet.amount == 0 || !games::valid_kind(game, bet.kind) {
-            return Err("house/bad-bets");
-        }
-        stake = stake.checked_add(bet.amount).ok_or("house/bad-bets")?;
-    }
-    // Every product below stays under 2^128 for any stake of MINE that can exist (10^27 units).
-    if stake > 10u128.pow(27) {
-        return Err("house/bad-bets");
-    }
-    let most = match game {
-        BLACKJACK => stake * blackjack::COVER_TIMES,
-        SPRINT => stake * 5,
-        _ => games::extremes(game, bets).0,
-    };
-    Ok((stake, most.saturating_sub(stake)))
+}
+
+/// A book settled on a draw.
+pub fn settle(game: GameId, bets: &[Bet], drawn: &Drawn) -> Option<Settled> {
+    let targets = targets(game, bets).ok()?;
+    Some(Settled {
+        outcome: outcome_bytes(drawn),
+        returns: targets
+            .iter()
+            .zip(bets)
+            .map(|(t, b)| gross(*t, b.amount, drawn))
+            .collect(),
+    })
+}
+
+/// A whole round: its draw from the seed, and the book settled on it.
+pub fn play(game: GameId, round: u64, bets: &[Bet], seed: &Hash) -> Option<Settled> {
+    settle(game, bets, &draw(game, seed, round)?)
 }

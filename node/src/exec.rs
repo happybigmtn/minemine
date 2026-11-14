@@ -362,7 +362,12 @@ fn kernel_key(key: &KernelKey) -> Vec<u8> {
         KernelKey::Position(id) => key2(b"kp", &id.0),
         KernelKey::Settled(contract) => key2(b"kz", &contract.to_be_bytes()),
         KernelKey::HouseBank => house_bank_key(),
-        KernelKey::HouseRound(id) => key2(b"kq", &id.to_be_bytes()),
+        KernelKey::HouseRound(id) => house_round_key(*id),
+        KernelKey::HouseQueue(entry) => house_queue_key(*entry),
+        KernelKey::HouseTable(game) => house_exposure_key(*game),
+        KernelKey::HouseEdge(id) => edge_key(id),
+        KernelKey::HousePending(day) => house_pending_key(*day),
+        KernelKey::HouseClose(day) => house_close_key(*day),
         KernelKey::Globals => b"kg".to_vec(),
     }
 }
@@ -393,6 +398,11 @@ fn kernel_leaf(k: &Kernel, key: &KernelKey) -> Option<Vec<u8>> {
         KernelKey::Settled(contract) => k.settled.get(contract).map(kcodec::settled),
         KernelKey::HouseBank => Some(kcodec::house_bank(&k.house)),
         KernelKey::HouseRound(id) => k.house_rounds.get(id).map(kcodec::house_round),
+        KernelKey::HouseQueue(entry) => k.house_queue.get(entry).map(kcodec::house_queued),
+        KernelKey::HouseTable(game) => k.house_tables.get(game).map(kcodec::house_exposure),
+        KernelKey::HouseEdge(id) => k.house_edge.get(id).map(kcodec::edge_account),
+        KernelKey::HousePending(day) => k.house_pending.get(day).map(|v| kcodec::amount_leaf(*v)),
+        KernelKey::HouseClose(day) => k.house_closes.get(day).map(|v| kcodec::amount_leaf(*v)),
         KernelKey::Globals => Some(kcodec::globals(k)),
     }
 }
@@ -400,6 +410,36 @@ fn kernel_leaf(k: &Kernel, key: &KernelKey) -> Option<Vec<u8>> {
 /// The key of the house bank's leaf (`docs/build/HOUSE-API.md`).
 pub fn house_bank_key() -> Vec<u8> {
     b"kb".to_vec()
+}
+
+/// The key of an open book's money, as the kernel holds it.
+pub fn house_round_key(id: u64) -> Vec<u8> {
+    key2(b"kq", &id.to_be_bytes())
+}
+
+/// The key of a waiting winner's leaf, by its queue entry.
+pub fn house_queue_key(entry: u64) -> Vec<u8> {
+    key2(b"kx", &entry.to_be_bytes())
+}
+
+/// The key of a casino game's open exposure.
+pub fn house_exposure_key(game: mine_kernel::GameId) -> Vec<u8> {
+    key2(b"ko", &game.0.to_be_bytes())
+}
+
+/// The key of an account's EDGE leaf.
+pub fn edge_key(account: &AccountId) -> Vec<u8> {
+    key2(b"kc", &account.0)
+}
+
+/// The key of the EDGE finalized on a day and not yet eligible.
+pub fn house_pending_key(day: u64) -> Vec<u8> {
+    key2(b"kn", &day.to_be_bytes())
+}
+
+/// The key of the reward index after a day's close.
+pub fn house_close_key(day: u64) -> Vec<u8> {
+    key2(b"kd", &day.to_be_bytes())
 }
 
 /// The key of one of the house layer's leaves: `B` and the house layer's own key
@@ -533,6 +573,11 @@ fn chain_input(w: &mut Writer, input: &ChainInput) {
             kcodec::write_change(w, change);
             w.u64(*epoch);
         }
+        ChainInput::HouseGame { game, on } => {
+            w.u8(5);
+            w.u32(game.0);
+            w.u8(u8::from(*on));
+        }
     }
 }
 
@@ -557,6 +602,14 @@ fn read_chain_input(r: &mut Reader<'_>) -> Option<ChainInput> {
         4 => ChainInput::Notice {
             change: kcodec::read_change(r)?,
             epoch: r.u64()?,
+        },
+        5 => ChainInput::HouseGame {
+            game: mine_kernel::GameId(r.u32()?),
+            on: match r.u8()? {
+                0 => false,
+                1 => true,
+                _ => return None,
+            },
         },
         _ => return None,
     })
@@ -901,7 +954,7 @@ impl Chain {
             Call::Kernel(TxBody::Enter { .. }) => return Err("node/bare-enter"),
             Call::Kernel(TxBody::HouseBet { .. }) => return Err("node/bare-house-bet"),
             Call::HouseBet(bet) => {
-                mine_house::round::cover(bet.game, &bet.bets)?;
+                mine_house::round::quote(bet.game, &bet.bets)?;
                 None
             }
             Call::Kernel(TxBody::AddOwner { .. }) => return Err("node/bare-add-owner"),
@@ -1131,7 +1184,32 @@ impl Chain {
         out.extend(
             k.house_rounds
                 .iter()
-                .map(|(id, x)| (key2(b"kq", &id.to_be_bytes()), kcodec::house_round(x))),
+                .map(|(id, x)| (house_round_key(*id), kcodec::house_round(x))),
+        );
+        out.extend(
+            k.house_queue
+                .iter()
+                .map(|(e, q)| (house_queue_key(*e), kcodec::house_queued(q))),
+        );
+        out.extend(
+            k.house_tables
+                .iter()
+                .map(|(g, x)| (house_exposure_key(*g), kcodec::house_exposure(x))),
+        );
+        out.extend(
+            k.house_edge
+                .iter()
+                .map(|(id, a)| (edge_key(id), kcodec::edge_account(a))),
+        );
+        out.extend(
+            k.house_pending
+                .iter()
+                .map(|(d, v)| (house_pending_key(*d), kcodec::amount_leaf(*v))),
+        );
+        out.extend(
+            k.house_closes
+                .iter()
+                .map(|(d, v)| (house_close_key(*d), kcodec::amount_leaf(*v))),
         );
         for key in self.houses.leaf_keys() {
             if let Some(value) = self.houses.leaf(&key) {
@@ -1235,6 +1313,23 @@ impl Chain {
                 .house_rounds
                 .get(&u64::from_be_bytes(rest.try_into().ok()?))
                 .map(kcodec::house_round),
+            [b'k', b'x', rest @ ..] => k
+                .house_queue
+                .get(&u64::from_be_bytes(rest.try_into().ok()?))
+                .map(kcodec::house_queued),
+            [b'k', b'o', rest @ ..] => k
+                .house_tables
+                .get(&mine_kernel::GameId(u32::from_be_bytes(rest.try_into().ok()?)))
+                .map(kcodec::house_exposure),
+            [b'k', b'c', rest @ ..] => k.house_edge.get(&account(rest)?).map(kcodec::edge_account),
+            [b'k', b'n', rest @ ..] => k
+                .house_pending
+                .get(&u64::from_be_bytes(rest.try_into().ok()?))
+                .map(|v| kcodec::amount_leaf(*v)),
+            [b'k', b'd', rest @ ..] => k
+                .house_closes
+                .get(&u64::from_be_bytes(rest.try_into().ok()?))
+                .map(|v| kcodec::amount_leaf(*v)),
             [b'B', rest @ ..] => self.houses.leaf(rest),
             [b'T', rest @ ..] => self.tables.leaf(rest),
             [b'R'] => Some(self.registry.encode()),
