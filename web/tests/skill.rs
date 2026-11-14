@@ -393,11 +393,20 @@ fn a_page_plays(play: GameId, variant: usize) -> u128 {
                 if let (true, Some(list), false) = (own, &expected, lost_now) {
                     saw_own = true;
                     let want = list.len() as i64 - 1;
-                    assert_eq!(field(table, &["kit", "backing"]).as_int(), Some(want));
-                    assert_eq!(
-                        field(table, &["kit", "sealed"]).as_arr().unwrap()[me].as_bool(),
-                        Some(true)
-                    );
+                    if field(table, &["kit"]).is_null() {
+                        // A table off the kit (Sprint): no sparks, and its own list of who sealed.
+                        assert_eq!(want, 0);
+                        assert_eq!(
+                            field(table, &["sealed"]).as_arr().unwrap()[me].as_bool(),
+                            Some(true)
+                        );
+                    } else {
+                        assert_eq!(field(table, &["kit", "backing"]).as_int(), Some(want));
+                        assert_eq!(
+                            field(table, &["kit", "sealed"]).as_arr().unwrap()[me].as_bool(),
+                            Some(true)
+                        );
+                    }
                 }
             }
             if sealed_phase && open && round.is_some() && called != round {
