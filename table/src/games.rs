@@ -16,9 +16,10 @@ use mine_dream_catcher::DreamCatcher;
 use mine_highlow::HighLow;
 use mine_kernel::GameId;
 use mine_roulette::Roulette;
+use mine_skill::HoldTheLine as SkillHoldTheLine;
 use mine_skill::{
     Blackjack as SkillBlackjack, Craps as SkillCraps, DragonTiger as SkillDragonTiger,
-    Roulette as SkillRoulette,
+    Roulette as SkillRoulette, Sprint as SkillSprint, Well as SkillWell,
 };
 
 /// A running heat, as the table layer may touch it.
@@ -372,6 +373,97 @@ impl Port for SkillBlackjack {
             |key| Some(Action::new(key)),
         )
         // Blackjack has no sparks to put on a choice: the choice is said once.
+        .map(|mut list| {
+            list.truncate(1);
+            list
+        })
+    }
+
+    fn mark_sealed(table: &mut Json, sealed: &[Seat]) {
+        mark(table, "sealed", sealed);
+        mark_kit(table, sealed);
+    }
+}
+
+impl Port for SkillSprint {
+    fn state_from_json(j: &Json) -> Option<Self::State> {
+        mine_skill::sprint::state_from_json(j)
+    }
+
+    fn house(s: &Self::State, seat: Seat, _: i64, rng: &mut Rng) -> Vec<Action> {
+        mine_skill::sprint::house(s, seat, rng)
+    }
+
+    fn withheld(s: &Self::State, seat: Seat, _: &mut Rng) -> Vec<Action> {
+        mine_skill::sprint::withheld(s, seat)
+    }
+
+    fn sealed_list(s: &Self::State, seat: Seat, actions: &[Action]) -> Result<Vec<Action>, String> {
+        mine_skill::sprint::sealed_list(s, seat, actions)
+    }
+
+    fn mark_sealed(table: &mut Json, sealed: &[Seat]) {
+        mark(table, "sealed", sealed);
+    }
+}
+
+impl Port for SkillWell {
+    fn state_from_json(j: &Json) -> Option<Self::State> {
+        mine_skill::well::state_from_json(j)
+    }
+
+    fn house(s: &Self::State, seat: Seat, _: i64, rng: &mut Rng) -> Vec<Action> {
+        mine_skill::well::house(s, seat, rng)
+    }
+
+    fn withheld(s: &Self::State, seat: Seat, rng: &mut Rng) -> Vec<Action> {
+        mine_skill::well::withheld(s, seat, rng)
+    }
+
+    fn sealed_list(s: &Self::State, seat: Seat, actions: &[Action]) -> Result<Vec<Action>, String> {
+        mine_skill::sealed_list(
+            &SkillWell::default(),
+            s,
+            seat,
+            actions,
+            |s| &s.kit,
+            |key| Some(Action::new(key)),
+        )
+        // The Well has no sparks: the bucket is said once.
+        .map(|mut list| {
+            list.truncate(1);
+            list
+        })
+    }
+
+    fn mark_sealed(table: &mut Json, sealed: &[Seat]) {
+        mark(table, "sealed", sealed);
+        mark_kit(table, sealed);
+    }
+}
+
+impl Port for SkillHoldTheLine {
+    fn state_from_json(j: &Json) -> Option<Self::State> {
+        mine_skill::hold_the_line::state_from_json(j)
+    }
+
+    fn house(s: &Self::State, seat: Seat, _: i64, rng: &mut Rng) -> Vec<Action> {
+        mine_skill::house::hold_the_line(s, seat, rng)
+    }
+
+    // A silent seat plays nothing more: the idle depth (level 1) stands, and the missed-opening
+    // rule scores the seat nothing for the ride. Its light on level 1 goes to nobody.
+
+    fn sealed_list(s: &Self::State, seat: Seat, actions: &[Action]) -> Result<Vec<Action>, String> {
+        mine_skill::sealed_list(
+            &SkillHoldTheLine,
+            s,
+            seat,
+            actions,
+            |s| &s.kit,
+            |key| Some(Action::new(key)),
+        )
+        // No sparks: a depth is said once.
         .map(|mut list| {
             list.truncate(1);
             list
@@ -965,11 +1057,23 @@ fn skill_craps_options(t: Timing) -> Json {
     Json::obj([("betMs", Json::Int(t.act_ms.clamp(100, 60_000)))])
 }
 
+fn skill_sprint_options(t: Timing) -> Json {
+    Json::obj([("pickMs", Json::Int(t.act_ms.clamp(100, 60_000)))])
+}
+
+fn skill_the_well_options(t: Timing) -> Json {
+    Json::obj([("askMs", Json::Int(t.act_ms.clamp(100, 60_000)))])
+}
+
 fn skill_blackjack_options(t: Timing) -> Json {
     Json::obj([
         ("decideMs", Json::Int(t.act_ms.clamp(100, 120_000))),
         ("againMs", Json::Int(t.act_ms.clamp(100, 6_000))),
     ])
+}
+
+fn skill_hold_the_line_options(t: Timing) -> Json {
+    Json::obj([("pickMs", Json::Int(t.act_ms.clamp(100, 60_000)))])
 }
 
 /// Roulette's number in the catalogue.
@@ -992,8 +1096,21 @@ pub const SKILL_CRAPS: GameId = GameId(8);
 
 /// Blackjack on the owner's rules, its number in the catalogue (GDD decision 135).
 pub const SKILL_BLACKJACK: GameId = GameId(9);
+/// Sprint's number in the catalogue (docs/games/next/sprint.md; table 5 of the ten).
+pub const SKILL_SPRINT: GameId = GameId(10);
+const SKILL_SPRINT_RULES: &str = "Sprint. Six seats at most, eight rounds in three parts, 3, 3 and 2. Every seat holds the same eight cards, 1 to 8, in the open, and plays each once. Each round has a floor from 5 to 11, drawn when the round before it settles (the first when the table opens) and shown before anyone chooses. Each round every seat puts 100 points in the pot, 200 in the last two rounds, and seals one card. After the seals open every card slips 0 to 4 deeper, a slip drawn for each seat; a card whose depth is past the floor is out. The three deepest left take 5, 3 and 2 parts of the pot, rounded down; seats level on a depth pool the parts of the places they span and share them. A place nobody takes, and what rounding leaves, rolls into the next round, except after the last. A seat that plays nothing plays its lowest card. A seat may burn instead: its highest card is spent and out of the round; a seat that seals and does not reveal burns, and scores nothing that round. The best two scores share the pool; scores level for a paid place are ordered by one last draw.";
+
+/// The Well, its number in the catalogue (`docs/games/next/the-well.md`).
+pub const SKILL_THE_WELL: GameId = GameId(11);
+
+const SKILL_THE_WELL_RULES: &str = "The Well. Six seats, six rounds in three parts, 2, 2 and 2. Every seat holds the same seven buckets, 1 to 7, in the open, and uses each once. Each round every seat puts 100 points in the pot, 200 in the last two rounds, and seals one bucket: its ask. After the seals open the water is drawn, a whole number from 0 to 20, each as likely, and poured from the smallest ask up: a level drinks in full while the well holds its ask for every seat on it; the first level it cannot fill shares what is left evenly; every bigger ask gets nothing. The seats that drank split the pot in proportion to the measures they drank, rounded down; what rounding leaves, and a pot nobody drank from, rolls into the next round, except after the last. A seat that chooses nothing asks with its smallest bucket. A seat may spill instead: its biggest bucket is spent and poured nowhere; a seat that seals and does not reveal spills, and scores nothing that round. No sparks. Scores level for a paid place are played off in one more pour, every bucket in hand: the seat that drank more ranks first. The best two scores share the pool.";
+
+/// Hold the Line, one sealed depth a ride, its number in the catalogue
+/// (`docs/games/next/hold-the-line.md`).
+pub const SKILL_HOLD_THE_LINE: GameId = GameId(12);
 
 const SKILL_BLACKJACK_RULES: &str = "Blackjack. Six seats, six hands in three parts, 2, 2 and 2. Each hand every seat puts 100 points in the pot, 300 in the last two hands, and is dealt two cards face up; the dealer shows one. Every card is drawn on its own, in a full deck's proportions. Then decision rounds: every seat still in seals Hit or Stand, and in a hand's first round may instead seal Back the dealer; the seals open together and each hit's card is drawn after they open. Over 21 is out; a seat on 21, a two-card 21 and a seat that has hit five times stand; a seat that seals nothing stands. When nobody is still in, the dealer draws to 17 and stands on every 17. Of the seats that stood and beat the dealer, the best hand takes the whole pot, shared equally, rounded down, by seats level on it; a two-card 21 beats any other 21. If none beats the dealer, the seats that backed it share the pot, unless a standing hand is level with the dealer: a push. A pot nobody takes, and what rounding leaves, rolls into the next hand, except after the last. A seat that seals and does not reveal stands and scores nothing that hand. Scores level for a paid place are played off in one more hand, Hit or Stand only: a hand over the dealer ranks first, then the better hand. The best two scores share the pool.";
+const SKILL_HOLD_THE_LINE_RULES: &str = "Hold the Line. Six seats, six rides in three parts, 2, 2 and 2. Each ride every seat seals one depth from 1 to 6. Every level of the shaft holds 60 points of light, 180 in the last two rides. After the seals open the lamp goes down a level at a time and goes out at one level, drawn from the chain's seed: of 16, level 2 four times, 3 and 4 three times each, 5 and 6 twice each, and twice it reaches the bottom; level 1 is always lit. Each lit level's light is split evenly, rounded down, among the seats whose depth is at least that level; a seat steps off after its own depth and keeps what it took. Seats still on when the lamp goes out keep nothing from the ride. Light nobody took and the odd units of a split are lost; nothing rolls on. A seat that seals nothing steps off at level 1; a seat that seals and does not reveal scores nothing for the ride. No sparks. Scores level for a paid place are played off in one more ride among the tied seats, for order only. The best two scores share the pool.";
 
 const SKILL_ROULETTE_RULES: &str = "Roulette with lanterns. Eight spins in three parts, 3, 3 and 2. Every seat holds eight lanterns worth 1 to 8 and plays each once. Each spin every seat puts 100 points in the pot, 300 in the last two spins, and seals one lantern on one of nine spots: day, night, even, odd, 1-18 and 19-36 are halves, the three dozens are thirds. The wheel has 36 pockets and no zero, and is spun after the seals open. Every seat on a winning spot takes a part of the pot in proportion to its lantern's worth times its spot's number, 2 on a half and 3 on a third, rounded down; what rounding leaves, and a pot nobody won, rolls into the next spin. From the second spin one spark lands on every seat each spin, two in the last two, to at most three held; a spark sealed on a lantern counts the lantern again and is spent won or lost. A seat that places nothing keeps its lanterns and takes nothing; a seat that seals and does not reveal has its largest lantern played on a drawn spot and scores nothing that spin. Scores level for a paid place are played off in one more spin with a spare lantern worth 1. The best three scores share the pool.";
 
@@ -1222,6 +1339,75 @@ static CATALOGUE: &[Game] = &[
         house_move: house_move::<SkillBlackjack>,
         cues_hold: cues_hold::<SkillBlackjack>,
         make: make::<SkillBlackjack>,
+    },
+    Game {
+        id: SKILL_SPRINT,
+        name: mine_skill::sprint::ID,
+        pitch: mine_skill::sprint::PITCH,
+        seats: (2, 6),
+        // Eight rounds; a level paid place is settled by a draw, not a round.
+        openings: 8,
+        round_span: 1,
+        worst_round: 0,
+        source_hash: env!("MINE_SKILL_SOURCE_HASH"),
+        rules: SKILL_SPRINT_RULES,
+        options: skill_sprint_options,
+        house_min: 3,
+        check_view: check_view::<SkillSprint>,
+        sealed_phases: true,
+        sealed_now: sealed_now::<SkillSprint>,
+        preview: preview::<SkillSprint>,
+        payout: payout::<SkillSprint>,
+        tiebreak: tiebreak::<SkillSprint>,
+        sealed_list: sealed_list::<SkillSprint>,
+        house_move: house_move::<SkillSprint>,
+        make: make::<SkillSprint>,
+    },
+    Game {
+        id: SKILL_THE_WELL,
+        name: mine_skill::well::ID,
+        pitch: mine_skill::well::PITCH,
+        seats: (2, 6),
+        // Six rounds, and the tie round for a paid place.
+        openings: 7,
+        round_span: 1,
+        worst_round: 0,
+        source_hash: env!("MINE_SKILL_SOURCE_HASH"),
+        rules: SKILL_THE_WELL_RULES,
+        options: skill_the_well_options,
+        house_min: 3,
+        check_view: check_view::<SkillWell>,
+        sealed_phases: true,
+        sealed_now: sealed_now::<SkillWell>,
+        preview: preview::<SkillWell>,
+        payout: payout::<SkillWell>,
+        tiebreak: tiebreak::<SkillWell>,
+        sealed_list: sealed_list::<SkillWell>,
+        house_move: house_move::<SkillWell>,
+        make: make::<SkillWell>,
+    },
+    Game {
+        id: SKILL_HOLD_THE_LINE,
+        name: mine_skill::hold_the_line::ID,
+        pitch: mine_skill::hold_the_line::PITCH,
+        seats: (2, 6),
+        // Six rides, and the tie ride for a paid place.
+        openings: 7,
+        round_span: 1,
+        worst_round: 0,
+        source_hash: env!("MINE_SKILL_SOURCE_HASH"),
+        rules: SKILL_HOLD_THE_LINE_RULES,
+        options: skill_hold_the_line_options,
+        house_min: 3,
+        check_view: check_view::<SkillHoldTheLine>,
+        sealed_phases: true,
+        sealed_now: sealed_now::<SkillHoldTheLine>,
+        preview: preview::<SkillHoldTheLine>,
+        payout: payout::<SkillHoldTheLine>,
+        tiebreak: tiebreak::<SkillHoldTheLine>,
+        sealed_list: sealed_list::<SkillHoldTheLine>,
+        house_move: house_move::<SkillHoldTheLine>,
+        make: make::<SkillHoldTheLine>,
     },
     #[cfg(feature = "testgames")]
     Game {

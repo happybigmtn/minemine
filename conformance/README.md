@@ -29,6 +29,10 @@ Regenerate when `app/platform/core` or `app/games/roulette` change their rules (
 
 The port is narrower than the TypeScript where a lever is not the table's rule: Roulette's opening ante is the whole ante, Dragon Tiger's Dragon card is never shown before the choice, and Craps plays only the exact weights with an undecided bet returned (`docs/build/CHAIN-TABLES.md`).
 
+## The Well
+
+`TABLE=the-well npm run skill` (about 15 s) plays The Well (`app/games/the-well/src`) and writes its own files, `vectors/well.jsonl`, `well-counts.json` and `well-paid.json`, so the four tables' vectors stay byte for byte as they were. `tests/heats.rs`, `the_well_matches_the_typescript_rules`, holds `chain/skill/src/well.rs` to them: 320 heats, 13,007 inputs, 14,175 events, 821 refusals and 71,744 views, 106 through a tie round. `every_mutation_of_the_wells_rules_is_caught` plays the same heats under nine deliberate rule mutations (`well::mutant`) and requires each to fail some of them. `WELL_HEATS` sets the count.
+
 ## What is compared
 
 `tests/heats.rs`, against `vectors/heats.jsonl`: 1,760 bot-played heats, 640 of Roulette, 160 of High Card, and 240 each of High or Low, Social Craps, Dragon Tiger and Dream Catcher.
