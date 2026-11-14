@@ -125,6 +125,7 @@ function optionsFor(which: number, index: number, rng: Rng): Record<string, unkn
     [
       {}, { spins: 3 }, { spins: 9, ante: 7 }, { add: 1 }, { sparks: 1 }, { sparks: 5, finish: 5 }, { finish: 1, ante: 1 },
       { betMs: 2500, spinMs: 0, revealMs: 0, payMs: 0 }, { spins: 4, ante: 1000000, revealMs: 5000 }, { spins: 6, add: 1, sparks: 2, betMs: 900 },
+      { long: 1 }, { long: 0 }, { long: 1, spins: 9, sparks: 5, finish: 5 }, { long: 1, add: 1, spinMs: 0, revealMs: 0 },
     ],
     [
       {}, { ante: 2 }, { ante: 100000, sparks: 5 }, { sparkCard: 0 }, { sparks: 1 }, { pickMs: 2000, openMs: 0, turnMs: 0, payMs: 0 },
@@ -180,6 +181,7 @@ function injected(heat: Heat<any, any>, rng: Rng, seats: number): { seat: number
       case 5: return { seat: 99, action: { type: spot, worth: 1 } };
       case 6: return { seat, action: { type: 'undo' } };
       case 7: return { seat, action: { type: spot, worth: 'two' } };
+      case 8: return { seat, action: { type: 'six-3', worth: 1 + rng.int(9) } };
       default: return { seat, action: { type: spot, worth: 1 + rng.int(9) } };
     }
   }

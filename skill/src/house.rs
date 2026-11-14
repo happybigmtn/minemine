@@ -8,7 +8,7 @@
 //! held to the TypeScript, whose house seats use a sampling calculator in floats.
 use crate::kit::{back_with, kit_plays, landing, must_spend, part_of, Kit, Part};
 use crate::{craps, dragon_tiger, roulette};
-use mine_core::{rank_by, Action, Rng, Seat};
+use mine_core::{Action, Rng, Seat};
 
 fn finish(k: &Kit) -> bool {
     matches!(part_of(k.shape, k.round), Part::Finish | Part::Tie)
@@ -54,27 +54,27 @@ pub fn roulette(s: &roulette::State, seat: Seat, rng: &mut Rng) -> Vec<Action> {
         back_with(Action::new(spot.id).with_int("worth", worth), sparks)
     };
     if rng.int(10) == 0 {
-        let spot = roulette::SPOTS[rng.int(roulette::SPOTS.len() as u64) as usize];
+        let spots = roulette::spots_of(s.o.long);
+        let spot = spots[rng.int(spots.len() as u64) as usize];
         let worth = any(&worths, rng).unwrap_or(low);
         return place(&spot, worth, rng.int(held.max(0) as u64 + 1) as i64);
     }
-    let halves: Vec<roulette::Spot> = roulette::SPOTS
-        .iter()
-        .copied()
-        .filter(|sp| sp.half)
-        .collect();
-    let thirds: Vec<roulette::Spot> = roulette::SPOTS
-        .iter()
-        .copied()
-        .filter(|sp| !sp.half)
-        .collect();
+    let of = |kind| -> Vec<roulette::Spot> {
+        roulette::ALL_SPOTS
+            .iter()
+            .copied()
+            .filter(|sp| sp.kind == kind)
+            .collect()
+    };
+    let (halves, thirds) = (of(roulette::SpotKind::Half), of(roulette::SpotKind::Third));
     if !finish(&s.kit) {
-        let spot = any(&halves, rng).unwrap_or(roulette::SPOTS[0]);
+        let spot = any(&halves, rng).unwrap_or(roulette::ALL_SPOTS[0]);
         return place(&spot, low, thumb_sparks(&s.kit, seat));
     }
     let above = s.scores.iter().filter(|&&c| c > s.scores[seat]).count();
     let out_of_paid = above >= roulette::paid_of(s.seats);
-    let spot = any(if out_of_paid { &thirds } else { &halves }, rng).unwrap_or(roulette::SPOTS[0]);
+    let spot =
+        any(if out_of_paid { &thirds } else { &halves }, rng).unwrap_or(roulette::ALL_SPOTS[0]);
     place(&spot, high, held)
 }
 
@@ -117,9 +117,8 @@ pub fn dragon_tiger(s: &dragon_tiger::State, seat: Seat, rng: &mut Rng) -> Vec<A
 }
 
 /// Craps' house seat. One time in five any of the 22 choices with any of its sparks; else the
-/// rule of thumb: of Pass, Don't Pass and No 4, 5, 9 and 10, the one fewest seats took last round
-/// (level, any of them); in the last round, out of a paid place, the least taken of Yes 4, 5, 9
-/// and 10 instead. No spark let fall off; every spark spent in the finish.
+/// rule of thumb: the No from 2 to 12 fewest seats took last round (level, any of them). No spark
+/// let fall off; every spark spent in the finish.
 pub fn craps(s: &craps::State, seat: Seat, rng: &mut Rng) -> Vec<Action> {
     if s.stage != craps::Stage::Bet || seat >= s.n || !kit_plays(&s.kit, seat) {
         return Vec::new();
@@ -137,17 +136,12 @@ pub fn craps(s: &craps::State, seat: Seat, rng: &mut Rng) -> Vec<Action> {
             .filter(|c| c.as_deref() == Some(id))
             .count()
     };
-    let rank = rank_by(&s.scores, Some(&s.kit.order)).ranks[seat];
-    let behind = rank > craps::paid_of(s.n) as usize;
-    let last_round = s.kit.tie.is_none() && i64::from(s.round) == s.o.rounds - 1;
-    let ids: &[&str] = if last_round && behind {
-        &["y4", "y5", "y9", "y10"]
-    } else {
-        &["pass", "dont", "n4", "n5", "n9", "n10"]
-    };
+    let ids: &[&str] = &[
+        "n2", "n3", "n4", "n5", "n6", "n8", "n9", "n10", "n11", "n12",
+    ];
     let low = ids.iter().map(|id| taken(id)).min().unwrap_or(0);
     let fewest: Vec<&str> = ids.iter().copied().filter(|id| taken(id) == low).collect();
-    let id = any(&fewest, rng).unwrap_or("pass");
+    let id = any(&fewest, rng).unwrap_or("n6");
     back_with(Action::new(id), thumb_sparks(&s.kit, seat))
 }
 
@@ -162,7 +156,8 @@ pub fn roulette_withheld(s: &roulette::State, seat: Seat, rng: &mut Rng) -> Vec<
     let Some(&high) = roulette::playable(s, seat).last() else {
         return Vec::new();
     };
-    let spot = roulette::SPOTS[rng.int(roulette::SPOTS.len() as u64) as usize];
+    let spots = roulette::spots_of(s.o.long);
+    let spot = spots[rng.int(spots.len() as u64) as usize];
     vec![Action::new(spot.id).with_int("worth", high)]
 }
 

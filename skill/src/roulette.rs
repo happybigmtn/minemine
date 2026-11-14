@@ -22,54 +22,90 @@ pub const PITCH: &str =
 pub const POCKETS: u64 = 36;
 /// In the tie spin each tied seat plays one spare lantern worth 1.
 const TIE_WORTH: i64 = 1;
+/// The table's rule for the long shots (`long`), the TypeScript's default.
+const LONG: i64 = 0;
 
 const DAY: [i64; 18] = [
     1, 3, 5, 7, 9, 12, 14, 16, 18, 19, 21, 23, 25, 27, 30, 32, 34, 36,
 ];
 
-/// One of the nine spots: its id, kind, label, its number in the split and its key.
+/// A spot's kind: a half wins one spin in 2 and counts 2x, a third one in 3 and 3x, a sixth (a
+/// long shot) one in 6 and 6x.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpotKind {
+    Half,
+    Third,
+    Sixth,
+}
+
+/// One of the spots: its id, kind, label and its key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Spot {
     pub id: &'static str,
-    pub half: bool,
+    pub kind: SpotKind,
     pub label: &'static str,
     pub key: &'static str,
 }
 
 impl Spot {
-    /// What a seat on the spot counts for when the winners split the pot: 2 on a half, 3 on a third.
+    /// What a seat on the spot counts for when the winners split the pot: 2 on a half, 3 on a
+    /// third, 6 on a sixth. It wins one spin in as many.
     pub fn slice(&self) -> i64 {
-        if self.half {
-            2
-        } else {
-            3
+        match self.kind {
+            SpotKind::Half => 2,
+            SpotKind::Third => 3,
+            SpotKind::Sixth => 6,
+        }
+    }
+
+    fn kind_str(&self) -> &'static str {
+        match self.kind {
+            SpotKind::Half => "half",
+            SpotKind::Third => "third",
+            SpotKind::Sixth => "sixth",
         }
     }
 }
 
-const fn spot(id: &'static str, half: bool, label: &'static str, key: &'static str) -> Spot {
+const fn spot(id: &'static str, kind: SpotKind, label: &'static str, key: &'static str) -> Spot {
     Spot {
         id,
-        half,
+        kind,
         label,
         key,
     }
 }
 
-pub const SPOTS: [Spot; 9] = [
-    spot("day", true, "DAY", "d"),
-    spot("night", true, "NIGHT", "n"),
-    spot("even", true, "EVEN", "e"),
-    spot("odd", true, "ODD", "o"),
-    spot("low", true, "1-18", "l"),
-    spot("high", true, "19-36", "h"),
-    spot("dozen-1", false, "1-12", "f"),
-    spot("dozen-2", false, "13-24", "s"),
-    spot("dozen-3", false, "25-36", "t"),
+/// The nine spots, then the six sixths a table with the long shots (`long: 1`) has after them.
+pub const ALL_SPOTS: [Spot; 15] = [
+    spot("day", SpotKind::Half, "DAY", "d"),
+    spot("night", SpotKind::Half, "NIGHT", "n"),
+    spot("even", SpotKind::Half, "EVEN", "e"),
+    spot("odd", SpotKind::Half, "ODD", "o"),
+    spot("low", SpotKind::Half, "1-18", "l"),
+    spot("high", SpotKind::Half, "19-36", "h"),
+    spot("dozen-1", SpotKind::Third, "1-12", "f"),
+    spot("dozen-2", SpotKind::Third, "13-24", "s"),
+    spot("dozen-3", SpotKind::Third, "25-36", "t"),
+    spot("six-1", SpotKind::Sixth, "1-6", "1"),
+    spot("six-2", SpotKind::Sixth, "7-12", "2"),
+    spot("six-3", SpotKind::Sixth, "13-18", "3"),
+    spot("six-4", SpotKind::Sixth, "19-24", "4"),
+    spot("six-5", SpotKind::Sixth, "25-30", "5"),
+    spot("six-6", SpotKind::Sixth, "31-36", "6"),
 ];
 
+/// The spots of a table: the nine, and with `long` the six sixths after them.
+pub fn spots_of(long: i64) -> &'static [Spot] {
+    if long == 1 {
+        &ALL_SPOTS
+    } else {
+        &ALL_SPOTS[..9]
+    }
+}
+
 pub fn spot_by_id(id: &str) -> Option<&'static Spot> {
-    SPOTS.iter().find(|s| s.id == id)
+    ALL_SPOTS.iter().find(|s| s.id == id)
 }
 
 pub fn is_day(pocket: i64) -> bool {
@@ -88,6 +124,12 @@ pub fn covers(id: &str, p: i64) -> bool {
         "dozen-1" => p <= 12,
         "dozen-2" => (13..=24).contains(&p),
         "dozen-3" => p >= 25,
+        "six-1" => (1..=6).contains(&p),
+        "six-2" => (7..=12).contains(&p),
+        "six-3" => (13..=18).contains(&p),
+        "six-4" => (19..=24).contains(&p),
+        "six-5" => (25..=30).contains(&p),
+        "six-6" => (31..=36).contains(&p),
         _ => false,
     }
 }
@@ -117,6 +159,8 @@ pub struct Options {
     pub finish: i64,
     /// 0: a winning lantern's shares are worth × spot number; 1: worth + spot number.
     pub add: i64,
+    /// 1: the six sixths (6x) beside the nine spots; 0: the nine alone.
+    pub long: i64,
     pub bet_ms: i64,
     pub spin_ms: i64,
     pub reveal_ms: i64,
@@ -129,8 +173,8 @@ pub fn configure(o: &Json) -> Result<Options, String> {
     read::known(
         o,
         &[
-            "spins", "ante", "sparks", "finish", "add", "opening", "betMs", "spinMs", "revealMs",
-            "payMs",
+            "spins", "ante", "sparks", "finish", "add", "opening", "long", "betMs", "spinMs",
+            "revealMs", "payMs",
         ],
     )?;
     read::option(o, "opening", 100, 100, 100)?;
@@ -140,6 +184,7 @@ pub fn configure(o: &Json) -> Result<Options, String> {
         sparks: read::option(o, "sparks", 1, 5, 3)?,
         finish: read::option(o, "finish", 1, 5, 3)?,
         add: read::option(o, "add", 0, 1, 0)?,
+        long: read::option(o, "long", 0, 1, LONG)?,
         bet_ms: read::option(o, "betMs", 100, 120_000, 15_000)?,
         spin_ms: read::option(o, "spinMs", 0, 60_000, 6000)?,
         reveal_ms: read::option(o, "revealMs", 0, 5_000, 150)?,
@@ -156,6 +201,7 @@ impl Options {
             ("finish", Json::Int(self.finish)),
             ("add", Json::Int(self.add)),
             ("opening", Json::Int(100)),
+            ("long", Json::Int(self.long)),
             ("betMs", Json::Int(self.bet_ms)),
             ("spinMs", Json::Int(self.spin_ms)),
             ("revealMs", Json::Int(self.reveal_ms)),
@@ -421,7 +467,7 @@ fn close_bets(s: &State, rng: &mut Rng) -> (State, Vec<Cue>) {
     // The wheel turns once every lantern is down.
     let at = landing_ms(&s.o, n);
     cues.push(Cue::new("spin", at, land).amount(pocket));
-    let won: Vec<&str> = SPOTS
+    let won: Vec<&str> = spots_of(s.o.long)
         .iter()
         .filter(|sp| covers(sp.id, pocket))
         .map(|sp| sp.id)
@@ -684,7 +730,7 @@ impl GameModule for Roulette {
             step: Some(1),
             ..ParamSpec::new("worth", ParamKind::Amount)
         };
-        let mut specs: Vec<ActionSpec> = SPOTS
+        let mut specs: Vec<ActionSpec> = spots_of(s.o.long)
             .iter()
             .map(|sp| ActionSpec {
                 kind: sp.id.into(),
@@ -717,7 +763,7 @@ impl GameModule for Roulette {
                 ..s.clone()
             });
         }
-        let Some(spot) = spot_by_id(&action.kind) else {
+        let Some(spot) = spots_of(s.o.long).iter().find(|sp| sp.id == action.kind) else {
             return Err(Refusal::new("no such spot"));
         };
         let Some(worth) = action.int("worth") else {
@@ -796,12 +842,12 @@ impl GameModule for Roulette {
             (
                 "spots",
                 Json::Arr(
-                    SPOTS
+                    spots_of(s.o.long)
                         .iter()
                         .map(|sp| {
                             Json::obj([
                                 ("id", Json::from(sp.id)),
-                                ("kind", Json::from(if sp.half { "half" } else { "third" })),
+                                ("kind", Json::from(sp.kind_str())),
                                 ("label", Json::from(sp.label)),
                                 ("slice", Json::Int(sp.slice())),
                                 ("oneIn", Json::Int(sp.slice())),
