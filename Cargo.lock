@@ -1991,6 +1991,7 @@ dependencies = [
  "commonware-utils",
  "draupnir-mining",
  "mine-core",
+ "mine-house",
  "mine-kernel",
  "mine-registry",
  "mine-table",

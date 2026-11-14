@@ -102,6 +102,12 @@ impl KernelBytes for State {
             w.u32(*contract);
             w.bytes(&kcodec::settled(x));
         }
+        w.bytes(&kcodec::house_bank(&self.house));
+        w.count(self.house_rounds.len());
+        for (id, x) in &self.house_rounds {
+            w.u64(*id);
+            w.bytes(&kcodec::house_round(x));
+        }
         w.0
     }
 
@@ -176,6 +182,11 @@ impl KernelBytes for State {
         for _ in 0..r.count_of(8)? {
             s.settled
                 .insert(r.u32()?, kcodec::read_settled(r.bytes()?)?);
+        }
+        s.house = kcodec::read_house_bank(r.bytes()?)?;
+        for _ in 0..r.count_of(12)? {
+            s.house_rounds
+                .insert(r.u64()?, kcodec::read_house_round(r.bytes()?)?);
         }
         r.done().then_some(s)
     }

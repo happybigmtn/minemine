@@ -97,6 +97,17 @@ pub fn params(p: &Params) -> Json {
         ("dayEpochs", Json::from(p.day_epochs.to_string())),
         ("forward", forward(p)),
         (
+            "house",
+            Json::obj([
+                ("feeBps", Json::from(p.house.fee_bps)),
+                ("limitPpm", Json::from(p.house.limit_ppm)),
+                ("coversBps", Json::from(p.house.covers_bps)),
+                ("minStake", amount(p.house.min_stake)),
+                ("loan", amount(p.house.loan)),
+                ("roundMaxMs", Json::from(p.house.round_max_ms.to_string())),
+            ]),
+        ),
+        (
             "treasuryShares",
             Json::obj([
                 ("places", Json::from(s.places)),

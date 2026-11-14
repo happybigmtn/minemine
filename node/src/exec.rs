@@ -40,6 +40,7 @@ use mine_registry::{
     registry::{Ctx as RegCtx, Event as RegEvent, Input, Kind, Outcome as CeremonyOutcome, Stage},
     Handoff, Holder, OperatorInfo, Registry,
 };
+use mine_house::Houses;
 use mine_table::{
     entropy::DelayOutput, Commit, Ctx, Event as TableEvent, HashDelay, Refusal as TableRefusal,
     Rules, SeedId, Tables,
@@ -238,6 +239,8 @@ pub struct Chain {
     pub kernel: Kernel,
     /// The table layer's state.
     pub tables: Tables,
+    /// The house layer's state (`mine_house`).
+    pub houses: Houses,
     /// The registry.
     pub registry: Registry,
     /// The open key ceremony, if any.
@@ -358,6 +361,8 @@ fn kernel_key(key: &KernelKey) -> Vec<u8> {
         KernelKey::Forward => forward_key(),
         KernelKey::Position(id) => key2(b"kp", &id.0),
         KernelKey::Settled(contract) => key2(b"kz", &contract.to_be_bytes()),
+        KernelKey::HouseBank => house_bank_key(),
+        KernelKey::HouseRound(id) => key2(b"kq", &id.to_be_bytes()),
         KernelKey::Globals => b"kg".to_vec(),
     }
 }
@@ -386,8 +391,21 @@ fn kernel_leaf(k: &Kernel, key: &KernelKey) -> Option<Vec<u8>> {
         KernelKey::Forward => k.params.forward.on().then(|| kcodec::forward(k)),
         KernelKey::Position(id) => k.positions.get(id).map(kcodec::position),
         KernelKey::Settled(contract) => k.settled.get(contract).map(kcodec::settled),
+        KernelKey::HouseBank => Some(kcodec::house_bank(&k.house)),
+        KernelKey::HouseRound(id) => k.house_rounds.get(id).map(kcodec::house_round),
         KernelKey::Globals => Some(kcodec::globals(k)),
     }
+}
+
+/// The key of the house bank's leaf (`docs/build/HOUSE-API.md`).
+pub fn house_bank_key() -> Vec<u8> {
+    b"kb".to_vec()
+}
+
+/// The key of one of the house layer's leaves: `B` and the house layer's own key
+/// (`mine_house::state`).
+pub fn house_key(key: &[u8]) -> Vec<u8> {
+    key2(b"B", key)
 }
 
 /// The key of the leaf that holds the forward on MINE's launch price.
@@ -653,6 +671,7 @@ impl Genesis {
             head,
             kernel,
             tables,
+            houses: Houses::new(),
             registry,
             ceremony: None,
             outputs: BTreeMap::from([(0, self.output.clone())]),
@@ -701,6 +720,7 @@ impl Chain {
         }
         w.bytes(&self.seeds_leaf());
         w.bytes(&self.mining.encode());
+        w.bytes(&self.houses.encode());
         w.0
     }
 
@@ -747,6 +767,8 @@ impl Chain {
             seeds.insert(id, s.arr()?);
         }
         let mining = Mining::decode(r.bytes()?)?;
+        let mut houses = Houses::decode(r.bytes()?)?;
+        houses.take_dirty();
         if !s.done() || !r.done() {
             return None;
         }
@@ -755,6 +777,7 @@ impl Chain {
             head,
             kernel,
             tables,
+            houses,
             registry,
             ceremony,
             outputs,
@@ -783,12 +806,18 @@ impl Chain {
     /// registry input.
     pub fn next_nonce(&self, signer: &Key, session: Option<&Key>, call: &Call) -> u64 {
         match (call, session) {
-            (Call::Kernel(_) | Call::Enter { .. } | Call::AddOwner { .. }, None) => self
+            (
+                Call::Kernel(_) | Call::Enter { .. } | Call::AddOwner { .. } | Call::HouseBet(_),
+                None,
+            ) => self
                 .kernel
                 .accounts
                 .get(&AccountId(*signer))
                 .map_or(0, |a| a.nonce),
-            (Call::Kernel(_) | Call::Enter { .. } | Call::AddOwner { .. }, Some(key)) => self
+            (
+                Call::Kernel(_) | Call::Enter { .. } | Call::AddOwner { .. } | Call::HouseBet(_),
+                Some(key),
+            ) => self
                 .kernel
                 .keys
                 .get(&AccountId(*signer))
@@ -821,7 +850,7 @@ impl Chain {
         if let Some((owner, home)) = tx.proved() {
             if !matches!(
                 tx.call,
-                Call::Kernel(_) | Call::Enter { .. } | Call::AddOwner { .. }
+                Call::Kernel(_) | Call::Enter { .. } | Call::AddOwner { .. } | Call::HouseBet(_)
             ) {
                 return Err("node/owner-form".into());
             }
@@ -834,7 +863,10 @@ impl Chain {
             };
         }
         let Some(key) = tx.session else {
-            let accounts = matches!(tx.call, Call::Play(_) | Call::Claim { .. });
+            let accounts = matches!(
+                tx.call,
+                Call::Play(_) | Call::HouseAct(_) | Call::Claim { .. }
+            );
             let own = mine_kernel::Owner::Key(tx.signer);
             return if accounts && !self.kernel.owns(&account, &own, &account, height) {
                 Err(not_owner())
@@ -843,8 +875,8 @@ impl Chain {
             };
         };
         let scope = match &tx.call {
-            Call::Kernel(_) | Call::Enter { .. } | Call::AddOwner { .. } => 0,
-            Call::Play(_) | Call::Delay { .. } => mine_kernel::keys::PLAY,
+            Call::Kernel(_) | Call::Enter { .. } | Call::AddOwner { .. } | Call::HouseBet(_) => 0,
+            Call::Play(_) | Call::HouseAct(_) | Call::Delay { .. } => mine_kernel::keys::PLAY,
             Call::Claim { .. } | Call::Answer { .. } | Call::First { .. } | Call::Beacon { .. } => {
                 mine_kernel::keys::MINE
             }
@@ -867,6 +899,11 @@ impl Chain {
         let (account, height) = (AccountId(tx.signer), self.head.height + 1);
         let body = match &tx.call {
             Call::Kernel(TxBody::Enter { .. }) => return Err("node/bare-enter"),
+            Call::Kernel(TxBody::HouseBet { .. }) => return Err("node/bare-house-bet"),
+            Call::HouseBet(bet) => {
+                mine_house::round::cover(bet.game, &bet.bets)?;
+                None
+            }
             Call::Kernel(TxBody::AddOwner { .. }) => return Err("node/bare-add-owner"),
             Call::Enter { pinned, .. } if *pinned != self.config.rules_hash => {
                 return Err("node/pinned-other-rules")
@@ -1090,6 +1127,17 @@ impl Chain {
             );
         }
         out.push((b"kg".to_vec(), kcodec::globals(k)));
+        out.push((house_bank_key(), kcodec::house_bank(&k.house)));
+        out.extend(
+            k.house_rounds
+                .iter()
+                .map(|(id, x)| (key2(b"kq", &id.to_be_bytes()), kcodec::house_round(x))),
+        );
+        for key in self.houses.leaf_keys() {
+            if let Some(value) = self.houses.leaf(&key) {
+                out.push((house_key(&key), value));
+            }
+        }
         if k.params.forward.on() {
             out.push((forward_key(), kcodec::forward(k)));
         }
@@ -1182,6 +1230,12 @@ impl Chain {
                 map.get(&account(rest)?).map(|v| v.to_be_bytes().to_vec())
             }
             [b'k', b'g'] => Some(kcodec::globals(k)),
+            [b'k', b'b'] => Some(kcodec::house_bank(&k.house)),
+            [b'k', b'q', rest @ ..] => k
+                .house_rounds
+                .get(&u64::from_be_bytes(rest.try_into().ok()?))
+                .map(kcodec::house_round),
+            [b'B', rest @ ..] => self.houses.leaf(rest),
             [b'T', rest @ ..] => self.tables.leaf(rest),
             [b'R'] => Some(self.registry.encode()),
             [b'C'] => self.ceremony.as_ref().map(Ceremony::encode),
@@ -1217,6 +1271,9 @@ impl Chain {
         }
         for key in self.mining.take_dirty() {
             tree.set(&key, self.mining.leaf(&key).as_deref());
+        }
+        for key in self.houses.take_dirty() {
+            tree.set(&house_key(&key), self.houses.leaf(&key).as_deref());
         }
         if self.registry != before.registry {
             tree.set(b"R", Some(&self.registry.encode()));
@@ -1619,6 +1676,7 @@ impl Chain {
                 seeds: &next.seeds,
             };
             next.tables.begin(&next.kernel, &ctx, &mut items, &mut out);
+            next.houses.begin(&next.kernel, &ctx, &mut items);
         }
         // Mining: the lists of the minutes this block closes and an hour's check whose time
         // has come, made from the claims and answers of earlier blocks. They go to the kernel
@@ -1638,7 +1696,7 @@ impl Chain {
             // plays and mines from the next, and one revoked in this block until its end.
             let kernels = matches!(
                 tx.call,
-                Call::Kernel(_) | Call::Enter { .. } | Call::AddOwner { .. }
+                Call::Kernel(_) | Call::Enter { .. } | Call::AddOwner { .. } | Call::HouseBet(_)
             );
             let proved = tx.proved();
             let by = |tx: mine_kernel::Tx| match (tx_session, proved) {
@@ -1653,6 +1711,44 @@ impl Chain {
             } else {
                 match &tx.call {
                     Call::Kernel(TxBody::Enter { .. }) => Err("node/bare-enter".into()),
+                    Call::Kernel(TxBody::HouseBet { .. }) => Err("node/bare-house-bet".into()),
+                    Call::HouseBet(bet) => match next.houses.prepare(bet) {
+                        Err(why) => Err(why.into()),
+                        Ok(body) => {
+                            items.push(by(mine_kernel::Tx {
+                                signer,
+                                nonce: tx.nonce,
+                                body: body.clone(),
+                            }));
+                            let ctx = Ctx {
+                                height: block.height,
+                                time_ms: block.timestamp,
+                                next: after,
+                                seeds: &next.seeds,
+                            };
+                            next.houses
+                                .placed(items.len() - 1, signer, bet, &body, &ctx);
+                            Ok(Some(items.len() - 1))
+                        }
+                    },
+                    Call::HouseAct(act) => {
+                        let used = plays.entry(tx.signer).or_default();
+                        *used += 1;
+                        if *used > rules.play_per_account_per_block {
+                            Err("node/play-quota".into())
+                        } else {
+                            let ctx = Ctx {
+                                height: block.height,
+                                time_ms: block.timestamp,
+                                next: after,
+                                seeds: &next.seeds,
+                            };
+                            next.houses
+                                .act(&signer, act, &ctx)
+                                .map(|()| None)
+                                .map_err(Into::into)
+                        }
+                    }
                     // An owner is added only with its agreement, which the call that carries
                     // it had checked with the transaction's signature.
                     Call::Kernel(TxBody::AddOwner { .. }) => Err("node/bare-add-owner".into()),
@@ -1952,6 +2048,7 @@ impl Chain {
         }
         let refused_at: BTreeSet<usize> = refused.keys().copied().collect();
         next.tables.after(&next.kernel, &refused_at);
+        next.houses.after(&refused_at, &effects, block.height);
         for (index, lobby, who, commit, game) in entered {
             if !refused.contains_key(&index) {
                 next.tables

@@ -15,7 +15,8 @@ use mine_kernel::{
         Bank, DayBudgets, Ending, Hold, Ladder, LaneUse, Mining, Notice, Opened, Pool, Revenue,
         Seat, Session, Share, Supply, Table, Waiting,
     },
-    Account, AccountId, Asset, Authoriser, Change, EmberRule, Forward, FwdBank, GameId,
+    Account, AccountId, Asset, Authoriser, Change, EmberRule, Forward, FwdBank, GameId, HouseBank,
+    HouseRound,
     Instructions, KeyRing, Lobby, Payee, PlaceHolder, Position, SessionKey, Settled, Stake, State,
     TableId, TableKind, MINE,
 };
@@ -62,6 +63,23 @@ fn written(s: &mut State) -> &mut mine_kernel::OwnerSet {
         Authoriser::Owners(set) => set,
         Authoriser::AccountKey => unreachable!("just written"),
     }
+}
+
+/// An open house round, made the first time it is asked for.
+fn house_round(s: &mut State) -> &mut HouseRound {
+    if !s.house_rounds.contains_key(&77) {
+        s.house_rounds.insert(
+            77,
+            HouseRound {
+                account: a(1),
+                game: GameId(6),
+                stake: MINE,
+                cover: MINE,
+                opened_ms: 5,
+            },
+        );
+    }
+    s.house_rounds.get_mut(&77).unwrap()
 }
 
 fn ring(s: &mut State) -> &mut KeyRing {
@@ -292,7 +310,29 @@ fn mutations() -> Vec<Mutation> {
             s.settled.remove(&7);
         },
         rewards => |s| s.rewards += 1,
+        house => |s| s.house.free += 1,
+        house_rounds => |s| {
+            house_round(s);
+        },
     } not leaves: waiting_sell_embers, waiting_sell_mine, born, batch));
+    all.extend(fields!(HouseBank {
+        free => |s| s.house.free += 1,
+        covers => |s| s.house.covers += 1,
+        loaned => |s| s.house.loaned += 1,
+        repaid => |s| s.house.repaid += 1,
+        credited => |s| s.house.credited += 1,
+        won => |s| s.house.won += 1,
+        lost => |s| s.house.lost += 1,
+        fees => |s| s.house.fees += 1,
+        next_round => |s| s.house.next_round += 1,
+    }));
+    all.extend(fields!(HouseRound {
+        account => |s| house_round(s).account = a(30),
+        game => |s| house_round(s).game = GameId(7),
+        stake => |s| house_round(s).stake += 1,
+        cover => |s| house_round(s).cover += 1,
+        opened_ms => |s| house_round(s).opened_ms += 1,
+    }));
     all.extend(fields!(Forward {
         contract => |s| s.forward.contract += 1,
         open => |s| s.forward.open = !s.forward.open,

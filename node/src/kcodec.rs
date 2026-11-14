@@ -420,6 +420,18 @@ pub fn tx_body(w: &mut Writer, body: &TxBody) {
             w.u8(20);
             grant(w, g);
         }
+        TxBody::HouseBet {
+            round,
+            game,
+            stake,
+            cover,
+        } => {
+            w.u8(25);
+            w.u64(*round);
+            w.u32(game.0);
+            w.u128(*stake);
+            w.u128(*cover);
+        }
         TxBody::FwdOpen {
             side: s,
             mine,
@@ -724,6 +736,12 @@ pub fn read_tx_body(r: &mut Reader<'_>) -> Option<TxBody> {
         19 => TxBody::CancelOwnerChange,
         20 => TxBody::AuthoriseLater {
             grant: read_grant(r)?,
+        },
+        25 => TxBody::HouseBet {
+            round: r.u64()?,
+            game: mine_kernel::GameId(r.u32()?),
+            stake: r.u128()?,
+            cover: r.u128()?,
         },
         21 => TxBody::FwdOpen {
             side: read_side(r)?,
@@ -1208,6 +1226,9 @@ pub fn globals(s: &State) -> Vec<u8> {
         positions: _,
         settled: _,
         rewards: _,
+        // The house bank and its rounds are leaves of their own (`house_bank`, `house_round`).
+        house: _,
+        house_rounds: _,
     } = s;
     let mut w = Writer::default();
     w.u64(*height);
@@ -1591,4 +1612,57 @@ pub fn read_globals(s: &mut State, leaf: &[u8]) -> bool {
         r.done().then_some(())
     }
     go(s, &mut Reader::new(leaf)).is_some()
+}
+
+/// The house bank's leaf (`docs/build/HOUSE-API.md`, "Read paths"): free, covers, loaned, repaid,
+/// credited, won, lost and fees as 16 bytes each, then the next round's number as 8.
+pub fn house_bank(b: &mine_kernel::HouseBank) -> Vec<u8> {
+    let mut w = Writer::default();
+    for v in [b.free, b.covers, b.loaned, b.repaid, b.credited, b.won, b.lost, b.fees] {
+        w.u128(v);
+    }
+    w.u64(b.next_round);
+    w.0
+}
+
+/// The house bank from its leaf.
+pub fn read_house_bank(bytes: &[u8]) -> Option<mine_kernel::HouseBank> {
+    let mut r = Reader::new(bytes);
+    let b = mine_kernel::HouseBank {
+        free: r.u128()?,
+        covers: r.u128()?,
+        loaned: r.u128()?,
+        repaid: r.u128()?,
+        credited: r.u128()?,
+        won: r.u128()?,
+        lost: r.u128()?,
+        fees: r.u128()?,
+        next_round: r.u64()?,
+    };
+    r.done().then_some(b)
+}
+
+/// An open house round's money, as the kernel holds it: the account, the game, the stake, the
+/// cover and the time it opened.
+pub fn house_round(x: &mine_kernel::HouseRound) -> Vec<u8> {
+    let mut w = Writer::default();
+    w.fixed(&x.account.0);
+    w.u32(x.game.0);
+    w.u128(x.stake);
+    w.u128(x.cover);
+    w.u64(x.opened_ms);
+    w.0
+}
+
+/// An open house round's money from its leaf.
+pub fn read_house_round(bytes: &[u8]) -> Option<mine_kernel::HouseRound> {
+    let mut r = Reader::new(bytes);
+    let x = mine_kernel::HouseRound {
+        account: AccountId(r.arr()?),
+        game: mine_kernel::GameId(r.u32()?),
+        stake: r.u128()?,
+        cover: r.u128()?,
+        opened_ms: r.u64()?,
+    };
+    r.done().then_some(x)
 }

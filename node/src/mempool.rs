@@ -56,7 +56,7 @@ type Ranked<'a> = (&'a Queue, &'a BTreeMap<u64, Tx>, (u8, usize));
 fn queue_of(tx: &Tx) -> Queue {
     let account = matches!(
         tx.call,
-        Call::Kernel(_) | Call::Enter { .. } | Call::AddOwner { .. }
+        Call::Kernel(_) | Call::Enter { .. } | Call::AddOwner { .. } | Call::HouseBet(_)
     );
     (
         tx.signer,

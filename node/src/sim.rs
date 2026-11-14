@@ -127,7 +127,10 @@ impl Sim {
                 let nonce = if call.counted() {
                     let account = matches!(
                         call,
-                        Call::Kernel(_) | Call::Enter { .. } | Call::AddOwner { .. }
+                        Call::Kernel(_)
+                            | Call::Enter { .. }
+                            | Call::AddOwner { .. }
+                            | Call::HouseBet(_)
                     );
                     let n = used
                         .entry((signer, account))
