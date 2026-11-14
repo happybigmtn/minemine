@@ -393,11 +393,15 @@ pub fn seating_of(kernel: &State, table: u64) -> Option<Seating> {
     })
 }
 
+/// The figures across accounts as last worked out: the JSON served and the strips behind it.
+type Across = Arc<(Json, BTreeMap<(GameId, u128), Strip>)>;
+
 /// What the gateway keeps for the `social` read.
 #[derive(Default)]
 pub struct Social {
     ledger: Mutex<Ledger>,
-    cached: Mutex<Option<(Instant, u64, Arc<(Json, BTreeMap<(GameId, u128), Strip>)>)>>,
+    /// When, for which season, and what.
+    cached: Mutex<Option<(Instant, u64, Across)>>,
 }
 
 impl Social {
