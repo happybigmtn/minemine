@@ -79,6 +79,22 @@ fn a_claim_and_an_answer_are_signed_in_the_chains_bytes() {
             .is_err(),
         "two results for one minute"
     );
+
+    // A first check (decision 138): one minute, its result and proof, for this account.
+    let first = tx_of(&page.first(3, &y, &pi).unwrap());
+    assert_eq!((first.signer, first.nonce), (address, 0));
+    assert_eq!(
+        first.call,
+        Call::First {
+            account: address,
+            minute: 3,
+            output: Box::new(proved.y),
+            proof: Box::new(proved.proof),
+        }
+    );
+    assert!(first.verify(&chain, &mine_node::wallet::WalletRules::settled()));
+    assert_eq!(first.encode().len(), 105 + 32 + 8 + 512);
+    assert!(page.first(3, "0x00", &pi).is_err());
 }
 
 #[test]
@@ -158,11 +174,13 @@ fn a_mining_read_is_believed_only_under_a_verified_root() {
         waiting: 500,
         withheld: 0,
         held: 0,
+        first: 0,
+        earliest: 0,
     });
     let decoded = mine_web::session::mining::decode("share", Some(&made)).unwrap();
     assert_eq!(
         decoded.canonical(),
-        "{\"held\":\"0\",\"landed\":\"0\",\"minutes\":2,\"waiting\":\"500\",\"withheld\":\"0\"}"
+        "{\"first\":\"0\",\"held\":\"0\",\"landed\":\"0\",\"minutes\":2,\"waiting\":\"500\",\"withheld\":\"0\"}"
     );
     let lie = reply(&world, &share, Some(hex(&made)));
     assert_eq!(status(&page.read_mining("share", 0, &lie)), "bad");

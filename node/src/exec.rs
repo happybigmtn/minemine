@@ -33,7 +33,7 @@ use commonware_codec::Encode;
 use commonware_cryptography::bls12381::primitives::{sharing::Sharing, variant::MinSig};
 use mine_core::{keccak256, Hash};
 use mine_kernel::{
-    apply_tracked, AccountId, Beacon, BlockInputs, ChainInput, Effect, GameId, Item,
+    apply_tracked, AccountId, Beacon, BlockInputs, ChainInput, Effect, FirstCheck, GameId, Item,
     Key as KernelKey, Lobby, Params, PlaceHolder, State as Kernel, TableId, TxBody,
 };
 use mine_registry::{
@@ -845,7 +845,7 @@ impl Chain {
         let scope = match &tx.call {
             Call::Kernel(_) | Call::Enter { .. } | Call::AddOwner { .. } => 0,
             Call::Play(_) | Call::Delay { .. } => mine_kernel::keys::PLAY,
-            Call::Claim { .. } | Call::Answer { .. } | Call::Beacon { .. } => {
+            Call::Claim { .. } | Call::Answer { .. } | Call::First { .. } | Call::Beacon { .. } => {
                 mine_kernel::keys::MINE
             }
             _ => return Err("node/owner-only".into()),
@@ -1259,6 +1259,8 @@ impl Chain {
     ///   inside the minute's room.
     /// - **An answer** is for an hour being proven and an account not yet answered for, names
     ///   exactly the account's lot, and each result is the one the claim committed to.
+    /// - **A first check** is for an account that has never passed a check, names the first
+    ///   minute it claimed once that minute's list is fixed, and carries the committed result.
     /// - **A beacon** is for the hour whose beacon is due.
     ///
     /// The proofs of an answer and of a beacon are not checked here: [`Chain::admits`] does.
@@ -1294,6 +1296,18 @@ impl Chain {
                 account,
                 proven,
             } => self.mining.answerable(rules, *hour, account, proven),
+            Call::First {
+                account,
+                minute,
+                output,
+                ..
+            } => self.mining.first_answerable(
+                &Clock::of(&self.kernel.params),
+                account,
+                *minute,
+                output,
+                self.newcomer(account),
+            ),
             Call::Beacon { hour, .. } => self
                 .mining
                 .due(&self.config.chain_id)
@@ -1322,6 +1336,21 @@ impl Chain {
                 *hour,
                 account,
                 proven,
+            ),
+            Call::First {
+                account,
+                minute,
+                output,
+                proof,
+            } => self.mining.verify_first(
+                chain,
+                &Clock::of(&self.kernel.params),
+                rules,
+                account,
+                *minute,
+                output,
+                proof,
+                self.newcomer(account),
             ),
             Call::Beacon {
                 hour,
@@ -1576,6 +1605,9 @@ impl Chain {
         let mut verdicts: Vec<Result<Option<usize>, String>> = Vec::with_capacity(block.txs.len());
         let mut entered: Vec<(usize, Lobby, AccountId, Commit, Option<GameId>)> = Vec::new();
         let mut plays: BTreeMap<Key, u32> = BTreeMap::new();
+        // The accounts whose first check this block carries: one each, so that a copy of a
+        // valid one under another signer costs no second proof check and no second place.
+        let mut firsts: BTreeSet<Key> = BTreeSet::new();
         let delay = HashDelay {
             steps: rules.delay_steps,
         };
@@ -1778,6 +1810,35 @@ impl Chain {
                         )
                         .map(|()| None)
                         .map_err(Into::into),
+                    // A new account's first check: its proof is checked here, and the kernel
+                    // lands its waiting share, or refuses (decision 138). One an account a block.
+                    Call::First { account, .. } if firsts.contains(account) => {
+                        Err("mining/first-already-in-block".into())
+                    }
+                    Call::First {
+                        account,
+                        minute,
+                        output,
+                        proof,
+                    } => match next.mining.verify_first(
+                        &next.config.chain_id,
+                        &clock,
+                        &rules,
+                        account,
+                        *minute,
+                        output,
+                        proof,
+                        next.newcomer(account),
+                    ) {
+                        Ok(()) => {
+                            firsts.insert(*account);
+                            items.push(Item::FirstCheck(FirstCheck {
+                                account: AccountId(*account),
+                            }));
+                            Ok(Some(items.len() - 1))
+                        }
+                        Err(why) => Err(why.into()),
+                    },
                     // An hour's beacon. The kernel takes one a block.
                     Call::Beacon { .. } if beacon.is_some() => {
                         Err("mining/one-beacon-a-block".into())

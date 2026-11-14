@@ -302,6 +302,9 @@ pub struct AccountHead {
     pub embers: u128,
     /// Its rake credits.
     pub credits: u128,
+    /// The mined MINE its checks have passed. Zero: it has never passed one, and its first
+    /// minute may be proven at once (decision 138).
+    pub checked: u128,
 }
 
 impl AccountHead {
@@ -316,6 +319,7 @@ impl AccountHead {
             ("mined", Json::from(self.mined.to_string())),
             ("embers", Json::from(self.embers.to_string())),
             ("credits", Json::from(self.credits.to_string())),
+            ("checked", Json::from(self.checked.to_string())),
         ])
     }
 }
@@ -1325,6 +1329,7 @@ impl Session {
                 let read = |leaf: &[u8]| {
                     let (nonce, mine, bound, embers, credits) = kcodec::read_account_head(leaf)?;
                     let (mined, fresh) = kcodec::read_account_mined(leaf)?;
+                    let checked = kcodec::read_account_checked(leaf)?;
                     Some(AccountHead {
                         exists: true,
                         nonce,
@@ -1334,6 +1339,7 @@ impl Session {
                         mined: mined + fresh,
                         embers,
                         credits,
+                        checked,
                     })
                 };
                 let head = match leaf.as_deref().map(read) {
@@ -1495,6 +1501,7 @@ impl Session {
                 // leaf, by the miner (`mining`), not here.
                 Call::Claim { .. } => ("claim", said.as_ref().map(|s| s.0), false),
                 Call::Answer { .. } => ("answer", said.as_ref().map(|s| s.0), false),
+                Call::First { .. } => ("first", said.as_ref().map(|s| s.0), false),
                 _ => ("transfer", said.as_ref().map(|s| s.0), false),
             };
             out.mine.push(Verdict {

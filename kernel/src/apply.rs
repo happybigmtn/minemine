@@ -235,6 +235,9 @@ pub(crate) fn step(s: &mut State, inputs: &BlockInputs) -> Vec<Effect> {
                     mining::check(s, check, &mut fx)
                 }
             }
+            // A first check is bounded by the node's lane of answers, which carries the
+            // proof it comes from, and touches one account's few open hours.
+            Item::FirstCheck(first) => mining::first_check(s, first, &mut fx),
             Item::Chain(input) => chain(s, input),
         };
         if let Err(why) = done {

@@ -10,11 +10,15 @@
 //!   passed is mined by work and the treasury is credited one for one; what did not is void, and
 //!   what had landed is taken back from the account's bound MINE and its later shares.
 //!
+//! - `FirstCheck`: a new account did the whole piece of the first minute it was credited for, as
+//!   the mining layer proved. Its waiting shares land at once and from then on its shares land
+//!   as their minutes close; its hour's check still makes them final (decision 138).
+//!
 //! `MiningClose` is the two together for an hour none of whose minutes has landed.
 //! `docs/build/KERNEL.md`, "The interface with the mining layer", writes the contract down.
 
 use crate::effect::{Effect, Refusal};
-use crate::input::{HourCheck, MiningClose, MinuteShares};
+use crate::input::{FirstCheck, HourCheck, MiningClose, MinuteShares};
 use crate::instruct;
 use crate::num::{add, mul_div, part, sub, Amount};
 use crate::state::{Share, State};
@@ -116,31 +120,22 @@ fn land(s: &mut State, epoch: u64, minute: u8, accounts: &[AccountId], effects: 
         let mut share = s.shares.get(&(epoch, *id)).copied().unwrap_or_default();
         share.minutes += 1;
         if !proven {
+            // The share of the hour's first minute that waited: what a first check would prove
+            // (decision 138).
+            if share.waiting == 0 && share.landed == 0 && share.withheld == 0 {
+                share.earliest = each;
+            }
             share.waiting = add(share.waiting, each);
             s.mining.pending = add(s.mining.pending, each);
             waiting = add(waiting, each);
             s.shares.insert((epoch, *id), share);
             continue;
         }
-        let account = s.account(*id);
-        let kept_back = each.min(account.debt);
-        account.debt -= kept_back;
-        share.withheld = add(share.withheld, kept_back);
-        waiting = add(waiting, kept_back);
-        let rest = each - kept_back;
-        if rest > 0 {
-            if share.landed == 0 {
-                account.open_shares += 1;
-            }
-            account.fresh = add(account.fresh, rest);
-            share.landed = add(share.landed, rest);
-            s.supply.unchecked = add(s.supply.unchecked, rest);
-            landed = add(landed, rest);
-        }
+        // What lands is unchecked: an instruction to stake it acts when its hour passes.
+        let rest = land_in(s, *id, &mut share, each);
+        waiting = add(waiting, each - rest);
+        landed = add(landed, rest);
         s.shares.insert((epoch, *id), share);
-        if rest > 0 {
-            instruct::mine_arrived(s, *id, rest, true, effects);
-        }
     }
     effects.push(Effect::MinuteLanded {
         epoch,
@@ -150,6 +145,96 @@ fn land(s: &mut State, epoch: u64, minute: u8, accounts: &[AccountId], effects: 
         landed,
         waiting,
     });
+}
+
+/// Lands `amount` of one of a checked account's shares in it as provisional MINE: what it owes
+/// for a voided hour is kept back first. Returns what landed. The caller writes the share back.
+fn land_in(s: &mut State, id: AccountId, share: &mut Share, amount: Amount) -> Amount {
+    let account = s.account(id);
+    let kept_back = amount.min(account.debt);
+    account.debt -= kept_back;
+    share.withheld = add(share.withheld, kept_back);
+    let rest = amount - kept_back;
+    if rest > 0 {
+        if share.landed == 0 {
+            account.open_shares += 1;
+        }
+        account.fresh = add(account.fresh, rest);
+        share.landed = add(share.landed, rest);
+        s.supply.unchecked = add(s.supply.unchecked, rest);
+    }
+    rest
+}
+
+/// The most minutes an account may have been credited, all waiting, and still have a first
+/// check. The first check proves the first of them whole; a second is the one a slow answer lets
+/// close before the first check lands. Past this the account waits for its hour's check, as
+/// before (decision 71).
+pub const FIRST_CHECK_MINUTES: u8 = 2;
+
+/// A new account's first check passed (decision 138): its waiting shares land as a checked
+/// account's would have, provisional until their hour's check, which still voids them if it
+/// fails. The proven minute's own share counts as checked now, toward what the account may
+/// have in play unchecked (decision 75): a second minute credited before it landed is not
+/// proven, and its share may be larger. The hour's check counts the rest of the hour.
+///
+/// Refused, changing nothing, for an account that has passed a check (so never twice), for the
+/// fleet's and the project's keys, and for an account with nothing waiting or with more than
+/// [`FIRST_CHECK_MINUTES`] minutes credited.
+pub(crate) fn first_check(
+    s: &mut State,
+    f: &FirstCheck,
+    effects: &mut Vec<Effect>,
+) -> Result<(), Refusal> {
+    let id = f.account;
+    if !counts(s, &id)
+        || s.params.keys.fleet.contains(&id)
+        || s.accounts.get(&id).is_some_and(|a| a.checked > 0)
+    {
+        return Err(Refusal::BadFirstCheck);
+    }
+    // The hours not yet final: from the oldest open to the current one.
+    let open: Vec<(u64, Share)> = (s.mining.next_epoch..=s.epoch)
+        .filter_map(|e| s.shares.get(&(e, id)).map(|share| (e, *share)))
+        .collect();
+    let minutes: u32 = open.iter().map(|(_, share)| share.minutes as u32).sum();
+    let waiting = open
+        .iter()
+        .fold(0, |sum: Amount, (_, share)| add(sum, share.waiting));
+    if waiting == 0 || minutes > FIRST_CHECK_MINUTES as u32 {
+        return Err(Refusal::BadFirstCheck);
+    }
+    // The proof is of one minute, the first the account claimed: exactly that minute's share is
+    // counted as checked, never an unproven second minute's (decision 75 bounds unchecked play
+    // by what was checked). It is the earliest open hour's first waiting minute.
+    let mut counted = open
+        .iter()
+        .find(|(_, share)| share.waiting > 0)
+        .map_or(0, |(_, share)| share.earliest.min(share.waiting));
+    if counted == 0 {
+        return Err(Refusal::BadFirstCheck);
+    }
+    let account = s.account(id);
+    account.checked = add(account.checked, counted);
+    for (epoch, mut share) in open {
+        let amount = core::mem::take(&mut share.waiting);
+        if amount == 0 {
+            continue;
+        }
+        s.mining.pending = sub(s.mining.pending, amount);
+        let here = counted.min(amount);
+        counted -= here;
+        share.first = add(share.first, here);
+        // Unchecked until its hour passes, when an instruction to stake it acts.
+        land_in(s, id, &mut share, amount);
+        s.shares.insert((epoch, id), share);
+    }
+    effects.push(Effect::FirstChecked {
+        account: id,
+        landed: waiting,
+        minutes: minutes as u8,
+    });
+    Ok(())
 }
 
 /// The hour's check: the hour is made final (GDD 9.1, "Crediting"; invariant 3).
@@ -358,22 +443,38 @@ fn settle(
             s.rule_add(RuleAccount::Faucet, faucet);
             s.rule_add(RuleAccount::Bots, share.waiting - faucet);
         } else if all > 0 {
+            // Unchecked MINE is one sum over the account's open hours. What landed in this hour
+            // and is still here becomes checked, but only what cannot be another open hour's:
+            // what was played is counted as this hour's first, so no MINE a later void must take
+            // back becomes checked (where it could be staked, out of that void's reach).
+            let others = (s.mining.next_epoch..=s.epoch)
+                .filter_map(|e| s.shares.get(&(e, id)))
+                .fold(0, |sum: Amount, other| add(sum, other.landed));
             let account = s.account(id);
             // What landed is no longer provisional. What is not in the account any more was
-            // played or staked, and is no longer unchecked MINE in play.
-            let here = share.landed.min(account.fresh);
+            // played, and is no longer unchecked MINE in play.
+            let here = share.landed.min(account.fresh.saturating_sub(others));
             account.fresh -= here;
             account.mined = add(account.mined, here);
             account.in_play -= account.in_play.min(share.landed - here);
-            account.checked = add(account.checked, all);
+            // What a first check counted is not counted again.
+            account.checked = add(account.checked, sub(all, share.first));
             if share.waiting > 0 {
                 s.credit_mined(id, share.waiting);
-                instruct::mine_arrived(s, id, share.waiting, true, effects);
+            }
+            // What waited and what landed and is still here are checked now: an instruction
+            // acts on them, the first time it can stake them (`take_for_stake`).
+            let arrived = add(share.waiting, here);
+            if arrived > 0 {
+                instruct::mine_arrived(s, id, arrived, true, effects);
             }
         }
     } else if share.minutes > 0 {
         // Void: what landed is taken back from the account's bound MINE, then from what it won
-        // with unchecked MINE this hour; the rest is owed, and its later shares pay it.
+        // with unchecked MINE this hour; the rest is owed, and its later shares pay it. What a
+        // first check counted as checked (`share.first`) stays counted, as every earlier pass
+        // does: the first check proved its minute whole, so the allowance it gives (decision 75)
+        // stands for work done, although the MINE it landed is taken back with the hour.
         sum.voided += 1;
         if share.landed > 0 || share.withheld > 0 {
             let account = s.account(id);

@@ -849,6 +849,16 @@ pub fn read_account_mined(leaf: &[u8]) -> Option<(u128, u128)> {
     Some((r.u128()?, r.u128()?))
 }
 
+/// What a client reads of whether an account has passed a check: its `checked` from its leaf.
+/// Above zero, it has no first check to make (decision 138).
+pub fn read_account_checked(leaf: &[u8]) -> Option<u128> {
+    let mut r = Reader::new(leaf.get(leaf.len().checked_sub(ACCOUNT_TAIL)?..)?);
+    for _ in 0..3 {
+        r.u128()?;
+    }
+    r.u128()
+}
+
 /// What a client reads from an account's leaf: its nonce, MINE, bound MINE, Embers and rake
 /// credits. The leaf holds more; these are its first five fields.
 pub fn read_account_head(leaf: &[u8]) -> Option<(u64, u128, u128, u128, u128)> {
@@ -1007,10 +1017,12 @@ pub fn share(s: &Share) -> Vec<u8> {
         waiting,
         withheld,
         held,
+        first,
+        earliest,
     } = *s;
     let mut w = Writer::default();
     w.u8(minutes);
-    for v in [landed, waiting, withheld, held] {
+    for v in [landed, waiting, withheld, held, first, earliest] {
         w.u128(v);
     }
     w.0
@@ -1025,6 +1037,8 @@ pub fn read_share(leaf: &[u8]) -> Option<Share> {
         waiting: r.u128()?,
         withheld: r.u128()?,
         held: r.u128()?,
+        first: r.u128()?,
+        earliest: r.u128()?,
     };
     r.done().then_some(share)
 }

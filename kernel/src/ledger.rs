@@ -72,9 +72,10 @@ impl State {
         self.supply.owed = sub(self.supply.owed, from_fresh + from_mined);
     }
 
-    /// Takes MINE from an account for a stake: mined MINE first, checked and then unchecked, and
-    /// ordinary MINE for the rest (GDD 9.1: mined MINE "can be played or staked at once").
-    /// Returns the part that was mined MINE.
+    /// Takes MINE from an account for a stake: checked mined MINE first, and ordinary MINE for
+    /// the rest. Never unchecked MINE (`fresh`): a void takes back what landed and never reaches a
+    /// stake (decision 75), so unchecked MINE staked would be a debt a throwaway key never pays.
+    /// Mined MINE is staked once its hour's check has passed. Returns the part that was mined.
     pub(crate) fn take_for_stake(
         &mut self,
         id: AccountId,
@@ -82,15 +83,13 @@ impl State {
     ) -> Result<Amount, Refusal> {
         let account = self.accounts.get_mut(&id).ok_or(Refusal::NoAccount)?;
         let mined = account.mined.min(amount);
-        let fresh = account.fresh.min(amount - mined);
-        let ordinary = amount - mined - fresh;
+        let ordinary = amount - mined;
         if account.mine < ordinary {
             return Err(Refusal::Insufficient);
         }
         account.mined -= mined;
-        account.fresh -= fresh;
         account.mine -= ordinary;
-        Ok(mined + fresh)
+        Ok(mined)
     }
 
     /// Adds Embers to an account.

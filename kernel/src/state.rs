@@ -466,6 +466,14 @@ pub struct Share {
     pub withheld: Amount,
     /// What the account won in this hour with unchecked MINE, kept until the hour is final.
     pub held: Amount,
+    /// What of these shares the account's first check counted as checked (`Account::checked`):
+    /// the proven minute's share, though it may have landed two minutes. The hour's check counts
+    /// the rest, so nothing is counted twice.
+    pub first: Amount,
+    /// The share of the first minute of the hour credited while the account had never passed a
+    /// check, and so waited (decision 71). A first check proves the first minute an account
+    /// claimed (decision 138), and counts exactly this, of the earliest such hour, as checked.
+    pub earliest: Amount,
 }
 
 /// Where mining stands.
