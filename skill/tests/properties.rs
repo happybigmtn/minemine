@@ -199,8 +199,8 @@ impl Table for Blackjack {
     fn house(s: &blackjack::State, seat: Seat, rng: &mut Rng) -> Vec<Action> {
         blackjack::house(s, seat, rng)
     }
-    fn withheld(_: &blackjack::State, _: Seat, _: &mut Rng) -> Vec<Action> {
-        Vec::new()
+    fn withheld(s: &blackjack::State, seat: Seat, _: &mut Rng) -> Vec<Action> {
+        blackjack::withheld(s, seat)
     }
     fn ledger(s: &blackjack::State) -> (i64, i64, bool) {
         // Every token put on a hand so far, and of those the ones that have not scored: lost,

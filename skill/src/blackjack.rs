@@ -1121,8 +1121,23 @@ pub fn state_from_json(j: &Json) -> Option<State> {
                 && s.took[k]
                     .iter()
                     .zip(&s.played[k])
-                    .all(|(&g, &t)| g == 0 || g == t)
+                    .all(|(&g, &t)| g == 0 || (t > 0 && g == t))
                 && s.scores[k] == s.took[k].iter().sum::<i64>()
+                // No token is down before a hand's first round has opened, nor in the tie hand.
+                && (s.bet[k] == 0
+                    || !(s.stage == Stage::Deal
+                        || (s.stage == Stage::Decide && s.step == 0)
+                        || s.kit.tie.is_some()))
+                // A paid hand's gain is the last thing the seat took.
+                && (!paid
+                    || s.kit.tie.is_some()
+                    || s.bet[k] == 0
+                    || s.gains.as_ref().and_then(|g| g.get(k)) == s.took[k].last())
+                // A choice in the round being chosen is one the seat could have made.
+                && (s.stage != Stage::Decide
+                    || s.kit.choice[k].as_deref().is_none_or(|key| {
+                        Blackjack.apply(&s, k, &Action::new(key), 0).is_ok()
+                    }))
         })
     };
     let bounded = s.scores.iter().all(|c| (0..=most).contains(c))
@@ -1140,6 +1155,21 @@ pub fn state_from_json(j: &Json) -> Option<State> {
         && s.kit.shape == shape_of(s.o.hands as u32)
         && s.kit.cap == SPARK_CAP;
     (sized && bounded && tokens_hold() && Blackjack.state_json(&s) == *j).then_some(s)
+}
+
+/// What is played for a seat that sealed a choice and did not reveal it (`Play::withheld`): in a
+/// hand's first round it stands with its highest unused token, which the miss then scores nothing
+/// for. The game's own move for a seat with no choice would burn its lowest token, and a seat that
+/// sealed its 6, watched the others' reveals and then withheld would keep its 6 for that price.
+/// In a later round nothing: it stands, as a seat with no choice does.
+pub fn withheld(s: &State, seat: Seat) -> Vec<Action> {
+    if !chooses(s, seat) || !token_round(s) {
+        return Vec::new();
+    }
+    s.tokens[seat]
+        .last()
+        .map(|&top| vec![Action::new(&choice_key("stand", Some(top)))])
+        .unwrap_or_default()
 }
 
 /// How a hand stands against the dealer's card, as the rule of thumb reads it.
