@@ -897,3 +897,24 @@ fn the_catalogue_names_each_game_with_the_hash_of_its_source() {
     assert_eq!(mine_table::games::ENGINE_SOURCE_HASH.len(), 64);
     let _ = DELAY.name();
 }
+
+/// Every game in the catalogue has a number and a name of its own, and `game` finds each by its
+/// number. Sprint, The Well and Hold the Line were each built as number 10 on their own lanes:
+/// merged as they were, `game` would open all three as the first, and a table opened as one would
+/// be played and paid on another's rules.
+#[test]
+fn every_game_in_the_catalogue_has_a_number_and_a_name_of_its_own() {
+    use mine_table::games::{catalogue, game, SKILL_HOLD_THE_LINE, SKILL_SPRINT, SKILL_THE_WELL};
+    let all = catalogue();
+    for (i, g) in all.iter().enumerate() {
+        for h in &all[..i] {
+            assert_ne!(g.id, h.id, "{} and {} share a number", g.name, h.name);
+            assert_ne!(g.name, h.name, "two games are named {}", g.name);
+        }
+        assert_eq!(game(g.id).map(|f| f.name), Some(g.name));
+    }
+    let named = |id| game(id).map(|g| g.name);
+    assert_eq!(named(SKILL_SPRINT), Some("skill-sprint"));
+    assert_eq!(named(SKILL_THE_WELL), Some("skill-the-well"));
+    assert_eq!(named(SKILL_HOLD_THE_LINE), Some("skill-hold-the-line"));
+}

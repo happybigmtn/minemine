@@ -17,4 +17,5 @@ mine-dream-catcher = { workspace = true }
 mine-skill = { workspace = true }
 
 [dev-dependencies]
+mine-skill = { workspace = true, features = ["mutants"] }
 mine-table = { workspace = true }
