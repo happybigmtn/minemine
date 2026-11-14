@@ -62,8 +62,8 @@ pub use params::{
 };
 pub use staking::weight;
 pub use state::{
-    Account, EmberRule, Forward, FwdBank, HouseBank, HouseRound, Instructions, Position, Settled,
-    Stake, State,
+    Account, EdgeAccount, EmberRule, Exposure, Forward, FwdBank, HouseBank, HouseRound,
+    Instructions, Position, Queued, Settled, Stake, State,
 };
 pub use types::{
     AccountId, Asset, GameId, Lobby, Owner, Payee, PlaceHolder, RuleAccount, Side, TableId,

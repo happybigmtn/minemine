@@ -454,10 +454,9 @@ pub enum Effect {
         /// Paid to their inviters.
         invites: Amount,
     },
-    /// A house round was settled. `returned` is the round's return before the fee; the account
-    /// was paid `returned - fee`, stakers `fee`, and the bank `stake + cover - returned`.
+    /// A house book was settled.
     HouseSettled {
-        /// The round.
+        /// The book.
         round: u64,
         /// Who bet.
         account: AccountId,
@@ -465,12 +464,54 @@ pub enum Effect {
         game: GameId,
         /// What was staked.
         stake: Amount,
-        /// What the bank had put up.
-        cover: Amount,
-        /// What came back, before the fee.
+        /// Its frozen maximum profit.
+        max_profit: Amount,
+        /// What it returned, the stake included.
         returned: Amount,
-        /// The fee: 2% of `returned - stake` when above zero, rounded down.
-        fee: Amount,
+        /// Of the profit, what was paid at once.
+        paid: Amount,
+        /// Of the profit, what waits in the queue.
+        queued: Amount,
+        /// The EDGE issued for it, in whole units.
+        edge: Amount,
+    },
+    /// A queued winner was paid, in part or in full.
+    HouseQueuePaid {
+        /// The queue entry.
+        entry: u64,
+        /// The winner.
+        account: AccountId,
+        /// What was paid.
+        amount: Amount,
+    },
+    /// A day's close (EDGE-1 section 3.2). `house + stakers = earnings`; `holders + retained =`
+    /// the staker share after the floor's gate; the index rose by `step`.
+    HouseClosed {
+        /// The day closed.
+        day: u64,
+        /// House equity at the close's start.
+        equity: Amount,
+        /// The day's earnings X.
+        earnings: Amount,
+        /// The tiers' share to the house.
+        house: Amount,
+        /// The tiers' share to the stakers, before the gate.
+        stakers: Amount,
+        /// What EDGE holders were committed.
+        holders: Amount,
+        /// What the genesis stake withheld, or the gate trimmed, kept by the house.
+        retained: Amount,
+        /// The index's step.
+        step: u128,
+        /// Eligible EDGE after the close's activation.
+        supply: Amount,
+    },
+    /// An account claimed its accrued MINE.
+    HouseClaimed {
+        /// The account.
+        account: AccountId,
+        /// What it was paid.
+        amount: Amount,
     },
     /// A house round went back whole: the stake to the account, the cover to the bank.
     HouseReturned {

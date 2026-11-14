@@ -185,12 +185,13 @@ fn the_generator_reaches_every_rule() {
 fn genesis_is_the_first_block_of_the_design() {
     // GDD 9.1 and decision 115: of the first block's 100 million, 60 million kept for the
     // crossing, 30 million the forward's maker, 5 million its bank, 5 million rewards in MINE.
-    // No Ember exists (decision 97). Of the 60 million, 1 million is lent to the house bank
-    // (decision 144, (2)).
+    // No Ember exists (decision 97).
     let m = 1_000_000 * mine_kernel::MINE;
     let s = State::genesis(settled()).unwrap();
     check_state(&s).unwrap();
-    assert_eq!(total_mine(&s), 100 * m);
+    // And the house bank's 100 million, its own genesis allocation (decision 143).
+    assert_eq!(total_mine(&s), 200 * m);
+    assert_eq!(s.house.cash, 100 * m);
     assert_eq!(total_embers(&s), 0);
     assert_eq!(
         (s.pool.mine, s.pool.embers, s.bank.embers, s.incentives),
@@ -198,9 +199,8 @@ fn genesis_is_the_first_block_of_the_design() {
     );
     assert_eq!(
         s.rule_balance(mine_kernel::RuleAccount::MarketReserve),
-        59 * m
+        60 * m
     );
-    assert_eq!((s.house.free, s.house.loaned), (m, m));
     // The maker's 30 million: 1 million in the pot as the first pool's sets, the rest held.
     let f = &s.forward;
     assert_eq!(
@@ -214,7 +214,7 @@ fn genesis_is_the_first_block_of_the_design() {
 fn genesis_with_the_ember_is_the_first_block_of_versions_before_0_9() {
     let s = State::genesis(Params::with_ember(mine_kernel::testkit::keys(), 1_000_000)).unwrap();
     check_state(&s).unwrap();
-    assert_eq!(total_mine(&s), 100_000_000 * mine_kernel::MINE);
+    assert_eq!(total_mine(&s), 200_000_000 * mine_kernel::MINE);
     assert_eq!(s.pool.mine, 100_000_000 * mine_kernel::MINE);
     assert_eq!(total_embers(&s), 200_000 * mine_kernel::EMBER);
     assert_eq!(

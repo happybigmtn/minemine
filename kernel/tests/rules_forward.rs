@@ -114,15 +114,14 @@ fn the_first_contract_opens_at_a_thousandth_of_a_dollar_with_its_floor_at_half()
         s.forward_price() * 1_000_000_000 / 1_000_000_000_000,
         1_000_000
     );
-    // The maker 30 million, the bank 5 million, the rewards 5 million, 60 million kept, of
-    // which 1 million is lent to the house bank (decision 144, (2)).
+    // The maker 30 million, the bank 5 million, the rewards 5 million, 60 million kept.
     assert_eq!(
         (f.maker + f.pot, f.bank.mine, s.rewards),
         (30 * M, 5 * M, 5 * M)
     );
-    assert_eq!(s.rule_balance(RuleAccount::MarketReserve), 59 * M);
-    assert_eq!(s.house.free, M);
-    assert_eq!(total_mine(&s), 100 * M);
+    assert_eq!(s.rule_balance(RuleAccount::MarketReserve), 60 * M);
+    // And the house bank's own 100 million (decision 143).
+    assert_eq!(total_mine(&s), 200 * M);
 }
 
 #[test]

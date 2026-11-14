@@ -257,6 +257,10 @@ pub fn quick_params() -> Params {
     p.forward.depth_least = 2_000 * MINE;
     p.forward.depth_most = 20_000 * MINE;
     p.forward.min_trade = MINE / 1_000;
+    // The generator plays no house book (`tests/rules_house.rs` does), and the bot pool's band is
+    // a share of all MINE in existence: a house of 100 million would put the band out of a
+    // script's reach.
+    p.house.allocation = 0;
     p
 }
 

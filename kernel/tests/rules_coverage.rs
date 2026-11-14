@@ -235,10 +235,13 @@ fn covered_by(why: Refusal) -> (&'static str, &'static str) {
         ),
         Refusal::HouseRound => (
             HOUSE,
-            "a_rounds_number_is_new_and_a_settlement_names_an_open_round",
+            "a_books_number_is_new_and_a_settlement_names_an_open_book",
         ),
-        Refusal::HouseStake => (HOUSE, "a_round_stakes_at_least_the_least"),
-        Refusal::HouseLimit => (HOUSE, "the_bank_covers_a_round_only_inside_the_limit"),
+        Refusal::HouseStake => (
+            HOUSE,
+            "a_book_stakes_at_least_the_least_and_costs_no_more_than_its_stake",
+        ),
+        Refusal::HouseLimit => (HOUSE, "admission_refuses_a_whole_book_over_a1_to_a4"),
     }
 }
 

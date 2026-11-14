@@ -1,137 +1,107 @@
-//! House mode's money (GDD decisions 143 and 144; `docs/build/HOUSE-MODE.md`, sections 3 and 6).
+//! House mode's money: the EDGE-1 economy of rsociety-company `products/edge` (`docs/ECONOMY.md`
+//! there, sections 2, 3.1, 3.2, 3.4, 3.5, 3.10), built here at its stage 1 (GDD decision 146;
+//! `docs/build/HOUSE-MODE.md`).
 //!
-//! A house round is a table of two seats: the account that bets, and the house bank. Its pool is
-//! the account's stake and the bank's cover, the most the round can return less the stake. The
-//! house layer (`chain/house`) knows the games: it works out the cover when a bet lands and what
-//! the round returns when its luck is known. The kernel knows no game. It holds the pool, refuses
-//! a return over it, takes the fee, and pays only the account that bet.
-//!
-//! - **The fee.** 2% of a round's net winnings, `returned - stake` when above zero, rounded down.
-//!   A push or a loss pays none. All of it goes to stakers, by the path the rake's staker share
-//!   takes (`Revenue::mine_today`, GDD 9.6). None is burned and none goes to validators or the bank.
-//! - **The bank.** Credited the day-one loan from the market's reserve at genesis, and the
-//!   treasury's held-back 3%, which repays the loan first (`credit`). Nothing signs for it.
-//! - **The limit.** A round's stake times its cover is at most (c times the free bank) squared,
-//!   with c = 0.01%: for one bet that returns m, stake x sqrt(m - 1) <= c x free. Open covers
-//!   together are at most 5% of the bank. The bank never reaches zero: the limits shrink with it.
-//! - **Only ordinary MINE.** A round stakes ordinary MINE and nothing else, and pays ordinary
-//!   MINE. A grant's bound MINE, checked mined MINE and unchecked mined MINE are never staked:
-//!   the bank is one pool across every account, so a kind it took in from one account's lost
-//!   round would leave it as ordinary MINE in another's won round. Two accounts betting opposite
-//!   sides at zero edge would then free mined MINE at no expected cost, where only a public
-//!   tournament frees it (decision 74). Unchecked MINE can also be voided at its hour's check,
-//!   which a pooled bank cannot give back. (A bank with a balance of each kind was weighed and
-//!   not built: see `docs/build/HOUSE-MODE.md`, section 6, "MINE kinds".)
+//! - **Payouts are the game's.** The house layer (`chain/house`) settles every book by the
+//!   standard game's payout, edge included; nothing here changes a payout. A book returns at most
+//!   its stake and the maximum profit frozen when it was accepted.
+//! - **Admission refuses whole books (A1 to A4).** With capacity `K = max(K_min, E)`: a book's
+//!   maximum profit at most 2% of K, a table's accepted in the hour at most 10%, a table's open
+//!   at most 10%, all open at most K. Stage 1 has no Lundberg buffer or certificate (A5, A6):
+//!   `K` has no three days of income in it and the floor is the donated floor K0.
+//! - **Winners are never cut.** The stake comes back first; profit is paid from house cash, and
+//!   what cash cannot pay waits in a strict first-in, first-out queue that every MINE the house
+//!   takes in pays first. Nothing is split while it is not empty.
+//! - **EDGE.** Each book's expected cost C, frozen at acceptance, issues `kappa x C` EDGE
+//!   (`kappa = 1`) to its player when it settles, win or lose. Units finalized on day f join the
+//!   eligible supply S at the close of day f + 1, before that close's split.
+//! - **The daily close.** The day's earnings X (stakes won less profit won, never below zero)
+//!   are split by the house's equity E against the tiers: below a third of the allocation all to
+//!   the house, up to the allocation half and half, from the allocation all to the stakers; a
+//!   close that crosses a tier splits piecewise. No staker share is paid that would leave the
+//!   house below its floor `K0 + R`. Before the sunset the genesis stake S_v takes
+//!   `S_v / (S + S_v)` of the staker share into retained capital R, which never leaves the house.
+//!   Holders are paid through a reward index at 10^18 with an exact carry; each account settles
+//!   lazily and claims what it has accrued.
+//! - **Only ordinary MINE.** A book stakes and pays ordinary MINE only: the bank is one pool
+//!   across every account, so a bound, mined or unchecked stake lost into it would leave as
+//!   ordinary MINE in another account's win, which only a public tournament may do (decision 74).
 
 use crate::effect::{Effect, Refusal, Returned};
-use crate::num::{add, cmp_products, mul_div, part, Amount};
-use crate::state::{HouseRound, State};
-use crate::types::{AccountId, GameId, RuleAccount};
-use core::cmp::Ordering;
+use crate::num::{add, div_rem_wide, mul_div, mul_wide, part, sub, Amount};
+use crate::state::{EdgeAccount, Exposure, HouseRound, Queued, State};
+use crate::types::{AccountId, GameId};
 
-/// Takes the day-one loan from the market's reserve: as much of `HouseParams::loan` as the reserve
-/// holds at genesis.
+/// 10^18: the scale of the reward index and of every sub-unit remainder.
+pub const SCALE: u128 = 1_000_000_000_000_000_000;
+
+/// The genesis allocation into house cash.
 pub(crate) fn genesis(s: &mut State) {
-    let loan = s
-        .params
-        .house
-        .loan
-        .min(s.rule_balance(RuleAccount::MarketReserve));
-    if loan == 0 {
-        return;
-    }
-    s.rule_sub(RuleAccount::MarketReserve, loan);
-    let bank = &mut s.house;
-    bank.loaned = loan;
-    bank.credited = loan;
-    bank.free = loan;
+    let a = s.params.house.allocation;
+    s.house.cash = a;
+    s.house.allocation = a;
 }
 
-/// The treasury's held-back share of a credit (GDD 9.9, 3%): it repays the day-one loan to the
-/// market's reserve first, and the rest is the bank's.
-pub(crate) fn credit(s: &mut State, amount: Amount) {
-    let owed = s.house.loaned - s.house.repaid;
-    let repay = owed.min(amount);
-    if repay > 0 {
-        s.house.repaid = add(s.house.repaid, repay);
-        s.rule_add(RuleAccount::MarketReserve, repay);
-    }
-    let rest = amount - repay;
-    s.house.free = add(s.house.free, rest);
-    s.house.credited = add(s.house.credited, rest);
+/// House equity E: house cash less queue debt, at least zero (a negative E is in the first tier).
+pub fn equity(s: &State) -> Amount {
+    s.house.cash.saturating_sub(s.house.queue_debt)
 }
 
-/// The fee on a round that returned `returned` for `stake`.
-pub fn fee_of(stake: Amount, returned: Amount, fee_bps: u32) -> Amount {
-    part(returned.saturating_sub(stake), fee_bps)
+/// Capacity K at stage 1: `max(K_min, E)`.
+pub fn capacity(s: &State) -> Amount {
+    equity(s).max(s.params.house.k_min)
 }
 
-/// Whether the bank, with `free` MINE free and `covers` put up, may cover a round of `stake` and
-/// `cover`: the cover is free, open covers stay inside their share of the bank, and
-/// `stake x cover <= (c x free)^2`. The house layer asks the same before it lets a bet through.
-pub fn may_cover(
-    free: Amount,
-    covers: Amount,
-    stake: Amount,
-    cover: Amount,
-    limit_ppm: u32,
-    covers_bps: u32,
-) -> bool {
-    if cover > free {
-        return false;
+/// The tier a given equity is in: 1, 2 or 3.
+pub fn tier(s: &State, equity: Amount) -> u8 {
+    let p = &s.params.house;
+    if equity < p.tier2_from {
+        1
+    } else if equity < p.tier3_from {
+        2
+    } else {
+        3
     }
-    let bank = add(free, covers);
-    if add(covers, cover) > part(bank, covers_bps) {
-        return false;
-    }
-    let c_free = mul_div(free, limit_ppm as Amount, 1_000_000);
-    cmp_products(stake, cover, c_free, c_free) != Ordering::Greater
 }
 
-/// The largest stake a single bet returning `num / den` (at least one) may have against this bank:
-/// what the screen shows as "the largest stake". Zero if the bank cannot cover even that.
-pub fn largest_stake(
-    free: Amount,
-    covers: Amount,
-    num: Amount,
-    den: Amount,
-    limit_ppm: u32,
-    covers_bps: u32,
-) -> Amount {
-    if den == 0 || num <= den {
-        return free;
-    }
-    // stake * cover with cover = stake * (num - den) / den. Search by halving: the answer is
-    // monotone in the stake and fits in a few dozen steps.
-    let cover_of = |stake: Amount| -> Option<Amount> {
-        let down = crate::num::checked_mul_div(stake, num - den, den)?;
-        let exact = cmp_products(down, den, stake, num - den) == Ordering::Equal;
-        Some(if exact { down } else { down + 1 })
+fn hour_of(s: &State) -> u64 {
+    (s.time_ms - s.params.genesis_ms.min(s.time_ms)) / 3_600_000
+}
+
+/// Which admission rule a book of `max_profit` at `game` would break now, if any: 1 to 4.
+pub fn admission(s: &State, game: GameId, max_profit: Amount) -> Option<u8> {
+    let p = s.params.house;
+    let k = capacity(s);
+    let table = s.house_tables.get(&game).copied().unwrap_or_default();
+    let hour = if table.hour == hour_of(s) {
+        table.hour_profit
+    } else {
+        0
     };
-    let fits = |stake: Amount| {
-        cover_of(stake)
-            .is_some_and(|cover| may_cover(free, covers, stake, cover, limit_ppm, covers_bps))
-    };
-    let (mut lo, mut hi) = (0, add(free, covers));
-    while lo < hi {
-        let mid = lo + (hi - lo).div_ceil(2);
-        if fits(mid) {
-            lo = mid;
-        } else {
-            hi = mid - 1;
-        }
+    if max_profit > part(k, p.book_bps) {
+        Some(1)
+    } else if add(hour, max_profit) > part(k, p.table_hour_bps) {
+        Some(2)
+    } else if add(table.open, max_profit) > part(k, p.table_open_bps) {
+        Some(3)
+    } else if add(s.house.open_profit, max_profit) > part(k, p.open_bps) {
+        Some(4)
+    } else {
+        None
     }
-    lo
 }
 
-/// A house bet lands: the stake is taken from the account and the cover from the bank.
+/// A book lands: admitted whole or refused whole, its stake locked and its quote frozen.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn bet(
     s: &mut State,
     who: AccountId,
     round: u64,
     game: GameId,
     stake: Amount,
-    cover: Amount,
+    max_profit: Amount,
+    cost: Amount,
+    cost_frac: u128,
 ) -> Result<(), Refusal> {
     if s.opened.tables_day == 0 {
         return Err(Refusal::TablesShut);
@@ -142,28 +112,30 @@ pub(crate) fn bet(
     if round < s.house.next_round || round == u64::MAX || s.house_rounds.contains_key(&round) {
         return Err(Refusal::HouseRound);
     }
-    // The project's keys play no round, and a delegated key may only buy in (invariant 9).
+    // The project's keys play no book, and a delegated key may only buy in (invariant 9).
     if s.is_project_key(&who) || s.sessions.contains_key(&who) {
         return Err(Refusal::NotAllowed);
     }
     let p = s.params.house;
-    if stake < p.min_stake {
+    // C is at most the stake (a book's expected cost cannot pass what it puts in).
+    if stake < p.min_stake || cost > stake || cost_frac >= SCALE || (cost == stake && cost_frac > 0)
+    {
         return Err(Refusal::HouseStake);
     }
-    if !may_cover(
-        s.house.free,
-        s.house.covers,
-        stake,
-        cover,
-        p.limit_ppm,
-        p.covers_bps,
-    ) {
+    if admission(s, game, max_profit).is_some() {
         return Err(Refusal::HouseLimit);
     }
-    // Ordinary MINE only (the module's head says why).
     s.debit(who, stake)?;
-    s.house.free -= cover;
-    s.house.covers = add(s.house.covers, cover);
+    let hour = hour_of(s);
+    let mut table = s.house_tables.get(&game).copied().unwrap_or_default();
+    if table.hour != hour {
+        table.hour = hour;
+        table.hour_profit = 0;
+    }
+    table.hour_profit = add(table.hour_profit, max_profit);
+    table.open = add(table.open, max_profit);
+    s.house_tables.insert(game, table);
+    s.house.open_profit = add(s.house.open_profit, max_profit);
     s.house.next_round = round + 1;
     let opened_ms = s.time_ms;
     s.house_rounds.insert(
@@ -172,14 +144,58 @@ pub(crate) fn bet(
             account: who,
             game,
             stake,
-            cover,
+            max_profit,
+            cost,
+            cost_frac,
             opened_ms,
         },
     );
     Ok(())
 }
 
-/// The house layer decides a round: it returns `returned` before the fee.
+/// Takes a book's exposure off its table and the house.
+fn close_exposure(s: &mut State, round: &HouseRound) {
+    s.house.open_profit -= round.max_profit;
+    let mut table = s.house_tables.get(&round.game).copied().unwrap_or_default();
+    table.open -= round.max_profit;
+    if table == Exposure::default() {
+        s.house_tables.remove(&round.game);
+    } else {
+        s.house_tables.insert(round.game, table);
+    }
+}
+
+/// House cash grew: the queue is paid from it first, oldest entry first, the head in part if
+/// need be (EDGE-1 section 3.5).
+fn harvest(s: &mut State, fx: &mut Vec<Effect>) {
+    while s.house.queue_debt > 0 && s.house.cash > 0 {
+        let entry = s.house.queue_head;
+        let Some(mut q) = s.house_queue.get(&entry).copied() else {
+            // Unreachable: the debt is the entries' sum (`invariants.rs`).
+            s.house.queue_head += 1;
+            continue;
+        };
+        let pay = q.owed.min(s.house.cash);
+        s.house.cash -= pay;
+        s.house.paid = add(s.house.paid, pay);
+        s.house.queue_debt -= pay;
+        q.owed -= pay;
+        s.credit(q.account, pay);
+        fx.push(Effect::HouseQueuePaid {
+            entry,
+            account: q.account,
+            amount: pay,
+        });
+        if q.owed == 0 {
+            s.house_queue.remove(&entry);
+            s.house.queue_head += 1;
+        } else {
+            s.house_queue.insert(entry, q);
+        }
+    }
+}
+
+/// The house layer decides a book: it returns `returned`, the stake included.
 pub(crate) fn settle(
     s: &mut State,
     id: u64,
@@ -187,36 +203,61 @@ pub(crate) fn settle(
     fx: &mut Vec<Effect>,
 ) -> Result<(), Refusal> {
     let round = *s.house_rounds.get(&id).ok_or(Refusal::HouseRound)?;
-    if returned > add(round.stake, round.cover) {
+    if returned > add(round.stake, round.max_profit) {
         return Err(Refusal::HouseStake);
     }
     s.house_rounds.remove(&id);
-    let fee = fee_of(round.stake, returned, s.params.house.fee_bps);
-    let bank = &mut s.house;
-    bank.covers -= round.cover;
-    bank.free = add(bank.free, add(round.stake, round.cover) - returned);
-    if returned >= round.stake {
-        bank.lost = add(bank.lost, returned - round.stake);
+    close_exposure(s, &round);
+    let who = round.account;
+    // Principal first, from the locked stake.
+    s.credit(who, returned.min(round.stake));
+    let (mut paid, mut queued) = (0, 0);
+    if returned < round.stake {
+        let won = round.stake - returned;
+        s.house.cash = add(s.house.cash, won);
+        s.house.won = add(s.house.won, won);
+        s.house.day_won = add(s.house.day_won, won);
+        harvest(s, fx);
     } else {
-        bank.won = add(bank.won, round.stake - returned);
+        let profit = returned - round.stake;
+        s.house.day_lost = add(s.house.day_lost, profit);
+        if s.house.queue_debt == 0 {
+            paid = profit.min(s.house.cash);
+            s.house.cash -= paid;
+            s.house.paid = add(s.house.paid, paid);
+            s.credit(who, paid);
+        }
+        queued = profit - paid;
+        if queued > 0 {
+            let entry = s.house.queue_tail;
+            s.house.queue_tail += 1;
+            s.house.queue_debt = add(s.house.queue_debt, queued);
+            s.house_queue.insert(
+                entry,
+                Queued {
+                    account: who,
+                    owed: queued,
+                    round: id,
+                },
+            );
+        }
     }
-    bank.fees = add(bank.fees, fee);
-    s.revenue.mine_today = add(s.revenue.mine_today, fee);
-    s.credit(round.account, returned - fee);
+    let edge = issue(s, who, round.cost, round.cost_frac);
     fx.push(Effect::HouseSettled {
         round: id,
-        account: round.account,
+        account: who,
         game: round.game,
         stake: round.stake,
-        cover: round.cover,
+        max_profit: round.max_profit,
         returned,
-        fee,
+        paid,
+        queued,
+        edge,
     });
     Ok(())
 }
 
-/// Returns a round whole: the stake to the account, each part as the kind it was, and the cover
-/// to the bank.
+/// Returns a book whole, before its chance was used: the stake, and no EDGE.
 pub(crate) fn give_back(
     s: &mut State,
     id: u64,
@@ -224,20 +265,19 @@ pub(crate) fn give_back(
     fx: &mut Vec<Effect>,
 ) -> Result<(), Refusal> {
     let round = s.house_rounds.remove(&id).ok_or(Refusal::HouseRound)?;
-    s.house.covers -= round.cover;
-    s.house.free = add(s.house.free, round.cover);
-    let who = round.account;
-    s.credit(who, round.stake);
+    close_exposure(s, &round);
+    s.credit(round.account, round.stake);
     fx.push(Effect::HouseReturned {
         round: id,
-        account: who,
+        account: round.account,
         stake: round.stake,
         why,
     });
     Ok(())
 }
 
-/// Returns every open round across a gap, and any round open past its limit.
+/// Returns every open book across a gap, and any book open past its limit: a guard against a
+/// fault of the house layer.
 pub(crate) fn sweep(s: &mut State, gap: bool, fx: &mut Vec<Effect>) {
     let max = s.params.house.round_max_ms;
     let now = s.time_ms;
@@ -251,4 +291,234 @@ pub(crate) fn sweep(s: &mut State, gap: bool, fx: &mut Vec<Effect>) {
         let why = if gap { Returned::Gap } else { Returned::TooOld };
         let _ = give_back(s, id, why, fx);
     }
+}
+
+/// `units x delta / 10^18` as whole units and a remainder in 10^-18 of a unit.
+fn accrue(units: Amount, delta: u128) -> (Amount, u128) {
+    let (hi, lo) = mul_wide(units, delta);
+    div_rem_wide(hi, lo, SCALE).unwrap_or((Amount::MAX, 0))
+}
+
+/// Brings an account's EDGE up to date with every close since its last touch: pending units
+/// whose activation close has passed join its eligible units, each collecting the index from the
+/// close it was finalized at, and everything eligible collects the index since the checkpoint.
+fn settle_account(s: &mut State, who: AccountId) {
+    let index = s.house.index;
+    let Some(mut a) = s.house_edge.get(&who).cloned() else {
+        return;
+    };
+    let add_accrual = |a: &mut EdgeAccount, (q, r): (Amount, u128)| {
+        a.accrued = add(a.accrued, q);
+        a.accrued_frac += r;
+        if a.accrued_frac >= SCALE {
+            a.accrued_frac -= SCALE;
+            a.accrued = add(a.accrued, 1);
+        }
+    };
+    let since = accrue(a.eligible, index - a.checkpoint);
+    add_accrual(&mut a, since);
+    a.checkpoint = index;
+    let mut still = Vec::new();
+    for (day, units) in std::mem::take(&mut a.pending) {
+        match (s.house_closes.get(&(day + 1)), s.house_closes.get(&day)) {
+            (Some(_), Some(at)) => {
+                let since = accrue(units, index - at);
+                add_accrual(&mut a, since);
+                a.eligible = add(a.eligible, units);
+            }
+            _ => still.push((day, units)),
+        }
+    }
+    a.pending = still;
+    s.house_edge.insert(who, a);
+}
+
+/// Issues `kappa x C` EDGE to an account for a settled book; returns the whole units issued.
+fn issue(s: &mut State, who: AccountId, cost: Amount, frac: u128) -> Amount {
+    if cost == 0 && frac == 0 {
+        return 0;
+    }
+    settle_account(s, who);
+    let day = s.day;
+    let mut a = s.house_edge.get(&who).cloned().unwrap_or(EdgeAccount {
+        checkpoint: s.house.index,
+        ..EdgeAccount::default()
+    });
+    a.frac += frac;
+    let units = add(cost, a.frac / SCALE);
+    a.frac %= SCALE;
+    if units > 0 {
+        match a.pending.last_mut() {
+            Some((d, u)) if *d == day => *u = add(*u, units),
+            _ => a.pending.push((day, units)),
+        }
+        let pending = s.house_pending.get(&day).copied().unwrap_or(0);
+        s.house_pending.insert(day, add(pending, units));
+        s.house.issued = add(s.house.issued, units);
+    }
+    s.house_edge.insert(who, a);
+    units
+}
+
+/// The tiers' split of earnings `x` from equity `e`: (house, stakers), `house + stakers = x`.
+/// Each row fills the house to its upper edge at its rate before the next applies.
+pub fn split(s: &State, e: Amount, x: Amount) -> (Amount, Amount) {
+    let p = &s.params.house;
+    // (upper edge, house share numerator, denominator); the last row is unbounded.
+    let rows = [
+        (p.tier2_from, 1u128, 1u128),
+        (p.tier3_from, 1, 2),
+        (Amount::MAX, 0, 1),
+    ];
+    let (mut h, mut left) = (e, x);
+    let (mut house, mut stakers) = (0, 0);
+    for (hi, num, den) in rows {
+        if left == 0 {
+            break;
+        }
+        if h >= hi {
+            continue;
+        }
+        if num == 0 {
+            stakers = add(stakers, left);
+            left = 0;
+        } else if hi == Amount::MAX {
+            let take = mul_div(left, num, den);
+            house = add(house, take);
+            stakers = add(stakers, left - take);
+            left = 0;
+        } else {
+            // The earnings that fill the house to the edge at this rate, rounded up.
+            let room = hi - h;
+            let need = crate::num::checked_mul_div(room, den, num)
+                .map(|q| q + u128::from(q * num < room * den))
+                .unwrap_or(Amount::MAX);
+            let take = left.min(need);
+            let to_house = room.min(mul_div(take, num, den));
+            house = add(house, to_house);
+            stakers = add(stakers, take - to_house);
+            h = add(h, to_house);
+            left -= take;
+        }
+    }
+    (house, stakers)
+}
+
+/// The closes of the days from `from` to `to - 1`, at the first block of day `to`. Only the
+/// first carries the earnings since the last close; a day no block fell in earned nothing.
+pub(crate) fn closes(s: &mut State, from: u64, to: u64, fx: &mut Vec<Effect>) {
+    for day in from.max(s.house.closed)..to {
+        close(s, day, day == from, fx);
+    }
+}
+
+fn close(s: &mut State, day: u64, first: bool, fx: &mut Vec<Effect>) {
+    let p = s.params.house;
+    harvest(s, fx);
+    // Units finalized the day before join S, before the split.
+    let mut activated = false;
+    if day >= 1 {
+        if let Some(units) = s.house_pending.remove(&(day - 1)) {
+            s.house.supply = add(s.house.supply, units);
+            activated = true;
+        }
+    }
+    let equity = equity(s);
+    let earnings = if first {
+        s.house.day_won.saturating_sub(s.house.day_lost)
+    } else {
+        0
+    };
+    s.house.day_won = 0;
+    s.house.day_lost = 0;
+    let (mut house, mut stakers, mut holders, mut retained, mut step) = (earnings, 0, 0, 0, 0);
+    if s.house.queue_debt == 0 && earnings > 0 {
+        (house, stakers) = split(s, equity, earnings);
+        // The floor's gate: no staker share is paid that would leave the house below K0 + R.
+        let floor = add(p.floor, s.house.retained);
+        let paid = stakers.min(equity.saturating_sub(floor));
+        let supply = s.house.supply;
+        holders = if supply == 0 {
+            0
+        } else if day < p.sunset_day {
+            mul_div(paid, supply, add(supply, p.genesis_stake))
+        } else {
+            paid
+        };
+        if holders > 0 {
+            // pay = holders x 10^18 + carry; step = pay / S; carry = pay - step x S.
+            let (hi, lo) = mul_wide(holders, SCALE);
+            let (lo, carried) = lo.overflowing_add(s.house.carry);
+            let hi = hi + u128::from(carried);
+            match div_rem_wide(hi, lo, supply) {
+                Some((q, r)) if s.house.index.checked_add(q).is_some() => {
+                    step = q;
+                    s.house.index += q;
+                    s.house.carry = r;
+                    s.house.cash -= holders;
+                    s.house.committed = add(s.house.committed, holders);
+                }
+                // An index step that would overflow keeps the cash in the house (EDGE-1 3.2).
+                _ => holders = 0,
+            }
+        }
+        // What the genesis stake withheld is retained capital; what the gate trimmed stays
+        // with the house as house cash.
+        retained = paid - holders;
+        s.house.retained = add(s.house.retained, retained);
+    }
+    s.house_closes.insert(day, s.house.index);
+    s.house.closed = day + 1;
+    // A close that earned nothing and activated nothing changed nothing worth a record.
+    if earnings == 0 && !activated {
+        return;
+    }
+    fx.push(Effect::HouseClosed {
+        day,
+        equity,
+        earnings,
+        house,
+        stakers,
+        holders,
+        retained,
+        step,
+        supply: s.house.supply,
+    });
+}
+
+/// An account takes what the index has accrued to its EDGE, into its ordinary MINE.
+pub(crate) fn claim(s: &mut State, who: AccountId, fx: &mut Vec<Effect>) -> Result<(), Refusal> {
+    // A refused claim changes nothing, not even the account's checkpoint.
+    if edge_of(s, &who).accrued == 0 {
+        return Err(Refusal::ZeroAmount);
+    }
+    settle_account(s, who);
+    let amount = s.house_edge.get(&who).map_or(0, |a| a.accrued);
+    if let Some(a) = s.house_edge.get_mut(&who) {
+        a.accrued = 0;
+        a.claimed = add(a.claimed, amount);
+    }
+    s.house.claimed = add(s.house.claimed, amount);
+    // Unreachable short of a broken index: every claim is inside what closes committed.
+    let _ = sub(s.house.committed, s.house.claimed);
+    s.credit(who, amount);
+    fx.push(Effect::HouseClaimed {
+        account: who,
+        amount,
+    });
+    Ok(())
+}
+
+/// An account's EDGE as it stands now, with every close applied: what a read shows.
+pub fn edge_of(s: &State, who: &AccountId) -> EdgeAccount {
+    // The account's settlement reads only the index, its record and the closes.
+    let mut copy = State {
+        house_edge: crate::store::Map::new(),
+        ..s.clone()
+    };
+    if let Some(a) = s.house_edge.get(who) {
+        copy.house_edge.insert(*who, a.clone());
+    }
+    settle_account(&mut copy, *who);
+    copy.house_edge.get(who).cloned().unwrap_or_default()
 }

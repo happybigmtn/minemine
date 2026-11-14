@@ -73,8 +73,18 @@ pub enum Key {
     Settled(u32),
     /// The house bank, `State::house`.
     HouseBank,
-    /// An open house round, in `State::house_rounds`.
+    /// An open house book, in `State::house_rounds`.
     HouseRound(u64),
+    /// A queued winner, in `State::house_queue`.
+    HouseQueue(u64),
+    /// A table's open exposure, in `State::house_tables`.
+    HouseTable(crate::types::GameId),
+    /// An account's EDGE, in `State::house_edge`.
+    HouseEdge(AccountId),
+    /// EDGE pending by its finalization day, in `State::house_pending`.
+    HousePending(u64),
+    /// The index after a day's close, in `State::house_closes`.
+    HouseClose(u64),
     /// Everything else: the clock, the supply, the rule-bound accounts, the parameters, the
     /// latches, the pool, the bank, the day's sums, the ladder, the notices and the sets. The
     /// height is among them, so every block that is not refused whole changes this leaf.
@@ -102,6 +112,11 @@ pub fn apply_tracked(s: &mut State, inputs: &BlockInputs) -> (Vec<Effect>, Vec<K
     s.positions.record();
     s.settled.record();
     s.house_rounds.record();
+    s.house_queue.record();
+    s.house_tables.record();
+    s.house_edge.record();
+    s.house_pending.record();
+    s.house_closes.record();
     let house_was = s.house;
     let forward_was = (s.forward.clone(), s.rewards);
     let effects = apply_in_place(s, inputs);
@@ -147,6 +162,11 @@ pub fn apply_tracked(s: &mut State, inputs: &BlockInputs) -> (Vec<Effect>, Vec<K
         changed.push(Key::HouseBank);
     }
     changed.extend(s.house_rounds.changed().into_iter().map(Key::HouseRound));
+    changed.extend(s.house_queue.changed().into_iter().map(Key::HouseQueue));
+    changed.extend(s.house_tables.changed().into_iter().map(Key::HouseTable));
+    changed.extend(s.house_edge.changed().into_iter().map(Key::HouseEdge));
+    changed.extend(s.house_pending.changed().into_iter().map(Key::HousePending));
+    changed.extend(s.house_closes.changed().into_iter().map(Key::HouseClose));
     // A block refused whole changes nothing. Any other block moves the height.
     if !matches!(effects.as_slice(), [Effect::BlockRefused(_)]) {
         changed.push(Key::Globals);
@@ -190,9 +210,11 @@ pub(crate) fn step(s: &mut State, inputs: &BlockInputs) -> Vec<Effect> {
     s.epoch = s.params.epoch_at(inputs.time_ms);
     let today = s.params.day_of(s.epoch);
     if today > s.day {
-        let passed = today - s.day;
+        let (passed, from) = (today - s.day, s.day);
         s.day = today;
         day::roll(s, passed, &mut fx);
+        // House mode's daily closes (EDGE-1 section 3.2), one for each day that ended.
+        crate::house::closes(s, from, today, &mut fx);
     }
     // Announced changes whose epoch has come hold from this block on (GDD 10.6).
     changes_due(s, &mut fx);
@@ -380,7 +402,7 @@ fn transact(
     }
     let play = matches!(
         tx.body,
-        TxBody::Enter { .. } | TxBody::Leave { .. } | TxBody::HouseBet { .. }
+        TxBody::Enter { .. } | TxBody::Leave { .. } | TxBody::HouseBet { .. } | TxBody::HouseClaim
     );
     // Once the allowance the account's owners share is spent, the strongest owner's removals
     // and cancellings are paid for from a small allowance of its own (`owners::spare`).
@@ -472,7 +494,7 @@ fn transact_for(
     }
     let play = matches!(
         tx.body,
-        TxBody::Enter { .. } | TxBody::Leave { .. } | TxBody::HouseBet { .. }
+        TxBody::Enter { .. } | TxBody::Leave { .. } | TxBody::HouseBet { .. } | TxBody::HouseClaim
     );
     if play {
         if lanes.play >= s.params.play_lane {
@@ -622,8 +644,20 @@ fn carry_out(s: &mut State, tx: &Tx, signed: Signed, fx: &mut Vec<Effect>) -> Re
             round,
             game,
             stake,
-            cover,
-        } => crate::house::bet(s, who, *round, *game, *stake, *cover),
+            max_profit,
+            cost,
+            cost_frac,
+        } => crate::house::bet(
+            s,
+            who,
+            *round,
+            *game,
+            *stake,
+            *max_profit,
+            *cost,
+            *cost_frac,
+        ),
+        TxBody::HouseClaim => crate::house::claim(s, who, fx),
         TxBody::Delegate {
             key,
             budget,

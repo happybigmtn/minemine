@@ -84,10 +84,6 @@ pub enum Breach {
     House(&'static str),
 }
 
-fn sub_or_zero(a: Amount, b: Amount) -> Amount {
-    a.saturating_sub(b)
-}
-
 /// All MINE the state holds, wherever it is.
 pub fn total_mine(s: &State) -> Amount {
     let mut total: Amount = 0;
@@ -131,10 +127,15 @@ pub fn total_mine(s: &State) -> Amount {
     for record in s.settled.values() {
         total = add(total, record.pot);
     }
-    // The house bank's free MINE, and every open round's stake and cover.
-    total = add(total, s.house.free);
+    // House cash, every open book's locked stake, and what the index committed to holders and
+    // they have not yet claimed.
+    total = add(total, s.house.cash);
+    total = add(
+        total,
+        s.house.committed - s.house.claimed.min(s.house.committed),
+    );
     for round in s.house_rounds.values() {
-        total = add(total, add(round.stake, round.cover));
+        total = add(total, round.stake);
     }
     add(
         add(total, add(s.pool.mine, s.bank.mine)),
@@ -142,31 +143,57 @@ pub fn total_mine(s: &State) -> Amount {
     )
 }
 
-/// House mode's own invariants (GDD decision 143; `house.rs`):
+/// House mode's own invariants (GDD decision 146; `house.rs`; EDGE-1 section 12):
 ///
-/// - the bank's put-up covers are exactly the open rounds' covers;
-/// - its free MINE, its covers and all it has lost are exactly all it was credited and has won,
-///   so its MINE moves only by rounds and credits;
-/// - it has repaid no more of the loan than it took;
-/// - no open round has a number at or past the next.
+/// - house cash, all profit paid and all committed to holders are exactly the allocation and
+///   every stake won (conservation);
+/// - the queue's debt is its entries' owed, every entry is inside [head, tail) and owed
+///   something, and while any is owed house cash is zero (nothing waits that cash could pay);
+/// - open exposure is exactly the open books' maximum profit, in all and table by table;
+/// - holders never claim more than was committed;
+/// - EDGE issued is the eligible supply and what is pending, and nothing is pending for a day
+///   whose activation close has passed.
 fn check_house(s: &State) -> Result<(), Breach> {
     let bank = &s.house;
     let bad = |what: &'static str| Err(Breach::House(what));
-    let mut covers: Amount = 0;
+    if add(add(bank.cash, bank.paid), bank.committed) != add(bank.allocation, bank.won) {
+        return bad("house cash moved other than by books, the queue and the index");
+    }
+    let mut debt: Amount = 0;
+    for (entry, q) in &s.house_queue {
+        if *entry < bank.queue_head || *entry >= bank.queue_tail || q.owed == 0 {
+            return bad("a queue entry is out of its order or owed nothing");
+        }
+        debt = add(debt, q.owed);
+    }
+    if debt != bank.queue_debt || (debt > 0 && bank.cash > 0) {
+        return bad("the queue's debt is not its entries', or cash waits beside it");
+    }
+    let mut open: Amount = 0;
+    let mut tables: BTreeMap<crate::types::GameId, Amount> = BTreeMap::new();
     for (id, round) in &s.house_rounds {
-        covers = add(covers, round.cover);
         if *id >= bank.next_round {
-            return bad("a round is numbered past the next");
+            return bad("a book is numbered past the next");
+        }
+        open = add(open, round.max_profit);
+        *tables.entry(round.game).or_insert(0) += round.max_profit;
+    }
+    if open != bank.open_profit {
+        return bad("open exposure is not the open books'");
+    }
+    for (game, t) in &s.house_tables {
+        if t.open != tables.get(game).copied().unwrap_or(0) {
+            return bad("a table's exposure is not its open books'");
         }
     }
-    if covers != bank.covers {
-        return bad("the bank's covers are not its open rounds'");
+    if bank.claimed > bank.committed {
+        return bad("holders claimed more than was committed");
     }
-    if add(add(bank.free, bank.covers), bank.lost) != add(bank.credited, bank.won) {
-        return bad("the bank's MINE moved other than by rounds and credits");
-    }
-    if bank.repaid > bank.loaned || bank.loaned > bank.credited {
-        return bad("more of the loan was repaid than taken");
+    let pending = s.house_pending.values().fold(0, |a: Amount, b| add(a, *b));
+    if add(bank.supply, pending) != bank.issued
+        || s.house_pending.keys().any(|day| day + 1 < bank.closed)
+    {
+        return bad("EDGE issued is not the eligible supply and what is pending");
     }
     Ok(())
 }
@@ -334,7 +361,9 @@ pub fn check_state(s: &State) -> Result<(), Breach> {
     }
     check_house(s)?;
     // 1. Never more than all MINE: one billion (GDD 9.1).
-    if issued > p.all_mine || s.supply.genesis != p.pool_mine {
+    if issued > p.all_mine + p.house.allocation
+        || s.supply.genesis != p.pool_mine + p.house.allocation
+    {
         return Err(Breach::Supply { held, issued });
     }
     // 2 and 15. The mined total never passes its cap, counting what has landed and is not yet
@@ -689,21 +718,35 @@ pub fn check_block(before: &State, after: &State, effects: &[Effect]) -> Result<
             Effect::HouseSettled {
                 round,
                 stake,
-                cover,
+                max_profit,
                 returned,
-                fee,
+                paid,
+                queued,
                 ..
             } => {
-                // A round returns at most its pool, and pays exactly its fee, to stakers.
+                // 15. A book returns at most its stake and frozen maximum profit, and its whole
+                // profit is paid or queued.
                 let was = before.house_rounds.get(round);
-                let opened = was.is_none();
-                let pool = was.map_or(add(*stake, *cover), |r| add(r.stake, r.cover));
-                if *returned > pool
-                    || *fee != crate::house::fee_of(*stake, *returned, p.house.fee_bps)
+                let frozen = was.is_none_or(|r| r.stake == *stake && r.max_profit == *max_profit);
+                if *returned > add(*stake, *max_profit)
+                    || add(*paid, *queued) != returned.saturating_sub(*stake)
                     || after.house_rounds.contains_key(round)
-                    || (!opened && was.is_some_and(|r| r.stake != *stake || r.cover != *cover))
+                    || !frozen
                 {
-                    return Err(Breach::House("a round paid other than its pool and fee"));
+                    return Err(Breach::House("a book paid other than its settlement"));
+                }
+            }
+            Effect::HouseClosed {
+                earnings,
+                house,
+                stakers,
+                holders,
+                retained,
+                ..
+            } => {
+                // 5 and 16. The split conserves exactly, and holders are inside the staker share.
+                if add(*house, *stakers) != *earnings || add(*holders, *retained) > *stakers {
+                    return Err(Breach::House("a close's split does not add up"));
                 }
             }
             Effect::HouseReturned { round, .. } => {
@@ -957,15 +1000,15 @@ pub fn check_block(before: &State, after: &State, effects: &[Effect]) -> Result<
             }
         }
     }
-    let credited = sub_or_zero(after.house.credited, before.house.credited);
-    let repaid = sub_or_zero(after.house.repaid, before.house.repaid);
-    if add(credited, repaid) > part(add(s1.mined, 0) - s0.mined, p.treasury_shares.held_back) + 1
-        || after.house.loaned != before.house.loaned
+    // R never decreases, the index never falls, and the queue's head never goes back.
+    if after.house.retained < before.house.retained
+        || after.house.index < before.house.index
+        || after.house.queue_head < before.house.queue_head
         || after.house.next_round < before.house.next_round
-        || after.house.credited < before.house.credited
+        || after.house.allocation != before.house.allocation
     {
         return Err(Breach::House(
-            "the bank was credited other than by its share",
+            "retained capital, the index or the queue went back",
         ));
     }
 

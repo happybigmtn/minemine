@@ -204,8 +204,10 @@ pub(crate) fn price(s: &State, body: &TxBody) -> Result<(u8, Cost), Refusal> {
         // A tier that does not exist costs nothing here and is refused by its own rule.
         TxBody::Enter { lobby } => (PLAY, Cost::spend(s.buy_in(lobby.tier).unwrap_or(0))),
         TxBody::Leave { .. } => (PLAY, Cost::FREE),
-        // A house round counts its stake against the key's day (GDD decision 143).
+        // A house book counts its stake against the key's day (GDD decision 143).
         TxBody::HouseBet { stake, .. } => (PLAY, Cost::spend(*stake)),
+        // A claim only brings the account's own accrued MINE into its balance.
+        TxBody::HouseClaim => (PLAY, Cost::FREE),
         TxBody::Swap { sell, amount, .. } => (TRADE, Cost::spend(sold(s, *sell, *amount))),
         // A waiting swap that stakes what it buys would lock the account's MINE for a term.
         TxBody::SetWaiting {

@@ -217,21 +217,26 @@ pub enum TxBody {
         /// The account paid.
         account: AccountId,
     },
-    /// Open a house round against the house bank (GDD decision 143). The node makes this from a
-    /// player's house bet once the house layer has checked the bets and worked out the cover,
-    /// as it makes `Enter` from a buy-in; the same body sent bare is refused. The kernel takes
-    /// the stake from the account, the cover from the bank, and holds both until the house
-    /// layer settles the round.
+    /// A book at a house table (GDD decision 146). The node makes this from a player's house bet
+    /// once the house layer has checked the bets and quoted them, as it makes `Enter` from a
+    /// buy-in; the same body sent bare is refused. The kernel admits it by A1 to A4, locks the
+    /// stake and freezes the quote.
     HouseBet {
-        /// The round's number, at least `HouseBank::next_round`.
+        /// The book's number, at least `HouseBank::next_round`.
         round: u64,
         /// The game.
         game: GameId,
         /// What the account stakes, all its bets together.
         stake: Amount,
-        /// What the bank puts up: the most the round can return, less the stake.
-        cover: Amount,
+        /// The most profit the book can win.
+        max_profit: Amount,
+        /// Its expected cost C in whole units, rounded down; zero for a book that earns no EDGE.
+        cost: Amount,
+        /// The rest of C, in 10^-18 of a unit, rounded down.
+        cost_frac: u128,
     },
+    /// Take the MINE the reward index has accrued to the account's EDGE.
+    HouseClaim,
     /// Ask for a session key on any terms a key may have, to be authorised after the same wait:
     /// how an owner that signs by a prompt grants more than a prompt may grant at once.
     AuthoriseLater {
@@ -278,17 +283,18 @@ pub enum TableInput {
         /// The division by the last standings, if a round was completed.
         standings: Option<Vec<Amount>>,
     },
-    /// A house round is decided: `returned` is what comes back to the account before the fee,
-    /// and the rest of the round's stake and cover goes to the bank. It can be no more than the
-    /// stake and the cover, and it can pay only the account that bet.
+    /// A house book is decided: `returned` is its gross return, the stake included. It can be
+    /// no more than the stake and the frozen maximum profit, and it can pay only the account that
+    /// bet. The stake comes back first; profit is paid from house cash, and what cash cannot pay
+    /// waits in the queue.
     HouseSettle {
         /// The round.
         round: u64,
-        /// What the round returns, the stake included, before the fee.
+        /// What the book returns, the stake included.
         returned: Amount,
     },
-    /// A house round is returned whole: the stake to the account, as the kinds it was, and the
-    /// cover to the bank.
+    /// A house book is returned whole before its chance was used: the stake to the account; it
+    /// issues no EDGE.
     HouseReturn {
         /// The round.
         round: u64,

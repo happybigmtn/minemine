@@ -538,6 +538,7 @@ fn credit_treasury(s: &mut State, amount: Amount) -> Amount {
         (RuleAccount::Bench, shares.bench),
         (pool, shares.funded_seats),
         (RuleAccount::Evidence, shares.evidence),
+        (RuleAccount::HeldBack, shares.held_back),
         (RuleAccount::Faucet, shares.faucet),
         (pool, shares.bots),
         (RuleAccount::MarketReserve, shares.market_reserve),
@@ -546,11 +547,6 @@ fn credit_treasury(s: &mut State, amount: Amount) -> Amount {
         s.rule_add(account, piece);
         left = sub(left, piece);
     }
-    // The held-back 3% is the house bank's, after it has repaid the day-one loan (GDD decision
-    // 144, (2); `house.rs`).
-    let piece = part(amount, shares.held_back);
-    crate::house::credit(s, piece);
-    left = sub(left, piece);
     let treasury = s.params.keys.treasury;
     s.credit(treasury, left);
     left
