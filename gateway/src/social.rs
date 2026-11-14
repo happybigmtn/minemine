@@ -59,6 +59,10 @@ pub struct Row {
     pub beaten: u32,
     /// Heats at each buy-in.
     pub buy_ins: BTreeMap<u128, u32>,
+    /// The net as the percentile counts it (`SOCIAL.md` 4, the pair rule): a loss in full, and of
+    /// a gain only the share won from house seats and from seats met in fewer than
+    /// [`RIVAL_HEATS`] heats this season, this one included.
+    pub counted: i128,
 }
 
 impl Row {
@@ -151,7 +155,36 @@ impl Ledger {
             let mine = key(i);
             let above = (0..n).filter(|&j| key(j) > mine).count();
             let beaten = (0..n).filter(|&j| key(j) < mine).count() as u32;
+            // The pair rule: a gain is split over the seats that lost, each by what it lost (the
+            // proportional rule), and only the parts from house seats and from seats met in fewer
+            // than RIVAL_HEATS heats this season, this one included, count in the percentile.
+            let net = split[i] as i128 - seating.buy_in as i128;
+            let counted = if net <= 0 {
+                net
+            } else {
+                let met = self.met.get(&(who, season));
+                let (mut all, mut fresh) = (0i128, 0i128);
+                for (j, other) in seating.who.iter().enumerate() {
+                    if j == i {
+                        continue;
+                    }
+                    let lost = (seating.buy_in as i128 - split[j] as i128).max(0);
+                    let together = other
+                        .and_then(|o| met.and_then(|m| m.get(&o)).copied())
+                        .unwrap_or(0);
+                    all += lost;
+                    if *other != Some(who) && (other.is_none() || together + 1 < RIVAL_HEATS) {
+                        fresh += lost;
+                    }
+                }
+                if all == 0 {
+                    net
+                } else {
+                    net * fresh / all
+                }
+            };
             let row = self.rows.entry((who, season, seating.game)).or_default();
+            row.counted += counted;
             row.heats += 1;
             row.paid_in += seating.buy_in;
             row.paid_out += split[i];
@@ -160,7 +193,6 @@ impl Ledger {
             }
             row.beaten += beaten;
             *row.buy_ins.entry(seating.buy_in).or_insert(0) += 1;
-            let net = split[i] as i128 - seating.buy_in as i128;
             let today = self.daily.entry((who, day)).or_insert((0, 0));
             let doubled = today.0 < DOUBLED_A_DAY;
             today.0 += 1;
@@ -213,7 +245,7 @@ impl Ledger {
                 .entry((*game, row.buy_in()))
                 .or_default()
                 .placed
-                .push((row.net(), *who));
+                .push((row.counted, *who));
         }
         for strip in strips.values_mut() {
             strip.placed.sort_by(|a, b| b.cmp(a));
@@ -263,7 +295,7 @@ impl Ledger {
                     })
                     .unwrap_or_default();
                 let ahead = (placed && !others.is_empty()).then(|| {
-                    let below = others.iter().filter(|n| **n < row.net()).count();
+                    let below = others.iter().filter(|n| **n < row.counted).count();
                     num(below * 100 / others.len())
                 });
                 Json::obj([
@@ -506,7 +538,8 @@ mod tests {
         }
         let s = l.strips(0);
         let strip = &s[&(G, 10)];
-        assert_eq!(strip.placed, vec![(200, A), (-60, B)]);
+        // The pair rule: after four heats together only what the house seat lost counts, 10 × 8 / 11.
+        assert_eq!(strip.placed, vec![(4 * 10 + 16 * 7, A), (-60, B)]);
         let you = l.you(B, 0, &s);
         let game = &you.get("games").unwrap().as_arr().unwrap()[0];
         assert_eq!(game.get("ahead").unwrap().as_int(), Some(0));
@@ -521,7 +554,7 @@ mod tests {
             .as_arr()
             .unwrap()
             .to_vec();
-        assert_eq!(tenths, vec![Json::from("200"), Json::from("-60")]);
+        assert_eq!(tenths, vec![Json::from("152"), Json::from("-60")]);
         // Twenty heats together: rivals.
         let rivals = you.get("rivals").unwrap().as_arr().unwrap();
         assert_eq!(rivals[0].get("heats").unwrap().as_int(), Some(20));
@@ -571,5 +604,36 @@ mod tests {
         // An account that has not played this week is still in its own circle, last.
         let c = AccountId([3; 32]);
         assert_eq!(l.circle(c, 0).as_arr().unwrap().len(), 3);
+    }
+
+    /// `SOCIAL.md` 4, the pair rule: in the percentile, MINE won counts only the share won from
+    /// seats met in fewer than 5 heats this season. B loses everything to A on purpose, twenty
+    /// heats running; a third account C plays honestly elsewhere.
+    #[test]
+    fn a_partner_losing_on_purpose_stops_counting_at_the_fifth_heat_together() {
+        let c = AccountId([3; 32]);
+        let mut l = Ledger::default();
+        for t in 0..u64::from(PLACED_AFTER) {
+            // A takes B's buy-in; the house seat breaks even.
+            heat(&mut l, t, 0, &[20, 0, 10]);
+            l.seated(
+                1000 + t,
+                Seating {
+                    game: G,
+                    buy_in: 10,
+                    who: vec![Some(c), None],
+                },
+            );
+            l.settled(1000 + t, 0, &[2, 1], &[0, 0], &[13, 7]);
+        }
+        // What A was paid stays what it was paid.
+        assert_eq!(l.rows[&(A, 0, G)].net(), 200);
+        // In the percentile only the first four heats with B count: 40, under C's honest 60.
+        let s = l.strips(0);
+        assert_eq!(s[&(G, 10)].placed, vec![(60, c), (40, A), (-200, B)]);
+        let you = l.you(A, 0, &s);
+        let game = &you.get("games").unwrap().as_arr().unwrap()[0];
+        assert_eq!(game.get("ahead").unwrap().as_int(), Some(50));
+        assert_eq!(game.get("net").unwrap().as_str(), Some("200"));
     }
 }

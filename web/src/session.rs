@@ -306,15 +306,14 @@ pub struct AccountHead {
     /// minute may be proven at once (decision 138).
     pub checked: u128,
     /// All the house seats have won from it, and all it has won from them, at public tables:
-    /// its line against the house (`docs/build/SOCIAL.md`, 2.1).
-    pub lost_to_pool: u128,
-    /// See `lost_to_pool`.
-    pub won_from_pool: u128,
+    /// its line against the house (`docs/build/SOCIAL.md`, 2.1), as `(lost, won)`. None where the
+    /// whole leaf does not read: then nothing is said, rather than a proven zero.
+    pub pool: Option<(u128, u128)>,
 }
 
 impl AccountHead {
     fn to_json(self, height: u64) -> Json {
-        Json::obj([
+        let mut out = Json::obj([
             ("height", Json::Int(height as i64)),
             ("exists", Json::Bool(self.exists)),
             ("nonce", Json::Int(self.nonce as i64)),
@@ -325,9 +324,12 @@ impl AccountHead {
             ("embers", Json::from(self.embers.to_string())),
             ("credits", Json::from(self.credits.to_string())),
             ("checked", Json::from(self.checked.to_string())),
-            ("lostToPool", Json::from(self.lost_to_pool.to_string())),
-            ("wonFromPool", Json::from(self.won_from_pool.to_string())),
-        ])
+        ]);
+        if let (Json::Obj(fields), Some((lost, won))) = (&mut out, self.pool) {
+            fields.insert("lostToPool".into(), Json::from(lost.to_string()));
+            fields.insert("wonFromPool".into(), Json::from(won.to_string()));
+        }
+        out
     }
 }
 
@@ -1337,8 +1339,7 @@ impl Session {
                     let (nonce, mine, bound, embers, credits) = kcodec::read_account_head(leaf)?;
                     let (mined, fresh) = kcodec::read_account_mined(leaf)?;
                     let checked = kcodec::read_account_checked(leaf)?;
-                    let pool = kcodec::read_account(leaf)
-                        .map_or((0, 0), |a| (a.lost_to_pool, a.won_from_pool));
+                    let pool = kcodec::read_account(leaf).map(|a| (a.lost_to_pool, a.won_from_pool));
                     Some(AccountHead {
                         exists: true,
                         nonce,
@@ -1349,12 +1350,15 @@ impl Session {
                         embers,
                         credits,
                         checked,
-                        lost_to_pool: pool.0,
-                        won_from_pool: pool.1,
+                        pool,
                     })
                 };
                 let head = match leaf.as_deref().map(read) {
-                    None => Some(AccountHead::default()),
+                    // Proven absent: nothing won or lost against the house.
+                    None => Some(AccountHead {
+                        pool: Some((0, 0)),
+                        ..AccountHead::default()
+                    }),
                     Some(head) => head,
                 };
                 match head {
@@ -1906,4 +1910,28 @@ fn settlement(
         net,
     );
     Some((scores, penalties, split, keys))
+}
+
+#[cfg(test)]
+mod house_line_tests {
+    use super::*;
+
+    /// The line against the house is said only where the whole leaf was read: a leaf whose head
+    /// reads and whose whole does not says nothing, not a proven zero.
+    #[test]
+    fn the_house_line_is_absent_where_the_leaf_does_not_read() {
+        let unread = AccountHead {
+            exists: true,
+            ..AccountHead::default()
+        };
+        let j = unread.to_json(7);
+        assert!(j.get("lostToPool").is_none() && j.get("wonFromPool").is_none());
+        let read = AccountHead {
+            pool: Some((3, 5)),
+            ..unread
+        };
+        let j = read.to_json(7);
+        assert_eq!(j.get("lostToPool").and_then(Json::as_str), Some("3"));
+        assert_eq!(j.get("wonFromPool").and_then(Json::as_str), Some("5"));
+    }
 }
