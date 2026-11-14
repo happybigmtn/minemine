@@ -114,8 +114,6 @@ fn a_house_bet_holds_the_stake_and_the_bank_puts_up_the_cover() {
             game: ROULETTE,
             stake: 2 * MINE,
             cover: 2 * MINE,
-            mined: 0,
-            fresh: 0,
             opened_ms: c.s.time_ms,
         }
     );
@@ -237,10 +235,8 @@ fn open_covers_take_at_most_five_percent_of_the_bank() {
     ));
 }
 
-#[test]
-fn a_grants_bound_mine_is_never_staked_and_mined_mine_comes_back_mined() {
-    let mut c = house();
-    // Account 9 holds only a grant's bound MINE and 250 mined MINE.
+/// Account 9 holds a grant's bound MINE and 250 checked mined MINE, and no ordinary MINE.
+fn with_mined_only(c: &mut Chain) {
     c.ok(vec![c.tx(
         faucet_operator(),
         TxBody::FaucetGrant {
@@ -248,26 +244,19 @@ fn a_grants_bound_mine_is_never_staked_and_mined_mine_comes_back_mined() {
             daily: false,
         },
     )]);
-    let bound = c.bound_of(u(9));
-    assert!(bound > 0);
-    c.refuse_tx(u(9), bet(0, MINE, MINE), Refusal::Insufficient);
     c.mine(&[(u(9), minutes(0, 1))]);
-    let (mined, _) = c.mined_of(u(9));
-    assert_eq!(mined, 250 * MINE);
-    c.run(u(9), bet(0, 2 * MINE, 2 * MINE));
-    assert_eq!(c.s.house_rounds[&0].mined, 2 * MINE);
-    assert_eq!(c.bound_of(u(9)), bound);
-    // A win of 4 comes back as mined MINE, less the fee in mined MINE too.
-    c.ok(vec![settle(0, 4 * MINE)]);
-    let fee = 4 * MINE / 100;
-    assert_eq!(c.mined_of(u(9)).0, 252 * MINE - fee);
+    assert!(c.bound_of(u(9)) > 0);
+    assert_eq!(c.mined_of(u(9)), (250 * MINE, 0));
     assert_eq!(c.mine_of(u(9)), 0);
-    assert_eq!(c.bound_of(u(9)), bound);
 }
 
 #[test]
-fn unchecked_mine_comes_back_unchecked_and_what_it_won_is_held_to_its_hour() {
+fn only_ordinary_mine_is_staked_never_bound_mined_or_unchecked() {
     let mut c = house();
+    with_mined_only(&mut c);
+    let (bound, mined) = (c.bound_of(u(9)), c.mined_of(u(9)));
+    c.refuse_tx(u(9), bet(0, 2 * MINE, 2 * MINE), Refusal::Insufficient);
+    assert_eq!((c.bound_of(u(9)), c.mined_of(u(9))), (bound, mined));
     // Account 1 has passed a check (it was funded), so its next hour's shares land unchecked.
     let next = c.s.epoch + 1;
     c.goto(next / 24, next % 24, vec![]);
@@ -281,19 +270,43 @@ fn unchecked_mine_comes_back_unchecked_and_what_it_won_is_held_to_its_hour() {
     assert_clean(&c.at(start + MINUTE, None, vec![Item::Minute(minute)]));
     let (_, fresh) = c.mined_of(u(1));
     assert!(fresh > 0, "a minute landed unchecked");
-    let mine = c.mine_of(u(1));
+    // Its unchecked MINE does not make up a stake over its ordinary MINE.
+    let ordinary = c.mine_of(u(1));
+    c.refuse_tx(u(1), bet(0, ordinary + 1, 0), Refusal::Insufficient);
     c.run(u(1), bet(0, 2 * MINE, 2 * MINE));
-    let round = c.s.house_rounds[&0];
-    assert_eq!(round.fresh, 2 * MINE);
-    assert_eq!(c.s.accounts[&u(1)].in_play, 2 * MINE);
-    // It wins 4: 2 come back unchecked and the 2 it won, less the fee, wait for the hour.
-    c.ok(vec![settle(0, 4 * MINE)]);
-    let fee = 4 * MINE / 100;
     assert_eq!(c.mined_of(u(1)).1, fresh);
     assert_eq!(c.s.accounts[&u(1)].in_play, 0);
-    let epoch_now = c.s.epoch;
-    assert_eq!(c.s.shares[&(epoch_now, u(1))].held, 2 * MINE - fee);
-    assert_eq!(c.mine_of(u(1)), mine);
+    // A win comes back as ordinary MINE: it was staked as ordinary MINE.
+    c.ok(vec![settle(0, 4 * MINE)]);
+    assert_eq!(c.mine_of(u(1)), ordinary + 2 * MINE - 4 * MINE / 100);
+    assert_eq!(c.mined_of(u(1)).1, fresh);
+}
+
+#[test]
+fn two_accounts_betting_opposite_sides_free_no_mined_mine() {
+    // The hedge across two accounts of one owner: account 9 would stake mined MINE on one side,
+    // account 1 ordinary MINE on the other. If the bank took mined MINE in and paid ordinary MINE
+    // out, the pair would turn mined MINE into ordinary MINE at no expected cost (decision 74).
+    let mut c = house();
+    with_mined_only(&mut c);
+    let mined = c.mined_of(u(9)).0;
+    let items = c.txs(&[
+        (u(9), bet(0, 5 * MINE, 5 * MINE)),
+        (u(1), bet(1, 5 * MINE, 5 * MINE)),
+    ]);
+    let effects = c.block(items);
+    assert_eq!(
+        effects,
+        vec![Effect::Refused {
+            item: 0,
+            why: Refusal::Insufficient
+        }]
+    );
+    // Whatever account 1's round does, account 9's mined MINE is where it was, and nothing it
+    // held reached the bank.
+    c.ok(vec![settle(1, 10 * MINE)]);
+    assert_eq!(c.mined_of(u(9)).0, mined);
+    assert_eq!(c.mine_of(u(9)), 0);
 }
 
 #[test]
@@ -380,4 +393,63 @@ fn the_bank_never_holds_mine_except_by_rounds_and_credits() {
         bank.credited + bank.won
     );
     assert_eq!(bank.covers, 0);
+}
+
+mod laundering {
+    //! No sequence of house rounds, across any accounts, gives players more ordinary MINE than
+    //! they staked as ordinary MINE and the bank paid them from its own; and no round moves any
+    //! account's bound, mined or unchecked MINE.
+    use super::*;
+    use proptest::prelude::*;
+
+    fn kinds(c: &Chain, who: AccountId) -> (Amount, Amount, Amount) {
+        let (mined, fresh) = c.mined_of(who);
+        (c.bound_of(who), mined, fresh)
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 24, .. ProptestConfig::default() })]
+        #[test]
+        fn no_round_frees_any_kind_of_mine(
+            steps in proptest::collection::vec((0u8..5, 1u128..400, 0u128..5, 0u8..4, any::<bool>()), 1..40)
+        ) {
+            let mut c = house();
+            with_mined_only(&mut c);
+            let players = [u(1), u(2), u(3), u(4), u(9)];
+            let start: Vec<_> = players.iter().map(|p| kinds(&c, *p)).collect();
+            let ordinary = |c: &Chain| players.iter().map(|p| c.mine_of(*p)).sum::<Amount>();
+            let before = ordinary(&c);
+            let mut open: Vec<(u64, Amount, Amount)> = Vec::new();
+            for (who, stake, times, outcome, settle_now) in steps {
+                let (stake, round) = (stake * MINE / 100, c.s.house.next_round);
+                let cover = stake * times;
+                let item = c.tx(players[who as usize], bet(round, stake, cover));
+                if c.block(vec![item]).is_empty() {
+                    open.push((round, stake, cover));
+                }
+                if settle_now {
+                    if let Some((round, stake, cover)) = open.pop() {
+                        let returned = match outcome {
+                            0 => 0,
+                            1 => stake,
+                            2 => stake + cover / 2,
+                            _ => stake + cover,
+                        };
+                        assert_clean(&c.block(vec![settle(round, returned)]));
+                    }
+                }
+            }
+            for (i, p) in players.iter().enumerate() {
+                prop_assert_eq!(kinds(&c, *p), start[i]);
+            }
+            // Players' ordinary MINE moved by exactly what the bank paid them from its own
+            // (what it lost, less the fees), less what it won, less the stakes still open.
+            let bank = c.s.house;
+            let open_stakes: Amount = c.s.house_rounds.values().map(|r| r.stake).sum();
+            prop_assert_eq!(
+                ordinary(&c) + bank.won + open_stakes + bank.fees,
+                before + bank.lost
+            );
+        }
+    }
 }

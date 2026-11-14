@@ -250,7 +250,7 @@ pub struct HouseBank {
 }
 
 /// An open house round: a table of two seats, the player and the bank, whose pool is the stake
-/// and the cover (`docs/build/HOUSE-MODE.md`, section 6).
+/// and the cover (`docs/build/HOUSE-MODE.md`, section 6). The stake is ordinary MINE, always.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HouseRound {
     /// The account that bet. A round pays only it.
@@ -261,10 +261,6 @@ pub struct HouseRound {
     pub stake: Amount,
     /// What the bank put up: the most the round can return, less the stake.
     pub cover: Amount,
-    /// The part of the stake that was checked mined MINE. What comes back of it is mined MINE.
-    pub mined: Amount,
-    /// The part that was unchecked mined MINE. What comes back of it is held to its hour.
-    pub fresh: Amount,
     /// The time of the block that opened it.
     pub opened_ms: u64,
 }

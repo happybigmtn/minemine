@@ -148,15 +148,15 @@ pub fn total_mine(s: &State) -> Amount {
 /// - its free MINE, its covers and all it has lost are exactly all it was credited and has won,
 ///   so its MINE moves only by rounds and credits;
 /// - it has repaid no more of the loan than it took;
-/// - no open round has a number at or past the next, or staked more mined MINE than its stake.
+/// - no open round has a number at or past the next.
 fn check_house(s: &State) -> Result<(), Breach> {
     let bank = &s.house;
     let bad = |what: &'static str| Err(Breach::House(what));
     let mut covers: Amount = 0;
     for (id, round) in &s.house_rounds {
         covers = add(covers, round.cover);
-        if *id >= bank.next_round || add(round.mined, round.fresh) > round.stake {
-            return bad("a round is numbered past the next, or its kinds pass its stake");
+        if *id >= bank.next_round {
+            return bad("a round is numbered past the next");
         }
     }
     if covers != bank.covers {

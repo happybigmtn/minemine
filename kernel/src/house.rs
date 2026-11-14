@@ -14,14 +14,17 @@
 //! - **The limit.** A round's stake times its cover is at most (c times the free bank) squared,
 //!   with c = 0.01%: for one bet that returns m, stake x sqrt(m - 1) <= c x free. Open covers
 //!   together are at most 5% of the bank. The bank never reaches zero: the limits shrink with it.
-//! - **Kinds of MINE.** A grant's bound MINE is never staked (at zero edge it would free grants
-//!   into ordinary MINE). Checked mined MINE is staked first and comes back as mined MINE; then
-//!   unchecked MINE, as far as the account may have it in play, which comes back held to its hour
-//!   (GDD 9.1, decision 68); then ordinary MINE. Only a public tournament frees mined MINE
-//!   (decision 74).
+//! - **Only ordinary MINE.** A round stakes ordinary MINE and nothing else, and pays ordinary
+//!   MINE. A grant's bound MINE, checked mined MINE and unchecked mined MINE are never staked:
+//!   the bank is one pool across every account, so a kind it took in from one account's lost
+//!   round would leave it as ordinary MINE in another's won round. Two accounts betting opposite
+//!   sides at zero edge would then free mined MINE at no expected cost, where only a public
+//!   tournament frees it (decision 74). Unchecked MINE can also be voided at its hour's check,
+//!   which a pooled bank cannot give back. (A bank with a balance of each kind was weighed and
+//!   not built: see `docs/build/HOUSE-MODE.md`, section 6, "MINE kinds".)
 
 use crate::effect::{Effect, Refusal, Returned};
-use crate::num::{add, cmp_products, mul_div, part, sub, Amount};
+use crate::num::{add, cmp_products, mul_div, part, Amount};
 use crate::state::{HouseRound, State};
 use crate::types::{AccountId, GameId, RuleAccount};
 use core::cmp::Ordering;
@@ -157,23 +160,8 @@ pub(crate) fn bet(
     ) {
         return Err(Refusal::HouseLimit);
     }
-    let account = s.accounts.get(&who).ok_or(Refusal::NoAccount)?;
-    // Mined MINE first, then unchecked MINE as far as the account may have it in play, then
-    // ordinary MINE. Never a grant's bound MINE.
-    let mined = account.mined.min(stake);
-    let fresh = account
-        .fresh
-        .min(stake - mined)
-        .min(account.checked.saturating_sub(account.in_play));
-    let ordinary = stake - mined - fresh;
-    if account.mine < ordinary {
-        return Err(Refusal::Insufficient);
-    }
-    let account = s.account(who);
-    account.mined -= mined;
-    account.fresh -= fresh;
-    account.in_play = add(account.in_play, fresh);
-    account.mine -= ordinary;
+    // Ordinary MINE only (the module's head says why).
+    s.debit(who, stake)?;
     s.house.free -= cover;
     s.house.covers = add(s.house.covers, cover);
     s.house.next_round = round + 1;
@@ -185,65 +173,10 @@ pub(crate) fn bet(
             game,
             stake,
             cover,
-            mined,
-            fresh,
             opened_ms,
         },
     );
     Ok(())
-}
-
-/// Pays an account `amount` of a round whose stake was `stake`, with `mined` and `fresh` of it
-/// mined MINE: each kind's share of what comes back, rounded up for mined and unchecked MINE so
-/// that ordinary MINE is never made of them, comes back as that kind.
-fn pay(s: &mut State, who: AccountId, amount: Amount, round: &HouseRound) {
-    let stake = round.stake.max(1);
-    let mined = up(amount, round.mined, stake).min(amount);
-    let fresh = up(amount, round.fresh, stake).min(amount - mined);
-    let ordinary = amount - mined - fresh;
-    let epoch = s.epoch;
-    let open = s.accounts.get(&who).is_some_and(|a| a.open_shares > 0);
-    if open {
-        // Unchecked MINE comes back unchecked, as much as was staked of it; what it won beyond
-        // that is held with this hour's shares until the hour is final, after any debt
-        // (as a table pays, `tables::pay`).
-        let back = fresh.min(round.fresh);
-        let won = fresh - back;
-        let account = s.account(who);
-        account.fresh = add(account.fresh, back);
-        account.in_play -= account.in_play.min(back);
-        let paid = won.min(account.debt);
-        account.debt -= paid;
-        s.supply.owed = sub(s.supply.owed, paid);
-        let held = won - paid;
-        if held > 0 {
-            let mut share = s.shares.get(&(epoch, who)).copied().unwrap_or_default();
-            share.held = add(share.held, held);
-            s.shares.insert((epoch, who), share);
-        }
-        s.credit_mined(who, mined);
-    } else {
-        // Every hour of the account is final: what was unchecked is checked now.
-        let account = s.account(who);
-        account.in_play -= account.in_play.min(round.fresh);
-        s.credit_mined(who, add(mined, fresh));
-    }
-    s.credit(who, ordinary);
-    s.collect_debt(who);
-}
-
-/// `amount * part / whole`, rounded up.
-fn up(amount: Amount, part_: Amount, whole: Amount) -> Amount {
-    if part_ == 0 {
-        return 0;
-    }
-    let down = mul_div(amount, part_, whole);
-    let exact = crate::num::cmp_products(down, whole, amount, part_) == Ordering::Equal;
-    if exact {
-        down
-    } else {
-        down + 1
-    }
 }
 
 /// The house layer decides a round: it returns `returned` before the fee.
@@ -269,7 +202,7 @@ pub(crate) fn settle(
     }
     bank.fees = add(bank.fees, fee);
     s.revenue.mine_today = add(s.revenue.mine_today, fee);
-    pay(s, round.account, returned - fee, &round);
+    s.credit(round.account, returned - fee);
     fx.push(Effect::HouseSettled {
         round: id,
         account: round.account,
@@ -294,17 +227,7 @@ pub(crate) fn give_back(
     s.house.covers -= round.cover;
     s.house.free = add(s.house.free, round.cover);
     let who = round.account;
-    let epoch = s.epoch;
-    let account = s.account(who);
-    account.receive(epoch, round.stake - round.mined - round.fresh);
-    account.in_play -= account.in_play.min(round.fresh);
-    if account.open_shares > 0 {
-        account.fresh = add(account.fresh, round.fresh);
-        s.credit_mined(who, round.mined);
-    } else {
-        s.credit_mined(who, add(round.mined, round.fresh));
-    }
-    s.collect_debt(who);
+    s.credit(who, round.stake);
     fx.push(Effect::HouseReturned {
         round: id,
         account: who,
