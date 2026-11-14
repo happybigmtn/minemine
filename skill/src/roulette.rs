@@ -90,12 +90,12 @@ pub const ALL_SPOTS: [Spot; 15] = [
     spot("dozen-1", SpotKind::Third, "1-12", "f"),
     spot("dozen-2", SpotKind::Third, "13-24", "s"),
     spot("dozen-3", SpotKind::Third, "25-36", "t"),
-    spot("six-1", SpotKind::Sixth, "1-6", "1"),
-    spot("six-2", SpotKind::Sixth, "7-12", "2"),
-    spot("six-3", SpotKind::Sixth, "13-18", "3"),
-    spot("six-4", SpotKind::Sixth, "19-24", "4"),
-    spot("six-5", SpotKind::Sixth, "25-30", "5"),
-    spot("six-6", SpotKind::Sixth, "31-36", "6"),
+    spot("six-1", SpotKind::Sixth, "1-6", "q"),
+    spot("six-2", SpotKind::Sixth, "7-12", "w"),
+    spot("six-3", SpotKind::Sixth, "13-18", "r"),
+    spot("six-4", SpotKind::Sixth, "19-24", "y"),
+    spot("six-5", SpotKind::Sixth, "25-30", "u"),
+    spot("six-6", SpotKind::Sixth, "31-36", "i"),
 ];
 
 /// The spots of a table: the nine, and with `long` the six sixths after them.
