@@ -193,13 +193,15 @@ fn taps(play: GameId, view: &Json, me: usize, variant: usize) -> Taps {
     } else if play == SKILL_DRAGON_TIGER {
         let hand = ints(field(table, &["hand"]));
         let (low, high) = (hand[0], *hand.last().unwrap());
+        let mid = hand[hand.len() / 2];
         let spent = (1..=8).find(|c| !hand.contains(c));
+        // The variant picks the card (low, high or middle) and, with the hand's size, the side; the
+        // choice is never the first thought (the high card on Dragon), which would back it.
+        let card = [low, high, mid][(variant / 2) % 3];
+        let tiger = (variant + hand.len()).is_multiple_of(2) || card == high;
         (
             Action::new(&format!("d{high}")),
-            Action::new(&format!(
-                "{}{low}",
-                if variant.is_multiple_of(2) { 't' } else { 'd' }
-            )),
+            Action::new(&format!("{}{card}", if tiger { 't' } else { 'd' })),
             spent.map(|c| (Action::new(&format!("d{c}")), "not allowed now")),
         )
     } else {
@@ -454,7 +456,12 @@ fn a_page_plays(play: GameId, variant: usize) -> u128 {
     } else {
         assert!(rounds >= 8, "{rounds} rounds");
         assert!(refusals >= 7, "a refused tap was tried in most rounds");
-        assert!(backed_rounds >= 5, "the page backed its choice with sparks");
+        if play == SKILL_ROULETTE {
+            // Roulette has no sparks since 2026-11-14 (its taps of the choice again do nothing).
+            assert_eq!(backed_rounds, 0, "no sparks at Roulette");
+        } else {
+            assert!(backed_rounds >= 5, "the page backed its choice with sparks");
+        }
         // The page revealed in every round it sealed in (a tie round it is not in has no seal).
         assert!(reveals_in >= 8, "{reveals_in} reveals were proven in");
     }
@@ -483,7 +490,8 @@ fn a_page_plays(play: GameId, variant: usize) -> u128 {
 /// arithmetic matches what the chain paid in every heat, a win among them.
 fn a_page_plays_and_is_paid(play: GameId) {
     let mut paid = Vec::new();
-    for variant in 0..8 {
+    // Up to sixteen heats, each with other choices (the world is the same in each).
+    for variant in 0..16 {
         paid.push(a_page_plays(play, variant));
         if paid.last() > Some(&0) {
             return;
