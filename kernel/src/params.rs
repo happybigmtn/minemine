@@ -335,13 +335,13 @@ pub struct Params {
     pub prompt_life_blocks: u64,
     /// The forward on MINE's launch price (GDD 9.5; `forward.rs`).
     pub forward: ForwardParams,
-    /// House mode: one player against the house bank at exact true odds (GDD decision 143;
-    /// `docs/build/HOUSE-MODE.md`; `house.rs`).
+    /// The casino: one player against the house at the EDGE engine's payouts (GDD decision 144;
+    /// `docs/build/HOUSE-API.md`; `house.rs`).
     pub house: HouseParams,
 }
 
 /// The parameters of house mode: the EDGE-1 economy of rsociety-company `products/edge`
-/// (`docs/ECONOMY.md` there), scaled to MINE (GDD decision 146; `docs/build/HOUSE-MODE.md`). Every
+/// (`docs/ECONOMY.md` there), scaled to MINE (GDD decision 144; `docs/build/HOUSE-API.md`). Every
 /// bet pays the standard game's payout, edge included; each accepted bet's expected cost C is
 /// credited to its player as EDGE, and a share of the house's daily earnings goes to EDGE holders.
 /// Amounts that EDGE states against its 100,000,000 supply are ten times larger here, against

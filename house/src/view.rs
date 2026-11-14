@@ -211,7 +211,10 @@ pub fn queued(entry: u64, q: &Queued, head: u64) -> Json {
         ("account", Json::Str(hex(&q.account.0))),
         ("owed", amount(q.owed)),
         ("round", Json::Str(q.round.to_string())),
-        ("place", Json::Str((entry - head.min(entry) + 1).to_string())),
+        (
+            "place",
+            Json::Str((entry - head.min(entry) + 1).to_string()),
+        ),
     ])
 }
 
@@ -233,10 +236,7 @@ pub fn limits(k: &Kernel, game: GameId) -> Json {
     Json::obj([
         ("game", Json::Int(i64::from(game.0))),
         ("on", Json::Bool(mine_kernel::house::is_on(k, game))),
-        (
-            "headroom",
-            amount(mine_kernel::house::headroom(k, game)),
-        ),
+        ("headroom", amount(mine_kernel::house::headroom(k, game))),
         (
             "largest",
             Json::Arr(

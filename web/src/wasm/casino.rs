@@ -71,6 +71,12 @@ pub fn casino_settle(game: u32, bets: &str, outcome: &str) -> String {
 /// The largest stake each bet of a game would be accepted at, from the house's and the game's
 /// exposure leaves (hex).
 #[wasm_bindgen(js_name = casinoLargest)]
-pub fn casino_largest(game: u32, bank: &str, exposure: &str, genesis_ms: f64, time_ms: f64) -> String {
+pub fn casino_largest(
+    game: u32,
+    bank: &str,
+    exposure: &str,
+    genesis_ms: f64,
+    time_ms: f64,
+) -> String {
     Page::casino_largest(game, bank, exposure, genesis_ms as u64, time_ms as u64)
 }

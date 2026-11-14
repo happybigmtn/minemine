@@ -30,7 +30,10 @@ fn reply(world: &World, key: &str) -> String {
         ("t", Json::from("read")),
         ("key", Json::from(key)),
         ("height", Json::Int(world.sim.chain.head.height as i64)),
-        ("leaf", leaf.map(|l| Json::from(hex(&l))).unwrap_or(Json::Null)),
+        (
+            "leaf",
+            leaf.map(|l| Json::from(hex(&l))).unwrap_or(Json::Null),
+        ),
         ("proof", Json::from(hex(&proof.encode()))),
     ])
     .canonical()
@@ -49,7 +52,7 @@ fn a_page_bets_reads_the_house_and_settles_its_edge_from_proven_leaves() {
         watch: page.0.watch(),
         ..Subscription::default()
     };
-    let mut step = |world: &mut World, page: &mut Page, txs: Vec<Tx>| {
+    let step = |world: &mut World, page: &mut Page, txs: Vec<Tx>| {
         let message = block_message(&world.step(txs, true), &sub);
         page.block(&message.canonical());
     };
@@ -68,7 +71,12 @@ fn a_page_bets_reads_the_house_and_settles_its_edge_from_proven_leaves() {
         field(&quote, &["cost"]).as_str(),
         Some((10 * mine_kernel::MINE / 19).to_string().as_str())
     );
-    assert!(field(&Page::casino_quote(100, r#"[{"kind":999,"amount":"1"}]"#), &["error"]).as_str().is_some());
+    assert!(field(
+        &Page::casino_quote(100, r#"[{"kind":999,"amount":"1"}]"#),
+        &["error"]
+    )
+    .as_str()
+    .is_some());
 
     // The book, signed by the page and landed.
     let nonce = world.sim.chain.kernel.accounts[&mine_kernel::AccountId(address)].nonce;
@@ -107,7 +115,10 @@ fn a_page_bets_reads_the_house_and_settles_its_edge_from_proven_leaves() {
         }
         j.canonical()
     };
-    assert_eq!(field(&page.read_casino("bank", 0, "", &lie), &["status"]).as_str(), Some("bad"));
+    assert_eq!(
+        field(&page.read_casino("bank", 0, "", &lie), &["status"]).as_str(),
+        Some("bad")
+    );
 
     // EDGE, settled from proven leaves: pending today; the closes it needs are named.
     let edge_key = page.casino_key("edge", 0, "").unwrap();
@@ -135,19 +146,27 @@ fn a_page_bets_reads_the_house_and_settles_its_edge_from_proven_leaves() {
         field(&now, &["edge", "pendingTotal"]).as_str(),
         Some((10 * mine_kernel::MINE / 19).to_string().as_str())
     );
-    let chain_view = mine_kernel::house::edge_of(&world.sim.chain.kernel, &mine_kernel::AccountId(address));
+    let chain_view =
+        mine_kernel::house::edge_of(&world.sim.chain.kernel, &mine_kernel::AccountId(address));
     assert_eq!(
         field(&now, &["edge"]).canonical(),
         mine_house::view::edge(&chain_view).canonical()
     );
 
     // The largest stake from the proven house leaf is the chain's own figure.
-    let bank_leaf = field(&reply(&world, &bank_key), &["leaf"]).as_str().unwrap().to_string();
+    let bank_leaf = field(&reply(&world, &bank_key), &["leaf"])
+        .as_str()
+        .unwrap()
+        .to_string();
     let k = &world.sim.chain.kernel;
     let largest = Page::casino_largest(100, &bank_leaf, "", k.params.genesis_ms, k.time_ms);
     assert_eq!(
         field(&largest, &["largest"]).as_arr().unwrap()[153],
-        Json::from(mine_house::view::largest_stake(k, mine_house::games::ROULETTE, 153).unwrap().to_string())
+        Json::from(
+            mine_house::view::largest_stake(k, mine_house::games::ROULETTE, 153)
+                .unwrap()
+                .to_string()
+        )
     );
 
     // A claim with nothing accrued is signed and refused by the kernel, in the general lane.

@@ -1341,3 +1341,92 @@ fn an_agent_reveals_only_on_a_proven_leaf_of_its_own_reveal_window() {
         "0xab"
     ));
 }
+
+/// The casino through a gateway (`casino`): a book lands, its settlement is counted, and the
+/// `house` and `houseAccount` reads carry the figures and the keys of the leaves that prove them.
+#[test]
+fn the_house_and_an_accounts_edge_are_served_with_the_keys_that_prove_them() {
+    let mut w = world();
+    let hub = Hub::new(w.sim.chain.clone());
+    let player = w.sim.local.player_key(4);
+    let who = mine_kernel::AccountId(key_of(&player.public_key()));
+    let book = Call::HouseBet(mine_house::HouseBet {
+        game: mine_house::games::ROULETTE,
+        bets: vec![mine_house::Bet {
+            kind: 37,
+            amount: 3 * MINE,
+        }],
+    });
+    let txs = w.sim.sign(vec![(&player, book)]);
+    let publish = |w: &mut World, txs: Vec<Tx>| {
+        let outcome = w.sim.block(200, txs);
+        let block = w.sim.last.clone().unwrap();
+        hub.publish(Published {
+            digest: block.digest(),
+            certificate: Some(certify(&w.signers, 3, &block)),
+            chain: Arc::new(w.sim.chain.clone()),
+            outcome: Arc::new(outcome),
+            block: Arc::new(block),
+        });
+    };
+    publish(&mut w, txs);
+    for _ in 0..3 {
+        publish(&mut w, Vec::new());
+    }
+    let mut reads = Allowance::new(Instant::now());
+    let mut ask = |request: Json| {
+        hub.answer(&request, &subscription(), &mut reads, Instant::now())
+            .unwrap()
+    };
+    let house = ask(Json::obj([("t", Json::from("house"))]));
+    assert_eq!(house.get("t").and_then(Json::as_str), Some("house"));
+    let bank = house.get("bank").unwrap();
+    assert_eq!(
+        bank.get("issuedEdge").and_then(Json::as_str),
+        Some((3 * MINE / 19).to_string().as_str())
+    );
+    assert_eq!(bank.get("tier").and_then(Json::as_int), Some(3));
+    // The figures are the leaf's: the key it names proves it.
+    let key = house.get("bankKey").and_then(Json::as_str).unwrap();
+    assert_eq!(parse_hex(key).unwrap(), mine_node::exec::house_bank_key());
+    let games = house.get("games").and_then(Json::as_arr).unwrap();
+    assert_eq!(games.len(), 2);
+    assert_eq!(
+        games[0]
+            .get("largest")
+            .and_then(Json::as_arr)
+            .unwrap()
+            .len(),
+        159
+    );
+    let fair = house.get("fairness").unwrap();
+    assert_eq!(fair.get("books").and_then(Json::as_int), Some(1));
+    assert_eq!(
+        fair.get("roulette")
+            .and_then(|r| r.get("spins"))
+            .and_then(Json::as_int),
+        Some(1)
+    );
+    let account = ask(Json::obj([
+        ("t", Json::from("houseAccount")),
+        ("address", Json::from(hex(&who.0))),
+    ]));
+    assert_eq!(
+        account
+            .get("edge")
+            .and_then(|e| e.get("pendingTotal"))
+            .and_then(Json::as_str),
+        Some((3 * MINE / 19).to_string().as_str())
+    );
+    assert_eq!(
+        parse_hex(account.get("edgeKey").and_then(Json::as_str).unwrap()).unwrap(),
+        mine_node::exec::edge_key(&who)
+    );
+    assert_eq!(
+        account
+            .get("recent")
+            .and_then(Json::as_arr)
+            .map(|r| r.len()),
+        Some(1)
+    );
+}

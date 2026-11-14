@@ -384,9 +384,7 @@ impl Chain {
     pub fn refuse_tx(&mut self, signer: AccountId, body: TxBody, why: Refusal) {
         let play = matches!(
             body,
-            TxBody::Enter { .. }
-                | TxBody::Leave { .. }
-                | TxBody::HouseBet { .. }
+            TxBody::Enter { .. } | TxBody::Leave { .. } | TxBody::HouseBet { .. }
         );
         let before = self.s.clone();
         let item = self.tx(signer, body);

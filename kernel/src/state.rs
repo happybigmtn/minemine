@@ -223,7 +223,7 @@ pub struct Table {
     pub opened_ms: u64,
 }
 
-/// The house bank (GDD decision 146; `docs/build/HOUSE-MODE.md`): EDGE-1's house cash, its
+/// The house bank (GDD decision 144; `docs/build/HOUSE-API.md`): EDGE-1's house cash, its
 /// payout queue, its open exposure, its daily earnings and the EDGE ledger's globals. Nothing
 /// signs for it. `cash + paid + committed = allocation + won` always (`invariants.rs`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -312,7 +312,7 @@ pub struct Exposure {
     pub hour_profit: Amount,
 }
 
-/// An account's EDGE (GDD decision 146; EDGE-1 sections 3.1, 3.2, 3.10). Not money, never
+/// An account's EDGE (GDD decision 144; EDGE-1 sections 3.1, 3.2, 3.10). Not money, never
 /// transferable. Units finalized on day f join the eligible supply at the close of day f + 1.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct EdgeAccount {
@@ -815,7 +815,7 @@ impl State {
             return Err("the project's named keys must all differ");
         }
         let supply = Supply {
-            // The house bank's allocation is issued at genesis (GDD decision 146; its source in
+            // The house bank's allocation is issued at genesis (GDD decision 144; its source in
             // the settled split is pending the owner's choice).
             genesis: params.pool_mine + params.house.allocation,
             mined: 0,

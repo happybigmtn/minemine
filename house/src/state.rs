@@ -372,10 +372,7 @@ impl Houses {
         call: &HouseAct,
         _ctx: &Ctx,
     ) -> Result<(), &'static str> {
-        let r = self
-            .rounds
-            .get(&call.round)
-            .ok_or("house/no-such-round")?;
+        let r = self.rounds.get(&call.round).ok_or("house/no-such-round")?;
         if r.account != *signer {
             return Err("house/not-your-round");
         }

@@ -16,8 +16,8 @@ use mine_kernel::{
         Seat, Session, Share, Supply, Table, Waiting,
     },
     Account, AccountId, Asset, Authoriser, Change, EdgeAccount, EmberRule, Exposure, Forward,
-    FwdBank, GameId, HouseBank, HouseRound, Queued, Instructions, KeyRing, Lobby, Payee, PlaceHolder, Position, SessionKey, Settled,
-    Stake, State, TableId, TableKind, MINE,
+    FwdBank, GameId, HouseBank, HouseRound, Instructions, KeyRing, Lobby, Payee, PlaceHolder,
+    Position, Queued, SessionKey, Settled, Stake, State, TableId, TableKind, MINE,
 };
 use mine_node::{exec::Chain, kstate::KernelBytes, local::Local};
 
@@ -86,11 +86,14 @@ fn house_round(s: &mut State) -> &mut HouseRound {
 /// A waiting winner, made the first time it is asked for.
 fn queued(s: &mut State) -> &mut Queued {
     if !s.house_queue.contains_key(&5) {
-        s.house_queue.insert(5, Queued {
-        account: a(1),
-        owed: MINE,
-        round: 77,
-    });
+        s.house_queue.insert(
+            5,
+            Queued {
+                account: a(1),
+                owed: MINE,
+                round: 77,
+            },
+        );
     }
     s.house_queue.get_mut(&5).unwrap()
 }

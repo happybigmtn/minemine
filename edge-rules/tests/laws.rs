@@ -28,7 +28,10 @@ fn parse(s: &str) -> (i128, u128) {
 }
 
 fn rows() -> Vec<Value> {
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/vendor/wager-params-v2.subset.json");
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/vendor/wager-params-v2.subset.json"
+    );
     let v: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
     v["wagers"].as_array().unwrap().clone()
 }
@@ -54,12 +57,7 @@ fn every_law_is_the_engines_row() {
             .as_array()
             .unwrap()
             .iter()
-            .map(|p| {
-                (
-                    parse(p[0].as_str().unwrap()),
-                    parse(p[1].as_str().unwrap()),
-                )
-            })
+            .map(|p| (parse(p[0].as_str().unwrap()), parse(p[1].as_str().unwrap())))
             .collect();
         let ours: Vec<((i128, u128), (i128, u128))> = l
             .outcomes
@@ -73,14 +71,21 @@ fn every_law_is_the_engines_row() {
             let (a, b) = (pn * nn, pd * nd);
             mean = frac(mean.0 * b as i128 + a * mean.1 as i128, mean.1 * b);
         }
-        assert_eq!(frac(-mean.0, mean.1), (l.edge.num as i128, l.edge.den), "{id}");
+        assert_eq!(
+            frac(-mean.0, mean.1),
+            (l.edge.num as i128, l.edge.den),
+            "{id}"
+        );
     }
 }
 
 fn edge_of_mean_return(total: u128, cases: u128) -> Frac {
     // edge = 1 - total / cases
     let (n, d) = frac(cases as i128 - total as i128, cases);
-    Frac { num: n as u128, den: d }
+    Frac {
+        num: n as u128,
+        den: d,
+    }
 }
 
 #[test]

@@ -80,16 +80,30 @@ fn a_roulette_book_settles_from_the_next_views_seed_and_earns_its_edge() {
     // Straight up on 17 and Red, a MINE each.
     let seventeen = mine_house::games::roster()
         .iter()
-        .position(|b| *b == mine_edge_rules::american_roulette::Bet::Straight(
-            mine_edge_rules::american_roulette::Pocket::Number(17),
-        ))
+        .position(|b| {
+            *b == mine_edge_rules::american_roulette::Bet::Straight(
+                mine_edge_rules::american_roulette::Pocket::Number(17),
+            )
+        })
         .unwrap() as u64;
     let red = 153;
-    assert_eq!(mine_house::games::roster()[red as usize], mine_edge_rules::american_roulette::Bet::Red);
-    let txs = sim.sign(vec![(&player, book(ROULETTE, &[(seventeen, MINE), (red, MINE)]))]);
+    assert_eq!(
+        mine_house::games::roster()[red as usize],
+        mine_edge_rules::american_roulette::Bet::Red
+    );
+    let txs = sim.sign(vec![(
+        &player,
+        book(ROULETTE, &[(seventeen, MINE), (red, MINE)]),
+    )]);
     ok(&sim.block(200, txs));
     assert_eq!(sim.chain.kernel.accounts[&who].mine, before - 2 * MINE);
-    let open = sim.chain.houses.rounds().next().expect("an open round").clone();
+    let open = sim
+        .chain
+        .houses
+        .rounds()
+        .next()
+        .expect("an open round")
+        .clone();
     // C = 2 MINE x 1/19, frozen at acceptance.
     assert_eq!(open.quote.cost, 2 * MINE / 19);
     // 17 is black: a straight-up win less the Red stake.
@@ -100,18 +114,36 @@ fn a_roulette_book_settles_from_the_next_views_seed_and_earns_its_edge() {
     let pocket = mine_edge_rules::american_roulette::Pocket::from_index(record.outcome[0]);
     let expect = mine_house::round::settle(
         ROULETTE,
-        &[Bet { kind: seventeen, amount: MINE }, Bet { kind: red, amount: MINE }],
+        &[
+            Bet {
+                kind: seventeen,
+                amount: MINE,
+            },
+            Bet {
+                kind: red,
+                amount: MINE,
+            },
+        ],
         &mine_house::round::Drawn::Pocket(pocket),
     )
     .unwrap();
     assert_eq!(record.returns, expect.returns, "the engine's settlement");
     assert_eq!(record.edge, 2 * MINE / 19);
-    assert_eq!(sim.chain.kernel.accounts[&who].mine, before - 2 * MINE + returned);
+    assert_eq!(
+        sim.chain.kernel.accounts[&who].mine,
+        before - 2 * MINE + returned
+    );
     let totals = sim.chain.houses.totals(&who, ROULETTE);
-    assert_eq!((totals.rounds, totals.staked, totals.edge), (1, 2 * MINE, 2 * MINE / 19));
+    assert_eq!(
+        (totals.rounds, totals.staked, totals.edge),
+        (1, 2 * MINE, 2 * MINE / 19)
+    );
     // EDGE is pending, from the day it settled.
     let edge = mine_kernel::house::edge_of(&sim.chain.kernel, &who);
-    assert_eq!(edge.pending.iter().map(|(_, u)| *u).sum::<u128>(), 2 * MINE / 19);
+    assert_eq!(
+        edge.pending.iter().map(|(_, u)| *u).sum::<u128>(),
+        2 * MINE / 19
+    );
     // The leaves are under the root and read back.
     for key in [
         mine_node::exec::house_key(&mine_house::state::totals_key(&who, ROULETTE)),
@@ -124,7 +156,10 @@ fn a_roulette_book_settles_from_the_next_views_seed_and_earns_its_edge() {
         assert!(leaf.is_some(), "{key:?}");
     }
     let leaf = sim.chain.prove(&mine_node::exec::edge_key(&who)).0.unwrap();
-    assert_eq!(mine_node::kcodec::read_edge_account(&leaf), sim.chain.kernel.house_edge.get(&who).cloned());
+    assert_eq!(
+        mine_node::kcodec::read_edge_account(&leaf),
+        sim.chain.kernel.house_edge.get(&who).cloned()
+    );
 }
 
 #[test]
@@ -132,7 +167,11 @@ fn a_dragon_tiger_book_settles_by_the_engines_rule() {
     let mut sim = sim();
     let player = sim.local.player_key(1);
     let who = account(&player);
-    let bets = [(dt::DRAGON, 2 * MINE), (dt::TIGER, MINE), (dt::TIE, MINE / 2)];
+    let bets = [
+        (dt::DRAGON, 2 * MINE),
+        (dt::TIGER, MINE),
+        (dt::TIE, MINE / 2),
+    ];
     let txs = sim.sign(vec![(&player, book(DRAGON_TIGER, &bets))]);
     ok(&sim.block(200, txs));
     until_settled(&mut sim);
@@ -143,10 +182,15 @@ fn a_dragon_tiger_book_settles_by_the_engines_rule() {
         dragon: card(o[0], o[1]),
         tiger: card(o[2], o[3]),
     });
-    let list: Vec<Bet> = bets.iter().map(|&(kind, amount)| Bet { kind, amount }).collect();
+    let list: Vec<Bet> = bets
+        .iter()
+        .map(|&(kind, amount)| Bet { kind, amount })
+        .collect();
     assert_eq!(
         record.returns,
-        mine_house::round::settle(DRAGON_TIGER, &list, &drawn).unwrap().returns
+        mine_house::round::settle(DRAGON_TIGER, &list, &drawn)
+            .unwrap()
+            .returns
     );
     // C: 3 MINE x 31/830 and half a MINE x 43/415.
     let q = mine_house::round::quote(DRAGON_TIGER, &list).unwrap();
@@ -200,7 +244,11 @@ fn edge_becomes_eligible_after_a_close_and_a_claim_lands_in_the_balance() {
     let player = sim.local.player_key(2);
     let who = account(&player);
     let claim = Call::Kernel(TxBody::HouseClaim);
-    assert_eq!(claim.lane(), Lane::General, "a claim runs in the general lane");
+    assert_eq!(
+        claim.lane(),
+        Lane::General,
+        "a claim runs in the general lane"
+    );
     // Nothing to claim yet.
     let txs = sim.sign(vec![(&player, claim.clone())]);
     let out = sim.block(200, txs);
@@ -223,15 +271,25 @@ fn edge_becomes_eligible_after_a_close_and_a_claim_lands_in_the_balance() {
     }
     sim.block(day_ms, vec![]);
     let edge = mine_kernel::house::edge_of(&sim.chain.kernel, &who);
-    assert_eq!(edge.eligible, 10 * MINE / 19, "eligible after the next close");
+    assert_eq!(
+        edge.eligible,
+        10 * MINE / 19,
+        "eligible after the next close"
+    );
     // The run is deterministic: the other player's books lost, and the close paid holders.
-    assert!(sim.chain.kernel.house.committed > 0, "the close paid holders");
+    assert!(
+        sim.chain.kernel.house.committed > 0,
+        "the close paid holders"
+    );
     assert!(edge.accrued > 0);
     let before = sim.chain.kernel.accounts[&who].mine;
     let txs = sim.sign(vec![(&player, claim)]);
     ok(&sim.block(200, txs));
     assert_eq!(sim.chain.kernel.accounts[&who].mine, before + edge.accrued);
-    assert_eq!(mine_kernel::house::edge_of(&sim.chain.kernel, &who).accrued, 0);
+    assert_eq!(
+        mine_kernel::house::edge_of(&sim.chain.kernel, &who).accrued,
+        0
+    );
 }
 
 #[test]

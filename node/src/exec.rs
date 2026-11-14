@@ -1319,7 +1319,9 @@ impl Chain {
                 .map(kcodec::house_queued),
             [b'k', b'o', rest @ ..] => k
                 .house_tables
-                .get(&mine_kernel::GameId(u32::from_be_bytes(rest.try_into().ok()?)))
+                .get(&mine_kernel::GameId(u32::from_be_bytes(
+                    rest.try_into().ok()?,
+                )))
                 .map(kcodec::house_exposure),
             [b'k', b'c', rest @ ..] => k.house_edge.get(&account(rest)?).map(kcodec::edge_account),
             [b'k', b'n', rest @ ..] => k

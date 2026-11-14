@@ -1,6 +1,6 @@
 //! House mode's money: the EDGE-1 economy of rsociety-company `products/edge` (`docs/ECONOMY.md`
-//! there, sections 2, 3.1, 3.2, 3.4, 3.5, 3.10), built here at its stage 1 (GDD decision 146;
-//! `docs/build/HOUSE-MODE.md`).
+//! there, sections 2, 3.1, 3.2, 3.4, 3.5, 3.10), built here at its stage 1 (GDD decision 144;
+//! `docs/build/HOUSE-API.md`).
 //!
 //! - **Payouts are the game's.** The house layer (`chain/house`) settles every book by the
 //!   standard game's payout, edge included; nothing here changes a payout. A book returns at most
@@ -137,10 +137,7 @@ pub fn headroom(s: &State, game: GameId) -> Amount {
 /// [`headroom`] from the house's leaf, a game's exposure leaf and the hour since genesis: what a
 /// light client works out from proven leaves.
 pub fn headroom_of(p: &HouseParams, house: &HouseBank, table: Exposure, hour: u64) -> Amount {
-    let k = house
-        .cash
-        .saturating_sub(house.queue_debt)
-        .max(p.k_min);
+    let k = house.cash.saturating_sub(house.queue_debt).max(p.k_min);
     let used = if table.hour == hour {
         table.hour_profit
     } else {

@@ -184,13 +184,13 @@ pub enum Call {
         /// Its agreement.
         accept: wallet::Accept,
     },
-    /// A house bet (GDD decision 143; `docs/build/HOUSE-API.md`): one round alone against the
-    /// house bank at exact true odds. The house layer checks the bets and works out the cover,
-    /// and the node hands the kernel `TxBody::HouseBet`, signed as this was; the same body sent
-    /// bare is refused, as a bare buy-in is. Counted: it carries the account's nonce.
+    /// A casino book (GDD decision 144; `docs/build/HOUSE-API.md`): one player against the house
+    /// at the EDGE engine's payouts. The casino layer checks the bets and quotes the book, and the
+    /// node hands the kernel `TxBody::HouseBet`, signed as this was; the same body sent bare is
+    /// refused, as a bare buy-in is. Counted: it carries the account's nonce.
     HouseBet(mine_house::HouseBet),
-    /// A choice in an open house round: Blackjack's hit or stand, Sprint's card. It moves no
-    /// money and carries nonce 0; its step makes a copy sent twice, or late, refused.
+    /// A choice in an open casino round (Blackjack's and Craps' slices). It moves no money and
+    /// carries nonce 0; no game of this build takes one.
     HouseAct(mine_house::HouseAct),
     /// A change of one of the parameters a notice can change, announced for an epoch (GDD 10.6).
     /// Sent by a seated operator; the kernel holds it to the notice the parameter needs.

@@ -1636,7 +1636,14 @@ pub fn read_globals(s: &mut State, leaf: &[u8]) -> bool {
 /// switched on (4).
 pub fn house_bank(b: &mine_kernel::HouseBank) -> Vec<u8> {
     let mut w = Writer::default();
-    for v in [b.cash, b.retained, b.allocation, b.won, b.paid, b.queue_debt] {
+    for v in [
+        b.cash,
+        b.retained,
+        b.allocation,
+        b.won,
+        b.paid,
+        b.queue_debt,
+    ] {
         w.u128(v);
     }
     w.u64(b.queue_head);

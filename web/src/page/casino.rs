@@ -34,6 +34,9 @@ fn bets_of(text: &str) -> Result<Vec<Bet>, String> {
         .collect()
 }
 
+/// A proven leaf and its height, or the answer a page gets when it is not proven.
+type Proven = Result<(u64, Option<Vec<u8>>), Json>;
+
 fn status(s: &str) -> (&'static str, Json) {
     ("status", Json::from(s))
 }
@@ -72,7 +75,9 @@ impl Page {
             "pending" => exec::house_pending_key(number),
             "queue" => exec::house_queue_key(number),
             "exposure" => exec::house_exposure_key(GameId(number as u32)),
-            "totals" => exec::house_key(&mine_house::state::totals_key(&who, GameId(number as u32))),
+            "totals" => {
+                exec::house_key(&mine_house::state::totals_key(&who, GameId(number as u32)))
+            }
             "recent" => exec::house_key(&mine_house::state::recent_key(&who)),
             "round" => exec::house_key(&mine_house::state::round_key(number)),
             "book" => exec::house_round_key(number),
@@ -137,7 +142,11 @@ impl Page {
     }
 
     /// The proven leaf of a gateway's `read` reply for `key`, or why not.
-    fn proven(&mut self, key: &[u8], reply: &str) -> Result<Result<(u64, Option<Vec<u8>>), Json>, String> {
+    fn proven(
+        &mut self,
+        key: &[u8],
+        reply: &str,
+    ) -> Result<Proven, String> {
         let reply = Json::parse(reply).map_err(|_| "not JSON".to_string())?;
         let reply = mine_light::mining::Reply::parse(&reply, key)?;
         Ok(
@@ -297,12 +306,17 @@ impl Page {
                 }
                 _ => return Err("not an outcome of this game".into()),
             };
-            let s = mine_house::round::settle(GameId(game), &list, &drawn)
-                .ok_or("not a valid book")?;
+            let s =
+                mine_house::round::settle(GameId(game), &list, &drawn).ok_or("not a valid book")?;
             Ok(Json::obj([
                 (
                     "returns",
-                    Json::Arr(s.returns.iter().map(|v| Json::from(v.to_string())).collect()),
+                    Json::Arr(
+                        s.returns
+                            .iter()
+                            .map(|v| Json::from(v.to_string()))
+                            .collect(),
+                    ),
                 ),
                 ("returned", Json::from(s.returned().to_string())),
             ]))
@@ -358,7 +372,12 @@ impl Page {
                 ("headroom", Json::from(room.to_string())),
                 (
                     "largest",
-                    Json::Arr(largest.values().map(|v| Json::from(v.to_string())).collect()),
+                    Json::Arr(
+                        largest
+                            .values()
+                            .map(|v| Json::from(v.to_string()))
+                            .collect(),
+                    ),
                 ),
             ]))
         })();

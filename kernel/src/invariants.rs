@@ -143,7 +143,7 @@ pub fn total_mine(s: &State) -> Amount {
     )
 }
 
-/// House mode's own invariants (GDD decision 146; `house.rs`; EDGE-1 section 12):
+/// House mode's own invariants (GDD decision 144; `house.rs`; EDGE-1 section 12):
 ///
 /// - house cash, all profit paid and all committed to holders are exactly the allocation and
 ///   every stake won (conservation);

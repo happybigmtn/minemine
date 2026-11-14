@@ -150,7 +150,9 @@ fn dt_round(name: &str, fx: &Value) -> usize {
         // No receipts: the fixture's whole gross, less what its Suited Tie took by the engine.
         None => {
             let suited = fx["book"]["suited_tie"].as_u64().map_or(0, |v| {
-                let Drawn::Cards(d) = drawn else { unreachable!() };
+                let Drawn::Cards(d) = drawn else {
+                    unreachable!()
+                };
                 mine_edge_rules::dragon_tiger::settlement(
                     mine_edge_rules::dragon_tiger::Bet::SuitedTie,
                     u128::from(v) * CENT,
@@ -186,12 +188,24 @@ fn every_bets_c_is_its_par_sheet_edge_exactly() {
     for game in games::GAMES {
         for e in games::catalogue(game) {
             for stake in [MINE / 10, MINE, 7 * MINE + MINE / 100, 1_000 * MINE] {
-                let q = round::quote(game, &[Bet { kind: e.kind, amount: stake }]).unwrap();
+                let q = round::quote(
+                    game,
+                    &[Bet {
+                        kind: e.kind,
+                        amount: stake,
+                    }],
+                )
+                .unwrap();
                 // C x den = stake x num, to the 10^-18 of a unit, rounded down once.
                 let whole = stake * e.edge.num / e.edge.den;
                 let rest = stake * e.edge.num % e.edge.den;
                 assert_eq!(q.cost, whole, "{game:?} {}", e.label);
-                assert_eq!(q.cost_frac, rest * SCALE / e.edge.den, "{game:?} {}", e.label);
+                assert_eq!(
+                    q.cost_frac,
+                    rest * SCALE / e.edge.den,
+                    "{game:?} {}",
+                    e.label
+                );
                 assert_eq!(q.stake, stake);
                 assert_eq!(q.max_profit, stake * e.pays, "{game:?} {}", e.label);
             }
@@ -206,50 +220,136 @@ fn every_bets_c_is_its_par_sheet_edge_exactly() {
             .unwrap()
             .edge
     };
-    let five = games::roster().iter().position(|b| *b == RBet::Five).unwrap() as u64;
+    let five = games::roster()
+        .iter()
+        .position(|b| *b == RBet::Five)
+        .unwrap() as u64;
     assert_eq!((edge(ROULETTE, 0).num, edge(ROULETTE, 0).den), (1, 19));
-    assert_eq!((edge(ROULETTE, five).num, edge(ROULETTE, five).den), (3, 38));
-    assert_eq!((edge(DRAGON_TIGER, dt::DRAGON).num, edge(DRAGON_TIGER, dt::DRAGON).den), (31, 830));
-    assert_eq!((edge(DRAGON_TIGER, dt::TIE).num, edge(DRAGON_TIGER, dt::TIE).den), (43, 415));
+    assert_eq!(
+        (edge(ROULETTE, five).num, edge(ROULETTE, five).den),
+        (3, 38)
+    );
+    assert_eq!(
+        (
+            edge(DRAGON_TIGER, dt::DRAGON).num,
+            edge(DRAGON_TIGER, dt::DRAGON).den
+        ),
+        (31, 830)
+    );
+    assert_eq!(
+        (
+            edge(DRAGON_TIGER, dt::TIE).num,
+            edge(DRAGON_TIGER, dt::TIE).den
+        ),
+        (43, 415)
+    );
     assert_eq!(games::catalogue(ROULETTE).len(), 159);
     assert_eq!(games::catalogue(DRAGON_TIGER).len(), 3);
 }
 
 #[test]
 fn a_books_maximum_profit_nets_its_bets_over_every_outcome() {
-    let red = games::roster().iter().position(|b| *b == RBet::Red).unwrap() as u64;
-    let black = games::roster().iter().position(|b| *b == RBet::Black).unwrap() as u64;
+    let red = games::roster()
+        .iter()
+        .position(|b| *b == RBet::Red)
+        .unwrap() as u64;
+    let black = games::roster()
+        .iter()
+        .position(|b| *b == RBet::Black)
+        .unwrap() as u64;
     let both = [
-        Bet { kind: red, amount: MINE },
-        Bet { kind: black, amount: MINE },
+        Bet {
+            kind: red,
+            amount: MINE,
+        },
+        Bet {
+            kind: black,
+            amount: MINE,
+        },
     ];
     assert_eq!(round::quote(ROULETTE, &both).unwrap().max_profit, 0);
     // Every straight-up: 36 back on 38 staked, whatever the pocket.
-    let all: Vec<Bet> = (0..38).map(|k| Bet { kind: k, amount: MINE }).collect();
+    let all: Vec<Bet> = (0..38)
+        .map(|k| Bet {
+            kind: k,
+            amount: MINE,
+        })
+        .collect();
     assert_eq!(round::quote(ROULETTE, &all).unwrap().max_profit, 0);
     // Dragon and Tie: Dragon wins 1, a tie pays 11 on the Tie less the Dragon's half.
     let book = [
-        Bet { kind: dt::DRAGON, amount: 2 * MINE },
-        Bet { kind: dt::TIE, amount: MINE },
+        Bet {
+            kind: dt::DRAGON,
+            amount: 2 * MINE,
+        },
+        Bet {
+            kind: dt::TIE,
+            amount: MINE,
+        },
     ];
-    assert_eq!(round::quote(DRAGON_TIGER, &book).unwrap().max_profit, 10 * MINE);
+    assert_eq!(
+        round::quote(DRAGON_TIGER, &book).unwrap().max_profit,
+        10 * MINE
+    );
 }
 
 #[test]
 fn a_book_is_refused_whole_for_any_bad_bet() {
-    let ok = Bet { kind: 0, amount: MINE };
+    let ok = Bet {
+        kind: 0,
+        amount: MINE,
+    };
     for (game, bets, why) in [
         (ROULETTE, vec![], "house/bets"),
         (ROULETTE, vec![ok, ok], "house/bet-twice"),
-        (ROULETTE, vec![ok, Bet { kind: 159, amount: MINE }], "house/no-such-bet"),
-        (ROULETTE, vec![ok, Bet { kind: 1, amount: MINE / 10 - CENT }], "house/stake"),
-        (ROULETTE, vec![Bet { kind: 1, amount: MINE + 1 }], "house/stake"),
-        (DRAGON_TIGER, vec![Bet { kind: 4, amount: MINE }], "house/no-such-bet"),
+        (
+            ROULETTE,
+            vec![
+                ok,
+                Bet {
+                    kind: 159,
+                    amount: MINE,
+                },
+            ],
+            "house/no-such-bet",
+        ),
+        (
+            ROULETTE,
+            vec![
+                ok,
+                Bet {
+                    kind: 1,
+                    amount: MINE / 10 - CENT,
+                },
+            ],
+            "house/stake",
+        ),
+        (
+            ROULETTE,
+            vec![Bet {
+                kind: 1,
+                amount: MINE + 1,
+            }],
+            "house/stake",
+        ),
+        (
+            DRAGON_TIGER,
+            vec![Bet {
+                kind: 4,
+                amount: MINE,
+            }],
+            "house/no-such-bet",
+        ),
         (games::CRAPS, vec![ok], "house/no-such-game"),
     ] {
         assert_eq!(round::quote(game, &bets), Err(why));
     }
-    let many: Vec<Bet> = (0..49).map(|k| Bet { kind: k, amount: MINE }).collect();
+    let many: Vec<Bet> = (0..49)
+        .map(|k| Bet {
+            kind: k,
+            amount: MINE,
+        })
+        .collect();
     assert_eq!(round::quote(ROULETTE, &many), Err("house/bets"));
 }
 
@@ -327,15 +427,24 @@ fn a_round_is_its_draw_settled_and_never_returns_over_its_quote() {
                 kinds
                     .into_iter()
                     .enumerate()
-                    .map(|(j, kind)| Bet { kind, amount: (j as u128 + 1) * MINE / 10 })
+                    .map(|(j, kind)| Bet {
+                        kind,
+                        amount: (j as u128 + 1) * MINE / 10,
+                    })
                     .collect::<Vec<_>>(),
             )
         } else {
             (
                 DRAGON_TIGER,
                 vec![
-                    Bet { kind: dt::DRAGON, amount: (i as u128 % 9 + 1) * MINE / 10 },
-                    Bet { kind: dt::TIE, amount: MINE / 10 },
+                    Bet {
+                        kind: dt::DRAGON,
+                        amount: (i as u128 % 9 + 1) * MINE / 10,
+                    },
+                    Bet {
+                        kind: dt::TIE,
+                        amount: MINE / 10,
+                    },
                 ],
             )
         };

@@ -65,7 +65,11 @@ fn roulette_bet(v: &Value) -> RBet {
 #[test]
 fn roulette_settles_as_the_engine_recorded() {
     let all = files("american-roulette");
-    assert_eq!(all.len(), 6, "every recorded American Roulette fixture is here");
+    assert_eq!(
+        all.len(),
+        6,
+        "every recorded American Roulette fixture is here"
+    );
     let mut rows = 0;
     for (name, fx) in all {
         let round = RRound {
@@ -135,7 +139,11 @@ fn dt_round(name: &str, fx: &Value) -> usize {
         .map(|(k, v)| (dt_bet(k), u128::from(v.as_u64().unwrap())))
         .collect();
     let outcome = format!("{:?}", round.outcome());
-    assert_eq!(outcome, fx["outcome"].as_str().unwrap(), "{name}: the outcome");
+    assert_eq!(
+        outcome,
+        fx["outcome"].as_str().unwrap(),
+        "{name}: the outcome"
+    );
     assert_eq!(
         dragon_tiger::gross(&book, round),
         u128::from(fx["gross_cents"].as_u64().unwrap()),
@@ -166,7 +174,10 @@ fn dragon_tiger_settles_as_the_engine_recorded() {
         rows += dt_round(&name, &fx);
         rounds += 1;
         for follow in fx["followup_rounds"].as_array().into_iter().flatten() {
-            let id = follow["fixture_id"].as_str().unwrap_or("followup").to_string();
+            let id = follow["fixture_id"]
+                .as_str()
+                .unwrap_or("followup")
+                .to_string();
             rows += dt_round(&format!("{name}/{id}"), follow);
             rounds += 1;
         }
@@ -184,5 +195,8 @@ fn a_tie_returns_half_of_a_main_bet_and_pays_the_tie_twelve() {
     assert_eq!(dragon_tiger::settlement(DBet::Dragon, 100, round).gross, 50);
     assert_eq!(dragon_tiger::settlement(DBet::Tiger, 100, round).gross, 50);
     assert_eq!(dragon_tiger::settlement(DBet::Tie, 100, round).gross, 1200);
-    assert_eq!(dragon_tiger::settlement(DBet::SuitedTie, 100, round).gross, 0);
+    assert_eq!(
+        dragon_tiger::settlement(DBet::SuitedTie, 100, round).gross,
+        0
+    );
 }

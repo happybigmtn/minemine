@@ -89,7 +89,9 @@ pub fn targets(game: GameId, bets: &[Bet]) -> Result<Vec<Target>, &'static str> 
 /// Every outcome class of a game, one representative draw each: what a book's gross can depend on.
 fn classes(game: GameId) -> Vec<Drawn> {
     match game {
-        ROULETTE => (0..38).map(|i| Drawn::Pocket(Pocket::from_index(i))).collect(),
+        ROULETTE => (0..38)
+            .map(|i| Drawn::Pocket(Pocket::from_index(i)))
+            .collect(),
         // Dragon higher, Tiger higher, equal ranks of two suits, equal ranks of one suit.
         DRAGON_TIGER => {
             let c = |rank, suit| Card { rank, suit };
@@ -194,7 +196,7 @@ pub fn deal(seed: &Hash, round: u64, decks: u128, n: u32) -> Vec<Card> {
 pub fn draw(game: GameId, seed: &Hash, round: u64) -> Option<Drawn> {
     match game {
         ROULETTE => Some(Drawn::Pocket(Pocket::from_index(
-            int(seed, round, 0, 38) as u8,
+            int(seed, round, 0, 38) as u8
         ))),
         DRAGON_TIGER => {
             let cards = deal(seed, round, 8, 2);

@@ -680,7 +680,11 @@ impl Hub {
             // The casino (`casino`): figures with the keys of the leaves that prove them.
             "house" => Some(self.casino.answer(&chain)),
             "houseAccount" => {
-                let who = AccountId(parse_hex(request.get("address")?.as_str()?)?.try_into().ok()?);
+                let who = AccountId(
+                    parse_hex(request.get("address")?.as_str()?)?
+                        .try_into()
+                        .ok()?,
+                );
                 Some(self.casino.account(&chain, who))
             }
             "handoffs" => {

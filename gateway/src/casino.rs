@@ -220,10 +220,7 @@ impl Casino {
             ("account", Json::from(hex(&who.0))),
             ("edge", mine_house::view::edge(&edge)),
             ("edgeKey", Json::from(hex(&exec::edge_key(&who)))),
-            (
-                "closeDays",
-                Json::Arr(days.into_iter().map(num).collect()),
-            ),
+            ("closeDays", Json::Arr(days.into_iter().map(num).collect())),
             ("waiting", Json::Arr(waiting.collect())),
             ("totals", Json::Arr(totals.collect())),
             (
@@ -267,7 +264,10 @@ impl Casino {
         let (rx, rdf) = chi(&t.pockets, &[1; 38]);
         let (dx, ddf) = chi(&t.deals, &[192, 192, 24, 7]);
         Json::obj([
-            ("source", Json::from("the gateway's count of the blocks it saw")),
+            (
+                "source",
+                Json::from("the gateway's count of the blocks it saw"),
+            ),
             ("since", t.since.map_or(Json::Null, num)),
             ("books", num(t.books)),
             (
@@ -278,7 +278,10 @@ impl Casino {
                     ("degrees", num(rdf)),
                     // The 0.1% critical value: a fair wheel passes 999 times in 1,000.
                     ("critical", Json::from("69.35")),
-                    ("pockets", Json::Arr(t.pockets.iter().map(|c| num(*c)).collect())),
+                    (
+                        "pockets",
+                        Json::Arr(t.pockets.iter().map(|c| num(*c)).collect()),
+                    ),
                 ]),
             ),
             (
@@ -288,7 +291,10 @@ impl Casino {
                     ("chiSquare", Json::from(format!("{dx:.3}"))),
                     ("degrees", num(ddf)),
                     ("critical", Json::from("16.27")),
-                    ("classes", Json::Arr(t.deals.iter().map(|c| num(*c)).collect())),
+                    (
+                        "classes",
+                        Json::Arr(t.deals.iter().map(|c| num(*c)).collect()),
+                    ),
                 ]),
             ),
             (

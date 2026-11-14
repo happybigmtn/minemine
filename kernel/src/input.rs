@@ -217,7 +217,7 @@ pub enum TxBody {
         /// The account paid.
         account: AccountId,
     },
-    /// A book at a house table (GDD decision 146). The node makes this from a player's house bet
+    /// A book at a house table (GDD decision 144). The node makes this from a player's house bet
     /// once the house layer has checked the bets and quoted them, as it makes `Enter` from a
     /// buy-in; the same body sent bare is refused. The kernel admits it by A1 to A4, locks the
     /// stake and freezes the quote.
