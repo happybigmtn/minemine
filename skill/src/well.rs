@@ -398,7 +398,7 @@ fn pour_cues(p: &Pour, phase_ms: i64) -> Vec<Cue> {
         })
         .collect();
     cues.push(
-        Cue::new("result", (phase_ms - 1).min(5200).max(0), 800)
+        Cue::new("result", (phase_ms - 1).clamp(0, 5200), 800)
             .target("well")
             .amount(p.water),
     );

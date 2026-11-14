@@ -8,8 +8,8 @@ use mine_core::{
 };
 use mine_skill::kit::{part_of, pot_weight, shape_of, Part};
 use mine_skill::{
-    blackjack, craps, dragon_tiger, house, roulette, sprint, well, Blackjack, Craps,
-    DragonTiger, Roulette, Sprint, Well,
+    blackjack, craps, dragon_tiger, house, roulette, sprint, well, Blackjack, Craps, DragonTiger,
+    Roulette, Sprint, Well,
 };
 use mine_skill::{hold_the_line, HoldTheLine};
 use proptest::prelude::*;
@@ -397,8 +397,8 @@ impl Table for HoldTheLine {
 fn garbage(rng: &mut Rng) -> Action {
     let kinds = [
         "", "undo", "day", "dozen-9", "d0", "d9", "t8", "x1", "y7", "n12", "pass", "seal",
-        "reveal", "day/5", "\u{0}", "dont", "hit", "stand", "dealer", "c0", "c5", "c9", "c",
-        "a0", "a1", "a7", "a9", "spill",
+        "reveal", "day/5", "\u{0}", "dont", "hit", "stand", "dealer", "c0", "c5", "c9", "c", "a0",
+        "a1", "a7", "a9", "spill",
     ];
     let mut a = Action::new(kinds[rng.int(kinds.len() as u64) as usize]);
     for _ in 0..rng.int(3) {
@@ -788,9 +788,9 @@ proptest! {
         prop_assert_eq!(out.gains.iter().sum::<i64>() + out.carried + out.lost, pot);
         let rolled = if last { out.carried } else { out.lost };
         prop_assert_eq!(rolled, 0);
-        for s in 0..cards.len() {
+        for (s, &burnt) in burned.iter().enumerate() {
             prop_assert!(out.gains[s] >= 0);
-            if (floor > 0 && out.totals[s] > floor) || burned[s] {
+            if (floor > 0 && out.totals[s] > floor) || burnt {
                 prop_assert_eq!((out.gains[s], out.place[s]), (0, 0));
             }
             for t in 0..cards.len() {

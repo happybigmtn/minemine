@@ -254,11 +254,11 @@ fn settle_as<const M: u8>(
     let out = |s: usize| {
         (burned[s] && M != mutant::BURN_RANKED)
             || floor > 0
-            && if M == mutant::FLOOR_EDGE {
-                totals[s] >= floor
-            } else {
-                totals[s] > floor
-            }
+                && if M == mutant::FLOOR_EDGE {
+                    totals[s] >= floor
+                } else {
+                    totals[s] > floor
+                }
     };
     let mut order: Vec<usize> = (0..n).filter(|&s| !out(s)).collect();
     order.sort_by(|&a, &b| totals[b].cmp(&totals[a]).then(a.cmp(&b)));
