@@ -203,28 +203,25 @@ impl Table for Blackjack {
         Vec::new()
     }
     fn ledger(s: &blackjack::State) -> (i64, i64, bool) {
-        let shape = shape_of(s.o.hands as u32);
-        let paid_in: i64 = (0..=s.hand.min(s.o.hands as u32 - 1))
-            .map(|h| {
-                let w = if pot_weight(shape, h) > 1 {
-                    s.o.finish
-                } else {
-                    1
-                };
-                s.o.ante * w * s.seats as i64
-            })
-            .sum();
-        // Once a hand is paid, what it left: its pot less what the seats took.
-        let out = match (s.stage, &s.gains) {
-            (blackjack::Stage::Pay | blackjack::Stage::Done, Some(gains)) => {
-                s.paid_pot - gains.iter().sum::<i64>()
+        // Every token put on a hand so far, and of those the ones that have not scored: lost,
+        // burned, or on a hand not yet paid.
+        let paid = matches!(s.stage, blackjack::Stage::Pay | blackjack::Stage::Done);
+        let mut put = 0;
+        let mut out = 0;
+        for k in 0..s.seats {
+            for (&t, &g) in s.played[k].iter().zip(&s.took[k]) {
+                put += t.abs();
+                out += t.abs() - g;
             }
-            _ => s.pot,
-        };
-        (paid_in, out, s.kit.tie.is_some())
+            if !paid {
+                put += s.bet[k];
+                out += s.bet[k];
+            }
+        }
+        (put, out, s.kit.tie.is_some())
     }
     fn antes(s: &blackjack::State) -> i64 {
-        blackjack::antes(&s.o, s.seats)
+        blackjack::most(&s.o) * s.seats as i64
     }
     fn options(pick: u8) -> Json {
         let quick = [
@@ -237,16 +234,11 @@ impl Table for Blackjack {
         ];
         let more: &[(&str, i64)] = match pick % 6 {
             0 => &[],
-            1 => &[("hands", 3), ("ante", 1)],
-            2 => &[
-                ("hands", 10),
-                ("ante", 1_000_000),
-                ("finish", 5),
-                ("cap", 9),
-            ],
+            1 => &[("hands", 3)],
+            2 => &[("hands", 10), ("cap", 9)],
             3 => &[("push", 0), ("cap", 1)],
-            4 => &[("finish", 1), ("ante", 7)],
-            _ => &[("hands", 4), ("ante", 999_983), ("cap", 2)],
+            4 => &[("hands", 5), ("push", 0)],
+            _ => &[("hands", 4), ("cap", 2)],
         };
         obj(&[&quick[..], more].concat())
     }

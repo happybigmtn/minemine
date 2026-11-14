@@ -172,7 +172,7 @@ function optionsFor(which: number, n: number, rng: Rng): Record<string, unknown>
       { betMs: 2000, openMs: 0, rollMs: 0, payMs: 0 }, { rounds: 5, rollMs: 777, openMs: 13, payMs: 1 }, { rounds: 2, finish: 3 }, { sparks: 0 },
     ],
     [
-      {}, { hands: 3 }, { hands: 10, ante: 7, finish: 5 }, { cap: 1 }, { cap: 9, ante: 1000000 }, { push: 0 }, { finish: 1, ante: 1 },
+      {}, { hands: 3 }, { hands: 10 }, { cap: 1 }, { cap: 9, hands: 7 }, { push: 0 }, { hands: 5, cap: 3 },
       { dealMs: 0, decideMs: 2000, againMs: 900, revealMs: 0, dealerMs: 0, payMs: 0 }, { hands: 4, push: 0, cap: 2, revealMs: 777, dealerMs: 13 },
     ],
     // Sprint: every lever the chain takes (it fixes purse 1, clash 0 and paid 2).
@@ -290,12 +290,15 @@ function injected(heat: Heat<any, any>, rng: Rng, seats: number): { seat: number
   if (heat.game.id === 'skill-blackjack') {
     switch (rng.int(10)) {
       case 0: return { seat, action: { type: 'double' } };
-      case 1: return { seat, action: { type: 'hit', extra: 1 } };
-      case 2: return { seat: 99, action: { type: 'stand' } };
+      case 1: return { seat, action: { type: `hit-${1 + rng.int(6)}`, extra: 1 } };
+      case 2: return { seat: 99, action: { type: 'stand-1' } };
       case 3: return { seat, action: { type: 'undo' } };
-      case 4: case 5: return { seat, action: { type: 'dealer' } };
-      case 6: return { seat, action: { type: 'stand' } };
-      default: return { seat, action: { type: 'hit' } };
+      case 4: return { seat, action: { type: 'dealer' } };
+      case 5: return { seat, action: { type: `dealer-${rng.int(12)}` } };
+      case 6: return { seat, action: { type: `stand-${1 + rng.int(10)}` } };
+      case 7: return { seat, action: { type: 'stand' } };
+      case 8: return { seat, action: { type: `hit-0${1 + rng.int(6)}` } };
+      default: return { seat, action: { type: `hit-${1 + rng.int(6)}` } };
     }
   }
   const choice = pickOf(CHOICE_IDS, rng);
@@ -317,7 +320,7 @@ function playRecorded(spec: Spec) {
   const seeds: SeedSource = spec.delaySeeds ? { init: () => local.init(), round: (r) => (released.has(r) ? local.round(r) : null) } : local;
   const config: HeatConfig = { game: spec.game.id, seats: spec.seats, buyIn: spec.buyIn, payoutBps: payoutFor(spec.game, spec.seats), room: null, options: spec.options };
   const heat = new Heat(spec.game, { id, config, seeds });
-  const anyAction: Action = spec.game.id === 'skill-roulette' ? { type: 'day', worth: 1 } : spec.game.id === 'skill-dragon-tiger' ? { type: 'd1' } : spec.game.id === 'skill-blackjack' ? { type: 'stand' } : spec.game.id === 'skill-sprint' ? { type: 'c1' } : spec.game.id === 'skill-the-well' ? { type: 'a1' } : spec.game.id === 'skill-hold-the-line' ? { type: 'd1' } : { type: 'pass' };
+  const anyAction: Action = spec.game.id === 'skill-roulette' ? { type: 'day', worth: 1 } : spec.game.id === 'skill-dragon-tiger' ? { type: 'd1' } : spec.game.id === 'skill-blackjack' ? { type: 'stand-1' } : spec.game.id === 'skill-sprint' ? { type: 'c1' } : spec.game.id === 'skill-the-well' ? { type: 'a1' } : spec.game.id === 'skill-hold-the-line' ? { type: 'd1' } : { type: 'pass' };
   const bots = new Bots(heat, spec.timing);
   const rng = seededRng(spec.seed ^ 0x1234567);
   const inputs: unknown[][] = [];

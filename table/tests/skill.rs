@@ -222,7 +222,7 @@ fn person(play: GameId, state: &Json, round: u32, seat: usize) -> Option<Vec<Act
         } else {
             "stand"
         };
-        return Some(vec![Action::new(choice)]);
+        return Some(vec![bj_play(state, seat, choice)]);
     }
     if play == SKILL_THE_WELL {
         // A bucket by its seat and round, of those it holds (every one in the tie round).
@@ -391,6 +391,18 @@ fn a_lone_newcomer_plays(play: GameId, places: usize) {
     sim.check();
 }
 
+/// A Blackjack play as the round takes it: with the seat's lowest token in a hand's first round,
+/// alone after.
+fn bj_play(state: &Json, seat: usize, play: &str) -> Action {
+    let first = state.get("step").and_then(Json::as_int) == Some(0)
+        && state.get("kit").and_then(|k| k.get("tie")).is_some_and(Json::is_null);
+    let token = ints(&state.get("tokens").unwrap().as_arr().unwrap()[seat]).first().copied();
+    match (first, token) {
+        (true, Some(t)) => Action::new(&format!("{play}-{t}")),
+        _ => Action::new(play),
+    }
+}
+
 #[test]
 fn a_lone_newcomers_roulette_table_is_seated_at_once_and_plays_to_settlement() {
     a_lone_newcomer_plays(SKILL_ROULETTE, 3);
@@ -456,7 +468,10 @@ fn first_hits(salt: Option<(u64, u8)>) -> (u64, Vec<u8>, Vec<Vec<i64>>) {
         .collect();
     let reveals: Vec<(usize, Action)> = (0..3)
         .filter(|seat| status[*seat] == "in")
-        .map(|seat| (seat, seal(&mut sim, table, seat, &[Action::new("hit")])))
+        .map(|seat| {
+            let a = bj_play(&dealt, seat, "hit");
+            (seat, seal(&mut sim, table, seat, &[a]))
+        })
         .collect();
     until(&mut sim, table, "reveal");
     for (seat, r) in &reveals {
@@ -544,11 +559,11 @@ fn a_blackjack_seat_that_stays_silent_in_any_round_of_a_hand_scores_nothing_for_
                 let hits = ints(state.get("hits").unwrap())[seat];
                 // Seat 0 hits once, so a hand has a second decision round after seat 1's silence.
                 (status == "in").then(|| {
-                    vec![Action::new(if seat == 0 && hits == 0 {
-                        "hit"
-                    } else {
-                        "stand"
-                    })]
+                    vec![bj_play(
+                        state,
+                        seat,
+                        if seat == 0 && hits == 0 { "hit" } else { "stand" },
+                    )]
                 })
             },
             reveal: &mut |_, seat| {
