@@ -1,14 +1,16 @@
-//! Craps, a shooter's outcome (GDD decisions 134, 136 and 137; `app/games/craps/src`). Every seat
-//! puts the same ante in one pot and makes one sealed choice of 22: Pass, Don't Pass, or Yes or
-//! No on a number from 2 to 6 or 8 to 12 before a 7. The choices open together, then the shooter
-//! rolls, each roll a phase: the come-out, then, if it set a point, rolls until the point or a 7.
-//! Winners split the pot by their choices' exact fair weights, a spark counting the weight again.
-//! A Yes or No the outcome never decides takes its ante back. A pot nobody won rolls on. A tie for
-//! a paid place is played off on one more shooter.
+//! Craps, a sequence of rolls to a 7 (GDD decisions 134, 136, 137 and the owner's playtest of
+//! 2026-11-14; `app/games/craps/src`). Every seat puts the same ante in one pot and makes one
+//! sealed choice of 22: Yes or No on a number from 2 to 6 or 8 to 12 (Yes N wins if N comes before
+//! the 7, No N if the 7 comes first), or Pass or Don't Pass, decided on the way. The choices open
+//! together, then the shooter rolls, each roll a phase, until a 7 or [`LIMIT`] rolls: only a 7
+//! ends the sequence. Winners split the pot by their choices' exact fair weights, a spark counting
+//! the weight again. A choice the sequence never decides takes its ante back. A pot nobody won
+//! rolls on. A tie for a paid place is played off on one more sequence.
 //!
-//! **The weights are exact.** A choice weighs `(win + lose) / win` from the shooter's exact
-//! chances, a fraction of whole numbers; the split brings every winner's weight to one
-//! denominator and divides in `u128`. The one-decimal figure a board shows is display only.
+//! **The weights are exact.** A choice weighs `(win + lose) / win`, a fraction of whole numbers:
+//! Yes N `(ways + 6) / ways`, No N `(ways + 6) / 6`, Pass 495/244, Don't Pass 495/251. The split
+//! brings every winner's weight to one denominator and divides in `u128`. The one-decimal figure
+//! a board shows is display only.
 use crate::kit::{
     kit_choose, kit_init, kit_open, kit_phase, kit_plays, kit_ready, kit_round, kit_settle_tie,
     kit_tie, kit_undo, kit_view, pot_weight, rounds_of, shape_of, tied_for_paid, undo_specs, Keys,
@@ -22,7 +24,7 @@ use mine_core::{
 
 pub const ID: &str = "skill-craps";
 pub const PITCH: &str =
-    "Pass, Don't Pass, or Yes or No on a number before 7. Winners split the pot by their numbers.";
+    "Rolls go on until a 7. Yes N: N comes first. No N: the 7 does. Winners split the pot by the odds.";
 /// The pause after a roll lands before the next is thrown.
 pub const GAP_MS: i64 = 500;
 
@@ -30,11 +32,14 @@ pub const GAP_MS: i64 = 500;
 pub const WAYS: [u128; 13] = [0, 0, 1, 2, 3, 4, 5, 6, 5, 4, 3, 2, 1];
 /// The numbers a Yes or a No can be on, low to high.
 pub const SIDE_NUMBERS: [i64; 10] = [2, 3, 4, 5, 6, 8, 9, 10, 11, 12];
-/// The totals that set a point on the come-out.
+/// The first-roll totals that set Pass's point.
 pub const POINTS: [i64; 6] = [4, 5, 6, 8, 9, 10];
-/// 36 times the lowest common multiple of every divisor the chances need (7 to 16): every chance
-/// is a whole number over it.
-pub const DENOM: u128 = 36 * 720_720;
+/// The lowest common multiple of every denominator the chances need (495 for Pass, 7 to 11 for a
+/// number): every chance is a whole number over it.
+pub const DENOM: u128 = 27_720;
+/// The most rolls a sequence has: it ends at the first 7 or here. A choice still undecided then
+/// takes its ante back (at most 0.56% of rounds, for Yes or No 2 or 12).
+pub const LIMIT: usize = 24;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -160,37 +165,20 @@ fn gcd(a: u128, b: u128) -> u128 {
     }
 }
 
-/// The exact chance of a choice winning and losing, as whole numbers over [`DENOM`], worked out
-/// by the shooter's structure: the come-out, then for a point p a race between the rolls that
-/// matter. Yes N against point p: N first wins, p first stands off, 7 first loses, in the ratio
-/// ways(N) : ways(p) : 6.
+/// The exact chance of a choice winning and losing with no roll limit, as whole numbers over
+/// [`DENOM`]: Yes N against the 7 is ways(N) : 6; Pass wins 244 in 495.
 pub fn chance(c: Choice) -> (u128, u128) {
-    let l = DENOM / 36;
-    let mut pass = (WAYS[7] + WAYS[11]) * l;
-    for p in POINTS {
-        let w = WAYS[p as usize];
-        pass += w * w * l / (w + 6);
-    }
+    let pass = DENOM / 495 * 244;
     match c.kind {
         Kind::Pass => (pass, DENOM - pass),
         Kind::Dont => (DENOM - pass, pass),
         Kind::Yes | Kind::No => {
-            let wn = WAYS[c.n as usize];
-            let mut win = wn * l;
-            let mut lose = 6 * l;
-            for p in POINTS {
-                if p == c.n {
-                    continue;
-                }
-                let wp = WAYS[p as usize];
-                let den = wn + wp + 6;
-                win += wp * wn * l / den;
-                lose += wp * 6 * l / den;
-            }
+            let w = WAYS[c.n as usize];
+            let win = DENOM / (w + 6) * w;
             if c.kind == Kind::Yes {
-                (win, lose)
+                (win, DENOM - win)
             } else {
-                (lose, win)
+                (DENOM - win, win)
             }
         }
     }
@@ -219,66 +207,61 @@ fn weight_json(c: Choice) -> Json {
     }
 }
 
+/// How a sequence ended: a 7, or the roll limit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum End {
-    Natural,
-    Craps,
-    Made,
-    Out,
+    Seven,
+    Limit,
 }
 
 impl End {
     fn as_str(self) -> &'static str {
         match self {
-            End::Natural => "natural",
-            End::Craps => "craps",
-            End::Made => "made",
-            End::Out => "out",
+            End::Seven => "seven",
+            End::Limit => "limit",
         }
     }
 
     fn parse(s: &str) -> Option<End> {
         match s {
-            "natural" => Some(End::Natural),
-            "craps" => Some(End::Craps),
-            "made" => Some(End::Made),
-            "out" => Some(End::Out),
+            "seven" => Some(End::Seven),
+            "limit" => Some(End::Limit),
             _ => None,
         }
     }
 
-    /// A few plain words for how an outcome ended.
+    /// A few plain words for how a sequence ended.
     pub fn words(self) -> &'static str {
         match self {
-            End::Natural => "Natural",
-            End::Craps => "Craps",
-            End::Made => "Point made",
-            End::Out => "Seven out",
+            End::Seven => "Seven",
+            End::Limit => "No 7 in 24",
         }
     }
 }
 
-/// The point a come-out set, or None.
+/// Pass's point: the first roll when it is 4, 5, 6, 8, 9 or 10.
 pub fn point_of(totals: &[i64]) -> Option<i64> {
     totals.first().copied().filter(|c| POINTS.contains(c))
 }
 
-/// How the outcome ended, or None while it goes on.
+/// How the sequence ended, or None while it goes on: only a 7 ends it, or the [`LIMIT`]th roll.
 pub fn end_of(totals: &[i64]) -> Option<End> {
-    let (&c, &last) = (totals.first()?, totals.last()?);
-    if totals.len() == 1 {
-        return match c {
-            7 | 11 => Some(End::Natural),
-            2 | 3 | 12 => Some(End::Craps),
-            _ => None,
-        };
+    match totals.last()? {
+        7 => Some(End::Seven),
+        _ if totals.len() >= LIMIT => Some(End::Limit),
+        _ => None,
     }
-    if last == 7 {
-        Some(End::Out)
-    } else if last == c {
-        Some(End::Made)
-    } else {
-        None
+}
+
+/// Pass as far as the rolls so far decide it: the first roll wins on 7 or 11 and loses on 2, 3 or
+/// 12; any other first roll is the point, and Pass then wins if it comes again before a 7. None
+/// while open.
+pub fn pass_of(totals: &[i64]) -> Option<bool> {
+    let (&c, rest) = totals.split_first()?;
+    match c {
+        7 | 11 => Some(true),
+        2 | 3 | 12 => Some(false),
+        _ => rest.iter().find(|&&t| t == c || t == 7).map(|&t| t == c),
     }
 }
 
@@ -308,24 +291,24 @@ impl Outcome3 {
     }
 }
 
-/// What a finished outcome does to a choice. Pass wins on a come-out 7 or 11 or a point made;
-/// Don't Pass on a come-out 2, 3 or 12 or a seven out. Yes N wins if N is rolled before a 7; No N
-/// wins if a 7 comes first. A Yes or No whose number and 7 both never come stands off.
-pub fn resolve(c: Choice, totals: &[i64], end: End) -> Outcome3 {
-    let won = |yes: bool| if yes { Outcome3::Win } else { Outcome3::Lose };
-    match c.kind {
-        Kind::Pass => won(matches!(end, End::Natural | End::Made)),
-        Kind::Dont => won(matches!(end, End::Craps | End::Out)),
+/// A choice's fate as far as the rolls so far decide it: a Yes wins the moment its number is
+/// rolled and loses when a 7 comes first, a No the other way round, Pass and Don't Pass as
+/// [`pass_of`]. A choice still open when the sequence ends (only at the limit) stands off. None
+/// while it is still open.
+pub fn fate_of(c: Choice, totals: &[i64]) -> Option<Outcome3> {
+    let won = match c.kind {
+        Kind::Pass => pass_of(totals),
+        Kind::Dont => pass_of(totals).map(|p| !p),
         Kind::Yes | Kind::No => {
-            // A 7 always ends the outcome, so a number rolled at all was rolled before it.
+            // A 7 ends the sequence, so a number rolled at all was rolled before it.
             let seen = totals.contains(&c.n);
-            let seven = totals.contains(&7);
-            if !seen && !seven {
-                Outcome3::Off
-            } else {
-                won((c.kind == Kind::Yes) == seen)
-            }
+            (seen || totals.contains(&7)).then_some((c.kind == Kind::Yes) == seen)
         }
+    };
+    match won {
+        Some(true) => Some(Outcome3::Win),
+        Some(false) => Some(Outcome3::Lose),
+        None => end_of(totals).map(|_| Outcome3::Off),
     }
 }
 
@@ -350,11 +333,11 @@ fn totals_of(rolls: &[[i64; 2]]) -> Vec<i64> {
     rolls.iter().map(|d| d[0] + d[1]).collect()
 }
 
-/// Settle a finished outcome. Seats that stand off take their own `ante` back out of the pot. The
+/// Settle a finished sequence. Seats that stand off take their own `ante` back out of the pot. The
 /// winning seats divide the rest in proportion to their parts, `floor(split × part / all parts)`
 /// each, where a seat's parts are its choice's exact weight, once more for each spark. What the
 /// rounding leaves, or the whole split when nobody won, rolls into the next round; in the last
-/// round it is lost. None while the outcome has not ended.
+/// round it is lost. None while the sequence has not ended.
 pub fn settle(
     picks: &[Option<String>],
     rolls: &[[i64; 2]],
@@ -371,7 +354,7 @@ pub fn settle(
         .collect();
     let results: Vec<Option<Outcome3>> = chosen
         .iter()
-        .map(|c| c.map(|c| resolve(c, &totals, end)))
+        .map(|c| c.and_then(|c| fate_of(c, &totals)))
         .collect();
     let off = results
         .iter()
@@ -502,20 +485,14 @@ pub struct Options {
     pub pay_ms: i64,
 }
 
-/// Check a heat's options and fill in the defaults. Narrower than the TypeScript: only the
-/// table's rule is played (exact weights, an undecided Yes or No takes its ante back, nothing
-/// thrown before the seal), so `rounded`, `standoff` and `comeout` take their defaults only.
+/// Check a heat's options and fill in the defaults.
 pub fn configure(o: &Json) -> Result<Options, String> {
     read::known(
         o,
         &[
-            "rounds", "ante", "sparks", "finish", "rounded", "standoff", "marks", "comeout",
-            "betMs", "openMs", "rollMs", "payMs",
+            "rounds", "ante", "sparks", "finish", "marks", "betMs", "openMs", "rollMs", "payMs",
         ],
     )?;
-    read::option(o, "rounded", 0, 0, 0)?;
-    read::option(o, "standoff", 1, 1, 1)?;
-    read::option(o, "comeout", 0, 0, 0)?;
     Ok(Options {
         rounds: read::option(o, "rounds", 1, 30, 8)?,
         ante: read::option(o, "ante", 1, 100_000, 100)?,
@@ -536,10 +513,7 @@ impl Options {
             ("ante", Json::Int(self.ante)),
             ("sparks", Json::Int(self.sparks)),
             ("finish", Json::Int(self.finish)),
-            ("rounded", Json::Int(0)),
-            ("standoff", Json::Int(1)),
             ("marks", Json::Int(self.marks)),
-            ("comeout", Json::Int(0)),
             ("betMs", Json::Int(self.bet_ms)),
             ("openMs", Json::Int(self.open_ms)),
             ("rollMs", Json::Int(self.roll_ms)),
@@ -746,11 +720,24 @@ fn ante_cues(n: usize, amount: i64, callout: Option<&str>, landed: &[i64]) -> Ve
     cues
 }
 
+/// The band during the rolls: what this roll did for Pass (a natural, craps, the point made), the
+/// end's words, Pass's point while it stands, else the roll's count.
 fn roll_line(totals: &[i64]) -> String {
-    match (end_of(totals), point_of(totals)) {
-        (Some(end), _) => end.words().to_uppercase(),
-        (None, Some(p)) => format!("POINT {p}"),
-        (None, None) => "COME-OUT".to_string(),
+    if let Some(end) = end_of(totals) {
+        return end.words().to_uppercase();
+    }
+    let point = point_of(totals);
+    let open = pass_of(totals).is_none();
+    match (totals, point) {
+        ([11], None) => "NATURAL".to_string(),
+        ([_], None) => "CRAPS".to_string(),
+        ([.., last], Some(p))
+            if totals.len() > 1 && *last == p && pass_of(&totals[..totals.len() - 1]).is_none() =>
+        {
+            "POINT MADE".to_string()
+        }
+        (_, Some(p)) if open => format!("POINT {p}"),
+        _ => format!("ROLL {}", totals.len()),
     }
 }
 
@@ -1152,7 +1139,6 @@ impl GameModule for Craps {
             ("history", histories_json(&s.history)),
             ("outcomes", outcomes_json(&s.outcomes)),
             ("ifWin", Json::Int(if mine.is_some() { s.pot } else { 0 })),
-            ("back", Json::Bool(true)),
             (
                 "sparks",
                 op.map_or(Json::Null, |o| read::ints_json(&o.backed)),

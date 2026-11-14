@@ -650,7 +650,7 @@ fn every_table_reaches_its_tie_round_in_some_heat_and_the_damaged_states_are_not
 }
 
 #[test]
-fn craps_weights_are_the_shooters_exact_chances() {
+fn craps_weights_are_the_exact_chances() {
     // Every chance is a whole number over the common denominator, and win, lose and standing off
     // account for every outcome.
     for c in craps::choices() {
@@ -696,8 +696,48 @@ fn craps_weights_are_the_shooters_exact_chances() {
 }
 
 #[test]
+fn craps_rolls_go_on_until_a_seven_or_the_limit() {
+    // The owner, 2026-11-14: "you keep rolling until the 7 is rolled. And that's the only thing
+    // that can end the sequence". A 2, 3, 11 or 12 first does not end it.
+    for first in [2, 3, 11, 12, 4] {
+        assert_eq!(craps::end_of(&[first]), None);
+        assert_eq!(craps::end_of(&[first, 7]), Some(craps::End::Seven));
+    }
+    assert_eq!(craps::end_of(&[5, 4, 5]), None);
+    assert_eq!(craps::end_of(&[7]), Some(craps::End::Seven));
+    assert_eq!(craps::end_of(&vec![6; craps::LIMIT - 1]), None);
+    assert_eq!(
+        craps::end_of(&vec![6; craps::LIMIT]),
+        Some(craps::End::Limit)
+    );
+    // Pass is decided on the way: a natural, craps, its point again, or a 7 first.
+    assert_eq!(craps::pass_of(&[11]), Some(true));
+    assert_eq!(craps::pass_of(&[12]), Some(false));
+    assert_eq!(craps::pass_of(&[5, 4]), None);
+    assert_eq!(craps::pass_of(&[5, 4, 5]), Some(true));
+    assert_eq!(craps::pass_of(&[5, 3, 7]), Some(false));
+    // Yes 4 against a run of 2, 3, 11 and 12: only the 4 or the 7 decides it.
+    let y4 = craps::choice_of("y4").unwrap();
+    assert_eq!(craps::fate_of(y4, &[2, 3, 11, 12]), None);
+    assert_eq!(
+        craps::fate_of(y4, &[2, 3, 11, 12, 4]),
+        Some(craps::Outcome3::Win)
+    );
+    assert_eq!(
+        craps::fate_of(y4, &[2, 3, 11, 12, 7]),
+        Some(craps::Outcome3::Lose)
+    );
+    // At the limit, undecided stands off.
+    assert_eq!(
+        craps::fate_of(y4, &vec![6; craps::LIMIT]),
+        Some(craps::Outcome3::Off)
+    );
+    assert_eq!(craps::LIMIT, 24);
+}
+
+#[test]
 fn a_craps_split_is_exact_between_choices_and_never_more_than_the_pot() {
-    // Pass (495/244) with two sparks beside Yes 4 (3) with none, a come-out 4 then a 4: both win.
+    // Pass (495/244) with two sparks beside Yes 4 (3) with none, a 4, a 4 and a 7: both win.
     // Parts over one denominator: Pass 3 x 495/244 = 1485/244, Yes 4 = 732/244.
     let picks = vec![
         Some("pass".to_string()),
@@ -705,7 +745,15 @@ fn a_craps_split_is_exact_between_choices_and_never_more_than_the_pot() {
         Some("dont".to_string()),
         None,
     ];
-    let out = craps::settle(&picks, &[[2, 2], [3, 1]], 1_000, 250, false, &[2, 0, 0, 0]).unwrap();
+    let out = craps::settle(
+        &picks,
+        &[[2, 2], [3, 1], [3, 4]],
+        1_000,
+        250,
+        false,
+        &[2, 0, 0, 0],
+    )
+    .unwrap();
     assert_eq!(out.gains, [1_000 * 1485 / 2217, 1_000 * 732 / 2217, 0, 0]);
     assert_eq!(out.gains.iter().sum::<i64>() + out.carried, 1_000);
     // Every pair of choices, every backing, a pot that does not divide: the winners never take
@@ -716,9 +764,11 @@ fn a_craps_split_is_exact_between_choices_and_never_more_than_the_pot() {
             for (sa, sb) in [(0, 0), (5, 0), (3, 5)] {
                 for rolls in [
                     vec![[3, 4]],
-                    vec![[1, 1]],
-                    vec![[2, 2], [2, 2]],
+                    vec![[1, 1], [3, 4]],
+                    vec![[2, 2], [2, 2], [6, 1]],
                     vec![[4, 5], [1, 2], [3, 4]],
+                    vec![[3, 3]; craps::LIMIT],
+                    vec![[2, 2]; craps::LIMIT],
                 ] {
                     let picks = vec![Some(a.id()), Some(b.id()), None];
                     let out = craps::settle(
