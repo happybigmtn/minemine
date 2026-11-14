@@ -10,8 +10,8 @@ use mine_gateway::hub::{block_message, Subscription};
 use mine_kernel::GameId;
 use mine_node::sim::secret_of;
 use mine_node::types::{key_of, Call, Tx};
-use mine_table::games::SKILL_HOLD_THE_LINE;
 use mine_table::games::{game, SKILL_BLACKJACK, SKILL_CRAPS, SKILL_DRAGON_TIGER, SKILL_ROULETTE};
+use mine_table::games::{SKILL_HOLD_THE_LINE, SKILL_THE_WELL};
 use mine_table::{link_at, seal_and_reveal, PlayCall, Stage};
 use mine_web::{
     harness::{key_hex, local, World},
@@ -54,6 +54,14 @@ fn scripted(play: GameId, state: &Json, seat: usize, round: usize) -> Option<Act
     }
     if play == SKILL_HOLD_THE_LINE {
         return Some(Action::new(&format!("d{}", (seat + round) % 6 + 1)));
+    }
+    if play == SKILL_THE_WELL {
+        // A bucket left, by seat and round; in the tie round every bucket is in hand again.
+        let used = ints(field(state, &["used"]).as_arr()?.get(seat)?);
+        let top = field(state, &["o", "top"]).as_int().unwrap_or(7);
+        let hand: Vec<i64> = (1..=top).filter(|b| tie || !used.contains(b)).collect();
+        let bucket = *hand.get((seat + round) % hand.len().max(1))?;
+        return Some(Action::new(&format!("a{bucket}")));
     }
     Some(if play == SKILL_ROULETTE {
         let left = ints(&field(state, &["left"]).as_arr().unwrap()[seat]);
@@ -183,6 +191,22 @@ fn taps(play: GameId, view: &Json, me: usize, variant: usize) -> Taps {
             sealed: vec![choice],
         };
     }
+    if play == SKILL_THE_WELL {
+        // No sparks: the page thinks of its biggest bucket, settles on one by the variant, and a
+        // bucket it has used is refused on the page.
+        let hand = ints(field(table, &["hand"]));
+        let top = field(table, &["top"]).as_int().unwrap_or(7);
+        let choice = Action::new(&format!("a{}", hand[variant % hand.len()]));
+        let used = (1..=top).find(|b| !hand.contains(b));
+        return Taps {
+            taps: vec![
+                Action::new(&format!("a{}", hand.last().unwrap())),
+                choice.clone(),
+            ],
+            refused: used.map(|b| (Action::new(&format!("a{b}")), "not allowed now")),
+            sealed: vec![choice],
+        };
+    }
     let held = ints(field(table, &["kit", "held"]))[me] as usize;
     let tie = !field(table, &["kit", "tie"]).is_null();
     let (first, choice, refused) = if play == SKILL_ROULETTE {
@@ -246,7 +270,8 @@ fn a_page_plays(play: GameId, variant: usize) -> u128 {
     let key = world.sim.local.player_key(0);
     let mut page = Page::new(&world.anchor(), &key_hex(&key)).unwrap();
     page.describe(&world.description().canonical()).unwrap();
-    let seats = if play == SKILL_BLACKJACK || play == SKILL_HOLD_THE_LINE {
+    let seats = if play == SKILL_BLACKJACK || play == SKILL_HOLD_THE_LINE || play == SKILL_THE_WELL
+    {
         6
     } else {
         8
@@ -477,6 +502,11 @@ fn a_page_plays(play: GameId, variant: usize) -> u128 {
         );
         assert_eq!(backed_rounds, 0, "no sparks at Hold the Line");
         assert!(reveals_in >= 6, "{reveals_in} reveals were proven in");
+    } else if play == SKILL_THE_WELL {
+        assert!(rounds >= 6, "{rounds} rounds");
+        assert!(refusals >= 5, "a used bucket was refused on the page");
+        assert_eq!(backed_rounds, 0, "no sparks at The Well");
+        assert!(reveals_in >= 6, "{reveals_in} reveals were proven in");
     } else {
         assert!(rounds >= 8, "{rounds} rounds");
         assert!(refusals >= 7, "a refused tap was tried in most rounds");
@@ -536,6 +566,11 @@ fn craps_is_played_from_a_page() {
 #[test]
 fn hold_the_line_is_played_from_a_page() {
     a_page_plays(SKILL_HOLD_THE_LINE, 0);
+}
+
+#[test]
+fn the_well_is_played_from_a_page() {
+    a_page_plays_and_is_paid(SKILL_THE_WELL);
 }
 
 #[test]
