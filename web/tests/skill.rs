@@ -184,8 +184,9 @@ fn taps(play: GameId, view: &Json, me: usize, variant: usize) -> Taps {
     if play == SKILL_BLACKJACK {
         // No sparks: the page first thinks of the other choice, then hits under 17 or stands.
         // Backing the dealer after a hand's first decision round is refused on the page.
-        // In a hand's first round each play goes with a token: the thought with the highest, the
-        // choice with the lowest. A natural only stands.
+        // In a hand's first round each play goes with a token: the choice with the highest on a
+        // strong hand (by the variant's line) and the lowest otherwise, the thought with the other
+        // end. A natural only stands.
         let total = ints(field(table, &["totals"]))[me];
         let natural = field(table, &["status"]).as_arr().unwrap()[me].as_str() == Some("stood");
         let hit = total < 12 + (variant % 7) as i64 && !natural;
@@ -195,11 +196,14 @@ fn taps(play: GameId, view: &Json, me: usize, variant: usize) -> Taps {
             (true, Some(t)) => Action::new(&format!("{play}-{t}")),
             _ => Action::new(play),
         };
-        let choice = with(if hit { "hit" } else { "stand" }, tokens.first());
-        let first = with(
-            if hit || natural { "stand" } else { "hit" },
-            tokens.last(),
-        );
+        let strong = natural || total >= 17 + (variant % 4) as i64;
+        let (pick, other) = if strong {
+            (tokens.last(), tokens.first())
+        } else {
+            (tokens.first(), tokens.last())
+        };
+        let choice = with(if hit { "hit" } else { "stand" }, pick);
+        let first = with(if hit || natural { "stand" } else { "hit" }, other);
         let late = field(table, &["step"]).as_int() != Some(0);
         return Taps {
             taps: vec![first, choice.clone()],
