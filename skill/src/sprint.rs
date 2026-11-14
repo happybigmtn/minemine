@@ -27,6 +27,11 @@ pub const HAND: i64 = 8;
 pub const SEATS: usize = 6;
 /// Places the heat pays, at most.
 pub const PAID: u8 = 2;
+/// The action of a seat that burns its biggest card: spent, and out of the round. What is played
+/// for a seat that seals and never reveals, so its silence takes no place from any seat.
+pub const BURN: &str = "burn";
+/// A sealed burn, in the state's list of sealed cards.
+pub const BURNED: i64 = -1;
 
 /// Deliberate breaks of one rule each, for the differential test. None is in the catalogue.
 pub mod mutant {
@@ -46,8 +51,10 @@ pub mod mutant {
     pub const IDLE_HIGH: u8 = 7;
     /// No last draw for a level paid place.
     pub const NO_TIE_DRAW: u8 = 8;
+    /// A burned card is ranked as if played.
+    pub const BURN_RANKED: u8 = 9;
     /// Every mutant.
-    pub const ALL: [u8; 8] = [
+    pub const ALL: [u8; 9] = [
         FLOOR_EDGE,
         SHORT_SLIP,
         NO_POOL,
@@ -56,6 +63,7 @@ pub mod mutant {
         FLAT_FINISH,
         IDLE_HIGH,
         NO_TIE_DRAW,
+        BURN_RANKED,
     ];
 }
 
@@ -153,6 +161,8 @@ pub struct Outcome {
     pub cards: Vec<i64>,
     pub kicks: Vec<i64>,
     pub totals: Vec<i64>,
+    /// Each seat that burned its card: out of the round whatever its total.
+    pub burned: Vec<bool>,
     /// Each seat's place, 1-based; level totals hold the same place; 0 is out.
     pub place: Vec<i64>,
     /// The parts each seat's group pooled.
@@ -169,6 +179,7 @@ impl Outcome {
             ("cards", read::ints_json(&self.cards)),
             ("kicks", read::ints_json(&self.kicks)),
             ("totals", read::ints_json(&self.totals)),
+            ("burned", Json::arr(self.burned.iter().copied())),
             ("place", read::ints_json(&self.place)),
             ("parts", read::ints_json(&self.parts)),
             ("gains", read::ints_json(&self.gains)),
@@ -183,6 +194,7 @@ impl Outcome {
             cards: read::ints(j.get("cards")?)?,
             kicks: read::ints(j.get("kicks")?)?,
             totals: read::ints(j.get("totals")?)?,
+            burned: read::lists(j.get("burned")?, Json::as_bool)?,
             place: read::ints(j.get("place")?)?,
             parts: read::ints(j.get("parts")?)?,
             gains: read::ints(j.get("gains")?)?,
@@ -207,7 +219,7 @@ fn kicks<const M: u8>(rng: &mut Rng, seats: usize, max: i64) -> Vec<i64> {
 /// floor is out (no floor when it is 0). Place k takes `parts[k]`; seats level on a total pool the
 /// parts of the places they span and split them evenly, each `floor(pot × pooled / (all parts ×
 /// seats level))`. What rounding leaves, and the parts of a place nobody takes, roll into the next
-/// pot; after the last round they are lost.
+/// pot; after the last round they are lost. A burned card is out, whatever its total.
 pub fn settle(
     cards: &[i64],
     kick: &[i64],
@@ -215,8 +227,9 @@ pub fn settle(
     parts: &[i64],
     last: bool,
     floor: i64,
+    burned: &[bool],
 ) -> Outcome {
-    settle_as::<0>(cards, kick, pot, parts, last, floor)
+    settle_as::<0>(cards, kick, pot, parts, last, floor, burned)
 }
 
 fn settle_as<const M: u8>(
@@ -226,13 +239,18 @@ fn settle_as<const M: u8>(
     parts: &[i64],
     last: bool,
     floor: i64,
+    burned: &[bool],
 ) -> Outcome {
     let n = cards.len();
     let totals: Vec<i64> = (0..n)
         .map(|s| cards[s] + kick.get(s).copied().unwrap_or(0))
         .collect();
+    let burned: Vec<bool> = (0..n)
+        .map(|s| burned.get(s).copied().unwrap_or(false))
+        .collect();
     let out = |s: usize| {
-        floor > 0
+        (burned[s] && M != mutant::BURN_RANKED)
+            || floor > 0
             && if M == mutant::FLOOR_EDGE {
                 totals[s] >= floor
             } else {
@@ -274,6 +292,7 @@ fn settle_as<const M: u8>(
         cards: cards.to_vec(),
         kicks: kick.to_vec(),
         totals,
+        burned,
         place,
         parts: held,
         gains,
@@ -311,7 +330,7 @@ pub struct State {
     pub stage: Stage,
     /// The cards each seat has played, in round order.
     pub played: Vec<Vec<i64>>,
-    /// Each seat's sealed card this round, or 0.
+    /// Each seat's sealed card this round, 0 for none, or [`BURNED`] to burn its biggest.
     pub sealed: Vec<i64>,
     pub scores: Vec<i64>,
     pub pot: i64,
@@ -446,8 +465,18 @@ impl<const M: u8> GameModule for Rules<M> {
             return Vec::new();
         }
         const KEYS: &str = "asdfghjk";
-        hand_of(s, seat)
-            .into_iter()
+        let hand = hand_of(s, seat);
+        let burn = (!hand.is_empty()).then(|| ActionSpec {
+            kind: BURN.into(),
+            label: "Burn your biggest card".into(),
+            keys: "x".into(),
+            group: "Burn".into(),
+            params: Vec::new(),
+            targets: Some(vec!["burn".into()]),
+            target_labels: None,
+            blocked: None,
+        });
+        hand.into_iter()
             .map(|card| {
                 let at = card as usize - 1;
                 ActionSpec {
@@ -461,6 +490,7 @@ impl<const M: u8> GameModule for Rules<M> {
                     blocked: None,
                 }
             })
+            .chain(burn)
             .collect()
     }
 
@@ -471,6 +501,14 @@ impl<const M: u8> GameModule for Rules<M> {
         }
         if seat >= s.n {
             return Err(Refusal::new("no such seat"));
+        }
+        if action.kind == BURN {
+            if hand_of(s, seat).is_empty() {
+                return Err(Refusal::new("no card left"));
+            }
+            let mut next = s.clone();
+            next.sealed[seat] = BURNED;
+            return Ok(next);
         }
         let Some(card) = card_of(&action.kind) else {
             return Err(Refusal::new("no such card"));
@@ -509,15 +547,24 @@ impl<const M: u8> GameModule for Rules<M> {
                 Vec::new(),
             ),
             Stage::Open => {
-                // The slips are drawn now, after every seat has sealed.
+                // The slips are drawn now, after every seat has sealed. A burn spends the seat's
+                // biggest card, out of the round.
+                let burned: Vec<bool> = s.sealed.iter().map(|&c| c == BURNED).collect();
+                let cards: Vec<i64> = (0..s.n)
+                    .map(|seat| match s.sealed[seat] {
+                        BURNED => hand_of(s, seat).last().copied().unwrap_or(0),
+                        c => c,
+                    })
+                    .collect();
                 let k = kicks::<M>(rng, s.n, s.o.kick);
                 let out = settle_as::<M>(
-                    &s.sealed,
+                    &cards,
                     &k,
                     s.pot,
                     parts_for(s.o.places),
                     s.round + 1 == rounds(s),
                     s.floor,
+                    &burned,
                 );
                 let scores = s
                     .scores
@@ -607,7 +654,7 @@ impl<const M: u8> GameModule for Rules<M> {
         let own = seat.filter(|&x| x < s.n);
         let left: Vec<Vec<i64>> = (0..s.n).map(|k| hand_of(s, k)).collect();
         let mine = own
-            .filter(|&x| s.stage == Stage::Pick && s.sealed[x] > 0)
+            .filter(|&x| s.stage == Stage::Pick && s.sealed[x] != 0)
             .map(|x| s.sealed[x]);
         Json::obj([
             (
@@ -642,7 +689,7 @@ impl<const M: u8> GameModule for Rules<M> {
                 own.map_or_else(|| Json::Arr(Vec::new()), |x| read::ints_json(&left[x])),
             ),
             ("mine", mine.map_or(Json::Null, Json::Int)),
-            ("sealed", Json::arr(s.sealed.iter().map(|&c| c > 0))),
+            ("sealed", Json::arr(s.sealed.iter().map(|&c| c != 0))),
             (
                 "result",
                 match (&s.out, s.stage) {
@@ -666,7 +713,7 @@ impl<const M: u8> GameModule for Rules<M> {
     }
 
     fn ready(&self, s: &State, seat: Seat) -> Option<bool> {
-        Some(s.stage != Stage::Pick || s.sealed.get(seat).is_some_and(|&c| c > 0))
+        Some(s.stage != Stage::Pick || s.sealed.get(seat).is_some_and(|&c| c != 0))
     }
 
     fn tiebreak(&self, s: &State) -> Option<Vec<i64>> {
@@ -757,7 +804,7 @@ pub fn state_from_json(j: &Json) -> Option<State> {
                 && p.iter().all(card)
                 && (1..p.len()).all(|i| !p[..i].contains(&p[i]))
         })
-        && s.sealed.iter().all(|&c| c == 0 || card(&c))
+        && s.sealed.iter().all(|&c| c == 0 || c == BURNED || card(&c))
         && s.out.as_ref().is_none_or(|out| {
             [
                 &out.cards,
@@ -769,6 +816,7 @@ pub fn state_from_json(j: &Json) -> Option<State> {
             ]
             .iter()
             .all(|v| v.len() == n)
+                && out.burned.len() == n
         });
     let bounded = (0..=most).contains(&s.pot)
         && s.measure == 1
@@ -806,6 +854,7 @@ pub fn sealed_list(s: &State, seat: Seat, actions: &[Action]) -> Result<Vec<Acti
     }
     newest?;
     Ok(match state.sealed.get(seat) {
+        Some(&BURNED) => vec![Action::new(BURN)],
         Some(&c) if c > 0 => vec![Action::new(&card_key(c))],
         _ => Vec::new(),
     })
@@ -844,15 +893,13 @@ pub fn house(s: &State, seat: Seat, rng: &mut Rng) -> Vec<Action> {
     vec![Action::new(&card_key(card))]
 }
 
-/// What is played for a seat that sealed and never revealed: its biggest card left, spent for
-/// nothing (the table layer takes the round's score from it). Drawn from nothing: the card is the
-/// worst the round allows, whatever the seed.
+/// What is played for a seat that sealed and never revealed: it burns, so its biggest card left
+/// is spent and out of the round. It takes no place from any seat, so silence after reading the
+/// others' reveals cannot push a seat down or take a share of the pot out of the round; and it
+/// scores nothing (the table layer's missed-opening rule). Drawn from nothing.
 pub fn withheld(s: &State, seat: Seat) -> Vec<Action> {
-    if s.stage != Stage::Pick || seat >= s.n {
+    if s.stage != Stage::Pick || seat >= s.n || hand_of(s, seat).is_empty() {
         return Vec::new();
     }
-    hand_of(s, seat)
-        .last()
-        .map(|&c| vec![Action::new(&card_key(c))])
-        .unwrap_or_default()
+    vec![Action::new(BURN)]
 }

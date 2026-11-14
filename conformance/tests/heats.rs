@@ -387,6 +387,7 @@ fn the_sprint_vectors_catch_every_mutant() {
         (FLAT_FINISH, sprint_caught::<FLAT_FINISH>()),
         (IDLE_HIGH, sprint_caught::<IDLE_HIGH>()),
         (NO_TIE_DRAW, sprint_caught::<NO_TIE_DRAW>()),
+        (BURN_RANKED, sprint_caught::<BURN_RANKED>()),
     ];
     assert_eq!(caught.len(), ALL.len());
     println!("mutant, heats that differ: {caught:?}");

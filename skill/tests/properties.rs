@@ -770,8 +770,8 @@ proptest! {
         damaged::<Sprint>(seats, pick, seed)?;
     }
 
-    /// A round never pays more than its pot, never a total past the floor, and never a seat
-    /// below a deeper seat that is paid nothing.
+    /// A round never pays more than its pot, never a total past the floor or a burned card, and
+    /// never a seat below a deeper seat that is paid nothing.
     #[test]
     fn a_sprint_round_conserves_its_pot_and_pays_nothing_past_the_floor(
         cards in proptest::collection::vec(0i64..=8, 2..=6),
@@ -783,13 +783,14 @@ proptest! {
     ) {
         let mut rng = Rng::seeded(seed);
         let kicks: Vec<i64> = cards.iter().map(|_| rng.int(9) as i64).collect();
-        let out = sprint::settle(&cards, &kicks, pot, sprint::parts_for(places), last, floor);
+        let burned: Vec<bool> = cards.iter().map(|_| rng.int(4) == 0).collect();
+        let out = sprint::settle(&cards, &kicks, pot, sprint::parts_for(places), last, floor, &burned);
         prop_assert_eq!(out.gains.iter().sum::<i64>() + out.carried + out.lost, pot);
         let rolled = if last { out.carried } else { out.lost };
         prop_assert_eq!(rolled, 0);
         for s in 0..cards.len() {
             prop_assert!(out.gains[s] >= 0);
-            if floor > 0 && out.totals[s] > floor {
+            if (floor > 0 && out.totals[s] > floor) || burned[s] {
                 prop_assert_eq!((out.gains[s], out.place[s]), (0, 0));
             }
             for t in 0..cards.len() {
@@ -1073,4 +1074,59 @@ fn hold_the_line_takes_its_own_options_and_refuses_the_rest() {
     }
     let taken = take(Json::obj::<&str>([])).unwrap();
     assert_eq!(take(taken.clone()), Ok(taken));
+}
+
+/// A Sprint seat that seals and stays silent takes no place from any seat. It can wait for the
+/// others' reveals before choosing to stay silent, so what is played for it must not be aimed:
+/// before, its biggest card was ranked, and a silent 8 under a floor of 11 took first place in
+/// most rounds, pushed every revealed card down a place and took up to half the pot out of the
+/// round (the table layer scores the silent seat nothing). Now it burns: the 8 is spent, out.
+#[test]
+fn a_silent_sprint_seat_burns_its_biggest_card_and_takes_no_place() {
+    let game = Sprint::default();
+    let config = HeatConfig {
+        game: game.id().to_string(),
+        seats: 3,
+        buy_in: "0".into(),
+        payout_bps: mine_core::payout_for(&game, 3).unwrap(),
+        scheme: None,
+        heats: None,
+        tally: None,
+        room: None,
+        options: Json::obj([("floorLo", Json::Int(11)), ("floorHi", Json::Int(11))]),
+    };
+    let start = game.init(&config, &mut Rng::seeded(1)).unwrap();
+    let mut s = game.apply(&start, 0, &Action::new("c7"), 0).unwrap();
+    s = game.apply(&s, 2, &Action::new("c3"), 0).unwrap();
+    let silent = sprint::withheld(&s, 1);
+    assert_eq!(silent, [Action::new(sprint::BURN)]);
+    for a in &silent {
+        s = game.apply(&s, 1, a, 0).unwrap();
+    }
+    let (open, _) = game.advance(&s, &mut Rng::seeded(0));
+    for seed in 0..64 {
+        let (paid, _) = game.advance(&open, &mut Rng::seeded(seed));
+        let out = paid.out.expect("the round settled");
+        assert_eq!(out.cards[1], 8, "the silent seat's biggest card is spent");
+        assert!(out.burned[1]);
+        assert_eq!((out.place[1], out.gains[1]), (0, 0), "seed {seed}: {out:?}");
+        // The revealed cards keep the places they won among themselves.
+        let seven_in = out.totals[0] <= 11;
+        assert_eq!(out.place[0], i64::from(seven_in));
+        assert_eq!(
+            out.gains.iter().sum::<i64>() + out.carried + out.lost,
+            out.pot
+        );
+    }
+    // The device seals a burn as one action, and the seat sees it as its own.
+    assert_eq!(
+        sprint::sealed_list(&start, 1, &[Action::new("c2"), Action::new(sprint::BURN)]),
+        Ok(vec![Action::new(sprint::BURN)])
+    );
+    let mine = game.view(&s, Some(1));
+    assert_eq!(mine.get("mine"), Some(&Json::Int(sprint::BURNED)));
+    assert_eq!(
+        game.view(&s, Some(0)).get("sealed"),
+        Some(&Json::arr([true, true, true]))
+    );
 }

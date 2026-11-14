@@ -248,8 +248,10 @@ function injected(heat: Heat<any, any>, rng: Rng, seats: number): { seat: number
   }
   if (heat.game.id === 'skill-sprint') {
     const card = `c${1 + rng.int(8)}`;
-    switch (rng.int(10)) {
+    switch (rng.int(12)) {
       case 0: return { seat, action: { type: 'c9' } };
+      // A burn: what is played for a seat that seals and stays silent on the chain.
+      case 6: case 7: return { seat, action: { type: 'burn' } };
       case 1: return { seat, action: { type: 'c0' } };
       case 2: return { seat, action: { type: 'd3' } };
       case 3: return { seat, action: { type: card, extra: 1 } };
