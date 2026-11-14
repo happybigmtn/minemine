@@ -1341,3 +1341,105 @@ fn an_agent_reveals_only_on_a_proven_leaf_of_its_own_reveal_window() {
         "0xab"
     ));
 }
+
+/// The gateway's record of the forward's trades (`trades`): every trade with the pool, newest
+/// first, and an account's own book, which a page holds to what it proves. Driven through the
+/// real kernel: what the book says went in and came back is what the account's balance moved by,
+/// and the shares it says are held are the account's proven position.
+#[test]
+fn the_trades_read_counts_each_accounts_trades_as_its_balance_moved() {
+    let mut w = world();
+    let hub = Hub::new(w.sim.chain.clone());
+    let (a, b) = (w.sim.local.player_key(0), w.sim.local.player_key(1));
+    let id = |k: &ed25519::PrivateKey| mine_kernel::AccountId(key_of(&k.public_key()));
+    let (ida, idb) = (id(&a), id(&b));
+    let start = w.sim.chain.kernel.accounts[&ida].mine;
+    let publish = |w: &mut World, calls: Vec<(&ed25519::PrivateKey, Call)>| {
+        let txs = w.sim.sign(calls);
+        let outcome = w.sim.block(200, txs);
+        assert!(
+            outcome.receipts.iter().all(|r| r.ok),
+            "{:?}",
+            outcome.receipts
+        );
+        let block = w.sim.last.clone().unwrap();
+        hub.publish(Published {
+            digest: block.digest(),
+            certificate: Some(certify(&w.signers, 3, &block)),
+            block: Arc::new(block),
+            chain: Arc::new(w.sim.chain.clone()),
+            outcome: Arc::new(outcome),
+        });
+    };
+    let open = |side, mine| {
+        Call::Kernel(TxBody::FwdOpen {
+            side,
+            mine: mine * MINE,
+            least: 1,
+        })
+    };
+    publish(&mut w, vec![(&a, open(mine_kernel::Side::Buy, 50))]);
+    publish(&mut w, vec![(&b, open(mine_kernel::Side::Sell, 30))]);
+    let held = w.sim.chain.kernel.positions[&ida].buy;
+    publish(
+        &mut w,
+        vec![(
+            &a,
+            Call::Kernel(TxBody::FwdClose {
+                side: mine_kernel::Side::Buy,
+                shares: held / 2,
+                least: 1,
+            }),
+        )],
+    );
+    let k = &w.sim.chain.kernel;
+    let mut reads = Allowance::new(Instant::now());
+    let reply = hub
+        .answer(
+            &Json::obj([
+                ("t", Json::from("trades")),
+                ("address", Json::from(hex(&ida.0).as_str())),
+            ]),
+            &subscription(),
+            &mut reads,
+            Instant::now(),
+        )
+        .unwrap();
+    let int = |j: &Json, k: &str| -> u128 { j.get(k).unwrap().as_str().unwrap().parse().unwrap() };
+    let recent = reply.get("recent").unwrap().as_arr().unwrap();
+    let ours: Vec<_> = recent
+        .iter()
+        .filter(|t| !t.get("who").unwrap().is_null())
+        .collect();
+    assert_eq!(ours.len(), 3, "{reply:?}");
+    // Newest first: A's close, B's Sell, A's Buy; each with its own price.
+    assert_eq!(
+        ours[0].get("who").unwrap().as_str(),
+        Some(hex(&ida.0).as_str())
+    );
+    assert_eq!(ours[0].get("opened"), Some(&Json::Bool(false)));
+    assert_eq!(
+        ours[1].get("who").unwrap().as_str(),
+        Some(hex(&idb.0).as_str())
+    );
+    assert_eq!(ours[1].get("side").unwrap().as_str(), Some("sell"));
+    assert_eq!(ours[2].get("side").unwrap().as_str(), Some("buy"));
+    for t in &ours {
+        let price = int(t, "price");
+        // About the opening price, 0.001 USDC a MINE, in 10^-12 USDC.
+        assert!(price > 900_000_000 && price < 1_100_000_000, "{t:?}");
+    }
+    let you = reply.get("you").unwrap();
+    assert_eq!(you.get("trades").unwrap().as_int(), Some(2));
+    // What went in less what came back is what A's balance fell by.
+    let (posted, back, paid) = (int(you, "posted"), int(you, "back"), int(you, "paid"));
+    assert_eq!(start - k.accounts[&ida].mine, posted - back - paid);
+    // The shares it holds are the proven position's.
+    let pos = k.positions[&ida];
+    let h = you.get("held").unwrap();
+    assert_eq!((int(h, "buy"), int(h, "sell")), (pos.buy, pos.sell));
+    assert_eq!(
+        h.get("contract").unwrap().as_int(),
+        Some(i64::from(pos.contract))
+    );
+}

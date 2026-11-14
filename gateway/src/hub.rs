@@ -132,6 +132,8 @@ pub struct Hub {
     island: crate::island::Island,
     /// What each account won and lost at the tables, and the figures across accounts (`social`).
     social: crate::social::Social,
+    /// The forward's trades and each account's record of them (`trades`).
+    trades: crate::trades::Trades,
     /// Which accounts each owner is written down for (`OwnerIndex`).
     owners: Mutex<OwnerIndex>,
 }
@@ -235,6 +237,7 @@ impl Sink for Hub {
         let published = Arc::new(published);
         self.island.observe(&published);
         self.social.observe(&published);
+        self.trades.observe(&published);
         self.owners
             .lock()
             .unwrap()
@@ -352,6 +355,7 @@ impl Hub {
             counters: Counters::default(),
             island: crate::island::Island::default(),
             social: crate::social::Social::default(),
+            trades: crate::trades::Trades::default(),
         })
     }
 
@@ -671,6 +675,15 @@ impl Hub {
                     None => None,
                 };
                 Some(self.social.answer(&chain.kernel, who, now))
+            }
+            // The gateway's own record of the forward's trades (`trades`). An address, when
+            // named, adds that account's own record.
+            "trades" => {
+                let who = match request.get("address").and_then(Json::as_str) {
+                    Some(a) => Some(AccountId(parse_hex(a)?.try_into().ok()?)),
+                    None => None,
+                };
+                Some(self.trades.answer(&chain.kernel, who))
             }
             "handoffs" => {
                 let from = request.get("from").and_then(Json::as_int).unwrap_or(1) as u64;
