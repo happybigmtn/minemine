@@ -1,0 +1,15 @@
+[package]
+name = "mine-house"
+description = "House mode: every table alone against the house bank at exact true odds. Exact u128 fractions, the drawn last unit, the limit and the cover, saved, the fee, the house leaf, and the HouseBet and HouseAct calls."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+mine-core.workspace = true
+mine-kernel.workspace = true
+mine-table.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
