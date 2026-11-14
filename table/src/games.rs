@@ -420,6 +420,13 @@ impl Port for SkillWell {
         mine_skill::well::withheld(s, seat, rng)
     }
 
+    fn cues_hold(s: &Self::State, _: &str, cues: &[Json]) -> bool {
+        // The lamp rests at the water the state drew for this round's pour.
+        cues.iter()
+            .filter(|c| c.get("kind").and_then(Json::as_str) == Some("result"))
+            .all(|c| cue_amount(c).is_some() && cue_amount(c) == s.pour.as_ref().map(|p| p.water))
+    }
+
     fn sealed_list(s: &Self::State, seat: Seat, actions: &[Action]) -> Result<Vec<Action>, String> {
         mine_skill::sealed_list(
             &SkillWell::default(),
