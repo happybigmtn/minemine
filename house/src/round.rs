@@ -118,7 +118,7 @@ fn returns_of(
     bets.iter()
         .enumerate()
         .map(|(i, bet)| match games::decided(game, bet.kind, drawn) {
-            Decided::Win(p) => pay(bet.amount, p, seed, round, i as u32),
+            Decided::Pays(p) => pay(bet.amount, p, seed, round, i as u32),
             Decided::Push => bet.amount,
             Decided::Lose => 0,
         })
@@ -191,7 +191,7 @@ pub fn step(
             })
         }
         (_, Play::Fresh, Move::Open) => {
-            let drawn = games::draw(game, seed, round)?;
+            let drawn = games::draw(game, seed, round, bets)?;
             let (_, least) = games::extremes(game, bets);
             Stepped::Done(Settled {
                 outcome: outcome_bytes(&drawn),
@@ -228,8 +228,9 @@ fn bj_outcome(hand: &Hand, dealer: &[u8]) -> Vec<u8> {
 pub fn outcome_bytes(drawn: &games::Drawn) -> Vec<u8> {
     match drawn {
         games::Drawn::Pocket(p) => vec![*p],
-        games::Drawn::Cards { dragon, tiger } => vec![*dragon, *tiger],
-        games::Drawn::Rolls(r) => r.clone(),
+        games::Drawn::Cards { dragon, tiger } => vec![dragon.rank, dragon.suit, tiger.rank, tiger.suit],
+        games::Drawn::Rolls(r) => r.iter().flat_map(|(a, b)| [*a, *b]).collect(),
+        games::Drawn::Baccarat(c) => c.player.iter().chain(&c.banker).flat_map(|x| [x.rank, x.suit]).collect(),
         games::Drawn::Water(w) => vec![*w],
         games::Drawn::Out(l) => vec![*l],
     }

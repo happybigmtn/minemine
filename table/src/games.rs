@@ -1973,10 +1973,17 @@ mod well_and_sprint_cues {
                         _ => continue,
                     }
                     checked += 1;
-                    assert!(!well_cues_hold(s, phase, &bad), "{phase}: {kind} changed and still held");
+                    assert!(
+                        !well_cues_hold(s, phase, &bad),
+                        "{phase}: {kind} changed and still held"
+                    );
                 }
                 let odd = Cue::new("spin", 0, 100).amount(3).to_json();
-                assert!(!well_cues_hold(s, phase, &[cues.clone(), vec![odd]].concat()));
+                assert!(!well_cues_hold(
+                    s,
+                    phase,
+                    &[cues.clone(), vec![odd]].concat()
+                ));
                 if phase == "pour" {
                     // A pour with no result, or with two.
                     let none: Vec<Json> = cues
@@ -1989,7 +1996,11 @@ mod well_and_sprint_cues {
                         .iter()
                         .find(|c| c.get("kind").and_then(Json::as_str) == Some("result"))
                         .unwrap();
-                    assert!(!well_cues_hold(s, phase, &[cues.clone(), vec![res.clone()]].concat()));
+                    assert!(!well_cues_hold(
+                        s,
+                        phase,
+                        &[cues.clone(), vec![res.clone()]].concat()
+                    ));
                 }
             }
         }

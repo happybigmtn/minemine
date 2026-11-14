@@ -11,7 +11,9 @@
 #![deny(missing_docs)]
 #![deny(clippy::float_arithmetic)]
 
+pub mod baccarat;
 pub mod blackjack;
+pub mod schedule;
 pub mod codec;
 pub mod draw;
 pub mod frac;

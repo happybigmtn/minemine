@@ -1618,7 +1618,9 @@ pub fn read_globals(s: &mut State, leaf: &[u8]) -> bool {
 /// credited, won, lost and fees as 16 bytes each, then the next round's number as 8.
 pub fn house_bank(b: &mine_kernel::HouseBank) -> Vec<u8> {
     let mut w = Writer::default();
-    for v in [b.free, b.covers, b.loaned, b.repaid, b.credited, b.won, b.lost, b.fees] {
+    for v in [
+        b.free, b.covers, b.loaned, b.repaid, b.credited, b.won, b.lost, b.fees,
+    ] {
         w.u128(v);
     }
     w.u64(b.next_round);

@@ -1339,7 +1339,8 @@ impl Session {
                     let (nonce, mine, bound, embers, credits) = kcodec::read_account_head(leaf)?;
                     let (mined, fresh) = kcodec::read_account_mined(leaf)?;
                     let checked = kcodec::read_account_checked(leaf)?;
-                    let pool = kcodec::read_account(leaf).map(|a| (a.lost_to_pool, a.won_from_pool));
+                    let pool =
+                        kcodec::read_account(leaf).map(|a| (a.lost_to_pool, a.won_from_pool));
                     Some(AccountHead {
                         exists: true,
                         nonce,

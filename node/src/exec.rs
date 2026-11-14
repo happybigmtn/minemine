@@ -32,6 +32,7 @@ use crate::{
 use commonware_codec::Encode;
 use commonware_cryptography::bls12381::primitives::{sharing::Sharing, variant::MinSig};
 use mine_core::{keccak256, Hash};
+use mine_house::Houses;
 use mine_kernel::{
     apply_tracked, AccountId, Beacon, BlockInputs, ChainInput, Effect, FirstCheck, GameId, Item,
     Key as KernelKey, Lobby, Params, PlaceHolder, State as Kernel, TableId, TxBody,
@@ -40,7 +41,6 @@ use mine_registry::{
     registry::{Ctx as RegCtx, Event as RegEvent, Input, Kind, Outcome as CeremonyOutcome, Stage},
     Handoff, Holder, OperatorInfo, Registry,
 };
-use mine_house::Houses;
 use mine_table::{
     entropy::DelayOutput, Commit, Ctx, Event as TableEvent, HashDelay, Refusal as TableRefusal,
     Rules, SeedId, Tables,

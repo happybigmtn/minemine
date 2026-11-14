@@ -53,7 +53,10 @@ fn a_house_bet_settles_from_the_next_views_seed_and_writes_the_leaf() {
     let mut sim = sim();
     let player = sim.local.player_key(0);
     let who = account(&player);
-    assert!(sim.chain.kernel.house.free >= 1_000_000 * MINE, "the bank took its loan");
+    assert!(
+        sim.chain.kernel.house.free >= 1_000_000 * MINE,
+        "the bank took its loan"
+    );
     let before = sim.chain.kernel.accounts[&who].mine;
     let txs = sim.sign(vec![(&player, bet(ROULETTE, (1 << 18) - 1, MINE))]);
     let first = sim.block(200, txs);
@@ -79,7 +82,10 @@ fn a_house_bet_settles_from_the_next_views_seed_and_writes_the_leaf() {
         before - MINE + returned - record.fee
     );
     let totals = sim.chain.houses.totals(&who, ROULETTE);
-    assert_eq!((totals.rounds, totals.staked, totals.fees), (1, MINE, record.fee));
+    assert_eq!(
+        (totals.rounds, totals.staked, totals.fees),
+        (1, MINE, record.fee)
+    );
     // The leaves are under the root and read back.
     for key in [
         mine_house::state::totals_key(&who, ROULETTE),
@@ -88,7 +94,11 @@ fn a_house_bet_settles_from_the_next_views_seed_and_writes_the_leaf() {
         let (leaf, _) = sim.chain.prove(&mine_node::exec::house_key(&key));
         assert!(leaf.is_some());
     }
-    assert!(sim.chain.prove(&mine_node::exec::house_bank_key()).0.is_some());
+    assert!(sim
+        .chain
+        .prove(&mine_node::exec::house_bank_key())
+        .0
+        .is_some());
 }
 
 #[test]
@@ -134,12 +144,21 @@ fn blackjack_waits_for_a_choice_and_a_snapshot_keeps_the_round() {
     }
     let (round, step) = waiting.expect("a hand that may hit");
     // The snapshot holds the open round, and its root is the chain's.
-    let back = sim.chain.restore(&sim.chain.state_bytes()).expect("restores");
+    let back = sim
+        .chain
+        .restore(&sim.chain.state_bytes())
+        .expect("restores");
     assert_eq!(back.root(), sim.chain.root());
     assert!(back.houses.round(round).is_some());
     // Someone else's choice, and a choice for another step, are refused.
     let other = sim.local.player_key(3);
-    let act = |step| Call::HouseAct(HouseAct { round, step, action: 0 });
+    let act = |step| {
+        Call::HouseAct(HouseAct {
+            round,
+            step,
+            action: 0,
+        })
+    };
     let txs = sim.sign(vec![(&other, act(step)), (&player, act(step + 1))]);
     let out = sim.block(200, txs);
     assert_eq!(out.receipts[0].why, "house/not-your-round");
@@ -149,7 +168,10 @@ fn blackjack_waits_for_a_choice_and_a_snapshot_keeps_the_round() {
     for _ in 0..3 {
         sim.block(200, vec![]);
     }
-    assert!(sim.chain.houses.round(round).is_none(), "the stand settled the hand");
+    assert!(
+        sim.chain.houses.round(round).is_none(),
+        "the stand settled the hand"
+    );
     assert!(sim.chain.houses.recent(&who).iter().any(|r| r.id == round));
 }
 
@@ -163,11 +185,20 @@ fn a_choice_not_made_in_time_stands() {
         for _ in 0..4 {
             sim.block(200, vec![]);
         }
-        if sim.chain.houses.rounds().any(|r| matches!(r.stage, Stage::Choose { .. })) {
+        if sim
+            .chain
+            .houses
+            .rounds()
+            .any(|r| matches!(r.stage, Stage::Choose { .. }))
+        {
             break;
         }
     }
-    assert!(sim.chain.houses.rounds().any(|r| matches!(r.stage, Stage::Choose { .. })));
+    assert!(sim
+        .chain
+        .houses
+        .rounds()
+        .any(|r| matches!(r.stage, Stage::Choose { .. })));
     // Eleven seconds of blocks with no choice.
     for _ in 0..60 {
         sim.block(200, vec![]);
