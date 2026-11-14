@@ -2,6 +2,7 @@
 use crate::page::{owner, Page};
 use wasm_bindgen::prelude::*;
 
+mod casino;
 mod island;
 mod mining;
 

@@ -1088,6 +1088,23 @@ impl Session {
         self.sign(nonce, Call::Kernel(TxBody::Leave { lobby }), "leave", nonce)
     }
 
+    /// A casino book (`docs/build/HOUSE-API.md`, "Calls"): signed by what signs play, a session
+    /// key with the play scope included.
+    pub fn house_bet(
+        &mut self,
+        game: mine_kernel::GameId,
+        bets: Vec<mine_house::Bet>,
+        nonce: u64,
+    ) -> Signed {
+        let call = Call::HouseBet(mine_house::HouseBet { game, bets });
+        self.sign(nonce, call, "houseBet", nonce)
+    }
+
+    /// Take the MINE the house's reward index has accrued to this account's EDGE.
+    pub fn house_claim(&mut self, nonce: u64) -> Signed {
+        self.sign(nonce, Call::Kernel(TxBody::HouseClaim), "houseClaim", nonce)
+    }
+
     /// Move MINE to another account. The account's own key signs: a session key sends only
     /// tips ([`Session::tip`]).
     pub fn transfer(&mut self, to: Key, amount: u128, nonce: u64) -> Signed {

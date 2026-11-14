@@ -13,6 +13,7 @@ mine-table.workspace = true
 mine-registry.workspace = true
 mine-node.workspace = true
 mine-light.workspace = true
+mine-house.workspace = true
 mine-bots.workspace = true
 mine-roulette.workspace = true
 commonware-codec.workspace = true

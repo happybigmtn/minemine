@@ -29,7 +29,8 @@
 
 use crate::effect::{Effect, Refusal, Returned};
 use crate::num::{add, div_rem_wide, mul_div, mul_wide, part, sub, Amount};
-use crate::state::{EdgeAccount, Exposure, HouseRound, Queued, State};
+use crate::params::HouseParams;
+use crate::state::{EdgeAccount, Exposure, HouseBank, HouseRound, Queued, State};
 use crate::types::{AccountId, GameId};
 
 /// 10^18: the scale of the reward index and of every sub-unit remainder.
@@ -95,7 +96,12 @@ pub fn tier(s: &State, equity: Amount) -> u8 {
 }
 
 fn hour_of(s: &State) -> u64 {
-    (s.time_ms - s.params.genesis_ms.min(s.time_ms)) / 3_600_000
+    hour_at(s.params.genesis_ms, s.time_ms)
+}
+
+/// The hour A2 counts in at block time `time_ms`: whole hours of the clock since genesis.
+pub fn hour_at(genesis_ms: u64, time_ms: u64) -> u64 {
+    (time_ms - genesis_ms.min(time_ms)) / 3_600_000
 }
 
 /// Which admission rule a book of `max_profit` at `game` would break now, if any: 1 to 4.
@@ -124,18 +130,26 @@ pub fn admission(s: &State, game: GameId, max_profit: Amount) -> Option<u8> {
 /// The most profit one more book at `game` could have and be admitted now: the least room under
 /// A1 to A4. A read shows it, divided by a bet's profit per unit, as the largest stake.
 pub fn headroom(s: &State, game: GameId) -> Amount {
-    let p = s.params.house;
-    let k = capacity(s);
     let table = s.house_tables.get(&game).copied().unwrap_or_default();
-    let hour = if table.hour == hour_of(s) {
+    headroom_of(&s.params.house, &s.house, table, hour_of(s))
+}
+
+/// [`headroom`] from the house's leaf, a game's exposure leaf and the hour since genesis: what a
+/// light client works out from proven leaves.
+pub fn headroom_of(p: &HouseParams, house: &HouseBank, table: Exposure, hour: u64) -> Amount {
+    let k = house
+        .cash
+        .saturating_sub(house.queue_debt)
+        .max(p.k_min);
+    let used = if table.hour == hour {
         table.hour_profit
     } else {
         0
     };
     part(k, p.book_bps)
-        .min(part(k, p.table_hour_bps).saturating_sub(hour))
+        .min(part(k, p.table_hour_bps).saturating_sub(used))
         .min(part(k, p.table_open_bps).saturating_sub(table.open))
-        .min(part(k, p.open_bps).saturating_sub(s.house.open_profit))
+        .min(part(k, p.open_bps).saturating_sub(house.open_profit))
 }
 
 /// A book lands: admitted whole or refused whole, its stake locked and its quote frozen.

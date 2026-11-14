@@ -1,0 +1,158 @@
+//! The casino from a page (`page::casino`; `docs/build/HOUSE-API.md`, "The page"): a book and a
+//! claim signed in the chain's own bytes and landed, the house and an account's EDGE read and
+//! believed only under a verified root, EDGE settled to the last close from proven leaves by the
+//! chain's own rule, and the catalogue, quote and settlement the chain runs.
+use commonware_cryptography::Signer as _;
+use mine_core::{hex, parse_hex, Json};
+use mine_gateway::hub::{block_message, Subscription};
+use mine_node::types::{key_of, Call, Tx};
+use mine_web::{
+    harness::{key_hex, local, World},
+    page::Page,
+};
+
+fn tx_of(signed: &str) -> Tx {
+    let json = Json::parse(signed).unwrap();
+    Tx::decode(&parse_hex(json.get("tx").unwrap().as_str().unwrap()).unwrap()).unwrap()
+}
+
+fn field(answer: &str, path: &[&str]) -> Json {
+    let mut j = Json::parse(answer).unwrap();
+    for p in path {
+        j = j.get(p).cloned().unwrap_or(Json::Null);
+    }
+    j
+}
+
+fn reply(world: &World, key: &str) -> String {
+    let (leaf, proof) = world.sim.chain.prove(&parse_hex(key).unwrap());
+    Json::obj([
+        ("t", Json::from("read")),
+        ("key", Json::from(key)),
+        ("height", Json::Int(world.sim.chain.head.height as i64)),
+        ("leaf", leaf.map(|l| Json::from(hex(&l))).unwrap_or(Json::Null)),
+        ("proof", Json::from(hex(&proof.encode()))),
+    ])
+    .canonical()
+}
+
+#[test]
+fn a_page_bets_reads_the_house_and_settles_its_edge_from_proven_leaves() {
+    let mut world = World::new(local());
+    let key = world.sim.local.player_key(3);
+    let address = key_of(&key.public_key());
+    let mut page = Page::new(&world.anchor(), &key_hex(&key)).unwrap();
+    page.describe(&world.description().canonical()).unwrap();
+    let sub = Subscription {
+        on: true,
+        full: true,
+        watch: page.0.watch(),
+        ..Subscription::default()
+    };
+    let mut step = |world: &mut World, page: &mut Page, txs: Vec<Tx>| {
+        let message = block_message(&world.step(txs, true), &sub);
+        page.block(&message.canonical());
+    };
+    step(&mut world, &mut page, Vec::new());
+
+    // The catalogue and a quote are the chain's own: Red at 10 MINE earns 10/19 EDGE.
+    let games = Json::parse(&Page::casino_games()).unwrap();
+    assert_eq!(games.as_arr().unwrap().len(), 2);
+    let red = Json::parse(&Page::casino_catalogue(100)).unwrap();
+    let row = &red.get("bets").unwrap().as_arr().unwrap()[153];
+    assert_eq!(row.get("label").and_then(Json::as_str), Some("Red"));
+    assert_eq!(row.get("edge").and_then(Json::as_str), Some("1/19"));
+    let bets = r#"[{"kind":153,"amount":"10000000000000000000"}]"#;
+    let quote = Page::casino_quote(100, bets);
+    assert_eq!(
+        field(&quote, &["cost"]).as_str(),
+        Some((10 * mine_kernel::MINE / 19).to_string().as_str())
+    );
+    assert!(field(&Page::casino_quote(100, r#"[{"kind":999,"amount":"1"}]"#), &["error"]).as_str().is_some());
+
+    // The book, signed by the page and landed.
+    let nonce = world.sim.chain.kernel.accounts[&mine_kernel::AccountId(address)].nonce;
+    let tx = tx_of(&page.house_bet(100, bets, nonce).unwrap());
+    assert!(matches!(tx.call, Call::HouseBet(_)));
+    step(&mut world, &mut page, vec![tx]);
+    for _ in 0..3 {
+        step(&mut world, &mut page, Vec::new());
+    }
+    assert_eq!(world.sim.chain.houses.rounds().count(), 0, "settled");
+
+    // The house, proven: its cash moved by the book, its EDGE issued.
+    let bank_key = page.casino_key("bank", 0, "").unwrap();
+    let bank = page.read_casino("bank", 0, "", &reply(&world, &bank_key));
+    assert_eq!(field(&bank, &["status"]).as_str(), Some("proven"), "{bank}");
+    assert_eq!(
+        field(&bank, &["leaf", "issuedEdge"]).as_str(),
+        Some((10 * mine_kernel::MINE / 19).to_string().as_str())
+    );
+    // The account's last round, proven, and its settlement is the engine's on its outcome.
+    let recent_key = page.casino_key("recent", 0, "").unwrap();
+    let recent = page.read_casino("recent", 0, "", &reply(&world, &recent_key));
+    let record = field(&recent, &["leaf"]).as_arr().unwrap()[0].clone();
+    let outcome = record.get("outcome").and_then(Json::as_str).unwrap();
+    let settled = Page::casino_settle(100, bets, outcome);
+    assert_eq!(
+        field(&settled, &["returns"]),
+        record.get("returns").cloned().unwrap()
+    );
+
+    // A made-up house leaf is refused.
+    let lie = {
+        let mut j = Json::parse(&reply(&world, &bank_key)).unwrap();
+        if let Json::Obj(m) = &mut j {
+            m.insert("leaf".into(), Json::from("0x00"));
+        }
+        j.canonical()
+    };
+    assert_eq!(field(&page.read_casino("bank", 0, "", &lie), &["status"]).as_str(), Some("bad"));
+
+    // EDGE, settled from proven leaves: pending today; the closes it needs are named.
+    let edge_key = page.casino_key("edge", 0, "").unwrap();
+    let edge_reply = reply(&world, &edge_key);
+    let leaf = field(&edge_reply, &["leaf"]).as_str().unwrap().to_string();
+    let days = Json::parse(&Page::edge_close_days(&leaf).unwrap()).unwrap();
+    let closes = Json::Arr(
+        days.as_arr()
+            .unwrap()
+            .iter()
+            .map(|d| {
+                let day = d.as_int().unwrap() as u64;
+                let k = page.casino_key("close", day, "").unwrap();
+                Json::obj([
+                    ("day", Json::Int(day as i64)),
+                    ("reply", Json::parse(&reply(&world, &k)).unwrap()),
+                ])
+            })
+            .collect(),
+    )
+    .canonical();
+    let now = page.edge_now("", &reply(&world, &bank_key), &edge_reply, &closes);
+    assert_eq!(field(&now, &["status"]).as_str(), Some("proven"), "{now}");
+    assert_eq!(
+        field(&now, &["edge", "pendingTotal"]).as_str(),
+        Some((10 * mine_kernel::MINE / 19).to_string().as_str())
+    );
+    let chain_view = mine_kernel::house::edge_of(&world.sim.chain.kernel, &mine_kernel::AccountId(address));
+    assert_eq!(
+        field(&now, &["edge"]).canonical(),
+        mine_house::view::edge(&chain_view).canonical()
+    );
+
+    // The largest stake from the proven house leaf is the chain's own figure.
+    let bank_leaf = field(&reply(&world, &bank_key), &["leaf"]).as_str().unwrap().to_string();
+    let k = &world.sim.chain.kernel;
+    let largest = Page::casino_largest(100, &bank_leaf, "", k.params.genesis_ms, k.time_ms);
+    assert_eq!(
+        field(&largest, &["largest"]).as_arr().unwrap()[153],
+        Json::from(mine_house::view::largest_stake(k, mine_house::games::ROULETTE, 153).unwrap().to_string())
+    );
+
+    // A claim with nothing accrued is signed and refused by the kernel, in the general lane.
+    let nonce = world.sim.chain.kernel.accounts[&mine_kernel::AccountId(address)].nonce;
+    let claim = tx_of(&page.house_claim(nonce));
+    assert_eq!(claim.call, Call::Kernel(mine_kernel::TxBody::HouseClaim));
+    assert_eq!(claim.call.lane(), mine_node::types::Lane::General);
+}
