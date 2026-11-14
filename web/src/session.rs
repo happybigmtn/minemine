@@ -305,6 +305,11 @@ pub struct AccountHead {
     /// The mined MINE its checks have passed. Zero: it has never passed one, and its first
     /// minute may be proven at once (decision 138).
     pub checked: u128,
+    /// All the house seats have won from it, and all it has won from them, at public tables:
+    /// its line against the house (`docs/build/SOCIAL.md`, 2.1).
+    pub lost_to_pool: u128,
+    /// See `lost_to_pool`.
+    pub won_from_pool: u128,
 }
 
 impl AccountHead {
@@ -320,6 +325,8 @@ impl AccountHead {
             ("embers", Json::from(self.embers.to_string())),
             ("credits", Json::from(self.credits.to_string())),
             ("checked", Json::from(self.checked.to_string())),
+            ("lostToPool", Json::from(self.lost_to_pool.to_string())),
+            ("wonFromPool", Json::from(self.won_from_pool.to_string())),
         ])
     }
 }
@@ -1330,6 +1337,8 @@ impl Session {
                     let (nonce, mine, bound, embers, credits) = kcodec::read_account_head(leaf)?;
                     let (mined, fresh) = kcodec::read_account_mined(leaf)?;
                     let checked = kcodec::read_account_checked(leaf)?;
+                    let pool = kcodec::read_account(leaf)
+                        .map_or((0, 0), |a| (a.lost_to_pool, a.won_from_pool));
                     Some(AccountHead {
                         exists: true,
                         nonce,
@@ -1340,6 +1349,8 @@ impl Session {
                         embers,
                         credits,
                         checked,
+                        lost_to_pool: pool.0,
+                        won_from_pool: pool.1,
                     })
                 };
                 let head = match leaf.as_deref().map(read) {

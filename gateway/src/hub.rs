@@ -130,6 +130,8 @@ pub struct Hub {
     pub counters: Counters,
     /// The standing and the pool's path (`island`).
     island: crate::island::Island,
+    /// What each account won and lost at the tables, and the figures across accounts (`social`).
+    social: crate::social::Social,
     /// Which accounts each owner is written down for (`OwnerIndex`).
     owners: Mutex<OwnerIndex>,
 }
@@ -232,6 +234,7 @@ impl Sink for Hub {
     fn publish(&self, published: Published) {
         let published = Arc::new(published);
         self.island.observe(&published);
+        self.social.observe(&published);
         self.owners
             .lock()
             .unwrap()
@@ -348,6 +351,7 @@ impl Hub {
             submits: Mutex::new(BTreeMap::new()),
             counters: Counters::default(),
             island: crate::island::Island::default(),
+            social: crate::social::Social::default(),
         })
     }
 
@@ -659,6 +663,15 @@ impl Hub {
             // The gateway's own figures: no proof covers them (`island`).
             "standing" => Some(self.island.standing(&chain.kernel, now)),
             "market" => Some(self.island.market(&chain.kernel)),
+            // The gateway's own count of the tables it saw settle (`social`). An address, when
+            // named, adds that account's own rows.
+            "social" => {
+                let who = match request.get("address").and_then(Json::as_str) {
+                    Some(a) => Some(AccountId(parse_hex(a)?.try_into().ok()?)),
+                    None => None,
+                };
+                Some(self.social.answer(&chain.kernel, who, now))
+            }
             "handoffs" => {
                 let from = request.get("from").and_then(Json::as_int).unwrap_or(1) as u64;
                 let list = chain
