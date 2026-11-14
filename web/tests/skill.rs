@@ -10,6 +10,7 @@ use mine_gateway::hub::{block_message, Subscription};
 use mine_kernel::GameId;
 use mine_node::sim::secret_of;
 use mine_node::types::{key_of, Call, Tx};
+use mine_table::games::SKILL_HOLD_THE_LINE;
 use mine_table::games::{game, SKILL_BLACKJACK, SKILL_CRAPS, SKILL_DRAGON_TIGER, SKILL_ROULETTE};
 use mine_table::{link_at, seal_and_reveal, PlayCall, Stage};
 use mine_web::{
@@ -50,6 +51,9 @@ fn scripted(play: GameId, state: &Json, seat: usize, round: usize) -> Option<Act
         let soft = hand.iter().any(|c| pips(c) == 1) && hard + 10 <= 21;
         let total = if soft { hard + 10 } else { hard };
         return Some(Action::new(if total < 17 { "hit" } else { "stand" }));
+    }
+    if play == SKILL_HOLD_THE_LINE {
+        return Some(Action::new(&format!("d{}", (seat + round) % 6 + 1)));
     }
     Some(if play == SKILL_ROULETTE {
         let left = ints(&field(state, &["left"]).as_arr().unwrap()[seat]);
@@ -169,6 +173,16 @@ fn taps(play: GameId, view: &Json, me: usize, variant: usize) -> Taps {
             sealed: vec![choice],
         };
     }
+    if play == SKILL_HOLD_THE_LINE {
+        // No sparks: the page thinks of the bottom, settles on 3, taps 3 again (which backs
+        // nothing), and a depth past the shaft is refused on the page.
+        let choice = Action::new("d3");
+        return Taps {
+            taps: vec![Action::new("d6"), choice.clone(), choice.clone()],
+            refused: Some((Action::new("d7"), "not allowed now")),
+            sealed: vec![choice],
+        };
+    }
     let held = ints(field(table, &["kit", "held"]))[me] as usize;
     let tie = !field(table, &["kit", "tie"]).is_null();
     let (first, choice, refused) = if play == SKILL_ROULETTE {
@@ -232,7 +246,11 @@ fn a_page_plays(play: GameId, variant: usize) -> u128 {
     let key = world.sim.local.player_key(0);
     let mut page = Page::new(&world.anchor(), &key_hex(&key)).unwrap();
     page.describe(&world.description().canonical()).unwrap();
-    let seats = if play == SKILL_BLACKJACK { 6 } else { 8 };
+    let seats = if play == SKILL_BLACKJACK || play == SKILL_HOLD_THE_LINE {
+        6
+    } else {
+        8
+    };
     let other_keys: Vec<ed25519::PrivateKey> =
         (1..seats).map(|i| world.sim.local.player_key(i)).collect();
     let nonce =
@@ -451,6 +469,14 @@ fn a_page_plays(play: GameId, variant: usize) -> u128 {
             reveals_in >= rounds,
             "{reveals_in} reveals for {rounds} rounds"
         );
+    } else if play == SKILL_HOLD_THE_LINE {
+        assert!(rounds >= 6, "{rounds} rides");
+        assert!(
+            refusals >= 5,
+            "a depth past the shaft was refused on the page"
+        );
+        assert_eq!(backed_rounds, 0, "no sparks at Hold the Line");
+        assert!(reveals_in >= 6, "{reveals_in} reveals were proven in");
     } else {
         assert!(rounds >= 8, "{rounds} rounds");
         assert!(refusals >= 7, "a refused tap was tried in most rounds");
@@ -505,6 +531,11 @@ fn dragon_tiger_is_played_from_a_page() {
 #[test]
 fn craps_is_played_from_a_page() {
     a_page_plays_and_is_paid(SKILL_CRAPS);
+}
+
+#[test]
+fn hold_the_line_is_played_from_a_page() {
+    a_page_plays(SKILL_HOLD_THE_LINE);
 }
 
 #[test]

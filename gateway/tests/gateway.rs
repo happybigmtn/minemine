@@ -845,21 +845,28 @@ fn agents_play_a_heat_of_dream_catcher_through_the_gateway() {
     assert!(reports.iter().all(|r| r.txs == 1 + 8 + 16), "{reports:?}");
 }
 
-/// The four skill tables (docs/build/CHAIN-TABLES.md): every choice is sealed, so an agent plays
+/// The skill tables (docs/build/CHAIN-TABLES.md): every choice is sealed, so an agent plays
 /// them only by sealing a move and revealing it. A whole heat of each through the gateway, paid,
 /// with no refusal and no missed opening.
 #[test]
 fn agents_seal_and_play_a_heat_of_each_skill_table_through_the_gateway() {
-    use mine_table::games::{SKILL_BLACKJACK, SKILL_CRAPS, SKILL_DRAGON_TIGER, SKILL_ROULETTE};
+    use mine_table::games::{
+        SKILL_BLACKJACK, SKILL_CRAPS, SKILL_DRAGON_TIGER, SKILL_ROULETTE, SKILL_THE_WELL,
+    };
     for game in [
         SKILL_ROULETTE,
         SKILL_DRAGON_TIGER,
         SKILL_CRAPS,
         SKILL_BLACKJACK,
+        SKILL_THE_WELL,
     ] {
         let reports = a_heat_of(game);
         // A buy-in, the openings, and a seal and its reveal in most rounds a seat chose in.
-        let rounds = if game == SKILL_BLACKJACK { 6 } else { 8 };
+        let rounds = if game == SKILL_BLACKJACK || game == SKILL_THE_WELL {
+            6
+        } else {
+            8
+        };
         assert!(
             reports
                 .iter()
@@ -869,6 +876,18 @@ fn agents_seal_and_play_a_heat_of_each_skill_table_through_the_gateway() {
             reports.iter().map(|r| r.txs).collect::<Vec<_>>()
         );
     }
+}
+
+/// Hold the Line (catalogue id 10) the same way: six agents, six rides, each a sealed depth.
+#[test]
+fn agents_seal_and_play_a_heat_of_hold_the_line_through_the_gateway() {
+    let reports = a_heat_of(mine_table::games::SKILL_HOLD_THE_LINE);
+    let rides = 6;
+    assert!(
+        reports.iter().all(|r| r.txs >= 1 + rides + 2 * (rides - 2)),
+        "{:?}",
+        reports.iter().map(|r| r.txs).collect::<Vec<_>>()
+    );
 }
 
 #[test]

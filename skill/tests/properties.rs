@@ -8,8 +8,10 @@ use mine_core::{
 };
 use mine_skill::kit::{part_of, pot_weight, shape_of, Part};
 use mine_skill::{
-    blackjack, craps, dragon_tiger, house, roulette, Blackjack, Craps, DragonTiger, Roulette,
+    blackjack, craps, dragon_tiger, house, roulette, sprint, well, Blackjack, Craps, DragonTiger,
+    Roulette, Sprint, Well,
 };
+use mine_skill::{hold_the_line, HoldTheLine};
 use proptest::prelude::*;
 use std::collections::BTreeMap;
 
@@ -250,11 +252,153 @@ impl Table for Blackjack {
     }
 }
 
+impl Table for Sprint {
+    fn from_json(j: &Json) -> Option<sprint::State> {
+        sprint::state_from_json(j)
+    }
+    fn house(s: &sprint::State, seat: Seat, rng: &mut Rng) -> Vec<Action> {
+        sprint::house(s, seat, rng)
+    }
+    fn withheld(s: &sprint::State, seat: Seat, _: &mut Rng) -> Vec<Action> {
+        sprint::withheld(s, seat)
+    }
+    fn ledger(s: &sprint::State) -> (i64, i64, bool) {
+        let paid_in: i64 = (0..=s.round.min(s.o.rounds as u32 - 1))
+            .map(|r| s.o.ante * sprint::weight(&s.o, r) * s.n as i64)
+            .sum();
+        let out = match (s.stage, &s.out) {
+            (sprint::Stage::Pay | sprint::Stage::Done, Some(out)) => out.carried + out.lost,
+            _ => s.pot,
+        };
+        // Sprint has no tie round: a level paid place is ordered by a draw that moves no score.
+        (paid_in, out, false)
+    }
+    fn antes(s: &sprint::State) -> i64 {
+        sprint::antes(&s.o, s.n)
+    }
+    fn options(pick: u8) -> Json {
+        let quick = [("pickMs", 1000), ("openMs", 10), ("payMs", 10)];
+        let more: &[(&str, i64)] = match pick % 7 {
+            0 => &[],
+            1 => &[("ante", 2)],
+            2 => &[
+                ("ante", 100_000),
+                ("kick", 8),
+                ("floorLo", 9),
+                ("floorHi", 16),
+            ],
+            3 => &[("floorLo", 0), ("floorHi", 0)],
+            4 => &[("rounds", 4), ("places", 1), ("finish", 6), ("early", 3)],
+            5 => &[("places", 2), ("kick", 0), ("ante", 33)],
+            _ => &[
+                ("rounds", 5),
+                ("floorLo", 1),
+                ("floorHi", 1),
+                ("ante", 99_991),
+            ],
+        };
+        obj(&[&quick[..], more].concat())
+    }
+}
+
+impl Table for Well {
+    fn from_json(j: &Json) -> Option<well::State> {
+        well::state_from_json(j)
+    }
+    fn house(s: &well::State, seat: Seat, rng: &mut Rng) -> Vec<Action> {
+        well::house(s, seat, rng)
+    }
+    fn withheld(s: &well::State, seat: Seat, rng: &mut Rng) -> Vec<Action> {
+        well::withheld(s, seat, rng)
+    }
+    fn ledger(s: &well::State) -> (i64, i64, bool) {
+        let shape = shape_of(s.o.rounds as u32);
+        let last = (s.o.rounds - 1) as u32;
+        let paid_in: i64 = (0..=s.round.min(last))
+            .map(|r| {
+                let w = if part_of(shape, r) == Part::Finish {
+                    s.o.finish
+                } else {
+                    1
+                };
+                s.o.ante * w * s.n as i64
+            })
+            .sum();
+        let out = match (s.stage, &s.pour) {
+            (well::Stage::Pay | well::Stage::Done, Some(p)) => p.rolled + p.lost,
+            _ => s.pot,
+        };
+        (paid_in, out, s.kit.tie.is_some())
+    }
+    fn antes(s: &well::State) -> i64 {
+        well::antes(&s.o, s.n)
+    }
+    fn options(pick: u8) -> Json {
+        let quick = [("askMs", 1000), ("pourMs", 10), ("payMs", 10)];
+        let more: &[(&str, i64)] = match pick % 8 {
+            0 => &[],
+            1 => &[("hi", 16)],
+            2 => &[("ante", 100_000), ("finish", 5), ("hi", 100)],
+            3 => &[("top", 9), ("rounds", 9), ("lo", 3), ("hi", 60)],
+            4 => &[("top", 2), ("rounds", 2), ("hi", 2)],
+            5 => &[("lo", 0), ("hi", 0), ("ante", 1)],
+            6 => &[("rounds", 1), ("finish", 3)],
+            _ => &[("ante", 99_991), ("lo", 9), ("hi", 9)],
+        };
+        obj(&[&quick[..], more].concat())
+    }
+}
+
+impl Table for HoldTheLine {
+    fn from_json(j: &Json) -> Option<hold_the_line::State> {
+        hold_the_line::state_from_json(j)
+    }
+    fn house(s: &hold_the_line::State, seat: Seat, rng: &mut Rng) -> Vec<Action> {
+        house::hold_the_line(s, seat, rng)
+    }
+    fn withheld(_: &hold_the_line::State, _: Seat, _: &mut Rng) -> Vec<Action> {
+        Vec::new()
+    }
+    // Light, not antes: the light of the rides begun, and the light not in a score (what was
+    // lost, and all of a ride not yet played).
+    fn ledger(s: &hold_the_line::State) -> (i64, i64, bool) {
+        let (begun, outstanding) = s.ledger();
+        (begun, outstanding, s.kit.tie.is_some())
+    }
+    fn antes(s: &hold_the_line::State) -> i64 {
+        hold_the_line::light_in_heat(&s.o)
+    }
+    fn options(pick: u8) -> Json {
+        let quick = [("pickMs", 1000), ("showMs", 10)];
+        let more: Vec<(&str, Json)> = match pick % 7 {
+            0 => vec![],
+            1 => vec![("rounds", Json::Int(1))],
+            2 => vec![
+                ("rounds", Json::Int(12)),
+                ("finish", Json::Int(5)),
+                ("light", Json::Int(100_000)),
+            ],
+            3 => vec![("light", Json::Int(1))],
+            4 => vec![("levels", Json::Int(2)), ("out", Json::arr([1i64, 1]))],
+            5 => vec![
+                ("levels", Json::Int(9)),
+                ("out", Json::arr([1i64, 0, 2, 0, 3, 0, 4, 0, 5])),
+            ],
+            _ => vec![
+                ("light", Json::Int(7)),
+                ("out", Json::arr([0i64, 0, 0, 0, 0, 1])),
+            ],
+        };
+        Json::obj(quick.iter().map(|(k, v)| (*k, Json::Int(*v))).chain(more))
+    }
+}
+
 /// An action no table lists, or one it lists with something wrong about it.
 fn garbage(rng: &mut Rng) -> Action {
     let kinds = [
         "", "undo", "day", "dozen-9", "d0", "d9", "t8", "x1", "y7", "n12", "pass", "seal",
-        "reveal", "day/5", "\u{0}", "dont", "hit", "stand", "dealer",
+        "reveal", "day/5", "\u{0}", "dont", "hit", "stand", "dealer", "c0", "c5", "c9", "c", "a0",
+        "a1", "a7", "a9", "spill",
     ];
     let mut a = Action::new(kinds[rng.int(kinds.len() as u64) as usize]);
     for _ in 0..rng.int(3) {
@@ -601,6 +745,61 @@ proptest! {
     fn blackjack_conserves_points_and_never_panics(seats in 2usize..=8, pick: u8, seed: i32, mood: u8) {
         play::<Blackjack>(seats, pick, seed, mood)?;
     }
+
+    #[test]
+    fn sprint_conserves_points_and_never_panics(seats in 2usize..=6, pick: u8, seed: i32, mood: u8) {
+        play::<Sprint>(seats, pick, seed, mood)?;
+    }
+
+    #[test]
+    fn the_well_conserves_points_and_never_panics(seats in 2usize..=6, pick: u8, seed: i32, mood: u8) {
+        play::<Well>(seats, pick, seed, mood)?;
+    }
+
+    #[test]
+    fn hold_the_line_conserves_light_and_never_panics(seats in 2usize..=6, pick: u8, seed: i32, mood: u8) {
+        play::<HoldTheLine>(seats, pick, seed, mood)?;
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 48, .. ProptestConfig::default() })]
+
+    #[test]
+    fn a_damaged_sprint_state_is_refused_or_played_without_a_panic(seats in 2usize..=6, pick: u8, seed: i32) {
+        damaged::<Sprint>(seats, pick, seed)?;
+    }
+
+    /// A round never pays more than its pot, never a total past the floor or a burned card, and
+    /// never a seat below a deeper seat that is paid nothing.
+    #[test]
+    fn a_sprint_round_conserves_its_pot_and_pays_nothing_past_the_floor(
+        cards in proptest::collection::vec(0i64..=8, 2..=6),
+        seed: i32,
+        pot in 0i64..=30_000_000,
+        floor in 0i64..=16,
+        places in 1i64..=3,
+        last: bool,
+    ) {
+        let mut rng = Rng::seeded(seed);
+        let kicks: Vec<i64> = cards.iter().map(|_| rng.int(9) as i64).collect();
+        let burned: Vec<bool> = cards.iter().map(|_| rng.int(4) == 0).collect();
+        let out = sprint::settle(&cards, &kicks, pot, sprint::parts_for(places), last, floor, &burned);
+        prop_assert_eq!(out.gains.iter().sum::<i64>() + out.carried + out.lost, pot);
+        let rolled = if last { out.carried } else { out.lost };
+        prop_assert_eq!(rolled, 0);
+        for (s, &burnt) in burned.iter().enumerate() {
+            prop_assert!(out.gains[s] >= 0);
+            if (floor > 0 && out.totals[s] > floor) || burnt {
+                prop_assert_eq!((out.gains[s], out.place[s]), (0, 0));
+            }
+            for t in 0..cards.len() {
+                if out.place[s] > 0 && out.place[t] > 0 && out.totals[s] > out.totals[t] {
+                    prop_assert!(out.gains[s] >= out.gains[t]);
+                }
+            }
+        }
+    }
 }
 
 proptest! {
@@ -612,6 +811,8 @@ proptest! {
         damaged::<DragonTiger>(seats, pick, seed)?;
         damaged::<Craps>(seats, pick, seed)?;
         damaged::<Blackjack>(seats, pick, seed)?;
+        damaged::<Well>(seats.min(6), pick, seed)?;
+        damaged::<HoldTheLine>(seats.min(6), pick, seed)?;
     }
 
     #[test]
@@ -635,18 +836,88 @@ proptest! {
 
 #[test]
 fn every_table_reaches_its_tie_round_in_some_heat_and_the_damaged_states_are_not_all_refused() {
-    let mut ties = [0, 0, 0];
+    let mut ties = [0, 0, 0, 0];
     for seed in 0..400 {
         // Two seats that play the same thing often end level.
         ties[0] += play::<Roulette>(2, 4, seed, 0).unwrap() as u32;
         ties[1] += play::<DragonTiger>(2, 1, seed, 0).unwrap() as u32;
         ties[2] += play::<Craps>(2, 3, seed, 0).unwrap() as u32;
+        ties[3] += play::<Well>(2, 0, seed, 3).unwrap() as u32;
     }
     assert!(ties.iter().all(|t| *t > 0), "tie rounds played: {ties:?}");
-    let accepted = damaged::<Roulette>(5, 0, 7).unwrap()
+    // Sprint orders a level paid place by a draw: two seats on the same cards often end level.
+    let mut drawn = 0;
+    for seed in 0..200 {
+        drawn += sprint_level(seed) as u32;
+    }
+    assert!(drawn > 0, "no Sprint heat ended level for a paid place");
+    let accepted = damaged::<Sprint>(4, 0, 7).unwrap()
+        + damaged::<Roulette>(5, 0, 7).unwrap()
         + damaged::<DragonTiger>(5, 0, 7).unwrap()
         + damaged::<Craps>(5, 0, 7).unwrap();
     assert!(accepted > 10, "{accepted} damaged states were read back");
+    let well = damaged::<Well>(5, 0, 7).unwrap();
+    assert!(well > 2, "{well} damaged Well states were read back");
+}
+
+/// A Sprint heat of three seats; whether a level paid place was ordered by the last draw, its
+/// keys all different and given only to the level seats.
+fn sprint_level(seed: i32) -> bool {
+    let game = Sprint::default();
+    let config = HeatConfig {
+        game: game.id().to_string(),
+        seats: 3,
+        buy_in: "0".into(),
+        payout_bps: mine_core::payout_for(&game, 3).unwrap(),
+        scheme: None,
+        heats: None,
+        tally: None,
+        room: None,
+        // Places pay one part each when level: no slip and no floor, so equal cards stay level.
+        options: obj(&[
+            ("pickMs", 1000),
+            ("openMs", 10),
+            ("payMs", 10),
+            ("kick", 0),
+            ("floorLo", 0),
+            ("floorHi", 0),
+        ]),
+    };
+    let mut heat = Heat::new(game, "h", config, SeedSource::Local(seed.to_string())).unwrap();
+    for i in 0..3 {
+        heat.join(SeatInit {
+            name: format!("s{i}"),
+            bot: false,
+            key: None,
+            paid: None,
+        })
+        .unwrap();
+    }
+    let mut rng = Rng::seeded(seed);
+    let mut now = 0;
+    heat.start(now).unwrap();
+    while heat.status() != HeatStatus::Over {
+        // Seats 0 and 1 play the same card every round; seat 2 a card drawn.
+        let s = heat.state().unwrap().clone();
+        if s.stage == sprint::Stage::Pick && s.sealed.iter().all(|&c| c == 0) {
+            let hand = sprint::hand_of(&s, 2);
+            let common = sprint::hand_of(&s, 0)[0];
+            heat.act(0, &Action::new(&format!("c{common}")), now);
+            heat.act(1, &Action::new(&format!("c{common}")), now);
+            let other = hand[rng.int(hand.len() as u64) as usize];
+            heat.act(2, &Action::new(&format!("c{other}")), now);
+        }
+        now = heat.next_at().unwrap_or(now).max(now) + 1;
+        heat.tick(now);
+    }
+    let s = heat.state().unwrap();
+    let order = Sprint::default().tiebreak(s).unwrap();
+    let tied = mine_skill::kit::tied_for_paid(&s.scores, 2);
+    let mut keys: Vec<i64> = tied.iter().map(|&k| order[k]).collect();
+    keys.sort_unstable();
+    assert_eq!(keys, (1..=tied.len() as i64).collect::<Vec<_>>());
+    assert!((0..3).all(|k| tied.contains(&k) || order[k] == 0));
+    !tied.is_empty()
 }
 
 #[test]
@@ -765,4 +1036,97 @@ fn the_double_sum_is_the_machines() {
         let want = (float / 2.0 + 0.5).floor() as i64;
         assert_eq!(exact.half_rounded(), want, "{float}");
     }
+}
+
+#[test]
+fn hold_the_line_reaches_its_tie_ride_and_its_damaged_states_are_not_all_refused() {
+    let mut ties = 0;
+    for seed in 0..200 {
+        // At one unit of light a level most splits round to nothing: seats end level.
+        ties += play::<HoldTheLine>(4, 3, seed, 0).unwrap() as u32;
+    }
+    assert!(ties > 0, "no tie ride was played");
+    // A heat is short (six rides), so fewer damaged states are near enough to whole to be read.
+    let accepted: usize = (0..8)
+        .map(|seed| damaged::<HoldTheLine>(5, seed as u8, seed).unwrap())
+        .sum();
+    assert!(accepted > 5, "{accepted} damaged states were read back");
+}
+
+/// Hold the Line's options as the configure of any shape takes them, and only those.
+#[test]
+fn hold_the_line_takes_its_own_options_and_refuses_the_rest() {
+    let take = |o: Json| HoldTheLine.configure(&o);
+    assert!(take(Json::obj([("levels", Json::Int(6))])).is_ok());
+    for bad in [
+        Json::obj([("hand", Json::Int(1))]),
+        Json::obj([("roll", Json::Int(1))]),
+        Json::obj([("levels", Json::Int(10))]),
+        Json::obj([("levels", Json::Int(3))]),
+        Json::obj([("out", Json::arr([0i64, 0, 0, 0, 0, 0]))]),
+        Json::obj([("out", Json::arr([1i64, 1001, 1, 1, 1, 1]))]),
+        Json::obj([("out", Json::arr([-1i64, 2, 1, 1, 1, 1]))]),
+        Json::obj([("out", Json::from("4,3,3,2,2,2"))]),
+        Json::obj([("light", Json::Int(0))]),
+        Json::Null,
+    ] {
+        assert!(take(bad.clone()).is_err(), "{}", bad.canonical());
+    }
+    let taken = take(Json::obj::<&str>([])).unwrap();
+    assert_eq!(take(taken.clone()), Ok(taken));
+}
+
+/// A Sprint seat that seals and stays silent takes no place from any seat. It can wait for the
+/// others' reveals before choosing to stay silent, so what is played for it must not be aimed:
+/// before, its biggest card was ranked, and a silent 8 under a floor of 11 took first place in
+/// most rounds, pushed every revealed card down a place and took up to half the pot out of the
+/// round (the table layer scores the silent seat nothing). Now it burns: the 8 is spent, out.
+#[test]
+fn a_silent_sprint_seat_burns_its_biggest_card_and_takes_no_place() {
+    let game = Sprint::default();
+    let config = HeatConfig {
+        game: game.id().to_string(),
+        seats: 3,
+        buy_in: "0".into(),
+        payout_bps: mine_core::payout_for(&game, 3).unwrap(),
+        scheme: None,
+        heats: None,
+        tally: None,
+        room: None,
+        options: Json::obj([("floorLo", Json::Int(11)), ("floorHi", Json::Int(11))]),
+    };
+    let start = game.init(&config, &mut Rng::seeded(1)).unwrap();
+    let mut s = game.apply(&start, 0, &Action::new("c7"), 0).unwrap();
+    s = game.apply(&s, 2, &Action::new("c3"), 0).unwrap();
+    let silent = sprint::withheld(&s, 1);
+    assert_eq!(silent, [Action::new(sprint::BURN)]);
+    for a in &silent {
+        s = game.apply(&s, 1, a, 0).unwrap();
+    }
+    let (open, _) = game.advance(&s, &mut Rng::seeded(0));
+    for seed in 0..64 {
+        let (paid, _) = game.advance(&open, &mut Rng::seeded(seed));
+        let out = paid.out.expect("the round settled");
+        assert_eq!(out.cards[1], 8, "the silent seat's biggest card is spent");
+        assert!(out.burned[1]);
+        assert_eq!((out.place[1], out.gains[1]), (0, 0), "seed {seed}: {out:?}");
+        // The revealed cards keep the places they won among themselves.
+        let seven_in = out.totals[0] <= 11;
+        assert_eq!(out.place[0], i64::from(seven_in));
+        assert_eq!(
+            out.gains.iter().sum::<i64>() + out.carried + out.lost,
+            out.pot
+        );
+    }
+    // The device seals a burn as one action, and the seat sees it as its own.
+    assert_eq!(
+        sprint::sealed_list(&start, 1, &[Action::new("c2"), Action::new(sprint::BURN)]),
+        Ok(vec![Action::new(sprint::BURN)])
+    );
+    let mine = game.view(&s, Some(1));
+    assert_eq!(mine.get("mine"), Some(&Json::Int(sprint::BURNED)));
+    assert_eq!(
+        game.view(&s, Some(0)).get("sealed"),
+        Some(&Json::arr([true, true, true]))
+    );
 }
