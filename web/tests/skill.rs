@@ -11,6 +11,7 @@ use mine_kernel::GameId;
 use mine_node::sim::secret_of;
 use mine_node::types::{key_of, Call, Tx};
 use mine_table::games::{game, SKILL_BLACKJACK, SKILL_CRAPS, SKILL_DRAGON_TIGER, SKILL_ROULETTE};
+use mine_table::games::{SKILL_HOLD_THE_LINE, SKILL_SPRINT};
 use mine_table::{link_at, seal_and_reveal, PlayCall, Stage};
 use mine_web::{
     harness::{key_hex, local, World},
@@ -50,6 +51,15 @@ fn scripted(play: GameId, state: &Json, seat: usize, round: usize) -> Option<Act
         let soft = hand.iter().any(|c| pips(c) == 1) && hard + 10 <= 21;
         let total = if soft { hard + 10 } else { hard };
         return Some(Action::new(if total < 17 { "hit" } else { "stand" }));
+    }
+    if play == SKILL_HOLD_THE_LINE {
+        return Some(Action::new(&format!("d{}", (seat + round) % 6 + 1)));
+    }
+    if play == SKILL_SPRINT {
+        // Its smallest card left.
+        let played = ints(field(state, &["played"]).as_arr()?.get(seat)?);
+        let card = (1..=8).find(|c| !played.contains(c))?;
+        return Some(Action::new(&format!("c{card}")));
     }
     Some(if play == SKILL_ROULETTE {
         let left = ints(&field(state, &["left"]).as_arr().unwrap()[seat]);
@@ -169,6 +179,31 @@ fn taps(play: GameId, view: &Json, me: usize, variant: usize) -> Taps {
             sealed: vec![choice],
         };
     }
+    if play == SKILL_HOLD_THE_LINE {
+        // No sparks: the page thinks of the bottom, settles on 3, taps 3 again (which backs
+        // nothing), and a depth past the shaft is refused on the page.
+        let choice = Action::new("d3");
+        return Taps {
+            taps: vec![Action::new("d6"), choice.clone(), choice.clone()],
+            refused: Some((Action::new("d7"), "not allowed now")),
+            sealed: vec![choice],
+        };
+    }
+    if play == SKILL_SPRINT {
+        // No sparks: the page thinks of its biggest card, settles on its smallest (or the next
+        // smallest, by variant), and a card it has played is refused on the page.
+        let hand = ints(field(table, &["hand"]));
+        let choice = Action::new(&format!("c{}", hand[(variant % 2).min(hand.len() - 1)]));
+        let spent = (1..=8).find(|c| !hand.contains(c));
+        return Taps {
+            taps: vec![
+                Action::new(&format!("c{}", hand.last().unwrap())),
+                choice.clone(),
+            ],
+            refused: spent.map(|c| (Action::new(&format!("c{c}")), "not allowed now")),
+            sealed: vec![choice],
+        };
+    }
     let held = ints(field(table, &["kit", "held"]))[me] as usize;
     let tie = !field(table, &["kit", "tie"]).is_null();
     let (first, choice, refused) = if play == SKILL_ROULETTE {
@@ -234,7 +269,11 @@ fn a_page_plays(play: GameId, variant: usize) -> u128 {
     let key = world.sim.local.player_key(0);
     let mut page = Page::new(&world.anchor(), &key_hex(&key)).unwrap();
     page.describe(&world.description().canonical()).unwrap();
-    let seats = if play == SKILL_BLACKJACK { 6 } else { 8 };
+    let seats = if play == SKILL_BLACKJACK || play == SKILL_HOLD_THE_LINE || play == SKILL_SPRINT {
+        6
+    } else {
+        8
+    };
     let other_keys: Vec<ed25519::PrivateKey> =
         (1..seats).map(|i| world.sim.local.player_key(i)).collect();
     let nonce =
@@ -356,11 +395,20 @@ fn a_page_plays(play: GameId, variant: usize) -> u128 {
                 if let (true, Some(list), false) = (own, &expected, lost_now) {
                     saw_own = true;
                     let want = list.len() as i64 - 1;
-                    assert_eq!(field(table, &["kit", "backing"]).as_int(), Some(want));
-                    assert_eq!(
-                        field(table, &["kit", "sealed"]).as_arr().unwrap()[me].as_bool(),
-                        Some(true)
-                    );
+                    if field(table, &["kit"]).is_null() {
+                        // A table off the kit (Sprint): no sparks, and its own list of who sealed.
+                        assert_eq!(want, 0);
+                        assert_eq!(
+                            field(table, &["sealed"]).as_arr().unwrap()[me].as_bool(),
+                            Some(true)
+                        );
+                    } else {
+                        assert_eq!(field(table, &["kit", "backing"]).as_int(), Some(want));
+                        assert_eq!(
+                            field(table, &["kit", "sealed"]).as_arr().unwrap()[me].as_bool(),
+                            Some(true)
+                        );
+                    }
                 }
             }
             if sealed_phase && open && round.is_some() && called != round {
@@ -453,6 +501,22 @@ fn a_page_plays(play: GameId, variant: usize) -> u128 {
             reveals_in >= rounds,
             "{reveals_in} reveals for {rounds} rounds"
         );
+    } else if play == SKILL_HOLD_THE_LINE {
+        assert!(rounds >= 6, "{rounds} rides");
+        assert!(
+            refusals >= 5,
+            "a depth past the shaft was refused on the page"
+        );
+        assert_eq!(backed_rounds, 0, "no sparks at Hold the Line");
+        assert!(reveals_in >= 6, "{reveals_in} reveals were proven in");
+    } else if play == SKILL_SPRINT {
+        assert!(rounds >= 8, "{rounds} rounds");
+        assert!(
+            refusals >= 7,
+            "a card already played was refused on the page"
+        );
+        assert_eq!(backed_rounds, 0, "no sparks at Sprint");
+        assert!(reveals_in >= 8, "{reveals_in} reveals were proven in");
     } else {
         assert!(rounds >= 8, "{rounds} rounds");
         assert!(refusals >= 7, "a refused tap was tried in most rounds");
@@ -513,6 +577,16 @@ fn dragon_tiger_is_played_from_a_page() {
 #[test]
 fn craps_is_played_from_a_page() {
     a_page_plays_and_is_paid(SKILL_CRAPS);
+}
+
+#[test]
+fn hold_the_line_is_played_from_a_page() {
+    a_page_plays(SKILL_HOLD_THE_LINE, 0);
+}
+
+#[test]
+fn sprint_is_played_from_a_page() {
+    a_page_plays_and_is_paid(SKILL_SPRINT);
 }
 
 #[test]

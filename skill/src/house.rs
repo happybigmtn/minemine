@@ -178,3 +178,14 @@ pub fn dragon_tiger_withheld(s: &dragon_tiger::State, seat: Seat, rng: &mut Rng)
     };
     vec![Action::new(&play_key(top, side))]
 }
+
+/// Hold the Line's house seat: a depth from 2 to 5, each as likely (the house preset of
+/// `app/games/hold-the-line/src/strategies.ts`). The bank bots are the crowd, so their mix is
+/// public and plain: it never rides to the always-lit level 1 or the rarely-lit bottom.
+pub fn hold_the_line(s: &crate::hold_the_line::State, seat: Seat, rng: &mut Rng) -> Vec<Action> {
+    use crate::hold_the_line::{ride_to, Stage};
+    if s.stage != Stage::Pick || seat >= s.n || !kit_plays(&s.kit, seat) {
+        return Vec::new();
+    }
+    vec![ride_to((2 + rng.int(4) as i64).min(s.o.levels))]
+}
