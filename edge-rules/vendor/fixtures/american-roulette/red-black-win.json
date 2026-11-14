@@ -1,0 +1,35 @@
+{
+  "schema_version": 1,
+  "game_id": "american-roulette",
+  "observation_mode": "normal-demo",
+  "configuration": "american-roulette.USD.14.20260930.071017-2fbb562b",
+  "initial_balance_cents": 100000,
+  "after_place_balance_cents": 99980,
+  "final_balance_cents": 100000,
+  "gross_return_cents": 20,
+  "net_cents": 0,
+  "bets": [
+    {
+      "bet": {
+        "kind": "red"
+      },
+      "stake_cents": 10
+    },
+    {
+      "bet": {
+        "kind": "black"
+      },
+      "stake_cents": 10
+    }
+  ],
+  "round": {
+    "number": {
+      "kind": "number",
+      "value": 11
+    }
+  },
+  "evidence": [
+    "games/american-roulette/evidence.json#red-black-win-v1",
+    "research/evidence/american-roulette/red-black-win-v1/complete.state.json"
+  ]
+}

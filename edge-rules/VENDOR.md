@@ -1,0 +1,34 @@
+# Vendored: the EDGE engine's pure rules
+
+This crate is a pinned copy of the pure rule and maths code of the EDGE engine, for the casino on the Draupnir chain (`docs/build/CASINO-SPEC.md`, "The engine"; grilling question G10). Nothing from the Solana programs, the terminal interface or a random-number library comes with it: every draw on the chain comes from the round's chain seed (`chain/house/src/draw.rs`).
+
+| | |
+|---|---|
+| Repository | `happybigmtn/rsociety-company`, directory `products/edge` |
+| Commit | `ac167797b18903b9ad1ae7cd03cc04279cb328df` (2026-11-14) |
+| Copied | 2026-11-14, by the chain builder of the casino slice `roulette-dragon-tiger` |
+
+## What was copied, and from where
+
+| Here | Source | sha256 of the source at the commit |
+|---|---|---|
+| `src/american_roulette.rs` | `src/american_roulette/rules.rs` | `8cbd13f1aca6d38c8bb9b2ed6a6cd18af42dc4a68a470cef7b29ee93bb3299f2` |
+| `src/dragon_tiger.rs` | `src/dragon_tiger/rules.rs` | `334890e0e62cec66e6207262acd44c6857677081e6b30e2e472dc624fbe9fae9` |
+| `src/card.rs` | `src/baccarat/rules.rs` (`Card`) | `67d81de17d399a1ab726d36af3b7ba4c3efa9d558dc56a53c7965a40657108c6` |
+| `src/law.rs` and `vendor/wager-params-v2.subset.json` | `research/economics/model/inputs/wager-params-v2.json`, the rows whose `game` is `american-roulette` or `dragon-tiger`, unchanged | `217195c580ccf406b8827781f8902798b4d5506e10b5f94121adbce3c2fc1c9a` |
+| `vendor/fixtures/american-roulette/*.json` | `games/american-roulette/fixtures/*.json`, unchanged | listed in `tests/fixtures.rs` |
+| `vendor/fixtures/dragon-tiger/*.json` | `games/dragon-tiger/fixtures/*.json`, unchanged | listed in `tests/fixtures.rs` |
+| `vendor/source/*.rules.rs` | the two rules files above, byte for byte, kept to diff against | as above |
+
+## What changed in the copy
+
+The rules are the engine's; only what cannot run on a chain, or is not a rule, was taken out:
+
+- **No `serde`, no `rand`.** The derives are gone, and so are the engine's `Table` (its balance, undo, rebet and `StdRng` demonstration wheel) and Dragon Tiger's shoe, deal and continuation: the chain deals a fresh 8-deck shoe each round from its seed (G19).
+- **Stakes are `u128` units.** The engine settles `i64` cents; here a stake is units of 10^-18 MINE, and Dragon Tiger's `settlement` is public and takes a `u128`. The arithmetic is the same: a main bet's tie returns `stake / 2`, rounded down as the engine rounds it, and the chain only accepts stakes that halve exactly.
+- **The engine's chip lists, quanta and per-target limits** stay as constants for reference; the chain's limits are its own (A1 to A4, `chain/kernel/src/house.rs`).
+- **`law.rs`** holds each wager's exact law as `u128` fractions, copied from the subset file. `tests/laws.rs` checks every figure in it against that file and against an exact enumeration of the draw, and `tests/fixtures.rs` checks every settlement against the engine's recorded fixtures.
+
+## Updating
+
+Copy again from a newer commit, rerun `cargo test -p mine-edge-rules`, and update the commit and the digests above. A change in a law or a fixture is a change in what the casino pays and what it earns EDGE on: it lands with the casino's review of the money path.

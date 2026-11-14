@@ -1,0 +1,32 @@
+{
+  "schema_version": 1,
+  "observation_mode": "normal-demo",
+  "configuration": "american-roulette.USD.14.20260930.071017-2fbb562b",
+  "initial_balance_cents": 100000,
+  "after_place_balance_cents": 99990,
+  "final_balance_cents": 99990,
+  "gross_return_cents": 0,
+  "net_cents": -10,
+  "bets": [
+    {
+      "bet": {
+        "kind": "straight",
+        "value": {
+          "kind": "double-zero"
+        }
+      },
+      "stake_cents": 10
+    }
+  ],
+  "round": {
+    "number": {
+      "kind": "number",
+      "value": 17
+    }
+  },
+  "evidence": [
+    "games/american-roulette/evidence.json#double-zero-v1",
+    "research/evidence/american-roulette/double-zero-v1/complete.state.json"
+  ],
+  "game_id": "american-roulette"
+}

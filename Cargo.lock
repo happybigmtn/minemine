@@ -1907,6 +1907,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "mine-edge-rules"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "mine-fair"
 version = "0.1.0"
 dependencies = [

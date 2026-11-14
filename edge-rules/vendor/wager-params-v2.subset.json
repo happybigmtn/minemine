@@ -1,0 +1,643 @@
+{
+ "source": "research/economics/model/inputs/wager-params-v2.json",
+ "filter": "game in [american-roulette, dragon-tiger], rows unchanged",
+ "schema_version": 2,
+ "wagers": [
+  {
+   "game": "american-roulette",
+   "wager_id": "american-roulette.straight",
+   "instances": "38 targets (Straight), 1 pockets each",
+   "edge": 0.05263157894736842,
+   "edge_exact": "1/19",
+   "edge_basis": "principal",
+   "fee_per_unit": 0.0,
+   "edge_all_in": 0.05263157894736842,
+   "qualified": true,
+   "runtime_admitted": false,
+   "eligibility": "eligible-exact",
+   "probability_model": "38 equiprobable pockets 0/00/1-36",
+   "distribution_method": "exact",
+   "lifecycle": "one-event",
+   "stake_dependent": false,
+   "variance_per_unit": 33.20775623268698,
+   "variance_exact": "11988/361",
+   "max_profit_multiple": 35.0,
+   "outcome_distribution": [
+    [
+     0.9736842105263158,
+     -1.0
+    ],
+    [
+     0.02631578947368421,
+     35.0
+    ]
+   ],
+   "outcome_distribution_exact": [
+    [
+     "37/38",
+     "-1"
+    ],
+    [
+     "1/38",
+     "35"
+    ]
+   ],
+   "correlation_group": "american-roulette:spin",
+   "sources": [
+    "src/american_roulette/rules.rs:240-252",
+    "retired:economics/edge/math-catalog.md:85-96",
+    "research/economics/math-results.json:simple.american_*"
+   ],
+   "notes": "Mixed books additive (no cap); sample one pocket per spin for joint exposure.",
+   "pockets_covered": 1
+  },
+  {
+   "game": "american-roulette",
+   "wager_id": "american-roulette.split",
+   "instances": "60 targets (Split), 2 pockets each",
+   "edge": 0.05263157894736842,
+   "edge_exact": "1/19",
+   "edge_basis": "principal",
+   "fee_per_unit": 0.0,
+   "edge_all_in": 0.05263157894736842,
+   "qualified": true,
+   "runtime_admitted": false,
+   "eligibility": "eligible-exact",
+   "probability_model": "38 equiprobable pockets 0/00/1-36",
+   "distribution_method": "exact",
+   "lifecycle": "one-event",
+   "stake_dependent": false,
+   "variance_per_unit": 16.155124653739612,
+   "variance_exact": "5832/361",
+   "max_profit_multiple": 17.0,
+   "outcome_distribution": [
+    [
+     0.9473684210526315,
+     -1.0
+    ],
+    [
+     0.05263157894736842,
+     17.0
+    ]
+   ],
+   "outcome_distribution_exact": [
+    [
+     "18/19",
+     "-1"
+    ],
+    [
+     "1/19",
+     "17"
+    ]
+   ],
+   "correlation_group": "american-roulette:spin",
+   "sources": [
+    "src/american_roulette/rules.rs:240-252",
+    "retired:economics/edge/math-catalog.md:85-96",
+    "research/economics/math-results.json:simple.american_*"
+   ],
+   "notes": "Mixed books additive (no cap); sample one pocket per spin for joint exposure.",
+   "pockets_covered": 2
+  },
+  {
+   "game": "american-roulette",
+   "wager_id": "american-roulette.street",
+   "instances": "12 targets (Street), 3 pockets each",
+   "edge": 0.05263157894736842,
+   "edge_exact": "1/19",
+   "edge_basis": "principal",
+   "fee_per_unit": 0.0,
+   "edge_all_in": 0.05263157894736842,
+   "qualified": true,
+   "runtime_admitted": false,
+   "eligibility": "eligible-exact",
+   "probability_model": "38 equiprobable pockets 0/00/1-36",
+   "distribution_method": "exact",
+   "lifecycle": "one-event",
+   "stake_dependent": false,
+   "variance_per_unit": 10.470914127423823,
+   "variance_exact": "3780/361",
+   "max_profit_multiple": 11.0,
+   "outcome_distribution": [
+    [
+     0.9210526315789473,
+     -1.0
+    ],
+    [
+     0.07894736842105263,
+     11.0
+    ]
+   ],
+   "outcome_distribution_exact": [
+    [
+     "35/38",
+     "-1"
+    ],
+    [
+     "3/38",
+     "11"
+    ]
+   ],
+   "correlation_group": "american-roulette:spin",
+   "sources": [
+    "src/american_roulette/rules.rs:240-252",
+    "retired:economics/edge/math-catalog.md:85-96",
+    "research/economics/math-results.json:simple.american_*"
+   ],
+   "notes": "Mixed books additive (no cap); sample one pocket per spin for joint exposure.",
+   "pockets_covered": 3
+  },
+  {
+   "game": "american-roulette",
+   "wager_id": "american-roulette.zerostreet",
+   "instances": "3 targets (ZeroStreet), 3 pockets each",
+   "edge": 0.05263157894736842,
+   "edge_exact": "1/19",
+   "edge_basis": "principal",
+   "fee_per_unit": 0.0,
+   "edge_all_in": 0.05263157894736842,
+   "qualified": true,
+   "runtime_admitted": false,
+   "eligibility": "eligible-exact",
+   "probability_model": "38 equiprobable pockets 0/00/1-36",
+   "distribution_method": "exact",
+   "lifecycle": "one-event",
+   "stake_dependent": false,
+   "variance_per_unit": 10.470914127423823,
+   "variance_exact": "3780/361",
+   "max_profit_multiple": 11.0,
+   "outcome_distribution": [
+    [
+     0.9210526315789473,
+     -1.0
+    ],
+    [
+     0.07894736842105263,
+     11.0
+    ]
+   ],
+   "outcome_distribution_exact": [
+    [
+     "35/38",
+     "-1"
+    ],
+    [
+     "3/38",
+     "11"
+    ]
+   ],
+   "correlation_group": "american-roulette:spin",
+   "sources": [
+    "src/american_roulette/rules.rs:240-252",
+    "retired:economics/edge/math-catalog.md:85-96",
+    "research/economics/math-results.json:simple.american_*"
+   ],
+   "notes": "Mixed books additive (no cap); sample one pocket per spin for joint exposure.",
+   "pockets_covered": 3
+  },
+  {
+   "game": "american-roulette",
+   "wager_id": "american-roulette.corner",
+   "instances": "22 targets (Corner), 4 pockets each",
+   "edge": 0.05263157894736842,
+   "edge_exact": "1/19",
+   "edge_basis": "principal",
+   "fee_per_unit": 0.0,
+   "edge_all_in": 0.05263157894736842,
+   "qualified": true,
+   "runtime_admitted": false,
+   "eligibility": "eligible-exact",
+   "probability_model": "38 equiprobable pockets 0/00/1-36",
+   "distribution_method": "exact",
+   "lifecycle": "one-event",
+   "stake_dependent": false,
+   "variance_per_unit": 7.628808864265928,
+   "variance_exact": "2754/361",
+   "max_profit_multiple": 8.0,
+   "outcome_distribution": [
+    [
+     0.8947368421052632,
+     -1.0
+    ],
+    [
+     0.10526315789473684,
+     8.0
+    ]
+   ],
+   "outcome_distribution_exact": [
+    [
+     "17/19",
+     "-1"
+    ],
+    [
+     "2/19",
+     "8"
+    ]
+   ],
+   "correlation_group": "american-roulette:spin",
+   "sources": [
+    "src/american_roulette/rules.rs:240-252",
+    "retired:economics/edge/math-catalog.md:85-96",
+    "research/economics/math-results.json:simple.american_*"
+   ],
+   "notes": "Mixed books additive (no cap); sample one pocket per spin for joint exposure.",
+   "pockets_covered": 4
+  },
+  {
+   "game": "american-roulette",
+   "wager_id": "american-roulette.line",
+   "instances": "11 targets (Line), 6 pockets each",
+   "edge": 0.05263157894736842,
+   "edge_exact": "1/19",
+   "edge_basis": "principal",
+   "fee_per_unit": 0.0,
+   "edge_all_in": 0.05263157894736842,
+   "qualified": true,
+   "runtime_admitted": false,
+   "eligibility": "eligible-exact",
+   "probability_model": "38 equiprobable pockets 0/00/1-36",
+   "distribution_method": "exact",
+   "lifecycle": "one-event",
+   "stake_dependent": false,
+   "variance_per_unit": 4.786703601108033,
+   "variance_exact": "1728/361",
+   "max_profit_multiple": 5.0,
+   "outcome_distribution": [
+    [
+     0.8421052631578947,
+     -1.0
+    ],
+    [
+     0.15789473684210525,
+     5.0
+    ]
+   ],
+   "outcome_distribution_exact": [
+    [
+     "16/19",
+     "-1"
+    ],
+    [
+     "3/19",
+     "5"
+    ]
+   ],
+   "correlation_group": "american-roulette:spin",
+   "sources": [
+    "src/american_roulette/rules.rs:240-252",
+    "retired:economics/edge/math-catalog.md:85-96",
+    "research/economics/math-results.json:simple.american_*"
+   ],
+   "notes": "Mixed books additive (no cap); sample one pocket per spin for joint exposure.",
+   "pockets_covered": 6
+  },
+  {
+   "game": "american-roulette",
+   "wager_id": "american-roulette.column",
+   "instances": "3 targets (Column), 12 pockets each",
+   "edge": 0.05263157894736842,
+   "edge_exact": "1/19",
+   "edge_basis": "principal",
+   "fee_per_unit": 0.0,
+   "edge_all_in": 0.05263157894736842,
+   "qualified": true,
+   "runtime_admitted": false,
+   "eligibility": "eligible-exact",
+   "probability_model": "38 equiprobable pockets 0/00/1-36",
+   "distribution_method": "exact",
+   "lifecycle": "one-event",
+   "stake_dependent": false,
+   "variance_per_unit": 1.9445983379501386,
+   "variance_exact": "702/361",
+   "max_profit_multiple": 2.0,
+   "outcome_distribution": [
+    [
+     0.6842105263157895,
+     -1.0
+    ],
+    [
+     0.3157894736842105,
+     2.0
+    ]
+   ],
+   "outcome_distribution_exact": [
+    [
+     "13/19",
+     "-1"
+    ],
+    [
+     "6/19",
+     "2"
+    ]
+   ],
+   "correlation_group": "american-roulette:spin",
+   "sources": [
+    "src/american_roulette/rules.rs:240-252",
+    "retired:economics/edge/math-catalog.md:85-96",
+    "research/economics/math-results.json:simple.american_*"
+   ],
+   "notes": "Mixed books additive (no cap); sample one pocket per spin for joint exposure.",
+   "pockets_covered": 12
+  },
+  {
+   "game": "american-roulette",
+   "wager_id": "american-roulette.dozen",
+   "instances": "3 targets (Dozen), 12 pockets each",
+   "edge": 0.05263157894736842,
+   "edge_exact": "1/19",
+   "edge_basis": "principal",
+   "fee_per_unit": 0.0,
+   "edge_all_in": 0.05263157894736842,
+   "qualified": true,
+   "runtime_admitted": false,
+   "eligibility": "eligible-exact",
+   "probability_model": "38 equiprobable pockets 0/00/1-36",
+   "distribution_method": "exact",
+   "lifecycle": "one-event",
+   "stake_dependent": false,
+   "variance_per_unit": 1.9445983379501386,
+   "variance_exact": "702/361",
+   "max_profit_multiple": 2.0,
+   "outcome_distribution": [
+    [
+     0.6842105263157895,
+     -1.0
+    ],
+    [
+     0.3157894736842105,
+     2.0
+    ]
+   ],
+   "outcome_distribution_exact": [
+    [
+     "13/19",
+     "-1"
+    ],
+    [
+     "6/19",
+     "2"
+    ]
+   ],
+   "correlation_group": "american-roulette:spin",
+   "sources": [
+    "src/american_roulette/rules.rs:240-252",
+    "retired:economics/edge/math-catalog.md:85-96",
+    "research/economics/math-results.json:simple.american_*"
+   ],
+   "notes": "Mixed books additive (no cap); sample one pocket per spin for joint exposure.",
+   "pockets_covered": 12
+  },
+  {
+   "game": "american-roulette",
+   "wager_id": "american-roulette.red",
+   "instances": "6 targets (Red/Black/Even/Odd/Low/High), 18 pockets each",
+   "edge": 0.05263157894736842,
+   "edge_exact": "1/19",
+   "edge_basis": "principal",
+   "fee_per_unit": 0.0,
+   "edge_all_in": 0.05263157894736842,
+   "qualified": true,
+   "runtime_admitted": false,
+   "eligibility": "eligible-exact",
+   "probability_model": "38 equiprobable pockets 0/00/1-36",
+   "distribution_method": "exact",
+   "lifecycle": "one-event",
+   "stake_dependent": false,
+   "variance_per_unit": 0.997229916897507,
+   "variance_exact": "360/361",
+   "max_profit_multiple": 1.0,
+   "outcome_distribution": [
+    [
+     0.5263157894736842,
+     -1.0
+    ],
+    [
+     0.47368421052631576,
+     1.0
+    ]
+   ],
+   "outcome_distribution_exact": [
+    [
+     "10/19",
+     "-1"
+    ],
+    [
+     "9/19",
+     "1"
+    ]
+   ],
+   "correlation_group": "american-roulette:spin",
+   "sources": [
+    "src/american_roulette/rules.rs:240-252",
+    "retired:economics/edge/math-catalog.md:85-96",
+    "research/economics/math-results.json:simple.american_*"
+   ],
+   "notes": "Mixed books additive (no cap); sample one pocket per spin for joint exposure.",
+   "pockets_covered": 18
+  },
+  {
+   "game": "american-roulette",
+   "wager_id": "american-roulette.five",
+   "instances": "1 target 0/00/1/2/3",
+   "edge": 0.07894736842105263,
+   "edge_exact": "3/38",
+   "edge_basis": "principal",
+   "fee_per_unit": 0.0,
+   "edge_all_in": 0.07894736842105263,
+   "qualified": true,
+   "runtime_admitted": false,
+   "eligibility": "eligible-exact",
+   "probability_model": "38 equiprobable pockets",
+   "distribution_method": "exact",
+   "lifecycle": "one-event",
+   "stake_dependent": false,
+   "variance_per_unit": 5.599030470914127,
+   "variance_exact": "8085/1444",
+   "max_profit_multiple": 6.0,
+   "outcome_distribution": [
+    [
+     0.868421052631579,
+     -1.0
+    ],
+    [
+     0.13157894736842105,
+     6.0
+    ]
+   ],
+   "outcome_distribution_exact": [
+    [
+     "33/38",
+     "-1"
+    ],
+    [
+     "5/38",
+     "6"
+    ]
+   ],
+   "correlation_group": "american-roulette:spin",
+   "sources": [
+    "src/american_roulette/rules.rs:240-252",
+    "retired:economics/edge/math-catalog.md:85-96",
+    "research/economics/math-results.json:simple.american_*"
+   ],
+   "notes": "Five-number bet, 6:1, distinct 3/38 edge.",
+   "pockets_covered": 5
+  },
+  {
+   "game": "dragon-tiger",
+   "wager_id": "dragon-tiger.main",
+   "instances": [
+    "Dragon",
+    "Tiger"
+   ],
+   "edge": 0.03734939759036145,
+   "edge_exact": "31/830",
+   "edge_basis": "principal",
+   "fee_per_unit": 0.0,
+   "edge_all_in": 0.03734939759036145,
+   "qualified": true,
+   "runtime_admitted": false,
+   "eligibility": "eligible-exact (fresh-shoe benchmark)",
+   "probability_model": "fresh 8-deck shoe, two cards, Ace low",
+   "distribution_method": "exact",
+   "lifecycle": "one-event",
+   "stake_dependent": false,
+   "variance_per_unit": 0.9425809261140949,
+   "variance_exact": "162336/172225",
+   "max_profit_multiple": 1.0,
+   "outcome_distribution": [
+    [
+     0.46265060240963857,
+     -1.0
+    ],
+    [
+     0.0746987951807229,
+     -0.5
+    ],
+    [
+     0.46265060240963857,
+     1.0
+    ]
+   ],
+   "outcome_distribution_exact": [
+    [
+     "192/415",
+     "-1"
+    ],
+    [
+     "31/415",
+     "-1/2"
+    ],
+    [
+     "192/415",
+     "1"
+    ]
+   ],
+   "correlation_group": "dragon-tiger:deal",
+   "sources": [
+    "src/dragon_tiger/rules.rs:90-115",
+    "retired:economics/edge/math-catalog.md:191-201",
+    "research/economics/math-results.json:simple.dragon_tiger_*"
+   ],
+   "notes": "Ties return half principal."
+  },
+  {
+   "game": "dragon-tiger",
+   "wager_id": "dragon-tiger.tie",
+   "instances": [
+    "Tie"
+   ],
+   "edge": 0.10361445783132531,
+   "edge_exact": "43/415",
+   "edge_basis": "principal",
+   "fee_per_unit": 0.0,
+   "edge_all_in": 0.10361445783132531,
+   "qualified": true,
+   "runtime_admitted": false,
+   "eligibility": "eligible-exact (fresh-shoe benchmark)",
+   "probability_model": "fresh 8-deck shoe, two cards, Ace low",
+   "distribution_method": "exact",
+   "lifecycle": "one-event",
+   "stake_dependent": false,
+   "variance_per_unit": 9.953119465815067,
+   "variance_exact": "1714176/172225",
+   "max_profit_multiple": 11.0,
+   "outcome_distribution": [
+    [
+     0.9253012048192771,
+     -1.0
+    ],
+    [
+     0.0746987951807229,
+     11.0
+    ]
+   ],
+   "outcome_distribution_exact": [
+    [
+     "384/415",
+     "-1"
+    ],
+    [
+     "31/415",
+     "11"
+    ]
+   ],
+   "correlation_group": "dragon-tiger:deal",
+   "sources": [
+    "src/dragon_tiger/rules.rs:90-115",
+    "retired:economics/edge/math-catalog.md:191-201",
+    "research/economics/math-results.json:simple.dragon_tiger_*"
+   ],
+   "notes": "Includes suited ties (help-derived overlap)."
+  },
+  {
+   "game": "dragon-tiger",
+   "wager_id": "dragon-tiger.suited_tie",
+   "instances": [
+    "SuitedTie"
+   ],
+   "edge": 0.13975903614457832,
+   "edge_exact": "58/415",
+   "edge_basis": "principal",
+   "fee_per_unit": 0.0,
+   "edge_all_in": 0.13975903614457832,
+   "qualified": true,
+   "runtime_admitted": false,
+   "eligibility": "eligible-exact (fresh-shoe benchmark)",
+   "probability_model": "fresh 8-deck shoe, two cards, Ace low",
+   "distribution_method": "exact",
+   "lifecycle": "one-event",
+   "stake_dependent": false,
+   "variance_per_unit": 43.1322746407316,
+   "variance_exact": "7428456/172225",
+   "max_profit_multiple": 50.0,
+   "outcome_distribution": [
+    [
+     0.983132530120482,
+     -1.0
+    ],
+    [
+     0.016867469879518072,
+     50.0
+    ]
+   ],
+   "outcome_distribution_exact": [
+    [
+     "408/415",
+     "-1"
+    ],
+    [
+     "7/415",
+     "50"
+    ]
+   ],
+   "correlation_group": "dragon-tiger:deal",
+   "sources": [
+    "src/dragon_tiger/rules.rs:90-115",
+    "retired:economics/edge/math-catalog.md:191-201",
+    "research/economics/math-results.json:simple.dragon_tiger_*"
+   ],
+   "notes": "Same rank and suit, 50:1."
+  }
+ ]
+}
