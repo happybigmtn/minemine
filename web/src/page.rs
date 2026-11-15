@@ -529,6 +529,8 @@ impl Page {
                                 ("tips", Json::from(k.tips.to_string())),
                                 ("expires", Json::Int(k.expires as i64)),
                                 ("nonce", Json::Int(k.nonce as i64)),
+                                ("spent", Json::from(k.spent.to_string())),
+                                ("tipped", Json::from(k.tipped.to_string())),
                             ])
                         });
                         Json::obj([
