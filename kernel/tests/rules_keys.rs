@@ -953,3 +953,63 @@ fn winnings_paid_into_the_account_leave_by_tips_no_faster() {
     assert_eq!(c.key(u(2), k(2)).spent, 100 * MINE);
     c.refuse_by(u(2), k(2), enter(LOWEST), Refusal::OverLimit);
 }
+
+#[test]
+fn a_session_key_counts_a_books_jackpot_feed_against_its_daily_limit() {
+    // CASINO-GRILL, the jackpot feed and session keys: a book at a game with a pool takes its
+    // feed on top of its stake, and a key's day counts both, so no key spends past its own limit
+    // through the feed. The feed is still held to the pool's exact fraction (`check_feed`).
+    let mut c = chain();
+    let roulette = mine_kernel::GameId(100);
+    c.ok(vec![Item::Table(mine_kernel::TableInput::HousePool {
+        game: roulette,
+        terms: mine_kernel::PoolTerms {
+            feed_bps: 100,
+            reserve_bps: 2_000,
+            ceiling: 50 * MINE,
+            start: 5 * MINE,
+            end: mine_kernel::PoolEnd::Draw,
+        },
+    })]);
+    // A book of `stake` at an even-money bet, paying the pool 1% of it on top.
+    let book = |round: u64, stake: Amount, feed: Amount| TxBody::HouseBet {
+        round,
+        game: roulette,
+        stake,
+        most_stake: stake,
+        max_profit: stake,
+        cost: stake / 19,
+        cost_frac: 0,
+        long: false,
+        shared: None,
+        returns: Vec::new(),
+        feed,
+    };
+    let refused = |c: &mut Chain, item: Item, why: Refusal| {
+        let effects = c.block(vec![item]);
+        assert_eq!(effects, vec![Effect::Refused { item: 0, why }]);
+    };
+    c.to_day_start();
+    // 101 MINE a day: two books of 50 MINE and their feeds of half a MINE each, exactly.
+    let body = grant(k(1), PLAY, 101 * MINE, 0, c.s.height + 500);
+    c.run(u(1), body);
+    let before = c.held(u(1));
+    c.run_by(u(1), k(1), book(0, 50 * MINE, MINE / 2));
+    assert_eq!(c.key(u(1), k(1)).spent, 50 * MINE + MINE / 2);
+    c.run_by(u(1), k(1), book(1, 50 * MINE, MINE / 2));
+    assert_eq!(c.key(u(1), k(1)).spent, 101 * MINE);
+    assert_eq!(c.held(u(1)), before - 101 * MINE);
+    // At the limit, the least book there is, feed and all, is refused.
+    let item = c.by(u(1), k(1), book(2, MINE / 10, MINE / 1_000));
+    refused(&mut c, item, Refusal::OverLimit);
+    // A key whose limit is a book's stake alone may not stake it and feed the pool too.
+    let body = grant(k(2), PLAY, 50 * MINE, 0, c.s.height + 500);
+    c.run(u(2), body);
+    let item = c.by(u(2), k(2), book(2, 50 * MINE, MINE / 2));
+    refused(&mut c, item, Refusal::OverLimit);
+    // Inside its limit, a feed that is not the pool's exact fraction is still refused.
+    let item = c.by(u(2), k(2), book(2, 10 * MINE, 0));
+    refused(&mut c, item, Refusal::HousePool);
+    c.run_by(u(2), k(2), book(2, 10 * MINE, MINE / 10));
+    assert_eq!(c.key(u(2), k(2)).spent, 10 * MINE + MINE / 10);
+}
