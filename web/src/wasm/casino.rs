@@ -30,6 +30,13 @@ impl WebSession {
         self.0.read_casino(kind, number as u64, account, reply)
     }
 
+    /// The largest stake of each bet of a game now, from proven reads of the house and the
+    /// game's exposure at one height, with that height's verified block time.
+    #[wasm_bindgen(js_name = casinoLimits)]
+    pub fn casino_limits(&mut self, game: u32, bank: &str, exposure: &str) -> String {
+        self.0.casino_limits(game, bank, exposure)
+    }
+
     /// An account's EDGE settled to the last close from proven reads of the house, its EDGE leaf
     /// and the closes `edgeCloseDays` names.
     #[wasm_bindgen(js_name = edgeNow)]
@@ -66,17 +73,4 @@ pub fn casino_quote(game: u32, bets: &str) -> String {
 #[wasm_bindgen(js_name = casinoSettle)]
 pub fn casino_settle(game: u32, bets: &str, outcome: &str) -> String {
     Page::casino_settle(game, bets, outcome)
-}
-
-/// The largest stake each bet of a game would be accepted at, from the house's and the game's
-/// exposure leaves (hex).
-#[wasm_bindgen(js_name = casinoLargest)]
-pub fn casino_largest(
-    game: u32,
-    bank: &str,
-    exposure: &str,
-    genesis_ms: f64,
-    time_ms: f64,
-) -> String {
-    Page::casino_largest(game, bank, exposure, genesis_ms as u64, time_ms as u64)
 }

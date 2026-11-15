@@ -180,6 +180,55 @@ impl Page {
             .canonical()
     }
 
+    /// The largest stake of each bet of a game now, from proven reads alone: the house's leaf
+    /// and the game's exposure leaf (gateway `read` replies, proven present or proven absent) at
+    /// one height, the time of the block this session verified at that height, and the genesis
+    /// time and limits from the rules it checked (CASINO-GRILL findings 4 and 6). Nothing comes
+    /// from a gateway's word or the device's clock; `{"status":"proven",…}` or why not.
+    pub fn casino_limits(&mut self, game: u32, bank: &str, exposure: &str) -> String {
+        let out = (|| -> Result<Json, String> {
+            let bank_key = self.casino_key_of("bank", 0, "")?;
+            let exposure_key = self.casino_key_of("exposure", u64::from(game), "")?;
+            let (h1, bank_leaf) = match self.proven(&bank_key, bank)? {
+                Ok(x) => x,
+                Err(other) => return Ok(other),
+            };
+            let (h2, exposure_leaf) = match self.proven(&exposure_key, exposure)? {
+                Ok(x) => x,
+                Err(other) => return Ok(other),
+            };
+            if h1 != h2 {
+                return Err("the house and the exposure were proven at different heights".into());
+            }
+            let (genesis_ms, params) = self
+                .0
+                .casino_rules
+                .ok_or("the chain's rules are not checked yet")?;
+            let time_ms = self
+                .0
+                .light()
+                .time_at(h1)
+                .ok_or("no verified block at the proven height")?;
+            let house = bank_leaf
+                .as_deref()
+                .and_then(kcodec::read_house_bank)
+                .ok_or("no house leaf")?;
+            let table = match exposure_leaf.as_deref() {
+                None => Default::default(),
+                Some(b) => kcodec::read_house_exposure(b).ok_or("not an exposure leaf")?,
+            };
+            let mut j = limits_of(GameId(game), &params, &house, table, genesis_ms, time_ms);
+            if let Json::Obj(ref mut m) = j {
+                m.insert("status".into(), Json::from("proven"));
+                m.insert("height".into(), Json::Int(h1 as i64));
+                m.insert("timeMs".into(), Json::from(time_ms.to_string()));
+            }
+            Ok(j)
+        })();
+        out.unwrap_or_else(|e| Json::obj([status("bad"), ("error", Json::from(e))]))
+            .canonical()
+    }
+
     /// The days whose closes (`close` leaves) an EDGE leaf (hex, as `read_casino` of `edge`
     /// carried it) needs to be settled: each pending day and the day after.
     pub fn edge_close_days(edge_leaf: &str) -> Result<String, String> {
@@ -324,70 +373,52 @@ impl Page {
         out.unwrap_or_else(|e| Json::obj([("error", Json::from(e))]))
             .canonical()
     }
+}
 
-    /// The largest stake each bet of a game would be accepted at alone, from the house's leaf and
-    /// the game's exposure leaf (hex, as proven reads carried them; empty for none) at block time
-    /// `time_ms` of a chain whose genesis is `genesis_ms`: `{"headroom":…,"largest":[…]}`.
-    pub fn casino_largest(
-        game: u32,
-        bank: &str,
-        exposure: &str,
-        genesis_ms: u64,
-        time_ms: u64,
-    ) -> String {
-        let out = (|| -> Result<Json, String> {
-            let house = parse_hex(bank)
-                .as_deref()
-                .and_then(kcodec::read_house_bank)
-                .ok_or("not a house leaf")?;
-            let table = if exposure.is_empty() {
-                Default::default()
-            } else {
-                parse_hex(exposure)
-                    .as_deref()
-                    .and_then(kcodec::read_house_exposure)
-                    .ok_or("not an exposure leaf")?
-            };
-            let game = GameId(game);
-            let on = mine_kernel::house::game_bit(game).is_some_and(|b| house.games & b != 0);
-            let room = |long: bool| {
-                if on {
-                    mine_kernel::house::headroom_of(
-                        &HouseParams::settled(),
-                        &house,
-                        table,
-                        mine_kernel::house::hour_at(genesis_ms, time_ms),
-                        long,
-                    )
-                } else {
-                    0
-                }
-            };
-            // A bet above 100 times is held to A1 at 0.5%.
-            let largest: BTreeMap<u64, u128> = mine_house::games::catalogue(game)
-                .iter()
-                .map(|e| {
-                    let long = e.pays + 1 > mine_kernel::house::LONG_RETURN;
-                    let most = (room(long) / e.pays.max(1)).min(mine_house::games::MOST_STAKE);
-                    (e.kind, most - most % mine_house::games::QUANTUM)
-                })
-                .collect();
-            let room = room(false);
-            Ok(Json::obj([
-                ("on", Json::Bool(on)),
-                ("headroom", Json::from(room.to_string())),
-                (
-                    "largest",
-                    Json::Arr(
-                        largest
-                            .values()
-                            .map(|v| Json::from(v.to_string()))
-                            .collect(),
-                    ),
-                ),
-            ]))
-        })();
-        out.unwrap_or_else(|e| Json::obj([("error", Json::from(e))]))
-            .canonical()
-    }
+/// The largest stake of each bet of a game, by the kernel's rule, from the house's leaf and the
+/// game's exposure at block time `time_ms` of a chain whose genesis is `genesis_ms`.
+fn limits_of(
+    game: GameId,
+    params: &HouseParams,
+    house: &mine_kernel::HouseBank,
+    table: mine_kernel::Exposure,
+    genesis_ms: u64,
+    time_ms: u64,
+) -> Json {
+    let on = mine_kernel::house::game_bit(game).is_some_and(|b| house.games & b != 0);
+    let room = |long: bool| {
+        if on {
+            mine_kernel::house::headroom_of(
+                params,
+                house,
+                table,
+                mine_kernel::house::hour_at(genesis_ms, time_ms),
+                long,
+            )
+        } else {
+            0
+        }
+    };
+    // A bet above 100 times is held to A1 at 0.5%.
+    let largest: BTreeMap<u64, u128> = mine_house::games::catalogue(game)
+        .iter()
+        .map(|e| {
+            let long = e.pays + 1 > mine_kernel::house::LONG_RETURN;
+            let most = (room(long) / e.pays.max(1)).min(mine_house::games::MOST_STAKE);
+            (e.kind, most - most % mine_house::games::QUANTUM)
+        })
+        .collect();
+    Json::obj([
+        ("on", Json::Bool(on)),
+        ("headroom", Json::from(room(false).to_string())),
+        (
+            "largest",
+            Json::Arr(
+                largest
+                    .values()
+                    .map(|v| Json::from(v.to_string()))
+                    .collect(),
+            ),
+        ),
+    ])
 }

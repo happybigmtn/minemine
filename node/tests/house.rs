@@ -95,6 +95,7 @@ fn a_roulette_book_settles_from_the_next_views_seed_and_earns_its_edge() {
         &player,
         book(ROULETTE, &[(seventeen, MINE), (red, MINE)]),
     )]);
+    let sent: [u8; 32] = txs[0].id().as_ref().try_into().unwrap();
     ok(&sim.block(200, txs));
     assert_eq!(sim.chain.kernel.accounts[&who].mine, before - 2 * MINE);
     let open = sim
@@ -110,6 +111,8 @@ fn a_roulette_book_settles_from_the_next_views_seed_and_earns_its_edge() {
     assert_eq!(open.quote.max_profit, 34 * MINE);
     until_settled(&mut sim);
     let record = &sim.chain.houses.recent(&who)[0];
+    // The record names the transaction that sent its book (CASINO-GRILL finding 5).
+    assert_eq!(record.tx, sent);
     let returned: u128 = record.returns.iter().sum();
     let pocket = mine_edge_rules::american_roulette::Pocket::from_index(record.outcome[0]);
     let expect = mine_house::round::settle(

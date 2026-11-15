@@ -103,6 +103,9 @@ pub struct Round {
     pub choice: Option<u8>,
     /// The shared round it is a book of.
     pub shared: Option<u64>,
+    /// The id of the transaction that sent its book: what links a settled record to the book a
+    /// device sent (CASINO-GRILL finding 5).
+    pub tx: [u8; 32],
     /// What it drew and returns, once decided and until the kernel has paid it.
     pub settled: Option<Settled>,
 }
@@ -142,6 +145,8 @@ pub struct Shared {
 pub struct Record {
     /// The round.
     pub id: u64,
+    /// The id of the transaction that sent its book.
+    pub tx: [u8; 32],
     /// The game.
     pub game: GameId,
     /// The bets.
@@ -635,11 +640,13 @@ impl Houses {
             .unwrap_or(self.next_round)
     }
 
-    /// The book [`Houses::prepare`] made is item `item` of the block, by `account`.
+    /// The book [`Houses::prepare`] made is item `item` of the block, by `account`, sent by the
+    /// transaction whose id is `tx`.
     pub fn placed(
         &mut self,
         item: usize,
         account: AccountId,
+        tx: [u8; 32],
         call: &HouseBet,
         body: &TxBody,
         ctx: &Ctx,
@@ -690,6 +697,7 @@ impl Houses {
                 shown: Vec::new(),
                 choice: None,
                 shared,
+                tx,
                 settled: None,
             },
         });
@@ -858,6 +866,7 @@ impl Houses {
                 0,
                 Record {
                     id,
+                    tx: r.tx,
                     game: r.game,
                     bets: r.bets,
                     returns: settled.returns,
@@ -1009,6 +1018,7 @@ pub fn encode_round(r: &Round) -> Vec<u8> {
             w.u64(id);
         }
     }
+    w.fixed(&r.tx);
     match r.stage {
         Stage::Seed { target } => {
             w.u8(0);
@@ -1072,6 +1082,7 @@ pub fn decode_round(bytes: &[u8]) -> Option<Round> {
         1 => Some(r.u64()?),
         _ => return None,
     };
+    let tx = r.arr()?;
     let stage = match r.u8()? {
         0 => Stage::Seed {
             target: SeedId {
@@ -1109,6 +1120,7 @@ pub fn decode_round(bytes: &[u8]) -> Option<Round> {
         shown,
         choice,
         shared,
+        tx,
         settled,
     })
 }
@@ -1199,6 +1211,7 @@ pub fn encode_records(list: &[Record]) -> Vec<u8> {
     w.u32(list.len() as u32);
     for x in list {
         w.u64(x.id);
+        w.fixed(&x.tx);
         w.u32(x.game.0);
         write_bets(&mut w, &x.bets);
         write_amounts(&mut w, &x.returns);
@@ -1218,6 +1231,7 @@ pub fn decode_records(bytes: &[u8]) -> Option<Vec<Record>> {
     for _ in 0..r.count(8)? {
         out.push(Record {
             id: r.u64()?,
+            tx: r.arr()?,
             game: GameId(r.u32()?),
             bets: read_bets(&mut r)?,
             returns: read_amounts(&mut r)?,

@@ -139,6 +139,9 @@ pub struct Light {
     roots: BTreeMap<u64, Hash>,
     /// Digests of verified blocks, by height.
     digests: BTreeMap<u64, Digest>,
+    /// Times of verified blocks, by height: a figure worked out at a proven height takes its
+    /// clock from here, never from a gateway's word or the device's clock.
+    times: BTreeMap<u64, u64>,
     held: BTreeMap<Digest, Block>,
     rng: StdRng,
     /// Certificates checked.
@@ -158,6 +161,7 @@ impl Light {
             verifiers: BTreeMap::new(),
             roots: BTreeMap::new(),
             digests: BTreeMap::new(),
+            times: BTreeMap::new(),
             held: BTreeMap::new(),
             rng: StdRng::seed_from_u64(1),
             certificates: 0,
@@ -174,6 +178,7 @@ impl Light {
             verifiers: BTreeMap::new(),
             roots: BTreeMap::new(),
             digests: BTreeMap::new(),
+            times: BTreeMap::new(),
             held: BTreeMap::new(),
             rng: StdRng::seed_from_u64(1),
             certificates: 0,
@@ -226,6 +231,11 @@ impl Light {
     /// The verified state root at a height.
     pub fn root_at(&self, height: u64) -> Option<Hash> {
         self.roots.get(&height).copied()
+    }
+
+    /// The time of the verified block at a height.
+    pub fn time_at(&self, height: u64) -> Option<u64> {
+        self.times.get(&height).copied()
     }
 
     /// Take the next handoff. It must be signed by the key of the last term the client holds
@@ -286,11 +296,13 @@ impl Light {
         let mut heights = vec![block.height];
         self.roots.insert(block.height, block.state_root);
         self.digests.insert(block.height, digest);
+        self.times.insert(block.height, block.timestamp);
         let mut parent = block.parent;
         while let Some(ancestor) = self.held.remove(&parent) {
             heights.push(ancestor.height);
             self.roots.insert(ancestor.height, ancestor.state_root);
             self.digests.insert(ancestor.height, parent);
+            self.times.insert(ancestor.height, ancestor.timestamp);
             parent = ancestor.parent;
         }
         let newest = block.height;
@@ -298,6 +310,7 @@ impl Light {
         while self.roots.len() > 4_096 {
             self.roots.pop_first();
             self.digests.pop_first();
+            self.times.pop_first();
         }
         heights.reverse();
         Ok(Seen::Final(heights))

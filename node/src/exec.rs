@@ -1839,8 +1839,9 @@ impl Chain {
                                 next: after,
                                 seeds: &next.seeds,
                             };
+                            let id: [u8; 32] = tx.id().as_ref().try_into().unwrap_or([0; 32]);
                             next.houses
-                                .placed(items.len() - 1, signer, bet, &body, &ctx);
+                                .placed(items.len() - 1, signer, id, bet, &body, &ctx);
                             Ok(Some(items.len() - 1))
                         }
                     },

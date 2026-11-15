@@ -124,6 +124,7 @@ pub fn round(r: &Round) -> Json {
         ("height", Json::Str(r.height.to_string())),
         ("step", Json::Int(i64::from(r.step))),
         ("shown", Json::Str(hex(&r.shown))),
+        ("tx", Json::Str(hex(&r.tx))),
         (
             "shared",
             r.shared.map_or(Json::Null, |id| Json::Str(id.to_string())),
@@ -160,6 +161,7 @@ pub fn shared(s: &Shared) -> Json {
 pub fn record(x: &Record) -> Json {
     Json::obj([
         ("id", Json::Str(x.id.to_string())),
+        ("tx", Json::Str(hex(&x.tx))),
         ("game", Json::Int(i64::from(x.game.0))),
         ("bets", bets(&x.bets)),
         (

@@ -198,20 +198,46 @@ fn a_page_bets_reads_the_house_and_settles_its_edge_from_proven_leaves() {
         mine_house::view::edge(&chain_view).canonical()
     );
 
-    // The largest stake from the proven house leaf is the chain's own figure.
-    let bank_leaf = field(&reply(&world, &bank_key), &["leaf"])
-        .as_str()
-        .unwrap()
-        .to_string();
+    // The largest stake from proven leaves is the chain's own figure, at the proven height's
+    // verified block time and the checked rules' genesis (CASINO-GRILL findings 4 and 6).
+    let exposure_key = page.casino_key("exposure", 100, "").unwrap();
     let k = &world.sim.chain.kernel;
-    let largest = Page::casino_largest(100, &bank_leaf, "", k.params.genesis_ms, k.time_ms);
+    let limits = page.casino_limits(
+        100,
+        &reply(&world, &bank_key),
+        &reply(&world, &exposure_key),
+    );
     assert_eq!(
-        field(&largest, &["largest"]).as_arr().unwrap()[153],
+        field(&limits, &["status"]).as_str(),
+        Some("proven"),
+        "{limits}"
+    );
+    assert_eq!(
+        field(&limits, &["timeMs"]).as_str(),
+        Some(k.time_ms.to_string().as_str())
+    );
+    assert_eq!(
+        field(&limits, &["largest"]).as_arr().unwrap()[153],
         Json::from(
             mine_house::view::largest_stake(k, mine_house::games::ROULETTE, 153)
                 .unwrap()
                 .to_string()
         )
+    );
+    // An exposure reply that does not prove is no figure at all, never "no exposure".
+    let mut forged = Json::parse(&reply(&world, &exposure_key)).unwrap();
+    if let Json::Obj(ref mut m) = forged {
+        m.insert("proof".into(), Json::from("00"));
+    }
+    let bad = page.casino_limits(100, &reply(&world, &bank_key), &forged.canonical());
+    assert_eq!(field(&bad, &["status"]).as_str(), Some("bad"), "{bad}");
+    assert!(field(&bad, &["largest"]).as_arr().is_none());
+    // Nor does a reply for another key stand in for the exposure.
+    let wrong = page.casino_limits(100, &reply(&world, &bank_key), &reply(&world, &bank_key));
+    assert_ne!(
+        field(&wrong, &["status"]).as_str(),
+        Some("proven"),
+        "{wrong}"
     );
 
     // A claim with nothing accrued is signed and refused by the kernel, in the general lane.
