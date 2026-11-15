@@ -3,7 +3,7 @@
 //! proved by enumerating every run of flips through the rules module; every ride's C; and, for
 //! single bets at every rung and for mixed books, the best and the worst policy over every TAKE and
 //! every ride solved exactly, each crediting C equal to the house's exact expectation: E[returned]
-//! + E[C credited] = staked. Then the round through `Game::open` and `Game::act` from real seeds:
+//! plus E[C credited] equals the stake. Then the round through `Game::open` and `Game::act` from real seeds:
 //! flips drawn at the step that shows them, the ride's C in the step's charges.
 
 use mine_core::keccak256;
@@ -41,7 +41,7 @@ impl Rat {
         Rat::new(self.0 * (d / self.1) + o.0 * (d / o.1), d)
     }
     fn half(self) -> Rat {
-        if self.0 % 2 == 0 {
+        if self.0.is_multiple_of(2) {
             Rat(self.0 / 2, self.1)
         } else {
             Rat::new(self.0, self.1 * 2)
