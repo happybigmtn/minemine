@@ -88,6 +88,14 @@ impl WebSession {
         self.0.casino_limits(game, bank, exposure)
     }
 
+    /// The most one tap of a passkey may grant a session key now (its daily limit and its
+    /// tips), from a proven read of the kernel's globals leaf (`kg`) and the checked rules: the
+    /// page asks for no more.
+    #[wasm_bindgen(js_name = promptCeilings)]
+    pub fn prompt_ceilings(&mut self, globals: &str) -> String {
+        self.0.prompt_ceilings(globals)
+    }
+
     /// An account's EDGE settled to the last close from proven reads of the house, its EDGE leaf
     /// and the closes `edgeCloseDays` names.
     #[wasm_bindgen(js_name = edgeNow)]
@@ -124,6 +132,12 @@ pub fn casino_quote(game: u32, bets: &str) -> String {
 #[wasm_bindgen(js_name = casinoSettle)]
 pub fn casino_settle(game: u32, bets: &str, outcome: &str) -> String {
     Page::casino_settle(game, bets, outcome)
+}
+
+/// Each bet's gross on a drawn outcome with its round's strikes, for a game with lightning.
+#[wasm_bindgen(js_name = casinoSettleStruck)]
+pub fn casino_settle_struck(game: u32, bets: &str, outcome: &str, strike: &str) -> String {
+    Page::casino_settle_struck(game, bets, outcome, strike)
 }
 
 /// A Span (Blackjack) round replayed by the rules, with the true odds at a choice.

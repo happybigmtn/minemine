@@ -979,7 +979,46 @@ pub struct Market {
 /// The market from the globals leaf ([`globals`]): the fields up to the incentives, in the
 /// order `globals` writes them. The rest of the leaf is not read.
 pub fn read_market(leaf: &[u8]) -> Option<Market> {
+    market_from(&mut Reader::new(leaf))
+}
+
+/// The ladder from the globals leaf ([`globals`]): what the buy-ins stand at, and with them every
+/// figure counted in lowest buy-ins, such as the most a passkey may grant a session key at once
+/// (`State::prompt_ceilings`). Read past the market, in the order `globals` writes them.
+pub fn read_ladder(leaf: &[u8]) -> Option<mine_kernel::state::Ladder> {
     let mut r = Reader::new(leaf);
+    market_from(&mut r)?;
+    // The revenue: eight sums, whether a day waits, the epoch it pays.
+    for _ in 0..8 {
+        r.u128()?;
+    }
+    r.bool()?;
+    r.u64()?;
+    // The ending.
+    r.u64()?;
+    r.bool()?;
+    r.u64()?;
+    for _ in 0..r.count_of(1)? {
+        if r.u8()? == 2 {
+            r.arr::<32>()?;
+        }
+    }
+    for _ in 0..r.count_of(32)? {
+        r.arr::<32>()?;
+    }
+    // The block's batch, empty between blocks.
+    if r.count()? != 0 {
+        return None;
+    }
+    Some(mine_kernel::state::Ladder {
+        moves: r.u8()?,
+        since_day: r.u64()?,
+        share_sum: r.u128()?,
+        minutes: r.u64()?,
+    })
+}
+
+fn market_from(r: &mut Reader<'_>) -> Option<Market> {
     let (height, time_ms, epoch, day) = (r.u64()?, r.u64()?, r.u64()?, r.u64()?);
     let (genesis, mined, treasury_credit, burned) = (r.u128()?, r.u128()?, r.u128()?, r.u128()?);
     let (embers, embers_destroyed, unchecked, owed) = (r.u128()?, r.u128()?, r.u128()?, r.u128()?);

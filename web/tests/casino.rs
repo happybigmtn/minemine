@@ -640,3 +640,51 @@ fn a_page_climbs_evermore_reads_the_stair_from_its_proven_leaf_and_steps_off() {
         "{back}"
     );
 }
+
+/// The proofs and keys review: the page learns what a passkey may grant a session key at once
+/// from proven leaves alone (the kernel's globals leaf for the ladder, the checked rules for the
+/// prompt's lowest buy-ins), equal to the kernel's `prompt_ceilings`, and the page's own grant
+/// of 10,000 MINE a day is within it at genesis. Once the ladder moves the ceiling falls tenfold,
+/// so a page that asked for a fixed 10,000 would be refused `OverCeiling`: it asks for at most
+/// what this read says.
+#[test]
+fn the_page_reads_the_passkey_ceiling_from_proven_leaves() {
+    let mut world = World::new(local());
+    let key = world.sim.local.player_key(3);
+    let mut page = Page::new(&world.anchor(), &key_hex(&key)).unwrap();
+    page.describe(&world.description().canonical()).unwrap();
+    let sub = Subscription {
+        on: true,
+        full: true,
+        watch: page.0.watch(),
+        ..Subscription::default()
+    };
+    let message = block_message(&world.step(Vec::new(), true), &sub);
+    page.block(&message.canonical());
+    let globals = hex(&mine_node::exec::globals_key());
+    let read = page.prompt_ceilings(&reply(&world, &globals));
+    assert_eq!(field(&read, &["status"]).as_str(), Some("proven"), "{read}");
+    let (limit, tips) = world.sim.chain.kernel.prompt_ceilings();
+    assert_eq!(field(&read, &["limit"]).as_str(), Some(limit.to_string().as_str()));
+    assert_eq!(field(&read, &["tips"]).as_str(), Some(tips.to_string().as_str()));
+    assert!(limit >= 10_000 * mine_kernel::MINE, "the page's grant is within it at genesis");
+    // A forged leaf does not prove.
+    let mut forged = Json::parse(&reply(&world, &globals)).unwrap();
+    if let Json::Obj(m) = &mut forged {
+        m.insert("leaf".into(), Json::from("00"));
+    }
+    let bad = page.prompt_ceilings(&forged.canonical());
+    assert_ne!(field(&bad, &["status"]).as_str(), Some("proven"), "{bad}");
+    // The ladder as the globals leaf carries it, read back, at any number of moves.
+    let mut k = world.sim.chain.kernel.clone();
+    for moves in 0..4u8 {
+        k.ladder.moves = moves;
+        let leaf = mine_node::kcodec::globals(&k);
+        assert_eq!(mine_node::kcodec::read_ladder(&leaf), Some(k.ladder));
+        let (limit, _) = k.prompt_ceilings();
+        assert_eq!(
+            limit,
+            k.buy_in(0).unwrap() * u128::from(k.params.prompt_limit_buy_ins)
+        );
+    }
+}

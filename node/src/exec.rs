@@ -928,6 +928,9 @@ impl Chain {
     /// account that never authorised it, and such a transaction must cost the account nothing.
     pub fn may_sign(&self, tx: &Tx) -> Result<(), String> {
         let (account, height) = (AccountId(tx.signer), self.head.height + 1);
+        if !tx.live_at(height) {
+            return Err("node/expired".into());
+        }
         let not_owner = || format!("kernel/{:?}", mine_kernel::Refusal::NotOwner);
         if let Some((owner, home)) = tx.proved() {
             if !matches!(
@@ -1860,7 +1863,12 @@ impl Chain {
                 (None, Some((by, home))) => Item::Owner { by, home, tx },
                 (None, None) => Item::Tx(tx),
             };
-            let verdict: Result<Option<usize>, String> = if !tx.call.counted() && tx.nonce != 0 {
+            // A transaction past the last height its signer gave it is refused before anything
+            // of it counts: its nonce, its allowance and its call are as if it never came, so a
+            // gateway that held it cannot land it late (the proofs and keys review, 2026-11-15).
+            let verdict: Result<Option<usize>, String> = if !tx.live_at(block.height) {
+                Err("node/expired".into())
+            } else if !tx.call.counted() && tx.nonce != 0 {
                 Err("node/nonce-not-zero".into())
             } else if let (false, Err(why)) = (kernels, self.may_sign(tx)) {
                 Err(why)

@@ -564,6 +564,9 @@ pub struct Session {
     /// session checked: the only clock origin, limits and day a casino figure shown as proven is
     /// worked out with.
     pub casino_rules: Option<(u64, mine_kernel::HouseParams, u64)>,
+    /// What one tap of a passkey may grant a session key a day, in lowest buy-ins: its spend and
+    /// its tips (`promptLimitBuyIns`, `promptTipsBuyIns`), from the rules this session checked.
+    pub prompt_buy_ins: Option<(u128, u128)>,
 }
 
 /// The genesis time, the house's limits and the day's length (`epochMs x dayEpochs`) from a
@@ -727,6 +730,7 @@ impl Session {
             bad: 0,
             island: island::Island::default(),
             casino_rules: None,
+            prompt_buy_ins: None,
         }
     }
 
@@ -776,6 +780,7 @@ impl Session {
             session: None,
             owner: Some(proof),
             nonce,
+            until: None,
             call,
             signature,
         };
@@ -873,6 +878,13 @@ impl Session {
         });
         self.island.fee_bps = bps(frozen, "swapFeeBps");
         self.casino_rules = casino_rules(params);
+        let buy_ins = |k: &str| -> Option<u128> {
+            let v = params.get(k)?;
+            v.as_int()
+                .and_then(|i| u128::try_from(i).ok())
+                .or_else(|| v.as_str()?.parse().ok())
+        };
+        self.prompt_buy_ins = buy_ins("promptLimitBuyIns").zip(buy_ins("promptTipsBuyIns"));
         self.tiers = params
             .get("tiers")
             .and_then(Json::as_arr)
@@ -934,6 +946,7 @@ impl Session {
             session,
             owner: None,
             nonce,
+            until: None,
             call,
             signature: signature.to_vec(),
         };

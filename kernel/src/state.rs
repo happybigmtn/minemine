@@ -842,8 +842,9 @@ pub struct Ending {
 }
 
 /// Ten to the power of the ladder's moves. A move is made only while it divides every buy-in
-/// exactly, so this never passes the lowest opening buy-in.
-pub(crate) fn ladder_divisor(moves: u8) -> Amount {
+/// exactly, so this never passes the lowest opening buy-in. Public so that a light client works
+/// out a buy-in as the ladder stands from a proven ladder (`State::buy_in`).
+pub fn ladder_divisor(moves: u8) -> Amount {
     let mut d: Amount = 1;
     let mut i = 0;
     while i < moves && i < 38 {

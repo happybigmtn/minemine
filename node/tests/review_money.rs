@@ -463,3 +463,67 @@ fn a_session_key_with_the_play_scope_may_take_from_the_hearth() {
     assert!(out.receipts[0].ok, "{}", out.receipts[0].why);
     assert_eq!(sim.chain.kernel.accounts[&who].mine, before + due);
 }
+
+/// The proofs and keys review: a signed transaction may carry the last height it may land at
+/// (`types::UNTIL_MARK`), signed with the rest. The chain carries it up to that height and
+/// refuses it after (`node/expired`) before its nonce counts, so the next transaction at the same
+/// nonce lands; the mempool will not take it; its bytes round-trip; changing the height breaks
+/// the signature; and a transaction without one is exactly as before.
+#[test]
+fn a_transaction_past_its_last_height_is_refused_and_spends_nothing() {
+    use mine_kernel::{Asset, TxBody};
+    use mine_node::types::Tx;
+    let mut sim = sim(false);
+    let from = sim.local.player_key(0);
+    let to = account(&sim.local.player_key(1));
+    let who = account(&from);
+    let pay = |amount| {
+        Call::Kernel(TxBody::Transfer {
+            to,
+            asset: Asset::Mine,
+            amount,
+            tag: 0,
+        })
+    };
+    let id = sim.chain.config.chain_id;
+    let next = sim.chain.head.height + 1;
+    let nonce = sim.chain.kernel.accounts[&who].nonce;
+    // Valid until the very block it lands in: carried.
+    let tx = Tx::sign_until(&id, &from, nonce, next, pay(MINE));
+    assert_eq!(Tx::decode(&tx.encode()), Some(tx.clone()), "it round-trips");
+    assert!(tx.verify(&id, &sim.chain.config.wallet));
+    let mut forged = tx.clone();
+    forged.until = Some(next + 1_000);
+    assert!(!forged.verify(&id, &sim.chain.config.wallet), "the height is signed");
+    let mut bare = tx.clone();
+    bare.until = None;
+    assert!(!bare.verify(&id, &sim.chain.config.wallet), "and cannot be dropped");
+    assert!(sim.block(200, vec![tx]).receipts[0].ok);
+    // One whose last height has passed: refused, its nonce not spent, out of the mempool.
+    let nonce = sim.chain.kernel.accounts[&who].nonce;
+    let late = Tx::sign_until(&id, &from, nonce, sim.chain.head.height, pay(2 * MINE));
+    assert_eq!(sim.chain.may_sign(&late), Err("node/expired".into()));
+    let balance = sim.chain.kernel.accounts[&to].mine;
+    let out = sim.block(200, vec![late]);
+    assert!(!out.receipts[0].ok);
+    assert_eq!(out.receipts[0].why, "node/expired");
+    assert_eq!(sim.chain.kernel.accounts[&who].nonce, nonce, "its nonce is not spent");
+    assert_eq!(sim.chain.kernel.accounts[&to].mine, balance);
+    // The page's next transaction at that nonce, without a height, lands as before.
+    let txs = sim.sign(vec![(&from, pay(3 * MINE))]);
+    assert_eq!(txs[0].until, None);
+    assert!(sim.block(200, txs).receipts[0].ok);
+    assert_eq!(sim.chain.kernel.accounts[&to].mine, balance + 3 * MINE);
+    // A nonce-0 call, a session key's: the same rule.
+    let height = sim.chain.head.height;
+    let act = Tx::sign_for_until(
+        &id,
+        who.0,
+        &ed25519::PrivateKey::from_seed(77),
+        0,
+        height,
+        act(0, 0, 0),
+    );
+    let out = sim.block(200, vec![act]);
+    assert_eq!(out.receipts[0].why, "node/expired");
+}

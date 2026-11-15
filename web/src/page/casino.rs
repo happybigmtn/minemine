@@ -273,6 +273,42 @@ impl Page {
             .canonical()
     }
 
+    /// The most one tap of a passkey may grant a session key now, from proven reads alone: the
+    /// kernel's globals leaf (a gateway's `read` reply for the key `kg`), whose ladder says what
+    /// the lowest buy-in stands at, and the rules this session checked, which say how many lowest
+    /// buy-ins a prompt may grant (`State::prompt_ceilings`). The page asks for no more than
+    /// `limit` a day and `tips` of tips: a grant above them is refused `OverCeiling`, and the
+    /// ceiling falls tenfold each time the ladder moves (the proofs and keys review, 2026-11-15).
+    /// `{"status":"proven","height":…,"limit":"…","tips":"…","lowestBuyIn":"…","moves":…}` or why
+    /// not.
+    pub fn prompt_ceilings(&mut self, globals: &str) -> String {
+        let out = (|| -> Result<Json, String> {
+            let key = mine_node::exec::globals_key();
+            let (height, leaf) = match self.proven(&key, globals)? {
+                Ok(x) => x,
+                Err(other) => return Ok(other),
+            };
+            let leaf = leaf.ok_or("the kernel's globals leaf is absent")?;
+            let ladder = mine_node::kcodec::read_ladder(&leaf).ok_or("the ladder does not read")?;
+            let (limit, tips) = self
+                .0
+                .prompt_buy_ins
+                .ok_or("the chain's rules are not checked yet")?;
+            let opening = self.0.buy_in(0).ok_or("the chain's rules are not checked yet")?;
+            let lowest = opening / mine_kernel::state::ladder_divisor(ladder.moves);
+            Ok(Json::obj([
+                status("proven"),
+                ("height", Json::Int(height as i64)),
+                ("limit", Json::Str(lowest.saturating_mul(limit).to_string())),
+                ("tips", Json::Str(lowest.saturating_mul(tips).to_string())),
+                ("lowestBuyIn", Json::Str(lowest.to_string())),
+                ("moves", Json::Int(i64::from(ladder.moves))),
+            ]))
+        })();
+        out.unwrap_or_else(|e| Json::obj([status("bad"), ("error", Json::from(e))]))
+            .canonical()
+    }
+
     /// The largest stake of each bet of a game now, from proven reads alone: the house's leaf
     /// and the game's exposure leaf (gateway `read` replies, proven present or proven absent) at
     /// one height, the time of the block this session verified at that height, and the genesis
@@ -575,6 +611,45 @@ impl Page {
             let o = parse_hex(outcome).ok_or("the outcome is not hex")?;
             // The rules take the outcome as their input: any game's, by its own module.
             let s = mine_house::round::settle(GameId(game), &list, &o)
+                .ok_or("not a valid book, or not an outcome of this game")?;
+            Ok(Json::obj([
+                (
+                    "returns",
+                    Json::Arr(
+                        s.returns
+                            .iter()
+                            .map(|v| Json::from(v.to_string()))
+                            .collect(),
+                    ),
+                ),
+                ("returned", Json::from(s.returned().to_string())),
+            ]))
+        })();
+        out.unwrap_or_else(|e| Json::obj([("error", Json::from(e))]))
+            .canonical()
+    }
+
+    /// Each bet's gross on a drawn outcome with its round's strikes (`docs/design/LIGHTNING.md`):
+    /// `strike` is the record's list, one multiple per table of the game's tempers, as a JSON
+    /// array (`[1, 4]`); an empty list is a round with no lightning, the same as `casinoSettle`.
+    /// What the chain paid, worked out again from the rules for the page to stage.
+    pub fn casino_settle_struck(game: u32, bets: &str, outcome: &str, strike: &str) -> String {
+        let out = (|| -> Result<Json, String> {
+            let list = bets_of(bets)?;
+            let o = parse_hex(outcome).ok_or("the outcome is not hex")?;
+            let strikes: Vec<u32> = match Json::parse(strike).map_err(|_| "not JSON")? {
+                Json::Arr(a) => a
+                    .iter()
+                    .map(|m| m.as_int().and_then(|i| u32::try_from(i).ok()))
+                    .collect::<Option<_>>()
+                    .ok_or("a strike is a list of whole multiples")?,
+                _ => return Err("a strike is a list of whole multiples".into()),
+            };
+            let g = mine_house::games::game(GameId(game)).ok_or("no such game")?;
+            if !strikes.is_empty() && strikes.len() != g.tempers().len() {
+                return Err("one multiple for each of the game's tables".into());
+            }
+            let s = mine_house::round::settle_struck(g, &list, &o, &strikes)
                 .ok_or("not a valid book, or not an outcome of this game")?;
             Ok(Json::obj([
                 (

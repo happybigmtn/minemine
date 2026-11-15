@@ -47,6 +47,12 @@ pub const CHAIN_LANE: usize = 64;
 /// proof is marked by (`wallet::OWNER_MARK`).
 pub const SESSION_MARK: u8 = 0x20;
 
+/// The byte that says a transaction carries the last height it may land at, where a call's tag
+/// would be, after a session key or an owner's proof: the height's 8 bytes follow, and then the
+/// call. No call has this tag. A transaction without it may land at any height, as before
+/// (`docs/build/HOUSE-API.md`, "Valid until"; the proofs and keys review of 2026-11-15).
+pub const UNTIL_MARK: u8 = 0x22;
+
 /// The fewest bytes a transaction is: signer, nonce, a one-byte call and the signature.
 pub const MIN_TX_BYTES: usize = 32 + 8 + 1 + 64;
 /// The fewest bytes a seed takes in a block: its length and one byte.
@@ -611,6 +617,10 @@ pub struct Tx {
     pub owner: Option<Proof>,
     /// The signer's nonce for a counted call, or the session key's own; 0 otherwise.
     pub nonce: u64,
+    /// The last height it may land at, if its signer set one: the chain refuses it in any later
+    /// block (`node/expired`), before its nonce or anything else of it counts, so a gateway that
+    /// held it cannot land it late. Signed with the rest.
+    pub until: Option<u64>,
     /// What it asks for.
     pub call: Call,
     /// The signature, 64 bytes: ed25519, or for a passkey's proof ECDSA over P-256 as `r ‖ s`.
@@ -629,6 +639,21 @@ impl Tx {
         nonce: u64,
         call: &Call,
     ) -> Vec<u8> {
+        Self::signed_bytes_until(chain_id, signer, session, nonce, None, call)
+    }
+
+    /// The bytes a signature is over, with the last height the transaction may land at: the same
+    /// as [`Tx::signed_bytes`], with [`UNTIL_MARK`] and the height before the call. Without a
+    /// height they are exactly [`Tx::signed_bytes`]'s, so every signature made before this
+    /// existed still holds.
+    pub fn signed_bytes_until(
+        chain_id: &Hash,
+        signer: &Key,
+        session: Option<&Key>,
+        nonce: u64,
+        until: Option<u64>,
+        call: &Call,
+    ) -> Vec<u8> {
         let mut w = Writer::default();
         w.fixed(chain_id);
         w.fixed(signer);
@@ -637,8 +662,69 @@ impl Tx {
             w.u8(SESSION_MARK);
             w.fixed(key);
         }
+        if let Some(h) = until {
+            w.u8(UNTIL_MARK);
+            w.u64(h);
+        }
         call.write(&mut w);
         w.0
+    }
+
+    /// Whether the transaction may land in a block at `height`: it names no last height, or one
+    /// at or above it.
+    pub fn live_at(&self, height: u64) -> bool {
+        self.until.is_none_or(|u| height <= u)
+    }
+
+    /// Sign a call with the account's own key, valid until `until` (the last height it may land
+    /// at).
+    pub fn sign_until(
+        chain_id: &Hash,
+        key: &ed25519::PrivateKey,
+        nonce: u64,
+        until: u64,
+        call: Call,
+    ) -> Tx {
+        let signer = key_of(&key.public_key());
+        let signature = key.sign(
+            TX_NAMESPACE,
+            &Self::signed_bytes_until(chain_id, &signer, None, nonce, Some(until), &call),
+        );
+        Tx {
+            signer,
+            session: None,
+            owner: None,
+            nonce,
+            until: Some(until),
+            call,
+            signature: signature.encode().to_vec(),
+        }
+    }
+
+    /// Sign a call for `account` with a session key, valid until `until`. `nonce` is the session
+    /// key's.
+    pub fn sign_for_until(
+        chain_id: &Hash,
+        account: Key,
+        key: &ed25519::PrivateKey,
+        nonce: u64,
+        until: u64,
+        call: Call,
+    ) -> Tx {
+        let session = key_of(&key.public_key());
+        let signature = key.sign(
+            TX_NAMESPACE,
+            &Self::signed_bytes_until(chain_id, &account, Some(&session), nonce, Some(until), &call),
+        );
+        Tx {
+            signer: account,
+            session: Some(session),
+            owner: None,
+            nonce,
+            until: Some(until),
+            call,
+            signature: signature.encode().to_vec(),
+        }
     }
 
     /// Sign a call with the account's or the operator's own key.
@@ -653,6 +739,7 @@ impl Tx {
             session: None,
             owner: None,
             nonce,
+            until: None,
             call,
             signature: signature.encode().to_vec(),
         }
@@ -664,6 +751,17 @@ impl Tx {
     /// key signs them; a passkey signs the WebAuthn challenge that is their hash.
     pub fn owner_bytes(chain_id: &Hash, account: &Key, nonce: u64, call: &Call) -> Vec<u8> {
         Self::signed_bytes(chain_id, account, None, nonce, call)
+    }
+
+    /// [`Tx::owner_bytes`] with the last height the transaction may land at.
+    pub fn owner_bytes_until(
+        chain_id: &Hash,
+        account: &Key,
+        nonce: u64,
+        until: Option<u64>,
+        call: &Call,
+    ) -> Vec<u8> {
+        Self::signed_bytes_until(chain_id, account, None, nonce, until, call)
     }
 
     /// The WebAuthn challenge a passkey signs to send `call` for `account`.
@@ -690,6 +788,7 @@ impl Tx {
                 pk: key_of(&key.public_key()),
             }),
             nonce,
+            until: None,
             call,
             signature: signature.encode().to_vec(),
         }
@@ -713,6 +812,7 @@ impl Tx {
                 client_data: assertion.client_data,
             }),
             nonce,
+            until: None,
             call,
             signature: assertion.signature,
         }
@@ -763,6 +863,7 @@ impl Tx {
             session: Some(session),
             owner: None,
             nonce,
+            until: None,
             call,
             signature: signature.encode().to_vec(),
         }
@@ -793,7 +894,8 @@ impl Tx {
                 if self.session.is_some() {
                     return Err(BAD);
                 }
-                let bytes = Self::owner_bytes(chain_id, &self.signer, self.nonce, &self.call);
+                let bytes =
+                    Self::owner_bytes_until(chain_id, &self.signer, self.nonce, self.until, &self.call);
                 match proof {
                     Proof::Key { pk } => wallet::check_key(pk, &bytes, &self.signature),
                     Proof::Passkey {
@@ -817,11 +919,12 @@ impl Tx {
                 }
                 let key = dec::<ed25519::PublicKey>(self.signed_by()).ok_or(BAD)?;
                 let signature = dec::<ed25519::Signature>(&self.signature).ok_or(BAD)?;
-                let bytes = Self::signed_bytes(
+                let bytes = Self::signed_bytes_until(
                     chain_id,
                     &self.signer,
                     self.session.as_ref(),
                     self.nonce,
+                    self.until,
                     &self.call,
                 );
                 if key.verify(TX_NAMESPACE, &bytes, &signature) {
@@ -864,6 +967,10 @@ impl Tx {
                 w.bytes(auth_data);
                 w.bytes(client_data);
             }
+        }
+        if let Some(h) = self.until {
+            w.u8(UNTIL_MARK);
+            w.u64(h);
         }
         self.call.write(w);
         w.fixed(&self.signature);
@@ -911,6 +1018,12 @@ impl Tx {
         } else {
             None
         };
+        let until = if r.peek()? == UNTIL_MARK {
+            r.u8()?;
+            Some(r.u64()?)
+        } else {
+            None
+        };
         let call = Call::read(r)?;
         let signature = r.fixed(64)?.to_vec();
         Some(Tx {
@@ -918,6 +1031,7 @@ impl Tx {
             session,
             owner,
             nonce,
+            until,
             call,
             signature,
         })
