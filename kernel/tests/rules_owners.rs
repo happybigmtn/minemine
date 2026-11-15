@@ -414,8 +414,10 @@ fn the_key_an_account_is_named_by_signs_nothing_once_it_is_not_an_owner() {
 fn a_passkey_grants_a_session_key_only_inside_the_ceilings() {
     let mut c = chain();
     let (limit, tips) = c.ceiling();
-    // The page's own default: 100 lowest buy-ins a day and 2 of tips.
-    assert_eq!((limit, tips), (100 * MINE, 2 * MINE));
+    // The page's own terms (`client/src/shell/wallet.ts` and `session.ts`, the owner's 10,000 MINE
+    // a day of 2026-11-15): 10,000 lowest buy-ins a day and 2 of tips. A passkey must be able to
+    // grant them at once, or no fresh account's session key ever signs.
+    assert_eq!((limit, tips), (10_000 * MINE, 2 * MINE));
     let who = u(3);
     let last = |c: &Chain| c.s.height + 1 + PROMPT_LIFE;
     // Exactly at every ceiling.
@@ -849,6 +851,8 @@ fn what_a_passkeys_keys_take_in_a_day_is_bounded_together_whatever_is_revoked_an
     // A day long enough for everything below to happen inside one.
     let mut p = params();
     p.key_day_blocks = 400;
+    // A ceiling the accounts' 250 MINE can reach: the rule is the day's sum, whatever its size.
+    p.prompt_limit_buy_ins = 100;
     let mut c = Chain::new(p);
     c.open_tables();
     let players: Vec<(AccountId, u32)> = (1..=8).map(|n| (u(n), 1)).collect();

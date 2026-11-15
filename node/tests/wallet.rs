@@ -188,7 +188,8 @@ fn what_a_passkey_may_not_sign_the_kernel_refuses() {
     let to = public(&sim.local.player_key(1));
     let height = sim.chain.head.height;
     let lowest = sim.chain.kernel.buy_in(0).unwrap();
-    let over = grant([5; 32], 100 * lowest + 1, 0, height + 1_000);
+    let most = lowest * u128::from(sim.chain.params().prompt_limit_buy_ins);
+    let over = grant([5; 32], most + 1, 0, height + 1_000);
     let long = grant(
         [5; 32],
         MINE,

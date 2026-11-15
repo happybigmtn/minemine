@@ -689,13 +689,14 @@ impl Params {
             key_day_blocks: 432_000,
             key_life_blocks: 30 * 432_000,
             // The wallet lane's [H] (`docs/build/WALLET.md`): six owners; a day's wait; and what
-            // one tap of a passkey may hand out at once: the page's own default grant of 100
-            // lowest buy-ins a day, 2 of tips, for seven days.
+            // one tap of a passkey may hand out at once: the page's own grant of 10,000 lowest
+            // buy-ins a day (the owner's 10,000 MINE, 2026-11-15; it was 100), 2 of tips, for
+            // seven days.
             owners_most: 6,
             owner_wait_blocks: 432_000,
             // Enough to remove every other owner and cancel what waits, once an hour.
             owner_spare_allowance: 8,
-            prompt_limit_buy_ins: 100,
+            prompt_limit_buy_ins: 10_000,
             prompt_tips_buy_ins: 2,
             prompt_life_blocks: 7 * 432_000,
             forward: ForwardParams::settled(),
