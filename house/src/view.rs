@@ -479,3 +479,129 @@ pub fn limits(k: &Kernel, game: GameId) -> Json {
         ),
     ])
 }
+
+/// A Ridge (Craps) round on the table, replayed by the rules from its book and what it has shown
+/// (a round leaf's `shown`, or a settled record's outcome without its last byte): the puck, the
+/// rolls, every bet's fate, own point, odds, return and the rolls it worked, what the last event
+/// did to each bet and the C it credited, and the choices the round takes now. `None` if the book
+/// or an event is not one the round could have taken.
+pub fn craps(list: &[Bet], events: &[u8]) -> Option<Json> {
+    use crate::games::craps::{self, Fate, ODDS, ROLL, SETTLE, TAKE};
+    use mine_edge_rules::craps::Kind;
+    let events = match events.split_last() {
+        Some((&SETTLE, rest)) => rest,
+        _ => events,
+    };
+    let t = craps::replay(list, events)?;
+    let fate = |f: Fate| match f {
+        Fate::Waiting => "waiting",
+        Fate::Up => "up",
+        Fate::Won => "won",
+        Fate::Lost => "lost",
+        Fate::Push => "push",
+        Fate::Down => "down",
+    };
+    let kind = |k: Kind| match k {
+        Kind::Win => "win",
+        Kind::Loss => "loss",
+        Kind::Push => "push",
+        Kind::Travel => "travel",
+        Kind::Unresolved | Kind::Off => "stays",
+    };
+    // C credited so far, step by step as the kernel sums it, and by the last event.
+    let mut whole = 0u128;
+    let mut rest = 0u128;
+    for n in 1..=events.len() {
+        let c = craps::replay(list, &events[..n])?;
+        let (w, f) = round::cost_of(&c.charges)?;
+        rest += f;
+        whole += w + rest / round::SCALE;
+        rest %= round::SCALE;
+    }
+    let (lw, lf) = round::cost_of(&t.charges)?;
+    let lamps = t.lamps.iter().enumerate().map(|(i, l)| {
+        let b = l.wager.bet;
+        let per = craps::per_roll(b);
+        let odds_pays = l.wager.point.filter(|_| b.line()).map(|p| {
+            let (n, d) = mine_edge_rules::craps::odds_ratio(p, b.dark());
+            Json::Str(format!("{n}:{d}"))
+        });
+        Json::obj([
+            ("kind", Json::Int(list[i].kind as i64)),
+            ("stake", amount(l.wager.stake)),
+            ("odds", amount(l.wager.odds)),
+            ("oddsPays", odds_pays.unwrap_or(Json::Null)),
+            (
+                "point",
+                l.wager
+                    .point
+                    .map_or(Json::Null, |p| Json::Int(i64::from(p))),
+            ),
+            ("fate", Json::Str(fate(l.fate).into())),
+            ("back", amount(l.back)),
+            ("rolls", Json::Int(i64::from(l.rolls))),
+            (
+                "last",
+                l.last.map_or(Json::Null, |k| Json::Str(kind(k).into())),
+            ),
+            ("perRoll", per.map_or(Json::Null, |f| frac(f.num, f.den))),
+            ("life", {
+                let f = craps::life(b);
+                frac(f.num, f.den)
+            }),
+            ("mayTake", Json::Bool(t.allows(TAKE + i as u8).is_ok())),
+            ("mayOdds", Json::Bool(t.allows(ODDS + i as u8).is_ok())),
+            // What the last roll credited for it, per unit: its life's C on a line contract's or a
+            // one-roll bet's first working roll, its one-roll C on a YES, NO or Hard way.
+            ("lastEdge", {
+                let worked = l.last.is_some() && events.last().is_some_and(|e| *e < 36);
+                let e = if !worked {
+                    None
+                } else if b.line() || !b.multi() {
+                    (l.rolls == 1).then(|| craps::life(b))
+                } else {
+                    per
+                };
+                e.map_or(Json::Null, |f| frac(f.num, f.den))
+            }),
+        ])
+    });
+    Some(Json::obj([
+        (
+            "puck",
+            t.puck.map_or(Json::Null, |p| Json::Int(i64::from(p))),
+        ),
+        (
+            "rolls",
+            Json::Arr(
+                t.rolls
+                    .iter()
+                    .map(|d| {
+                        Json::Arr(vec![Json::Int(i64::from(d[0])), Json::Int(i64::from(d[1]))])
+                    })
+                    .collect(),
+            ),
+        ),
+        (
+            "lastIsRoll",
+            Json::Bool(events.last().is_some_and(|e| *e < 36)),
+        ),
+        ("done", Json::Bool(t.done())),
+        ("mayRoll", Json::Bool(t.allows(ROLL).is_ok())),
+        ("lamps", Json::Arr(lamps.collect())),
+        ("lastCost", amount(lw)),
+        ("lastCostFrac", amount(lf)),
+        ("cost", amount(whole)),
+        ("costFrac", amount(rest)),
+        (
+            "returned",
+            amount(
+                t.lamps
+                    .iter()
+                    .filter(|l| l.fate.decided())
+                    .map(|l| l.back)
+                    .sum(),
+            ),
+        ),
+    ]))
+}

@@ -11,6 +11,13 @@ impl WebSession {
         js(self.0.house_bet(game, bets, nonce as u64))
     }
 
+    /// A signed choice in an open casino round: Ridge's roll (0), take-down (64 + i) or odds
+    /// (128 + i).
+    #[wasm_bindgen(js_name = houseAct)]
+    pub fn house_act(&mut self, round: f64, step: u32, action: u8) -> String {
+        self.0.house_act(round as u64, step, action)
+    }
+
     /// A signed claim of the MINE this account's EDGE has accrued.
     #[wasm_bindgen(js_name = houseClaim)]
     pub fn house_claim(&mut self, nonce: f64) -> String {
@@ -117,4 +124,10 @@ pub fn casino_quote(game: u32, bets: &str) -> String {
 #[wasm_bindgen(js_name = casinoSettle)]
 pub fn casino_settle(game: u32, bets: &str, outcome: &str) -> String {
     Page::casino_settle(game, bets, outcome)
+}
+
+/// A Ridge (Craps) round replayed by the rules from its book and what it has shown.
+#[wasm_bindgen(js_name = casinoCraps)]
+pub fn casino_craps(bets: &str, shown: &str) -> String {
+    Page::casino_craps(bets, shown)
 }

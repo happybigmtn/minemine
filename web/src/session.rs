@@ -1132,6 +1132,17 @@ impl Session {
         self.sign(nonce, call, "houseBet", nonce)
     }
 
+    /// A choice in an open casino round (`houseAct`, call 21): signed by what signs play, nonce 0,
+    /// the round's step making each choice its own transaction.
+    pub fn house_act(&mut self, round: u64, step: u32, action: u8) -> Signed {
+        let call = Call::HouseAct(mine_house::HouseAct {
+            round,
+            step,
+            action,
+        });
+        self.sign(0, call, "houseAct", round)
+    }
+
     /// Take the MINE the house's reward index has accrued to this account's EDGE.
     pub fn house_claim(&mut self, nonce: u64) -> Signed {
         self.sign(nonce, Call::Kernel(TxBody::HouseClaim), "houseClaim", nonce)

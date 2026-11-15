@@ -49,6 +49,11 @@ impl Page {
         Ok(signed(self.0.house_bet(GameId(game), bets, nonce)))
     }
 
+    /// A signed choice in an open round: `houseAct` (Ridge's roll, take-down or odds).
+    pub fn house_act(&mut self, round: u64, step: u32, action: u8) -> String {
+        signed(self.0.house_act(round, step, action))
+    }
+
     /// A signed claim of the MINE this account's EDGE has accrued.
     pub fn house_claim(&mut self, nonce: u64) -> String {
         signed(self.0.house_claim(nonce))
@@ -498,6 +503,19 @@ impl Page {
             Err(e) => Json::obj([("error", Json::from(e))]),
         }
         .canonical()
+    }
+
+    /// A Ridge (Craps) round replayed by the rules from its book and what it has shown (hex: an
+    /// open round's `shown`, or a settled record's outcome): `mine_house::view::craps`, or
+    /// `{"error":…}`.
+    pub fn casino_craps(bets: &str, shown: &str) -> String {
+        let out = (|| -> Result<Json, String> {
+            let list = bets_of(bets)?;
+            let e = parse_hex(shown).ok_or("the events are not hex")?;
+            view::craps(&list, &e).ok_or_else(|| "not a round Ridge could have played".to_string())
+        })();
+        out.unwrap_or_else(|e| Json::obj([("error", Json::from(e))]))
+            .canonical()
     }
 
     /// What a book returns on a drawn outcome (hex, as a settled round's record carries it):
