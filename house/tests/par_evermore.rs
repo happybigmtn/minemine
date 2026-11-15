@@ -11,6 +11,9 @@ use mine_house::games::{self, Bet, EVERMORE};
 use mine_house::round;
 use mine_house::rules::{ladder_outcome, ladder_read};
 use mine_house::{Game, Sharing};
+use num_bigint::BigInt;
+use num_rational::BigRational;
+use num_traits::Zero;
 use std::path::PathBuf;
 
 // ---- exact rationals ------------------------------------------------------------------------------
@@ -344,5 +347,71 @@ fn the_exposure_is_every_books_best_together_and_each_end_is_within_it() {
     // Each outcome reads back.
     for o in g.outcomes() {
         assert!(ladder_read(&o).is_some());
+    }
+}
+
+#[test]
+fn manual_and_automatic_stakes_are_independent_in_one_book() {
+    let s = 10u128.pow(18);
+    let book = [Bet { kind: 0, amount: s }, Bet { kind: 14, amount: s }];
+    assert_eq!(
+        Evermore.settle(&book, &ladder_outcome(Some(10), Some(5))),
+        Some(vec![116 * s / 100, 0]),
+        "stepping off the manual stake cannot take an automatic stake off early"
+    );
+    assert_eq!(
+        Evermore.settle(&book, &ladder_outcome(Some(20), Some(5))),
+        Some(vec![116 * s / 100, 151 * s / 100]),
+        "an automatic stake continues after the manual stake leaves"
+    );
+    assert_eq!(
+        Evermore.settle(&book, &ladder_outcome(Some(10), None)),
+        Some(vec![0, 0]),
+        "neither stake pays when the stair falls under both"
+    );
+}
+
+#[test]
+fn the_fall_bets_prices_are_proved_by_every_end_of_the_stair() {
+    let s = 10u128.pow(18);
+    let cat = Evermore.catalogue();
+    assert_eq!(cat.len(), TOP as usize + 6);
+    let cases = [
+        (234, 0, 14, 271, 233, 7_550),
+        (235, 0, 24, 185, 69, 2_030),
+        (236, 24, 55, 338, 31_267, 1_031_240),
+        (237, 55, 78, 1_029, 308_993, 10_190_480),
+        (238, 78, 156, 1_114, 15_168_347, 504_509_000),
+    ];
+    let chance = |n: u32| {
+        if n == 0 {
+            BigRational::from_integer(BigInt::from(1))
+        } else {
+            BigRational::new(BigInt::from(97), BigInt::from(evermore::worth(n).unwrap()))
+        }
+    };
+    for (kind, lo, hi, back, cost_num, cost_den) in cases {
+        let bet = [Bet { kind, amount: s }];
+        let entry = cat.iter().find(|entry| entry.kind == kind).unwrap();
+        assert_eq!(Q::new(entry.edge.num, entry.edge.den), Q::new(cost_num, cost_den));
+        let mut expected = BigRational::zero();
+        for fell in 1..=TOP {
+            let returned = Evermore
+                .settle(&bet, &ladder_outcome(Some(fell), None))
+                .unwrap()[0];
+            assert_eq!(
+                returned,
+                if fell > lo && fell <= hi { s * back / 100 } else { 0 },
+                "bet {kind}, fall {fell}"
+            );
+            expected += (chance(fell - 1) - chance(fell)) * BigInt::from(returned);
+        }
+        let top = Evermore.settle(&bet, &ladder_outcome(None, None)).unwrap()[0];
+        expected += chance(TOP) * BigInt::from(top);
+        assert_eq!(
+            BigRational::from_integer(BigInt::from(s)) - expected,
+            BigRational::new(BigInt::from(s * cost_num), BigInt::from(cost_den)),
+            "bet {kind}: the catalogue C is the exact cost"
+        );
     }
 }

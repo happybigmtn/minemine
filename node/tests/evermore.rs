@@ -309,3 +309,48 @@ fn a_refused_first_book_does_not_keep_the_rest_of_its_block_out_of_the_round() {
         "both books settled"
     );
 }
+
+#[test]
+fn an_automatic_only_book_cannot_step_off_by_hand() {
+    let mut sim = sim();
+    let key = sim.local.player_key(0);
+    let txs = sim.sign(vec![(&key, book(14, MINE))]);
+    assert!(sim.block(200, txs).receipts[0].ok);
+    let id = sim.chain.kernel.house.next_round - 1;
+    for _ in 0..100 {
+        sim.block(200, vec![]);
+        if sim.chain.houses.shared(id).is_some_and(|s| {
+            matches!(s.stage, Joining::Climb { .. }) && (1..14).contains(&s.rung)
+        }) {
+            let txs = sim.sign(vec![(&key, step_off(id))]);
+            let out = sim.block(200, txs);
+            assert_eq!(out.receipts[0].why, "house/not-now");
+            assert!(sim.chain.houses.round(id).is_some());
+            return;
+        }
+    }
+    panic!("the test stair never reached a tread before the automatic target");
+}
+
+#[test]
+fn the_next_window_is_measured_from_the_end_of_the_previous_stair() {
+    let mut sim = sim();
+    let key = sim.local.player_key(0);
+    let txs = sim.sign(vec![(&key, book(1, MINE))]);
+    assert!(sim.block(200, txs).receipts[0].ok);
+    let first = sim.chain.kernel.house.next_round - 1;
+    let ended = loop {
+        sim.block(200, vec![]);
+        if sim.chain.houses.shared(first).is_some_and(|s| matches!(s.stage, Joining::Ended { .. })) {
+            break sim.chain.kernel.time_ms;
+        }
+    };
+    let txs = sim.sign(vec![(&key, book(1, MINE))]);
+    assert!(sim.block(2_000, txs).receipts[0].ok);
+    let second = sim.chain.kernel.house.next_round - 1;
+    assert_eq!(
+        sim.chain.houses.shared(second).unwrap().stage,
+        Joining::Open { until_ms: ended + 15_000 },
+        "the next window began when the preceding stair ended"
+    );
+}
