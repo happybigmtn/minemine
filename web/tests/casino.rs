@@ -60,9 +60,49 @@ fn a_page_bets_reads_the_house_and_settles_its_edge_from_proven_leaves() {
 
     // The catalogue and a quote are the chain's own: Red at 10 MINE earns 10/19 EDGE.
     let games = Json::parse(&Page::casino_games()).unwrap();
-    // Roulette, Dragon Tiger, Ridge's Craps, Evermore's Crash, Span's Blackjack and
-    // Zenith's Baccarat.
-    assert_eq!(games.as_arr().unwrap().len(), 6);
+    // Roulette, Dragon Tiger, Ridge's Craps, Evermore's Crash, Span's Blackjack, Zenith's
+    // Baccarat, Vane's Dice and Equinox's coin flip.
+    assert_eq!(games.as_arr().unwrap().len(), 8);
+    // An Equinox round replayed in the page by the chain's rules: DAY 1 and NIGHT 2 at 1 MINE on
+    // a first flip of DAY: DAY 1 has reached its rung and may ride (×3.84 next) at 1/25 a unit;
+    // NIGHT 2 is lost. 0.02 + 0.04 EDGE credited so far.
+    let eq = Json::parse(&Page::casino_equinox(
+        r#"[{"kind":1,"amount":"1000000000000000000"},{"kind":12,"amount":"1000000000000000000"}]"#,
+        "0x00",
+    ))
+    .unwrap();
+    assert_eq!(eq.get("waiting"), Some(&Json::Bool(true)));
+    let lamps = eq.get("lamps").unwrap().as_arr().unwrap();
+    assert_eq!(lamps[0].get("fate").and_then(Json::as_str), Some("reached"));
+    assert_eq!(
+        lamps[0].get("next").and_then(Json::as_str),
+        Some("3840000000000000000")
+    );
+    assert_eq!(
+        lamps[0].get("rideEdge").and_then(Json::as_str),
+        Some("1/25")
+    );
+    assert_eq!(lamps[1].get("fate").and_then(Json::as_str), Some("lost"));
+    assert_eq!(
+        eq.get("cost").and_then(Json::as_str),
+        Some("60000000000000000")
+    );
+    // After a ride on NIGHT that lost and the round's end, the ride's C is in it too.
+    let over = Json::parse(&Page::casino_equinox(
+        r#"[{"kind":1,"amount":"1000000000000000000"},{"kind":12,"amount":"1000000000000000000"}]"#,
+        "0x001200ff",
+    ))
+    .unwrap();
+    assert_eq!(over.get("done"), Some(&Json::Bool(true)));
+    assert_eq!(over.get("returned").and_then(Json::as_str), Some("0"));
+    assert_eq!(
+        over.get("cost").and_then(Json::as_str),
+        Some("100000000000000000")
+    );
+    assert!(Json::parse(&Page::casino_equinox("[]", "0x00"))
+        .unwrap()
+        .get("error")
+        .is_some());
     // A Ridge round replayed in the page by the chain's rules: Pass Line and YES 6 on a come-out
     // 3 + 3 (byte 14): the Pass Line travels to 6, YES 6 wins 7:6.
     let ridge = Json::parse(&Page::casino_craps(

@@ -132,6 +132,12 @@ pub fn casino_span(bets: &str, shown: &str) -> String {
     Page::casino_span(bets, shown)
 }
 
+/// An Equinox (coin flip) round replayed by the rules from its book and what it has shown.
+#[wasm_bindgen(js_name = casinoEquinox)]
+pub fn casino_equinox(bets: &str, shown: &str) -> String {
+    Page::casino_equinox(bets, shown)
+}
+
 /// A Ridge (Craps) round replayed by the rules from its book and what it has shown.
 #[wasm_bindgen(js_name = casinoCraps)]
 pub fn casino_craps(bets: &str, shown: &str) -> String {

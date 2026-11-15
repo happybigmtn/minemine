@@ -533,6 +533,19 @@ impl Page {
             .canonical()
     }
 
+    /// An Equinox (coin flip) round replayed by the rules from its book and what it has shown
+    /// (hex): `mine_house::view::equinox`, or `{"error":…}`.
+    pub fn casino_equinox(bets: &str, shown: &str) -> String {
+        let out = (|| -> Result<Json, String> {
+            let list = bets_of(bets)?;
+            let e = parse_hex(shown).ok_or("the events are not hex")?;
+            view::equinox(&list, &e)
+                .ok_or_else(|| "not a round Equinox could have played".to_string())
+        })();
+        out.unwrap_or_else(|e| Json::obj([("error", Json::from(e))]))
+            .canonical()
+    }
+
     /// What a book returns on a drawn outcome (hex, as a settled round's record carries it):
     /// each bet's gross, the stake included, by the engine's rule; or `{"error":…}`.
     pub fn casino_settle(game: u32, bets: &str, outcome: &str) -> String {

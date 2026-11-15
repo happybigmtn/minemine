@@ -829,3 +829,86 @@ pub fn span(list: &[Bet], shown: &[u8]) -> Option<Json> {
         ("costPerUnit", Json::Str(format!("{}/{}", s::COST_NUM, s::COST_DEN))),
     ]))
 }
+
+/// An Equinox (coin flip) round replayed from its book and what it has shown (an open round's
+/// `shown`, or a settled record's outcome): the flips so far, each bet's face, rung, wins and fate
+/// (`live`, `lost`, `reached`, `taken`), what it is worth now and what it would be worth ridden one
+/// rung higher, the choices the round takes now, and the C credited so far (the bets' at
+/// acceptance and every ride's), exactly. `None` for a round Equinox could not have played.
+pub fn equinox(list: &[Bet], shown: &[u8]) -> Option<Json> {
+    use crate::games::equinox::{self as e, Fate};
+    let shown = match shown.split_last() {
+        Some((&e::END, rest)) => rest,
+        _ => shown,
+    };
+    let (d, charges) = e::replay_charged(list, shown)?;
+    let (cost, cost_frac) = round::cost_of(&charges)?;
+    let worth = |stake: u128, k: u8| e::worth(k).map(|m| stake * m / 100);
+    let lamps = d.lamps.iter().zip(list).map(|(l, b)| {
+        let fate = match l.fate {
+            Fate::Live => "live",
+            Fate::Lost => "lost",
+            Fate::Reached => "reached",
+            Fate::Taken => "taken",
+        };
+        let opt = |v: Option<u128>| v.map_or(Json::Null, amount);
+        Json::obj([
+            ("kind", Json::Int(b.kind as i64)),
+            ("stake", amount(l.stake)),
+            ("face", Json::Int(i64::from(l.face))),
+            ("target", Json::Int(i64::from(l.target))),
+            ("wins", Json::Int(i64::from(l.wins))),
+            ("fate", Json::Str(fate.into())),
+            ("back", opt(l.back())),
+            (
+                "worth",
+                opt(if l.fate == Fate::Lost {
+                    Some(0)
+                } else {
+                    worth(l.stake, l.wins)
+                }),
+            ),
+            (
+                "next",
+                opt(if l.fate == Fate::Reached {
+                    worth(l.stake, l.wins + 1)
+                } else {
+                    None
+                }),
+            ),
+            (
+                "rideEdge",
+                if l.fate == Fate::Reached {
+                    e::ride_edge(l.wins).map_or(Json::Null, |f| frac(f.num, f.den))
+                } else {
+                    Json::Null
+                },
+            ),
+        ])
+    });
+    Some(Json::obj([
+        (
+            "flips",
+            Json::Arr(d.flips.iter().map(|f| Json::Int(i64::from(*f))).collect()),
+        ),
+        ("waiting", Json::Bool(d.waiting())),
+        ("rideDue", Json::Bool(d.ride_due)),
+        ("done", Json::Bool(d.done())),
+        (
+            "choices",
+            Json::Arr(
+                d.choices()
+                    .iter()
+                    .map(|c| Json::Int(i64::from(*c)))
+                    .collect(),
+            ),
+        ),
+        ("lamps", Json::Arr(lamps.collect())),
+        (
+            "returned",
+            d.returns().map_or(Json::Null, |r| amount(r.iter().sum())),
+        ),
+        ("cost", amount(cost)),
+        ("costFrac", amount(cost_frac)),
+    ]))
+}

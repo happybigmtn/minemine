@@ -415,8 +415,9 @@ impl HouseParams {
             min_stake: MINE / 10,
             // American Roulette (100), Dragon Tiger (101), Craps, the Adit's Ridge (102), Crash,
             // the Adit's Evermore (103), Blackjack, the Adit's Span (104): its exact C is the
-            // solver's (`docs/build/par/span.md`), and Baccarat, the Adit's Zenith (105).
-            games: 0b11_1111,
+            // solver's (`docs/build/par/span.md`), Baccarat, the Adit's Zenith (105), Dice, the
+            // Adit's Vane (108), and coin flip, the Adit's Equinox (109).
+            games: 0b11_0011_1111,
             round_max_ms: 3_600_000,
         }
     }

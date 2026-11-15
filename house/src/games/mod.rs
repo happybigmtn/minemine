@@ -4,9 +4,11 @@
 
 pub mod craps;
 pub mod dragon_tiger;
+pub mod equinox;
 pub mod evermore;
 pub mod roulette;
 pub mod span;
+pub mod vane;
 pub mod zenith;
 
 use crate::rules::{Entry, Game};
@@ -32,8 +34,24 @@ pub const SPAN: GameId = GameId(104);
 /// Baccarat, the Adit's Zenith: a round of one draw, each card drawn as the rule calls it.
 pub const BACCARAT: GameId = GameId(105);
 
+/// Dice, the Adit's Vane: a round of one draw, over or under a line the player sets.
+pub const VANE: GameId = GameId(108);
+
+/// Coin flip, the Adit's Equinox: a round of many flips, each bet riding to its rung or let ride by
+/// hand.
+pub const EQUINOX: GameId = GameId(109);
+
 /// The games this build settles, by number. A game also needs its kernel flag on to take a book.
-pub const GAMES: [GameId; 6] = [ROULETTE, DRAGON_TIGER, CRAPS, EVERMORE, SPAN, BACCARAT];
+pub const GAMES: [GameId; 8] = [
+    ROULETTE,
+    DRAGON_TIGER,
+    CRAPS,
+    EVERMORE,
+    SPAN,
+    BACCARAT,
+    VANE,
+    EQUINOX,
+];
 
 /// Every game's rules, by number.
 #[derive(Clone, Copy)]
@@ -62,6 +80,8 @@ pub static REGISTRY: Registry = Registry(&[
     &evermore::Evermore,
     &span::Span,
     &zenith::Zenith,
+    &vane::Vane,
+    &equinox::Equinox,
 ]);
 
 /// A game of this build.
