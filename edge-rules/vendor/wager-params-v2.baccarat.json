@@ -1,0 +1,220 @@
+{
+ "source": "research/economics/model/inputs/wager-params-v2.json",
+ "filter": "wager_id in [baccarat.player, baccarat.banker_commission, baccarat.tie, baccarat.pair], rows unchanged",
+ "schema_version": 2,
+ "wagers": [
+  {
+   "game": "baccarat",
+   "wager_id": "baccarat.player",
+   "instances": [
+    "Player"
+   ],
+   "edge": 0.012350813289166138,
+   "edge_exact": "241149546272/19524993263685",
+   "edge_basis": "principal",
+   "fee_per_unit": 0.0,
+   "edge_all_in": 0.012350813289166138,
+   "qualified": true,
+   "runtime_admitted": false,
+   "eligibility": "eligible-exact (fresh-shoe benchmark)",
+   "probability_model": "fresh exchangeable 8-deck shoe (continuing-shoe conditioning open)",
+   "distribution_method": "exact",
+   "lifecycle": "one-event",
+   "stake_dependent": false,
+   "variance_per_unit": 0.9046914893874559,
+   "variance_exact": "344891340492053315232095456/381225361946944627939779225",
+   "max_profit_multiple": 1.0,
+   "outcome_distribution": [
+    [
+     0.458597422632763,
+     -1.0
+    ],
+    [
+     0.0951559680236402,
+     0.0
+    ],
+    [
+     0.44624660934359683,
+     1.0
+    ]
+   ],
+   "outcome_distribution_exact": [
+    [
+     "8954111587648/19524993263685",
+     "-1"
+    ],
+    [
+     "619306544887/6508331087895",
+     "0"
+    ],
+    [
+     "8712962041376/19524993263685",
+     "1"
+    ]
+   ],
+   "correlation_group": "baccarat:hand",
+   "sources": [
+    "src/baccarat/rules.rs",
+    "retired:economics/edge/math-catalog.md:56-83",
+    "research/economics/math-results.json:baccarat"
+   ],
+   "notes": "Tie pushes."
+  },
+  {
+   "game": "baccarat",
+   "wager_id": "baccarat.banker_commission",
+   "instances": [
+    "Banker (commission)"
+   ],
+   "edge": 0.010579057842472012,
+   "edge_exact": "114753351728/10847218479825",
+   "edge_basis": "principal",
+   "fee_per_unit": 0.0,
+   "edge_all_in": 0.010579057842472012,
+   "qualified": true,
+   "runtime_admitted": false,
+   "eligibility": "eligible-exact (fresh-shoe benchmark)",
+   "probability_model": "fresh exchangeable 8-deck shoe (continuing-shoe conditioning open)",
+   "distribution_method": "exact",
+   "lifecycle": "one-event",
+   "stake_dependent": false,
+   "variance_per_unit": 0.8600188668048311,
+   "variance_exact": "101191667832985456634546596/117662148749056983932030625",
+   "max_profit_multiple": 0.95,
+   "outcome_distribution": [
+    [
+     0.44624660934359683,
+     -1.0
+    ],
+    [
+     0.0951559680236402,
+     0.0
+    ],
+    [
+     0.458597422632763,
+     0.95
+    ]
+   ],
+   "outcome_distribution_exact": [
+    [
+     "8712962041376/19524993263685",
+     "-1"
+    ],
+    [
+     "619306544887/6508331087895",
+     "0"
+    ],
+    [
+     "8954111587648/19524993263685",
+     "19/20"
+    ]
+   ],
+   "correlation_group": "baccarat:hand",
+   "sources": [
+    "src/baccarat/rules.rs",
+    "retired:economics/edge/math-catalog.md:56-83",
+    "research/economics/math-results.json:baccarat"
+   ],
+   "notes": "0.95 profit; native floor(stake*95/100) cents not modeled."
+  },
+  {
+   "game": "baccarat",
+   "wager_id": "baccarat.tie",
+   "instances": [
+    "Tie"
+   ],
+   "edge": 0.14359628778723826,
+   "edge_exact": "103841353768/723147898655",
+   "edge_basis": "principal",
+   "fee_per_unit": 0.0,
+   "edge_all_in": 0.14359628778723826,
+   "qualified": true,
+   "runtime_admitted": false,
+   "eligibility": "eligible-exact (fresh-shoe benchmark)",
+   "probability_model": "fresh exchangeable 8-deck shoe (continuing-shoe conditioning open)",
+   "distribution_method": "exact",
+   "lifecycle": "one-event",
+   "stake_dependent": false,
+   "variance_per_unit": 6.974206091623056,
+   "variance_exact": "3647111442485028614000096/522942883329142150809025",
+   "max_profit_multiple": 8.0,
+   "outcome_distribution": [
+    [
+     0.9048440319763598,
+     -1.0
+    ],
+    [
+     0.0951559680236402,
+     8.0
+    ]
+   ],
+   "outcome_distribution_exact": [
+    [
+     "5889024543008/6508331087895",
+     "-1"
+    ],
+    [
+     "619306544887/6508331087895",
+     "8"
+    ]
+   ],
+   "correlation_group": "baccarat:hand",
+   "sources": [
+    "src/baccarat/rules.rs",
+    "retired:economics/edge/math-catalog.md:56-83",
+    "research/economics/math-results.json:baccarat"
+   ],
+   "notes": "8:1 profit (gross 9)."
+  },
+  {
+   "game": "baccarat",
+   "wager_id": "baccarat.pair",
+   "instances": [
+    "PlayerPair",
+    "BankerPair"
+   ],
+   "edge": 0.10361445783132531,
+   "edge_exact": "43/415",
+   "edge_basis": "principal",
+   "fee_per_unit": 0.0,
+   "edge_all_in": 0.10361445783132531,
+   "qualified": true,
+   "runtime_admitted": false,
+   "eligibility": "eligible-exact (fresh-shoe benchmark)",
+   "probability_model": "fresh exchangeable 8-deck shoe (continuing-shoe conditioning open)",
+   "distribution_method": "exact",
+   "lifecycle": "one-event",
+   "stake_dependent": false,
+   "variance_per_unit": 9.953119465815067,
+   "variance_exact": "1714176/172225",
+   "max_profit_multiple": 11.0,
+   "outcome_distribution": [
+    [
+     0.9253012048192771,
+     -1.0
+    ],
+    [
+     0.0746987951807229,
+     11.0
+    ]
+   ],
+   "outcome_distribution_exact": [
+    [
+     "384/415",
+     "-1"
+    ],
+    [
+     "31/415",
+     "11"
+    ]
+   ],
+   "correlation_group": "baccarat:hand",
+   "sources": [
+    "src/baccarat/rules.rs",
+    "retired:economics/edge/math-catalog.md:56-83",
+    "research/economics/math-results.json:baccarat"
+   ],
+   "notes": "First two cards same rank, 11:1."
+  }
+ ]
+}
