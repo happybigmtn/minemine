@@ -249,7 +249,7 @@ mod native {
                                 Agent::new(&genesis, gateways(&local), i, local.bot_key(i), false);
                             let mut heat = 0;
                             while heats == 0 || heat < heats {
-                                let report = agent.play_heat(0, heat, i);
+                                let report = agent.play_heat(0, heat);
                                 eprintln!(
                                     "bot {i} heat {heat}: table {} {}",
                                     report.table, report.ended

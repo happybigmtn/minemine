@@ -11,7 +11,8 @@ mod common;
 use common::*;
 use mine_core::{keccak256, Action, Json};
 use mine_kernel::{AccountId, GameId, TxBody, MINE};
-use mine_table::games::{HIGHLOW, ROULETTE};
+use mine_table::games::testgame::BREAKS;
+use mine_table::games::{SKILL_DRAGON_TIGER, SKILL_ROULETTE};
 use mine_table::{seal_and_reveal, Event, PlayCall};
 use std::collections::BTreeSet;
 
@@ -28,8 +29,9 @@ fn act(sim: &mut Sim, who: AccountId, table: u64, action: &Action) -> Send {
 }
 
 /// One heat of `game` that a newcomer with a grant's bound MINE starts against seven house
-/// seats. The newcomer opens every round. At Roulette it places a chip a round; at High or Low
-/// it seals a call and reveals it. Returns the chain, every event, and the stages a table was
+/// seats. The newcomer opens every round. At a game whose phases are open (the test game
+/// `breaks`) it taps once a round; at Roulette with lanterns it seals a lantern and reveals it.
+/// Returns the chain, every event, and the stages a table was
 /// in when the table layer was read back.
 fn heat(game: GameId, restore: bool) -> (Sim, Vec<Event>, BTreeSet<String>) {
     let mut sim = Sim::new(1, |r| r.house_seats = true);
@@ -80,18 +82,16 @@ fn heat(game: GameId, restore: bool) -> (Sim, Vec<Event>, BTreeSet<String>) {
             }
         } else if acting && acted != Some(round) {
             acted = Some(round);
-            if game == HIGHLOW {
+            if game == SKILL_ROULETTE {
+                // Lantern n+1 in spin n; in the tie spin the spare lantern, worth 1.
                 let salt = keccak256(&[round as u8]);
-                let call = [Action::new(if round.is_multiple_of(2) {
-                    "high"
-                } else {
-                    "low"
-                })];
+                let worth = if round < 8 { i64::from(round) + 1 } else { 1 };
+                let call = [Action::new("day").with_int("worth", worth)];
                 let (seal, open) = seal_and_reveal(table, phase, seat, &salt, &call);
                 sends.push(act(&mut sim, newcomer, table, &seal));
                 reveal = Some((round, open));
             } else {
-                sends.push(act(&mut sim, newcomer, table, &Action::new("dozen-2")));
+                sends.push(act(&mut sim, newcomer, table, &Action::new("tap")));
             }
         }
         events.extend(sim.block(200, sends));
@@ -118,24 +118,28 @@ fn survives(game: GameId, stages: &[&str]) {
 }
 
 #[test]
-fn a_roulette_table_read_back_from_its_bytes_in_every_block_of_a_heat_is_the_same_table() {
-    // The stage `house` holds the betting at its close until the house seats' draw is known.
-    survives(ROULETTE, &["play", "house", "opening", "seed"]);
+fn an_open_table_read_back_from_its_bytes_in_every_block_of_a_heat_is_the_same_table() {
+    // The stage `house` holds an open betting phase at its close until the house seats' draw is
+    // known. No game on the chain has open phases now; the test game keeps the path proven.
+    survives(BREAKS, &["play", "house", "opening", "seed"]);
 }
 
 #[test]
-fn a_high_or_low_table_read_back_from_its_bytes_in_every_block_of_a_heat_is_the_same_table() {
+fn a_roulette_table_read_back_from_its_bytes_in_every_block_of_a_heat_is_the_same_table() {
     // The stages `reveal` and `revealed` hold seals, and then what each seat revealed.
-    survives(HIGHLOW, &["play", "reveal", "revealed", "opening", "seed"]);
+    survives(
+        SKILL_ROULETTE,
+        &["play", "reveal", "revealed", "opening", "seed"],
+    );
 }
 
 #[test]
 fn a_lobby_read_back_from_its_bytes_keeps_the_game_each_buy_in_asked_for_and_its_house_seats() {
     let mut sim = Sim::new(4, |r| r.house_seats = true);
     sim.restore = true;
-    // Three ask for High or Low, one for nothing; a newcomer brings house seats to its lobby.
+    // Three ask for Dragon Tiger, one for nothing; a newcomer brings house seats to its lobby.
     let mut sends: Vec<Send> = (0..3)
-        .map(|i| sim.enter_game(user(i), 0, HIGHLOW))
+        .map(|i| sim.enter_game(user(i), 0, SKILL_DRAGON_TIGER))
         .collect();
     sends.push(sim.enter(user(3), 0));
     sim.block(200, sends);
@@ -145,7 +149,7 @@ fn a_lobby_read_back_from_its_bytes_keeps_the_game_each_buy_in_asked_for_and_its
         daily: false,
     };
     sim.block(200, vec![Send::Kernel(faucet_operator(), grant)]);
-    let send = sim.enter_game(newcomer, 0, HIGHLOW);
+    let send = sim.enter_game(newcomer, 0, SKILL_DRAGON_TIGER);
     sim.block(200, vec![send]);
     // The block after: the house seats are entrants of that game, and the layer was read back.
     sim.block(200, Vec::new());
@@ -157,12 +161,16 @@ fn a_lobby_read_back_from_its_bytes_keeps_the_game_each_buy_in_asked_for_and_its
             _ => None,
         })
         .collect();
-    assert_eq!(games, vec![HIGHLOW], "the newcomer's game was seated");
-    // The three that asked for High or Low and the one that asked for nothing still wait, each
+    assert_eq!(
+        games,
+        vec![SKILL_DRAGON_TIGER],
+        "the newcomer's game was seated"
+    );
+    // The three that asked for Dragon Tiger and the one that asked for nothing still wait, each
     // for its own game.
     let lobby = mine_kernel::Lobby { tier: 0, room: 0 };
     let waiting = &sim.tables.lobby(&lobby).unwrap().entrants;
     assert_eq!(waiting.len(), 4);
     assert_eq!(waiting[&user(3)].game, None);
-    assert!((0..3).all(|i| waiting[&user(i)].game == Some(HIGHLOW)));
+    assert!((0..3).all(|i| waiting[&user(i)].game == Some(SKILL_DRAGON_TIGER)));
 }

@@ -126,10 +126,10 @@ impl World {
     }
 }
 
-/// The seats a harness plays by script: each bets once a round and opens every round.
+/// The seats a harness plays by script, at the tier's rotation (Roulette with lanterns): each
+/// seals its lowest lantern a spin, reveals it, and opens every round.
 pub struct Others {
     keys: Vec<(ed25519::PrivateKey, u64)>,
-    bet_round: Option<u32>,
     opened_round: Option<u32>,
 }
 
@@ -138,7 +138,6 @@ impl Others {
     pub fn new(keys: Vec<(ed25519::PrivateKey, u64)>) -> Others {
         Others {
             keys,
-            bet_round: None,
             opened_round: None,
         }
     }
@@ -161,24 +160,18 @@ impl Others {
         };
         let seats: Vec<Key> = t.seats.iter().map(|s| s.key.0).collect();
         let stage = t.stage.clone();
-        let round = t.summary().get("round").and_then(Json::as_int).unwrap_or(0) as u32;
-        let acting = t
-            .summary()
-            .get("acting")
-            .and_then(Json::as_bool)
-            .unwrap_or(false);
         let seat_of = |key: &ed25519::PrivateKey| {
             let address = key_of(&key.public_key());
             seats.iter().position(|s| *s == address)
         };
         let mut calls: Vec<(&ed25519::PrivateKey, Call)> = Vec::new();
         match stage {
-            Stage::Play if acting && self.bet_round != Some(round) => {
-                self.bet_round = Some(round);
-                for (key, _) in &self.keys {
+            Stage::Play | Stage::Reveal { .. } => {
+                for (key, heat) in &self.keys {
                     if let Some(seat) = seat_of(key) {
-                        let call = sim.bet(table, SPOTS[seat % 4], 600);
-                        calls.push((key, call));
+                        if let Some(call) = sim.lantern(key, *heat, table, SPOTS[seat % 4]) {
+                            calls.push((key, call));
+                        }
                     }
                 }
             }
@@ -232,10 +225,12 @@ fn tx_of(signed: &str) -> (Tx, Json) {
     )
 }
 
-/// Play one heat of Roulette at the lowest tier: the page is player 0, players 1 to 7 play by
-/// script. Every `uncertified`-th block is published with no certificate, so the page must hold
-/// it for its descendant (0: every block has one). The page bets twice a round, on what its
-/// proven view allows.
+/// Play one heat of the lowest tier's rotation, Roulette with lanterns: the page is player 0,
+/// players 1 to 7 play by script. Every `uncertified`-th block is published with no certificate,
+/// so the page must hold it for its descendant (0: every block has one). The page taps twice a
+/// spin, on what its proven view allows: its highest lantern on 13-24, then, changing its mind,
+/// its lowest on 1-18. Each tap goes out as a seal; the page reveals the last when the window
+/// opens.
 pub fn play_heat(uncertified: u64) -> Played {
     let mut world = World::new(local());
     let player = world.sim.local.player_key(0);
@@ -325,8 +320,9 @@ pub fn play_heat(uncertified: u64) -> Played {
                 entered = true;
                 let nonce = account.get("nonce").and_then(Json::as_int).unwrap_or(0) as u64;
                 script.push(entry("enter", "nonce", Json::Int(nonce as i64)));
-                // As the browser seat does: the lobby is (tier, game), Roulette by its number.
-                let (tx, json) = tx_of(&page.enter_game(0, nonce, mine_table::games::ROULETTE.0));
+                // As the browser seat does: the lobby is (tier, game), the game by its number.
+                let (tx, json) =
+                    tx_of(&page.enter_game(0, nonce, mine_table::games::SKILL_ROULETTE.0));
                 script.push(entry("sent", "tx", json));
                 pending.push(tx);
             }
@@ -340,9 +336,32 @@ pub fn play_heat(uncertified: u64) -> Played {
                 .is_some_and(|l| !l.is_empty());
             if act && open && round.is_some() && bet_round != round {
                 bet_round = round;
-                // Two taps a round: a chip on 13-24 and a chip on 1-18.
-                for target in ["dozen-2", "low"] {
-                    let action = Json::obj([("type", Json::from(target))]);
+                let table = view.and_then(|v| v.get("table")).unwrap_or(&Json::Null);
+                let me = view
+                    .and_then(|v| v.get("me"))
+                    .and_then(Json::as_int)
+                    .unwrap_or(0) as usize;
+                let left: Vec<i64> = table
+                    .get("left")
+                    .and_then(Json::as_arr)
+                    .and_then(|l| l.get(me))
+                    .and_then(Json::as_arr)
+                    .map(|l| l.iter().filter_map(Json::as_int).collect())
+                    .unwrap_or_default();
+                let tie = table
+                    .get("kit")
+                    .and_then(|k| k.get("tie"))
+                    .is_some_and(|t| !t.is_null());
+                let (low, high) = match (tie, left.iter().min(), left.iter().max()) {
+                    (false, Some(low), Some(high)) => (*low, *high),
+                    _ => (1, 1),
+                };
+                // Two taps a spin: its highest lantern on 13-24, then its lowest on 1-18.
+                for (target, worth) in [("dozen-2", high), ("low", low)] {
+                    let action = Json::obj([
+                        ("type", Json::from(target)),
+                        ("worth", Json::Int(worth)),
+                    ]);
                     script.push(entry("tap", "action", action.clone()));
                     let signed = page.act(&action.canonical()).expect("a seated page acts");
                     let (tx, json) = tx_of(&signed);

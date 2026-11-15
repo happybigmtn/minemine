@@ -1856,24 +1856,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d5848f5a9e8117cf94f2f90faac24a87ff81600ff8628c1e3deaab572e76bfa1"
 
 [[package]]
-name = "mine-bots"
-version = "0.1.0"
-dependencies = [
- "mine-core",
- "mine-roulette",
-]
-
-[[package]]
 name = "mine-conformance"
 version = "0.1.0"
 dependencies = [
- "mine-bots",
  "mine-core",
- "mine-craps",
- "mine-dragon-tiger",
- "mine-dream-catcher",
- "mine-highlow",
- "mine-roulette",
  "mine-skill",
  "mine-table",
 ]
@@ -1883,27 +1869,6 @@ name = "mine-core"
 version = "0.1.0"
 dependencies = [
  "sha3 0.10.9",
-]
-
-[[package]]
-name = "mine-craps"
-version = "0.1.0"
-dependencies = [
- "mine-core",
-]
-
-[[package]]
-name = "mine-dragon-tiger"
-version = "0.1.0"
-dependencies = [
- "mine-core",
-]
-
-[[package]]
-name = "mine-dream-catcher"
-version = "0.1.0"
-dependencies = [
- "mine-core",
 ]
 
 [[package]]
@@ -1918,11 +1883,7 @@ name = "mine-fair"
 version = "0.1.0"
 dependencies = [
  "mine-core",
- "mine-craps",
- "mine-dragon-tiger",
- "mine-dream-catcher",
- "mine-highlow",
- "mine-roulette",
+ "mine-skill",
  "mine-table",
 ]
 
@@ -1935,23 +1896,14 @@ dependencies = [
  "commonware-cryptography",
  "commonware-parallel",
  "commonware-utils",
- "mine-bots",
  "mine-core",
  "mine-house",
  "mine-kernel",
  "mine-light",
  "mine-node",
  "mine-registry",
- "mine-roulette",
  "mine-table",
  "rand 0.10.3",
-]
-
-[[package]]
-name = "mine-highlow"
-version = "0.1.0"
-dependencies = [
- "mine-core",
 ]
 
 [[package]]
@@ -2026,13 +1978,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "mine-roulette"
-version = "0.1.0"
-dependencies = [
- "mine-core",
-]
-
-[[package]]
 name = "mine-skill"
 version = "0.1.0"
 dependencies = [
@@ -2045,12 +1990,7 @@ name = "mine-table"
 version = "0.1.0"
 dependencies = [
  "mine-core",
- "mine-craps",
- "mine-dragon-tiger",
- "mine-dream-catcher",
- "mine-highlow",
  "mine-kernel",
- "mine-roulette",
  "mine-skill",
  "mine-table",
  "proptest",
@@ -2084,7 +2024,6 @@ dependencies = [
  "commonware-parallel",
  "commonware-utils",
  "draupnir-mining",
- "mine-bots",
  "mine-core",
  "mine-edge-rules",
  "mine-gateway",

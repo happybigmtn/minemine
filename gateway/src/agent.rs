@@ -4,9 +4,8 @@
 //! certificate, follows handoffs, and checks its table's state against each certified root.
 use crate::light::{Light, Seen};
 use commonware_cryptography::{ed25519, Signer as _};
-use mine_bots::strategies::{house_mix, Strategy};
 use mine_core::{
-    hex, keccak256, parse_hex, Action, ActionSpec, Hash, Json, PhaseKind, PhaseSpec, Rng, SeatView,
+    hex, keccak256, parse_hex, Action, ActionSpec, Hash, Json, PhaseKind, PhaseSpec, SeatView,
     View,
 };
 use mine_kernel::{GameId, Lobby, TxBody};
@@ -497,8 +496,8 @@ impl Agent {
     }
 
     /// Buy in at a tier's public lobby and play the heat to its end. `heat` numbers the secret
-    /// the seat commits under; `style` picks one of the house strategies.
-    pub fn play_heat(&mut self, tier: u8, heat: u64, style: usize) -> HeatReport {
+    /// the seat commits under.
+    pub fn play_heat(&mut self, tier: u8, heat: u64) -> HeatReport {
         let mut report = HeatReport::default();
         let mine = hex(&self.address);
         let mut secret_input = self
@@ -540,9 +539,6 @@ impl Agent {
         report.tx_bytes += self.submit(enter) as u64;
         report.txs += 1;
 
-        let mix = house_mix();
-        let mut strategy = Strategy::new(&mix[style % mix.len()]).expect("a house strategy");
-        let mut choice = Rng::seeded((heat as i32).wrapping_mul(7919).wrapping_add(style as i32));
         let mut table: Option<u64> = None;
         let mut seat: Option<usize> = None;
         let mut started: Option<(Instant, i64)> = None;
@@ -756,17 +752,14 @@ impl Agent {
                         acting += 1;
                         continue;
                     }
-                    // Its strategies are Roulette's; at another open game it takes the first move open to it.
-                    let actions: Vec<Action> = match view.game.as_str() {
-                        "roulette" => strategy.decide(&view, &mut choice),
-                        _ => view
-                            .legal
-                            .iter()
-                            .find(|a| a.blocked.is_none())
-                            .map(|a| Action::new(&a.kind))
-                            .into_iter()
-                            .collect(),
-                    };
+                    // In an open phase it takes the first move open to it.
+                    let actions: Vec<Action> = view
+                        .legal
+                        .iter()
+                        .find(|a| a.blocked.is_none())
+                        .map(|a| Action::new(&a.kind))
+                        .into_iter()
+                        .collect();
                     if actions.is_empty() {
                         continue;
                     }

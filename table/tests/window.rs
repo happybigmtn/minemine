@@ -14,12 +14,12 @@ mod common;
 
 use common::*;
 use mine_core::{keccak256, Action};
-use mine_table::games::HIGHLOW;
+use mine_table::games::SKILL_DRAGON_TIGER;
 use mine_table::{seal_and_reveal, Event, PlayCall};
 
 /// A chain with one table of eight ordinary seats at the lowest tier.
 fn one_table() -> (Sim, u64) {
-    let mut sim = Sim::new(8, |_| {});
+    let mut sim = Sim::new(8, spin);
     let sends = (0..8).map(|i| sim.enter(user(i), 0)).collect();
     sim.block(200, sends);
     let events = sim.block(200, Vec::new());
@@ -273,8 +273,8 @@ fn a_heat_with_a_dead_leader_at_every_close_still_runs_eighty_four_seconds_on_th
     );
 }
 
-/// A table of eight ordinary seats at High or Low, whose calls are sealed. Every seat seals a
-/// call in the first block of round 0's act phase. Returns the reveals, in seat order.
+/// A table of eight ordinary seats at Dragon Tiger, whose plays are sealed. Every seat seals a
+/// play in the first block of round 0's act phase. Returns the reveals, in seat order.
 fn sealed_table() -> (Sim, u64, Vec<Send>) {
     sealed_table_with(|_| {})
 }
@@ -283,7 +283,7 @@ fn sealed_table() -> (Sim, u64, Vec<Send>) {
 fn sealed_table_with(rules: impl FnOnce(&mut mine_table::Rules)) -> (Sim, u64, Vec<Send>) {
     let mut sim = Sim::new(8, rules);
     let sends = (0..8)
-        .map(|i| sim.enter_game(user(i), 0, HIGHLOW))
+        .map(|i| sim.enter_game(user(i), 0, SKILL_DRAGON_TIGER))
         .collect();
     sim.block(200, sends);
     let table = seated(&sim.block(200, Vec::new()))[0].0;
@@ -292,7 +292,7 @@ fn sealed_table_with(rules: impl FnOnce(&mut mine_table::Rules)) -> (Sim, u64, V
     for seat in 0..8 {
         let key = sim.tables.table(table).unwrap().seats[seat].key;
         let salt = keccak256(&[seat as u8]);
-        let (seal, reveal) = seal_and_reveal(table, 0, seat, &salt, &[Action::new("high")]);
+        let (seal, reveal) = seal_and_reveal(table, 0, seat, &salt, &[Action::new("d1")]);
         for (list, action) in [(&mut seals, seal), (&mut reveals, reveal)] {
             sim.seq += 1;
             list.push(Send::Play(

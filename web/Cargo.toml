@@ -27,7 +27,6 @@ commonware-utils.workspace = true
 wasm-bindgen = "=0.2.130"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-mine-bots.workspace = true
 commonware-codec.workspace = true
 commonware-consensus.workspace = true
 commonware-parallel.workspace = true

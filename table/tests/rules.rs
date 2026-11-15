@@ -14,7 +14,10 @@ fn lobby(tier: u8) -> Lobby {
 
 /// A chain with one table of eight ordinary seats at the lowest tier.
 fn one_table(tier_rules: impl FnOnce(&mut mine_table::Rules)) -> (Sim, u64) {
-    let mut sim = Sim::new(8, tier_rules);
+    let mut sim = Sim::new(8, |r| {
+        spin(r);
+        tier_rules(r)
+    });
     let sends = (0..8).map(|i| sim.enter(user(i), 0)).collect();
     sim.block(200, sends);
     let events = sim.block(200, Vec::new());
@@ -49,7 +52,7 @@ fn until_stage(sim: &mut Sim, table: u64, stage: &str) -> bool {
 
 #[test]
 fn seven_ordinary_seats_wait_and_the_eighth_starts_the_heat() {
-    let mut sim = Sim::new(8, |_| {});
+    let mut sim = Sim::new(8, spin);
     let sends = (0..7).map(|i| sim.enter(user(i), 0)).collect();
     sim.block(200, sends);
     assert!(seated(&sim.run(2_000)).is_empty());
@@ -62,7 +65,7 @@ fn seven_ordinary_seats_wait_and_the_eighth_starts_the_heat() {
 
 #[test]
 fn a_seat_with_bound_mine_starts_at_once_with_the_project_bots() {
-    let mut sim = Sim::new(8, |_| {});
+    let mut sim = Sim::new(8, spin);
     // Seven bots keep a table waiting. A newcomer is granted bound MINE and taps Play.
     let sends = (0..7).map(|i| sim.enter(bot(i), 0)).collect();
     sim.block(200, sends);
@@ -102,7 +105,7 @@ fn a_table_kept_waiting_by_house_seats_sits_only_beside_a_grants_bound_mine() {
     // Decisions 62 and 64 let house seats sit beside anyone, up to the largest minimum a game
     // keeps. More than that is a table kept waiting for a newcomer, and the kernel seats one
     // only at the lowest tier beside buy-ins of a grant's bound MINE (invariant 6).
-    let mut sim = Sim::new(8, |_| {});
+    let mut sim = Sim::new(8, spin);
     let mut sends: Vec<Send> = (0..7).map(|i| sim.enter(bot(i), 0)).collect();
     sends.push(sim.enter(user(0), 0));
     sim.block(200, sends);
@@ -117,7 +120,7 @@ fn a_table_kept_waiting_by_house_seats_sits_only_beside_a_grants_bound_mine() {
         seats.push(user(0));
         Item::Table(TableInput::Open {
             table: TableId(sim.kernel.next_table),
-            game: GameId(1),
+            game: mine_table::games::SKILL_ROULETTE,
             lobby,
             seats,
         })
@@ -156,7 +159,7 @@ fn a_table_kept_waiting_by_house_seats_sits_only_beside_a_grants_bound_mine() {
 fn a_house_seat_buys_in_at_any_public_tier_and_never_in_a_private_room() {
     // Decision 62: every staked public table keeps house seats, so a bot key may enter the
     // public lobby of a batched tier. It is paid from the bot pool, inside the day's budget.
-    let mut sim = Sim::new(8, |_| {});
+    let mut sim = Sim::new(8, spin);
     let pool = sim.kernel.rule_balance(RuleAccount::Bots);
     let send = sim.enter(bot(8), 1);
     sim.block(200, vec![send]);
@@ -188,7 +191,7 @@ fn a_house_seat_buys_in_at_any_public_tier_and_never_in_a_private_room() {
 
 #[test]
 fn a_buy_in_that_waits_three_minutes_at_the_lowest_tier_is_released_in_full() {
-    let mut sim = Sim::new(8, |_| {});
+    let mut sim = Sim::new(8, spin);
     let held = sim.mine_of(&user(0));
     let send = sim.enter(user(0), 0);
     sim.block(200, vec![send]);
@@ -209,7 +212,7 @@ fn a_buy_in_that_waits_three_minutes_at_the_lowest_tier_is_released_in_full() {
 
 #[test]
 fn a_waiting_bot_is_not_released() {
-    let mut sim = Sim::new(8, |_| {});
+    let mut sim = Sim::new(8, spin);
     let send = sim.enter(bot(0), 0);
     sim.block(200, vec![send]);
     sim.run(200_000);
@@ -218,7 +221,7 @@ fn a_waiting_bot_is_not_released() {
 
 #[test]
 fn a_seat_that_leaves_is_no_longer_an_entrant() {
-    let mut sim = Sim::new(8, |_| {});
+    let mut sim = Sim::new(8, spin);
     let sends = (0..7).map(|i| sim.enter(user(i), 0)).collect();
     sim.block(200, sends);
     sim.block(
@@ -238,7 +241,7 @@ fn a_seat_that_leaves_is_no_longer_an_entrant() {
 
 #[test]
 fn a_batched_tier_seats_on_the_tick_and_not_before() {
-    let mut sim = Sim::new(8, |_| {});
+    let mut sim = Sim::new(8, spin);
     let sends = (0..8).map(|i| sim.enter(user(i), 1)).collect();
     sim.block(200, sends);
     let wait = sim.tables.next_tick_at(1).unwrap() - sim.tables.clock;
@@ -272,7 +275,7 @@ fn a_tick_is_shuffled_by_the_seed_of_the_view_after_the_block_that_froze_it() {
     // Two chains identical but for which view the tick's block landed in seat differently,
     // and neither seats before that later view's seed is on the chain.
     let tables_for = |skip: u64| {
-        let mut sim = Sim::new(16, |_| {});
+        let mut sim = Sim::new(16, spin);
         let sends = (0..16).map(|i| sim.enter(user(i), 1)).collect();
         sim.block(200, sends);
         let wait = (sim.tables.next_tick_at(1).unwrap() - sim.tables.clock) as u64;
@@ -296,7 +299,7 @@ fn a_tick_is_shuffled_by_the_seed_of_the_view_after_the_block_that_froze_it() {
 
 #[test]
 fn fewer_than_six_roll_and_after_three_ticks_the_buy_in_is_released() {
-    let mut sim = Sim::new(8, |_| {});
+    let mut sim = Sim::new(8, spin);
     let held: Vec<u128> = (0..5).map(|i| sim.mine_of(&user(i))).collect();
     let sends = (0..5).map(|i| sim.enter(user(i), 1)).collect();
     sim.block(200, sends);
@@ -326,7 +329,7 @@ fn fewer_than_six_roll_and_after_three_ticks_the_buy_in_is_released() {
 
 #[test]
 fn an_entrant_who_arrives_after_the_tick_froze_waits_for_the_next() {
-    let mut sim = Sim::new(9, |_| {});
+    let mut sim = Sim::new(9, spin);
     let sends = (0..8).map(|i| sim.enter(user(i), 1)).collect();
     sim.block(200, sends);
     let wait = (sim.tables.next_tick_at(1).unwrap() - sim.tables.clock) as u64;
@@ -345,7 +348,7 @@ fn an_entrant_who_arrives_after_the_tick_froze_waits_for_the_next() {
 #[test]
 fn sixteen_entrants_are_split_into_two_bands_by_rating() {
     // Play one heat at the tier of 10 so that ratings differ, then seat sixteen.
-    let mut sim = Sim::new(16, |_| {});
+    let mut sim = Sim::new(16, spin);
     let sends = (0..8).map(|i| sim.enter(user(i), 1)).collect();
     sim.block(200, sends);
     let tables = seated(&sim.run(61_000));
@@ -393,7 +396,7 @@ fn sixteen_entrants_are_split_into_two_bands_by_rating() {
 
 #[test]
 fn a_heat_at_a_delay_tier_runs_ninety_one_and_a_half_seconds_and_waits_for_the_delay() {
-    let mut sim = Sim::new(8, |_| {});
+    let mut sim = Sim::new(8, spin);
     let sends = (0..8).map(|i| sim.enter(user(i), 2)).collect();
     sim.block(200, sends);
     let events = sim.run(121_000);
@@ -428,7 +431,7 @@ fn a_heat_at_a_delay_tier_runs_ninety_one_and_a_half_seconds_and_waits_for_the_d
 
 #[test]
 fn a_round_at_a_delay_tier_refuses_a_wrong_answer_and_an_answer_nobody_asked_for() {
-    let mut sim = Sim::new(8, |_| {});
+    let mut sim = Sim::new(8, spin);
     let sends = (0..8).map(|i| sim.enter(user(i), 2)).collect();
     sim.block(200, sends);
     let table = seated(&sim.run(121_000))[0].0;
@@ -890,9 +893,10 @@ fn a_division_the_kernel_refuses_returns_every_buy_in_in_the_next_block() {
 
 #[test]
 fn the_catalogue_names_each_game_with_the_hash_of_its_source() {
-    let roulette = mine_table::games::game(mine_table::games::ROULETTE).unwrap();
+    let roulette = mine_table::games::game(mine_table::games::SKILL_ROULETTE).unwrap();
     assert_eq!(roulette.source_hash.len(), 64);
-    assert_eq!(roulette.openings, 6);
+    // Eight spins, and the tie spin for a paid place.
+    assert_eq!(roulette.openings, 9);
     assert!(roulette.openings <= mine_table::entropy::MAX_LINKS);
     assert_eq!(mine_table::games::ENGINE_SOURCE_HASH.len(), 64);
     let _ = DELAY.name();
@@ -913,6 +917,9 @@ fn every_game_in_the_catalogue_has_a_number_and_a_name_of_its_own() {
         }
         assert_eq!(game(g.id).map(|f| f.name), Some(g.name));
     }
+    // Numbers 1 to 5 were the pool games before the redesign (docs/build/REMOVED.md): no game has
+    // them, so an old lobby or leaf that names one opens nothing.
+    assert!((1..=5).all(|n| game(GameId(n)).is_none()));
     let named = |id| game(id).map(|g| g.name);
     assert_eq!(named(SKILL_SPRINT), Some("skill-sprint"));
     assert_eq!(named(SKILL_THE_WELL), Some("skill-the-well"));

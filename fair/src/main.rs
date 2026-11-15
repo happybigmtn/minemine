@@ -1,7 +1,8 @@
 //! `fair <game> [heats] [samples]`: the focal seat's paid rate over fair, for a person playing the
-//! game's own best strategy and for a reader of the house, at a lone newcomer's table (seven house
-//! seats) and at the public minimum (the game's minimum of house seats, the rest people). Three
-//! seed sets; each figure is their mean with the three in brackets.
+//! table's published strategy and for a reader of the house, at a lone newcomer's table (every
+//! other seat a house seat) and at the public minimum (the game's minimum of house seats, the rest
+//! people), on the skill tables of `chain/skill`. Three seed sets; each figure is their mean with
+//! the three in brackets.
 use mine_fair::{measure, Fair, Role, Shape};
 use mine_table::games;
 
@@ -13,12 +14,19 @@ where
         .iter()
         .find(|g| g.name == name)
         .expect("a game");
-    let mut shapes = vec![("lone newcomer, 7 house", Shape { seats: 8, house: 7 })];
-    if entry.house_min > 0 && entry.house_min < 7 {
+    let seats = entry.seats.1;
+    let mut shapes = vec![(
+        "lone newcomer",
+        Shape {
+            seats,
+            house: seats - 1,
+        },
+    )];
+    if entry.house_min > 0 && entry.house_min < seats - 1 {
         shapes.push((
             "public minimum",
             Shape {
-                seats: 8,
+                seats,
                 house: entry.house_min,
             },
         ));
@@ -46,16 +54,18 @@ where
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let game = args.get(1).map_or("dragon-tiger", String::as_str);
+    let game = args.get(1).map_or("skill-dragon-tiger", String::as_str);
     let heats = args.get(2).and_then(|h| h.parse().ok()).unwrap_or(2_000);
     let samples = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(32);
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
     match game {
-        "dragon-tiger" => run::<mine_dragon_tiger::DragonTiger>(game, heats, samples, threads),
-        "highlow" => run::<mine_highlow::HighLow>(game, heats, samples, threads),
-        "dream-catcher" => run::<mine_dream_catcher::DreamCatcher>(game, heats, samples, threads),
-        "craps" => run::<mine_craps::Craps>(game, heats, samples, threads),
-        "roulette" => run::<mine_roulette::Roulette>(game, heats, samples, threads),
+        "skill-roulette" => run::<mine_skill::Roulette>(game, heats, samples, threads),
+        "skill-dragon-tiger" => run::<mine_skill::DragonTiger>(game, heats, samples, threads),
+        "skill-craps" => run::<mine_skill::Craps>(game, heats, samples, threads),
+        "skill-blackjack" => run::<mine_skill::Blackjack>(game, heats, samples, threads),
+        "skill-sprint" => run::<mine_skill::Sprint>(game, heats, samples, threads),
+        "skill-the-well" => run::<mine_skill::Well>(game, heats, samples, threads),
+        "skill-hold-the-line" => run::<mine_skill::HoldTheLine>(game, heats, samples, threads),
         other => eprintln!("no game {other}"),
     }
 }

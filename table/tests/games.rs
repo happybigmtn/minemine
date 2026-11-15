@@ -5,7 +5,9 @@ mod common;
 use common::*;
 use mine_core::{keccak256, Action, Json};
 use mine_kernel::{AccountId, Payee, TxBody, MINE};
-use mine_table::games::{game, CRAPS, DRAGON_TIGER, DREAM_CATCHER, HIGHLOW, ROULETTE};
+use mine_table::games::{
+    game, SKILL_CRAPS, SKILL_DRAGON_TIGER, SKILL_HOLD_THE_LINE, SKILL_ROULETTE, SKILL_THE_WELL,
+};
 use mine_table::{seal_and_reveal, Event, PlayCall};
 
 fn summary(sim: &Sim, table: u64) -> Json {
@@ -45,6 +47,26 @@ fn check_views(sim: &Sim, table: u64) {
     }
 }
 
+/// Dragon Tiger's state in the table's leaf.
+fn dt_state(sim: &Sim, table: u64) -> Json {
+    let leaf = sim.tables.table(table).unwrap().leaf();
+    let leaf = Json::parse(std::str::from_utf8(&leaf).unwrap()).unwrap();
+    leaf.get("heat").unwrap().get("state").unwrap().clone()
+}
+
+/// Each seat's choice as Dragon Tiger's kit holds it while the round is open.
+fn choices(sim: &Sim, table: u64) -> Vec<Option<String>> {
+    let state = dt_state(sim, table);
+    let kit = state.get("kit").unwrap();
+    kit.get("choice")
+        .unwrap()
+        .as_arr()
+        .unwrap()
+        .iter()
+        .map(|c| c.as_str().map(str::to_string))
+        .collect()
+}
+
 fn grant(sim: &mut Sim, who: AccountId) {
     sim.block(
         200,
@@ -62,9 +84,9 @@ fn grant(sim: &mut Sim, who: AccountId) {
 #[test]
 fn a_lobby_is_a_tier_and_a_game() {
     let mut sim = Sim::new(16, |_| {});
-    // Eight ask for High or Low and eight ask for nothing, in the same tier's lobby.
+    // Eight ask for Dragon Tiger and eight ask for nothing, in the same tier's lobby.
     let mut sends: Vec<Send> = (0..8)
-        .map(|i| sim.enter_game(user(i), 0, HIGHLOW))
+        .map(|i| sim.enter_game(user(i), 0, SKILL_DRAGON_TIGER))
         .collect();
     sends.extend((8..16).map(|i| sim.enter(user(i), 0)));
     sim.block(200, sends);
@@ -78,9 +100,9 @@ fn a_lobby_is_a_tier_and_a_game() {
         })
         .collect();
     assert_eq!(games.len(), 2, "{games:?}");
-    let highlow = games.iter().find(|(g, _)| *g == HIGHLOW.0).unwrap();
-    assert!(highlow.1.iter().all(|k| (0..8).any(|i| user(i) == *k)));
-    let roulette = games.iter().find(|(g, _)| *g == ROULETTE.0).unwrap();
+    let asked = games.iter().find(|(g, _)| *g == SKILL_DRAGON_TIGER.0).unwrap();
+    assert!(asked.1.iter().all(|k| (0..8).any(|i| user(i) == *k)));
+    let roulette = games.iter().find(|(g, _)| *g == SKILL_ROULETTE.0).unwrap();
     assert!(roulette.1.iter().all(|k| (8..16).any(|i| user(i) == *k)));
     // A game this binary does not have is taken as no game: the rotation's.
     let mut sim = Sim::new(8, |_| {});
@@ -91,14 +113,14 @@ fn a_lobby_is_a_tier_and_a_game() {
     let tables = sim.block(200, Vec::new());
     assert!(tables
         .iter()
-        .any(|e| matches!(e, Event::Seated { game, .. } if *game == ROULETTE)));
+        .any(|e| matches!(e, Event::Seated { game, .. } if *game == SKILL_ROULETTE)));
 }
 
 #[test]
 fn a_sealed_phase_takes_seals_and_then_what_was_sealed() {
     let mut sim = Sim::new(8, |_| {});
     let sends = (0..8)
-        .map(|i| sim.enter_game(user(i), 0, HIGHLOW))
+        .map(|i| sim.enter_game(user(i), 0, SKILL_DRAGON_TIGER))
         .collect();
     sim.block(200, sends);
     let table = seated(&sim.block(200, Vec::new()))[0].0;
@@ -146,18 +168,20 @@ fn a_sealed_phase_takes_seals_and_then_what_was_sealed() {
             PlayCall::Act {
                 table,
                 seq: sim.seq,
-                action: r#"{"type":"high"}"#.into(),
+                action: r#"{"type":"d1"}"#.into(),
             },
         );
         sim.block(200, vec![open]);
         assert_eq!(sim.results[0], Err("table/sealed".to_string()));
-        // Seats 0 to 3 seal a call; in the first round seat 3 does not reveal its seal.
+        // Seats 0 to 3 seal a card, the round's own, on a side; in the first round seat 3 does
+        // not reveal its seal.
         let mut reveals = Vec::new();
         let mut sends = Vec::new();
+        let play = |seat: usize| format!("{}{}", if seat % 2 == 0 { 'd' } else { 't' }, rounds + 1);
         for (seat, key) in keys.iter().enumerate().take(4) {
-            let side = if seat % 2 == 0 { "high" } else { "low" };
             let salt = keccak256(&[seat as u8, rounds as u8]);
-            let (seal, reveal) = seal_and_reveal(table, phase, seat, &salt, &[Action::new(side)]);
+            let (seal, reveal) =
+                seal_and_reveal(table, phase, seat, &salt, &[Action::new(&play(seat))]);
             sim.seq += 1;
             sends.push(Send::Play(
                 *key,
@@ -172,21 +196,13 @@ fn a_sealed_phase_takes_seals_and_then_what_was_sealed() {
         sim.block(200, sends);
         assert!(sim.results.iter().all(|r| r.is_ok()), "{:?}", sim.results);
         // Nothing of what was sealed is in the engine's state while the phase runs.
-        let leaf = sim.tables.table(table).unwrap().leaf();
-        let leaf = Json::parse(std::str::from_utf8(&leaf).unwrap()).unwrap();
-        let picks = leaf
-            .get("heat")
-            .and_then(|h| h.get("state"))
-            .and_then(|s| s.get("picks"))
-            .unwrap()
-            .clone();
-        assert!(picks.as_arr().unwrap().iter().all(Json::is_null));
+        assert!(choices(&sim, table).iter().all(Option::is_none));
         while stage(&sim, table) != "reveal" {
             sim.block(200, Vec::new());
         }
         // A reveal of something else than was sealed is refused.
         let mut sends = Vec::new();
-        let (_, wrong) = seal_and_reveal(table, phase, 0, &[9; 32], &[Action::new("low")]);
+        let (_, wrong) = seal_and_reveal(table, phase, 0, &[9; 32], &[Action::new("t8")]);
         sim.seq += 1;
         sends.push(Send::Play(
             keys[0],
@@ -218,6 +234,17 @@ fn a_sealed_phase_takes_seals_and_then_what_was_sealed() {
         while stage(&sim, table) == "reveal" || stage(&sim, table) == "revealed" {
             events.extend(sim.block(200, Vec::new()));
         }
+        // What each seat played, as the table handed it to the game when the seals opened.
+        let mut opened: Vec<Option<String>> = vec![None; 8];
+        for e in &events {
+            if let Event::Heat { what, .. } = e {
+                if what.get("t").and_then(|t| t.as_str()) == Some("action") {
+                    let seat = what.get("seat").and_then(|s| s.as_int()).unwrap() as usize;
+                    let kind = what.get("action").and_then(|a| a.get("type"));
+                    opened[seat] = kind.and_then(|k| k.as_str()).map(str::to_string);
+                }
+            }
+        }
         // The seat that withheld its seal is counted as missing the round, like a missed link.
         if events
             .iter()
@@ -225,27 +252,21 @@ fn a_sealed_phase_takes_seals_and_then_what_was_sealed() {
         {
             withheld = true;
         }
-        let leaf = sim.tables.table(table).unwrap().leaf();
-        let leaf = Json::parse(std::str::from_utf8(&leaf).unwrap()).unwrap();
-        let picks = leaf
-            .get("heat")
-            .and_then(|h| h.get("state"))
-            .and_then(|s| s.get("picks"))
-            .unwrap()
-            .clone();
-        let picks: Vec<Option<&str>> = picks.as_arr().unwrap().iter().map(Json::as_str).collect();
-        let withheld_now = if rounds == 0 { None } else { Some("low") };
-        assert_eq!(
-            &picks[..4],
-            &[Some("high"), Some("low"), Some("high"), withheld_now],
-            "the revealed calls are in, a withheld one is not"
-        );
+        // The revealed plays are in. A withheld seal is played for its seat by the table's rule
+        // (its highest card on a drawn side), never as what it sealed.
+        let want: Vec<Option<String>> = (0..3).map(|seat| Some(play(seat))).collect();
+        assert_eq!(&opened[..3], &want[..], "the revealed plays are in");
+        if rounds == 0 {
+            assert_ne!(opened[3], Some(play(3)), "a withheld seal is not played");
+        } else {
+            assert_eq!(opened[3], Some(play(3)));
+        }
         check_views(&sim, table);
         rounds += 1;
     }
     assert!(withheld);
     // The heat goes on to its end and is settled by the kernel.
-    for _ in 0..400 {
+    for _ in 0..3_000 {
         if sim.tables.table(table).is_none() {
             break;
         }
@@ -329,10 +350,28 @@ fn newcomer_heat(
     (sim, seats, events)
 }
 
+/// The house seats' actions in a heat's events, as (seat, the action's type).
+fn house_actions(seats: &[AccountId], newcomer: AccountId, events: &[Event]) -> Vec<(i64, String)> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Heat { what, .. }
+                if what.get("t").and_then(|t| t.as_str()) == Some("action") =>
+            {
+                let seat = what.get("seat").and_then(|s| s.as_int())?;
+                let kind = what.get("action")?.get("type")?.as_str()?.to_string();
+                (seats[seat as usize] != newcomer).then_some((seat, kind))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 #[test]
 fn a_newcomer_with_bound_mine_starts_at_once_against_the_chains_own_house_seats() {
     let newcomer = id(5_000);
-    let (sim, seats, events) = newcomer_heat(None, |_, _| vec![Action::new("dozen-2")]);
+    // The tier's rotation: Roulette with lanterns. The newcomer seals nothing.
+    let (sim, seats, events) = newcomer_heat(None, |_, _| Vec::new());
     assert_eq!(seats.len(), 8);
     assert!(seats.contains(&newcomer));
     let bots = &sim.kernel.params.keys.bots;
@@ -342,20 +381,14 @@ fn a_newcomer_with_bound_mine_starts_at_once_against_the_chains_own_house_seats(
     assert!(!events
         .iter()
         .any(|e| matches!(e, Event::Missed { seat, .. } if seats[*seat] != newcomer)));
-    // The house seats bet every round: five chips each, the strategy's whole hand.
-    let rounds_bet = events
-        .iter()
-        .filter_map(|e| match e {
-            Event::Heat { what, .. }
-                if what.get("t").and_then(|t| t.as_str()) == Some("action") =>
-            {
-                what.get("seat").and_then(|s| s.as_int())
-            }
-            _ => None,
-        })
-        .filter(|s| seats[*s as usize] != newcomer)
-        .count();
-    assert_eq!(rounds_bet, 7 * 5 * 6);
+    // Every house seat placed a lantern every spin: eight spins at least (and a tie spin).
+    let placed = house_actions(&seats, newcomer, &events);
+    let mut by_seat = std::collections::BTreeMap::<i64, usize>::new();
+    for (seat, _) in &placed {
+        *by_seat.entry(*seat).or_default() += 1;
+    }
+    assert_eq!(by_seat.len(), 7);
+    assert!(by_seat.values().all(|&n| n >= 8), "{by_seat:?}");
     // Nothing is left held, and the bot pool was paid what its seats won through the kernel.
     assert!(sim.kernel.tables.is_empty() && sim.kernel.holds.is_empty());
     let settled = events
@@ -369,57 +402,33 @@ fn a_newcomer_with_bound_mine_starts_at_once_against_the_chains_own_house_seats(
 }
 
 #[test]
-fn house_seats_play_high_or_low_at_the_close_and_seal_like_everyone() {
+fn house_seats_play_at_the_close_and_seal_like_everyone() {
     let newcomer = id(5_000);
-    let (sim, seats, events) = newcomer_heat(Some(HIGHLOW), |_, _| Vec::new());
-    assert_eq!(seats.len(), 8);
+    let (sim, seats, events) = newcomer_heat(Some(SKILL_HOLD_THE_LINE), |_, _| Vec::new());
+    assert_eq!(seats.len(), 6);
     assert_eq!(sim.tables.stats.settled, 1);
-    // Every house seat called every round, after the phase closed: no action of theirs is
-    // logged before the seals opened.
-    let calls: Vec<(i64, String)> = events
+    // Every house seat sealed a depth every ride, played when the seals opened.
+    let calls = house_actions(&seats, newcomer, &events);
+    assert!(calls.len() >= 5 * 6, "{calls:?}");
+    assert_eq!(calls.len() % 5, 0, "{calls:?}");
+    assert!(calls
         .iter()
-        .filter_map(|e| match e {
-            Event::Heat { what, .. }
-                if what.get("t").and_then(|t| t.as_str()) == Some("action") =>
-            {
-                let seat = what.get("seat").and_then(|s| s.as_int())?;
-                let kind = what.get("action")?.get("type")?.as_str()?.to_string();
-                (seats[seat as usize] != newcomer && kind != "double").then_some((seat, kind))
-            }
-            _ => None,
-        })
-        .collect();
-    assert_eq!(calls.len(), 7 * 5, "{calls:?}");
-    // Each call is the strategy's mixed call (`contrarian`): high or low, drawn per seat.
-    assert!(calls.iter().all(|(_, k)| k == "high" || k == "low"));
-    // The newcomer called nothing and scored nothing.
-    let split = events
-        .iter()
-        .find_map(|e| match e {
-            Event::Settled { scores, .. } => Some(scores.clone()),
-            _ => None,
-        })
-        .unwrap();
+        .all(|(_, k)| ["d1", "d2", "d3", "d4", "d5", "d6"].contains(&k.as_str())));
+    // The newcomer sealed nothing: it stepped off at level 1 every ride.
     let me = seats.iter().position(|k| *k == newcomer).unwrap();
-    assert_eq!(split[me], 0);
+    assert!(me < 6);
 }
 
 #[test]
 fn a_newcomers_craps_heat_shows_every_seat_only_what_the_leaf_proves() {
     let newcomer = id(5_000);
     // `newcomer_heat` checks every seat's view and a spectator's against the leaf in every block.
-    let (sim, seats, events) = newcomer_heat(Some(CRAPS), |_, _| vec![Action::new("n6")]);
+    // The newcomer taps a choice in the clear, which a sealed phase refuses.
+    let (sim, seats, events) = newcomer_heat(Some(SKILL_CRAPS), |_, _| vec![Action::new("pass")]);
     assert_eq!(seats.len(), 8);
     assert_eq!(sim.tables.stats.settled, 1);
-    let chips = events
-        .iter()
-        .filter(|e| {
-            matches!(e, Event::Heat { what, .. }
-                if what.get("t").and_then(|t| t.as_str()) == Some("action"))
-        })
-        .count();
-    // Eight seats, a chip each, eight rolls.
-    assert_eq!(chips, 8 * 8);
+    // Seven house seats, a choice each, eight rounds at least.
+    assert!(house_actions(&seats, newcomer, &events).len() >= 7 * 8);
     let me = seats.iter().position(|k| *k == newcomer).unwrap();
     assert!(me < 8);
 }
@@ -427,37 +436,27 @@ fn a_newcomers_craps_heat_shows_every_seat_only_what_the_leaf_proves() {
 #[test]
 fn a_lone_newcomers_dragon_tiger_table_is_seated_with_house_seats_and_settles() {
     let newcomer = id(5_000);
-    // The newcomer sends nothing: its picks are sealed, and a seat that sends none is put on the
-    // favourite by the game. `newcomer_heat` checks every view against the leaf in every block.
-    let (sim, seats, events) = newcomer_heat(Some(DRAGON_TIGER), |_, _| Vec::new());
+    // The newcomer sends nothing: a seat that sends none plays its lowest card on Dragon.
+    // `newcomer_heat` checks every view against the leaf in every block.
+    let (sim, seats, events) = newcomer_heat(Some(SKILL_DRAGON_TIGER), |_, _| Vec::new());
     assert_eq!(seats.len(), 8);
     let bots = &sim.kernel.params.keys.bots;
     assert_eq!(seats.iter().filter(|k| bots.contains(k)).count(), 7);
     assert_eq!(sim.tables.stats.settled, 1);
-    // Every house seat picked every round, at the reveal, the favourite (`chalk`).
-    let picks: Vec<String> = events
+    // Every house seat played a card on a side every round, at the reveal.
+    let picks = house_actions(&seats, newcomer, &events);
+    assert!(picks.len() >= 7 * 8, "{picks:?}");
+    assert!(picks
         .iter()
-        .filter_map(|e| match e {
-            Event::Heat { what, .. }
-                if what.get("t").and_then(|t| t.as_str()) == Some("action") =>
-            {
-                let seat = what.get("seat").and_then(|s| s.as_int())? as usize;
-                let kind = what.get("action")?.get("type")?.as_str()?.to_string();
-                (seats[seat] != newcomer).then_some(kind)
-            }
-            _ => None,
-        })
-        .collect();
-    assert_eq!(picks.len(), 7 * 8, "{picks:?}");
-    assert!(picks.iter().all(|k| k == "dragon" || k == "tiger"));
+        .all(|(_, k)| k.starts_with('d') || k.starts_with('t')));
     assert!(sim.kernel.tables.is_empty() && sim.kernel.holds.is_empty());
 }
 
 #[test]
-fn a_newcomers_dream_catcher_heat_shows_every_seat_only_what_the_leaf_proves() {
+fn a_newcomers_well_heat_shows_every_seat_only_what_the_leaf_proves() {
     // `newcomer_heat` checks every seat's view and a spectator's against the leaf in every block.
-    let (sim, seats, _) = newcomer_heat(Some(DREAM_CATCHER), |_, _| Vec::new());
-    assert_eq!(seats.len(), 8);
+    let (sim, seats, _) = newcomer_heat(Some(SKILL_THE_WELL), |_, _| Vec::new());
+    assert_eq!(seats.len(), 6);
     assert_eq!(sim.tables.stats.settled, 1);
 }
 
@@ -491,15 +490,15 @@ fn house_seats_are_bought_for_a_newcomer_and_leave_when_it_does() {
     assert!(sim.kernel.holds.is_empty());
 }
 
-/// One world of a High or Low heat a newcomer starts against seven house seats, run to the close
-/// of round 0's sealed calls and on until the house's calls are handed to the engine. From the
-/// view after the block that closed the sealing, the chain's seeds are `salt`'s: another world
+/// One world of a Dragon Tiger heat a newcomer starts against seven house seats, run to the
+/// close of round 0's sealed plays and on until the house's plays are handed to the engine. From
+/// the view after the block that closed the sealing, the chain's seeds are `salt`'s: another world
 /// the chain could have been in after the close. Returns the leaf as it stood in the last block
-/// before the close (everything public before it), the target view, and each house seat's call.
+/// before the close (everything public before it), the target view, and each house seat's play.
 fn house_calls_in_a_world(newcomer: AccountId, salt: u8) -> (Json, u64, Vec<(usize, String)>) {
     let mut sim = Sim::new(1, |r| r.house_seats = true);
     grant(&mut sim, newcomer);
-    sim.block(200, vec![sim.enter_game(newcomer, 0, HIGHLOW)]);
+    sim.block(200, vec![sim.enter_game(newcomer, 0, SKILL_DRAGON_TIGER)]);
     let mut events = Vec::new();
     let mut table = None;
     for _ in 0..3 {
@@ -510,6 +509,12 @@ fn house_calls_in_a_world(newcomer: AccountId, salt: u8) -> (Json, u64, Vec<(usi
         }
     }
     let table = table.expect("seated");
+    let newcomer_seat = sim
+        .tables
+        .table(table)
+        .unwrap()
+        .seat_of(&newcomer)
+        .expect("the newcomer is seated");
     let mut before = None;
     let mut target = None;
     for _ in 0..200 {
@@ -546,39 +551,23 @@ fn house_calls_in_a_world(newcomer: AccountId, salt: u8) -> (Json, u64, Vec<(usi
                 }
                 _ => None,
             })
-            .filter(|(_, k)| k == "high" || k == "low")
+            .filter(|(seat, _)| *seat != newcomer_seat)
             .collect();
         if !calls.is_empty() {
             return (before.unwrap(), target.unwrap(), calls);
         }
     }
-    panic!("the house never called");
+    panic!("the house never played");
 }
 
 #[test]
 fn nobody_who_knows_everything_public_before_the_close_can_predict_the_house_better_than_chance() {
-    // A heat whose first card leaves the strategy a real choice: a card from 3 to J. With an ace
-    // or a king the equilibrium calls the only side that can win, and there is nothing to hide.
-    let (newcomer, card) = (5_000..5_100)
-        .map(|n| {
-            let (leaf, _, _) = house_calls_in_a_world(id(n), 0);
-            let state =
-                mine_highlow::state_from_json(leaf.get("heat").unwrap().get("state").unwrap())
-                    .unwrap();
-            (id(n), state.card)
-        })
-        .find(|(_, card)| (3..=11).contains(card))
-        .expect("a heat with a card from 3 to J");
-    let odds = mine_highlow::high_odds(card);
-    let (likely, other) = if odds * 2 >= 12 {
-        ("high", "low")
-    } else {
-        ("low", "high")
-    };
-
+    // Dragon Tiger's house strategy draws its side by a coin and its card among its small ones
+    // (`mine_skill::house::dragon_tiger`): the side is the part to guess, Dragon half the time.
+    let newcomer = id(5_000);
     const WORLDS: u8 = 64;
     let mut public = None;
-    let (mut samples, mut others, mut old_rule_right) = (0, 0, 0);
+    let (mut samples, mut dragons, mut old_rule_right) = (0, 0, 0);
     let mut by_seat: std::collections::BTreeMap<usize, std::collections::BTreeSet<String>> =
         Default::default();
     for salt in 1..=WORLDS {
@@ -593,55 +582,44 @@ fn nobody_who_knows_everything_public_before_the_close_can_predict_the_house_bet
                 "the worlds part only after the close"
             ),
         }
-        // The attack the old rule allowed: run the published strategy on the leaf's state with
+        // The attack an older rule allowed: run the published strategy on the leaf's state with
         // the leaf's own house seed, as the chain used to draw it.
         let heat = leaf.get("heat").unwrap();
-        let state = mine_highlow::state_from_json(heat.get("state").unwrap()).unwrap();
+        let state = mine_skill::dragon_tiger::state_from_json(heat.get("state").unwrap()).unwrap();
         let house_seed =
             mine_core::parse_hex(leaf.get("houseSeed").unwrap().as_str().unwrap()).unwrap();
         let phase = heat.get("phaseIndex").unwrap().as_int().unwrap() as u64;
-        assert_eq!(calls.len(), 7, "seven house seats call");
+        assert_eq!(calls.len(), 7, "seven house seats play");
         for (seat, call) in calls {
             let mut data = b"draupnir/house/v1".to_vec();
             data.extend_from_slice(&house_seed);
             data.extend_from_slice(&phase.to_be_bytes());
             data.extend_from_slice(&(seat as u32).to_be_bytes());
             let mut rng = mine_core::Rng::from_seed(&keccak256(&data));
-            let guess = mine_highlow::house(&state, seat, &mut rng);
+            let guess = mine_skill::house::dragon_tiger(&state, seat, &mut rng);
             samples += 1;
-            others += usize::from(call == other);
-            old_rule_right += usize::from(guess[0].kind == call);
-            by_seat.entry(seat).or_default().insert(call);
+            dragons += usize::from(call.starts_with('d'));
+            old_rule_right += usize::from(guess[0].kind[..1] == call[..1]);
+            by_seat.entry(seat).or_default().insert(call[..1].to_string());
         }
     }
-    let _ = likely;
-    // Every house seat called both sides across the worlds: no function of what was public
-    // before the close names its call.
+    // Every house seat played both sides across the worlds: no function of what was public
+    // before the close names its side.
     assert!(
         by_seat.values().all(|sides| sides.len() == 2),
         "{by_seat:?}"
     );
-    // The strategy's own odds: the other side with the equilibrium's chance (`lane/fair`). The
-    // best any guess made before the close can do is to always name the likelier of the two
-    // calls: chance, as the published strategy defines it. The old rule's simulation does no
-    // better (it is right as often as two independent draws of the same mix agree); before this
-    // rule it was right every time.
-    let high = mine_highlow::high_odds(card);
-    let likely_odds = high.max(12 - high);
-    let want = 1.0
-        - mine_highlow::equilibrium(likely_odds, 12 - likely_odds, 8) as f64
-            / mine_highlow::MIX_PARTS as f64;
-    let p_other = others as f64 / samples as f64;
+    // The best any guess made before the close can do is chance; the older rule's simulation
+    // does no better (it is right as often as two independent coins agree); before the house
+    // moved at the close it was right every time.
+    let p_dragon = dragons as f64 / samples as f64;
     let p_old = old_rule_right as f64 / samples as f64;
     println!(
-        "house calls: {samples} samples, other side {p_other:.3} (the mix's {want:.3}), old-rule guess right {p_old:.3}"
+        "house plays: {samples} samples, Dragon {p_dragon:.3}, older-rule guess right {p_old:.3}"
     );
+    assert!((p_dragon - 0.5).abs() < 0.1, "{p_dragon} of {samples}");
     assert!(
-        (p_other - want).abs() < 0.1,
-        "{p_other} of {samples}, want {want}"
-    );
-    assert!(
-        p_old <= p_other.max(1.0 - p_other) + 0.05,
-        "the old rule's guess was right {p_old} of the time"
+        p_old <= p_dragon.max(1.0 - p_dragon) + 0.05,
+        "the older rule's guess was right {p_old} of the time"
     );
 }

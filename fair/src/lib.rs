@@ -6,9 +6,10 @@
 //! round's picks, each house seat seeing the house seats before it. Three kinds of seat:
 //!
 //! - **House**: the game's `Port::house`, drawing from a generator nobody else holds.
-//! - **Person**: the game's own best strategy (the preset each game's `SIM.md` ranks first, the one
-//!   the house played before this measurement), moving in the phase: in an open phase it sees the
-//!   seats that moved before it and none of the house seats.
+//! - **Person**: a person playing the table's published house strategy from a generator of their
+//!   own (the skill tables of `chain/skill` publish one strategy each, `mine_skill::house`), moving
+//!   in the phase: in an open phase it sees the seats that moved before it and none of the house
+//!   seats.
 //! - **Reader**: knows the house's published strategy and everything public, and best-responds: for
 //!   each move it could make it plays the rest of the round out many times, with the house's
 //!   draws, the people's draws and the round's randomness drawn afresh each time (it holds none of
@@ -21,11 +22,7 @@
 use mine_core::{
     check_action, keccak256, rank, Action, GameModule, HeatConfig, PhaseKind, Rng, Seat,
 };
-use mine_craps::Craps;
-use mine_dragon_tiger::DragonTiger;
-use mine_dream_catcher::DreamCatcher;
-use mine_highlow::HighLow;
-use mine_roulette::Roulette;
+use mine_skill::{Blackjack, Craps, DragonTiger, HoldTheLine, Roulette, Sprint, Well};
 use mine_table::games::{self, Port, Timing};
 use std::collections::BTreeMap;
 
@@ -52,13 +49,25 @@ pub trait Fair: Port
 where
     Self::State: Clone + Send + Sync,
 {
-    /// What a person playing the game's own best strategy sends, `ms_in` into the phase.
-    fn person(s: &Self::State, seat: Seat, ms_in: i64, rng: &mut Rng) -> Vec<Action>;
+    /// What a person sends, `ms_in` into the phase: by default the table's house strategy, drawn
+    /// from the person's own generator.
+    fn person(s: &Self::State, seat: Seat, ms_in: i64, rng: &mut Rng) -> Vec<Action> {
+        Self::house(s, seat, ms_in, rng)
+    }
 
     /// The moves a reader weighs: each a list of actions. By default every legal action that
-    /// takes no parameter, and one for each target of an action that takes one.
+    /// takes no parameter, one for each target of an action that takes one, and every distinct
+    /// move the house strategy makes from sixteen seeds (a lantern's worth or a card is a
+    /// parameter with no list of targets).
     fn options(game: &Self, s: &Self::State, seat: Seat) -> Vec<Vec<Action>> {
-        singles(game, s, seat, &[])
+        let mut out = singles(game, s, seat, &[]);
+        for seed in 0..16 {
+            let mv = Self::house(s, seat, 0, &mut Rng::seeded(seed));
+            if !mv.is_empty() && !out.contains(&mv) {
+                out.push(mv);
+            }
+        }
+        out
     }
 }
 
@@ -87,67 +96,13 @@ pub fn singles<G: GameModule>(
     out
 }
 
-impl Fair for DragonTiger {
-    fn person(s: &Self::State, seat: Seat, _: i64, _: &mut Rng) -> Vec<Action> {
-        mine_dragon_tiger::chalk(s, seat)
-    }
-}
-
-impl Fair for HighLow {
-    fn person(s: &Self::State, seat: Seat, _: i64, rng: &mut Rng) -> Vec<Action> {
-        mine_highlow::contrarian(s, seat, rng)
-    }
-
-    fn options(game: &Self, s: &Self::State, seat: Seat) -> Vec<Vec<Action>> {
-        // The reader doubles when the house would: in the round that counts double.
-        let double = mine_highlow::contrarian(s, seat, &mut Rng::seeded(1))
-            .iter()
-            .any(|a| a.kind == "double");
-        singles(game, s, seat, &["double"])
-            .into_iter()
-            .map(|mut o| {
-                if double {
-                    o.push(Action::new("double"));
-                }
-                o
-            })
-            .collect()
-    }
-}
-
-impl Fair for DreamCatcher {
-    fn person(s: &Self::State, seat: Seat, _: i64, rng: &mut Rng) -> Vec<Action> {
-        mine_dream_catcher::dodge(s, seat, rng)
-    }
-}
-
-impl Fair for Craps {
-    fn person(s: &Self::State, seat: Seat, _: i64, rng: &mut Rng) -> Vec<Action> {
-        mine_craps::house::cover(s, seat, rng)
-    }
-}
-
-impl Fair for Roulette {
-    fn person(s: &Self::State, seat: Seat, ms_in: i64, rng: &mut Rng) -> Vec<Action> {
-        mine_roulette::house::any_ground(s, seat, ms_in, rng)
-    }
-
-    fn options(game: &Self, s: &Self::State, seat: Seat) -> Vec<Vec<Action>> {
-        // The hand as the cap lets it lie on two spots, three chips and two: every ordered pair.
-        let spots: Vec<Vec<Action>> = singles(game, s, seat, &[]);
-        let mut out = Vec::new();
-        for a in &spots {
-            for b in &spots {
-                if a[0].kind != b[0].kind {
-                    let mut o = vec![a[0].clone(); 3];
-                    o.extend([b[0].clone(), b[0].clone()]);
-                    out.push(o);
-                }
-            }
-        }
-        out
-    }
-}
+impl Fair for Roulette {}
+impl Fair for DragonTiger {}
+impl Fair for Craps {}
+impl Fair for Blackjack {}
+impl Fair for Sprint {}
+impl Fair for Well {}
+impl Fair for HoldTheLine {}
 
 /// A heat in progress, stepped as `mine_core::Run` steps it: one generator a round, made from the
 /// round's seed at its first draw and drawn from by every phase of the round.

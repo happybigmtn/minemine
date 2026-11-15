@@ -6,7 +6,6 @@ use mine_core::{
     action_cue, hex, keccak256, local_seed, parse_seed, payouts, replay, Action, GameModule, Heat,
     HeatConfig, HeatEvent, HeatStatus, Json, PaidSeat, Scheme, SeatInit, SeedSource,
 };
-use mine_roulette::Roulette;
 
 fn config(c: &Json) -> HeatConfig {
     HeatConfig {
@@ -151,11 +150,6 @@ impl<G: GameModule + Clone> Player<G> {
 
 fn play(v: &Json) -> Result<Counts, String> {
     match text(field(field(v, "config"), "game")) {
-        "roulette" => play_game(v, Roulette),
-        "highlow" => play_game(v, mine_highlow::HighLow),
-        "craps" => play_game(v, mine_craps::Craps),
-        "dragon-tiger" => play_game(v, mine_dragon_tiger::DragonTiger),
-        "dream-catcher" => play_game(v, mine_dream_catcher::DreamCatcher),
         "skill-roulette" => play_game(v, mine_skill::Roulette),
         "skill-dragon-tiger" => play_game(v, mine_skill::DragonTiger),
         "skill-craps" => play_game(v, mine_skill::Craps),
@@ -341,10 +335,13 @@ fn play_game<G: GameModule + Clone>(v: &Json, game: G) -> Result<Counts, String>
     Ok(p.counts)
 }
 
+/// High Card, the engine's own reference game (`src/high_card.rs`): sealed phases and phases
+/// that end early, held to the TypeScript engine. The file once held the pool games before the
+/// redesign too; their heats went with them (`docs/build/REMOVED.md`).
 #[test]
 fn rust_heats_match_the_typescript_engine() {
     let heats = compare("heats.jsonl", "counts.json");
-    assert!(heats >= 600 || std::env::var("MINE_VECTORS").is_ok());
+    assert!(heats >= 160 || std::env::var("MINE_VECTORS").is_ok());
 }
 
 /// The three skill tables on the shared kit (`chain/skill`), held to the app's rules as they
