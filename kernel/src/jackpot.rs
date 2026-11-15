@@ -20,7 +20,11 @@
 //!   and never more than the pool holds; the next pool starts from the reserve, at most `start`.
 //! - **When the game ends** (its flag off and none of its books open), the pool and its reserve go
 //!   by the pool's published rule: a final draw among its last players, weighted by what each fed,
-//!   or into another game's pool's reserve. Never to the house or the team.
+//!   or into another game's pool's reserve. A roll goes only into a pool that exists at a game that
+//!   is on (one that can pay it on); when its target has no pool or is off, the pool ends by the
+//!   final draw among its own last players instead ([`end_route`]). A pool with nobody to draw
+//!   and nowhere to roll (a reserve rolled into a game with no books yet that then ended) is kept,
+//!   whole, as its game's next pool's start, and is not due. Never to the house or the team.
 //! - **Conservation.** For every pool `balance + reserve + won + ended = fed + rolled_in`, and the
 //!   kernel's sum of all MINE counts every pool and every feed locked in an open book.
 
@@ -225,14 +229,42 @@ pub(crate) fn feed(
     won
 }
 
-/// Whether a game's pool may end now: its game is off, none of its books is open, and it holds
-/// something.
+/// The `pick` the house layer sends for a pool that rolls: no draw. It is past any end weight,
+/// so if the pool's route has turned to a draw by the time it lands it is refused, never read
+/// as a draw, and the end is found due again with a real draw.
+pub const ROLL_PICK: Amount = Amount::MAX;
+
+/// How a pool whose game ended goes out now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EndRoute {
+    /// A final draw among its last players.
+    Draw,
+    /// Into this game's pool's reserve.
+    Roll(GameId),
+}
+
+/// How a game's pool would go out now: its roll, if it rolls into a pool that exists at a game
+/// that is on; otherwise a final draw among its own last players, if it has any; otherwise
+/// nowhere (`None`): it is kept as its game's next pool's start.
+pub fn end_route(s: &State, game: GameId) -> Option<EndRoute> {
+    let pool = s.house_pools.get(&game)?;
+    if let PoolEnd::Roll(to) = pool.terms.end {
+        if s.house_pools.contains_key(&to) && crate::house::is_on(s, to) {
+            return Some(EndRoute::Roll(to));
+        }
+    }
+    (end_weight(pool) > 0).then_some(EndRoute::Draw)
+}
+
+/// Whether a game's pool may end now: its game is off, none of its books is open, it holds
+/// something, and it has somewhere to go ([`end_route`]).
 pub fn may_end(s: &State, game: GameId) -> bool {
     !crate::house::is_on(s, game)
         && s.house_pools
             .get(&game)
             .is_some_and(|p| add(p.balance, p.reserve) > 0)
         && !s.house_rounds.values().any(|r| r.game == game)
+        && end_route(s, game).is_some()
 }
 
 /// The total weight of a pool's last players, which an end by draw draws `pick` below.
@@ -253,8 +285,8 @@ pub fn end_winner(pool: &JackpotPool, pick: Amount) -> Option<AccountId> {
     None
 }
 
-/// A game that ended pays its pool out by the pool's rule: `pick` is the house layer's draw below
-/// [`end_weight`] for an end by draw, and ignored for a roll.
+/// A game that ended pays its pool out by its route ([`end_route`]): `pick` is the house layer's
+/// draw below [`end_weight`] for an end by draw, and ignored for a roll.
 pub(crate) fn end(
     s: &mut State,
     game: GameId,
@@ -270,8 +302,8 @@ pub(crate) fn end(
         .cloned()
         .ok_or(Refusal::HousePool)?;
     let total = add(pool.balance, pool.reserve);
-    let (to, rolled) = match pool.terms.end {
-        PoolEnd::Draw => {
+    let (to, rolled) = match end_route(s, game).ok_or(Refusal::HousePool)? {
+        EndRoute::Draw => {
             if pick >= end_weight(&pool) {
                 return Err(Refusal::HousePool);
             }
@@ -279,7 +311,7 @@ pub(crate) fn end(
             s.credit(who, total);
             (Some(who), None)
         }
-        PoolEnd::Roll(target) => {
+        EndRoute::Roll(target) => {
             let mut t = s
                 .house_pools
                 .get(&target)

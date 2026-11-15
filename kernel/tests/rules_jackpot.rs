@@ -377,6 +377,142 @@ fn a_game_that_ends_may_roll_its_pool_into_another_games() {
     assert_eq!(c.s.house_pools[&ROULETTE].ended, MINE);
 }
 
+#[test]
+fn a_roll_into_a_game_with_no_pool_ends_by_a_final_draw_among_its_own_last_players() {
+    // The review's first case: ROULETTE rolls into OTHER, which never gets a pool. It was due
+    // and refused forever, its MINE locked; now it ends by the final draw among its own players.
+    let mut c = house();
+    c.ok(vec![pool(
+        ROULETTE,
+        PoolTerms {
+            end: PoolEnd::Roll(OTHER),
+            ..terms()
+        },
+    )]);
+    c.run(u(1), bet(0, ROULETTE, 100 * MINE, MINE));
+    c.ok(vec![settle(0, 0, draw(0, 49 * MINE))]);
+    c.chain(ChainInput::HouseGame {
+        game: ROULETTE,
+        on: false,
+    });
+    assert!(jackpot::may_end(&c.s, ROULETTE));
+    assert_eq!(jackpot::end_route(&c.s, ROULETTE), Some(jackpot::EndRoute::Draw));
+    let end = |pick| {
+        Item::Table(TableInput::HousePoolEnd {
+            game: ROULETTE,
+            pick,
+        })
+    };
+    // A roll's pick is never read as a draw.
+    c.refuse_item(end(jackpot::ROLL_PICK), Refusal::HousePool);
+    let before = c.mine_of(u(1));
+    let fx = c.ok(vec![end(0)]);
+    assert_eq!(c.mine_of(u(1)), before + MINE);
+    assert!(fx
+        .iter()
+        .any(|e| matches!(e, Effect::JackpotEnded { to: Some(w), rolled: None, .. } if *w == u(1))));
+    let p = &c.s.house_pools[&ROULETTE];
+    assert_eq!((p.balance, p.reserve, p.ended), (0, 0, MINE));
+    assert!(!jackpot::may_end(&c.s, ROULETTE));
+}
+
+#[test]
+fn a_roll_into_a_game_that_is_off_ends_by_draw_and_nothing_is_stranded() {
+    // The review's second case: OTHER ended first, then ROULETTE ended and rolled into OTHER's
+    // reserve, where nobody could ever draw it. A roll now goes only to a game that is on.
+    let mut c = house();
+    c.ok(vec![
+        pool(
+            ROULETTE,
+            PoolTerms {
+                end: PoolEnd::Roll(OTHER),
+                ..terms()
+            },
+        ),
+        pool(OTHER, terms()),
+    ]);
+    c.run(u(2), bet(0, OTHER, 100 * MINE, MINE));
+    c.ok(vec![settle(0, 0, draw(0, 49 * MINE))]);
+    c.chain(ChainInput::HouseGame {
+        game: OTHER,
+        on: false,
+    });
+    c.ok(vec![Item::Table(TableInput::HousePoolEnd {
+        game: OTHER,
+        pick: 0,
+    })]);
+    c.run(u(1), bet(1, ROULETTE, 100 * MINE, MINE));
+    c.ok(vec![settle(1, 0, draw(0, 49 * MINE))]);
+    c.chain(ChainInput::HouseGame {
+        game: ROULETTE,
+        on: false,
+    });
+    assert_eq!(jackpot::end_route(&c.s, ROULETTE), Some(jackpot::EndRoute::Draw));
+    let before = c.mine_of(u(1));
+    c.ok(vec![Item::Table(TableInput::HousePoolEnd {
+        game: ROULETTE,
+        pick: 0,
+    })]);
+    assert_eq!(c.mine_of(u(1)), before + MINE);
+    let o = &c.s.house_pools[&OTHER];
+    assert_eq!((o.balance, o.reserve, o.rolled_in), (0, 0, 0));
+    assert!(!jackpot::may_end(&c.s, OTHER) && !jackpot::may_end(&c.s, ROULETTE));
+}
+
+#[test]
+fn a_reserve_with_nobody_to_draw_is_kept_as_its_games_next_start_and_is_not_due() {
+    // OTHER is on with no books when ROULETTE rolls 1 MINE into its reserve; then OTHER is
+    // switched off. Nobody fed it, so there is no draw: the reserve stays, whole, not due, and
+    // starts OTHER's next pool when it comes back.
+    let mut c = house();
+    c.ok(vec![
+        pool(
+            ROULETTE,
+            PoolTerms {
+                end: PoolEnd::Roll(OTHER),
+                ..terms()
+            },
+        ),
+        pool(OTHER, terms()),
+    ]);
+    c.run(u(1), bet(0, ROULETTE, 100 * MINE, MINE));
+    c.ok(vec![settle(0, 0, draw(0, 49 * MINE))]);
+    c.chain(ChainInput::HouseGame {
+        game: ROULETTE,
+        on: false,
+    });
+    assert_eq!(
+        jackpot::end_route(&c.s, ROULETTE),
+        Some(jackpot::EndRoute::Roll(OTHER))
+    );
+    c.ok(vec![Item::Table(TableInput::HousePoolEnd {
+        game: ROULETTE,
+        pick: jackpot::ROLL_PICK,
+    })]);
+    c.chain(ChainInput::HouseGame {
+        game: OTHER,
+        on: false,
+    });
+    let o = c.s.house_pools[&OTHER].clone();
+    assert_eq!((o.reserve, o.last.len()), (MINE, 0));
+    assert_eq!(jackpot::end_route(&c.s, OTHER), None);
+    assert!(!jackpot::may_end(&c.s, OTHER));
+    c.refuse_item(
+        Item::Table(TableInput::HousePoolEnd {
+            game: OTHER,
+            pick: 0,
+        }),
+        Refusal::HousePool,
+    );
+    // Back on, its first book is played against the pool as it stands, the reserve behind it.
+    c.chain(ChainInput::HouseGame {
+        game: OTHER,
+        on: true,
+    });
+    c.run(u(2), bet(1, OTHER, 100 * MINE, MINE));
+    assert_eq!(c.s.house_pools[&OTHER].reserve, MINE);
+}
+
 /// The must-hit law, exactly: with a fixed part `delta` fed per book from a start S to a ceiling
 /// M = S + n delta, the chance a cycle falls at its k-th book is 1/n for every k (the chances
 /// telescope), so the winning level is uniform and the mean jackpot is (S + M + delta) / 2.

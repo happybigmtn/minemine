@@ -37,7 +37,7 @@ use crate::rules::{self, Sharing, Step, Timeout};
 use mine_core::Hash;
 use mine_kernel::jackpot;
 use mine_kernel::{
-    AccountId, Effect, GameId, Item, JackpotDraw, JackpotPool, PoolEnd, State as Kernel,
+    AccountId, Effect, GameId, Item, JackpotDraw, JackpotPool, State as Kernel,
     TableInput, TxBody,
 };
 use mine_table::{Ctx, SeedId};
@@ -661,11 +661,15 @@ impl Houses {
         self.ending.retain(|g, _| due.iter().any(|(d, _)| d == g));
         let mut changed = before != self.ending.len();
         for (game, pool) in due {
-            match pool.terms.end {
-                PoolEnd::Roll(_) => {
-                    items.push(Item::Table(TableInput::HousePoolEnd { game, pick: 0 }))
-                }
-                PoolEnd::Draw => {
+            match jackpot::end_route(kernel, game) {
+                None => {}
+                Some(jackpot::EndRoute::Roll(_)) => items.push(Item::Table(
+                    TableInput::HousePoolEnd {
+                        game,
+                        pick: jackpot::ROLL_PICK,
+                    },
+                )),
+                Some(jackpot::EndRoute::Draw) => {
                     let weight = jackpot::end_weight(&pool);
                     if weight == 0 {
                         continue;
