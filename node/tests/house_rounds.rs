@@ -424,6 +424,15 @@ fn books_of_a_shared_round_are_one_exposure_and_settle_together_losers_first() {
     assert_eq!((sh.books, sh.exposure), (3, 10 * MINE));
     assert_eq!(sim.chain.kernel.house.open_profit, 10 * MINE);
     assert_eq!(sim.chain.houses.shared(first).unwrap().exposure, 10 * MINE);
+    // Both layers' shared-round leaves are under the root and read back by their keys.
+    let kernel_leaf = mine_node::exec::house_shared_key(first);
+    assert!(sim.chain.leaf(&kernel_leaf).is_some());
+    assert_eq!(
+        sim.chain.prove(&kernel_leaf).0,
+        sim.chain.leaf(&kernel_leaf)
+    );
+    let house_leaf = mine_node::exec::house_key(&mine_house::state::shared_key(first));
+    assert!(sim.chain.leaf(&house_leaf).is_some());
     let ids: Vec<u64> = sim.chain.houses.shared(first).unwrap().books.clone();
     assert_eq!(ids.len(), 3);
     // The window closes; the seed of the view after it draws one outcome for every book.

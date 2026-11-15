@@ -1,4 +1,4 @@
-//! House mode's money: the EDGE-1 economy at stage 1 (GDD decision 146; `docs/build/HOUSE-MODE.md`;
+//! The casino's money: the EDGE-1 economy at stage 1 (GDD decision 144; `docs/build/HOUSE-API.md`;
 //! `src/house.rs`): the genesis allocation, a book's admission by A1 to A4, its settlement with
 //! principal first and the FIFO queue, EDGE issued and activated, the daily close's tiered split,
 //! the floor's gate, the genesis stake, the reward index and claims, and the kinds of MINE, one

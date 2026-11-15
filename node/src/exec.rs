@@ -421,7 +421,7 @@ pub fn house_round_key(id: u64) -> Vec<u8> {
 
 /// The key of an open shared round's exposure, by its first book's number.
 pub fn house_shared_key(id: u64) -> Vec<u8> {
-    key2(b"kr", &id.to_be_bytes())
+    key2(b"kj", &id.to_be_bytes())
 }
 
 /// The key of a waiting winner's leaf, by its queue entry.
@@ -1325,7 +1325,7 @@ impl Chain {
                 .house_rounds
                 .get(&u64::from_be_bytes(rest.try_into().ok()?))
                 .map(kcodec::house_round),
-            [b'k', b'r', rest @ ..] => k
+            [b'k', b'j', rest @ ..] => k
                 .house_shared
                 .get(&u64::from_be_bytes(rest.try_into().ok()?))
                 .map(kcodec::house_shared),
