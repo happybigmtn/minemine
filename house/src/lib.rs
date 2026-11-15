@@ -20,6 +20,7 @@
 pub mod codec;
 pub mod draw;
 pub mod games;
+pub mod ledger;
 pub mod round;
 pub mod rules;
 pub mod state;

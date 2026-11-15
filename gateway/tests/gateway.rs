@@ -1439,7 +1439,16 @@ fn the_house_and_an_accounts_edge_are_served_with_the_keys_that_prove_them() {
             amount: 3 * MINE,
         }],
     });
-    let txs = w.sim.sign(vec![(&player, book)]);
+    // A second holder with less EDGE: a book of 1 MINE.
+    let other = w.sim.local.player_key(5);
+    let small = Call::HouseBet(mine_house::HouseBet {
+        game: mine_house::games::ROULETTE,
+        bets: vec![mine_house::Bet {
+            kind: 37,
+            amount: MINE,
+        }],
+    });
+    let txs = w.sim.sign(vec![(&player, book), (&other, small)]);
     let publish = |w: &mut World, txs: Vec<Tx>| {
         let outcome = w.sim.block(200, txs);
         let block = w.sim.last.clone().unwrap();
@@ -1465,9 +1474,29 @@ fn the_house_and_an_accounts_edge_are_served_with_the_keys_that_prove_them() {
     let bank = house.get("bank").unwrap();
     assert_eq!(
         bank.get("issuedEdge").and_then(Json::as_str),
-        Some((3 * MINE / 19).to_string().as_str())
+        Some((4 * MINE / 19).to_string().as_str())
     );
     assert_eq!(bank.get("tier").and_then(Json::as_int), Some(3));
+    // The holders, ranked by the EDGE they own; the second asks where it stands.
+    let them = mine_kernel::AccountId(key_of(&other.public_key()));
+    let holders = ask(Json::obj([
+        ("t", Json::from("holders")),
+        ("address", Json::from(hex(&them.0))),
+        ("top", Json::Int(5)),
+    ]));
+    assert_eq!(holders.get("holders").and_then(Json::as_int), Some(2));
+    let top = holders.get("top").and_then(Json::as_arr).unwrap();
+    assert_eq!(top[0].get("account").and_then(Json::as_str), Some(hex(&who.0).as_str()));
+    assert_eq!(top[0].get("rank").and_then(Json::as_int), Some(1));
+    let you = holders.get("you").unwrap();
+    assert_eq!(you.get("rank").and_then(Json::as_int), Some(2));
+    assert_eq!(you.get("aheadOfBps").and_then(Json::as_int), Some(0));
+    // Pending EDGE only: no place at the last close yet.
+    assert_eq!(you.get("rankAtClose"), Some(&Json::Null));
+    assert_eq!(
+        you.get("toNext").and_then(Json::as_str),
+        Some((3 * MINE / 19 - MINE / 19 + 1).to_string().as_str())
+    );
     // The figures are the leaf's: the key it names proves it.
     let key = house.get("bankKey").and_then(Json::as_str).unwrap();
     assert_eq!(parse_hex(key).unwrap(), mine_node::exec::house_bank_key());
@@ -1492,12 +1521,12 @@ fn the_house_and_an_accounts_edge_are_served_with_the_keys_that_prove_them() {
         159
     );
     let fair = house.get("fairness").unwrap();
-    assert_eq!(fair.get("books").and_then(Json::as_int), Some(1));
+    assert_eq!(fair.get("books").and_then(Json::as_int), Some(2));
     assert_eq!(
         fair.get("roulette")
             .and_then(|r| r.get("spins"))
             .and_then(Json::as_int),
-        Some(1)
+        Some(2)
     );
     let account = ask(Json::obj([
         ("t", Json::from("houseAccount")),
