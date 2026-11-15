@@ -1775,7 +1775,8 @@ fn read_amounts(r: &mut Reader<'_>) -> Option<Vec<u128>> {
 
 /// An open shared round's leaf: the game (4), its exposure (16), its open books (4), whether any
 /// holds a long shot (1), what its settled books lost and won (16 each), all its books staked
-/// (16), and what they return on each outcome (a count, then 16 each).
+/// (16), what they return on each outcome (a count, then 16 each), and how many of its books have
+/// settled (4).
 pub fn house_shared(x: &mine_kernel::SharedRound) -> Vec<u8> {
     let mut w = Writer::default();
     w.u32(x.game.0);
@@ -1786,6 +1787,7 @@ pub fn house_shared(x: &mine_kernel::SharedRound) -> Vec<u8> {
     w.u128(x.lost);
     w.u128(x.staked);
     amounts(&mut w, &x.returns);
+    w.u32(x.settled);
     w.0
 }
 
@@ -1801,6 +1803,7 @@ pub fn read_house_shared(bytes: &[u8]) -> Option<mine_kernel::SharedRound> {
         lost: r.u128()?,
         staked: r.u128()?,
         returns: read_amounts(&mut r)?,
+        settled: r.u32()?,
     };
     r.done().then_some(x)
 }

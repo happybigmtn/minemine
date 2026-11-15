@@ -1041,6 +1041,105 @@ fn a_refused_first_book_leaves_its_rounds_number_to_the_next_book_the_kernel_acc
     assert_eq!(c.s.house.open_profit, 0);
 }
 
+fn give_back(round: u64) -> Item {
+    Item::Table(TableInput::HouseReturn { round })
+}
+
+fn returned(effects: &[Effect]) -> Vec<u64> {
+    effects
+        .iter()
+        .filter_map(|e| match e {
+            Effect::HouseReturned { round, .. } => Some(*round),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_shared_round_is_given_back_whole_or_not_at_all() {
+    // CASINO-GRILL finding 10: the round's sums were never reduced when one of its books was
+    // given back, so a pocket left alone in a round that still counted red's 100 staked let a
+    // second pocket join at 600 of exposure where the two pockets can win 700. Now giving back
+    // one book of a shared round gives back every book of it, and its number takes no more.
+    let mut c = house();
+    c.run(u(1), join(0, 10 * MINE, 350 * MINE, [360 * MINE, 0, 0]));
+    c.run(u(2), join(1, 100 * MINE, 100 * MINE, [0, 200 * MINE, 0]));
+    assert_eq!(c.s.house_shared[&0].exposure, 350 * MINE);
+    let effects = c.ok(vec![give_back(1)]);
+    assert_eq!(returned(&effects), vec![0, 1]);
+    assert!(c.s.house_rounds.is_empty());
+    assert!(c.s.house_shared.is_empty());
+    assert_eq!(c.s.house.open_profit, 0);
+    assert_eq!(c.s.house_tables.get(&ROULETTE).map_or(0, |t| t.open), 0);
+    assert_eq!((c.mine_of(u(1)), c.mine_of(u(2))), (250 * MINE, 250 * MINE));
+    c.refuse_tx(
+        u(3),
+        join(2, 10 * MINE, 350 * MINE, [360 * MINE, 0, 0]),
+        Refusal::HouseRound,
+    );
+}
+
+#[test]
+fn a_shared_round_with_a_decided_book_is_not_given_back_in_part() {
+    // A ladder's riders are decided from their first rung: no book of their round goes back
+    // while one of them is open, and once those have settled the rest goes back together.
+    let mut c = house();
+    c.run(u(1), join(0, 10 * MINE, 350 * MINE, [360 * MINE, 0, 0]));
+    c.run(u(2), join(1, 10 * MINE, 10 * MINE, [0, 20 * MINE, 0]));
+    c.run(u(3), join(2, 10 * MINE, 10 * MINE, [0, 0, 20 * MINE]));
+    c.ok(vec![step(0, 0)]);
+    c.refuse_item(give_back(1), Refusal::HouseRound);
+    c.ok(vec![settle(0, 0)]);
+    let effects = c.ok(vec![give_back(2)]);
+    assert_eq!(returned(&effects), vec![1, 2]);
+    assert!(c.s.house_shared.is_empty());
+    assert_eq!(c.s.house.open_profit, 0);
+}
+
+#[test]
+fn a_gap_returns_a_shared_round_whole_with_the_books_its_block_accepted() {
+    // The sweep returns no book its block accepted, but a shared round goes back whole: a book
+    // of the gap's block joins the round it returns and goes back with it.
+    let mut c = house();
+    c.run(u(1), join(0, 10 * MINE, 350 * MINE, [360 * MINE, 0, 0]));
+    let gap = c.s.params.gap_ms;
+    let joined = c.tx(u(2), join(1, 100 * MINE, 100 * MINE, [0, 200 * MINE, 0]));
+    let effects = c.after(gap + 1, vec![joined]);
+    assert_clean(&effects);
+    assert_eq!(returned(&effects), vec![0, 1]);
+    assert!(c.s.house_shared.is_empty());
+    assert_eq!(c.s.house.open_profit, 0);
+    assert_eq!((c.mine_of(u(1)), c.mine_of(u(2))), (250 * MINE, 250 * MINE));
+    // A round with only books of the gap's block is not returned.
+    let gap = c.s.params.gap_ms;
+    let mut first = join(2, 10 * MINE, 350 * MINE, [360 * MINE, 0, 0]);
+    if let TxBody::HouseBet { shared, .. } = &mut first {
+        *shared = Some(2);
+    }
+    let alone = c.tx(u(3), first);
+    let effects = c.after(gap + 1, vec![alone]);
+    assert_clean(&effects);
+    assert!(returned(&effects).is_empty());
+    assert_eq!(c.s.house_shared[&2].books, 1);
+}
+
+#[test]
+fn no_book_joins_a_shared_round_once_one_of_its_books_has_settled() {
+    let mut c = house();
+    c.run(u(1), join(0, 10 * MINE, 350 * MINE, [360 * MINE, 0, 0]));
+    c.run(u(2), join(1, 10 * MINE, 10 * MINE, [0, 20 * MINE, 0]));
+    c.ok(vec![settle(1, 0)]);
+    assert_eq!(c.s.house_shared[&0].settled, 1);
+    c.refuse_tx(
+        u(3),
+        join(2, 10 * MINE, 350 * MINE, [360 * MINE, 0, 0]),
+        Refusal::HouseRound,
+    );
+    c.ok(vec![settle(0, 360 * MINE)]);
+    assert!(c.s.house_shared.is_empty());
+    assert_eq!(c.s.house.open_profit, 0);
+}
+
 mod economy {
     //! Over random books, closes and claims across accounts: every invariant after every block
     //! (`Chain::apply`), players' ordinary MINE moved only by the books' own returns and claims,

@@ -148,6 +148,7 @@ fn shared(s: &mut State) -> &mut SharedRound {
                 lost: 0,
                 staked: MINE,
                 returns: vec![2 * MINE, 0],
+                settled: 0,
             },
         );
     }
@@ -523,6 +524,7 @@ fn mutations() -> Vec<Mutation> {
         lost => |s| shared(s).lost += 1,
         staked => |s| shared(s).staked += 1,
         returns => |s| shared(s).returns[0] += 1,
+        settled => |s| shared(s).settled += 1,
     }));
     all.extend(fields!(Queued {
         account => |s| queued(s).account = a(31),

@@ -256,7 +256,15 @@ pub(crate) fn bet(s: &mut State, who: AccountId, b: &Book) -> Result<(), Refusal
                 return Err(Refusal::HouseStake);
             }
             let mut sh = match s.house_shared.get(&id) {
-                Some(sh) if sh.game == b.game && sh.returns.len() == b.returns.len() => sh.clone(),
+                // A round one of whose books has settled takes no more: its sums count that
+                // book, and a book joining after it must not be reserved against them.
+                Some(sh)
+                    if sh.game == b.game
+                        && sh.returns.len() == b.returns.len()
+                        && sh.settled == 0 =>
+                {
+                    sh.clone()
+                }
                 // The first book the kernel accepts opens a shared round, under its own number
                 // or the number of an earlier book of its block that the kernel refused: any
                 // number from the next unused round to this one, which no accepted round has
@@ -478,6 +486,7 @@ pub(crate) fn settle(
         if sh.lost > add(sh.exposure, sh.won) {
             return Err(Refusal::HouseStake);
         }
+        sh.settled += 1;
         s.house_shared.insert(sid, sh);
     }
     s.house_rounds.remove(&id);
@@ -534,19 +543,43 @@ pub(crate) fn settle(
     Ok(())
 }
 
-/// Returns a book whole, before its chance was used: the stake, and no EDGE.
+/// Returns a book whole, before its chance was used: the stake, and no EDGE. A book of a shared
+/// round is never given back alone: every open book of its round goes back with it, or, if any
+/// of them is decided, none does (CASINO-GRILL finding 10). The round's sums count every book it
+/// accepted, so a round left with some of its books would be reserved against books it no
+/// longer holds, and a book joining it after would be under-reserved.
 pub(crate) fn give_back(
     s: &mut State,
     id: u64,
     why: Returned,
     fx: &mut Vec<Effect>,
 ) -> Result<(), Refusal> {
-    let round = *s.house_rounds.get(&id).ok_or(Refusal::HouseRound)?;
+    let round = s.house_rounds.get(&id).ok_or(Refusal::HouseRound)?;
+    let books: Vec<u64> = match round.shared {
+        None => vec![id],
+        // Its books are numbered from the round's number on.
+        Some(sid) => s
+            .house_rounds
+            .iter()
+            .filter(|(n, r)| **n >= sid && r.shared == Some(sid))
+            .map(|(n, _)| *n)
+            .collect(),
+    };
     // Once an outcome exists the round settles by its game's rule; it is never given back.
-    if round.decided {
+    if books.iter().any(|n| s.house_rounds[n].decided) {
         return Err(Refusal::HouseRound);
     }
-    s.house_rounds.remove(&id);
+    for n in books {
+        return_one(s, n, why, fx);
+    }
+    Ok(())
+}
+
+/// Returns one undecided book whole.
+fn return_one(s: &mut State, id: u64, why: Returned, fx: &mut Vec<Effect>) {
+    let Some(round) = s.house_rounds.remove(&id) else {
+        return;
+    };
     close_exposure(s, &round);
     // The stake and the feed: the pool takes a feed only from a book that settles.
     s.credit(round.account, add(round.stake, round.feed));
@@ -556,7 +589,6 @@ pub(crate) fn give_back(
         stake: round.stake,
         why,
     });
-    Ok(())
 }
 
 /// Returns every open book of which no outcome exists across a gap, and any such book open past
@@ -565,18 +597,25 @@ pub(crate) fn give_back(
 ///
 /// It runs after the block's items: the block that carries a round's seed settles the round on
 /// the outcome that seed draws, which is public from then on, so a gap before that block must
-/// not return it first (CASINO-GRILL review). A book this block accepted is not returned.
+/// not return it first (CASINO-GRILL review). A book this block accepted is not returned, unless
+/// it joined a shared round that is due: that round goes back whole, or not at all if any book
+/// of it is decided (`give_back`; CASINO-GRILL finding 10).
 pub(crate) fn sweep(s: &mut State, gap: bool, fx: &mut Vec<Effect>) {
     let max = s.params.house.round_max_ms;
     let now = s.time_ms;
-    let due: Vec<u64> = s
+    let due: Vec<(u64, Option<u64>)> = s
         .house_rounds
         .iter()
         .filter(|(_, r)| !r.decided && r.opened_ms < now && (gap || now - r.opened_ms > max))
-        .map(|(id, _)| *id)
+        .map(|(id, r)| (*id, r.shared))
         .collect();
-    for id in due {
-        let why = if gap { Returned::Gap } else { Returned::TooOld };
+    let why = if gap { Returned::Gap } else { Returned::TooOld };
+    let mut tried = std::collections::BTreeSet::new();
+    for (id, shared) in due {
+        // One try for each shared round: its first due book returns all of it, or none.
+        if shared.is_some_and(|sid| !tried.insert(sid)) {
+            continue;
+        }
         let _ = give_back(s, id, why, fx);
     }
 }

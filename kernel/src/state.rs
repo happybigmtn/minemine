@@ -340,6 +340,10 @@ pub struct SharedRound {
     /// What all its accepted books return on each outcome of the draw, their stakes included,
     /// in the game's order of outcomes.
     pub returns: Vec<Amount>,
+    /// Its books settled so far. Once one has, no book joins it. No book of it is ever given
+    /// back alone: the round goes back whole or not at all, so `staked` and `returns` are
+    /// always exactly its open and settled books' (CASINO-GRILL finding 10).
+    pub settled: u32,
 }
 
 impl SharedRound {

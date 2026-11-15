@@ -155,7 +155,8 @@ pub fn total_mine(s: &State) -> Amount {
 /// - the queue's debt is its entries' owed, every entry is inside [head, tail) and owed
 ///   something, and while any is owed house cash is zero (nothing waits that cash could pay);
 /// - open exposure is exactly the open books' maximum profit, in all and table by table, and a
-///   shared round's is never below what its accepted books together can win on an outcome;
+///   shared round's is never below what its accepted books together can win on an outcome,
+///   and its sums are its open books' until one of them settles (no book leaves it alone);
 /// - holders never claim more than was committed;
 /// - EDGE issued is the eligible supply and what is pending, and nothing is pending for a day
 ///   whose activation close has passed.
@@ -177,7 +178,8 @@ fn check_house(s: &State) -> Result<(), Breach> {
     }
     let mut open: Amount = 0;
     let mut tables: BTreeMap<crate::types::GameId, Amount> = BTreeMap::new();
-    let mut books: BTreeMap<u64, u32> = BTreeMap::new();
+    // Each open shared round's open books: how many, and what they staked.
+    let mut books: BTreeMap<u64, (u32, Amount)> = BTreeMap::new();
     for (id, round) in &s.house_rounds {
         if *id >= bank.next_round {
             return bad("a book is numbered past the next");
@@ -190,15 +192,32 @@ fn check_house(s: &State) -> Result<(), Breach> {
                 open = add(open, round.max_profit);
                 *tables.entry(round.game).or_insert(0) += round.max_profit;
             }
-            Some(sid) => *books.entry(sid).or_insert(0) += 1,
+            Some(sid) => {
+                let b = books.entry(sid).or_insert((0, 0));
+                b.0 += 1;
+                b.1 = add(b.1, round.stake);
+            }
         }
     }
     for (sid, sh) in &s.house_shared {
-        if books.remove(sid) != Some(sh.books) || sh.books == 0 {
+        let Some((open_books, open_staked)) = books.remove(sid) else {
             return bad("a shared round's books are not its open books");
+        };
+        if open_books != sh.books || sh.books == 0 {
+            return bad("a shared round's books are not its open books");
+        }
+        // No book of a shared round leaves it but by settling (CASINO-GRILL finding 10): its
+        // sums are exactly its open books' until one settles, and no less than theirs after.
+        if (sh.settled == 0 && sh.staked != open_staked) || sh.staked < open_staked {
+            return bad("a shared round's sums count a book that left it");
         }
         if sh.returns.is_empty() || sh.exposure < sh.worst() {
             return bad("a shared round's exposure is below what its books can win");
+        }
+        // Its books, open and settled, win at most its exposure on the one outcome they share,
+        // net of what the settled ones lost.
+        if sh.lost > add(sh.exposure, sh.won) {
+            return bad("a shared round paid past its exposure");
         }
         open = add(open, sh.exposure);
         *tables.entry(sh.game).or_insert(0) += sh.exposure;
