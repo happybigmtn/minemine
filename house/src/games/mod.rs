@@ -6,6 +6,7 @@ pub mod craps;
 pub mod dragon_tiger;
 pub mod evermore;
 pub mod roulette;
+pub mod span;
 
 use crate::rules::{Entry, Game};
 use mine_kernel::{GameId, MINE};
@@ -23,8 +24,11 @@ pub const CRAPS: GameId = GameId(102);
 /// Crash, the Adit's Evermore: a shared ladder.
 pub const EVERMORE: GameId = GameId(103);
 
+/// Blackjack, the Adit's Span: a round of many steps, each card drawn at the step that shows it.
+pub const SPAN: GameId = GameId(104);
+
 /// The games this build settles, by number. A game also needs its kernel flag on to take a book.
-pub const GAMES: [GameId; 4] = [ROULETTE, DRAGON_TIGER, CRAPS, EVERMORE];
+pub const GAMES: [GameId; 5] = [ROULETTE, DRAGON_TIGER, CRAPS, EVERMORE, SPAN];
 
 /// Every game's rules, by number.
 #[derive(Clone, Copy)]
@@ -51,6 +55,7 @@ pub static REGISTRY: Registry = Registry(&[
     &dragon_tiger::DragonTiger,
     &craps::Craps,
     &evermore::Evermore,
+    &span::Span,
 ]);
 
 /// A game of this build.

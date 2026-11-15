@@ -258,6 +258,13 @@ pub trait Game: Sync {
         0
     }
 
+    /// How long a round that has shown `shown` waits for its next choice: by default
+    /// [`Game::decision_ms`]. A game whose next step must come at once (a step that only lets the
+    /// C of a choice be credited before the round ends) says so here.
+    fn wait_ms(&self, _bets: &[Bet], _shown: &[u8]) -> u64 {
+        self.decision_ms()
+    }
+
     /// The timeout rule: what a round does when its time for a choice runs out.
     fn timeout(&self, _bets: &[Bet], _shown: &[u8]) -> Timeout {
         Timeout::Wait

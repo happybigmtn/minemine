@@ -942,7 +942,7 @@ impl Houses {
                     // shown: the player chooses, or its game's timeout rule does.
                     None if k.decided => {
                         r.stage = Stage::Choose {
-                            deadline_ms: deadline(ctx.time_ms, g.decision_ms()),
+                            deadline_ms: deadline(ctx.time_ms, g.wait_ms(&r.bets, &r.shown)),
                         };
                     }
                     // Nothing of it is decided in the kernel: it goes back whole.
@@ -997,7 +997,7 @@ impl Houses {
                     None if r.step == 0 => r.stage = Stage::Broken,
                     None => {
                         r.stage = Stage::Choose {
-                            deadline_ms: deadline(ctx.time_ms, g.decision_ms()),
+                            deadline_ms: deadline(ctx.time_ms, g.wait_ms(&r.bets, &r.shown)),
                         }
                     }
                 }
@@ -1358,7 +1358,9 @@ impl Houses {
                 r.stage = Stage::Broken;
                 continue;
             }
-            let wait = registry.get(r.game).map_or(0, |g| g.decision_ms());
+            let wait = registry
+                .get(r.game)
+                .map_or(0, |g| g.wait_ms(&r.bets, &r.shown));
             r.stage = Stage::Choose {
                 deadline_ms: deadline(time_ms, wait),
             };
