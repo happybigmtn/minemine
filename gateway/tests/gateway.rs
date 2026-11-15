@@ -1486,7 +1486,10 @@ fn the_house_and_an_accounts_edge_are_served_with_the_keys_that_prove_them() {
     ]));
     assert_eq!(holders.get("holders").and_then(Json::as_int), Some(2));
     let top = holders.get("top").and_then(Json::as_arr).unwrap();
-    assert_eq!(top[0].get("account").and_then(Json::as_str), Some(hex(&who.0).as_str()));
+    assert_eq!(
+        top[0].get("account").and_then(Json::as_str),
+        Some(hex(&who.0).as_str())
+    );
     assert_eq!(top[0].get("rank").and_then(Json::as_int), Some(1));
     let you = holders.get("you").unwrap();
     assert_eq!(you.get("rank").and_then(Json::as_int), Some(2));

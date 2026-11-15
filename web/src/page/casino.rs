@@ -222,9 +222,7 @@ impl Page {
             }
             "glow" => view::inbox(&mine_house::state::decode_inbox(bytes).ok_or_else(no)?),
             "gifts" => view::gifts(&mine_house::state::decode_gifts(bytes).ok_or_else(no)?),
-            "ledger" => {
-                view::game_ledger(&mine_house::ledger::decode_game(bytes).ok_or_else(no)?)
-            }
+            "ledger" => view::game_ledger(&mine_house::ledger::decode_game(bytes).ok_or_else(no)?),
             "today" => view::ledger_today(&mine_house::ledger::decode_today(bytes).ok_or_else(no)?),
             "closes" => {
                 view::ledger_closes(&mine_house::ledger::decode_closes(bytes).ok_or_else(no)?)
@@ -630,7 +628,10 @@ fn limits_of(
         })
         .collect();
     // How full each of A2 to A4 is now, as the kernel counts it: what is used and its limit.
-    let k = house.cash.saturating_sub(house.queue_debt).max(params.k_min);
+    let k = house
+        .cash
+        .saturating_sub(house.queue_debt)
+        .max(params.k_min);
     let hour = mine_kernel::house::hour_at(genesis_ms, time_ms);
     let in_hour = |h: u64, profit: u128| if h == hour { profit } else { 0 };
     let part = mine_kernel::num::part;
@@ -643,16 +644,28 @@ fn limits_of(
     let load = Json::obj([
         ("capacity", Json::from(k.to_string())),
         ("book", Json::from(part(k, params.book_bps).to_string())),
-        ("longBook", Json::from(part(k, params.long_book_bps).to_string())),
+        (
+            "longBook",
+            Json::from(part(k, params.long_book_bps).to_string()),
+        ),
         (
             "tableHour",
-            gauge(in_hour(table.hour, table.hour_profit), part(k, params.table_hour_bps)),
+            gauge(
+                in_hour(table.hour, table.hour_profit),
+                part(k, params.table_hour_bps),
+            ),
         ),
         (
             "casinoHour",
-            gauge(in_hour(house.hour, house.hour_profit), part(k, params.casino_hour_bps)),
+            gauge(
+                in_hour(house.hour, house.hour_profit),
+                part(k, params.casino_hour_bps),
+            ),
         ),
-        ("tableOpen", gauge(table.open, part(k, params.table_open_bps))),
+        (
+            "tableOpen",
+            gauge(table.open, part(k, params.table_open_bps)),
+        ),
         ("open", gauge(house.open_profit, part(k, params.open_bps))),
     ]);
     Json::obj([

@@ -89,7 +89,10 @@ fn the_ledger_counts_every_settlement_and_close_from_the_kernel() {
             (&keys[0], book(ROULETTE, &[(153, (round + 1) * MINE)])),
             (&keys[1], book(ROULETTE, &[(17, MINE)])),
             (&keys[2], book(DRAGON_TIGER, &[(dt::DRAGON, 2 * MINE)])),
-            (&keys[3], book(DRAGON_TIGER, &[(dt::TIE, MINE), (dt::TIGER, MINE)])),
+            (
+                &keys[3],
+                book(DRAGON_TIGER, &[(dt::TIE, MINE), (dt::TIGER, MINE)]),
+            ),
         ]);
         ok(&sim.block(200, txs));
         until_settled(&mut sim);
@@ -136,7 +139,10 @@ fn the_ledger_counts_every_settlement_and_close_from_the_kernel() {
         Some(r)
     );
     // A snapshot keeps the ledger and the root.
-    let back = sim.chain.restore(&sim.chain.state_bytes()).expect("restores");
+    let back = sim
+        .chain
+        .restore(&sim.chain.state_bytes())
+        .expect("restores");
     assert_eq!(back.root(), sim.chain.root());
     assert_eq!(back.houses.ledger(), sim.chain.houses.ledger());
 
@@ -152,7 +158,10 @@ fn the_ledger_counts_every_settlement_and_close_from_the_kernel() {
     let c = l.closes();
     assert_eq!(c.rows.len(), 1);
     let row = c.rows[0];
-    assert_eq!((row.day, row.won, row.lost, row.players), (day, won, lost, 4));
+    assert_eq!(
+        (row.day, row.won, row.lost, row.players),
+        (day, won, lost, 4)
+    );
     assert_eq!(row.books.rounds, 12);
     assert_eq!(row.earnings, won.saturating_sub(lost));
     assert_eq!(row.holders, k.house.committed - committed);
@@ -170,7 +179,10 @@ fn the_ledger_counts_every_settlement_and_close_from_the_kernel() {
     for w in &who {
         let e = l.edge_days(w).expect("its books earned EDGE");
         // EDGE earned on a day shares from the close of the day after.
-        assert_eq!(e.before_day(day), mine_kernel::house::edge_of(k, w).eligible);
+        assert_eq!(
+            e.before_day(day),
+            mine_kernel::house::edge_of(k, w).eligible
+        );
         assert_eq!(
             decode_edge_days(&proven(&sim, &mine_house::ledger::edge_key(w))).as_ref(),
             Some(e)
@@ -184,6 +196,9 @@ fn the_ledger_counts_every_settlement_and_close_from_the_kernel() {
     for w in &who {
         let e = l.edge_days(w).unwrap();
         assert!(e.before_day(day + 1) > 0);
-        assert_eq!(e.before_day(day + 1), mine_kernel::house::edge_of(&sim.chain.kernel, w).eligible);
+        assert_eq!(
+            e.before_day(day + 1),
+            mine_kernel::house::edge_of(&sim.chain.kernel, w).eligible
+        );
     }
 }

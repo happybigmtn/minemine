@@ -718,7 +718,11 @@ impl Hub {
                     .and_then(parse_hex)
                     .and_then(|b| <[u8; 32]>::try_from(b).ok())
                     .map(AccountId);
-                let top = request.get("top").and_then(Json::as_int).unwrap_or(5).clamp(0, 20) as usize;
+                let top = request
+                    .get("top")
+                    .and_then(Json::as_int)
+                    .unwrap_or(5)
+                    .clamp(0, 20) as usize;
                 Some(self.casino.holders(&chain, who, top))
             }
             "houseAccount" => {

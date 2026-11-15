@@ -929,7 +929,10 @@ pub fn game_ledger(g: &crate::ledger::GameLedger) -> Json {
 }
 
 fn extreme(x: &crate::ledger::Extreme) -> Json {
-    Json::obj([("amount", amount(x.amount)), ("game", Json::Int(i64::from(x.game)))])
+    Json::obj([
+        ("amount", amount(x.amount)),
+        ("game", Json::Int(i64::from(x.game))),
+    ])
 }
 
 /// The house's day across every game (`ledger.rs`): its books, won and paid, the accounts that
@@ -998,7 +1001,9 @@ pub fn edge_days(e: &crate::ledger::EdgeDays) -> Json {
             Json::Arr(
                 e.days
                     .iter()
-                    .map(|(d, x)| Json::obj([("day", Json::Str(d.to_string())), ("edge", amount(*x))]))
+                    .map(|(d, x)| {
+                        Json::obj([("day", Json::Str(d.to_string())), ("edge", amount(*x))])
+                    })
                     .collect(),
             ),
         ),

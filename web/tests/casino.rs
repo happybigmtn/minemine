@@ -160,8 +160,15 @@ fn a_page_bets_reads_the_house_and_settles_its_edge_from_proven_leaves() {
     // The house's ledger for its owners, proven: Roulette's book, the day's, and the closes.
     let ledger_key = page.casino_key("ledger", 100, "").unwrap();
     let ledger = page.read_casino("ledger", 100, "", &reply(&world, &ledger_key));
-    assert_eq!(field(&ledger, &["status"]).as_str(), Some("proven"), "{ledger}");
-    assert_eq!(field(&ledger, &["leaf", "all", "rounds"]).as_str(), Some("1"));
+    assert_eq!(
+        field(&ledger, &["status"]).as_str(),
+        Some("proven"),
+        "{ledger}"
+    );
+    assert_eq!(
+        field(&ledger, &["leaf", "all", "rounds"]).as_str(),
+        Some("1")
+    );
     assert_eq!(
         field(&ledger, &["leaf", "today", "edge"]).as_str(),
         Some((10 * mine_kernel::MINE / 19).to_string().as_str())
@@ -175,11 +182,22 @@ fn a_page_bets_reads_the_house_and_settles_its_edge_from_proven_leaves() {
     );
     let closes_key = page.casino_key("closes", 0, "").unwrap();
     let closes = page.read_casino("closes", 0, "", &reply(&world, &closes_key));
-    assert_eq!(field(&closes, &["status"]).as_str(), Some("proven"), "{closes}");
-    assert_eq!(field(&closes, &["leaf", "rows"]).as_arr().map(|r| r.len()), Some(0));
+    assert_eq!(
+        field(&closes, &["status"]).as_str(),
+        Some("proven"),
+        "{closes}"
+    );
+    assert_eq!(
+        field(&closes, &["leaf", "rows"]).as_arr().map(|r| r.len()),
+        Some(0)
+    );
     let none_key = page.casino_key("ledger", 105, "").unwrap();
     let none = page.read_casino("ledger", 105, "", &reply(&world, &none_key));
-    assert_eq!(field(&none, &["leaf"]), Json::Null, "no book at Zenith: proven absent");
+    assert_eq!(
+        field(&none, &["leaf"]),
+        Json::Null,
+        "no book at Zenith: proven absent"
+    );
 
     // The account's last round, proven, and its settlement is the engine's on its outcome.
     let recent_key = page.casino_key("recent", 0, "").unwrap();

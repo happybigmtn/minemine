@@ -276,13 +276,19 @@ impl Ledger {
                 let lost = stake - returned;
                 t.won = t.won.saturating_add(lost);
                 if lost > t.worst.amount {
-                    t.worst = Extreme { amount: lost, game: game.0 };
+                    t.worst = Extreme {
+                        amount: lost,
+                        game: game.0,
+                    };
                 }
             } else {
                 let won = returned - stake;
                 t.lost = t.lost.saturating_add(won);
                 if won > t.best.amount {
-                    t.best = Extreme { amount: won, game: game.0 };
+                    t.best = Extreme {
+                        amount: won,
+                        game: game.0,
+                    };
                 }
             }
             if edge > 0 {
@@ -363,7 +369,11 @@ impl Ledger {
                 house,
                 holders,
                 retained,
-                index: kernel.house_closes.get(&t.day).copied().unwrap_or(kernel.house.index),
+                index: kernel
+                    .house_closes
+                    .get(&t.day)
+                    .copied()
+                    .unwrap_or(kernel.house.index),
                 eligible,
             });
             if c.rows.len() > KEPT {
@@ -531,7 +541,9 @@ pub fn encode_closes(c: &Closes) -> Vec<u8> {
         w.u128(x.won);
         w.u128(x.lost);
         w.u32(x.players);
-        for v in [x.equity, x.earnings, x.house, x.holders, x.retained, x.index, x.eligible] {
+        for v in [
+            x.equity, x.earnings, x.house, x.holders, x.retained, x.index, x.eligible,
+        ] {
             w.u128(v);
         }
     }
@@ -625,21 +637,52 @@ mod tests {
     #[test]
     fn leaves_read_back_as_written() {
         let g = GameLedger {
-            all: Totals { rounds: 3, staked: 7, returned: 5, edge: 1 },
+            all: Totals {
+                rounds: 3,
+                staked: 7,
+                returned: 5,
+                edge: 1,
+            },
             day: 4,
-            today: Totals { rounds: 1, staked: 2, returned: 0, edge: 1 },
+            today: Totals {
+                rounds: 1,
+                staked: 2,
+                returned: 0,
+                edge: 1,
+            },
         };
         assert_eq!(decode_game(&encode_game(&g)), Some(g));
-        let mut t = Today { day: 9, won: 4, lost: 2, accounts: 3, equity: 99, ..Today::default() };
+        let mut t = Today {
+            day: 9,
+            won: 4,
+            lost: 2,
+            accounts: 3,
+            equity: 99,
+            ..Today::default()
+        };
         t.bands[2] = 2;
         t.bands[7] = 1;
-        t.best = Extreme { amount: 6, game: 100 };
-        t.worst = Extreme { amount: 8, game: 102 };
+        t.best = Extreme {
+            amount: 6,
+            game: 100,
+        };
+        t.worst = Extreme {
+            amount: 8,
+            game: 102,
+        };
         assert_eq!(decode_today(&encode_today(&t)), Some(t));
         let c = Closes {
             days: 2,
             won: 5,
-            rows: vec![CloseRow { day: 1, players: 2, index: 77, ..CloseRow::default() }; 3],
+            rows: vec![
+                CloseRow {
+                    day: 1,
+                    players: 2,
+                    index: 77,
+                    ..CloseRow::default()
+                };
+                3
+            ],
             ..Closes::default()
         };
         assert_eq!(decode_closes(&encode_closes(&c)), Some(c.clone()));
