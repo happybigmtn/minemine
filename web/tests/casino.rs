@@ -60,9 +60,9 @@ fn a_page_bets_reads_the_house_and_settles_its_edge_from_proven_leaves() {
 
     // The catalogue and a quote are the chain's own: Red at 10 MINE earns 10/19 EDGE.
     let games = Json::parse(&Page::casino_games()).unwrap();
-    // Roulette, Dragon Tiger, Ridge's Craps, Evermore's Crash, Span's Blackjack and
-    // Zenith's Baccarat.
-    assert_eq!(games.as_arr().unwrap().len(), 6);
+    // Roulette, Dragon Tiger, Ridge's Craps, Evermore's Crash, Span's Blackjack,
+    // Zenith's Baccarat, Reach's Limbo and Pour's Sic Bo.
+    assert_eq!(games.as_arr().unwrap().len(), 8);
     // A Ridge round replayed in the page by the chain's rules: Pass Line and YES 6 on a come-out
     // 3 + 3 (byte 14): the Pass Line travels to 6, YES 6 wins 7:6.
     let ridge = Json::parse(&Page::casino_craps(

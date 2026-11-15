@@ -13,20 +13,22 @@
 //!   net and mean stake agree with the solver's exact figures.
 
 use mine_core::keccak256;
+use mine_edge_rules::blackjack::Play;
 use mine_house::draw::Draws;
 use mine_house::games::span::{
     self, barred_weights, cost_parts, insurance_cost, left_of, pick_barred, replay, Phase, Table,
-    CARD, CLEAR, COST_DEN, COST_NUM, DEALER, DECLINE, DOUBLE, END, HIT, INSURE, MAIN, SPLIT,
-    STAND,
+    CARD, CLEAR, COST_DEN, COST_NUM, DEALER, DECLINE, DOUBLE, END, HIT, INSURE, MAIN, SPLIT, STAND,
 };
 use mine_house::games::{Bet, SPAN};
-use mine_house::rules::{Game, Step, Timeout};
 use mine_house::round;
-use mine_edge_rules::blackjack::Play;
+use mine_house::rules::{Game, Step, Timeout};
 use mine_kernel::MINE;
 
 fn solver_json() -> String {
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/build/par/span-solver.json");
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../docs/build/par/span-solver.json"
+    );
     std::fs::read_to_string(path).expect("the solver's result is committed")
 }
 
@@ -45,28 +47,47 @@ fn the_frozen_cost_is_the_solver_s_and_is_credited_exactly() {
     assert_eq!(field(&json, "cost", "den"), COST_DEN);
     assert_eq!(field(&json, "net", "num"), span::NET_NUM);
     assert_eq!(field(&json, "net", "den"), span::NET_DEN);
-    assert_eq!(
-        field(&json, "staked", "num"),
-        span::STAKED.0.to_string()
-    );
-    assert_eq!(
-        field(&json, "staked", "den"),
-        span::STAKED.1.to_string()
-    );
+    assert_eq!(field(&json, "staked", "num"), span::STAKED.0.to_string());
+    assert_eq!(field(&json, "staked", "den"), span::STAKED.1.to_string());
     // The quote of a book credits the exact C of its stake, in whole units and 10^-18.
     for stake in [MINE / 10, MINE, 7 * MINE + MINE / 100, 100_000_000 * MINE] {
-        let q = round::quote(SPAN, &[Bet { kind: MAIN, amount: stake }]).expect("a book");
+        let q = round::quote(
+            SPAN,
+            &[Bet {
+                kind: MAIN,
+                amount: stake,
+            }],
+        )
+        .expect("a book");
         assert_eq!((q.cost, q.cost_frac), cost_parts(stake).unwrap());
         assert_eq!(q.most_stake, stake / 2 * 17);
         assert_eq!(q.max_profit, stake * 8);
     }
     // A book whose stake could grow past all the MINE there is is refused, never a panic.
     assert_eq!(
-        round::quote(SPAN, &[Bet { kind: MAIN, amount: 1_000_000_000 * MINE }]),
+        round::quote(
+            SPAN,
+            &[Bet {
+                kind: MAIN,
+                amount: 1_000_000_000 * MINE
+            }]
+        ),
         Err("house/stake")
     );
     assert_eq!(
-        round::quote(SPAN, &[Bet { kind: MAIN, amount: MINE }, Bet { kind: 1, amount: MINE }]),
+        round::quote(
+            SPAN,
+            &[
+                Bet {
+                    kind: MAIN,
+                    amount: MINE
+                },
+                Bet {
+                    kind: 1,
+                    amount: MINE
+                }
+            ]
+        ),
         Err("house/no-such-bet")
     );
     // The exact figure against the shown fraction: one MINE's C to 10^-36 MINE.
@@ -141,7 +162,13 @@ fn the_peek_and_the_cards_after_it_have_the_solver_s_law() {
     // and the weights are the chance of the card given the unknown one uniform among non-tens.
     let t = table(
         2,
-        &[E::C(9, 0), E::C(1, 0), E::C(7, 0), E::X(DECLINE), E::X(CLEAR)],
+        &[
+            E::C(9, 0),
+            E::C(1, 0),
+            E::C(7, 0),
+            E::X(DECLINE),
+            E::X(CLEAR),
+        ],
     )
     .unwrap();
     assert_eq!(t.phase, Phase::Player);
@@ -233,7 +260,11 @@ fn a_round_follows_the_engine_s_procedure() {
         E::C(9, 0),   // 20
     ]);
     let t = table(u, &rest).unwrap();
-    assert_eq!(t.phase, Phase::DealerNext, "the last double's C is credited first");
+    assert_eq!(
+        t.phase,
+        Phase::DealerNext,
+        "the last double's C is credited first"
+    );
     assert_eq!(t.staked(), 7 * u);
     rest.extend([E::X(DEALER), E::C(10, 1), E::C(6, 1)]); // 6, 10: 16; a 6: 22
     let t = table(u, &rest).unwrap();
@@ -255,16 +286,28 @@ fn a_round_follows_the_engine_s_procedure() {
     ];
     let t = table(u, &aces).unwrap();
     assert!(t.hands.iter().all(|h| h.stood));
-    assert_eq!(t.phase, Phase::DealerNext, "the split's C is credited first");
-    assert_eq!(t.allows(SPLIT), Err("house/not-now"), "aces are not split again");
+    assert_eq!(
+        t.phase,
+        Phase::DealerNext,
+        "the split's C is credited first"
+    );
+    assert_eq!(
+        t.allows(SPLIT),
+        Err("house/not-now"),
+        "aces are not split again"
+    );
     let mut aces = aces.to_vec();
     aces.extend([E::X(DEALER), E::C(10, 2)]); // 7 and 10: 17
     let t = table(u, &aces).unwrap();
     assert_eq!(t.phase, Phase::Over);
     assert_eq!(t.hand_returns().unwrap(), vec![2 * u, 0]); // 21 wins 1 to 1; soft 12 loses
-    // Refused: a double after three cards, a split of two different values, insurance under a
-    // ten, anything after the round is decided.
-    let t = table(u, &[E::C(5, 0), E::C(9, 0), E::C(4, 0), E::X(HIT), E::C(2, 0)]).unwrap();
+                                                           // Refused: a double after three cards, a split of two different values, insurance under a
+                                                           // ten, anything after the round is decided.
+    let t = table(
+        u,
+        &[E::C(5, 0), E::C(9, 0), E::C(4, 0), E::X(HIT), E::C(2, 0)],
+    )
+    .unwrap();
     assert_eq!(t.allows(DOUBLE), Err("house/not-now"));
     assert_eq!(t.allows(SPLIT), Err("house/not-now"));
     assert_eq!(t.allows(INSURE), Err("house/not-now"));
@@ -277,7 +320,11 @@ fn a_round_follows_the_engine_s_procedure() {
     // A settled record replays to its return.
     let mut out = t.events.clone();
     out.push(END);
-    assert_eq!(g.settle(&book(u), &out), None, "an undecided round settles nothing");
+    assert_eq!(
+        g.settle(&book(u), &out),
+        None,
+        "an undecided round settles nothing"
+    );
 }
 
 fn choice_for(t: &Table) -> u8 {
@@ -319,7 +366,9 @@ fn play(round: u64, unit: u128) -> (i128, u128, u128) {
                 staked += add;
                 assert!(staked <= unit / 2 * 17);
                 let seed = keccak256(&[round.to_be_bytes(), u64::from(s).to_be_bytes()].concat());
-                step = g.act(&bets, staked, &shown, c, &mut Draws::new(seed, round, s)).unwrap();
+                step = g
+                    .act(&bets, staked, &shown, c, &mut Draws::new(seed, round, s))
+                    .unwrap();
                 s += 1;
             }
         }

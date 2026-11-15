@@ -124,7 +124,11 @@ fn span_rounds_by_basic_strategy_credit_the_exact_c_and_settle_by_the_rules() {
         assert_eq!(kr.most_stake, unit / 2 * 17);
         assert_eq!(kr.max_profit, 8 * unit);
         let mut want = cost_parts(unit).unwrap();
-        assert_eq!((kr.cost, kr.cost_frac), want, "the stake's exact C at acceptance");
+        assert_eq!(
+            (kr.cost, kr.cost_frac),
+            want,
+            "the stake's exact C at acceptance"
+        );
         let mut stake = unit;
         while let Some((step, shown)) = wait(&mut sim, id, &list) {
             let t = replay(&list, &shown).unwrap();
@@ -233,15 +237,24 @@ fn a_hand_left_alone_stands_after_thirty_seconds_and_a_wrong_choice_is_refused()
         }
         // Refused: insurance under anything but an ace, a step that is not this one, another
         // account's choice.
-        assert_eq!(send(&mut sim, &player, act(id, step, INSURE)), "house/not-now");
-        assert_eq!(send(&mut sim, &player, act(id, step + 1, STAND)), "house/not-now");
+        assert_eq!(
+            send(&mut sim, &player, act(id, step, INSURE)),
+            "house/not-now"
+        );
+        assert_eq!(
+            send(&mut sim, &player, act(id, step + 1, STAND)),
+            "house/not-now"
+        );
         let other = sim.local.player_key(2);
         assert_eq!(
             send(&mut sim, &other, act(id, step, STAND)),
             "house/not-your-round"
         );
         if t.allows(SPLIT).is_err() {
-            assert_eq!(send(&mut sim, &player, act(id, step, SPLIT)), "house/not-now");
+            assert_eq!(
+                send(&mut sim, &player, act(id, step, SPLIT)),
+                "house/not-now"
+            );
         }
         // Thirty seconds of nothing: the hand stands, the dealer plays, the round settles.
         let before = sim.chain.houses.round(id).unwrap().step;
@@ -252,7 +265,10 @@ fn a_hand_left_alone_stands_after_thirty_seconds_and_a_wrong_choice_is_refused()
             }
             sim.block(200, vec![]);
         }
-        assert!(sim.chain.houses.round(id).is_none(), "settled after standing");
+        assert!(
+            sim.chain.houses.round(id).is_none(),
+            "settled after standing"
+        );
         let record = sim.chain.houses.recent(&who)[0].clone();
         let t = replay(&list, &record.outcome[..record.outcome.len() - 1]).unwrap();
         assert_eq!(t.hands.len(), 1);

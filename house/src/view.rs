@@ -62,6 +62,7 @@ pub fn entry(e: &Entry) -> Json {
 fn law(wager: &str) -> Json {
     mine_edge_rules::law::law(wager)
         .or_else(|| mine_edge_rules::baccarat::law(wager))
+        .or_else(|| crate::games::pour::law(wager))
         .map_or(Json::Null, |l| {
             Json::Arr(
                 l.outcomes
@@ -644,8 +645,8 @@ pub fn craps(list: &[Bet], events: &[u8]) -> Option<Json> {
 /// fits under 21, and what standing or doubling now wins, pushes and loses. Chances are exact
 /// `"n/d"` strings, or parts per million (`ppm`) where they sum several shoes.
 pub fn span(list: &[Bet], shown: &[u8]) -> Option<Json> {
-    use crate::games::span::{self as s, Phase};
     use crate::draw::card_at;
+    use crate::games::span::{self as s, Phase};
     let shown = match shown.split_last() {
         Some((&s::END, rest)) => rest,
         _ => shown,
@@ -664,7 +665,10 @@ pub fn span(list: &[Bet], shown: &[u8]) -> Option<Json> {
     let hands = t.hands.iter().enumerate().map(|(i, h)| {
         let (total, soft) = h.score();
         Json::obj([
-            ("cards", Json::Arr(h.cards.iter().map(|p| card(*p)).collect())),
+            (
+                "cards",
+                Json::Arr(h.cards.iter().map(|p| card(*p)).collect()),
+            ),
             ("total", Json::Int(i64::from(total))),
             ("soft", Json::Bool(soft)),
             ("doubled", Json::Bool(h.doubled)),
@@ -772,9 +776,9 @@ pub fn span(list: &[Bet], shown: &[u8]) -> Option<Json> {
                 ("standPush", frac(push, all)),
                 (
                     "double",
-                    double
-                        .flatten()
-                        .map_or(Json::Null, |d| Json::Arr(d.iter().map(|x| Json::Int(*x as i64)).collect())),
+                    double.flatten().map_or(Json::Null, |d| {
+                        Json::Arr(d.iter().map(|x| Json::Int(*x as i64)).collect())
+                    }),
                 ),
             ]))
         })
@@ -782,10 +786,7 @@ pub fn span(list: &[Bet], shown: &[u8]) -> Option<Json> {
     // Insurance at the offer: its exact C and the chance of the natural it pays on.
     let offer = t.offer.map(|(n, tens)| {
         let c = s::insurance_cost(tens, n);
-        Json::obj([
-            ("natural", frac(tens, n)),
-            ("cost", frac(c.num, c.den)),
-        ])
+        Json::obj([("natural", frac(tens, n)), ("cost", frac(c.num, c.den))])
     });
     // C credited so far: the stake's at acceptance, every double's and split's, insurance's.
     let raises = t.hands.iter().filter(|h| h.doubled).count() + t.hands.len() - 1;
@@ -809,7 +810,10 @@ pub fn span(list: &[Bet], shown: &[u8]) -> Option<Json> {
         ("unit", amount(t.unit)),
         ("hands", Json::Arr(hands.collect())),
         ("turn", Json::Int(t.turn as i64)),
-        ("dealer", Json::Arr(t.dealer.iter().map(|p| card(*p)).collect())),
+        (
+            "dealer",
+            Json::Arr(t.dealer.iter().map(|p| card(*p)).collect()),
+        ),
         ("dealerTotal", Json::Int(i64::from(dt))),
         ("dealerSoft", Json::Bool(ds)),
         ("dealerNatural", Json::Bool(t.dealer_natural())),
@@ -820,12 +824,12 @@ pub fn span(list: &[Bet], shown: &[u8]) -> Option<Json> {
         ("odds", odds.unwrap_or(Json::Null)),
         ("offer", offer.unwrap_or(Json::Null)),
         ("staked", amount(t.staked())),
-        (
-            "returned",
-            t.returns().map_or(Json::Null, amount),
-        ),
+        ("returned", t.returns().map_or(Json::Null, amount)),
         ("cost", amount(whole)),
         ("costFrac", amount(rest)),
-        ("costPerUnit", Json::Str(format!("{}/{}", s::COST_NUM, s::COST_DEN))),
+        (
+            "costPerUnit",
+            Json::Str(format!("{}/{}", s::COST_NUM, s::COST_DEN)),
+        ),
     ]))
 }

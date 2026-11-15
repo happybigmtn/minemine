@@ -87,7 +87,14 @@ pub const STAKED: (u128, u128) = (35601746632616089, 31446601156262565);
 
 /// [`COST_NUM`] and [`COST_DEN`] as 64-bit limbs, least significant first.
 const NUM: Wide = [0xcd9e4d7092f12ac1, 0x5855a8efbe6c6a85, 0x1197a60d, 0, 0, 0];
-const DEN: Wide = [0x265f11d2acd9f861, 0xa4103b8e90546012, 0x11fd4e0aa5, 0, 0, 0];
+const DEN: Wide = [
+    0x265f11d2acd9f861,
+    0xa4103b8e90546012,
+    0x11fd4e0aa5,
+    0,
+    0,
+    0,
+];
 
 /// The nearest fraction to C with a 64-bit denominator, within 1.1 × 10^-38: what the catalogue
 /// shows. Every credit uses the exact figure.
@@ -357,15 +364,12 @@ impl Table {
 
     /// Whether some hand can still win or push against the dealer's draws.
     fn live(&self) -> bool {
-        self.hands
-            .iter()
-            .any(|h| h.score().0 <= 21 && !h.natural())
+        self.hands.iter().any(|h| h.score().0 <= 21 && !h.natural())
     }
 
     /// Whether the dealer has finished: its hidden card shown, and no draw due.
     fn dealer_done(&self) -> bool {
-        self.dealer.len() >= 2
-            && !(self.live() && bj::dealer_draws(&self.dealer_values()))
+        self.dealer.len() >= 2 && !(self.live() && bj::dealer_draws(&self.dealer_values()))
     }
 
     /// What the table waits for next.
@@ -375,11 +379,7 @@ impl Table {
             Phase::Insurance => Want::Choice,
             Phase::Peek => Want::Peek,
             Phase::Player => match self.pending {
-                Some(_) => Want::Card(if self.clear {
-                    Kind::Barred
-                } else {
-                    Kind::Open
-                }),
+                Some(_) => Want::Card(if self.clear { Kind::Barred } else { Kind::Open }),
                 None => Want::Choice,
             },
             Phase::DealerNext => Want::Choice,
@@ -778,8 +778,11 @@ fn run(t: &mut Table, draws: &mut Draws) -> Option<()> {
                 let pos = match (kind, t.barred()) {
                     (Kind::Open, _) | (_, None) => left[draws.int(n) as usize].0,
                     (Kind::Hole, Some(b)) => {
-                        let ok: Vec<u16> =
-                            left.iter().filter(|(_, v)| *v != b).map(|(p, _)| *p).collect();
+                        let ok: Vec<u16> = left
+                            .iter()
+                            .filter(|(_, v)| *v != b)
+                            .map(|(p, _)| *p)
+                            .collect();
                         ok[draws.int(ok.len() as u128) as usize]
                     }
                     (Kind::Barred, Some(b)) => {
@@ -825,8 +828,7 @@ impl Game for Span {
     fn catalogue(&self) -> Vec<Entry> {
         vec![Entry {
             kind: MAIN,
-            label: "Span: wins 1 to 1, a natural 3 to 2; doubles and splits to eight stakes"
-                .into(),
+            label: "Span: wins 1 to 1, a natural 3 to 2; doubles and splits to eight stakes".into(),
             mnemonic: "main".into(),
             wager: "span.main.basic_strategy_exact",
             pays: 8,
@@ -954,7 +956,11 @@ pub fn next_card(t: &Table) -> ([u128; 13], u128) {
                 .sum();
             let mut out = [0u128; 13];
             for r in 1..=13u8 {
-                let w = if bj::value(r) == b { n - tb } else { n - tb - 1 };
+                let w = if bj::value(r) == b {
+                    n - tb
+                } else {
+                    n - tb - 1
+                };
                 out[usize::from(r - 1)] = counts[usize::from(r - 1)] * w;
             }
             (out, (n - tb) * (n - 1))
@@ -992,7 +998,11 @@ pub fn dealer_ends(counts: &[u128; 10], up: u8, barred: Option<u8>) -> Option<([
             for i in depth as u128..LONGEST as u128 {
                 w = w.checked_mul(n.checked_sub(i)?)?;
             }
-            let e = if total > 21 { 5 } else { usize::from(total - 17) };
+            let e = if total > 21 {
+                5
+            } else {
+                usize::from(total - 17)
+            };
             k.ends[e] = k.ends[e].checked_add(w)?;
             return Some(());
         }
