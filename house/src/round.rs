@@ -57,6 +57,25 @@ impl Settled {
     pub fn returned(&self) -> u128 {
         self.returns.iter().fold(0u128, |a, r| a.saturating_add(*r))
     }
+
+    /// The same, returning at most `most` in all: each bet keeps its return in the book's order
+    /// until the most is reached. What a round whose game's worst case a path passed settles at.
+    pub fn held_to(self, most: u128) -> Settled {
+        let mut left = most;
+        let returns = self
+            .returns
+            .iter()
+            .map(|r| {
+                let r = (*r).min(left);
+                left -= r;
+                r
+            })
+            .collect();
+        Settled {
+            outcome: self.outcome,
+            returns,
+        }
+    }
 }
 
 /// A book checked against its game, by the rules every game shares; its stake on success.
@@ -167,33 +186,41 @@ pub fn quote(game: GameId, bets: &[Bet]) -> Result<Quote, &'static str> {
     quote_by(games::game(game).ok_or("house/no-such-game")?, bets)
 }
 
-/// The exposure of books that watch one outcome together: the most all of them can win, net,
-/// over every outcome of the game's one draw. `None` for a game of more than one draw or a book
-/// that does not check.
-pub fn exposure(g: &dyn Game, books: &[&[Bet]]) -> Option<u128> {
+/// What a book of a shared round returns on each outcome of its game's one draw, its stake
+/// included, in the order of [`Game::outcomes`]: what the kernel sums over the books it accepts
+/// to work out the round's exposure (`TxBody::HouseBet::returns`). `None` for a game of more
+/// than one draw, or a book that does not check.
+pub fn returns_on(g: &dyn Game, bets: &[Bet]) -> Option<Vec<u128>> {
+    check(g, bets).ok()?;
     let outcomes = g.outcomes();
     if outcomes.is_empty() {
         return None;
     }
-    let mut stakes = Vec::with_capacity(books.len());
-    for b in books {
-        stakes.push(check(g, b).ok()?);
-    }
-    let mut most: u128 = 0;
-    for o in &outcomes {
-        let (mut won, mut lost) = (0u128, 0u128);
-        for (b, stake) in books.iter().zip(&stakes) {
-            let gross = g
-                .settle(b, o)?
+    outcomes
+        .iter()
+        .map(|o| {
+            g.settle(bets, o)?
                 .iter()
-                .try_fold(0u128, |a, r| a.checked_add(*r))?;
-            if gross >= *stake {
-                won = won.checked_add(gross - stake)?;
-            } else {
-                lost = lost.checked_add(stake - gross)?;
-            }
+                .try_fold(0u128, |a, r| a.checked_add(*r))
+        })
+        .collect()
+}
+
+/// The exposure of books that watch one outcome together, as the kernel holds it when they
+/// joined in this order: the most, over each book as it joined, that all the books so far can
+/// win, net, over every outcome of the game's one draw (a book that hedges the others never
+/// lowers it). `None` for a game of more than one draw or a book that does not check.
+pub fn exposure(g: &dyn Game, books: &[&[Bet]]) -> Option<u128> {
+    let (mut staked, mut sums, mut most) = (0u128, Vec::new(), 0u128);
+    for b in books {
+        let returns = returns_on(g, b)?;
+        staked = staked.checked_add(check(g, b).ok()?)?;
+        sums.resize(returns.len(), 0u128);
+        for (sum, r) in sums.iter_mut().zip(&returns) {
+            *sum = sum.checked_add(*r)?;
         }
-        most = most.max(won.saturating_sub(lost));
+        let worst = sums.iter().map(|r| r.saturating_sub(staked)).max()?;
+        most = most.max(worst);
     }
     Some(most)
 }

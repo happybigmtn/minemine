@@ -27,15 +27,44 @@ use mine_node::{
 
 const LADDER: GameId = GameId(120);
 const POOL: GameId = GameId(121);
+const STEEP: GameId = GameId(122);
+const SHORT: GameId = GameId(123);
 
 /// A climb survives on 9 of 20; a rung doubles the value; three rungs is the top, eight times.
-struct Ladder;
+/// Its C per unit at risk and the worst case it declares are the fixture's own, so that one
+/// ladder can put more than its stake at risk at a step (`STEEP`) and another can declare a
+/// worst case its paths pass (`SHORT`).
+struct Ladder {
+    id: GameId,
+    edge: Frac,
+    /// The maximum profit it declares, as a fraction of its stake.
+    profit: (u128, u128),
+}
 
 const CLIMB: u8 = 0;
 const CASH: u8 = 1;
 const DOUBLE: u8 = 2;
 const TOP: u8 = 3;
 const EDGE: Frac = Frac { num: 1, den: 10 };
+
+/// The ladder of the first tests: a double, then the top rung, 16 back on 2 staked.
+static LADDER_GAME: Ladder = Ladder {
+    id: LADDER,
+    edge: EDGE,
+    profit: (14, 1),
+};
+/// C at half of what is at risk: the second climb's C, on four times the stake, is twice it.
+static STEEP_GAME: Ladder = Ladder {
+    id: STEEP,
+    edge: Frac { num: 1, den: 2 },
+    profit: (14, 1),
+};
+/// A worst case of half the stake, which a cash-out at the first rung passes.
+static SHORT_GAME: Ladder = Ladder {
+    id: SHORT,
+    edge: EDGE,
+    profit: (1, 2),
+};
 
 impl Ladder {
     /// What is shown: the rung reached, and whether the stake was doubled.
@@ -44,7 +73,7 @@ impl Ladder {
     }
 
     /// One climb from `rung`: survive and go up, or bust.
-    fn climb(bets: &[Bet], stake: u128, rung: u8, doubled: bool, draws: &mut Draws) -> Step {
+    fn climb(&self, bets: &[Bet], stake: u128, rung: u8, doubled: bool, draws: &mut Draws) -> Step {
         let up = draws.int(20) < 9;
         if !up {
             return Step::Done {
@@ -64,7 +93,7 @@ impl Ladder {
             // C on what the next climb puts at risk: the value reached.
             charges: vec![Charge {
                 amount: stake << rung,
-                edge: EDGE,
+                edge: self.edge,
             }],
         }
     }
@@ -72,7 +101,7 @@ impl Ladder {
 
 impl Game for Ladder {
     fn id(&self) -> GameId {
-        LADDER
+        self.id
     }
     fn name(&self) -> &'static str {
         "ladder (fixture)"
@@ -86,20 +115,19 @@ impl Game for Ladder {
             pays: 7,
             ratio: None,
             half_on_tie: false,
-            edge: EDGE,
+            edge: self.edge,
             removable: false,
         }]
     }
     fn worst(&self, bets: &[Bet]) -> Option<Worst> {
         let stake = bets.first()?.amount;
-        // A double, then the top rung: 16 back on 2 staked.
         Some(Worst {
             most_stake: 2 * stake,
-            max_profit: 14 * stake,
+            max_profit: stake * self.profit.0 / self.profit.1,
         })
     }
     fn open(&self, bets: &[Bet], draws: &mut Draws) -> Option<Step> {
-        Some(Ladder::climb(bets, bets.first()?.amount, 0, false, draws))
+        Some(self.climb(bets, bets.first()?.amount, 0, false, draws))
     }
     fn raise(
         &self,
@@ -124,8 +152,8 @@ impl Game for Ladder {
     ) -> Option<Step> {
         let (rung, doubled) = Ladder::rung(shown);
         match choice {
-            CLIMB => Some(Ladder::climb(bets, stake, rung, doubled, draws)),
-            DOUBLE => Some(Ladder::climb(bets, stake, rung, true, draws)),
+            CLIMB => Some(self.climb(bets, stake, rung, doubled, draws)),
+            DOUBLE => Some(self.climb(bets, stake, rung, true, draws)),
             CASH => Some(Step::Done {
                 outcome: vec![rung, u8::from(doubled), 2],
                 returns: vec![stake << rung],
@@ -193,7 +221,14 @@ impl Game for Pool {
     }
 }
 
-static FIXTURES: Registry = Registry(&[&Roulette, &DragonTiger, &Ladder, &Pool]);
+static FIXTURES: Registry = Registry(&[
+    &Roulette,
+    &DragonTiger,
+    &LADDER_GAME,
+    &Pool,
+    &STEEP_GAME,
+    &SHORT_GAME,
+]);
 
 /// The local network with the fixture games' kernel flags on and the casino layer playing them.
 fn sim() -> Sim {
@@ -215,7 +250,7 @@ fn sim() -> Sim {
         window_ms: None,
     };
     let mut genesis = local.genesis();
-    genesis.params.house.games |= (1 << 20) | (1 << 21);
+    genesis.params.house.games |= (1 << 20) | (1 << 21) | (1 << 22) | (1 << 23);
     let mut chain = genesis.build().expect("the genesis builds");
     chain.houses = Houses::with(FIXTURES);
     let mut sim = Sim::on(local, chain);
@@ -415,14 +450,14 @@ fn books_of_a_shared_round_are_one_exposure_and_settle_together_losers_first() {
     );
     ok(&mut sim, vec![(&a, book(POOL, &[(0, 10 * MINE)]))]);
     let first = sim.chain.kernel.house.next_round - 1;
-    let sh = sim.chain.kernel.house_shared[&first];
+    let sh = sim.chain.kernel.house_shared[&first].clone();
     assert_eq!((sh.books, sh.exposure), (1, 10 * MINE));
     // Tails against heads: together they risk nothing more on any outcome.
     ok(&mut sim, vec![(&b, book(POOL, &[(1, 10 * MINE)]))]);
     assert_eq!(sim.chain.kernel.house_shared[&first].exposure, 10 * MINE);
     ok(&mut sim, vec![(&c, book(POOL, &[(0, 10 * MINE)]))]);
     // Heads pays both heads books and takes the tails book's stake: 10 at worst, one exposure.
-    let sh = sim.chain.kernel.house_shared[&first];
+    let sh = sim.chain.kernel.house_shared[&first].clone();
     assert_eq!((sh.books, sh.exposure), (3, 10 * MINE));
     assert_eq!(sim.chain.kernel.house.open_profit, 10 * MINE);
     assert_eq!(sim.chain.houses.shared(first).unwrap().exposure, 10 * MINE);
@@ -461,4 +496,174 @@ fn books_of_a_shared_round_are_one_exposure_and_settle_together_losers_first() {
     ok(&mut sim, vec![(&a, book(POOL, &[(1, MINE)]))]);
     let next = sim.chain.kernel.house.next_round - 1;
     assert!(sim.chain.kernel.house_shared.contains_key(&next));
+}
+
+/// Rounds of `game` at a MINE until one reaches a choice at `rung`; its id, or none in 40.
+fn to_rung(sim: &mut Sim, key: &ed25519::PrivateKey, game: GameId, rung: u8) -> Option<u64> {
+    'round: for _ in 0..40 {
+        ok(sim, vec![(key, book(game, &[(0, MINE)]))]);
+        let id = sim.chain.kernel.house.next_round - 1;
+        loop {
+            let Some(step) = until_choice(sim, id) else {
+                continue 'round;
+            };
+            if sim.chain.houses.round(id).unwrap().shown[0] == rung {
+                return Some(id);
+            }
+            ok(sim, vec![(key, act(id, step, CLIMB))]);
+        }
+    }
+    None
+}
+
+#[test]
+fn a_later_step_may_put_more_than_the_stake_at_risk_and_its_round_still_ends() {
+    // CASINO-GRILL review: the second climb of a ladder whose C is half of what is at risk
+    // charges twice the stake. The kernel credits it; the round is never left decided with no way
+    // to end, its stake locked and its worst case held for ever.
+    let mut sim = sim();
+    let player = sim.local.player_key(3);
+    let who = account(&player);
+    let id = to_rung(&mut sim, &player, STEEP, 2).expect("a round reached the second rung");
+    let k = sim.chain.kernel.house_rounds[&id];
+    assert!(k.decided);
+    // Half a MINE at acceptance, one on the first climb's two, two on the second's four.
+    assert_eq!(k.cost, MINE / 2 + MINE + 2 * MINE);
+    let step = until_choice(&mut sim, id).unwrap();
+    let mine = sim.chain.kernel.accounts[&who].mine;
+    ok(&mut sim, vec![(&player, act(id, step, CASH))]);
+    until_choice(&mut sim, id);
+    assert!(sim.chain.houses.round(id).is_none(), "it settled");
+    assert!(!sim.chain.kernel.house_rounds.contains_key(&id));
+    assert_eq!(sim.chain.kernel.accounts[&who].mine, mine + 4 * MINE);
+    let record = &sim.chain.houses.recent(&who)[0];
+    assert_eq!((record.id, record.edge), (id, 3 * MINE + MINE / 2));
+    assert_eq!(sim.chain.kernel.house.open_profit, 0);
+}
+
+#[test]
+fn a_decided_round_whose_return_the_kernel_refuses_settles_at_its_frozen_most() {
+    // CASINO-GRILL review: a game whose declared worst case a path passes. The kernel refuses the
+    // return over the stake and the frozen maximum profit; a decided round is never given back, so
+    // it settles at that most, once, instead of asking the kernel for a refund it must refuse in
+    // every block for ever.
+    let mut sim = sim();
+    let player = sim.local.player_key(3);
+    let who = account(&player);
+    let id = to_rung(&mut sim, &player, SHORT, 1).expect("a round reached the first rung");
+    assert!(sim.chain.kernel.house_rounds[&id].decided);
+    assert_eq!(sim.chain.kernel.house_rounds[&id].max_profit, MINE / 2);
+    let step = until_choice(&mut sim, id).unwrap();
+    let mine = sim.chain.kernel.accounts[&who].mine;
+    // Cashing out at rung 1 is two MINE back, more than the 1.5 the book may return.
+    ok(&mut sim, vec![(&player, act(id, step, CASH))]);
+    for _ in 0..4 {
+        sim.block(200, vec![]);
+    }
+    assert!(sim.chain.houses.round(id).is_none(), "it settled");
+    assert!(!sim.chain.kernel.house_rounds.contains_key(&id));
+    assert_eq!(sim.chain.kernel.accounts[&who].mine, mine + MINE + MINE / 2);
+    let record = &sim.chain.houses.recent(&who)[0];
+    assert_eq!(
+        (record.id, record.returns.clone()),
+        (id, vec![MINE + MINE / 2])
+    );
+    assert_eq!(sim.chain.kernel.house.open_profit, 0);
+    // Nothing waits to be retried.
+    let out = sim.block(200, vec![]);
+    assert!(out.receipts.is_empty());
+    assert!(sim.chain.houses.rounds().next().is_none());
+}
+
+#[test]
+fn a_refused_book_never_lowers_its_shared_rounds_exposure() {
+    // CASINO-GRILL finding 6 (review): in one block, heads 10, then tails 10 that the kernel
+    // refuses (a bad nonce), then heads 10 again. The kernel holds two heads books: 20 at worst.
+    // A refused hedge must not have counted, or a winner is cut to a refund.
+    let mut sim = sim();
+    let (a, b, c) = (
+        sim.local.player_key(0),
+        sim.local.player_key(1),
+        sim.local.player_key(2),
+    );
+    let mut txs = sim.sign(vec![(&a, book(POOL, &[(0, 10 * MINE)]))]);
+    let hedge = book(POOL, &[(1, 10 * MINE)]);
+    let nonce = sim.chain.next_nonce(&key_of(&b.public_key()), None, &hedge);
+    txs.push(mine_node::types::Tx::sign(
+        &sim.chain.config.chain_id,
+        &b,
+        nonce + 7,
+        hedge,
+    ));
+    txs.extend(sim.sign(vec![(&c, book(POOL, &[(0, 10 * MINE)]))]));
+    let out = sim.block(200, txs);
+    let oks: Vec<bool> = out.receipts.iter().map(|r| r.ok).collect();
+    assert_eq!(oks, vec![true, false, true], "{:?}", out.receipts);
+    let first = sim.chain.houses.rounds().next().unwrap().id;
+    let sh = sim.chain.kernel.house_shared[&first].clone();
+    assert_eq!((sh.books, sh.exposure), (2, 20 * MINE));
+    assert_eq!(sim.chain.kernel.house.open_profit, 20 * MINE);
+    assert_eq!(sim.chain.houses.shared(first).unwrap().exposure, 20 * MINE);
+    // Whatever is drawn, both books settle by it; none is returned.
+    let mut settled = 0;
+    for _ in 0..12 {
+        sim.block(400, vec![]);
+        for e in &sim.chain.houses.events {
+            match e {
+                mine_house::HouseEvent::Settled { .. } => settled += 1,
+                mine_house::HouseEvent::Returned { round } => panic!("round {round} returned"),
+                _ => {}
+            }
+        }
+        if settled == 2 {
+            break;
+        }
+    }
+    assert_eq!(settled, 2);
+    let heads = sim.chain.houses.recent(&account(&a))[0].outcome == vec![0];
+    for k in [&a, &c] {
+        let r = &sim.chain.houses.recent(&account(k))[0];
+        assert_eq!(r.returns, vec![if heads { 20 * MINE } else { 0 }]);
+    }
+    assert_eq!(sim.chain.kernel.house.open_profit, 0);
+}
+
+#[test]
+fn a_round_whose_seed_comes_after_a_gap_settles_by_its_outcome() {
+    // CASINO-GRILL review, the gap sweep: the block that carries a round's seed draws its
+    // outcome, which is then public. A gap before that block must not give the round back
+    // whole: the winner is paid and the loser loses.
+    for pocket in [0u64, 153] {
+        let mut sim = sim();
+        let player = sim.local.player_key(0);
+        let who = account(&player);
+        let before = sim.chain.kernel.accounts[&who].mine;
+        ok(
+            &mut sim,
+            vec![(&player, book(GameId(100), &[(pocket, MINE)]))],
+        );
+        let id = sim.chain.kernel.house.next_round - 1;
+        sim.block(200, vec![]);
+        assert!(
+            matches!(
+                sim.chain.houses.round(id).map(|r| r.stage),
+                Some(Stage::Seed { .. })
+            ),
+            "the round still waits for its seed"
+        );
+        let gap = sim.chain.kernel.params.gap_ms;
+        sim.block(gap + 1, vec![]);
+        let returned = sim
+            .chain
+            .houses
+            .events
+            .iter()
+            .any(|e| matches!(e, mine_house::HouseEvent::Returned { round } if *round == id));
+        until_choice(&mut sim, id);
+        assert!(!returned, "a round with an outcome is never returned whole");
+        let record = &sim.chain.houses.recent(&who)[0];
+        assert_eq!(record.id, id, "it settled by its outcome");
+        let back: u128 = record.returns.iter().sum();
+        assert_eq!(sim.chain.kernel.accounts[&who].mine, before - MINE + back);
+    }
 }

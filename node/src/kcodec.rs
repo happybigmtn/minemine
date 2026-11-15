@@ -430,7 +430,7 @@ pub fn tx_body(w: &mut Writer, body: &TxBody) {
             cost_frac,
             long,
             shared,
-            exposure,
+            returns,
             feed,
         } => {
             w.u8(25);
@@ -449,7 +449,7 @@ pub fn tx_body(w: &mut Writer, body: &TxBody) {
                     w.u64(*id);
                 }
             }
-            w.u128(*exposure);
+            amounts(w, returns);
             w.u128(*feed);
         }
 
@@ -778,7 +778,7 @@ pub fn read_tx_body(r: &mut Reader<'_>) -> Option<TxBody> {
                 1 => Some(r.u64()?),
                 _ => return None,
             },
-            exposure: r.u128()?,
+            returns: read_amounts(r)?,
             feed: r.u128()?,
         },
 
@@ -1759,8 +1759,23 @@ pub fn house_round(x: &mine_kernel::HouseRound) -> Vec<u8> {
     w.0
 }
 
+/// A count, then that many amounts of 16 bytes.
+fn amounts(w: &mut Writer, list: &[u128]) {
+    w.count(list.len());
+    for x in list {
+        w.u128(*x);
+    }
+}
+
+/// What [`amounts`] wrote.
+fn read_amounts(r: &mut Reader<'_>) -> Option<Vec<u128>> {
+    let n = r.count_of(16)?;
+    (0..n).map(|_| r.u128()).collect()
+}
+
 /// An open shared round's leaf: the game (4), its exposure (16), its open books (4), whether any
-/// holds a long shot (1), and what its settled books lost and won (16 each).
+/// holds a long shot (1), what its settled books lost and won (16 each), all its books staked
+/// (16), and what they return on each outcome (a count, then 16 each).
 pub fn house_shared(x: &mine_kernel::SharedRound) -> Vec<u8> {
     let mut w = Writer::default();
     w.u32(x.game.0);
@@ -1769,6 +1784,8 @@ pub fn house_shared(x: &mine_kernel::SharedRound) -> Vec<u8> {
     w.bool(x.long);
     w.u128(x.won);
     w.u128(x.lost);
+    w.u128(x.staked);
+    amounts(&mut w, &x.returns);
     w.0
 }
 
@@ -1782,6 +1799,8 @@ pub fn read_house_shared(bytes: &[u8]) -> Option<mine_kernel::SharedRound> {
         long: r.bool()?,
         won: r.u128()?,
         lost: r.u128()?,
+        staked: r.u128()?,
+        returns: read_amounts(&mut r)?,
     };
     r.done().then_some(x)
 }

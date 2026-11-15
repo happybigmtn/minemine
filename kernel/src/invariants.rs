@@ -154,7 +154,8 @@ pub fn total_mine(s: &State) -> Amount {
 ///   every stake won (conservation);
 /// - the queue's debt is its entries' owed, every entry is inside [head, tail) and owed
 ///   something, and while any is owed house cash is zero (nothing waits that cash could pay);
-/// - open exposure is exactly the open books' maximum profit, in all and table by table;
+/// - open exposure is exactly the open books' maximum profit, in all and table by table, and a
+///   shared round's is never below what its accepted books together can win on an outcome;
 /// - holders never claim more than was committed;
 /// - EDGE issued is the eligible supply and what is pending, and nothing is pending for a day
 ///   whose activation close has passed.
@@ -195,6 +196,9 @@ fn check_house(s: &State) -> Result<(), Breach> {
     for (sid, sh) in &s.house_shared {
         if books.remove(sid) != Some(sh.books) || sh.books == 0 {
             return bad("a shared round's books are not its open books");
+        }
+        if sh.returns.is_empty() || sh.exposure < sh.worst() {
+            return bad("a shared round's exposure is below what its books can win");
         }
         open = add(open, sh.exposure);
         *tables.entry(sh.game).or_insert(0) += sh.exposure;

@@ -314,11 +314,18 @@ pub struct HouseRound {
 
 /// A round that many books join, everyone watching one outcome (`docs/build/HOUSE-API.md`,
 /// "Shared rounds"): the books are one exposure for A1 and A3.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+///
+/// The kernel works the exposure out itself from the books it accepted, never from a figure
+/// the house layer worked out before the block's verdicts were known: each book brings what it
+/// returns on each outcome of the game's one draw, and a refused book never counts
+/// (CASINO-GRILL finding 6).
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct SharedRound {
     /// The game.
     pub game: GameId,
-    /// The most profit all its books together can win over every outcome, as A1 to A4 count it.
+    /// The most profit all its books together can win over every outcome, as A1 to A4 count it:
+    /// the most, over the books as each joined, of `returns[o] - staked` at the worst outcome
+    /// `o`. It never shrinks while books join.
     pub exposure: Amount,
     /// Its open books.
     pub books: u32,
@@ -328,6 +335,22 @@ pub struct SharedRound {
     pub won: Amount,
     /// Profit its settled books won from the house.
     pub lost: Amount,
+    /// All its accepted books staked.
+    pub staked: Amount,
+    /// What all its accepted books return on each outcome of the draw, their stakes included,
+    /// in the game's order of outcomes.
+    pub returns: Vec<Amount>,
+}
+
+impl SharedRound {
+    /// The most its books return together, net of what they staked, over every outcome.
+    pub fn worst(&self) -> Amount {
+        self.returns
+            .iter()
+            .map(|r| r.saturating_sub(self.staked))
+            .max()
+            .unwrap_or(0)
+    }
 }
 
 /// A winner's unpaid profit, waiting in the queue.

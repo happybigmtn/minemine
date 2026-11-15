@@ -39,7 +39,7 @@ fn even(round: u64, stake: Amount) -> TxBody {
         cost_frac: frac,
         long: false,
         shared: None,
-        exposure: stake,
+        returns: Vec::new(),
         feed: 0,
     }
 }

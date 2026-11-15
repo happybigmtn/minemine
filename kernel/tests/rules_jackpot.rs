@@ -53,7 +53,7 @@ fn bet(round: u64, game: GameId, stake: Amount, feed: Amount) -> TxBody {
         cost_frac: 0,
         long: false,
         shared: None,
-        exposure: stake,
+        returns: Vec::new(),
         feed,
     }
 }
