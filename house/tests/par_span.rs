@@ -345,7 +345,7 @@ fn played_by_basic_strategy_the_mean_agrees_with_the_solver() {
     }
     let mean = net as f64 / (n as f64 * unit as f64);
     let stake = staked as f64 / (n as f64 * unit as f64);
-    let want_net = -0.004_324_777_257_947_933_9;
+    let want_net = -0.004_324_777_257_947_934;
     let want_stake = span::STAKED.0 as f64 / span::STAKED.1 as f64;
     assert!(
         (mean - want_net).abs() < 4.0 * 1.15 / (n as f64).sqrt(),

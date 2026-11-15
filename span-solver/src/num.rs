@@ -53,12 +53,12 @@ pub fn is_prime(n: u64) -> bool {
         return false;
     }
     for q in [2u64, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37] {
-        if n % q == 0 {
+        if n.is_multiple_of(q) {
             return n == q;
         }
     }
     let (mut d, mut s) = (n - 1, 0);
-    while d % 2 == 0 {
+    while d.is_multiple_of(2) {
         d /= 2;
         s += 1;
     }
@@ -157,6 +157,9 @@ pub struct V {
     pub f: f64,
 }
 
+// The lane loops index several arrays in step, and the arithmetic is named as the residues'
+// operations, not the operator traits: a `V` is never mixed with a plain number by an operator.
+#[allow(clippy::needless_range_loop, clippy::should_implement_trait)]
 impl V {
     /// Zero.
     pub const ZERO: V = V {

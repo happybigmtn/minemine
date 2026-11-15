@@ -977,16 +977,14 @@ pub fn dealer_ends(counts: &[u128; 10], up: u8, barred: Option<u8>) -> Option<([
         den = den.checked_mul(n.checked_sub(i)?)?;
     }
     let mut ends = [0u128; 6];
-    fn walk(
-        c: &mut [u128; 10],
+    struct Walk<'a> {
+        c: &'a mut [u128; 10],
         n: u128,
-        hard: u8,
-        ace: bool,
-        depth: usize,
-        weight: u128,
         barred: Option<u8>,
-        ends: &mut [u128; 6],
-    ) -> Option<()> {
+        ends: &'a mut [u128; 6],
+    }
+    fn walk(k: &mut Walk, hard: u8, ace: bool, depth: usize, weight: u128) -> Option<()> {
+        let n = k.n;
         let (total, _) = bj::total_of(hard, ace);
         if total >= 17 {
             // Bring this order's falling count of the shoe up to the longest.
@@ -995,29 +993,40 @@ pub fn dealer_ends(counts: &[u128; 10], up: u8, barred: Option<u8>) -> Option<([
                 w = w.checked_mul(n.checked_sub(i)?)?;
             }
             let e = if total > 21 { 5 } else { usize::from(total - 17) };
-            ends[e] = ends[e].checked_add(w)?;
+            k.ends[e] = k.ends[e].checked_add(w)?;
             return Some(());
         }
         if depth >= LONGEST {
             return None;
         }
         for v in 1..=10u8 {
-            if depth == 0 && Some(v) == barred {
+            if depth == 0 && Some(v) == k.barred {
                 continue;
             }
             let i = usize::from(v - 1);
-            if c[i] == 0 {
+            if k.c[i] == 0 {
                 continue;
             }
-            let w = weight.checked_mul(c[i])?;
-            c[i] -= 1;
-            walk(c, n, hard + v, ace || v == 1, depth + 1, w, barred, ends)?;
-            c[i] += 1;
+            let w = weight.checked_mul(k.c[i])?;
+            k.c[i] -= 1;
+            walk(k, hard + v, ace || v == 1, depth + 1, w)?;
+            k.c[i] += 1;
         }
         Some(())
     }
     let mut c = *counts;
-    walk(&mut c, n, up, up == 1, 0, 1, barred, &mut ends)?;
+    walk(
+        &mut Walk {
+            c: &mut c,
+            n,
+            barred,
+            ends: &mut ends,
+        },
+        up,
+        up == 1,
+        0,
+        1,
+    )?;
     // Under a peek the hidden card is uniform among the cards that cannot make the natural, so
     // the ends sum to the chance of that, (n − t) / n, of `den`: over their own sum, each is the
     // chance given the peek.
@@ -1034,15 +1043,19 @@ pub fn values_left(t: &Table) -> [u128; 10] {
     v
 }
 
+/// Parts per billion: the scale [`stand_ppb`] gives chances at, in whole numbers (the casino's
+/// arithmetic has no floating point).
+pub const PPB: u128 = 1_000_000_000;
+
 /// The chances a hand of `total` wins, pushes and loses if it stands now, against the dealer
-/// played out from `counts`: as fractions of one, in floating point from the exact figures.
-pub fn stand_odds(counts: &[u128; 10], up: u8, barred: Option<u8>, total: u8) -> Option<[f64; 3]> {
+/// played out from `counts`, in parts per billion, each rounded down from the exact figures.
+pub fn stand_ppb(counts: &[u128; 10], up: u8, barred: Option<u8>, total: u8) -> Option<[u128; 3]> {
     if total > 21 {
-        return Some([0.0, 0.0, 1.0]);
+        return Some([0, 0, PPB]);
     }
     let (ends, all) = dealer_ends(counts, up, barred)?;
     let mut win = ends[5];
-    let mut push = 0;
+    let mut push = 0u128;
     for (i, e) in ends[..5].iter().enumerate() {
         let d = 17 + i as u8;
         if d < total {
@@ -1051,12 +1064,12 @@ pub fn stand_odds(counts: &[u128; 10], up: u8, barred: Option<u8>, total: u8) ->
             push += e;
         }
     }
-    let all = all as f64;
-    Some([
-        win as f64 / all,
-        push as f64 / all,
-        (all - win as f64 - push as f64) / all,
-    ])
+    let ppb = |x: u128| -> Option<u128> {
+        let (hi, lo) = mine_kernel::num::mul_wide(x, PPB);
+        Some(mine_kernel::num::div_rem_wide(hi, lo, all)?.0)
+    };
+    let (w, p) = (ppb(win)?, ppb(push)?);
+    Some([w, p, PPB.saturating_sub(w + p)])
 }
 
 /// What the declared basic strategy would do at the hand on its turn.

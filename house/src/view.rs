@@ -692,7 +692,6 @@ pub fn span(list: &[Bet], shown: &[u8]) -> Option<Json> {
             )
         });
     // The odds at a hand's choice.
-    let ppm = |x: f64| Json::Int((x * 1_000_000.0).round() as i64);
     let odds = (t.phase == Phase::Player)
         .then(|| {
             let h = t.hands.get(t.turn)?;
@@ -719,9 +718,10 @@ pub fn span(list: &[Bet], shown: &[u8]) -> Option<Json> {
                     push += e;
                 }
             }
-            // Doubling: one card, each value at its chance, then standing.
-            let double = (h.cards.len() == 2).then(|| -> Option<[f64; 3]> {
-                let mut acc = [0.0f64; 3];
+            // Doubling: one card, each value at its chance, then standing; in parts per million,
+            // summed from each card's exact chance and each stand's parts per billion.
+            let double = (h.cards.len() == 2).then(|| -> Option<[u128; 3]> {
+                let mut acc = [0u128; 3];
                 for v in 1..=10u8 {
                     let p: u128 = (1..=13u8)
                         .filter(|r| mine_edge_rules::blackjack::value(*r) == v)
@@ -733,13 +733,12 @@ pub fn span(list: &[Bet], shown: &[u8]) -> Option<Json> {
                     let mut c = counts;
                     c[usize::from(v - 1)] -= 1;
                     let (t2, _) = mine_edge_rules::blackjack::total_of(hard + v, ace || v == 1);
-                    let o = s::stand_odds(&c, up, barred, t2)?;
-                    let w = p as f64 / den as f64;
+                    let o = s::stand_ppb(&c, up, barred, t2)?;
                     for k in 0..3 {
-                        acc[k] += w * o[k];
+                        acc[k] += p.checked_mul(o[k])? / den;
                     }
                 }
-                Some(acc)
+                Some(acc.map(|x| (x + 500) / 1000))
             });
             Some(Json::obj([
                 (
@@ -754,7 +753,7 @@ pub fn span(list: &[Bet], shown: &[u8]) -> Option<Json> {
                     "double",
                     double
                         .flatten()
-                        .map_or(Json::Null, |d| Json::Arr(d.iter().map(|x| ppm(*x)).collect())),
+                        .map_or(Json::Null, |d| Json::Arr(d.iter().map(|x| Json::Int(*x as i64)).collect())),
                 ),
             ]))
         })
