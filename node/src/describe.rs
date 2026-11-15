@@ -392,6 +392,22 @@ pub fn casino() -> Json {
                     .collect(),
             ),
         ),
+        (
+            "jackpot",
+            Json::obj([
+                ("rule", Json::from("a book at a game whose catalogue declares a jackpot pays feedBps/10000 of its stake on top, which earns no EDGE; when it settles, delta = feed less reserveBps of it goes to the pool and wins it with chance delta / (ceiling - balance), drawn from the settling step's seed at step 2^32 - 1; a win pays the pool with delta; the next pool starts from the reserve, at most start; a game that ends pays its pool by its end rule, never to the house")),
+                ("mostFeedBps", Json::from(u32::from(mine_kernel::jackpot::MOST_FEED_BPS))),
+                ("lastPlayers", Json::from(mine_kernel::jackpot::LAST as u32)),
+            ]),
+        ),
+        (
+            "social",
+            Json::obj([
+                ("hearth", Json::from("hearthTake pays min(C today, net loss today) - taken today, while down against the house on the day, at most the Hearth's balance; a day is from one daily close to the next")),
+                ("presentMs", Json::from(mine_house::state::PRESENT_MS as u32)),
+                ("tipTag", Json::from("a transfer of MINE whose tag is 2^63 + game is a tip at that casino game")),
+            ]),
+        ),
     ])
 }
 
@@ -450,6 +466,7 @@ pub fn schema() -> Json {
                 call(10, "handoff", "chain", "handoff:bytes"),
                 call(20, "houseBet", "play", "game:u32 bets:count*(kind:u64 amount:u128); a casino book against the house (docs/build/HOUSE-API.md): game and kind from casino[].bets, each amount at least leastBet and a whole number of quantum, no kind twice; the node quotes it and the kernel admits it whole or refuses it whole; counted"),
                 call(21, "houseAct", "play", "round:u64 step:u32 action:u8; a choice in an open casino round at the step it waits at, checked by its game's rules and drawn from the seed of the view after its block; a choice that adds to the stake locks it from the round's own account; no game of this build takes one; nonce 0"),
+                call(22, "houseGlow", "play", "to:32 game:u32 seq:u64 (any number, so that two gifts are two transactions); a gift of glow, moving no MINE, to an account present at the same casino game as the signer (each with a book accepted or settled there in the last 120 s); kept in B+q (the pair's count) and B+w (the receiver's inbox); nonce 0"),
             ]),
         ),
         (
@@ -477,8 +494,10 @@ pub fn schema() -> Json {
                     "18 removeOwner owner:(kind:u8 key); only an owner; holds after ownerWaitBlocks; never the last owner",
                     "19 cancelOwnerChange; only an owner; drops the waiting change, unless it removes this owner or a stronger owner asked for it",
                     "20 authoriseLater key:32 scope:u8 limit:u128 tips:u128 expires:u64; only an owner; authorised after ownerWaitBlocks, on any terms a key may have",
-                    "25 houseBet round:u64 game:u32 stake:u128 mostStake:u128 maxProfit:u128 cost:u128 costFrac:u128 long:bool shared:(0 | 1 id:u64) exposure:u128 (use call 20 instead: a bare kernel book carries no bets and is refused)",
+                    "25 houseBet round:u64 game:u32 stake:u128 mostStake:u128 maxProfit:u128 cost:u128 costFrac:u128 long:bool shared:(0 | 1 id:u64) exposure:u128 feed:u128 (use call 20 instead: a bare kernel book carries no bets and is refused)",
                     "26 houseClaim; the MINE the reward index has accrued to the account's EDGE; general lane",
+                    "27 hearthGive amount:u128; ordinary MINE given to the Hearth; general lane",
+                    "28 hearthTake; while the account is down against the house on the day, takes min(the expected cost it paid today, its net loss today) less what it took today, at most what the Hearth holds; general lane",
                 ]
                 .into_iter()
                 .map(Json::from)
@@ -499,14 +518,20 @@ pub fn schema() -> Json {
                     "kr+kind:u8+account:32 -> a day's rake by account",
                     "kg -> the kernel's globals",
                     "kb -> the house: cash retained allocation won paid queueDebt:u128 queueHead queueTail:u64 openProfit:u128 nextRound:u64 dayWon dayLost:u128 closed:u64 eligibleEdge issuedEdge index carry committed claimed:u128 games:u32 hour:u64 hourProfit:u128 (the whole casino's A2)",
-                    "kq+round:u64 -> an open casino book's money: account:32 game:u32 stake mostStake maxProfit cost costFrac:u128 openedMs:u64 decided:bool shared:(0 | 1 id:u64) long:bool",
+                    "kq+round:u64 -> an open casino book's money: account:32 game:u32 stake mostStake maxProfit cost costFrac:u128 openedMs:u64 decided:bool shared:(0 | 1 id:u64) long:bool feed:u128",
+                    "ky+game:u32 -> a casino game's jackpot pool, apart from the house: feedBps reserveBps:u16 ceiling start:u128 end:(0 draw | 1 roll game:u32) balance reserve fed rolledIn won ended:u128 wins:u64 last:count*(account:32 fed:u128); a book feeding delta to it wins it with chance delta / (ceiling - balance)",
+                    "kv+account:32 -> an account's casino day: day:u64 staked returned cost costFrac taken:u128; a leaf of another day than kb's closed counts as zero",
+                    "ki -> the Hearth: balance given taken:u128 gifts takes:u64",
                     "kj+id:u64 -> an open shared round's exposure: game:u32 exposure:u128 books:u32 long:bool won lost:u128",
                     "kx+entry:u64 -> a waiting winner: account:32 owed:u128 round:u64",
                     "ko+game:u32 -> a casino game's exposure: open:u128 hour:u64 hourProfit:u128",
                     "kc+account:32 -> an account's EDGE as stored: pending:count*(day:u64 units:u128) eligible frac checkpoint accrued accruedFrac claimed:u128; settle it to the last close by the closes' indexes (kd)",
                     "kn+day:u64 -> EDGE finalized that day, not yet eligible: u128",
                     "kd+day:u64 -> the reward index after that day's close: u128",
-                    "B+g -> the casino layer's next round:u64",
+                    "B+g -> the casino layer's next round:u64, then the pools whose game ended waiting for their final draw: count:u32 (game:u32 term:u64 view:u64)",
+                    "B+p+account:32 -> an account's presence: game:u32 acceptedMs acceptedHeight settledHeight seenMs:u64",
+                    "B+w+account:32 -> the gifts of glow an account received, newest first: count:u32 (from:32 game:u32 height:u64)",
+                    "B+q+from:32+to:32 -> the gifts of glow from one account to another: count height:u64",
                     "B+r+round:u64 -> an open casino round: its bets, its quote, its stake now, its steps, what it has shown (never an outcome to come), the choice waiting, its shared round, the id of its book's transaction, its stage",
                     "B+s+id:u64 -> an open shared round: game, its books, its exposure, its window or the view whose seed draws it",
                     "B+a+account:32+game:u32 -> an account's casino totals at a game: rounds:u64 staked returned edge:u128",

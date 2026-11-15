@@ -1410,3 +1410,124 @@ fn the_house_and_an_accounts_edge_are_served_with_the_keys_that_prove_them() {
         Some(1)
     );
 }
+
+/// The casino's social layer through a gateway (`casino`; `docs/build/HOUSE-API.md`, "The social
+/// layer"): the presence stream of a block (books accepted and settled, a gift of glow, a tip
+/// tagged with a casino game) carries games and accounts and never an amount; the `presence`
+/// read lists who is present at a game with the keys that prove it; `houseAccount` carries the
+/// account's casino day and what it may take from the Hearth; `house` the Hearth and every pool;
+/// `jackpot` a game's pool with its key.
+#[test]
+fn the_presence_stream_the_hearth_and_the_pools_are_served_without_amounts_in_the_stream() {
+    let mut w = world();
+    let hub = Hub::new(w.sim.chain.clone());
+    let (a, b) = (w.sim.local.player_key(4), w.sim.local.player_key(5));
+    let id = |k: &ed25519::PrivateKey| mine_kernel::AccountId(key_of(&k.public_key()));
+    let roulette = mine_house::games::ROULETTE;
+    let red = |amount| {
+        Call::HouseBet(mine_house::HouseBet {
+            game: roulette,
+            bets: vec![mine_house::Bet { kind: 153, amount }],
+        })
+    };
+    let mut streamed: Vec<Json> = Vec::new();
+    let sub = Subscription {
+        on: true,
+        presence: true,
+        ..Subscription::default()
+    };
+    let mut publish = |w: &mut World, txs: Vec<Tx>| {
+        let outcome = w.sim.block(200, txs);
+        let block = w.sim.last.clone().unwrap();
+        let published = Published {
+            digest: block.digest(),
+            certificate: Some(certify(&w.signers, 3, &block)),
+            chain: Arc::new(w.sim.chain.clone()),
+            outcome: Arc::new(outcome),
+            block: Arc::new(block),
+        };
+        let message = mine_gateway::hub::block_message(&published, &sub);
+        streamed.extend(
+            message
+                .get("presence")
+                .and_then(Json::as_arr)
+                .unwrap_or(&[])
+                .iter()
+                .cloned(),
+        );
+        hub.publish(published);
+    };
+    let txs = w.sim.sign(vec![(&a, red(3 * MINE)), (&b, red(2 * MINE))]);
+    publish(&mut w, txs);
+    let glow = Call::HouseGlow(mine_house::HouseGlow { to: id(&b), game: roulette, seq: 1 });
+    let tip = Call::Kernel(TxBody::Transfer {
+        to: id(&a),
+        asset: Asset::Mine,
+        amount: MINE,
+        tag: mine_house::state::tip_tag(roulette),
+    });
+    let txs = w.sim.sign(vec![(&a, glow), (&b, tip)]);
+    publish(&mut w, txs);
+    for _ in 0..3 {
+        publish(&mut w, Vec::new());
+    }
+    let kinds: Vec<&str> = streamed.iter().filter_map(|e| e.get("is").and_then(Json::as_str)).collect();
+    for kind in ["accepted", "settled", "glow", "tip"] {
+        assert!(kinds.contains(&kind), "the stream carries {kind}: {kinds:?}");
+    }
+    // Games and accounts, never an amount.
+    for e in &streamed {
+        let Json::Obj(fields) = e else { panic!("an event is an object") };
+        let mut names: Vec<&str> = fields.keys().map(String::as_str).collect();
+        names.sort_unstable();
+        assert!(
+            names == ["account", "game", "height", "is"] || names == ["account", "game", "height", "is", "to"],
+            "{names:?}"
+        );
+    }
+    let mut reads = Allowance::new(Instant::now());
+    let mut ask = |request: Json| {
+        hub.answer(&request, &subscription(), &mut reads, Instant::now())
+            .unwrap()
+    };
+    let presence = ask(Json::obj([("t", Json::from("presence")), ("game", Json::Int(100))]));
+    let present = presence.get("present").and_then(Json::as_arr).unwrap();
+    assert_eq!(present.len(), 2);
+    let key = present[0].get("key").and_then(Json::as_str).unwrap();
+    assert!(w.sim.chain.prove(&parse_hex(key).unwrap()).0.is_some());
+    assert!(!presence.get("recent").and_then(Json::as_arr).unwrap().is_empty());
+    let account = ask(Json::obj([
+        ("t", Json::from("houseAccount")),
+        ("address", Json::from(hex(&id(&a).0))),
+    ]));
+    let day = account.get("day").unwrap();
+    assert_eq!(day.get("staked").and_then(Json::as_str), Some((3 * MINE).to_string().as_str()));
+    assert_eq!(
+        parse_hex(account.get("dayKey").and_then(Json::as_str).unwrap()).unwrap(),
+        mine_node::exec::day_key(&id(&a))
+    );
+    assert_eq!(account.get("hearthDue").and_then(Json::as_str), Some("0"));
+    let glow = account.get("glow").and_then(Json::as_arr).unwrap();
+    assert!(glow.is_empty(), "a received glow, not a given one");
+    let inbox_b = ask(Json::obj([
+        ("t", Json::from("houseAccount")),
+        ("address", Json::from(hex(&id(&b).0))),
+    ]));
+    assert_eq!(inbox_b.get("glow").and_then(Json::as_arr).map(|g| g.len()), Some(1));
+    let house = ask(Json::obj([("t", Json::from("house"))]));
+    assert_eq!(
+        house.get("hearth").and_then(|h| h.get("balance")).and_then(Json::as_str),
+        Some("0")
+    );
+    assert_eq!(
+        parse_hex(house.get("hearthKey").and_then(Json::as_str).unwrap()).unwrap(),
+        mine_node::exec::hearth_key()
+    );
+    assert_eq!(house.get("pools").and_then(Json::as_arr).map(|p| p.len()), Some(0));
+    let jackpot = ask(Json::obj([("t", Json::from("jackpot")), ("game", Json::Int(100))]));
+    assert_eq!(jackpot.get("pool"), Some(&Json::Null));
+    assert_eq!(
+        parse_hex(jackpot.get("key").and_then(Json::as_str).unwrap()).unwrap(),
+        mine_node::exec::jackpot_key(roulette)
+    );
+}

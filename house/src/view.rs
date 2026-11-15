@@ -6,9 +6,12 @@
 use crate::games::{self, Bet, QUANTUM};
 use crate::round::{self, Quote};
 use crate::rules::Entry;
-use crate::state::{Joining, Record, Round, Shared, Stage, Totals};
+use crate::state::{Gifts, Glow, Joining, Presence, Record, Round, Shared, Stage, Totals};
 use mine_core::{hex, Json};
-use mine_kernel::{EdgeAccount, GameId, HouseBank, HouseParams, Queued, State as Kernel};
+use mine_kernel::{
+    DayTally, EdgeAccount, GameId, Hearth, HouseBank, HouseParams, JackpotPool, PoolEnd, PoolTerms,
+    Queued, State as Kernel,
+};
 
 fn amount(v: u128) -> Json {
     Json::Str(v.to_string())
@@ -61,6 +64,150 @@ pub fn catalogue(game: GameId) -> Json {
             "bets",
             Json::Arr(games::catalogue(game).iter().map(entry).collect()),
         ),
+        (
+            "jackpot",
+            games::game(game)
+                .and_then(|g| g.jackpot())
+                .map_or(Json::Null, |t| terms(&t)),
+        ),
+    ])
+}
+
+/// A jackpot pool's terms: the feed on top of each stake and its share of what a player pays,
+/// the reserve's share of the feed, the must-hit ceiling, the most a new pool starts at, the
+/// end rule, and the mean jackpot of the must-hit rule, `(start + ceiling) / 2`.
+pub fn terms(t: &PoolTerms) -> Json {
+    let bps = mine_kernel::jackpot::BPS;
+    let f = u128::from(t.feed_bps);
+    Json::obj([
+        ("feedBps", Json::Int(i64::from(t.feed_bps))),
+        // Of all a player pays on the game, f / (1 + f) feeds the pool.
+        ("feedShare", frac(f, bps + f)),
+        ("reserveBps", Json::Int(i64::from(t.reserve_bps))),
+        ("ceiling", amount(t.ceiling)),
+        ("start", amount(t.start)),
+        // The mean winning level of a pool started at `start`, as feeds become small against the gap.
+        ("meanLevel", amount(t.start / 2 + t.ceiling / 2 + (t.start % 2 + t.ceiling % 2) / 2)),
+        (
+            "end",
+            match t.end {
+                PoolEnd::Draw => Json::obj([("is", Json::Str("draw".into()))]),
+                PoolEnd::Roll(g) => Json::obj([
+                    ("is", Json::Str("roll".into())),
+                    ("game", Json::Int(i64::from(g.0))),
+                ]),
+            },
+        ),
+        ("rule", Json::Str("delta / (ceiling - balance)".into())),
+    ])
+}
+
+/// A game's jackpot pool as its leaf holds it, with the exact chance a book of `stake` would win
+/// it now (`chanceOf`, when a stake is named) and the chance per unit staked.
+pub fn pool(game: GameId, p: &JackpotPool, stake: Option<u128>) -> Json {
+    let gap = p.terms.ceiling.saturating_sub(p.balance);
+    let chance_of = |s: u128| {
+        mine_kernel::jackpot::feed_of(&p.terms, s).map(|feed| {
+            let (delta, _) = mine_kernel::jackpot::parts(&p.terms, feed);
+            let (n, d) = mine_kernel::jackpot::chance(p, delta);
+            frac(n, d)
+        })
+    };
+    Json::obj([
+        ("game", Json::Int(i64::from(game.0))),
+        ("terms", terms(&p.terms)),
+        ("balance", amount(p.balance)),
+        ("reserve", amount(p.reserve)),
+        ("gap", amount(gap)),
+        ("fed", amount(p.fed)),
+        ("rolledIn", amount(p.rolled_in)),
+        ("won", amount(p.won)),
+        ("ended", amount(p.ended)),
+        ("wins", Json::Str(p.wins.to_string())),
+        (
+            "last",
+            Json::Arr(
+                p.last
+                    .iter()
+                    .map(|(a, w)| Json::obj([("account", Json::Str(hex(&a.0))), ("fed", amount(*w))]))
+                    .collect(),
+            ),
+        ),
+        ("chanceOneMine", chance_of(mine_kernel::MINE).unwrap_or(Json::Null)),
+        (
+            "chanceOf",
+            stake.and_then(chance_of).unwrap_or(Json::Null),
+        ),
+    ])
+}
+
+/// An account's casino day: staked, returned and its net against the house, the expected cost
+/// it paid (the EDGE it earned) since the last close, what it took from the Hearth and what it
+/// may still take now (`due`, before the Hearth's balance).
+pub fn day(t: &DayTally) -> Json {
+    let net = if t.returned >= t.staked {
+        (t.returned - t.staked).to_string()
+    } else {
+        format!("-{}", t.staked - t.returned)
+    };
+    Json::obj([
+        ("day", Json::Str(t.day.to_string())),
+        ("staked", amount(t.staked)),
+        ("returned", amount(t.returned)),
+        ("net", Json::Str(net)),
+        ("cost", amount(t.cost)),
+        ("costFrac", amount(t.cost_frac)),
+        ("taken", amount(t.taken)),
+        ("due", amount(mine_kernel::hearth::due(t))),
+    ])
+}
+
+/// The Hearth.
+pub fn hearth(h: &Hearth) -> Json {
+    Json::obj([
+        ("balance", amount(h.balance)),
+        ("given", amount(h.given)),
+        ("taken", amount(h.taken)),
+        ("gifts", Json::Str(h.gifts.to_string())),
+        ("takes", Json::Str(h.takes.to_string())),
+        (
+            "rule",
+            Json::Str("take at most min(C today, loss today) - taken today, while down on the day".into()),
+        ),
+    ])
+}
+
+/// An account's presence.
+pub fn presence(p: &Presence) -> Json {
+    Json::obj([
+        ("game", Json::Int(i64::from(p.game.0))),
+        ("acceptedMs", Json::Str(p.accepted_ms.to_string())),
+        ("acceptedHeight", Json::Str(p.accepted_height.to_string())),
+        ("settledHeight", Json::Str(p.settled_height.to_string())),
+        ("seenMs", Json::Str(p.seen_ms.to_string())),
+    ])
+}
+
+/// An account's inbox of glow, newest first.
+pub fn inbox(list: &[Glow]) -> Json {
+    Json::Arr(
+        list.iter()
+            .map(|g| {
+                Json::obj([
+                    ("from", Json::Str(hex(&g.from.0))),
+                    ("game", Json::Int(i64::from(g.game.0))),
+                    ("height", Json::Str(g.height.to_string())),
+                ])
+            })
+            .collect(),
+    )
+}
+
+/// The gifts of glow from one account to another.
+pub fn gifts(g: &Gifts) -> Json {
+    Json::obj([
+        ("count", Json::Str(g.count.to_string())),
+        ("height", Json::Str(g.height.to_string())),
     ])
 }
 
@@ -80,6 +227,8 @@ fn quote_json(q: &Quote) -> Json {
         ("cost", amount(q.cost)),
         ("costFrac", amount(q.cost_frac)),
         ("long", Json::Bool(q.long)),
+        ("feed", amount(q.feed)),
+        ("pays", amount(q.stake.saturating_add(q.feed))),
     ])
 }
 
@@ -173,6 +322,8 @@ pub fn record(x: &Record) -> Json {
         ("paid", amount(x.paid)),
         ("queued", amount(x.queued)),
         ("height", Json::Str(x.height.to_string())),
+        ("feed", amount(x.feed)),
+        ("jackpot", amount(x.jackpot)),
     ])
 }
 

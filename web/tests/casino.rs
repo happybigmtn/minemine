@@ -246,3 +246,107 @@ fn a_page_bets_reads_the_house_and_settles_its_edge_from_proven_leaves() {
     assert_eq!(claim.call, Call::Kernel(mine_kernel::TxBody::HouseClaim));
     assert_eq!(claim.call.lane(), mine_node::types::Lane::General);
 }
+
+/// The casino's chain extras from a page (`docs/build/HOUSE-API.md`, "The page"): a gift to the
+/// Hearth, a take capped by the day's C, a gift of glow and a tip at a casino game, each signed in
+/// the chain's own bytes and landed; the account's casino day, the Hearth, a pool and a presence
+/// believed only from proven leaves at one height.
+#[test]
+fn a_page_gives_and_takes_at_the_hearth_glows_and_tips_and_reads_its_day_from_proven_leaves() {
+    use mine_kernel::{AccountId, MINE};
+    let mut world = World::new(local());
+    let key = world.sim.local.player_key(3);
+    let other = world.sim.local.player_key(2);
+    let me = AccountId(key_of(&key.public_key()));
+    let them = AccountId(key_of(&other.public_key()));
+    let mut page = Page::new(&world.anchor(), &key_hex(&key)).unwrap();
+    page.describe(&world.description().canonical()).unwrap();
+    let sub = Subscription {
+        on: true,
+        full: true,
+        watch: page.0.watch(),
+        ..Subscription::default()
+    };
+    let step = |world: &mut World, page: &mut Page, txs: Vec<Tx>| {
+        let message = block_message(&world.step(txs, true), &sub);
+        page.block(&message.canonical());
+    };
+    step(&mut world, &mut page, Vec::new());
+    let nonce = |world: &World| world.sim.chain.kernel.accounts[&me].nonce;
+
+    // A gift of 5 MINE to the Hearth.
+    let tx = tx_of(&page.hearth_give(&(5 * MINE).to_string(), nonce(&world)).unwrap());
+    assert!(matches!(tx.call, Call::Kernel(mine_kernel::TxBody::HearthGive { amount }) if amount == 5 * MINE));
+    step(&mut world, &mut page, vec![tx]);
+    assert_eq!(world.sim.chain.kernel.hearth.balance, 5 * MINE);
+
+    // Books on 00 at 1 MINE until the account is down on the day, the other player at the
+    // same game beside it.
+    let bets = r#"[{"kind":37,"amount":"1000000000000000000"}]"#;
+    let theirs = Call::HouseBet(mine_house::HouseBet {
+        game: mine_house::games::ROULETTE,
+        bets: vec![mine_house::Bet { kind: 0, amount: MINE }],
+    });
+    for _ in 0..10 {
+        let mine_tx = tx_of(&page.house_bet(100, bets, nonce(&world)).unwrap());
+        let mut txs = world.sim.sign(vec![(&other, theirs.clone())]);
+        txs.insert(0, mine_tx);
+        step(&mut world, &mut page, txs);
+        for _ in 0..3 {
+            step(&mut world, &mut page, Vec::new());
+        }
+        let t = mine_kernel::hearth::today(&world.sim.chain.kernel, &me);
+        if t.returned < t.staked {
+            break;
+        }
+    }
+    // The day, the house and the Hearth proven at one height: down, its C paid, what it may take.
+    let k = |page: &Page, kind: &str| page.casino_key(kind, 0, "").unwrap();
+    let (bank_k, day_k, hearth_k) = (k(&page, "bank"), k(&page, "day"), k(&page, "hearth"));
+    let day = page.casino_day(
+        "",
+        &reply(&world, &bank_k),
+        &reply(&world, &day_k),
+        &reply(&world, &hearth_k),
+    );
+    assert_eq!(field(&day, &["status"]).as_str(), Some("proven"), "{day}");
+    let t = mine_kernel::hearth::today(&world.sim.chain.kernel, &me);
+    assert_eq!(field(&day, &["day", "cost"]).as_str(), Some(t.cost.to_string().as_str()));
+    let may = mine_kernel::hearth::due(&t).min(5 * MINE);
+    assert_eq!(field(&day, &["mayTake"]).as_str(), Some(may.to_string().as_str()));
+    assert!(may > 0 && may <= t.cost);
+    // A take lands what the day allows.
+    let before = world.sim.chain.kernel.accounts[&me].mine;
+    let tx = tx_of(&page.hearth_take(nonce(&world)));
+    step(&mut world, &mut page, vec![tx]);
+    assert_eq!(world.sim.chain.kernel.accounts[&me].mine, before + may);
+
+    // Both are present at Roulette: a gift of glow, free, and a tip tagged with the game.
+    let tx = tx_of(&page.house_glow(&hex(&them.0), 100, 7).unwrap());
+    assert!(matches!(tx.call, Call::HouseGlow(g) if g.to == them && g.seq == 7));
+    step(&mut world, &mut page, vec![tx]);
+    assert_eq!(world.sim.chain.houses.gifts(&me, &them).count, 1);
+    let gifts_k = page.casino_key("gifts", 0, &format!("{}{}", hex(&me.0), hex(&them.0))).unwrap();
+    let gifts = page.read_casino("gifts", 0, &format!("{}{}", hex(&me.0), hex(&them.0)), &reply(&world, &gifts_k));
+    assert_eq!(field(&gifts, &["leaf", "count"]).as_str(), Some("1"), "{gifts}");
+    let tx = tx_of(&page.house_tip(&hex(&them.0), 100, &MINE.to_string(), nonce(&world)).unwrap());
+    let Call::Kernel(mine_kernel::TxBody::Transfer { tag, .. }) = tx.call else { panic!("a transfer") };
+    assert_eq!(mine_house::state::tip_game(tag), Some(mine_house::games::ROULETTE));
+    let theirs_before = world.sim.chain.kernel.accounts[&them].mine;
+    step(&mut world, &mut page, vec![tx]);
+    assert_eq!(world.sim.chain.kernel.accounts[&them].mine, theirs_before + MINE);
+
+    // Presence and a pool, proven: Roulette has no pool, so the pool is proven absent.
+    let presence_k = k(&page, "presence");
+    let presence = page.read_casino("presence", 0, "", &reply(&world, &presence_k));
+    assert_eq!(field(&presence, &["leaf", "game"]).as_int(), Some(100), "{presence}");
+    let pool_k = page.casino_key("pool", 100, "").unwrap();
+    let pool = page.casino_jackpot(100, &MINE.to_string(), &reply(&world, &pool_k));
+    assert_eq!(field(&pool, &["status"]).as_str(), Some("proven"), "{pool}");
+    assert_eq!(field(&pool, &["pool"]), Json::Null);
+    // A reply for another key is refused.
+    assert_eq!(
+        field(&page.casino_day("", &reply(&world, &bank_k), &reply(&world, &bank_k), &reply(&world, &hearth_k)), &["status"]).as_str(),
+        Some("bad")
+    );
+}

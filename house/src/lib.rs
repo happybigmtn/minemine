@@ -28,4 +28,7 @@ pub mod view;
 pub use games::{Bet, GAMES};
 pub use round::{Quote, Settled};
 pub use rules::{Charge, Entry, Game, Sharing, Step, Timeout, Worst};
-pub use state::{HouseAct, HouseBet, HouseEvent, Houses, Record, Round, Shared, Stage, Totals};
+pub use state::{
+    Gifts, Glow, HouseAct, HouseBet, HouseEvent, HouseGlow, Houses, Presence, Record, Round, Shared,
+    Stage, Totals,
+};

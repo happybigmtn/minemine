@@ -174,6 +174,7 @@ fn a_gateway_cannot_show_a_spin_the_chain_did_not_draw() {
             seat,
             full: true,
             proofs: page.0.table().is_some(),
+            presence: false,
             watch: page.0.watch(),
         };
         let mut message = block_message(&published, &sub);
@@ -308,6 +309,7 @@ fn every_turn_and_roll_the_chain_drew_is_shown() {
                 seat,
                 full: true,
                 proofs: page.0.table().is_some(),
+                presence: false,
                 watch: page.0.watch(),
             };
             let message = block_message(&published, &sub);

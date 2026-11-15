@@ -16,6 +16,14 @@
 //!    refused and the kernel's effects: an accepted book opens its round, an accepted step waits
 //!    for a choice, a settlement goes into the account's leaf.
 //!
+//! 4. Jackpot pools: a game whose rules declare a pool has it opened in the kernel
+//!    (`TableInput::HousePool`) at the first block; each settling book that fed it carries its
+//!    must-hit draw (`mine_kernel::JackpotDraw`), drawn from the settling step's seed with the
+//!    pool run ahead of the kernel through the block; a game that ended (its flag off, no book
+//!    open) pays its pool out by its rule, a draw from the seed of a view after the end was due.
+//! 5. The social layer: an account's presence (the game of its last accepted book, and when), and
+//!    gifts of glow between two accounts present at the same casino game ([`Houses::glow`]).
+//!
 //! Money never passes through here: the kernel holds the stake, refuses a return over the stake
 //! and the frozen maximum profit, pays from house cash or the queue, and issues the EDGE.
 //! Nothing here holds a future outcome: a round's leaf has only what it has shown.
@@ -25,12 +33,96 @@ use crate::draw::Draws;
 use crate::games::{self, Bet, Registry};
 use crate::round::{self, Quote, Settled};
 use crate::rules::{Sharing, Step, Timeout};
-use mine_kernel::{AccountId, Effect, GameId, Item, State as Kernel, TableInput, TxBody};
+use mine_core::Hash;
+use mine_kernel::jackpot;
+use mine_kernel::{
+    AccountId, Effect, GameId, Item, JackpotDraw, JackpotPool, PoolEnd, State as Kernel,
+    TableInput, TxBody,
+};
 use mine_table::{Ctx, SeedId};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// How many settled rounds an account's record keeps, newest first.
 pub const RECENT: usize = 8;
+
+/// The step number of a book's jackpot draw: apart from every step its game draws, so that the
+/// draw is the settling step's seed's and no game's own.
+pub const JACKPOT_STEP: u32 = u32::MAX;
+
+/// The round number an ending pool's final draw is drawn under (with the game's number as the
+/// step): no book carries it (the kernel refuses `u64::MAX` for a book).
+pub const END_ROUND: u64 = u64::MAX;
+
+/// How long after its last accepted or settled book an account is present at its game, for a
+/// gift of glow and for the wisps (`docs/design/CASINO-WORLD.md` 7.2: a wisp fades over about
+/// two minutes).
+pub const PRESENT_MS: u64 = 120_000;
+
+/// How many gifts of glow an account's inbox keeps, newest first.
+pub const INBOX: usize = 8;
+
+/// The tag a transfer of MINE carries to be a tip at a casino game: this bit and the game's
+/// number (`docs/build/HOUSE-API.md`, "The social layer"). A heat's tip carries the heat's number,
+/// which never reaches it. The kernel ignores every tag; the gateway streams a tip so tagged.
+pub const TIP_TAG: u64 = 1 << 63;
+
+/// The tag of a tip at casino game `game`.
+pub fn tip_tag(game: GameId) -> u64 {
+    TIP_TAG | u64::from(game.0)
+}
+
+/// The casino game a transfer's tag names as a tip, if any.
+pub fn tip_game(tag: u64) -> Option<GameId> {
+    (tag & TIP_TAG != 0 && tag >> 32 == TIP_TAG >> 32).then(|| GameId(tag as u32))
+}
+
+/// A gift of glow (`docs/build/HOUSE-API.md`, "The social layer"): free, moving no MINE, from one
+/// account to another both present at the same casino game.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HouseGlow {
+    /// The receiver.
+    pub to: AccountId,
+    /// The casino game both are present at.
+    pub game: GameId,
+    /// Any number the sender chooses, so that two gifts are two transactions (a gift carries
+    /// nonce 0); the chain does not read it.
+    pub seq: u64,
+}
+
+/// Where an account is in the casino: the game of its last accepted book, and when.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Presence {
+    /// The game of its last accepted book.
+    pub game: GameId,
+    /// The block time that book was accepted at.
+    pub accepted_ms: u64,
+    /// The height it was accepted at.
+    pub accepted_height: u64,
+    /// The height a book of it at that game last settled at; zero for none.
+    pub settled_height: u64,
+    /// The block time of its last book accepted or settled at that game.
+    pub seen_ms: u64,
+}
+
+/// A gift of glow received, as an account's inbox keeps it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Glow {
+    /// The giver.
+    pub from: AccountId,
+    /// The game both were present at.
+    pub game: GameId,
+    /// The height it landed at.
+    pub height: u64,
+}
+
+/// The gifts of glow from one account to another, in all: what a bond is derived from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Gifts {
+    /// How many.
+    pub count: u64,
+    /// The height of the last.
+    pub height: u64,
+}
 
 /// A player's book: the call (`docs/build/HOUSE-API.md`, "Calls").
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -163,6 +255,10 @@ pub struct Record {
     pub queued: u128,
     /// The height it settled at.
     pub height: u64,
+    /// What it fed its game's jackpot pool, on top of its stake.
+    pub feed: u128,
+    /// What it won from that pool: no part of `returns`, and not the house's.
+    pub jackpot: u128,
 }
 
 /// An account's totals at one game: its casino leaf.
@@ -203,6 +299,10 @@ pub enum HouseEvent {
     Opened {
         /// The round.
         round: u64,
+        /// Its account.
+        account: AccountId,
+        /// Its game.
+        game: GameId,
     },
     /// A step of a round was drawn, and it waits for a choice.
     Stepped {
@@ -217,6 +317,10 @@ pub enum HouseEvent {
         round: u64,
         /// Its account.
         account: AccountId,
+        /// Its game.
+        game: GameId,
+        /// What it won from its game's jackpot pool.
+        jackpot: u128,
         /// What it returned, the stake included.
         returned: u128,
         /// The EDGE it earned.
@@ -229,6 +333,15 @@ pub enum HouseEvent {
         /// The round.
         round: u64,
     },
+    /// A gift of glow landed.
+    Glowed {
+        /// The giver.
+        from: AccountId,
+        /// The receiver.
+        to: AccountId,
+        /// The game both were present at.
+        game: GameId,
+    },
 }
 
 /// The casino layer's whole state.
@@ -239,6 +352,11 @@ pub struct Houses {
     shared: BTreeMap<u64, Shared>,
     totals: BTreeMap<(AccountId, GameId), Totals>,
     recent: BTreeMap<AccountId, Vec<Record>>,
+    presence: BTreeMap<AccountId, Presence>,
+    inbox: BTreeMap<AccountId, Vec<Glow>>,
+    gifts: BTreeMap<(AccountId, AccountId), Gifts>,
+    /// Pools whose game ended, each with the view whose seed draws its final draw.
+    ending: BTreeMap<GameId, SeedId>,
     next_round: u64,
     prepared: Vec<Prepared>,
     raising: Vec<Raising>,
@@ -284,6 +402,28 @@ pub fn recent_key(account: &AccountId) -> Vec<u8> {
     k
 }
 
+/// The key of an account's presence.
+pub fn presence_key(account: &AccountId) -> Vec<u8> {
+    let mut k = vec![b'p'];
+    k.extend_from_slice(&account.0);
+    k
+}
+
+/// The key of an account's inbox of glow.
+pub fn inbox_key(account: &AccountId) -> Vec<u8> {
+    let mut k = vec![b'w'];
+    k.extend_from_slice(&account.0);
+    k
+}
+
+/// The key of the gifts of glow from one account to another.
+pub fn gifts_key(from: &AccountId, to: &AccountId) -> Vec<u8> {
+    let mut k = vec![b'q'];
+    k.extend_from_slice(&from.0);
+    k.extend_from_slice(&to.0);
+    k
+}
+
 const GLOBALS: &[u8] = b"g";
 
 impl Houses {
@@ -302,6 +442,10 @@ impl Houses {
             shared: BTreeMap::new(),
             totals: BTreeMap::new(),
             recent: BTreeMap::new(),
+            presence: BTreeMap::new(),
+            inbox: BTreeMap::new(),
+            gifts: BTreeMap::new(),
+            ending: BTreeMap::new(),
             next_round: 0,
             prepared: Vec::new(),
             raising: Vec::new(),
@@ -340,6 +484,35 @@ impl Houses {
         self.recent.get(account).map_or(&[], |v| v.as_slice())
     }
 
+    /// An account's presence: the game of its last accepted book, and when.
+    pub fn presence(&self, account: &AccountId) -> Option<Presence> {
+        self.presence.get(account).copied()
+    }
+
+    /// Every account present at `game` at block time `now_ms`.
+    pub fn present_at(&self, game: GameId, now_ms: u64) -> Vec<(AccountId, Presence)> {
+        self.presence
+            .iter()
+            .filter(|(_, p)| p.game == game && now_ms.saturating_sub(p.seen_ms) <= PRESENT_MS)
+            .map(|(a, p)| (*a, *p))
+            .collect()
+    }
+
+    /// The gifts of glow an account received, newest first.
+    pub fn inbox(&self, account: &AccountId) -> &[Glow] {
+        self.inbox.get(account).map_or(&[], |v| v.as_slice())
+    }
+
+    /// The gifts of glow from one account to another, in all.
+    pub fn gifts(&self, from: &AccountId, to: &AccountId) -> Gifts {
+        self.gifts.get(&(*from, *to)).copied().unwrap_or_default()
+    }
+
+    /// The pools whose game ended and whose final draw waits for a seed.
+    pub fn ending(&self) -> impl Iterator<Item = (&GameId, &SeedId)> {
+        self.ending.iter()
+    }
+
     /// The keys of the leaves that changed since the last call.
     pub fn take_dirty(&mut self) -> BTreeSet<Vec<u8>> {
         std::mem::take(&mut self.dirty)
@@ -352,17 +525,16 @@ impl Houses {
         keys.extend(self.shared.keys().map(|id| shared_key(*id)));
         keys.extend(self.totals.keys().map(|(a, g)| totals_key(a, *g)));
         keys.extend(self.recent.keys().map(recent_key));
+        keys.extend(self.presence.keys().map(presence_key));
+        keys.extend(self.inbox.keys().map(inbox_key));
+        keys.extend(self.gifts.keys().map(|(f, t)| gifts_key(f, t)));
         keys
     }
 
     /// A leaf's bytes, or none.
     pub fn leaf(&self, key: &[u8]) -> Option<Vec<u8>> {
         match key.split_first()? {
-            (b'g', []) => {
-                let mut w = Writer::default();
-                w.u64(self.next_round);
-                Some(w.0)
-            }
+            (b'g', []) => Some(self.encode_globals()),
             (b'r', rest) => {
                 let id = u64::from_be_bytes(rest.try_into().ok()?);
                 self.rounds.get(&id).map(encode_round)
@@ -379,6 +551,19 @@ impl Houses {
             (b'l', rest) => {
                 let account = AccountId(rest.try_into().ok()?);
                 self.recent.get(&account).map(|r| encode_records(r))
+            }
+            (b'p', rest) => {
+                let account = AccountId(rest.try_into().ok()?);
+                self.presence.get(&account).map(encode_presence)
+            }
+            (b'w', rest) => {
+                let account = AccountId(rest.try_into().ok()?);
+                self.inbox.get(&account).map(|g| encode_inbox(g))
+            }
+            (b'q', rest) if rest.len() == 64 => {
+                let from = AccountId(rest[..32].try_into().ok()?);
+                let to = AccountId(rest[32..].try_into().ok()?);
+                self.gifts.get(&(from, to)).map(encode_gifts)
             }
             _ => None,
         }
@@ -419,17 +604,82 @@ impl Houses {
             self.dirty.insert(round_key(id));
             self.events.push(HouseEvent::Returned { round: id });
         }
-        self.begin_shared(ctx, items);
+        // A game whose rules declare a pool has it opened in the kernel, with its terms, before
+        // any book of this block can feed it.
+        for g in self.registry.0 {
+            if let Some(terms) = g.jackpot() {
+                if !kernel.house_pools.contains_key(&g.id()) {
+                    items.push(Item::Table(TableInput::HousePool {
+                        game: g.id(),
+                        terms,
+                    }));
+                }
+            }
+        }
+        // The pools as the kernel will hold them through this block's settlements, in order.
+        let mut pools: BTreeMap<GameId, JackpotPool> = BTreeMap::new();
+        self.begin_shared(kernel, &mut pools, ctx, items);
         let ids: Vec<u64> = self.rounds.keys().copied().collect();
         for id in ids {
-            self.begin_round(id, kernel, ctx, items);
+            self.begin_round(id, kernel, &mut pools, ctx, items);
+        }
+        self.begin_ends(kernel, ctx, items);
+    }
+
+    /// Pools whose game ended (its flag off, no book of it open, something in it): one that rolls
+    /// on goes at once; one that ends by draw waits for the seed of the view after the block that
+    /// found it due, then draws its last player in proportion to what each fed.
+    fn begin_ends(&mut self, kernel: &Kernel, ctx: &Ctx, items: &mut Vec<Item>) {
+        let due: Vec<(GameId, JackpotPool)> = kernel
+            .house_pools
+            .iter()
+            .filter(|(g, _)| jackpot::may_end(kernel, **g))
+            .map(|(g, p)| (*g, p.clone()))
+            .collect();
+        let before = self.ending.len();
+        self.ending.retain(|g, _| due.iter().any(|(d, _)| d == g));
+        let mut changed = before != self.ending.len();
+        for (game, pool) in due {
+            match pool.terms.end {
+                PoolEnd::Roll(_) => items.push(Item::Table(TableInput::HousePoolEnd { game, pick: 0 })),
+                PoolEnd::Draw => {
+                    let weight = jackpot::end_weight(&pool);
+                    if weight == 0 {
+                        continue;
+                    }
+                    match self.ending.get(&game).copied() {
+                        None => {
+                            self.ending.insert(game, ctx.next);
+                            changed = true;
+                        }
+                        Some(target) => {
+                            let Some(seed) = ctx.seeds.get(&target) else {
+                                continue;
+                            };
+                            let pick = Draws::new(*seed, END_ROUND, game.0).int(weight);
+                            items.push(Item::Table(TableInput::HousePoolEnd { game, pick }));
+                            self.ending.remove(&game);
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        if changed {
+            self.dirty.insert(GLOBALS.to_vec());
         }
     }
 
     /// Shared rounds: a window that has closed waits for the seed of the view after this block;
     /// a round whose seed has come draws its one outcome, and every book settles on it, the
     /// books that lose first.
-    fn begin_shared(&mut self, ctx: &Ctx, items: &mut Vec<Item>) {
+    fn begin_shared(
+        &mut self,
+        kernel: &Kernel,
+        pools: &mut BTreeMap<GameId, JackpotPool>,
+        ctx: &Ctx,
+        items: &mut Vec<Item>,
+    ) {
         let ids: Vec<u64> = self.shared.keys().copied().collect();
         for sid in ids {
             let Some(sh) = self.shared.get_mut(&sid) else {
@@ -471,9 +721,12 @@ impl Houses {
                         r.shared = Some(sid);
                         match settled {
                             Some(s) => {
+                                let lit = g.lights(&r.bets, &s.outcome);
+                                let jackpot = draw_jackpot(pools, kernel, id, sh.game, &seed, lit);
                                 items.push(Item::Table(TableInput::HouseSettle {
                                     round: id,
                                     returned: s.returned(),
+                                    jackpot,
                                 }));
                                 self.settling.push((items.len() - 1, id));
                                 r.settled = Some(s);
@@ -489,7 +742,14 @@ impl Houses {
         }
     }
 
-    fn begin_round(&mut self, id: u64, kernel: &Kernel, ctx: &Ctx, items: &mut Vec<Item>) {
+    fn begin_round(
+        &mut self,
+        id: u64,
+        kernel: &Kernel,
+        pools: &mut BTreeMap<GameId, JackpotPool>,
+        ctx: &Ctx,
+        items: &mut Vec<Item>,
+    ) {
         let registry = self.registry;
         let Some(r) = self.rounds.get_mut(&id) else {
             return;
@@ -520,10 +780,13 @@ impl Houses {
                 r.choice = None;
                 match step {
                     Some(Step::Done { outcome, returns }) => {
+                        let lit = g.lights(&r.bets, &outcome);
+                        let jackpot = draw_jackpot(pools, kernel, id, r.game, &seed, lit);
                         let settled = Settled { outcome, returns };
                         items.push(Item::Table(TableInput::HouseSettle {
                             round: id,
                             returned: settled.returned(),
+                            jackpot,
                         }));
                         self.settling.push((items.len() - 1, id));
                         r.settled = Some(settled);
@@ -620,6 +883,7 @@ impl Houses {
             long: q.long,
             shared,
             exposure,
+            feed: q.feed,
         })
     }
 
@@ -660,6 +924,7 @@ impl Houses {
             cost_frac,
             long,
             shared,
+            feed,
             ..
         } = *body
         else {
@@ -686,6 +951,7 @@ impl Houses {
                     cost,
                     cost_frac,
                     long,
+                    feed,
                 },
                 stake,
                 stage: match shared {
@@ -747,6 +1013,45 @@ impl Houses {
         }))
     }
 
+    /// A gift of glow: free, moving no MINE, from `signer` to another account, both present at
+    /// the same casino game (each with a book accepted or settled there within `PRESENT_MS`).
+    /// Kept as the pair's count (what bonds are derived from) and in the receiver's inbox.
+    pub fn glow(&mut self, signer: &AccountId, call: &HouseGlow, ctx: &Ctx) -> Result<(), &'static str> {
+        if call.to == *signer {
+            return Err("house/glow-self");
+        }
+        round::rules(&self.registry, call.game)?;
+        let here = |a: &AccountId| {
+            self.presence.get(a).is_some_and(|p| {
+                p.game == call.game && ctx.time_ms.saturating_sub(p.seen_ms) <= PRESENT_MS
+            })
+        };
+        if !here(signer) || !here(&call.to) {
+            return Err("house/not-present");
+        }
+        let g = self.gifts.entry((*signer, call.to)).or_default();
+        g.count += 1;
+        g.height = ctx.height;
+        self.dirty.insert(gifts_key(signer, &call.to));
+        let list = self.inbox.entry(call.to).or_default();
+        list.insert(
+            0,
+            Glow {
+                from: *signer,
+                game: call.game,
+                height: ctx.height,
+            },
+        );
+        list.truncate(INBOX);
+        self.dirty.insert(inbox_key(&call.to));
+        self.events.push(HouseEvent::Glowed {
+            from: *signer,
+            to: call.to,
+            game: call.game,
+        });
+        Ok(())
+    }
+
     /// The raise [`Houses::act`] made is item `item` of the block.
     pub fn raised(&mut self, item: usize, round: u64) {
         if let Some(r) = self
@@ -774,7 +1079,22 @@ impl Houses {
             }
             let id = p.round.id;
             self.dirty.insert(round_key(id));
-            self.events.push(HouseEvent::Opened { round: id });
+            self.events.push(HouseEvent::Opened {
+                round: id,
+                account: p.round.account,
+                game: p.round.game,
+            });
+            self.presence.insert(
+                p.round.account,
+                Presence {
+                    game: p.round.game,
+                    accepted_ms: time_ms,
+                    accepted_height: height,
+                    settled_height: 0,
+                    seen_ms: time_ms,
+                },
+            );
+            self.dirty.insert(presence_key(&p.round.account));
             if let Some(sid) = p.round.shared {
                 let sh = self.shared.entry(sid).or_insert_with(|| Shared {
                     id: sid,
@@ -841,7 +1161,7 @@ impl Houses {
                 self.events.push(HouseEvent::Returned { round: id });
                 continue;
             };
-            let (edge, paid, queued) = effects
+            let (edge, paid, queued, jackpot) = effects
                 .iter()
                 .find_map(|e| match e {
                     Effect::HouseSettled {
@@ -849,11 +1169,19 @@ impl Houses {
                         edge,
                         paid,
                         queued,
+                        jackpot,
                         ..
-                    } if *round == id => Some((*edge, *paid, *queued)),
+                    } if *round == id => Some((*edge, *paid, *queued, *jackpot)),
                     _ => None,
                 })
                 .unwrap_or_default();
+            if let Some(p) = self.presence.get_mut(&r.account) {
+                if p.game == r.game {
+                    p.settled_height = height;
+                    p.seen_ms = time_ms;
+                    self.dirty.insert(presence_key(&r.account));
+                }
+            }
             let returned = settled.returned();
             let t = self.totals.entry((r.account, r.game)).or_default();
             t.rounds += 1;
@@ -875,6 +1203,8 @@ impl Houses {
                     paid,
                     queued,
                     height,
+                    feed: r.quote.feed,
+                    jackpot,
                 },
             );
             list.truncate(RECENT);
@@ -882,6 +1212,8 @@ impl Houses {
             self.events.push(HouseEvent::Settled {
                 round: id,
                 account: r.account,
+                game: r.game,
+                jackpot,
                 returned,
                 edge,
                 queued,
@@ -889,10 +1221,24 @@ impl Houses {
         }
     }
 
+    /// The globals' leaf: the next round, then each pool waiting for its final draw (game, and
+    /// the view whose seed draws it).
+    fn encode_globals(&self) -> Vec<u8> {
+        let mut w = Writer::default();
+        w.u64(self.next_round);
+        w.u32(self.ending.len() as u32);
+        for (g, t) in &self.ending {
+            w.u32(g.0);
+            w.u64(t.term);
+            w.u64(t.view);
+        }
+        w.0
+    }
+
     /// The whole state as bytes, for a snapshot.
     pub fn encode(&self) -> Vec<u8> {
         let mut w = Writer::default();
-        w.u64(self.next_round);
+        w.bytes(&self.encode_globals());
         w.u32(self.rounds.len() as u32);
         for r in self.rounds.values() {
             w.bytes(&encode_round(r));
@@ -912,6 +1258,22 @@ impl Houses {
             w.fixed(&a.0);
             w.bytes(&encode_records(list));
         }
+        w.u32(self.presence.len() as u32);
+        for (a, p) in &self.presence {
+            w.fixed(&a.0);
+            w.bytes(&encode_presence(p));
+        }
+        w.u32(self.inbox.len() as u32);
+        for (a, list) in &self.inbox {
+            w.fixed(&a.0);
+            w.bytes(&encode_inbox(list));
+        }
+        w.u32(self.gifts.len() as u32);
+        for ((f, t), g) in &self.gifts {
+            w.fixed(&f.0);
+            w.fixed(&t.0);
+            w.bytes(&encode_gifts(g));
+        }
         w.0
     }
 
@@ -919,7 +1281,17 @@ impl Houses {
     pub fn decode(bytes: &[u8]) -> Option<Houses> {
         let mut r = Reader::new(bytes);
         let mut h = Houses::new();
-        h.next_round = r.u64()?;
+        let mut g = Reader::new(r.bytes()?);
+        h.next_round = g.u64()?;
+        for _ in 0..g.count(20)? {
+            let game = GameId(g.u32()?);
+            let target = SeedId {
+                term: g.u64()?,
+                view: g.u64()?,
+            };
+            h.ending.insert(game, target);
+        }
+        g.done().then_some(())?;
         for _ in 0..r.count(4)? {
             let round = decode_round(r.bytes()?)?;
             h.rounds.insert(round.id, round);
@@ -937,8 +1309,50 @@ impl Houses {
             let a = AccountId(r.arr()?);
             h.recent.insert(a, decode_records(r.bytes()?)?);
         }
+        for _ in 0..r.count(36)? {
+            let a = AccountId(r.arr()?);
+            h.presence.insert(a, decode_presence(r.bytes()?)?);
+        }
+        for _ in 0..r.count(36)? {
+            let a = AccountId(r.arr()?);
+            h.inbox.insert(a, decode_inbox(r.bytes()?)?);
+        }
+        for _ in 0..r.count(68)? {
+            let f = AccountId(r.arr()?);
+            let t = AccountId(r.arr()?);
+            h.gifts.insert((f, t), decode_gifts(r.bytes()?)?);
+        }
         r.done().then_some(h)
     }
+}
+
+/// The draw for a settling book's jackpot pool, from the settling step's seed through the chain's
+/// draw interface, against the pool as the kernel will hold it at that point of the block (the
+/// block's earlier settlements of the same game run ahead in `pools`). `None` for a book that fed
+/// nothing.
+fn draw_jackpot(
+    pools: &mut BTreeMap<GameId, JackpotPool>,
+    kernel: &Kernel,
+    id: u64,
+    game: GameId,
+    seed: &Hash,
+    lit: bool,
+) -> Option<JackpotDraw> {
+    let k = kernel.house_rounds.get(&id)?;
+    if k.feed == 0 {
+        return None;
+    }
+    if !pools.contains_key(&game) {
+        pools.insert(game, kernel.house_pools.get(&game)?.clone());
+    }
+    let pool = pools.get_mut(&game)?;
+    let (delta, reserve) = jackpot::parts(&pool.terms, k.feed);
+    let draw = jackpot::draw_range(pool, delta)
+        .map_or(0, |n| Draws::new(*seed, id, JACKPOT_STEP).int(n));
+    let at = pool.balance;
+    let win = jackpot::wins(pool, delta, draw, lit);
+    jackpot::next(pool, k.account, k.feed, (delta, reserve, win));
+    Some(JackpotDraw { at, draw, lit })
 }
 
 /// The block time a choice's time runs out at: `wait` after `now`, or never.
@@ -1000,6 +1414,7 @@ pub fn encode_round(r: &Round) -> Vec<u8> {
     w.u128(r.quote.cost);
     w.u128(r.quote.cost_frac);
     w.u8(u8::from(r.quote.long));
+    w.u128(r.quote.feed);
     w.u128(r.stake);
     w.u64(r.height);
     w.u32(r.step);
@@ -1067,6 +1482,7 @@ pub fn decode_round(bytes: &[u8]) -> Option<Round> {
         cost: r.u128()?,
         cost_frac: r.u128()?,
         long: read_flag(&mut r)?,
+        feed: r.u128()?,
     };
     let stake = r.u128()?;
     let height = r.u64()?;
@@ -1220,6 +1636,8 @@ pub fn encode_records(list: &[Record]) -> Vec<u8> {
         w.u128(x.paid);
         w.u128(x.queued);
         w.u64(x.height);
+        w.u128(x.feed);
+        w.u128(x.jackpot);
     }
     w.0
 }
@@ -1240,7 +1658,79 @@ pub fn decode_records(bytes: &[u8]) -> Option<Vec<Record>> {
             paid: r.u128()?,
             queued: r.u128()?,
             height: r.u64()?,
+            feed: r.u128()?,
+            jackpot: r.u128()?,
         });
     }
     r.done().then_some(out)
+}
+
+/// An account's presence leaf: game (4), accepted at (8, block time), its height (8), the height
+/// a book of it last settled at (8), last seen at (8, block time).
+pub fn encode_presence(p: &Presence) -> Vec<u8> {
+    let mut w = Writer::default();
+    w.u32(p.game.0);
+    w.u64(p.accepted_ms);
+    w.u64(p.accepted_height);
+    w.u64(p.settled_height);
+    w.u64(p.seen_ms);
+    w.0
+}
+
+/// A presence from its leaf.
+pub fn decode_presence(bytes: &[u8]) -> Option<Presence> {
+    let mut r = Reader::new(bytes);
+    let p = Presence {
+        game: GameId(r.u32()?),
+        accepted_ms: r.u64()?,
+        accepted_height: r.u64()?,
+        settled_height: r.u64()?,
+        seen_ms: r.u64()?,
+    };
+    r.done().then_some(p)
+}
+
+/// An account's inbox of glow: count (4), then each gift newest first: from (32), game (4),
+/// height (8).
+pub fn encode_inbox(list: &[Glow]) -> Vec<u8> {
+    let mut w = Writer::default();
+    w.u32(list.len() as u32);
+    for g in list {
+        w.fixed(&g.from.0);
+        w.u32(g.game.0);
+        w.u64(g.height);
+    }
+    w.0
+}
+
+/// An inbox from its leaf.
+pub fn decode_inbox(bytes: &[u8]) -> Option<Vec<Glow>> {
+    let mut r = Reader::new(bytes);
+    let mut out = Vec::new();
+    for _ in 0..r.count(44)? {
+        out.push(Glow {
+            from: AccountId(r.arr()?),
+            game: GameId(r.u32()?),
+            height: r.u64()?,
+        });
+    }
+    r.done().then_some(out)
+}
+
+/// The gifts from one account to another: count (8), the last one's height (8).
+pub fn encode_gifts(g: &Gifts) -> Vec<u8> {
+    let mut w = Writer::default();
+    w.u64(g.count);
+    w.u64(g.height);
+    w.0
+}
+
+/// Gifts from their leaf.
+pub fn decode_gifts(bytes: &[u8]) -> Option<Gifts> {
+    let mut r = Reader::new(bytes);
+    let g = Gifts {
+        count: r.u64()?,
+        height: r.u64()?,
+    };
+    r.done().then_some(g)
 }

@@ -170,6 +170,7 @@ impl Seated {
             seat: Some(self.seat),
             full: true,
             proofs: true,
+            presence: false,
             watch: self.page.0.watch(),
         }
     }
@@ -646,6 +647,7 @@ fn a_seat_is_not_talked_off_its_table_and_keeps_its_secret() {
             seat: None,
             full: true,
             proofs: true,
+            presence: false,
             watch: page.0.watch(),
         };
         let answer =
@@ -737,6 +739,7 @@ fn a_credit_the_size_of_the_buy_in_is_not_a_release_and_costs_the_seat_nothing()
         seat: None,
         full: true,
         proofs: table.is_some(),
+        presence: false,
         watch: page.0.watch(),
     };
     let enter = Json::parse(&page.enter(0, 0)).unwrap();

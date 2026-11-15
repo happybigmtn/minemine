@@ -246,7 +246,19 @@ pub enum TxBody {
         /// The shared round's exposure with this book in it: the most all its books together
         /// can win over every outcome. Equal to `max_profit` for a book alone.
         exposure: Amount,
+        /// What it pays its game's jackpot pool on top of the stake: exactly the pool's feed of
+        /// the stake, or zero at a game with no pool.
+        feed: Amount,
     },
+    /// Give ordinary MINE to the Hearth (`hearth.rs`). General lane.
+    HearthGive {
+        /// How much.
+        amount: Amount,
+    },
+    /// Take from the Hearth what the account may: while it is down against the house on the
+    /// day, at most the expected cost it paid that day, less what it took (`hearth.rs`). General
+    /// lane.
+    HearthTake,
     /// Take the MINE the reward index has accrued to the account's EDGE. It runs in the general
     /// lane with the account's allowance (the claim finding of `docs/build/CASINO-GRILL.md`).
     HouseClaim,
@@ -305,6 +317,24 @@ pub enum TableInput {
         round: u64,
         /// What the book returns, the stake included.
         returned: Amount,
+        /// The draw for its game's jackpot pool, for a book that fed one.
+        jackpot: Option<JackpotDraw>,
+    },
+    /// A game's jackpot pool takes its terms from the game's rules module: once, for good.
+    HousePool {
+        /// The game.
+        game: GameId,
+        /// Its terms.
+        terms: crate::state::PoolTerms,
+    },
+    /// A game that ended (its flag off, no book of it open) pays its jackpot pool out by the
+    /// pool's rule. It names a game and a draw, never an account.
+    HousePoolEnd {
+        /// The game.
+        game: GameId,
+        /// For an end by draw, the house layer's draw below the last players' weight
+        /// (`jackpot::end_weight`), from the seed of a view after the end was due.
+        pick: Amount,
     },
     /// A player's signed choice in an open house round adds to its stake (a double, a split):
     /// the amount is locked from that round's own account, ordinary MINE, up to the book's frozen
@@ -332,6 +362,19 @@ pub enum TableInput {
         /// The round.
         round: u64,
     },
+}
+
+/// The house layer's draw for a settling book's jackpot pool (`jackpot.rs`), from the round's
+/// seed through the chain's draw interface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct JackpotDraw {
+    /// The pool's balance the house layer drew against: the kernel refuses any other.
+    pub at: Amount,
+    /// Uniform on `[0, ceiling - at)`; the book wins below the part of its feed that goes to the
+    /// pool. Zero when the win is certain.
+    pub draw: u128,
+    /// Whether the round's outcome lights the pool by its game's rule: then it wins outright.
+    pub lit: bool,
 }
 
 /// One account's valid shares in a closed hour, as the mining check found them.

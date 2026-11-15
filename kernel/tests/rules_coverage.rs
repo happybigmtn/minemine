@@ -24,6 +24,7 @@ fn covered_by(why: Refusal) -> (&'static str, &'static str) {
     const OWNERS: &str = "rules_owners.rs";
     const FORWARD: &str = "rules_forward.rs";
     const HOUSE: &str = "rules_house.rs";
+    const JACKPOT: &str = "rules_jackpot.rs";
     match why {
         Refusal::WrongHeight => (ACCOUNTS, "a_block_with_the_wrong_height_is_refused_whole"),
         Refusal::TimeWentBack => (ACCOUNTS, "a_block_whose_time_went_back_is_refused_whole"),
@@ -243,12 +244,16 @@ fn covered_by(why: Refusal) -> (&'static str, &'static str) {
         ),
         Refusal::HouseLimit => (HOUSE, "admission_refuses_a_whole_book_over_a1_to_a4"),
         Refusal::HouseShut => (HOUSE, "a_casino_game_takes_books_only_while_switched_on"),
+        Refusal::HousePool => (
+            JACKPOT,
+            "a_feed_that_is_not_the_pools_exact_fraction_refuses_the_whole_book",
+        ),
     }
 }
 
 /// Every refusal. `covered_by` keeps this honest: a variant missing here is still a compile error
 /// there, and the count below is checked against the kernel's own source.
-const ALL: [Refusal; 71] = [
+const ALL: [Refusal; 72] = [
     Refusal::WrongHeight,
     Refusal::TimeWentBack,
     Refusal::NoAccount,
@@ -320,6 +325,7 @@ const ALL: [Refusal; 71] = [
     Refusal::HouseStake,
     Refusal::HouseLimit,
     Refusal::HouseShut,
+    Refusal::HousePool,
 ];
 
 /// The text of one test function in a test file: from its `fn` line to the next line that is a

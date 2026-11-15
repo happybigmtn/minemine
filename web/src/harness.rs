@@ -276,6 +276,7 @@ pub fn play_heat(uncertified: u64) -> Played {
             seat,
             full: true,
             proofs: page.0.table().is_some(),
+            presence: false,
             watch: page.0.watch(),
         };
         let message = block_message(&published, &subscription);

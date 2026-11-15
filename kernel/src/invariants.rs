@@ -135,8 +135,13 @@ pub fn total_mine(s: &State) -> Amount {
         s.house.committed - s.house.claimed.min(s.house.committed),
     );
     for round in s.house_rounds.values() {
-        total = add(total, round.stake);
+        total = add(total, add(round.stake, round.feed));
     }
+    // Every jackpot pool, its reserve included, and the Hearth.
+    for pool in s.house_pools.values() {
+        total = add(total, add(pool.balance, pool.reserve));
+    }
+    total = add(total, s.hearth.balance);
     add(
         add(total, add(s.pool.mine, s.bank.mine)),
         add(s.revenue.mine_today, s.revenue.mine_closed),
@@ -213,6 +218,48 @@ fn check_house(s: &State) -> Result<(), Breach> {
         || s.house_pending.keys().any(|day| day + 1 < bank.closed)
     {
         return bad("EDGE issued is not the eligible supply and what is pending");
+    }
+    check_pools(s)?;
+    check_hearth(s)
+}
+
+/// Jackpot pools (`jackpot.rs`): each holds exactly what it took in less what it paid
+/// (`balance + reserve + won + ended = fed + rolled_in`), stands below its ceiling, has terms a
+/// pool may have and keeps at most `LAST` last players; a book that feeds a pool is at a game
+/// that has one, and feeds exactly its pool's fraction of its stake at acceptance.
+fn check_pools(s: &State) -> Result<(), Breach> {
+    let bad = |what: &'static str| Err(Breach::House(what));
+    for pool in s.house_pools.values() {
+        if add(add(pool.balance, pool.reserve), add(pool.won, pool.ended))
+            != add(pool.fed, pool.rolled_in)
+        {
+            return bad("a jackpot pool holds other than what it took in less what it paid");
+        }
+        if pool.balance >= pool.terms.ceiling
+            || !crate::jackpot::terms_ok(&pool.terms)
+            || pool.last.len() > crate::jackpot::LAST
+        {
+            return bad("a jackpot pool stands at or past its ceiling, or its terms are not a pool's");
+        }
+    }
+    for round in s.house_rounds.values() {
+        if round.feed > 0 && !s.house_pools.contains_key(&round.game) {
+            return bad("a book feeds a pool its game does not have");
+        }
+    }
+    Ok(())
+}
+
+/// The Hearth (`hearth.rs`): it holds what was given less what was taken, and no account's day
+/// has taken more than the expected cost it paid that day.
+fn check_hearth(s: &State) -> Result<(), Breach> {
+    let h = &s.hearth;
+    if add(h.balance, h.taken) != h.given {
+        return Err(Breach::House("the Hearth holds other than what was given less what was taken"));
+    }
+    let taken = s.house_days.values().fold(0, |a: Amount, t| add(a, t.taken));
+    if taken > h.taken || s.house_days.values().any(|t| t.taken > t.cost) {
+        return Err(Breach::House("an account took from the Hearth more than the expected cost it paid"));
     }
     Ok(())
 }
@@ -766,6 +813,21 @@ pub fn check_block(before: &State, after: &State, effects: &[Effect]) -> Result<
                 // 5 and 16. The split conserves exactly, and holders are inside the staker share.
                 if add(*house, *stakers) != *earnings || add(*holders, *retained) > *stakers {
                     return Err(Breach::House("a close's split does not add up"));
+                }
+            }
+            Effect::HearthTaken { account, amount } => {
+                // A take is at most what the account's day allowed before it: down on the day,
+                // and at most min(C, loss) less what it had taken.
+                let was = crate::hearth::tally_on(before.house_days.get(account), after.day);
+                if *amount > crate::hearth::due(&was) {
+                    return Err(Breach::House("a take from the Hearth passed the account's due"));
+                }
+            }
+            Effect::Jackpot { game, .. } => {
+                // A pool's feed and win happen only at a game that has one; what it holds after
+                // is held to its ledger by `check_pools`.
+                if !after.house_pools.contains_key(game) {
+                    return Err(Breach::House("a jackpot moved at a game with no pool"));
                 }
             }
             Effect::HouseReturned { round, .. } => {

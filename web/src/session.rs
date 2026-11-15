@@ -1137,6 +1137,40 @@ impl Session {
         self.sign(nonce, Call::Kernel(TxBody::HouseClaim), "houseClaim", nonce)
     }
 
+    /// Give ordinary MINE to the Hearth (`docs/build/HOUSE-API.md`, "The Hearth"). A gift, as a
+    /// tip is: a session key with the tip scope may send it inside its allowance.
+    pub fn hearth_give(&mut self, amount: u128, nonce: u64) -> Signed {
+        self.sign(nonce, Call::Kernel(TxBody::HearthGive { amount }), "hearthGive", nonce)
+    }
+
+    /// Take from the Hearth what this account's day allows.
+    pub fn hearth_take(&mut self, nonce: u64) -> Signed {
+        self.sign(nonce, Call::Kernel(TxBody::HearthTake), "hearthTake", nonce)
+    }
+
+    /// A gift of glow to an account present at the same casino game: free, nonce 0; `seq` makes
+    /// two gifts two transactions.
+    pub fn house_glow(&mut self, to: Key, game: mine_kernel::GameId, seq: u64) -> Signed {
+        let call = Call::HouseGlow(mine_house::HouseGlow {
+            to: AccountId(to),
+            game,
+            seq,
+        });
+        self.sign(0, call, "houseGlow", seq)
+    }
+
+    /// A tip at a casino game: a transfer of MINE tagged with the game
+    /// (`mine_house::state::tip_tag`), inside a session key's tip allowance.
+    pub fn house_tip(&mut self, to: Key, game: mine_kernel::GameId, amount: u128, nonce: u64) -> Signed {
+        let body = TxBody::Transfer {
+            to: AccountId(to),
+            asset: Asset::Mine,
+            amount,
+            tag: mine_house::state::tip_tag(game),
+        };
+        self.sign(nonce, Call::Kernel(body), "houseTip", nonce)
+    }
+
     /// Move MINE to another account. The account's own key signs: a session key sends only
     /// tips ([`Session::tip`]).
     pub fn transfer(&mut self, to: Key, amount: u128, nonce: u64) -> Signed {

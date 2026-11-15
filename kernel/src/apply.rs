@@ -87,6 +87,12 @@ pub enum Key {
     HousePending(u64),
     /// The index after a day's close, in `State::house_closes`.
     HouseClose(u64),
+    /// A game's jackpot pool, in `State::house_pools`.
+    HousePool(crate::types::GameId),
+    /// An account's casino day, in `State::house_days`.
+    HouseDay(AccountId),
+    /// The Hearth, `State::hearth`.
+    Hearth,
     /// Everything else: the clock, the supply, the rule-bound accounts, the parameters, the
     /// latches, the pool, the bank, the day's sums, the ladder, the notices and the sets. The
     /// height is among them, so every block that is not refused whole changes this leaf.
@@ -120,7 +126,10 @@ pub fn apply_tracked(s: &mut State, inputs: &BlockInputs) -> (Vec<Effect>, Vec<K
     s.house_edge.record();
     s.house_pending.record();
     s.house_closes.record();
+    s.house_pools.record();
+    s.house_days.record();
     let house_was = s.house;
+    let hearth_was = s.hearth;
     let forward_was = (s.forward.clone(), s.rewards);
     let effects = apply_in_place(s, inputs);
     let mut changed: Vec<Key> = Vec::new();
@@ -171,6 +180,11 @@ pub fn apply_tracked(s: &mut State, inputs: &BlockInputs) -> (Vec<Effect>, Vec<K
     changed.extend(s.house_edge.changed().into_iter().map(Key::HouseEdge));
     changed.extend(s.house_pending.changed().into_iter().map(Key::HousePending));
     changed.extend(s.house_closes.changed().into_iter().map(Key::HouseClose));
+    changed.extend(s.house_pools.changed().into_iter().map(Key::HousePool));
+    changed.extend(s.house_days.changed().into_iter().map(Key::HouseDay));
+    if hearth_was != s.hearth {
+        changed.push(Key::Hearth);
+    }
     // A block refused whole changes nothing. Any other block moves the height.
     if !matches!(effects.as_slice(), [Effect::BlockRefused(_)]) {
         changed.push(Key::Globals);
@@ -655,6 +669,7 @@ fn carry_out(s: &mut State, tx: &Tx, signed: Signed, fx: &mut Vec<Effect>) -> Re
             long,
             shared,
             exposure,
+            feed,
         } => crate::house::bet(
             s,
             who,
@@ -669,9 +684,12 @@ fn carry_out(s: &mut State, tx: &Tx, signed: Signed, fx: &mut Vec<Effect>) -> Re
                 long: *long,
                 shared: *shared,
                 exposure: *exposure,
+                feed: *feed,
             },
         ),
         TxBody::HouseClaim => crate::house::claim(s, who, fx),
+        TxBody::HearthGive { amount } => crate::hearth::give(s, who, *amount, fx),
+        TxBody::HearthTake => crate::hearth::take(s, who, fx),
         TxBody::Delegate {
             key,
             budget,
@@ -841,9 +859,13 @@ fn table(s: &mut State, input: &TableInput, fx: &mut Vec<Effect>) -> Result<(), 
             seats,
         } => tables::open(s, *table, *game, *lobby, seats),
         TableInput::Release { lobby, key } => tables::release(s, *lobby, *key),
-        TableInput::HouseSettle { round, returned } => {
-            crate::house::settle(s, *round, *returned, fx)
-        }
+        TableInput::HouseSettle {
+            round,
+            returned,
+            jackpot,
+        } => crate::house::settle(s, *round, *returned, *jackpot, fx),
+        TableInput::HousePool { game, terms } => crate::jackpot::open(s, *game, *terms),
+        TableInput::HousePoolEnd { game, pick } => crate::jackpot::end(s, *game, *pick, fx),
         TableInput::HouseRaise { round, amount } => crate::house::raise(s, *round, *amount, fx),
         TableInput::HouseStep {
             round,
