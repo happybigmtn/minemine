@@ -3,9 +3,9 @@
 use mine_conformance::high_card::HighCard;
 use mine_conformance::{field, int, ints, list, read, read_json, text};
 use mine_core::{
-    derive_round_seed, encode_log, hash_log, hex, keccak256, local_seed, parse_seed,
-    payout_shares, payouts, rank, replay, scores_hash, settle_scores, settle_scores_hash, Action,
-    Heat, HeatConfig, Json, Rng, Scheme, SeatInit, SeedSource,
+    derive_round_seed, encode_log, hash_log, hex, keccak256, local_seed, parse_seed, payout_shares,
+    payouts, rank, replay, scores_hash, settle_scores, settle_scores_hash, Action, Heat,
+    HeatConfig, Json, Rng, Scheme, SeatInit, SeedSource,
 };
 
 fn draws(rng: &mut Rng, n: u64) -> Json {
@@ -174,7 +174,10 @@ fn high_card_log() -> Json {
         game: text(field(c, "game")).to_string(),
         seats: int(field(c, "seats")) as usize,
         buy_in: text(field(c, "buyIn")).to_string(),
-        payout_bps: ints(field(c, "payoutBps")).into_iter().map(|b| b as u32).collect(),
+        payout_bps: ints(field(c, "payoutBps"))
+            .into_iter()
+            .map(|b| b as u32)
+            .collect(),
         scheme: None,
         heats: None,
         tally: None,
@@ -237,7 +240,12 @@ fn a_tampered_log_is_refused_for_its_reason() {
         (
             edit(&|l| {
                 let mut a = actions(l);
-                a.push(Json::Arr(vec![Json::Int(50), Json::Int(0), Json::Int(10), pick.clone()]));
+                a.push(Json::Arr(vec![
+                    Json::Int(50),
+                    Json::Int(0),
+                    Json::Int(10),
+                    pick.clone(),
+                ]));
                 l.insert("actions".into(), Json::Arr(a));
             }),
             "bad log: actions after the end",
@@ -245,7 +253,9 @@ fn a_tampered_log_is_refused_for_its_reason() {
         (
             edit(&|l| {
                 let mut a = actions(l);
-                let Json::Arr(first) = &mut a[0] else { panic!() };
+                let Json::Arr(first) = &mut a[0] else {
+                    panic!()
+                };
                 first[2] = Json::Int(4_000);
                 l.insert("actions".into(), Json::Arr(a));
             }),
@@ -253,7 +263,9 @@ fn a_tampered_log_is_refused_for_its_reason() {
         ),
         (
             edit(&|l| {
-                let Json::Arr(r) = l.get_mut("rounds").unwrap() else { panic!() };
+                let Json::Arr(r) = l.get_mut("rounds").unwrap() else {
+                    panic!()
+                };
                 r[1] = Json::Null;
             }),
             "bad log: round 1 has no seed",
@@ -261,39 +273,61 @@ fn a_tampered_log_is_refused_for_its_reason() {
         (
             edit(&|l| {
                 let init = l["init"].clone();
-                let Json::Arr(r) = l.get_mut("rounds").unwrap() else { panic!() };
+                let Json::Arr(r) = l.get_mut("rounds").unwrap() else {
+                    panic!()
+                };
                 r.push(init);
             }),
             "bad log: seeds the heat never used",
         ),
         (
             edit(&|l| {
-                let Json::Obj(c) = l.get_mut("config").unwrap() else { panic!() };
+                let Json::Obj(c) = l.get_mut("config").unwrap() else {
+                    panic!()
+                };
                 c.insert("game".into(), Json::from("craps"));
             }),
             "bad log: this log is for craps",
         ),
         (
             edit(&|l| {
-                let Json::Arr(seats) = l.get_mut("seats").unwrap() else { panic!() };
+                let Json::Arr(seats) = l.get_mut("seats").unwrap() else {
+                    panic!()
+                };
                 seats.pop();
             }),
             "bad log: seat count",
         ),
-        (edit(&|l| { l.insert("v".into(), Json::Int(2)); }), "bad log: version"),
         (
             edit(&|l| {
-                let up = l["init"].as_str().unwrap().to_uppercase().replace("0X", "0x");
+                l.insert("v".into(), Json::Int(2));
+            }),
+            "bad log: version",
+        ),
+        (
+            edit(&|l| {
+                let up = l["init"]
+                    .as_str()
+                    .unwrap()
+                    .to_uppercase()
+                    .replace("0X", "0x");
                 l.insert("init".into(), Json::Str(up));
             }),
             "bad log: init seed",
         ),
-        (edit(&|l| { l.insert("extra".into(), Json::Int(1)); }), "bad log: not canonical"),
+        (
+            edit(&|l| {
+                l.insert("extra".into(), Json::Int(1));
+            }),
+            "bad log: not canonical",
+        ),
         (format!("{base} "), "bad log: not canonical"),
         ("not json".to_string(), "bad log: not JSON"),
         (
             edit(&|l| {
-                let Json::Obj(c) = l.get_mut("config").unwrap() else { panic!() };
+                let Json::Obj(c) = l.get_mut("config").unwrap() else {
+                    panic!()
+                };
                 c.insert("scheme".into(), Json::from("winnerTakesAll"));
             }),
             "bad log: scheme",

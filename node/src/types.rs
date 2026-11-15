@@ -192,6 +192,9 @@ pub enum Call {
     /// A choice in an open casino round (Blackjack's and Craps' slices). It moves no money and
     /// carries nonce 0; no game of this build takes one.
     HouseAct(mine_house::HouseAct),
+    /// A gift of glow to another account, both present at the same casino game
+    /// (`docs/build/HOUSE-API.md`, "The social layer"). It moves no money and carries nonce 0.
+    HouseGlow(mine_house::HouseGlow),
     /// A change of one of the parameters a notice can change, announced for an epoch (GDD 10.6).
     /// Sent by a seated operator; the kernel holds it to the notice the parameter needs.
     Notice {
@@ -223,9 +226,11 @@ impl Call {
         match self {
             Call::Kernel(TxBody::Enter { .. } | TxBody::Leave { .. }) => Lane::Play,
             Call::Kernel(_) | Call::AddOwner { .. } => Lane::General,
-            Call::Enter { .. } | Call::Play(_) | Call::HouseBet(_) | Call::HouseAct(_) => {
-                Lane::Play
-            }
+            Call::Enter { .. }
+            | Call::Play(_)
+            | Call::HouseBet(_)
+            | Call::HouseAct(_)
+            | Call::HouseGlow(_) => Lane::Play,
             Call::Claim { .. } => Lane::Mining,
             Call::Answer { .. } | Call::First { .. } => Lane::Answers,
             _ => Lane::Chain,
@@ -239,6 +244,7 @@ impl Call {
             self,
             Call::Play(_)
                 | Call::HouseAct(_)
+                | Call::HouseGlow(_)
                 | Call::Delay { .. }
                 | Call::DealerLog { .. }
                 | Call::Handoff(_)
@@ -427,6 +433,12 @@ impl Call {
                 w.u32(act.step);
                 w.u8(act.action);
             }
+            Call::HouseGlow(g) => {
+                w.u8(22);
+                w.fixed(&g.to.0);
+                w.u32(g.game.0);
+                w.u64(g.seq);
+            }
             Call::Notice { change, epoch } => {
                 w.u8(14);
                 kcodec::write_change(w, change);
@@ -504,6 +516,11 @@ impl Call {
                 round: r.u64()?,
                 step: r.u32()?,
                 action: r.u8()?,
+            }),
+            22 => Call::HouseGlow(mine_house::HouseGlow {
+                to: mine_kernel::AccountId(r.arr()?),
+                game: mine_kernel::GameId(r.u32()?),
+                seq: r.u64()?,
             }),
             15 => Call::Claim {
                 minute: r.u64()?,

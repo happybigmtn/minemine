@@ -5,8 +5,7 @@
 use crate::light::{Light, Seen};
 use commonware_cryptography::{ed25519, Signer as _};
 use mine_core::{
-    hex, keccak256, parse_hex, Action, ActionSpec, Hash, Json, PhaseKind, PhaseSpec, SeatView,
-    View,
+    hex, keccak256, parse_hex, Action, ActionSpec, Hash, Json, PhaseKind, PhaseSpec, SeatView, View,
 };
 use mine_kernel::{GameId, Lobby, TxBody};
 use mine_node::{

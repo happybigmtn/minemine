@@ -1,0 +1,237 @@
+{
+  "schema_version": 4,
+  "game_id": "craps",
+  "fixture_id": "ordinary-pass4-odds-four-round-win-6bbff499",
+  "observation_mode": "normal-demo",
+  "variant_id": "craps.usd.rngcraps-6bbff499",
+  "source_sha256": "7978b174d8bd6140b020819de2e81ed880bd35c11f8fbd8b9d69ae205a28f458",
+  "off_come_out": false,
+  "evidence": {
+    "index": "../../validation/catalog-comparison/craps-odds-resolution-evidence.json",
+    "index_sha256": "e491020341628192d4de3417ca5cae20a0ce018f55e065d5af1c58dac5ef4a34",
+    "recording_sha256": "b94d0a6fdf9ceec41c2e1e80d879f0e9bfcc465f0a3f6df253b2fb53e2373f06",
+    "network_sha256": "cdd76e7c8f6e510aba8ddcc0bb1a4f3ec7871aca9467667c69af14204ff23582",
+    "campaign_id": "craps-odds-resolution-v1"
+  },
+  "limitations": [
+    "Sampled everyNthFrame2 timestamped frames, not uninterrupted video or exact source cadence",
+    "Winning Pass4/takeOdds4 only; no seven-out, lay odds, fractional take/lay, working-control or removal witness",
+    "Roll becomes disabled on empty book; enabled chip/betting tray is restored. LAST WIN250 is not active wager250",
+    "No inheritance from historical795c3bbe, other parent/point, locale or jurisdiction; AUD-006 older seven-out discrepancy remains open",
+    "Final source history is empty; keep-winning setting was not changed or independently toggled",
+    "Captured onComeOut active true is not qualified against the local off_come_out=false policy: only Pass/odds at tableON and an empty final OFF book occur. Keep-winning/off-next replay edits are refused; no working/retention control parity claim."
+  ],
+  "initial": {
+    "balance_cents": 100000,
+    "active_stake_cents": 0,
+    "point": null
+  },
+  "initial_rolls": 0,
+  "initial_contracts": [],
+  "bet": {
+    "target_id": "craps.pass",
+    "stake_cents": 50,
+    "terminal_shortcut": "p"
+  },
+  "placed": {
+    "balance_cents": 99950,
+    "active_stake_cents": 50,
+    "point": null
+  },
+  "result": {
+    "dice": [
+      2,
+      2
+    ],
+    "kind": "Travel",
+    "net_cents": 0,
+    "gross_return_cents": 0
+  },
+  "settled": {
+    "balance_cents": 99950,
+    "active_stake_cents": 50,
+    "point": 4
+  },
+  "settled_contracts": [
+    {
+      "target_id": "craps.pass",
+      "stake_cents": 50,
+      "odds_cents": 0,
+      "own_point": 4
+    }
+  ],
+  "receipt_indices": {
+    "placement": 18,
+    "roll": 21,
+    "fresh_state": 24
+  },
+  "subsequent_rounds": [
+    {
+      "schema_version": 4,
+      "game_id": "craps",
+      "fixture_id": "ordinary-pass4-odds-four-round-win-6bbff499-round2",
+      "observation_mode": "normal-demo",
+      "off_come_out": false,
+      "initial": {
+        "balance_cents": 99950,
+        "active_stake_cents": 50,
+        "point": 4
+      },
+      "initial_rolls": 1,
+      "initial_contracts": [
+        {
+          "target_id": "craps.pass",
+          "stake_cents": 50,
+          "odds_cents": 0,
+          "own_point": 4
+        }
+      ],
+      "bet": null,
+      "odds_edits": [
+        {
+          "parent_target_id": "craps.pass",
+          "parent_own_point": 4,
+          "amount_cents": 50
+        }
+      ],
+      "placed": {
+        "balance_cents": 99900,
+        "active_stake_cents": 100,
+        "point": 4
+      },
+      "result": {
+        "dice": [
+          4,
+          6
+        ],
+        "kind": "Unresolved",
+        "net_cents": 0,
+        "gross_return_cents": 0
+      },
+      "settled": {
+        "balance_cents": 99900,
+        "active_stake_cents": 100,
+        "point": 4
+      },
+      "settled_contracts": [
+        {
+          "target_id": "craps.pass",
+          "stake_cents": 50,
+          "odds_cents": 50,
+          "own_point": 4
+        }
+      ],
+      "receipt_indices": {
+        "roll": 51,
+        "fresh_state": 54
+      },
+      "component_returns_cents": {}
+    },
+    {
+      "schema_version": 4,
+      "game_id": "craps",
+      "fixture_id": "ordinary-pass4-odds-four-round-win-6bbff499-round3",
+      "observation_mode": "normal-demo",
+      "off_come_out": false,
+      "initial": {
+        "balance_cents": 99900,
+        "active_stake_cents": 100,
+        "point": 4
+      },
+      "initial_rolls": 2,
+      "initial_contracts": [
+        {
+          "target_id": "craps.pass",
+          "stake_cents": 50,
+          "odds_cents": 50,
+          "own_point": 4
+        }
+      ],
+      "bet": null,
+      "odds_edits": [],
+      "placed": {
+        "balance_cents": 99900,
+        "active_stake_cents": 100,
+        "point": 4
+      },
+      "result": {
+        "dice": [
+          5,
+          6
+        ],
+        "kind": "Unresolved",
+        "net_cents": 0,
+        "gross_return_cents": 0
+      },
+      "settled": {
+        "balance_cents": 99900,
+        "active_stake_cents": 100,
+        "point": 4
+      },
+      "settled_contracts": [
+        {
+          "target_id": "craps.pass",
+          "stake_cents": 50,
+          "odds_cents": 50,
+          "own_point": 4
+        }
+      ],
+      "receipt_indices": {
+        "roll": 76,
+        "fresh_state": 77
+      },
+      "component_returns_cents": {}
+    },
+    {
+      "schema_version": 4,
+      "game_id": "craps",
+      "fixture_id": "ordinary-pass4-odds-four-round-win-6bbff499-round4",
+      "observation_mode": "normal-demo",
+      "off_come_out": false,
+      "initial": {
+        "balance_cents": 99900,
+        "active_stake_cents": 100,
+        "point": 4
+      },
+      "initial_rolls": 3,
+      "initial_contracts": [
+        {
+          "target_id": "craps.pass",
+          "stake_cents": 50,
+          "odds_cents": 50,
+          "own_point": 4
+        }
+      ],
+      "bet": null,
+      "odds_edits": [],
+      "placed": {
+        "balance_cents": 99900,
+        "active_stake_cents": 100,
+        "point": 4
+      },
+      "result": {
+        "dice": [
+          2,
+          2
+        ],
+        "kind": "Win",
+        "net_cents": 150,
+        "gross_return_cents": 250
+      },
+      "settled": {
+        "balance_cents": 100150,
+        "active_stake_cents": 0,
+        "point": null
+      },
+      "settled_contracts": [],
+      "receipt_indices": {
+        "roll": 96,
+        "fresh_state": 99
+      },
+      "component_returns_cents": {
+        "craps.pass": 100,
+        "craps.pass.odds.4": 150
+      }
+    }
+  ]
+}

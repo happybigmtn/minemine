@@ -2,21 +2,67 @@
 //! every book is held to, whatever its game (`docs/build/HOUSE-API.md`, "Catalogue" and "Adding a
 //! game"). A game is added here and nowhere else.
 
+pub mod craps;
 pub mod dragon_tiger;
+pub mod equinox;
+pub mod evermore;
+pub mod pour;
+pub mod reach;
 pub mod roulette;
+pub mod span;
+pub mod vane;
+pub mod zenith;
 
 use crate::rules::{Entry, Game};
 use mine_kernel::{GameId, MINE};
 
 pub use dragon_tiger::dt;
+pub use pour::sb;
+pub use zenith::bc;
 
 /// American Roulette, 38 pockets (G2).
 pub const ROULETTE: GameId = GameId(100);
 /// Dragon Tiger, with Tie.
 pub const DRAGON_TIGER: GameId = GameId(101);
 
+/// Craps, the Adit's Ridge: a round of many rolls.
+pub const CRAPS: GameId = GameId(102);
+
+/// Crash, the Adit's Evermore: a shared ladder.
+pub const EVERMORE: GameId = GameId(103);
+
+/// Blackjack, the Adit's Span: a round of many steps, each card drawn at the step that shows it.
+pub const SPAN: GameId = GameId(104);
+
+/// Baccarat, the Adit's Zenith: a round of one draw, each card drawn as the rule calls it.
+pub const BACCARAT: GameId = GameId(105);
+
+/// Limbo, the Adit's Reach: a round of one draw, the reach of a bridge of light.
+pub const REACH: GameId = GameId(106);
+
+/// Sic Bo, the Adit's Pour: a round of one draw, three basins poured.
+pub const POUR: GameId = GameId(107);
+
+/// Dice, the Adit's Vane: a round of one draw, over or under a line the player sets.
+pub const VANE: GameId = GameId(108);
+
+/// Coin flip, the Adit's Equinox: a round of many flips, each bet riding to its rung or let ride by
+/// hand.
+pub const EQUINOX: GameId = GameId(109);
+
 /// The games this build settles, by number. A game also needs its kernel flag on to take a book.
-pub const GAMES: [GameId; 2] = [ROULETTE, DRAGON_TIGER];
+pub const GAMES: [GameId; 10] = [
+    ROULETTE,
+    DRAGON_TIGER,
+    CRAPS,
+    EVERMORE,
+    SPAN,
+    BACCARAT,
+    REACH,
+    POUR,
+    VANE,
+    EQUINOX,
+];
 
 /// Every game's rules, by number.
 #[derive(Clone, Copy)]
@@ -38,7 +84,18 @@ impl Registry {
 }
 
 /// The games of this build.
-pub static REGISTRY: Registry = Registry(&[&roulette::Roulette, &dragon_tiger::DragonTiger]);
+pub static REGISTRY: Registry = Registry(&[
+    &roulette::Roulette,
+    &dragon_tiger::DragonTiger,
+    &craps::Craps,
+    &evermore::Evermore,
+    &span::Span,
+    &zenith::Zenith,
+    &reach::Reach,
+    &pour::Pour,
+    &vane::Vane,
+    &equinox::Equinox,
+]);
 
 /// A game of this build.
 pub fn game(id: GameId) -> Option<&'static dyn Game> {

@@ -276,6 +276,7 @@ pub fn play_heat(uncertified: u64) -> Played {
             seat,
             full: true,
             proofs: page.0.table().is_some(),
+            presence: false,
             watch: page.0.watch(),
         };
         let message = block_message(&published, &subscription);
@@ -358,10 +359,8 @@ pub fn play_heat(uncertified: u64) -> Played {
                 };
                 // Two taps a spin: its highest lantern on 13-24, then its lowest on 1-18.
                 for (target, worth) in [("dozen-2", high), ("low", low)] {
-                    let action = Json::obj([
-                        ("type", Json::from(target)),
-                        ("worth", Json::Int(worth)),
-                    ]);
+                    let action =
+                        Json::obj([("type", Json::from(target)), ("worth", Json::Int(worth))]);
                     script.push(entry("tap", "action", action.clone()));
                     let signed = page.act(&action.canonical()).expect("a seated page acts");
                     let (tx, json) = tx_of(&signed);

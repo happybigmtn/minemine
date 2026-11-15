@@ -1,0 +1,301 @@
+{
+  "schema_version": 5,
+  "game_id": "craps",
+  "fixture_id": "ordinary-off-board-pass6-mixed-wait-6bbff499",
+  "observation_mode": "normal-demo",
+  "initial_rolls": 0,
+  "initial": {
+    "balance_cents": 100000,
+    "active_stake_cents": 0,
+    "point": null
+  },
+  "initial_contracts": [],
+  "initial_board_bets": [],
+  "bet": {
+    "target_id": "craps.win.4",
+    "stake_cents": 50,
+    "terminal_shortcut": "w4"
+  },
+  "additional_bets": [
+    {
+      "target_id": "craps.win.6",
+      "stake_cents": 50,
+      "terminal_shortcut": "w6"
+    },
+    {
+      "target_id": "craps.lose.5",
+      "stake_cents": 50,
+      "terminal_shortcut": "l5"
+    },
+    {
+      "target_id": "craps.hardway.8",
+      "stake_cents": 50,
+      "terminal_shortcut": "h8"
+    },
+    {
+      "target_id": "craps.pass",
+      "stake_cents": 50,
+      "terminal_shortcut": "p"
+    }
+  ],
+  "placed": {
+    "balance_cents": 99750,
+    "active_stake_cents": 250,
+    "point": null
+  },
+  "result": {
+    "dice": [
+      2,
+      4
+    ],
+    "kind": "Mixed",
+    "net_cents": 0,
+    "gross_return_cents": 0
+  },
+  "settled": {
+    "balance_cents": 99750,
+    "active_stake_cents": 250,
+    "point": 6
+  },
+  "settled_contracts": [
+    {
+      "target_id": "craps.pass",
+      "stake_cents": 50,
+      "odds_cents": 0,
+      "own_point": 6
+    }
+  ],
+  "settled_board_bets": [
+    {
+      "target_id": "craps.win.4",
+      "stake_cents": 50
+    },
+    {
+      "target_id": "craps.win.6",
+      "stake_cents": 50
+    },
+    {
+      "target_id": "craps.lose.5",
+      "stake_cents": 50
+    },
+    {
+      "target_id": "craps.hardway.8",
+      "stake_cents": 50
+    }
+  ],
+  "off_come_out": true,
+  "losing_targets": [],
+  "surviving_targets": [
+    "craps.win.4",
+    "craps.win.6",
+    "craps.lose.5",
+    "craps.hardway.8",
+    "craps.pass"
+  ],
+  "component_returns_cents": {},
+  "source_sha256": "7978b174d8bd6140b020819de2e81ed880bd35c11f8fbd8b9d69ae205a28f458",
+  "subsequent_rounds": [
+    {
+      "schema_version": 5,
+      "game_id": "craps",
+      "fixture_id": "ordinary-off-board-pass6-mixed-wait-6bbff499-round2",
+      "observation_mode": "normal-demo",
+      "initial_rolls": 1,
+      "initial": {
+        "balance_cents": 99750,
+        "active_stake_cents": 250,
+        "point": 6
+      },
+      "initial_contracts": [
+        {
+          "target_id": "craps.pass",
+          "stake_cents": 50,
+          "odds_cents": 0,
+          "own_point": 6
+        }
+      ],
+      "initial_board_bets": [
+        {
+          "target_id": "craps.win.4",
+          "stake_cents": 50
+        },
+        {
+          "target_id": "craps.win.6",
+          "stake_cents": 50
+        },
+        {
+          "target_id": "craps.lose.5",
+          "stake_cents": 50
+        },
+        {
+          "target_id": "craps.hardway.8",
+          "stake_cents": 50
+        }
+      ],
+      "bet": null,
+      "additional_bets": [],
+      "placed": {
+        "balance_cents": 99750,
+        "active_stake_cents": 250,
+        "point": 6
+      },
+      "result": {
+        "dice": [
+          1,
+          1
+        ],
+        "kind": "Mixed",
+        "net_cents": 0,
+        "gross_return_cents": 0
+      },
+      "settled": {
+        "balance_cents": 99750,
+        "active_stake_cents": 250,
+        "point": 6
+      },
+      "settled_contracts": [
+        {
+          "target_id": "craps.pass",
+          "stake_cents": 50,
+          "odds_cents": 0,
+          "own_point": 6
+        }
+      ],
+      "settled_board_bets": [
+        {
+          "target_id": "craps.win.4",
+          "stake_cents": 50
+        },
+        {
+          "target_id": "craps.win.6",
+          "stake_cents": 50
+        },
+        {
+          "target_id": "craps.lose.5",
+          "stake_cents": 50
+        },
+        {
+          "target_id": "craps.hardway.8",
+          "stake_cents": 50
+        }
+      ],
+      "off_come_out": true,
+      "losing_targets": [],
+      "surviving_targets": [
+        "craps.win.4",
+        "craps.win.6",
+        "craps.lose.5",
+        "craps.hardway.8",
+        "craps.pass"
+      ],
+      "component_returns_cents": {},
+      "source_sha256": "7978b174d8bd6140b020819de2e81ed880bd35c11f8fbd8b9d69ae205a28f458"
+    },
+    {
+      "schema_version": 5,
+      "game_id": "craps",
+      "fixture_id": "ordinary-off-board-pass6-mixed-wait-6bbff499-round3",
+      "observation_mode": "normal-demo",
+      "initial_rolls": 2,
+      "initial": {
+        "balance_cents": 99750,
+        "active_stake_cents": 250,
+        "point": 6
+      },
+      "initial_contracts": [
+        {
+          "target_id": "craps.pass",
+          "stake_cents": 50,
+          "odds_cents": 0,
+          "own_point": 6
+        }
+      ],
+      "initial_board_bets": [
+        {
+          "target_id": "craps.win.4",
+          "stake_cents": 50
+        },
+        {
+          "target_id": "craps.win.6",
+          "stake_cents": 50
+        },
+        {
+          "target_id": "craps.lose.5",
+          "stake_cents": 50
+        },
+        {
+          "target_id": "craps.hardway.8",
+          "stake_cents": 50
+        }
+      ],
+      "bet": null,
+      "additional_bets": [],
+      "placed": {
+        "balance_cents": 99750,
+        "active_stake_cents": 250,
+        "point": 6
+      },
+      "result": {
+        "dice": [
+          6,
+          6
+        ],
+        "kind": "Mixed",
+        "net_cents": 0,
+        "gross_return_cents": 0
+      },
+      "settled": {
+        "balance_cents": 99750,
+        "active_stake_cents": 250,
+        "point": 6
+      },
+      "settled_contracts": [
+        {
+          "target_id": "craps.pass",
+          "stake_cents": 50,
+          "odds_cents": 0,
+          "own_point": 6
+        }
+      ],
+      "settled_board_bets": [
+        {
+          "target_id": "craps.win.4",
+          "stake_cents": 50
+        },
+        {
+          "target_id": "craps.win.6",
+          "stake_cents": 50
+        },
+        {
+          "target_id": "craps.lose.5",
+          "stake_cents": 50
+        },
+        {
+          "target_id": "craps.hardway.8",
+          "stake_cents": 50
+        }
+      ],
+      "off_come_out": true,
+      "losing_targets": [],
+      "surviving_targets": [
+        "craps.win.4",
+        "craps.win.6",
+        "craps.lose.5",
+        "craps.hardway.8",
+        "craps.pass"
+      ],
+      "component_returns_cents": {},
+      "source_sha256": "7978b174d8bd6140b020819de2e81ed880bd35c11f8fbd8b9d69ae205a28f458"
+    }
+  ],
+  "evidence": {
+    "index": "../../validation/catalog-comparison/craps-mixed-wait-evidence.json",
+    "sha256": "ddb87adf5d13b93ec7d447cae70fec847ebebdef5db85f2566b274de3b68a5ce"
+  },
+  "limitations": [
+    "Three fresh rounds, not exhaustive outcome coverage.",
+    "No new positive payout, working-setting toggle or amount boundary.",
+    "Six failed attempts retained separately.",
+    "Exact physical camera/chip cadence and independent review remain open."
+  ]
+}

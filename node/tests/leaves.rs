@@ -15,9 +15,10 @@ use mine_kernel::{
         Bank, DayBudgets, Ending, Hold, Ladder, LaneUse, Mining, Notice, Opened, Pool, Revenue,
         Seat, Session, Share, Supply, Table, Waiting,
     },
-    Account, AccountId, Asset, Authoriser, Change, EdgeAccount, EmberRule, Exposure, Forward,
-    FwdBank, GameId, HouseBank, HouseRound, Instructions, KeyRing, Lobby, Payee, PlaceHolder,
-    Position, Queued, SessionKey, Settled, SharedRound, Stake, State, TableId, TableKind, MINE,
+    Account, AccountId, Asset, Authoriser, Change, DayTally, EdgeAccount, EmberRule, Exposure,
+    Forward, FwdBank, GameId, Hearth, HouseBank, HouseRound, Instructions, JackpotPool, KeyRing,
+    Lobby, Payee, PlaceHolder, PoolEnd, PoolTerms, Position, Queued, SessionKey, Settled,
+    SharedRound, Stake, State, TableId, TableKind, MINE,
 };
 use mine_node::{exec::Chain, kstate::KernelBytes, local::Local};
 
@@ -81,10 +82,56 @@ fn house_round(s: &mut State) -> &mut HouseRound {
                 decided: false,
                 shared: None,
                 long: false,
+                feed: 0,
             },
         );
     }
     s.house_rounds.get_mut(&77).unwrap()
+}
+
+/// A jackpot pool, made the first time it is asked for.
+fn jackpot(s: &mut State) -> &mut JackpotPool {
+    if s.house_pools.get(&GameId(100)).is_none() {
+        s.house_pools.insert(
+            GameId(100),
+            JackpotPool {
+                terms: PoolTerms {
+                    feed_bps: 100,
+                    reserve_bps: 2_000,
+                    ceiling: 50 * MINE,
+                    start: MINE,
+                    end: PoolEnd::Draw,
+                },
+                balance: 1,
+                reserve: 2,
+                fed: 3,
+                rolled_in: 0,
+                won: 0,
+                ended: 0,
+                wins: 0,
+                last: vec![(a(1), 3)],
+            },
+        );
+    }
+    s.house_pools.get_mut(&GameId(100)).unwrap()
+}
+
+/// An account's casino day, made the first time it is asked for.
+fn day(s: &mut State) -> &mut DayTally {
+    if s.house_days.get(&a(1)).is_none() {
+        s.house_days.insert(
+            a(1),
+            DayTally {
+                day: 0,
+                staked: 3,
+                returned: 1,
+                cost: 1,
+                cost_frac: 0,
+                taken: 0,
+            },
+        );
+    }
+    s.house_days.get_mut(&a(1)).unwrap()
 }
 
 /// An open shared round, made the first time it is asked for.
@@ -388,6 +435,13 @@ fn mutations() -> Vec<Mutation> {
         house_shared => |s| {
             shared(s);
         },
+        house_pools => |s| {
+            jackpot(s);
+        },
+        house_days => |s| {
+            day(s);
+        },
+        hearth => |s| s.hearth.gifts += 1,
     } not leaves: waiting_sell_embers, waiting_sell_mine, born, batch));
     all.extend(fields!(HouseBank {
         cash => |s| s.house.cash += 1,
@@ -425,6 +479,40 @@ fn mutations() -> Vec<Mutation> {
         decided => |s| house_round(s).decided = !house_round(s).decided,
         shared => |s| house_round(s).shared = Some(9),
         long => |s| house_round(s).long = !house_round(s).long,
+        feed => |s| house_round(s).feed += 1,
+    }));
+    all.extend(fields!(JackpotPool {
+        terms => |s| jackpot(s).terms.feed_bps += 1,
+        balance => |s| jackpot(s).balance += 1,
+        reserve => |s| jackpot(s).reserve += 1,
+        fed => |s| jackpot(s).fed += 1,
+        rolled_in => |s| jackpot(s).rolled_in += 1,
+        won => |s| jackpot(s).won += 1,
+        ended => |s| jackpot(s).ended += 1,
+        wins => |s| jackpot(s).wins += 1,
+        last => |s| jackpot(s).last.push((a(2), 1)),
+    }));
+    all.extend(fields!(PoolTerms {
+        feed_bps => |s| jackpot(s).terms.feed_bps += 1,
+        reserve_bps => |s| jackpot(s).terms.reserve_bps += 1,
+        ceiling => |s| jackpot(s).terms.ceiling += 1,
+        start => |s| jackpot(s).terms.start += 1,
+        end => |s| jackpot(s).terms.end = PoolEnd::Roll(GameId(101)),
+    }));
+    all.extend(fields!(DayTally {
+        day => |s| day(s).day += 1,
+        staked => |s| day(s).staked += 1,
+        returned => |s| day(s).returned += 1,
+        cost => |s| day(s).cost += 1,
+        cost_frac => |s| day(s).cost_frac += 1,
+        taken => |s| day(s).taken += 1,
+    }));
+    all.extend(fields!(Hearth {
+        balance => |s| s.hearth.balance += 1,
+        given => |s| s.hearth.given += 1,
+        taken => |s| s.hearth.taken += 1,
+        gifts => |s| s.hearth.gifts += 1,
+        takes => |s| s.hearth.takes += 1,
     }));
     all.extend(fields!(SharedRound {
         game => |s| shared(s).game = GameId(101),

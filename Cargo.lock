@@ -2996,6 +2996,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "span-solver"
+version = "0.1.0"
+dependencies = [
+ "mine-edge-rules",
+ "num-bigint",
+ "num-integer",
+ "num-traits",
+]
+
+[[package]]
 name = "spin"
 version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

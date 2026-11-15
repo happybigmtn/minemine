@@ -6,9 +6,12 @@
 use crate::games::{self, Bet, QUANTUM};
 use crate::round::{self, Quote};
 use crate::rules::Entry;
-use crate::state::{Joining, Record, Round, Shared, Stage, Totals};
+use crate::state::{Gifts, Glow, Joining, Presence, Record, Round, Shared, Stage, Totals};
 use mine_core::{hex, Json};
-use mine_kernel::{EdgeAccount, GameId, HouseBank, HouseParams, Queued, State as Kernel};
+use mine_kernel::{
+    DayTally, EdgeAccount, GameId, Hearth, HouseBank, HouseParams, JackpotPool, PoolEnd, PoolTerms,
+    Queued, State as Kernel,
+};
 
 fn amount(v: u128) -> Json {
     Json::Str(v.to_string())
@@ -38,12 +41,41 @@ pub fn entry(e: &Entry) -> Json {
         ("label", Json::Str(e.label.clone())),
         ("mnemonic", Json::Str(e.mnemonic.clone())),
         ("wager", Json::Str(e.wager.into())),
-        ("pays", Json::Str(format!("{} to 1", e.pays))),
+        (
+            "pays",
+            Json::Str(match e.ratio {
+                Some((n, d)) if d != 1 => format!("{n} to {d}"),
+                Some((n, _)) => format!("{n} to 1"),
+                None => format!("{} to 1", e.pays),
+            }),
+        ),
         ("profitPerUnit", Json::Int(e.pays as i64)),
         ("halfBackOnTie", Json::Bool(e.half_on_tie)),
         ("edge", frac(e.edge.num, e.edge.den)),
         ("removable", Json::Bool(e.removable)),
+        ("law", law(e.wager)),
     ])
+}
+
+/// A bet's law from its par-sheet row, where the row is one of a round of one draw: each net per
+/// unit and its exact chance, so a screen shows the true chance of each outcome. Null otherwise.
+fn law(wager: &str) -> Json {
+    mine_edge_rules::law::law(wager)
+        .or_else(|| mine_edge_rules::baccarat::law(wager))
+        .or_else(|| crate::games::pour::law(wager))
+        .map_or(Json::Null, |l| {
+            Json::Arr(
+                l.outcomes
+                    .iter()
+                    .map(|(p, n)| {
+                        Json::obj([
+                            ("p", frac(p.num, p.den)),
+                            ("net", Json::Str(format!("{}/{}", n.num, n.den))),
+                        ])
+                    })
+                    .collect(),
+            )
+        })
 }
 
 /// A game's whole catalogue, with its limits: what an agent needs to play it.
@@ -61,6 +93,157 @@ pub fn catalogue(game: GameId) -> Json {
             "bets",
             Json::Arr(games::catalogue(game).iter().map(entry).collect()),
         ),
+        (
+            "jackpot",
+            games::game(game)
+                .and_then(|g| g.jackpot())
+                .map_or(Json::Null, |t| terms(&t)),
+        ),
+    ])
+}
+
+/// A jackpot pool's terms: the feed on top of each stake and its share of what a player pays,
+/// the reserve's share of the feed, the must-hit ceiling, the most a new pool starts at, the
+/// end rule, and the mean jackpot of the must-hit rule, `(start + ceiling) / 2`.
+pub fn terms(t: &PoolTerms) -> Json {
+    let bps = mine_kernel::jackpot::BPS;
+    let f = u128::from(t.feed_bps);
+    Json::obj([
+        ("feedBps", Json::Int(i64::from(t.feed_bps))),
+        // Of all a player pays on the game, f / (1 + f) feeds the pool.
+        ("feedShare", frac(f, bps + f)),
+        ("reserveBps", Json::Int(i64::from(t.reserve_bps))),
+        ("ceiling", amount(t.ceiling)),
+        ("start", amount(t.start)),
+        // The mean winning level of a pool started at `start`, as feeds become small against the gap.
+        (
+            "meanLevel",
+            amount(t.start / 2 + t.ceiling / 2 + (t.start % 2 + t.ceiling % 2) / 2),
+        ),
+        (
+            "end",
+            match t.end {
+                PoolEnd::Draw => Json::obj([("is", Json::Str("draw".into()))]),
+                PoolEnd::Roll(g) => Json::obj([
+                    ("is", Json::Str("roll".into())),
+                    ("game", Json::Int(i64::from(g.0))),
+                ]),
+            },
+        ),
+        ("rule", Json::Str("delta / (ceiling - balance)".into())),
+    ])
+}
+
+/// A game's jackpot pool as its leaf holds it, with the exact chance a book of `stake` would win
+/// it now (`chanceOf`, when a stake is named) and the chance per unit staked.
+pub fn pool(game: GameId, p: &JackpotPool, stake: Option<u128>) -> Json {
+    let gap = p.terms.ceiling.saturating_sub(p.balance);
+    let chance_of = |s: u128| {
+        mine_kernel::jackpot::feed_of(&p.terms, s).map(|feed| {
+            let (delta, _) = mine_kernel::jackpot::parts(&p.terms, feed);
+            let (n, d) = mine_kernel::jackpot::chance(p, delta);
+            frac(n, d)
+        })
+    };
+    Json::obj([
+        ("game", Json::Int(i64::from(game.0))),
+        ("terms", terms(&p.terms)),
+        ("balance", amount(p.balance)),
+        ("reserve", amount(p.reserve)),
+        ("gap", amount(gap)),
+        ("fed", amount(p.fed)),
+        ("rolledIn", amount(p.rolled_in)),
+        ("won", amount(p.won)),
+        ("ended", amount(p.ended)),
+        ("wins", Json::Str(p.wins.to_string())),
+        (
+            "last",
+            Json::Arr(
+                p.last
+                    .iter()
+                    .map(|(a, w)| {
+                        Json::obj([("account", Json::Str(hex(&a.0))), ("fed", amount(*w))])
+                    })
+                    .collect(),
+            ),
+        ),
+        (
+            "chanceOneMine",
+            chance_of(mine_kernel::MINE).unwrap_or(Json::Null),
+        ),
+        ("chanceOf", stake.and_then(chance_of).unwrap_or(Json::Null)),
+    ])
+}
+
+/// An account's casino day: staked, returned and its net against the house, the expected cost
+/// it paid (the EDGE it earned) since the last close, what it took from the Hearth and what it
+/// may still take now (`due`, before the Hearth's balance).
+pub fn day(t: &DayTally) -> Json {
+    let net = if t.returned >= t.staked {
+        (t.returned - t.staked).to_string()
+    } else {
+        format!("-{}", t.staked - t.returned)
+    };
+    Json::obj([
+        ("day", Json::Str(t.day.to_string())),
+        ("staked", amount(t.staked)),
+        ("returned", amount(t.returned)),
+        ("net", Json::Str(net)),
+        ("cost", amount(t.cost)),
+        ("costFrac", amount(t.cost_frac)),
+        ("taken", amount(t.taken)),
+        ("due", amount(mine_kernel::hearth::due(t))),
+    ])
+}
+
+/// The Hearth.
+pub fn hearth(h: &Hearth) -> Json {
+    Json::obj([
+        ("balance", amount(h.balance)),
+        ("given", amount(h.given)),
+        ("taken", amount(h.taken)),
+        ("gifts", Json::Str(h.gifts.to_string())),
+        ("takes", Json::Str(h.takes.to_string())),
+        (
+            "rule",
+            Json::Str(
+                "take at most min(C today, loss today - C today) - taken today, while down on the day by more than C".into(),
+            ),
+        ),
+    ])
+}
+
+/// An account's presence.
+pub fn presence(p: &Presence) -> Json {
+    Json::obj([
+        ("game", Json::Int(i64::from(p.game.0))),
+        ("acceptedMs", Json::Str(p.accepted_ms.to_string())),
+        ("acceptedHeight", Json::Str(p.accepted_height.to_string())),
+        ("settledHeight", Json::Str(p.settled_height.to_string())),
+        ("seenMs", Json::Str(p.seen_ms.to_string())),
+    ])
+}
+
+/// An account's inbox of glow, newest first.
+pub fn inbox(list: &[Glow]) -> Json {
+    Json::Arr(
+        list.iter()
+            .map(|g| {
+                Json::obj([
+                    ("from", Json::Str(hex(&g.from.0))),
+                    ("game", Json::Int(i64::from(g.game.0))),
+                    ("height", Json::Str(g.height.to_string())),
+                ])
+            })
+            .collect(),
+    )
+}
+
+/// The gifts of glow from one account to another.
+pub fn gifts(g: &Gifts) -> Json {
+    Json::obj([
+        ("count", Json::Str(g.count.to_string())),
+        ("height", Json::Str(g.height.to_string())),
     ])
 }
 
@@ -80,6 +263,8 @@ fn quote_json(q: &Quote) -> Json {
         ("cost", amount(q.cost)),
         ("costFrac", amount(q.cost_frac)),
         ("long", Json::Bool(q.long)),
+        ("feed", amount(q.feed)),
+        ("pays", amount(q.stake.saturating_add(q.feed))),
     ])
 }
 
@@ -144,6 +329,14 @@ pub fn shared(s: &Shared) -> Json {
             let [t, v] = seed(&target);
             Json::obj([("is", Json::Str("seed".into())), t, v])
         }
+        Joining::Climb { target } => {
+            let [t, v] = seed(&target);
+            Json::obj([("is", Json::Str("climb".into())), t, v])
+        }
+        Joining::Ended { until_ms } => Json::obj([
+            ("is", Json::Str("ended".into())),
+            ("untilMs", Json::Str(until_ms.to_string())),
+        ]),
     };
     Json::obj([
         ("id", Json::Str(s.id.to_string())),
@@ -153,6 +346,7 @@ pub fn shared(s: &Shared) -> Json {
             Json::Arr(s.books.iter().map(|b| Json::Str(b.to_string())).collect()),
         ),
         ("exposure", amount(s.exposure)),
+        ("rung", Json::Int(i64::from(s.rung))),
         ("stage", stage),
     ])
 }
@@ -173,6 +367,8 @@ pub fn record(x: &Record) -> Json {
         ("paid", amount(x.paid)),
         ("queued", amount(x.queued)),
         ("height", Json::Str(x.height.to_string())),
+        ("feed", amount(x.feed)),
+        ("jackpot", amount(x.jackpot)),
     ])
 }
 
@@ -313,4 +509,410 @@ pub fn limits(k: &Kernel, game: GameId) -> Json {
             ),
         ),
     ])
+}
+
+/// A Ridge (Craps) round on the table, replayed by the rules from its book and what it has shown
+/// (a round leaf's `shown`, or a settled record's outcome without its last byte): the puck, the
+/// rolls, every bet's fate, own point, odds, return and the rolls it worked, what the last event
+/// did to each bet and the C it credited, and the choices the round takes now. `None` if the book
+/// or an event is not one the round could have taken.
+pub fn craps(list: &[Bet], events: &[u8]) -> Option<Json> {
+    use crate::games::craps::{self, Fate, ODDS, ROLL, SETTLE, TAKE};
+    use mine_edge_rules::craps::Kind;
+    let events = match events.split_last() {
+        Some((&SETTLE, rest)) => rest,
+        _ => events,
+    };
+    let t = craps::replay(list, events)?;
+    let fate = |f: Fate| match f {
+        Fate::Waiting => "waiting",
+        Fate::Up => "up",
+        Fate::Won => "won",
+        Fate::Lost => "lost",
+        Fate::Push => "push",
+        Fate::Down => "down",
+    };
+    let kind = |k: Kind| match k {
+        Kind::Win => "win",
+        Kind::Loss => "loss",
+        Kind::Push => "push",
+        Kind::Travel => "travel",
+        Kind::Unresolved | Kind::Off => "stays",
+    };
+    // C credited so far, step by step as the kernel sums it, and by the last event.
+    let mut whole = 0u128;
+    let mut rest = 0u128;
+    for n in 1..=events.len() {
+        let c = craps::replay(list, &events[..n])?;
+        let (w, f) = round::cost_of(&c.charges)?;
+        rest += f;
+        whole += w + rest / round::SCALE;
+        rest %= round::SCALE;
+    }
+    let (lw, lf) = round::cost_of(&t.charges)?;
+    let lamps = t.lamps.iter().enumerate().map(|(i, l)| {
+        let b = l.wager.bet;
+        let per = craps::per_roll(b);
+        let odds_pays = l.wager.point.filter(|_| b.line()).map(|p| {
+            let (n, d) = mine_edge_rules::craps::odds_ratio(p, b.dark());
+            Json::Str(format!("{n}:{d}"))
+        });
+        Json::obj([
+            ("kind", Json::Int(list[i].kind as i64)),
+            ("stake", amount(l.wager.stake)),
+            ("odds", amount(l.wager.odds)),
+            ("oddsPays", odds_pays.unwrap_or(Json::Null)),
+            (
+                "point",
+                l.wager
+                    .point
+                    .map_or(Json::Null, |p| Json::Int(i64::from(p))),
+            ),
+            ("fate", Json::Str(fate(l.fate).into())),
+            ("back", amount(l.back)),
+            ("rolls", Json::Int(i64::from(l.rolls))),
+            (
+                "last",
+                l.last.map_or(Json::Null, |k| Json::Str(kind(k).into())),
+            ),
+            ("perRoll", per.map_or(Json::Null, |f| frac(f.num, f.den))),
+            ("life", {
+                let f = craps::life(b);
+                frac(f.num, f.den)
+            }),
+            ("mayTake", Json::Bool(t.allows(TAKE + i as u8).is_ok())),
+            ("mayOdds", Json::Bool(t.allows(ODDS + i as u8).is_ok())),
+            // What the last roll credited for it, per unit: its life's C on a line contract's or a
+            // one-roll bet's first working roll, its one-roll C on a YES, NO or Hard way.
+            ("lastEdge", {
+                let worked = l.last.is_some() && events.last().is_some_and(|e| *e < 36);
+                let e = if !worked {
+                    None
+                } else if b.line() || !b.multi() {
+                    (l.rolls == 1).then(|| craps::life(b))
+                } else {
+                    per
+                };
+                e.map_or(Json::Null, |f| frac(f.num, f.den))
+            }),
+        ])
+    });
+    Some(Json::obj([
+        (
+            "puck",
+            t.puck.map_or(Json::Null, |p| Json::Int(i64::from(p))),
+        ),
+        (
+            "rolls",
+            Json::Arr(
+                t.rolls
+                    .iter()
+                    .map(|d| {
+                        Json::Arr(vec![Json::Int(i64::from(d[0])), Json::Int(i64::from(d[1]))])
+                    })
+                    .collect(),
+            ),
+        ),
+        (
+            "lastIsRoll",
+            Json::Bool(events.last().is_some_and(|e| *e < 36)),
+        ),
+        ("done", Json::Bool(t.done())),
+        ("mayRoll", Json::Bool(t.allows(ROLL).is_ok())),
+        ("lamps", Json::Arr(lamps.collect())),
+        ("lastCost", amount(lw)),
+        ("lastCostFrac", amount(lf)),
+        ("cost", amount(whole)),
+        ("costFrac", amount(rest)),
+        (
+            "returned",
+            amount(
+                t.lamps
+                    .iter()
+                    .filter(|l| l.fate.decided())
+                    .map(|l| l.back)
+                    .sum(),
+            ),
+        ),
+    ]))
+}
+
+/// A Span (Blackjack) round replayed by the rules from its book and what it has shown (an open
+/// round's `shown`, or a settled record's outcome with its [`END`](crate::games::span::END)):
+/// the hands, the dealer's cards, the choices allowed now and what each adds to the stake, the
+/// declared strategy's choice, and the true odds at the moment from the cards not shown (under
+/// the peek's condition where it applies): each rank's chance as the next card, the chance it
+/// fits under 21, and what standing or doubling now wins, pushes and loses. Chances are exact
+/// `"n/d"` strings, or parts per million (`ppm`) where they sum several shoes.
+pub fn span(list: &[Bet], shown: &[u8]) -> Option<Json> {
+    use crate::draw::card_at;
+    use crate::games::span::{self as s, Phase};
+    let shown = match shown.split_last() {
+        Some((&s::END, rest)) => rest,
+        _ => shown,
+    };
+    let t = s::replay(list, shown)?;
+    let card = |p: u16| {
+        let c = card_at(p);
+        Json::obj([
+            ("pos", Json::Int(i64::from(p))),
+            ("rank", Json::Int(i64::from(c.rank))),
+            ("suit", Json::Int(i64::from(c.suit))),
+            ("value", Json::Int(i64::from(s::value_at(p)))),
+        ])
+    };
+    let backs = t.hand_returns();
+    let hands = t.hands.iter().enumerate().map(|(i, h)| {
+        let (total, soft) = h.score();
+        Json::obj([
+            (
+                "cards",
+                Json::Arr(h.cards.iter().map(|p| card(*p)).collect()),
+            ),
+            ("total", Json::Int(i64::from(total))),
+            ("soft", Json::Bool(soft)),
+            ("doubled", Json::Bool(h.doubled)),
+            ("fromSplit", Json::Bool(h.from_split)),
+            ("stood", Json::Bool(h.stood)),
+            ("natural", Json::Bool(h.natural())),
+            ("stake", amount(h.stake(t.unit))),
+            (
+                "back",
+                backs
+                    .as_ref()
+                    .and_then(|b| b.get(i))
+                    .map_or(Json::Null, |b| amount(*b)),
+            ),
+        ])
+    });
+    let (dt, ds) = mine_edge_rules::blackjack::score(&t.dealer_values());
+    let phase = match t.phase {
+        Phase::Deal => "deal",
+        Phase::Insurance => "insurance",
+        Phase::Peek => "peek",
+        Phase::Player => "player",
+        Phase::DealerNext => "dealer-next",
+        Phase::Dealer => "dealer",
+        Phase::Over => "over",
+    };
+    let choices = t.choices().into_iter().map(|c| {
+        Json::obj([
+            ("choice", Json::Int(i64::from(c))),
+            ("adds", amount(t.allows(c).unwrap_or(0))),
+        ])
+    });
+    let advice = (t.phase == Phase::Player)
+        .then(|| s::advice(&t))
+        .flatten()
+        .map_or(Json::Null, |p| {
+            use mine_edge_rules::blackjack::Play;
+            Json::Str(
+                match p {
+                    Play::Hit => "hit",
+                    Play::Stand => "stand",
+                    Play::Double => "double",
+                    Play::Split => "split",
+                }
+                .into(),
+            )
+        });
+    // The odds at a hand's choice.
+    let odds = (t.phase == Phase::Player)
+        .then(|| {
+            let h = t.hands.get(t.turn)?;
+            let up = t.up()?;
+            let barred = t.barred();
+            let (next, den) = s::next_card(&t);
+            let hard: u8 = h.values().iter().sum();
+            let ace = h.values().contains(&1);
+            // A card fits if the hand's least total with it is 21 or less.
+            let fits: u128 = (1..=13u8)
+                .filter(|r| hard + mine_edge_rules::blackjack::value(*r) <= 21)
+                .map(|r| next[usize::from(r - 1)])
+                .sum();
+            let counts = s::values_left(&t);
+            let (total, _) = h.score();
+            let (ends, all) = s::dealer_ends(&counts, up, barred)?;
+            let mut win = ends[5];
+            let mut push = 0u128;
+            for (i, e) in ends[..5].iter().enumerate() {
+                let d = 17 + i as u8;
+                if d < total {
+                    win += e;
+                } else if d == total {
+                    push += e;
+                }
+            }
+            // Doubling: one card, each value at its chance, then standing; in parts per million,
+            // summed from each card's exact chance and each stand's parts per billion.
+            let double = (h.cards.len() == 2).then(|| -> Option<[u128; 3]> {
+                let mut acc = [0u128; 3];
+                for v in 1..=10u8 {
+                    let p: u128 = (1..=13u8)
+                        .filter(|r| mine_edge_rules::blackjack::value(*r) == v)
+                        .map(|r| next[usize::from(r - 1)])
+                        .sum();
+                    if p == 0 {
+                        continue;
+                    }
+                    let mut c = counts;
+                    c[usize::from(v - 1)] -= 1;
+                    let (t2, _) = mine_edge_rules::blackjack::total_of(hard + v, ace || v == 1);
+                    let o = s::stand_ppb(&c, up, barred, t2)?;
+                    for k in 0..3 {
+                        acc[k] += p.checked_mul(o[k])? / den;
+                    }
+                }
+                Some(acc.map(|x| (x + 500) / 1000))
+            });
+            Some(Json::obj([
+                (
+                    "next",
+                    Json::Arr(next.iter().map(|n| Json::Str(n.to_string())).collect()),
+                ),
+                ("nextDen", Json::Str(den.to_string())),
+                ("fits", frac(fits, den)),
+                ("standWin", frac(win, all)),
+                ("standPush", frac(push, all)),
+                (
+                    "double",
+                    double.flatten().map_or(Json::Null, |d| {
+                        Json::Arr(d.iter().map(|x| Json::Int(*x as i64)).collect())
+                    }),
+                ),
+            ]))
+        })
+        .flatten();
+    // Insurance at the offer: its exact C and the chance of the natural it pays on.
+    let offer = t.offer.map(|(n, tens)| {
+        let c = s::insurance_cost(tens, n);
+        Json::obj([("natural", frac(tens, n)), ("cost", frac(c.num, c.den))])
+    });
+    // C credited so far: the stake's at acceptance, every double's and split's, insurance's.
+    let raises = t.hands.iter().filter(|h| h.doubled).count() + t.hands.len() - 1;
+    let main = s::cost_parts(t.unit)?;
+    let mut whole = main.0 * (1 + raises as u128);
+    let mut rest = main.1 * (1 + raises as u128);
+    if t.insured {
+        let (n, tens) = t.offer?;
+        let c = s::insurance_cost(tens, n);
+        let (w, f) = round::cost_of(&[crate::rules::Charge {
+            amount: t.unit / 2,
+            edge: c,
+        }])?;
+        whole += w;
+        rest += f;
+    }
+    whole += rest / round::SCALE;
+    rest %= round::SCALE;
+    Some(Json::obj([
+        ("phase", Json::Str(phase.into())),
+        ("unit", amount(t.unit)),
+        ("hands", Json::Arr(hands.collect())),
+        ("turn", Json::Int(t.turn as i64)),
+        (
+            "dealer",
+            Json::Arr(t.dealer.iter().map(|p| card(*p)).collect()),
+        ),
+        ("dealerTotal", Json::Int(i64::from(dt))),
+        ("dealerSoft", Json::Bool(ds)),
+        ("dealerNatural", Json::Bool(t.dealer_natural())),
+        ("insured", Json::Bool(t.insured)),
+        ("clear", Json::Bool(t.clear)),
+        ("choices", Json::Arr(choices.collect())),
+        ("advice", advice),
+        ("odds", odds.unwrap_or(Json::Null)),
+        ("offer", offer.unwrap_or(Json::Null)),
+        ("staked", amount(t.staked())),
+        ("returned", t.returns().map_or(Json::Null, amount)),
+        ("cost", amount(whole)),
+        ("costFrac", amount(rest)),
+        (
+            "costPerUnit",
+            Json::Str(format!("{}/{}", s::COST_NUM, s::COST_DEN)),
+        ),
+    ]))
+}
+
+/// An Equinox (coin flip) round replayed from its book and what it has shown (an open round's
+/// `shown`, or a settled record's outcome): the flips so far, each bet's face, rung, wins and fate
+/// (`live`, `lost`, `reached`, `taken`), what it is worth now and what it would be worth ridden one
+/// rung higher, the choices the round takes now, and the C credited so far (the bets' at
+/// acceptance and every ride's), exactly. `None` for a round Equinox could not have played.
+pub fn equinox(list: &[Bet], shown: &[u8]) -> Option<Json> {
+    use crate::games::equinox::{self as e, Fate};
+    let shown = match shown.split_last() {
+        Some((&e::END, rest)) => rest,
+        _ => shown,
+    };
+    let (d, charges) = e::replay_charged(list, shown)?;
+    let (cost, cost_frac) = round::cost_of(&charges)?;
+    let worth = |stake: u128, k: u8| e::worth(k).map(|m| stake * m / 100);
+    let lamps = d.lamps.iter().zip(list).map(|(l, b)| {
+        let fate = match l.fate {
+            Fate::Live => "live",
+            Fate::Lost => "lost",
+            Fate::Reached => "reached",
+            Fate::Taken => "taken",
+        };
+        let opt = |v: Option<u128>| v.map_or(Json::Null, amount);
+        Json::obj([
+            ("kind", Json::Int(b.kind as i64)),
+            ("stake", amount(l.stake)),
+            ("face", Json::Int(i64::from(l.face))),
+            ("target", Json::Int(i64::from(l.target))),
+            ("wins", Json::Int(i64::from(l.wins))),
+            ("fate", Json::Str(fate.into())),
+            ("back", opt(l.back())),
+            (
+                "worth",
+                opt(if l.fate == Fate::Lost {
+                    Some(0)
+                } else {
+                    worth(l.stake, l.wins)
+                }),
+            ),
+            (
+                "next",
+                opt(if l.fate == Fate::Reached {
+                    worth(l.stake, l.wins + 1)
+                } else {
+                    None
+                }),
+            ),
+            (
+                "rideEdge",
+                if l.fate == Fate::Reached {
+                    e::ride_edge(l.wins).map_or(Json::Null, |f| frac(f.num, f.den))
+                } else {
+                    Json::Null
+                },
+            ),
+        ])
+    });
+    Some(Json::obj([
+        (
+            "flips",
+            Json::Arr(d.flips.iter().map(|f| Json::Int(i64::from(*f))).collect()),
+        ),
+        ("waiting", Json::Bool(d.waiting())),
+        ("rideDue", Json::Bool(d.ride_due)),
+        ("done", Json::Bool(d.done())),
+        (
+            "choices",
+            Json::Arr(
+                d.choices()
+                    .iter()
+                    .map(|c| Json::Int(i64::from(*c)))
+                    .collect(),
+            ),
+        ),
+        ("lamps", Json::Arr(lamps.collect())),
+        (
+            "returned",
+            d.returns().map_or(Json::Null, |r| amount(r.iter().sum())),
+        ),
+        ("cost", amount(cost)),
+        ("costFrac", amount(cost_frac)),
+    ]))
 }

@@ -1,0 +1,1127 @@
+{
+ "source": "research/economics/model/inputs/wager-params-v2.json",
+ "filter": "game == craps, rows unchanged",
+ "schema_version": 2,
+ "wagers": [
+  {
+   "game": "craps",
+   "wager_id": "craps.pass_come",
+   "instances": [
+    "Pass",
+    "Come"
+   ],
+   "edge": 0.014141414141414142,
+   "edge_exact": "7/495",
+   "edge_basis": "principal",
+   "fee_per_unit": 0.0,
+   "edge_all_in": 0.014141414141414142,
+   "qualified": true,
+   "runtime_admitted": false,
+   "eligibility": "eligible-exact",
+   "probability_model": "fair independent dice; unrounded profits",
+   "distribution_method": "exact",
+   "lifecycle": "resolved-life (absorbing)",
+   "stake_dependent": false,
+   "variance_per_unit": 0.999800020406081,
+   "variance_exact": "244976/245025",
+   "max_profit_multiple": 1.0,
+   "outcome_distribution": [
+    [
+     0.5070707070707071,
+     -1.0
+    ],
+    [
+     0.49292929292929294,
+     1.0
+    ]
+   ],
+   "outcome_distribution_exact": [
+    [
+     "251/495",
+     "-1"
+    ],
+    [
+     "244/495",
+     "1"
+    ]
+   ],
+   "correlation_group": "craps:shared-dice-stream",
+   "sources": [
+    "src/craps/demo.rs:132-160",
+    "retired:economics/edge/math-catalog.md:19-54",
+    "research/economics/math-results.json:simple.craps_*"
+   ],
+   "notes": "Priced at placement from come-out; an established Pass/Come has a different conditional value. Locked once point is set."
+  },
+  {
+   "game": "craps",
+   "wager_id": "craps.dont_pass_come",
+   "instances": [
+    "DontPass",
+    "DontCome"
+   ],
+   "edge": 0.013636363636363636,
+   "edge_exact": "3/220",
+   "edge_basis": "principal",
+   "fee_per_unit": 0.0,
+   "edge_all_in": 0.013636363636363636,
+   "qualified": true,
+   "runtime_admitted": false,
+   "eligibility": "eligible-exact",
+   "probability_model": "fair independent dice; unrounded profits",
+   "distribution_method": "exact",
+   "lifecycle": "resolved-life (absorbing)",
+   "stake_dependent": false,
+   "variance_per_unit": 0.9720362718089991,
+   "variance_exact": "423419/435600",
+   "max_profit_multiple": 1.0,
+   "outcome_distribution": [
+    [
+     0.49292929292929294,
+     -1.0
+    ],
+    [
+     0.027777777777777776,
+     0.0
+    ],
+    [
+     0.47929292929292927,
+     1.0
+    ]
+   ],
+   "outcome_distribution_exact": [
+    [
+     "244/495",
+     "-1"
+    ],
+    [
+     "1/36",
+     "0"
+    ],
+    [
+     "949/1980",
+     "1"
+    ]
+   ],
+   "correlation_group": "craps:shared-dice-stream",
+   "sources": [
+    "src/craps/demo.rs:132-160",
+    "retired:economics/edge/math-catalog.md:19-54",
+    "research/economics/math-results.json:simple.craps_*"
+   ],
+   "notes": "12 on come-out pushes; edge per initial stake incl. pushes."
+  },
+  {
+   "game": "craps",
+   "wager_id": "craps.place_win.4",
+   "instances": [
+    4,
+    10
+   ],
+   "edge": 0.06666666666666667,
+   "edge_exact": "1/15",
+   "edge_basis": "principal",
+   "fee_per_unit": 0.0,
+   "edge_all_in": 0.06666666666666667,
+   "qualified": true,
+   "runtime_admitted": false,
+   "eligibility": "eligible-exact",
+   "probability_model": "fair independent dice; unrounded profits",
+   "distribution_method": "exact",
+   "lifecycle": "resolved-life (removable; finite window cost = S(q-pb)[1-(1-p-q)^N]/(p+q))",
+   "stake_dependent": false,
+   "variance_per_unit": 1.7422222222222221,
+   "variance_exact": "392/225",
+   "max_profit_multiple": 1.8,
+   "outcome_distribution": [
+    [
+     0.6666666666666666,
+     -1.0
+    ],
+    [
+     0.3333333333333333,
+     1.8
+    ]
+   ],
+   "outcome_distribution_exact": [
+    [
+     "2/3",
+     "-1"
+    ],
+    [
+     "1/3",
+     "9/5"
+    ]
+   ],
+   "correlation_group": "craps:shared-dice-stream",
+   "sources": [
+    "src/craps/demo.rs:132-160",
+    "retired:economics/edge/math-catalog.md:19-54",
+    "research/economics/math-results.json:simple.craps_*"
+   ],
+   "notes": "Profit 9/5; cents floored natively (not modeled)."
+  },
+  {
+   "game": "craps",
+   "wager_id": "craps.place_win.5",
+   "instances": [
+    5,
+    9
+   ],
+   "edge": 0.04,
+   "edge_exact": "1/25",
+   "edge_basis": "principal",
+   "fee_per_unit": 0.0,
+   "edge_all_in": 0.04,
+   "qualified": true,
+   "runtime_admitted": false,
+   "eligibility": "eligible-exact",
+   "probability_model": "fair independent dice; unrounded profits",
+   "distribution_method": "exact",
+   "lifecycle": "resolved-life (removable; finite window cost = S(q-pb)[1-(1-p-q)^N]/(p+q))",
+   "stake_dependent": false,
+   "variance_per_unit": 1.3824,
+   "variance_exact": "864/625",
+   "max_profit_multiple": 1.4,
+   "outcome_distribution": [
+    [
+     0.6,
+     -1.0
+    ],
+    [
+     0.4,
+     1.4
+    ]
+   ],
+   "outcome_distribution_exact": [
+    [
+     "3/5",
+     "-1"
+    ],
+    [
+     "2/5",
+     "7/5"
+    ]
+   ],
+   "correlation_group": "craps:shared-dice-stream",
+   "sources": [
+    "src/craps/demo.rs:132-160",
+    "retired:economics/edge/math-catalog.md:19-54",
+    "research/economics/math-results.json:simple.craps_*"
+   ],
+   "notes": "Profit 7/5; cents floored natively (not modeled)."
+  },
+  {
+   "game": "craps",
+   "wager_id": "craps.place_win.6",
+   "instances": [
+    6,
+    8
+   ],
+   "edge": 0.015151515151515152,
+   "edge_exact": "1/66",
+   "edge_basis": "principal",
+   "fee_per_unit": 0.0,
+   "edge_all_in": 0.015151515151515152,
+   "qualified": true,
+   "runtime_admitted": false,
+   "eligibility": "eligible-exact",
+   "probability_model": "fair independent dice; unrounded profits",
+   "distribution_method": "exact",
+   "lifecycle": "resolved-life (removable; finite window cost = S(q-pb)[1-(1-p-q)^N]/(p+q))",
+   "stake_dependent": false,
+   "variance_per_unit": 1.1639118457300275,
+   "variance_exact": "845/726",
+   "max_profit_multiple": 1.1666666666666667,
+   "outcome_distribution": [
+    [
+     0.5454545454545454,
+     -1.0
+    ],
+    [
+     0.45454545454545453,
+     1.1666666666666667
+    ]
+   ],
+   "outcome_distribution_exact": [
+    [
+     "6/11",
+     "-1"
+    ],
+    [
+     "5/11",
+     "7/6"
+    ]
+   ],
+   "correlation_group": "craps:shared-dice-stream",
+   "sources": [
+    "src/craps/demo.rs:132-160",
+    "retired:economics/edge/math-catalog.md:19-54",
+    "research/economics/math-results.json:simple.craps_*"
+   ],
+   "notes": "Profit 7/6; cents floored natively (not modeled)."
+  },
+  {
+   "game": "craps",
+   "wager_id": "craps.place_lose.4",
+   "instances": [
+    4,
+    10
+   ],
+   "edge": 0.030303030303030304,
+   "edge_exact": "1/33",
+   "edge_basis": "principal",
+   "fee_per_unit": 0.0,
+   "edge_all_in": 0.030303030303030304,
+   "qualified": true,
+   "runtime_admitted": false,
+   "eligibility": "eligible-exact",
+   "probability_model": "fair independent dice; unrounded profits",
+   "distribution_method": "exact",
+   "lifecycle": "resolved-life (removable)",
+   "stake_dependent": false,
+   "variance_per_unit": 0.4701561065197429,
+   "variance_exact": "512/1089",
+   "max_profit_multiple": 0.45454545454545453,
+   "outcome_distribution": [
+    [
+     0.3333333333333333,
+     -1.0
+    ],
+    [
+     0.6666666666666666,
+     0.45454545454545453
+    ]
+   ],
+   "outcome_distribution_exact": [
+    [
+     "1/3",
+     "-1"
+    ],
+    [
+     "2/3",
+     "5/11"
+    ]
+   ],
+   "correlation_group": "craps:shared-dice-stream",
+   "sources": [
+    "src/craps/demo.rs:132-160",
+    "retired:economics/edge/math-catalog.md:19-54",
+    "research/economics/math-results.json:simple.craps_*"
+   ],
+   "notes": "7 before point; profit 5/11; flooring not modeled."
+  },
+  {
+   "game": "craps",
+   "wager_id": "craps.place_lose.5",
+   "instances": [
+    5,
+    9
+   ],
+   "edge": 0.025,
+   "edge_exact": "1/40",
+   "edge_basis": "principal",
+   "fee_per_unit": 0.0,
+   "edge_all_in": 0.025,
+   "qualified": true,
+   "runtime_admitted": false,
+   "eligibility": "eligible-exact",
+   "probability_model": "fair independent dice; unrounded profits",
+   "distribution_method": "exact",
+   "lifecycle": "resolved-life (removable)",
+   "stake_dependent": false,
+   "variance_per_unit": 0.63375,
+   "variance_exact": "507/800",
+   "max_profit_multiple": 0.625,
+   "outcome_distribution": [
+    [
+     0.4,
+     -1.0
+    ],
+    [
+     0.6,
+     0.625
+    ]
+   ],
+   "outcome_distribution_exact": [
+    [
+     "2/5",
+     "-1"
+    ],
+    [
+     "3/5",
+     "5/8"
+    ]
+   ],
+   "correlation_group": "craps:shared-dice-stream",
+   "sources": [
+    "src/craps/demo.rs:132-160",
+    "retired:economics/edge/math-catalog.md:19-54",
+    "research/economics/math-results.json:simple.craps_*"
+   ],
+   "notes": "7 before point; profit 5/8; flooring not modeled."
+  },
+  {
+   "game": "craps",
+   "wager_id": "craps.place_lose.6",
+   "instances": [
+    6,
+    8
+   ],
+   "edge": 0.01818181818181818,
+   "edge_exact": "1/55",
+   "edge_basis": "principal",
+   "fee_per_unit": 0.0,
+   "edge_all_in": 0.01818181818181818,
+   "qualified": true,
+   "runtime_admitted": false,
+   "eligibility": "eligible-exact",
+   "probability_model": "fair independent dice; unrounded profits",
+   "distribution_method": "exact",
+   "lifecycle": "resolved-life (removable)",
+   "stake_dependent": false,
+   "variance_per_unit": 0.8033057851239669,
+   "variance_exact": "486/605",
+   "max_profit_multiple": 0.8,
+   "outcome_distribution": [
+    [
+     0.45454545454545453,
+     -1.0
+    ],
+    [
+     0.5454545454545454,
+     0.8
+    ]
+   ],
+   "outcome_distribution_exact": [
+    [
+     "5/11",
+     "-1"
+    ],
+    [
+     "6/11",
+     "4/5"
+    ]
+   ],
+   "correlation_group": "craps:shared-dice-stream",
+   "sources": [
+    "src/craps/demo.rs:132-160",
+    "retired:economics/edge/math-catalog.md:19-54",
+    "research/economics/math-results.json:simple.craps_*"
+   ],
+   "notes": "7 before point; profit 4/5; flooring not modeled."
+  },
+  {
+   "game": "craps",
+   "wager_id": "craps.hard.4",
+   "instances": [
+    4,
+    10
+   ],
+   "edge": 0.1111111111111111,
+   "edge_exact": "1/9",
+   "edge_basis": "principal",
+   "fee_per_unit": 0.0,
+   "edge_all_in": 0.1111111111111111,
+   "qualified": true,
+   "runtime_admitted": false,
+   "eligibility": "eligible-exact",
+   "probability_model": "fair independent dice; unrounded profits",
+   "distribution_method": "exact",
+   "lifecycle": "resolved-life (removable)",
+   "stake_dependent": false,
+   "variance_per_unit": 6.320987654320987,
+   "variance_exact": "512/81",
+   "max_profit_multiple": 7.0,
+   "outcome_distribution": [
+    [
+     0.8888888888888888,
+     -1.0
+    ],
+    [
+     0.1111111111111111,
+     7.0
+    ]
+   ],
+   "outcome_distribution_exact": [
+    [
+     "8/9",
+     "-1"
+    ],
+    [
+     "1/9",
+     "7"
+    ]
+   ],
+   "correlation_group": "craps:shared-dice-stream",
+   "sources": [
+    "src/craps/demo.rs:132-160",
+    "retired:economics/edge/math-catalog.md:19-54",
+    "research/economics/math-results.json:simple.craps_*"
+   ],
+   "notes": "Hard combination before easy same-sum or 7."
+  },
+  {
+   "game": "craps",
+   "wager_id": "craps.hard.6",
+   "instances": [
+    6,
+    8
+   ],
+   "edge": 0.09090909090909091,
+   "edge_exact": "1/11",
+   "edge_basis": "principal",
+   "fee_per_unit": 0.0,
+   "edge_all_in": 0.09090909090909091,
+   "qualified": true,
+   "runtime_admitted": false,
+   "eligibility": "eligible-exact",
+   "probability_model": "fair independent dice; unrounded profits",
+   "distribution_method": "exact",
+   "lifecycle": "resolved-life (removable)",
+   "stake_dependent": false,
+   "variance_per_unit": 8.264462809917354,
+   "variance_exact": "1000/121",
+   "max_profit_multiple": 9.0,
+   "outcome_distribution": [
+    [
+     0.9090909090909091,
+     -1.0
+    ],
+    [
+     0.09090909090909091,
+     9.0
+    ]
+   ],
+   "outcome_distribution_exact": [
+    [
+     "10/11",
+     "-1"
+    ],
+    [
+     "1/11",
+     "9"
+    ]
+   ],
+   "correlation_group": "craps:shared-dice-stream",
+   "sources": [
+    "src/craps/demo.rs:132-160",
+    "retired:economics/edge/math-catalog.md:19-54",
+    "research/economics/math-results.json:simple.craps_*"
+   ],
+   "notes": "Hard combination before easy same-sum or 7."
+  },
+  {
+   "game": "craps",
+   "wager_id": "craps.field",
+   "instances": [
+    "Field"
+   ],
+   "edge": 0.05555555555555555,
+   "edge_exact": "1/18",
+   "edge_basis": "principal",
+   "fee_per_unit": 0.0,
+   "edge_all_in": 0.05555555555555555,
+   "qualified": true,
+   "runtime_admitted": false,
+   "eligibility": "eligible-exact",
+   "probability_model": "fair independent dice; unrounded profits",
+   "distribution_method": "exact",
+   "lifecycle": "one-roll",
+   "stake_dependent": false,
+   "variance_per_unit": 1.1635802469135803,
+   "variance_exact": "377/324",
+   "max_profit_multiple": 2.0,
+   "outcome_distribution": [
+    [
+     0.5555555555555556,
+     -1.0
+    ],
+    [
+     0.3888888888888889,
+     1.0
+    ],
+    [
+     0.05555555555555555,
+     2.0
+    ]
+   ],
+   "outcome_distribution_exact": [
+    [
+     "5/9",
+     "-1"
+    ],
+    [
+     "7/18",
+     "1"
+    ],
+    [
+     "1/18",
+     "2"
+    ]
+   ],
+   "correlation_group": "craps:shared-dice-stream",
+   "sources": [
+    "src/craps/demo.rs:132-160",
+    "retired:economics/edge/math-catalog.md:19-54",
+    "research/economics/math-results.json:simple.craps_*"
+   ],
+   "notes": "2 and 12 pay 2:1 profit (3x gross) per the retained Evolution panel; must not be changed to 3:1 on 12."
+  },
+  {
+   "game": "craps",
+   "wager_id": "craps.seven",
+   "instances": [
+    "Seven"
+   ],
+   "edge": 0.16666666666666666,
+   "edge_exact": "1/6",
+   "edge_basis": "principal",
+   "fee_per_unit": 0.0,
+   "edge_all_in": 0.16666666666666666,
+   "qualified": true,
+   "runtime_admitted": false,
+   "eligibility": "eligible-exact",
+   "probability_model": "fair independent dice; unrounded profits",
+   "distribution_method": "exact",
+   "lifecycle": "one-roll",
+   "stake_dependent": false,
+   "variance_per_unit": 3.4722222222222223,
+   "variance_exact": "125/36",
+   "max_profit_multiple": 4.0,
+   "outcome_distribution": [
+    [
+     0.8333333333333334,
+     -1.0
+    ],
+    [
+     0.16666666666666666,
+     4.0
+    ]
+   ],
+   "outcome_distribution_exact": [
+    [
+     "5/6",
+     "-1"
+    ],
+    [
+     "1/6",
+     "4"
+    ]
+   ],
+   "correlation_group": "craps:shared-dice-stream",
+   "sources": [
+    "src/craps/demo.rs:132-160",
+    "retired:economics/edge/math-catalog.md:19-54",
+    "research/economics/math-results.json:simple.craps_*"
+   ],
+   "notes": "One-roll proposition."
+  },
+  {
+   "game": "craps",
+   "wager_id": "craps.any_craps",
+   "instances": [
+    "Craps"
+   ],
+   "edge": 0.1111111111111111,
+   "edge_exact": "1/9",
+   "edge_basis": "principal",
+   "fee_per_unit": 0.0,
+   "edge_all_in": 0.1111111111111111,
+   "qualified": true,
+   "runtime_admitted": false,
+   "eligibility": "eligible-exact",
+   "probability_model": "fair independent dice; unrounded profits",
+   "distribution_method": "exact",
+   "lifecycle": "one-roll",
+   "stake_dependent": false,
+   "variance_per_unit": 6.320987654320987,
+   "variance_exact": "512/81",
+   "max_profit_multiple": 7.0,
+   "outcome_distribution": [
+    [
+     0.8888888888888888,
+     -1.0
+    ],
+    [
+     0.1111111111111111,
+     7.0
+    ]
+   ],
+   "outcome_distribution_exact": [
+    [
+     "8/9",
+     "-1"
+    ],
+    [
+     "1/9",
+     "7"
+    ]
+   ],
+   "correlation_group": "craps:shared-dice-stream",
+   "sources": [
+    "src/craps/demo.rs:132-160",
+    "retired:economics/edge/math-catalog.md:19-54",
+    "research/economics/math-results.json:simple.craps_*"
+   ],
+   "notes": "One-roll proposition."
+  },
+  {
+   "game": "craps",
+   "wager_id": "craps.two_twelve",
+   "instances": [
+    "Two",
+    "Twelve"
+   ],
+   "edge": 0.1388888888888889,
+   "edge_exact": "5/36",
+   "edge_basis": "principal",
+   "fee_per_unit": 0.0,
+   "edge_all_in": 0.1388888888888889,
+   "qualified": true,
+   "runtime_admitted": false,
+   "eligibility": "eligible-exact",
+   "probability_model": "fair independent dice; unrounded profits",
+   "distribution_method": "exact",
+   "lifecycle": "one-roll",
+   "stake_dependent": false,
+   "variance_per_unit": 25.952932098765434,
+   "variance_exact": "33635/1296",
+   "max_profit_multiple": 30.0,
+   "outcome_distribution": [
+    [
+     0.9722222222222222,
+     -1.0
+    ],
+    [
+     0.027777777777777776,
+     30.0
+    ]
+   ],
+   "outcome_distribution_exact": [
+    [
+     "35/36",
+     "-1"
+    ],
+    [
+     "1/36",
+     "30"
+    ]
+   ],
+   "correlation_group": "craps:shared-dice-stream",
+   "sources": [
+    "src/craps/demo.rs:132-160",
+    "retired:economics/edge/math-catalog.md:19-54",
+    "research/economics/math-results.json:simple.craps_*"
+   ],
+   "notes": "One-roll proposition."
+  },
+  {
+   "game": "craps",
+   "wager_id": "craps.three_eleven",
+   "instances": [
+    "Three",
+    "Eleven"
+   ],
+   "edge": 0.1111111111111111,
+   "edge_exact": "1/9",
+   "edge_basis": "principal",
+   "fee_per_unit": 0.0,
+   "edge_all_in": 0.1111111111111111,
+   "qualified": true,
+   "runtime_admitted": false,
+   "eligibility": "eligible-exact",
+   "probability_model": "fair independent dice; unrounded profits",
+   "distribution_method": "exact",
+   "lifecycle": "one-roll",
+   "stake_dependent": false,
+   "variance_per_unit": 13.432098765432098,
+   "variance_exact": "1088/81",
+   "max_profit_multiple": 15.0,
+   "outcome_distribution": [
+    [
+     0.9444444444444444,
+     -1.0
+    ],
+    [
+     0.05555555555555555,
+     15.0
+    ]
+   ],
+   "outcome_distribution_exact": [
+    [
+     "17/18",
+     "-1"
+    ],
+    [
+     "1/18",
+     "15"
+    ]
+   ],
+   "correlation_group": "craps:shared-dice-stream",
+   "sources": [
+    "src/craps/demo.rs:132-160",
+    "retired:economics/edge/math-catalog.md:19-54",
+    "research/economics/math-results.json:simple.craps_*"
+   ],
+   "notes": "One-roll proposition."
+  },
+  {
+   "game": "craps",
+   "wager_id": "craps.ce",
+   "instances": [
+    "Ce"
+   ],
+   "edge": 0.1111111111111111,
+   "edge_exact": "1/9",
+   "edge_basis": "principal",
+   "fee_per_unit": 0.0,
+   "edge_all_in": 0.1111111111111111,
+   "qualified": true,
+   "runtime_admitted": false,
+   "eligibility": "eligible-exact",
+   "probability_model": "fair independent dice; unrounded profits",
+   "distribution_method": "exact",
+   "lifecycle": "one-roll",
+   "stake_dependent": false,
+   "variance_per_unit": 4.54320987654321,
+   "variance_exact": "368/81",
+   "max_profit_multiple": 7.0,
+   "outcome_distribution": [
+    [
+     0.8333333333333334,
+     -1.0
+    ],
+    [
+     0.1111111111111111,
+     3.0
+    ],
+    [
+     0.05555555555555555,
+     7.0
+    ]
+   ],
+   "outcome_distribution_exact": [
+    [
+     "5/6",
+     "-1"
+    ],
+    [
+     "1/9",
+     "3"
+    ],
+    [
+     "1/18",
+     "7"
+    ]
+   ],
+   "correlation_group": "craps:shared-dice-stream",
+   "sources": [
+    "src/craps/demo.rs:132-160",
+    "retired:economics/edge/math-catalog.md:19-54",
+    "research/economics/math-results.json:simple.craps_*"
+   ],
+   "notes": "Profit on combined stake: 2/3/12 3:1, 11 7:1."
+  },
+  {
+   "game": "craps",
+   "wager_id": "craps.take_odds.4",
+   "instances": [
+    4,
+    10
+   ],
+   "edge": 0.0,
+   "edge_exact": "0",
+   "edge_basis": "principal",
+   "fee_per_unit": 0.0,
+   "edge_all_in": 0.0,
+   "qualified": true,
+   "runtime_admitted": false,
+   "eligibility": "zero-edge (earns 0 EDGE)",
+   "probability_model": "fair dice; exact permitted amounts",
+   "distribution_method": "exact",
+   "lifecycle": "resolved-life (attached)",
+   "stake_dependent": false,
+   "variance_per_unit": 2.0,
+   "variance_exact": "2",
+   "max_profit_multiple": 2.0,
+   "outcome_distribution": [
+    [
+     0.6666666666666666,
+     -1.0
+    ],
+    [
+     0.3333333333333333,
+     2.0
+    ]
+   ],
+   "outcome_distribution_exact": [
+    [
+     "2/3",
+     "-1"
+    ],
+    [
+     "1/3",
+     "2"
+    ]
+   ],
+   "correlation_group": "craps:shared-dice-stream",
+   "sources": [
+    "src/craps/demo.rs:132-160",
+    "retired:economics/edge/math-catalog.md:19-54",
+    "research/economics/math-results.json:simple.craps_*"
+   ],
+   "notes": "Attached odds, max 1x base. Rounding can create small cost; zero-cost legs earn zero (spec decision 7)."
+  },
+  {
+   "game": "craps",
+   "wager_id": "craps.lay_odds.4",
+   "instances": [
+    4,
+    10
+   ],
+   "edge": 0.0,
+   "edge_exact": "0",
+   "edge_basis": "principal",
+   "fee_per_unit": 0.0,
+   "edge_all_in": 0.0,
+   "qualified": true,
+   "runtime_admitted": false,
+   "eligibility": "zero-edge (earns 0 EDGE)",
+   "probability_model": "fair dice; exact permitted amounts",
+   "distribution_method": "exact",
+   "lifecycle": "resolved-life (attached)",
+   "stake_dependent": false,
+   "variance_per_unit": 0.5,
+   "variance_exact": "1/2",
+   "max_profit_multiple": 0.5,
+   "outcome_distribution": [
+    [
+     0.3333333333333333,
+     -1.0
+    ],
+    [
+     0.6666666666666666,
+     0.5
+    ]
+   ],
+   "outcome_distribution_exact": [
+    [
+     "1/3",
+     "-1"
+    ],
+    [
+     "2/3",
+     "1/2"
+    ]
+   ],
+   "correlation_group": "craps:shared-dice-stream",
+   "sources": [
+    "src/craps/demo.rs:132-160",
+    "retired:economics/edge/math-catalog.md:19-54",
+    "research/economics/math-results.json:simple.craps_*"
+   ],
+   "notes": "Lay odds reciprocal ratios."
+  },
+  {
+   "game": "craps",
+   "wager_id": "craps.take_odds.5",
+   "instances": [
+    5,
+    9
+   ],
+   "edge": 0.0,
+   "edge_exact": "0",
+   "edge_basis": "principal",
+   "fee_per_unit": 0.0,
+   "edge_all_in": 0.0,
+   "qualified": true,
+   "runtime_admitted": false,
+   "eligibility": "zero-edge (earns 0 EDGE)",
+   "probability_model": "fair dice; exact permitted amounts",
+   "distribution_method": "exact",
+   "lifecycle": "resolved-life (attached)",
+   "stake_dependent": false,
+   "variance_per_unit": 1.5,
+   "variance_exact": "3/2",
+   "max_profit_multiple": 1.5,
+   "outcome_distribution": [
+    [
+     0.6,
+     -1.0
+    ],
+    [
+     0.4,
+     1.5
+    ]
+   ],
+   "outcome_distribution_exact": [
+    [
+     "3/5",
+     "-1"
+    ],
+    [
+     "2/5",
+     "3/2"
+    ]
+   ],
+   "correlation_group": "craps:shared-dice-stream",
+   "sources": [
+    "src/craps/demo.rs:132-160",
+    "retired:economics/edge/math-catalog.md:19-54",
+    "research/economics/math-results.json:simple.craps_*"
+   ],
+   "notes": "Attached odds, max 1x base. Rounding can create small cost; zero-cost legs earn zero (spec decision 7)."
+  },
+  {
+   "game": "craps",
+   "wager_id": "craps.lay_odds.5",
+   "instances": [
+    5,
+    9
+   ],
+   "edge": 0.0,
+   "edge_exact": "0",
+   "edge_basis": "principal",
+   "fee_per_unit": 0.0,
+   "edge_all_in": 0.0,
+   "qualified": true,
+   "runtime_admitted": false,
+   "eligibility": "zero-edge (earns 0 EDGE)",
+   "probability_model": "fair dice; exact permitted amounts",
+   "distribution_method": "exact",
+   "lifecycle": "resolved-life (attached)",
+   "stake_dependent": false,
+   "variance_per_unit": 0.6666666666666666,
+   "variance_exact": "2/3",
+   "max_profit_multiple": 0.6666666666666666,
+   "outcome_distribution": [
+    [
+     0.4,
+     -1.0
+    ],
+    [
+     0.6,
+     0.6666666666666666
+    ]
+   ],
+   "outcome_distribution_exact": [
+    [
+     "2/5",
+     "-1"
+    ],
+    [
+     "3/5",
+     "2/3"
+    ]
+   ],
+   "correlation_group": "craps:shared-dice-stream",
+   "sources": [
+    "src/craps/demo.rs:132-160",
+    "retired:economics/edge/math-catalog.md:19-54",
+    "research/economics/math-results.json:simple.craps_*"
+   ],
+   "notes": "Lay odds reciprocal ratios."
+  },
+  {
+   "game": "craps",
+   "wager_id": "craps.take_odds.6",
+   "instances": [
+    6,
+    8
+   ],
+   "edge": 0.0,
+   "edge_exact": "0",
+   "edge_basis": "principal",
+   "fee_per_unit": 0.0,
+   "edge_all_in": 0.0,
+   "qualified": true,
+   "runtime_admitted": false,
+   "eligibility": "zero-edge (earns 0 EDGE)",
+   "probability_model": "fair dice; exact permitted amounts",
+   "distribution_method": "exact",
+   "lifecycle": "resolved-life (attached)",
+   "stake_dependent": false,
+   "variance_per_unit": 1.2,
+   "variance_exact": "6/5",
+   "max_profit_multiple": 1.2,
+   "outcome_distribution": [
+    [
+     0.5454545454545454,
+     -1.0
+    ],
+    [
+     0.45454545454545453,
+     1.2
+    ]
+   ],
+   "outcome_distribution_exact": [
+    [
+     "6/11",
+     "-1"
+    ],
+    [
+     "5/11",
+     "6/5"
+    ]
+   ],
+   "correlation_group": "craps:shared-dice-stream",
+   "sources": [
+    "src/craps/demo.rs:132-160",
+    "retired:economics/edge/math-catalog.md:19-54",
+    "research/economics/math-results.json:simple.craps_*"
+   ],
+   "notes": "Attached odds, max 1x base. Rounding can create small cost; zero-cost legs earn zero (spec decision 7)."
+  },
+  {
+   "game": "craps",
+   "wager_id": "craps.lay_odds.6",
+   "instances": [
+    6,
+    8
+   ],
+   "edge": 0.0,
+   "edge_exact": "0",
+   "edge_basis": "principal",
+   "fee_per_unit": 0.0,
+   "edge_all_in": 0.0,
+   "qualified": true,
+   "runtime_admitted": false,
+   "eligibility": "zero-edge (earns 0 EDGE)",
+   "probability_model": "fair dice; exact permitted amounts",
+   "distribution_method": "exact",
+   "lifecycle": "resolved-life (attached)",
+   "stake_dependent": false,
+   "variance_per_unit": 0.8333333333333334,
+   "variance_exact": "5/6",
+   "max_profit_multiple": 0.8333333333333334,
+   "outcome_distribution": [
+    [
+     0.45454545454545453,
+     -1.0
+    ],
+    [
+     0.5454545454545454,
+     0.8333333333333334
+    ]
+   ],
+   "outcome_distribution_exact": [
+    [
+     "5/11",
+     "-1"
+    ],
+    [
+     "6/11",
+     "5/6"
+    ]
+   ],
+   "correlation_group": "craps:shared-dice-stream",
+   "sources": [
+    "src/craps/demo.rs:132-160",
+    "retired:economics/edge/math-catalog.md:19-54",
+    "research/economics/math-results.json:simple.craps_*"
+   ],
+   "notes": "Lay odds reciprocal ratios."
+  }
+ ]
+}

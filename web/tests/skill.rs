@@ -384,6 +384,7 @@ fn a_page_plays(play: GameId, variant: usize) -> u128 {
             seat,
             full: true,
             proofs: page.0.table().is_some(),
+            presence: false,
             watch: page.0.watch(),
         };
         let message = block_message(&published, &sub);

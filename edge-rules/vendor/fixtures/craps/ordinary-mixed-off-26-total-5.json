@@ -1,0 +1,323 @@
+{
+  "schema_version": 1,
+  "fixture_id": "ordinary-mixed-off-26-total-5",
+  "observation_mode": "normal-demo",
+  "variant_id": "craps.us-ny.en-GB.usd.rngcraps-795c3bbe",
+  "scenario_id": "normal-roster-reconciled-v7",
+  "initial": {
+    "balance_cents": 100000,
+    "active_stake_cents": 0,
+    "point": null
+  },
+  "bet": {
+    "target_id": "craps.win.4",
+    "stake_cents": 50,
+    "terminal_shortcut": "w4",
+    "browser_target": "Win4",
+    "action_id": "win.4-place"
+  },
+  "additional_bets": [
+    {
+      "target_id": "craps.win.5",
+      "stake_cents": 50,
+      "terminal_shortcut": "w5",
+      "browser_target": "Win5",
+      "action_id": "win.5-place"
+    },
+    {
+      "target_id": "craps.win.6",
+      "stake_cents": 50,
+      "terminal_shortcut": "w6",
+      "browser_target": "Win6",
+      "action_id": "win.6-place"
+    },
+    {
+      "target_id": "craps.win.8",
+      "stake_cents": 50,
+      "terminal_shortcut": "w8",
+      "browser_target": "Win8",
+      "action_id": "win.8-place"
+    },
+    {
+      "target_id": "craps.win.9",
+      "stake_cents": 50,
+      "terminal_shortcut": "w9",
+      "browser_target": "Win9",
+      "action_id": "win.9-place"
+    },
+    {
+      "target_id": "craps.win.10",
+      "stake_cents": 50,
+      "terminal_shortcut": "w10",
+      "browser_target": "Win10",
+      "action_id": "win.10-place"
+    },
+    {
+      "target_id": "craps.lose.4",
+      "stake_cents": 50,
+      "terminal_shortcut": "l4",
+      "browser_target": "Lose4",
+      "action_id": "lose.4-place"
+    },
+    {
+      "target_id": "craps.lose.5",
+      "stake_cents": 50,
+      "terminal_shortcut": "l5",
+      "browser_target": "Lose5",
+      "action_id": "lose.5-place"
+    },
+    {
+      "target_id": "craps.lose.6",
+      "stake_cents": 50,
+      "terminal_shortcut": "l6",
+      "browser_target": "Lose6",
+      "action_id": "lose.6-place"
+    },
+    {
+      "target_id": "craps.lose.8",
+      "stake_cents": 50,
+      "terminal_shortcut": "l8",
+      "browser_target": "Lose8",
+      "action_id": "lose.8-place"
+    },
+    {
+      "target_id": "craps.lose.9",
+      "stake_cents": 50,
+      "terminal_shortcut": "l9",
+      "browser_target": "Lose9",
+      "action_id": "lose.9-place"
+    },
+    {
+      "target_id": "craps.lose.10",
+      "stake_cents": 50,
+      "terminal_shortcut": "l10",
+      "browser_target": "Lose10",
+      "action_id": "lose.10-place"
+    },
+    {
+      "target_id": "craps.hardway.4",
+      "stake_cents": 50,
+      "terminal_shortcut": "h4",
+      "browser_target": "Hard4",
+      "action_id": "hardway.4-place"
+    },
+    {
+      "target_id": "craps.hardway.6",
+      "stake_cents": 50,
+      "terminal_shortcut": "h6",
+      "browser_target": "Hard6",
+      "action_id": "hardway.6-place"
+    },
+    {
+      "target_id": "craps.hardway.8",
+      "stake_cents": 50,
+      "terminal_shortcut": "h8",
+      "browser_target": "Hard8",
+      "action_id": "hardway.8-place"
+    },
+    {
+      "target_id": "craps.hardway.10",
+      "stake_cents": 50,
+      "terminal_shortcut": "h10",
+      "browser_target": "Hard10",
+      "action_id": "hardway.10-place"
+    },
+    {
+      "target_id": "craps.pass",
+      "stake_cents": 50,
+      "terminal_shortcut": "p",
+      "browser_target": "PassLine",
+      "action_id": "pass-place"
+    },
+    {
+      "target_id": "craps.dont-pass",
+      "stake_cents": 50,
+      "terminal_shortcut": "dp",
+      "browser_target": "DontPass",
+      "action_id": "dont-pass-place"
+    },
+    {
+      "target_id": "craps.field",
+      "stake_cents": 50,
+      "terminal_shortcut": "f",
+      "browser_target": "Field",
+      "action_id": "field-place"
+    },
+    {
+      "target_id": "craps.seven",
+      "stake_cents": 50,
+      "terminal_shortcut": "7",
+      "browser_target": "Seven",
+      "action_id": "seven-place"
+    },
+    {
+      "target_id": "craps.craps",
+      "stake_cents": 50,
+      "terminal_shortcut": "x",
+      "browser_target": "Craps",
+      "action_id": "craps-place"
+    },
+    {
+      "target_id": "craps.two",
+      "stake_cents": 50,
+      "terminal_shortcut": "2",
+      "browser_target": "Crap2",
+      "action_id": "two-place"
+    },
+    {
+      "target_id": "craps.three",
+      "stake_cents": 50,
+      "terminal_shortcut": "3",
+      "browser_target": "Crap3",
+      "action_id": "three-place"
+    },
+    {
+      "target_id": "craps.eleven",
+      "stake_cents": 50,
+      "terminal_shortcut": "11",
+      "browser_target": "Eleven",
+      "action_id": "eleven-place"
+    },
+    {
+      "target_id": "craps.twelve",
+      "stake_cents": 50,
+      "terminal_shortcut": "12",
+      "browser_target": "Crap12",
+      "action_id": "twelve-place"
+    },
+    {
+      "target_id": "craps.ce",
+      "stake_cents": 50,
+      "terminal_shortcut": "e",
+      "browser_target": "CE",
+      "action_id": "ce-place"
+    }
+  ],
+  "placed": {
+    "balance_cents": 98700,
+    "active_stake_cents": 1300,
+    "point": null
+  },
+  "result": {
+    "dice": [
+      1,
+      4
+    ],
+    "kind": "Mixed",
+    "net_cents": -400,
+    "gross_return_cents": 0
+  },
+  "settled": {
+    "balance_cents": 98700,
+    "active_stake_cents": 900,
+    "point": 5
+  },
+  "off_come_out": true,
+  "losing_targets": [
+    "craps.field",
+    "craps.seven",
+    "craps.craps",
+    "craps.two",
+    "craps.three",
+    "craps.eleven",
+    "craps.twelve",
+    "craps.ce"
+  ],
+  "surviving_targets": [
+    "craps.win.4",
+    "craps.win.5",
+    "craps.win.6",
+    "craps.win.8",
+    "craps.win.9",
+    "craps.win.10",
+    "craps.lose.4",
+    "craps.lose.5",
+    "craps.lose.6",
+    "craps.lose.8",
+    "craps.lose.9",
+    "craps.lose.10",
+    "craps.hardway.4",
+    "craps.hardway.6",
+    "craps.hardway.8",
+    "craps.hardway.10",
+    "craps.pass",
+    "craps.dont-pass"
+  ],
+  "browser": {
+    "fresh_game_id": true,
+    "previous_dice": [
+      2,
+      5
+    ],
+    "initial_off_setting": false,
+    "setting_action": "During Come Out enabled before first wager",
+    "transient_active_stake_cents_at_reveal": 0,
+    "restored_control": "Roll and chip palette available; Repeat enabled",
+    "observed_losses": [
+      "Field",
+      "CE",
+      "Crap3",
+      "Crap12",
+      "Craps",
+      "Seven",
+      "Crap2",
+      "Eleven"
+    ],
+    "retained_chip_photo": "betting-restored.png",
+    "line_odds_labels": [
+      "3:2",
+      "2:3"
+    ]
+  },
+  "evidence": {
+    "root": "../../../research/evidence/craps/normal-roster-reconciled-v7",
+    "recording": {
+      "file": "recording.json",
+      "sha256": "43321d5e9b8b67eec062b559c4c7e695e38cc4452a217c014b4a45208570f473",
+      "frames": 911,
+      "duration_ms": 54400.558263,
+      "reduced_motion": "no-preference",
+      "precise_v8_coverage": false
+    },
+    "websocket": {
+      "file": "websocket.json",
+      "sha256": "a4fc02f5ba562d704349f209832c6dd5bb2ee8644211d28046b75c796175b49d"
+    },
+    "cdn_sources": {
+      "file": "cdn-sources.json",
+      "sha256": "4bc66d32edf62f58449d7da64bf1eec3bee91b9ddc9deb747a7358dceb95c271"
+    },
+    "states": [
+      {
+        "file": "table-ready-state.json",
+        "sha256": "e136649b15a893d5118e5cf8b4974b9576ce5dadf3ea3043c931ec2c73e72259"
+      },
+      {
+        "file": "ce-place-state.json",
+        "sha256": "53c080495ae41ee62737e11827a51a2885f38d1bf2d01a39807d899a308378a6"
+      },
+      {
+        "file": "submit-state.json",
+        "sha256": "5c05352845136c05b235f309d6db3d80bdbca6bd2b6a2a563618ff58f10b7f2e"
+      },
+      {
+        "file": "fresh-result-state.json",
+        "sha256": "253b58ec75766d8d90bf3655943600016b8dc35c8627a3089a71ff3ab2a4a447"
+      },
+      {
+        "file": "betting-restored-state.json",
+        "sha256": "22ecabe8d11b40905c8af4f194a8462336f5f37abe67e2c675b10847767a6701"
+      }
+    ]
+  },
+  "limits": [
+    "Come and Dont Come skipped because initial puck OFF; not coverage closure",
+    "Observed aggregate book and explicit losing spots; individual survivor classification inferred locally",
+    "Visible per-line odds labels are not proof of every attached-odds transition",
+    "Terminal keeps active book stable during reveal instead of mirroring transient TOTAL BET zero",
+    "My Numbers aggregate fractional rounding is unresolved; observed seven preview -3.13 differs from local hypothesis",
+    "Recorded timing translated to bounded terminal reveal/effects; no cross-medium certification"
+  ],
+  "initial_off_come_out": false,
+  "game_id": "craps"
+}

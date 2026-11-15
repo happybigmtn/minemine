@@ -1,0 +1,436 @@
+{
+  "schema_version": 2,
+  "game_id": "craps",
+  "fixture_id": "ordinary-come11-dontcome-loss-pass8-held",
+  "observation_mode": "normal-demo",
+  "initial": {
+    "balance_cents": 99950,
+    "active_stake_cents": 50,
+    "point": 8
+  },
+  "initial_contracts": [
+    {
+      "target_id": "craps.pass",
+      "stake_cents": 50,
+      "odds_cents": 0,
+      "own_point": 8
+    }
+  ],
+  "initial_rolls": 1,
+  "bet": {
+    "target_id": "craps.come",
+    "stake_cents": 50,
+    "terminal_shortcut": "c"
+  },
+  "additional_bets": [
+    {
+      "target_id": "craps.dont-come",
+      "stake_cents": 50,
+      "terminal_shortcut": "dc"
+    }
+  ],
+  "placed": {
+    "balance_cents": 99850,
+    "active_stake_cents": 150,
+    "point": 8
+  },
+  "result": {
+    "dice": [
+      5,
+      6
+    ],
+    "kind": "Mixed",
+    "net_cents": 0,
+    "gross_return_cents": 100
+  },
+  "settled": {
+    "balance_cents": 99950,
+    "active_stake_cents": 50,
+    "point": 8
+  },
+  "off_come_out": true,
+  "surviving_targets": [
+    "craps.pass"
+  ],
+  "losing_targets": [
+    "craps.dont-come"
+  ],
+  "browser": {
+    "new_bets": [
+      {
+        "local_id": "come-1",
+        "native_target": "Come",
+        "stake_cents": 50,
+        "odds_cents": 0,
+        "own_point": null,
+        "input": {
+          "scene": "independently observed close-table-full at 941x1063 host /894x503 game canvas",
+          "normalized": {
+            "x": 0.46,
+            "y": 0.45
+          },
+          "native_press_duration_ms": 150
+        },
+        "debit": {
+          "before_balance_cents": 99950,
+          "after_balance_cents": 99900,
+          "before_active_cents": 50,
+          "after_active_cents": 100
+        },
+        "receipt": {
+          "network_index": 55,
+          "received_at": "2026-10-12T23:39:06.376Z",
+          "type": "craps.betAction",
+          "action": "SET_CHIPS",
+          "chips": {
+            "PassLine": 0.5,
+            "Come": 0.5
+          }
+        },
+        "evidence": {
+          "id": "come-place",
+          "at_ms": 72232.078523,
+          "state": {
+            "path": "../../../research/evidence/craps/parallel-travel-v2/come-place-state.json",
+            "sha256": "b0799730d0fefb51f66d46e16049ff154140a8f807ff6414fbf79be78b9742c6"
+          },
+          "screenshot": {
+            "path": "../../../research/evidence/craps/parallel-travel-v2/come-place.png",
+            "sha256": "a6b530d99b24304d4a95410db34060e15aa8dd095ea8fcdb9aaad4501f3e127f"
+          },
+          "nearest_frame": {
+            "path": "../../../research/evidence/craps/parallel-travel-v2/frames/01989.jpg",
+            "received_ms": 72236.34473200001,
+            "cdp_timestamp": 1791848346.438809,
+            "sha256": "41513185b0c3ca2d49661206b132e11bf152958c770d4c5802753873fc4c8b39"
+          }
+        }
+      },
+      {
+        "local_id": "dontcome-1",
+        "native_target": "DontCome",
+        "stake_cents": 50,
+        "odds_cents": 0,
+        "own_point": null,
+        "input": {
+          "scene": "independently observed close-table-full at 941x1063 host /894x503 game canvas",
+          "normalized": {
+            "x": 0.285,
+            "y": 0.46
+          },
+          "native_press_duration_ms": 150
+        },
+        "debit": {
+          "before_balance_cents": 99900,
+          "after_balance_cents": 99850,
+          "before_active_cents": 100,
+          "after_active_cents": 150
+        },
+        "receipt": {
+          "network_index": 60,
+          "received_at": "2026-10-12T23:39:12.572Z",
+          "type": "craps.betAction",
+          "action": "SET_CHIPS",
+          "chips": {
+            "PassLine": 0.5,
+            "Come": 0.5,
+            "DontCome": 0.5
+          }
+        },
+        "evidence": {
+          "id": "dontcome-place",
+          "at_ms": 78422.44891600001,
+          "state": {
+            "path": "../../../research/evidence/craps/parallel-travel-v2/dontcome-place-state.json",
+            "sha256": "ea17f13b0391e347a7394fceeb04e0d96bac811a626925ac9bd3b903b4d52875"
+          },
+          "screenshot": {
+            "path": "../../../research/evidence/craps/parallel-travel-v2/dontcome-place.png",
+            "sha256": "65e7d087bdd5e53e8c632a3cfd44a3947b7fe2d0edb326f6f988971704200651"
+          },
+          "nearest_frame": {
+            "path": "../../../research/evidence/craps/parallel-travel-v2/frames/02160.jpg",
+            "received_ms": 78430.504792,
+            "cdp_timestamp": 1791848352.609024,
+            "sha256": "23ed90fa858a595529742c53a6403a52f7c5fa7e0a3291c66f5c816465052cea"
+          }
+        }
+      }
+    ],
+    "round": {
+      "roll_number_in_capture": 2,
+      "dice": [
+        5,
+        6
+      ],
+      "total": 11,
+      "previous_identity_sha256": "e33d51db69e06a06564febd1a497d0e54c1d063ee9a6dd6484e122c2b3a00a93",
+      "fresh_identity_sha256": "949b2ba45463a1ce39dafbe556513f27370f1427f813a92bfac4ce3135b9cf46",
+      "fresh_identity_changed": true,
+      "native_state_network_index": 70,
+      "native_state_received_at": "2026-10-12T23:39:13.318Z",
+      "native_state_at_ms": 79084.0,
+      "last_submitted_chips": {
+        "PassLine": 0.5,
+        "Come": 0.5,
+        "DontCome": 0.5
+      },
+      "winning_chips_gross_usd": {
+        "Come": 1
+      },
+      "losing_bet_spots": [
+        "DontCome"
+      ]
+    },
+    "settlements": [
+      {
+        "local_id": "pass-1",
+        "native_target": "PassLine",
+        "kind": "Unresolved",
+        "stake_cents": 50,
+        "odds_cents": 0,
+        "own_point": 8,
+        "gross_return_cents": 0,
+        "net_cents": 0,
+        "survives": true
+      },
+      {
+        "local_id": "come-1",
+        "native_target": "Come",
+        "kind": "Win",
+        "stake_cents": 50,
+        "odds_cents": 0,
+        "own_point": null,
+        "gross_return_cents": 100,
+        "net_cents": 50,
+        "survives": false
+      },
+      {
+        "local_id": "dontcome-1",
+        "native_target": "DontCome",
+        "kind": "Loss",
+        "stake_cents": 50,
+        "odds_cents": 0,
+        "own_point": null,
+        "gross_return_cents": 0,
+        "net_cents": -50,
+        "survives": false
+      }
+    ],
+    "controls": {
+      "at": {
+        "id": "roll2-controls-visible",
+        "at_ms": 110158.1461,
+        "state": {
+          "path": "../../../research/evidence/craps/parallel-travel-v2/roll2-controls-visible-state.json",
+          "sha256": "d3990365b227aa33424fd624040c101dc816e08364aab7f37f922180f4b1ffa2"
+        },
+        "screenshot": {
+          "path": "../../../research/evidence/craps/parallel-travel-v2/roll2-controls-visible.png",
+          "sha256": "b3c2b305ee3126e8344c73ea5102f168844d46f0064ada4dca4c21b91eaef60b"
+        },
+        "nearest_frame": {
+          "path": "../../../research/evidence/craps/parallel-travel-v2/frames/03072.jpg",
+          "received_ms": 110162.95376300001,
+          "cdp_timestamp": 1791848384.368442,
+          "sha256": "2fea5e71bbd2d2478f21bfcc7a61a38f0c1aab83b0d35d2290216a1fb99be5b5"
+        }
+      },
+      "observed": [
+        {
+          "role": "repeat-button",
+          "disabled": false,
+          "visible": true,
+          "data_state": "Default"
+        },
+        {
+          "role": "button",
+          "disabled": false,
+          "visible": true,
+          "data_state": "Default"
+        }
+      ],
+      "actual_next_ordinary_placement": {
+        "target": "PassLineOdds",
+        "network_index": 91,
+        "scope": "separate attachment evidence; not included in Come11 fixture"
+      }
+    },
+    "normal_animation": {
+      "recording": {
+        "path": "../../../research/evidence/craps/parallel-travel-v2/recording.json",
+        "sha256": "2669c809b5123d0502d8dcd9af70b0365477362c6211ed20e5d0f521d848fe3a"
+      },
+      "websocket": {
+        "path": "../../../research/evidence/craps/parallel-travel-v2/websocket.json",
+        "sha256": "24f71a8e973a628ab81c40c53a8973d0c386c7f8fe127893057c91557babe390"
+      },
+      "frames_total": 4506,
+      "reduced_motion": "no-preference",
+      "timing_instrumentation": false,
+      "continuous_from_official_product_launch": true,
+      "roll2_key_frames": [
+        {
+          "path": "../../../research/evidence/craps/parallel-travel-v2/frames/02156.jpg",
+          "received_ms": 78253.271443,
+          "cdp_timestamp": 1791848352.471198,
+          "sha256": "2685033e475008b3afe8b2f35baec124f918158fa39301c92049a4b2c464a974"
+        },
+        {
+          "path": "../../../research/evidence/craps/parallel-travel-v2/frames/02175.jpg",
+          "received_ms": 79200.849583,
+          "cdp_timestamp": 1791848353.392691,
+          "sha256": "d38717747ed4144b6537ea0bfbc69d4ed310f33f96b84973f4f9d82d7b4a2e9f"
+        },
+        {
+          "path": "../../../research/evidence/craps/parallel-travel-v2/frames/02223.jpg",
+          "received_ms": 80997.01538200001,
+          "cdp_timestamp": 1791848355.205241,
+          "sha256": "70ef2f203fb708b9077e09099b57e5c1f412376e4a298db030eed7cd95c8e417"
+        },
+        {
+          "path": "../../../research/evidence/craps/parallel-travel-v2/frames/02282.jpg",
+          "received_ms": 83007.42885000001,
+          "cdp_timestamp": 1791848357.220451,
+          "sha256": "ad475dbc66a41d7e07fd441958bdc3251a37332fa8b3828fa0d5446c381e5901"
+        },
+        {
+          "path": "../../../research/evidence/craps/parallel-travel-v2/frames/02339.jpg",
+          "received_ms": 85099.67315700001,
+          "cdp_timestamp": 1791848359.291461,
+          "sha256": "4520f920dd0e77544e692632232279b0d92720cbc4032bfaae351d6b2c99ea1c"
+        },
+        {
+          "path": "../../../research/evidence/craps/parallel-travel-v2/frames/02479.jpg",
+          "received_ms": 90009.35112600001,
+          "cdp_timestamp": 1791848364.220811,
+          "sha256": "914af959a3f98de4fa50e7791da8d6569116967168a2e5a26503cbce77c0b917"
+        },
+        {
+          "path": "../../../research/evidence/craps/parallel-travel-v2/frames/03072.jpg",
+          "received_ms": 110162.95376300001,
+          "cdp_timestamp": 1791848384.368442,
+          "sha256": "2fea5e71bbd2d2478f21bfcc7a61a38f0c1aab83b0d35d2290216a1fb99be5b5"
+        }
+      ],
+      "anchors": [
+        {
+          "id": "point8-betting-restored",
+          "at_ms": 67412.953632,
+          "state": {
+            "path": "../../../research/evidence/craps/parallel-travel-v2/point8-betting-restored-state.json",
+            "sha256": "220976a6e977ab5e7b4b29a95c48ec578b597606f9c104b1f2ec77bbc1efe6f0"
+          },
+          "screenshot": {
+            "path": "../../../research/evidence/craps/parallel-travel-v2/point8-betting-restored.png",
+            "sha256": "70ed821881140f06618ee16aba6d993611e6000e75f4fec649cc724405f4f344"
+          },
+          "nearest_frame": {
+            "path": "../../../research/evidence/craps/parallel-travel-v2/frames/01858.jpg",
+            "received_ms": 67416.85885,
+            "cdp_timestamp": 1791848341.621191,
+            "sha256": "0635682484fb40d56efce6cb3790876664aff5b8702af805e2a42c6f886a18a6"
+          }
+        },
+        {
+          "id": "come-place",
+          "at_ms": 72232.078523,
+          "state": {
+            "path": "../../../research/evidence/craps/parallel-travel-v2/come-place-state.json",
+            "sha256": "b0799730d0fefb51f66d46e16049ff154140a8f807ff6414fbf79be78b9742c6"
+          },
+          "screenshot": {
+            "path": "../../../research/evidence/craps/parallel-travel-v2/come-place.png",
+            "sha256": "a6b530d99b24304d4a95410db34060e15aa8dd095ea8fcdb9aaad4501f3e127f"
+          },
+          "nearest_frame": {
+            "path": "../../../research/evidence/craps/parallel-travel-v2/frames/01989.jpg",
+            "received_ms": 72236.34473200001,
+            "cdp_timestamp": 1791848346.438809,
+            "sha256": "41513185b0c3ca2d49661206b132e11bf152958c770d4c5802753873fc4c8b39"
+          }
+        },
+        {
+          "id": "dontcome-place",
+          "at_ms": 78422.44891600001,
+          "state": {
+            "path": "../../../research/evidence/craps/parallel-travel-v2/dontcome-place-state.json",
+            "sha256": "ea17f13b0391e347a7394fceeb04e0d96bac811a626925ac9bd3b903b4d52875"
+          },
+          "screenshot": {
+            "path": "../../../research/evidence/craps/parallel-travel-v2/dontcome-place.png",
+            "sha256": "65e7d087bdd5e53e8c632a3cfd44a3947b7fe2d0edb326f6f988971704200651"
+          },
+          "nearest_frame": {
+            "path": "../../../research/evidence/craps/parallel-travel-v2/frames/02160.jpg",
+            "received_ms": 78430.504792,
+            "cdp_timestamp": 1791848352.609024,
+            "sha256": "23ed90fa858a595529742c53a6403a52f7c5fa7e0a3291c66f5c816465052cea"
+          }
+        },
+        {
+          "id": "roll2-travel-fresh-result",
+          "at_ms": 79192.588101,
+          "state": {
+            "path": "../../../research/evidence/craps/parallel-travel-v2/roll2-travel-fresh-result-state.json",
+            "sha256": "032a6ac8b883522d4c885d5f4a8ee0175c274545c53970df50e860139a9ae0d5"
+          },
+          "screenshot": {
+            "path": "../../../research/evidence/craps/parallel-travel-v2/roll2-travel-fresh-result.png",
+            "sha256": "7c29eb3422ad1a8ec6074b945f9518ed5ab2f8a2a474d0951bc3899314bdea25"
+          },
+          "nearest_frame": {
+            "path": "../../../research/evidence/craps/parallel-travel-v2/frames/02175.jpg",
+            "received_ms": 79200.849583,
+            "cdp_timestamp": 1791848353.392691,
+            "sha256": "d38717747ed4144b6537ea0bfbc69d4ed310f33f96b84973f4f9d82d7b4a2e9f"
+          }
+        },
+        {
+          "id": "roll2-travel-restored",
+          "at_ms": 85095.01056600001,
+          "state": {
+            "path": "../../../research/evidence/craps/parallel-travel-v2/roll2-travel-restored-state.json",
+            "sha256": "dd64042d7d4c7b72aadd11ef4cc48a079a8511c1b195a9e43c71c53496af4cb8"
+          },
+          "screenshot": {
+            "path": "../../../research/evidence/craps/parallel-travel-v2/roll2-travel-restored.png",
+            "sha256": "083b6c6ee873284d17f6fc153a21e6e966245d331fc19f61bc1ce64fe9828357"
+          },
+          "nearest_frame": {
+            "path": "../../../research/evidence/craps/parallel-travel-v2/frames/02339.jpg",
+            "received_ms": 85099.67315700001,
+            "cdp_timestamp": 1791848359.291461,
+            "sha256": "4520f920dd0e77544e692632232279b0d92720cbc4032bfaae351d6b2c99ea1c"
+          }
+        },
+        {
+          "id": "roll2-controls-visible",
+          "at_ms": 110158.1461,
+          "state": {
+            "path": "../../../research/evidence/craps/parallel-travel-v2/roll2-controls-visible-state.json",
+            "sha256": "d3990365b227aa33424fd624040c101dc816e08364aab7f37f922180f4b1ffa2"
+          },
+          "screenshot": {
+            "path": "../../../research/evidence/craps/parallel-travel-v2/roll2-controls-visible.png",
+            "sha256": "b3c2b305ee3126e8344c73ea5102f168844d46f0064ada4dca4c21b91eaef60b"
+          },
+          "nearest_frame": {
+            "path": "../../../research/evidence/craps/parallel-travel-v2/frames/03072.jpg",
+            "received_ms": 110162.95376300001,
+            "cdp_timestamp": 1791848384.368442,
+            "sha256": "2fea5e71bbd2d2478f21bfcc7a61a38f0c1aab83b0d35d2290216a1fb99be5b5"
+          }
+        }
+      ]
+    },
+    "limitations": [
+      "No Come or DontCome own-point travel observed: rolled 11 then 7.",
+      "No Come odds attachment or settlement observed.",
+      "The action id roll2-travel-restored is an early animation snapshot with hidden controls; controls closure is roll2-controls-visible.",
+      "Native result arrived before visual reveal; early server result must not leak into terminal motion.",
+      "balanceUpdated.args.balance=0 is separate real-wallet value; demo balances[].amount and final DOM agree at $999.50 for this round.",
+      "Age confirmation was remembered in the owned profile; this capture covers official product Launch and ordinary gameplay, not a new first-visit age-gate journey."
+    ]
+  }
+}

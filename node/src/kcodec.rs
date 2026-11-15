@@ -431,6 +431,7 @@ pub fn tx_body(w: &mut Writer, body: &TxBody) {
             long,
             shared,
             returns,
+            feed,
         } => {
             w.u8(25);
             w.u64(*round);
@@ -449,9 +450,15 @@ pub fn tx_body(w: &mut Writer, body: &TxBody) {
                 }
             }
             amounts(w, returns);
+            w.u128(*feed);
         }
 
         TxBody::HouseClaim => w.u8(26),
+        TxBody::HearthGive { amount } => {
+            w.u8(27);
+            w.u128(*amount);
+        }
+        TxBody::HearthTake => w.u8(28),
         TxBody::FwdOpen {
             side: s,
             mine,
@@ -772,9 +779,12 @@ pub fn read_tx_body(r: &mut Reader<'_>) -> Option<TxBody> {
                 _ => return None,
             },
             returns: read_amounts(r)?,
+            feed: r.u128()?,
         },
 
         26 => TxBody::HouseClaim,
+        27 => TxBody::HearthGive { amount: r.u128()? },
+        28 => TxBody::HearthTake,
         21 => TxBody::FwdOpen {
             side: read_side(r)?,
             mine: r.u128()?,
@@ -1269,6 +1279,11 @@ pub fn globals(s: &State) -> Vec<u8> {
         house_edge: _,
         house_pending: _,
         house_closes: _,
+        // The pools, the casino days and the Hearth are leaves of their own (`jackpot_pool`,
+        // `day_tally`, `hearth`).
+        house_pools: _,
+        house_days: _,
+        hearth: _,
     } = s;
     let mut w = Writer::default();
     w.u64(*height);
@@ -1719,8 +1734,8 @@ pub fn read_house_bank(bytes: &[u8]) -> Option<mine_kernel::HouseBank> {
 
 /// An open book's money, as the kernel holds it: the account, the game, the stake, the most it
 /// may grow to, the frozen maximum profit, C whole and its remainder, the time it opened, whether
-/// an outcome of it exists (1 byte), its shared round (1 byte, then 8 if any), and whether it
-/// holds a long shot (1 byte).
+/// an outcome of it exists (1 byte), its shared round (1 byte, then 8 if any), whether it holds a
+/// long shot (1 byte), and its jackpot feed (16).
 pub fn house_round(x: &mine_kernel::HouseRound) -> Vec<u8> {
     let mut w = Writer::default();
     w.fixed(&x.account.0);
@@ -1740,6 +1755,7 @@ pub fn house_round(x: &mine_kernel::HouseRound) -> Vec<u8> {
         }
     }
     w.bool(x.long);
+    w.u128(x.feed);
     w.0
 }
 
@@ -1808,6 +1824,7 @@ pub fn read_house_round(bytes: &[u8]) -> Option<mine_kernel::HouseRound> {
             _ => return None,
         },
         long: r.bool()?,
+        feed: r.u128()?,
     };
     r.done().then_some(x)
 }
@@ -1903,4 +1920,126 @@ pub fn amount_leaf(v: u128) -> Vec<u8> {
 /// A 16-byte amount from its leaf.
 pub fn read_amount_leaf(bytes: &[u8]) -> Option<u128> {
     Some(u128::from_be_bytes(bytes.try_into().ok()?))
+}
+
+fn write_terms(w: &mut Writer, t: &mine_kernel::PoolTerms) {
+    w.u16(t.feed_bps);
+    w.u16(t.reserve_bps);
+    w.u128(t.ceiling);
+    w.u128(t.start);
+    match t.end {
+        mine_kernel::PoolEnd::Draw => w.u8(0),
+        mine_kernel::PoolEnd::Roll(g) => {
+            w.u8(1);
+            w.u32(g.0);
+        }
+    }
+}
+
+fn read_terms(r: &mut Reader) -> Option<mine_kernel::PoolTerms> {
+    Some(mine_kernel::PoolTerms {
+        feed_bps: r.u16()?,
+        reserve_bps: r.u16()?,
+        ceiling: r.u128()?,
+        start: r.u128()?,
+        end: match r.u8()? {
+            0 => mine_kernel::PoolEnd::Draw,
+            1 => mine_kernel::PoolEnd::Roll(mine_kernel::GameId(r.u32()?)),
+            _ => return None,
+        },
+    })
+}
+
+/// A game's jackpot pool's leaf (`docs/build/HOUSE-API.md`, "Leaves"): its terms (feed bps (2),
+/// reserve bps (2), ceiling (16), start (16), end (1: 0 draw, 1 roll and the game (4))), then
+/// balance, reserve, fed, rolled in, won, ended (16 each), wins (8), and its last players: count
+/// (4) and each account (32) and what it fed the pool on show (16).
+pub fn jackpot_pool(p: &mine_kernel::JackpotPool) -> Vec<u8> {
+    let mut w = Writer::default();
+    write_terms(&mut w, &p.terms);
+    w.u128(p.balance);
+    w.u128(p.reserve);
+    w.u128(p.fed);
+    w.u128(p.rolled_in);
+    w.u128(p.won);
+    w.u128(p.ended);
+    w.u64(p.wins);
+    w.count(p.last.len());
+    for (a, fed) in &p.last {
+        w.fixed(&a.0);
+        w.u128(*fed);
+    }
+    w.0
+}
+
+/// A jackpot pool from its leaf.
+pub fn read_jackpot_pool(bytes: &[u8]) -> Option<mine_kernel::JackpotPool> {
+    let mut r = Reader::new(bytes);
+    let terms = read_terms(&mut r)?;
+    let mut p = mine_kernel::JackpotPool {
+        terms,
+        balance: r.u128()?,
+        reserve: r.u128()?,
+        fed: r.u128()?,
+        rolled_in: r.u128()?,
+        won: r.u128()?,
+        ended: r.u128()?,
+        wins: r.u64()?,
+        last: Vec::new(),
+    };
+    for _ in 0..r.count_of(48)? {
+        p.last.push((AccountId(r.arr()?), r.u128()?));
+    }
+    r.done().then_some(p)
+}
+
+/// An account's casino day's leaf: the day (8), staked, returned, C and its remainder, taken
+/// (16 each). A leaf of another day than the chain's counts as zero.
+pub fn day_tally(t: &mine_kernel::DayTally) -> Vec<u8> {
+    let mut w = Writer::default();
+    w.u64(t.day);
+    w.u128(t.staked);
+    w.u128(t.returned);
+    w.u128(t.cost);
+    w.u128(t.cost_frac);
+    w.u128(t.taken);
+    w.0
+}
+
+/// A casino day from its leaf.
+pub fn read_day_tally(bytes: &[u8]) -> Option<mine_kernel::DayTally> {
+    let mut r = Reader::new(bytes);
+    let t = mine_kernel::DayTally {
+        day: r.u64()?,
+        staked: r.u128()?,
+        returned: r.u128()?,
+        cost: r.u128()?,
+        cost_frac: r.u128()?,
+        taken: r.u128()?,
+    };
+    r.done().then_some(t)
+}
+
+/// The Hearth's leaf: balance, given, taken (16 each), gifts, takes (8 each).
+pub fn hearth(h: &mine_kernel::Hearth) -> Vec<u8> {
+    let mut w = Writer::default();
+    w.u128(h.balance);
+    w.u128(h.given);
+    w.u128(h.taken);
+    w.u64(h.gifts);
+    w.u64(h.takes);
+    w.0
+}
+
+/// The Hearth from its leaf.
+pub fn read_hearth(bytes: &[u8]) -> Option<mine_kernel::Hearth> {
+    let mut r = Reader::new(bytes);
+    let h = mine_kernel::Hearth {
+        balance: r.u128()?,
+        given: r.u128()?,
+        taken: r.u128()?,
+        gifts: r.u64()?,
+        takes: r.u64()?,
+    };
+    r.done().then_some(h)
 }

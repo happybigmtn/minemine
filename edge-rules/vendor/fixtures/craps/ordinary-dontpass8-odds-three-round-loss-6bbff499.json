@@ -1,0 +1,172 @@
+{
+  "schema_version": 4,
+  "game_id": "craps",
+  "fixture_id": "ordinary-dontpass8-odds-three-round-loss-6bbff499",
+  "observation_mode": "normal-demo",
+  "off_come_out": true,
+  "initial": {
+    "balance_cents": 100000,
+    "active_stake_cents": 0,
+    "point": null
+  },
+  "initial_rolls": 0,
+  "initial_contracts": [],
+  "bet": {
+    "target_id": "craps.dont-pass",
+    "stake_cents": 50,
+    "terminal_shortcut": "dp"
+  },
+  "additional_bets": [],
+  "odds_edits": [],
+  "placed": {
+    "balance_cents": 99950,
+    "active_stake_cents": 50,
+    "point": null
+  },
+  "result": {
+    "dice": [
+      4,
+      4
+    ],
+    "kind": "Travel",
+    "net_cents": 0,
+    "gross_return_cents": 0
+  },
+  "settled": {
+    "balance_cents": 99950,
+    "active_stake_cents": 50,
+    "point": 8
+  },
+  "settled_contracts": [
+    {
+      "target_id": "craps.dont-pass",
+      "stake_cents": 50,
+      "odds_cents": 0,
+      "own_point": 8
+    }
+  ],
+  "component_returns_cents": {},
+  "receipt_indices": {
+    "roll": 35,
+    "fresh_state": 38
+  },
+  "source_visible_total_bet_cents": 50,
+  "source_wallet_agreement": true,
+  "subsequent_rounds": [
+    {
+      "schema_version": 4,
+      "game_id": "craps",
+      "fixture_id": "ordinary-dontpass8-odds-three-round-loss-6bbff499-round2",
+      "observation_mode": "normal-demo",
+      "off_come_out": true,
+      "initial": {
+        "balance_cents": 99950,
+        "active_stake_cents": 50,
+        "point": 8
+      },
+      "initial_rolls": 1,
+      "initial_contracts": [
+        {
+          "target_id": "craps.dont-pass",
+          "stake_cents": 50,
+          "odds_cents": 0,
+          "own_point": 8
+        }
+      ],
+      "bet": null,
+      "additional_bets": [],
+      "odds_edits": [
+        {
+          "parent_target_id": "craps.dont-pass",
+          "parent_own_point": 8,
+          "amount_cents": 50
+        }
+      ],
+      "placed": {
+        "balance_cents": 99900,
+        "active_stake_cents": 100,
+        "point": 8
+      },
+      "result": {
+        "dice": [
+          2,
+          3
+        ],
+        "kind": "Unresolved",
+        "net_cents": 0,
+        "gross_return_cents": 0
+      },
+      "settled": {
+        "balance_cents": 99900,
+        "active_stake_cents": 100,
+        "point": 8
+      },
+      "settled_contracts": [
+        {
+          "target_id": "craps.dont-pass",
+          "stake_cents": 50,
+          "odds_cents": 50,
+          "own_point": 8
+        }
+      ],
+      "component_returns_cents": {},
+      "receipt_indices": {
+        "roll": 55,
+        "fresh_state": 58
+      },
+      "source_visible_total_bet_cents": 100,
+      "source_wallet_agreement": true
+    },
+    {
+      "schema_version": 4,
+      "game_id": "craps",
+      "fixture_id": "ordinary-dontpass8-odds-three-round-loss-6bbff499-round3",
+      "observation_mode": "normal-demo",
+      "off_come_out": true,
+      "initial": {
+        "balance_cents": 99900,
+        "active_stake_cents": 100,
+        "point": 8
+      },
+      "initial_rolls": 2,
+      "initial_contracts": [
+        {
+          "target_id": "craps.dont-pass",
+          "stake_cents": 50,
+          "odds_cents": 50,
+          "own_point": 8
+        }
+      ],
+      "bet": null,
+      "additional_bets": [],
+      "odds_edits": [],
+      "placed": {
+        "balance_cents": 99900,
+        "active_stake_cents": 100,
+        "point": 8
+      },
+      "result": {
+        "dice": [
+          2,
+          6
+        ],
+        "kind": "Loss",
+        "net_cents": -100,
+        "gross_return_cents": 0
+      },
+      "settled": {
+        "balance_cents": 99900,
+        "active_stake_cents": 0,
+        "point": null
+      },
+      "settled_contracts": [],
+      "component_returns_cents": {},
+      "receipt_indices": {
+        "roll": 68,
+        "fresh_state": 71
+      },
+      "source_visible_total_bet_cents": 0,
+      "source_wallet_agreement": true
+    }
+  ]
+}

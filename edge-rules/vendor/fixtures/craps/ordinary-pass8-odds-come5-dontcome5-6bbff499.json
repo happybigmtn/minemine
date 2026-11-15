@@ -1,0 +1,123 @@
+{
+  "game_id": "craps",
+  "observation_mode": "normal-demo",
+  "variant_id": "craps.usd.rngcraps-6bbff499",
+  "source_sha256": "7978b174d8bd6140b020819de2e81ed880bd35c11f8fbd8b9d69ae205a28f458",
+  "source_build": "rngcraps.6bbff499",
+  "off_come_out": false,
+  "evidence": {
+    "index": "../../validation/catalog-comparison/craps-contract-travel-evidence.json",
+    "index_sha256": "ca86b1cf64703bd5a41064acde57fbfa5b2c3646738e959c16e96603bbcd7edd",
+    "campaign_id": "craps-travel-ordinary-v4",
+    "recording_sha256": "881d628178997da76c5d3094e2abeba4a4fae1013852c12c28d85186533048b6",
+    "network_sha256": "c54756f03d15b2f29109ee9cda89ef156153feabb33d6d3e25067f4a3c357dca"
+  },
+  "limitations": [
+    "v3 stopped before wagers at unexpected valid initialpoint8; its failure is preserved and adaptive v4 uses the actual OFF/ON state",
+    "Captured loaded build6bbff499 is separately identified from historical795c3bbe; no unobserved version or configuration closure inferred",
+    "A neutral attached-odds hold does not resolve historicalAUD-006 seven-out contradictory balances or prove odds wins/losses/rounding",
+    "Two submitted rolls only; no additional manual shooting, Come/DC odds attachment or later resolution",
+    "Source settlement state can precede visible animation; timestamped samples preserve that boundary and do not claim uninterrupted video/exact cadence"
+  ],
+  "schema_version": 3,
+  "fixture_id": "ordinary-pass8-odds-come5-dontcome5-6bbff499",
+  "initial": {
+    "balance_cents": 99950,
+    "active_stake_cents": 50,
+    "point": 8
+  },
+  "initial_rolls": 1,
+  "initial_contracts": [
+    {
+      "target_id": "craps.pass",
+      "stake_cents": 50,
+      "odds_cents": 0,
+      "own_point": 8
+    }
+  ],
+  "odds_edits": [
+    {
+      "parent_target_id": "craps.pass",
+      "parent_own_point": 8,
+      "amount_cents": 50
+    }
+  ],
+  "bet": {
+    "target_id": "craps.come",
+    "stake_cents": 50,
+    "terminal_shortcut": "c"
+  },
+  "additional_bets": [
+    {
+      "target_id": "craps.dont-come",
+      "stake_cents": 50,
+      "terminal_shortcut": "dc"
+    }
+  ],
+  "placed": {
+    "balance_cents": 99800,
+    "active_stake_cents": 200,
+    "point": 8
+  },
+  "result": {
+    "dice": [
+      1,
+      4
+    ],
+    "kind": "Mixed",
+    "net_cents": 0,
+    "gross_return_cents": 0
+  },
+  "settled": {
+    "balance_cents": 99800,
+    "active_stake_cents": 200,
+    "point": 8
+  },
+  "settled_contracts": [
+    {
+      "target_id": "craps.pass",
+      "stake_cents": 50,
+      "odds_cents": 50,
+      "own_point": 8
+    },
+    {
+      "target_id": "craps.come",
+      "stake_cents": 50,
+      "odds_cents": 0,
+      "own_point": 5
+    },
+    {
+      "target_id": "craps.dont-come",
+      "stake_cents": 50,
+      "odds_cents": 0,
+      "own_point": 5
+    }
+  ],
+  "surviving_targets": [
+    "craps.pass",
+    "craps.come",
+    "craps.dont-come"
+  ],
+  "browser_stages": [
+    "pass-opening-late-restored",
+    "pass-odds-half-accepted",
+    "come-half-accepted",
+    "dontcome-half-accepted",
+    "mixed-contracts-fresh-result",
+    "mixed-contracts-restored",
+    "mixed-contracts-late-restored"
+  ],
+  "receipt_indices": {
+    "odds": 49,
+    "come": 52,
+    "dontcome": 55,
+    "roll": 59,
+    "balances": [
+      61,
+      62,
+      63
+    ],
+    "result": 64
+  },
+  "ordinary_observation": "Table point8 and Pass8/attachedOdds50 remain held; native history explicitly names Come5/DontCome5, both50; public wallet99800 and latestbalanceversion5 amount99800 agree after bounded late observation"
+}

@@ -554,13 +554,15 @@ pub struct Session {
     pub bad: u64,
     /// The market and the stake (`island`).
     island: island::Island,
-    /// The chain's genesis time and the house's limits, from the rules this session checked:
-    /// the only clock origin and limits a casino figure shown as proven is worked out with.
-    pub casino_rules: Option<(u64, mine_kernel::HouseParams)>,
+    /// The chain's genesis time, the house's limits and the length of a day, from the rules this
+    /// session checked: the only clock origin, limits and day a casino figure shown as proven is
+    /// worked out with.
+    pub casino_rules: Option<(u64, mine_kernel::HouseParams, u64)>,
 }
 
-/// The genesis time and the house's limits from a checked description's parameters.
-fn casino_rules(params: &Json) -> Option<(u64, mine_kernel::HouseParams)> {
+/// The genesis time, the house's limits and the day's length (`epochMs x dayEpochs`) from a
+/// checked description's parameters.
+fn casino_rules(params: &Json) -> Option<(u64, mine_kernel::HouseParams, u64)> {
     let num = |j: &Json, k: &str| -> Option<u128> {
         let v = j.get(k)?;
         v.as_str()
@@ -583,7 +585,10 @@ fn casino_rules(params: &Json) -> Option<(u64, mine_kernel::HouseParams)> {
     p.table_open_bps = bps("tableOpenBps")?;
     p.open_bps = bps("openBps")?;
     p.min_stake = num(h, "minStake")?;
-    Some((genesis_ms, p))
+    let epoch_ms = u64::try_from(num(params, "epochMs")?).ok()?;
+    let day_epochs = u64::try_from(num(params, "dayEpochs")?).ok()?;
+    let day_ms = epoch_ms.checked_mul(day_epochs).filter(|d| *d > 0)?;
+    Some((genesis_ms, p, day_ms))
 }
 
 fn text<'a>(json: &'a Json, key: &str) -> &'a str {
@@ -1132,9 +1137,65 @@ impl Session {
         self.sign(nonce, call, "houseBet", nonce)
     }
 
+    /// A choice in an open casino round (`houseAct`, call 21): signed by what signs play, nonce 0,
+    /// the round's step making each choice its own transaction.
+    pub fn house_act(&mut self, round: u64, step: u32, action: u8) -> Signed {
+        let call = Call::HouseAct(mine_house::HouseAct {
+            round,
+            step,
+            action,
+        });
+        self.sign(0, call, "houseAct", round)
+    }
+
     /// Take the MINE the house's reward index has accrued to this account's EDGE.
     pub fn house_claim(&mut self, nonce: u64) -> Signed {
         self.sign(nonce, Call::Kernel(TxBody::HouseClaim), "houseClaim", nonce)
+    }
+
+    /// Give ordinary MINE to the Hearth (`docs/build/HOUSE-API.md`, "The Hearth"). A gift, as a
+    /// tip is: a session key with the tip scope may send it inside its allowance.
+    pub fn hearth_give(&mut self, amount: u128, nonce: u64) -> Signed {
+        self.sign(
+            nonce,
+            Call::Kernel(TxBody::HearthGive { amount }),
+            "hearthGive",
+            nonce,
+        )
+    }
+
+    /// Take from the Hearth what this account's day allows.
+    pub fn hearth_take(&mut self, nonce: u64) -> Signed {
+        self.sign(nonce, Call::Kernel(TxBody::HearthTake), "hearthTake", nonce)
+    }
+
+    /// A gift of glow to an account present at the same casino game: free, nonce 0; `seq` makes
+    /// two gifts two transactions.
+    pub fn house_glow(&mut self, to: Key, game: mine_kernel::GameId, seq: u64) -> Signed {
+        let call = Call::HouseGlow(mine_house::HouseGlow {
+            to: AccountId(to),
+            game,
+            seq,
+        });
+        self.sign(0, call, "houseGlow", seq)
+    }
+
+    /// A tip at a casino game: a transfer of MINE tagged with the game
+    /// (`mine_house::state::tip_tag`), inside a session key's tip allowance.
+    pub fn house_tip(
+        &mut self,
+        to: Key,
+        game: mine_kernel::GameId,
+        amount: u128,
+        nonce: u64,
+    ) -> Signed {
+        let body = TxBody::Transfer {
+            to: AccountId(to),
+            asset: Asset::Mine,
+            amount,
+            tag: mine_house::state::tip_tag(game),
+        };
+        self.sign(nonce, Call::Kernel(body), "houseTip", nonce)
     }
 
     /// Move MINE to another account. The account's own key signs: a session key sends only

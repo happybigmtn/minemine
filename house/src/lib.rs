@@ -12,7 +12,7 @@
 //! Every game is a catalogue and a pure rules module behind one interface (`rules::Game`), drawn
 //! only through `draw::Draws`; the kernel runs rounds of one draw, rounds of many steps and
 //! shared rounds the same way for any of them. This build plays American Roulette and Dragon
-//! Tiger, the two proof games.
+//! Tiger, the two proof games, and Craps (the Adit's Ridge), a round of many rolls.
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 #![deny(clippy::float_arithmetic)]
@@ -28,4 +28,7 @@ pub mod view;
 pub use games::{Bet, GAMES};
 pub use round::{Quote, Settled};
 pub use rules::{Charge, Entry, Game, Sharing, Step, Timeout, Worst};
-pub use state::{HouseAct, HouseBet, HouseEvent, Houses, Record, Round, Shared, Stage, Totals};
+pub use state::{
+    Gifts, Glow, HouseAct, HouseBet, HouseEvent, HouseGlow, Houses, Joining, Presence, Record,
+    Round, Shared, Stage, Totals,
+};

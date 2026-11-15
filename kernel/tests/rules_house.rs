@@ -49,11 +49,16 @@ fn bet(round: u64, game: GameId, stake: Amount, max_profit: Amount, cost: Amount
         long: false,
         shared: None,
         returns: Vec::new(),
+        feed: 0,
     }
 }
 
 fn settle(round: u64, returned: Amount) -> Item {
-    Item::Table(TableInput::HouseSettle { round, returned })
+    Item::Table(TableInput::HouseSettle {
+        round,
+        returned,
+        jackpot: None,
+    })
 }
 
 /// Takes `amount` out of house cash (and the allocation) into the treasury between blocks, so
@@ -112,6 +117,7 @@ fn a_book_locks_its_stake_and_a_loss_is_house_cash() {
             decided: false,
             shared: None,
             long: false,
+            feed: 0,
         }
     );
     assert_eq!(c.s.house.open_profit, 350 * MINE);
@@ -550,10 +556,18 @@ fn the_projects_keys_and_a_delegated_key_play_no_book_and_tables_must_be_open() 
 #[test]
 fn a_casino_game_takes_books_only_while_switched_on() {
     let mut c = house();
-    // The settled genesis switches on American Roulette and Dragon Tiger only.
+    // The settled genesis switches on American Roulette, Dragon Tiger (Mist), Craps (Ridge),
+    // Crash (Evermore), Blackjack (Span), Baccarat (Zenith), Limbo (Reach), Sic Bo (Pour), Dice
+    // (Vane) and coin flip (Equinox) only.
     assert!(house::is_on(&c.s, GameId(100)) && house::is_on(&c.s, GameId(101)));
-    assert!(!house::is_on(&c.s, GameId(102)));
-    c.refuse_tx(u(1), bet(0, GameId(102), MINE, MINE, 0), Refusal::HouseShut);
+    assert!(house::is_on(&c.s, GameId(102)) && house::is_on(&c.s, GameId(103)));
+    assert!(house::is_on(&c.s, GameId(104)) && house::is_on(&c.s, GameId(105)));
+    // Limbo (Reach) and Sic Bo (Pour).
+    assert!(house::is_on(&c.s, GameId(106)) && house::is_on(&c.s, GameId(107)));
+    // Dice (Vane) and coin flip (Equinox).
+    assert!(house::is_on(&c.s, GameId(108)) && house::is_on(&c.s, GameId(109)));
+    assert!(!house::is_on(&c.s, GameId(110)));
+    c.refuse_tx(u(1), bet(0, GameId(110), MINE, MINE, 0), Refusal::HouseShut);
     // A tournament game's number is no casino game.
     c.refuse_tx(u(1), bet(0, GameId(6), MINE, MINE, 0), Refusal::HouseShut);
     c.refuse_item(
@@ -673,6 +687,7 @@ fn open_bet(round: u64, stake: Amount, most: Amount, max_profit: Amount, cost: A
         long: false,
         shared: None,
         returns: Vec::new(),
+        feed: 0,
     }
 }
 
@@ -805,6 +820,7 @@ fn no_bet_returns_more_than_a_thousand_times_and_a_long_shot_is_held_to_half_a_p
         long: true,
         shared: None,
         returns: Vec::new(),
+        feed: 0,
     };
     c.refuse_tx(u(2), long(1, 8_750 * MINE + 1), Refusal::HouseLimit);
     c.run(u(2), long(1, 8_750 * MINE));
@@ -833,6 +849,7 @@ fn a2_is_also_summed_across_the_whole_casino() {
         long: false,
         shared: None,
         returns: Vec::new(),
+        feed: 0,
     };
     let books: Vec<(AccountId, TxBody)> = (0..4)
         .map(|i| {
@@ -880,6 +897,7 @@ fn join(round: u64, stake: Amount, max_profit: Amount, returns: [Amount; 3]) -> 
         long: false,
         shared: Some(0),
         returns: returns.to_vec(),
+        feed: 0,
     }
 }
 
@@ -982,6 +1000,45 @@ fn a_refused_book_never_counts_in_its_shared_rounds_exposure() {
     c.ok(vec![settle(0, 360 * MINE), settle(1, 360 * MINE)]);
     assert_eq!(c.mine_of(u(1)), 600 * MINE);
     assert_eq!(c.mine_of(u(2)), 600 * MINE);
+}
+
+#[test]
+fn a_refused_first_book_leaves_its_rounds_number_to_the_next_book_the_kernel_accepts() {
+    // The review's case: the book that gave shared round 0 its number is refused, and the books
+    // after it in the block still join round 0; the first the kernel accepts opens it.
+    let mut c = house();
+    let broke = AccountId([77; 32]);
+    let items = vec![
+        c.tx(broke, join(0, 10 * MINE, 350 * MINE, [360 * MINE, 0, 0])),
+        c.tx(u(1), join(1, 10 * MINE, 10 * MINE, [0, 20 * MINE, 0])),
+        c.tx(u(2), join(2, 10 * MINE, 10 * MINE, [0, 0, 20 * MINE])),
+    ];
+    let effects = c.block(items);
+    assert_eq!(refusals(&effects).len(), 1);
+    assert_eq!(refusals(&effects)[0].0, 0);
+    let sh = c.s.house_shared[&0].clone();
+    // Red opened it at 10 of exposure, and black against it never shrinks it.
+    assert_eq!(
+        (sh.books, sh.staked, sh.exposure),
+        (2, 20 * MINE, 10 * MINE)
+    );
+    assert_eq!(c.s.house.next_round, 3);
+    // A number an accepted book holds, or one no book has reached, opens nothing: round 1's
+    // number is taken (below the next round), and 9 is past the book's own.
+    let mut taken = join(3, MINE, MINE, [0, 2 * MINE, 0]);
+    if let TxBody::HouseBet { shared, .. } = &mut taken {
+        *shared = Some(1);
+    }
+    c.refuse_tx(u(3), taken, Refusal::HouseRound);
+    let mut ahead = join(3, MINE, MINE, [0, 2 * MINE, 0]);
+    if let TxBody::HouseBet { shared, .. } = &mut ahead {
+        *shared = Some(9);
+    }
+    c.refuse_tx(u(3), ahead, Refusal::HouseRound);
+    // Settled together: red wins, black loses.
+    c.ok(vec![settle(2, 0), settle(1, 20 * MINE)]);
+    assert!(c.s.house_shared.is_empty());
+    assert_eq!(c.s.house.open_profit, 0);
 }
 
 mod economy {

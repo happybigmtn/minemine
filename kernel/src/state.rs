@@ -307,6 +307,9 @@ pub struct HouseRound {
     pub shared: Option<u64>,
     /// Whether one of its bets returns more than 100 times its stake (A1 at 0.5%).
     pub long: bool,
+    /// What it pays its game's jackpot pool, locked beside the stake until it settles: zero at
+    /// a game with no pool. Not the house's: it earns no EDGE and is no part of the stake.
+    pub feed: Amount,
 }
 
 /// A round that many books join, everyone watching one outcome (`docs/build/HOUSE-API.md`,
@@ -390,6 +393,100 @@ pub struct EdgeAccount {
     pub accrued_frac: u128,
     /// MINE it has claimed.
     pub claimed: Amount,
+}
+
+/// What a game's jackpot pool does when its game ends (its flag turned off and no book of it
+/// open): never anything that pays the house or the team (`docs/build/CASINO-SPEC.md`,
+/// Revision 4, "Jackpot pools").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PoolEnd {
+    /// A final must-hit draw among its last players: the whole pool and its reserve to one of
+    /// the last `jackpot::LAST` books that fed it, each in proportion to what it fed.
+    Draw,
+    /// The whole pool and its reserve go into another game's pool's reserve.
+    Roll(GameId),
+}
+
+/// A jackpot pool's terms, from its game's rules module, fixed for the pool's whole life
+/// (`docs/build/HOUSE-API.md`, "Jackpot pools").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PoolTerms {
+    /// The feed φ: what each bet pays on top of its stake, in 1/10,000 of the stake. It is not
+    /// house income and carries no expected cost: all of it returns to players through the pool.
+    pub feed_bps: u16,
+    /// Of each feed, the part that goes to the reserve that starts the next pool, in 1/10,000.
+    pub reserve_bps: u16,
+    /// M, the must-hit ceiling: the pool is certain to be won before it passes it.
+    pub ceiling: Amount,
+    /// S, the most a new pool starts at, from the reserve; below `ceiling`.
+    pub start: Amount,
+    /// What happens to it when its game ends.
+    pub end: PoolEnd,
+}
+
+/// A game's jackpot pool: a rule-bound account apart from the house. Not house cash, not
+/// equity, capacity, a tier or a close; nothing signs for it. A book that feeds it wins it with
+/// chance `delta / (ceiling - balance)` (certainly once `delta` reaches the gap), `delta` the
+/// part of its feed that goes to the pool. `balance + reserve + won + ended = fed + rolled_in`
+/// always (`invariants.rs`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JackpotPool {
+    /// Its terms.
+    pub terms: PoolTerms,
+    /// P, the pool on show: what a win pays now, with the winning book's own feed.
+    pub balance: Amount,
+    /// The reserve: what starts the next pool when this one falls.
+    pub reserve: Amount,
+    /// All the feed it has taken in.
+    pub fed: Amount,
+    /// All it has taken in from other pools that ended.
+    pub rolled_in: Amount,
+    /// All it has paid winners.
+    pub won: Amount,
+    /// All it paid out or rolled on when its game ended.
+    pub ended: Amount,
+    /// How many times it was won.
+    pub wins: u64,
+    /// The last books that fed it, oldest first, as (account, what each fed the pool on show):
+    /// those an end by `PoolEnd::Draw` is drawn among, at most `jackpot::LAST`.
+    pub last: Vec<(AccountId, Amount)>,
+}
+
+/// An account's casino day: its result against the house and the expected cost it paid since
+/// the last daily close, and what it took from the Hearth (`docs/build/HOUSE-API.md`, "The
+/// social layer"). A tally whose `day` is not the chain's day counts as all zero: every tally
+/// clears at each close, with nothing written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct DayTally {
+    /// The day it counts in.
+    pub day: u64,
+    /// Stakes of its books settled that day (feeds not included: they are not the house's).
+    pub staked: Amount,
+    /// What those books returned, the stake included, paid or queued (jackpots not included).
+    pub returned: Amount,
+    /// The expected cost C of those books, whole units: the EDGE they earned.
+    pub cost: Amount,
+    /// The rest of it, in 10^-18 of a unit.
+    pub cost_frac: u128,
+    /// What it took from the Hearth that day.
+    pub taken: Amount,
+}
+
+/// The Hearth (`docs/build/HOUSE-API.md`, "The Hearth"): a rule-bound account any account may
+/// give ordinary MINE to, and from which an account that is down on the day may take at most the
+/// expected cost it paid that day. Nothing signs for it, and nothing but a take leaves it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct Hearth {
+    /// What it holds.
+    pub balance: Amount,
+    /// All that was given to it.
+    pub given: Amount,
+    /// All that was taken from it.
+    pub taken: Amount,
+    /// How many gifts it was given.
+    pub gifts: u64,
+    /// How many takes it paid.
+    pub takes: u64,
 }
 
 /// A session key or a mandate: a key that may only buy in, with a budget set aside for it
@@ -855,6 +952,12 @@ pub struct State {
     pub house_pending: Map<u64, Amount>,
     /// The reward index after each day's close, by day.
     pub house_closes: Map<u64, u128>,
+    /// Each game's jackpot pool, by game.
+    pub house_pools: Map<GameId, JackpotPool>,
+    /// Each account's casino day, by account.
+    pub house_days: Map<AccountId, DayTally>,
+    /// The Hearth.
+    pub hearth: Hearth,
 }
 
 impl State {
@@ -947,6 +1050,9 @@ impl State {
             house_edge: Map::new(),
             house_pending: Map::new(),
             house_closes: Map::new(),
+            house_pools: Map::new(),
+            house_days: Map::new(),
+            hearth: Hearth::default(),
             params,
         };
         crate::forward::genesis(&mut state);

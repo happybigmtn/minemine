@@ -60,7 +60,68 @@ fn a_page_bets_reads_the_house_and_settles_its_edge_from_proven_leaves() {
 
     // The catalogue and a quote are the chain's own: Red at 10 MINE earns 10/19 EDGE.
     let games = Json::parse(&Page::casino_games()).unwrap();
-    assert_eq!(games.as_arr().unwrap().len(), 2);
+    // Roulette, Dragon Tiger, Ridge's Craps, Evermore's Crash, Span's Blackjack, Zenith's
+    // Baccarat, Reach's Limbo, Pour's Sic Bo, Vane's Dice and Equinox's coin flip.
+    assert_eq!(games.as_arr().unwrap().len(), 10);
+    // An Equinox round replayed in the page by the chain's rules: DAY 1 and NIGHT 2 at 1 MINE on
+    // a first flip of DAY: DAY 1 has reached its rung and may ride (×3.84 next) at 1/25 a unit;
+    // NIGHT 2 is lost. 0.02 + 0.04 EDGE credited so far.
+    let eq = Json::parse(&Page::casino_equinox(
+        r#"[{"kind":1,"amount":"1000000000000000000"},{"kind":12,"amount":"1000000000000000000"}]"#,
+        "0x00",
+    ))
+    .unwrap();
+    assert_eq!(eq.get("waiting"), Some(&Json::Bool(true)));
+    let lamps = eq.get("lamps").unwrap().as_arr().unwrap();
+    assert_eq!(lamps[0].get("fate").and_then(Json::as_str), Some("reached"));
+    assert_eq!(
+        lamps[0].get("next").and_then(Json::as_str),
+        Some("3840000000000000000")
+    );
+    assert_eq!(
+        lamps[0].get("rideEdge").and_then(Json::as_str),
+        Some("1/25")
+    );
+    assert_eq!(lamps[1].get("fate").and_then(Json::as_str), Some("lost"));
+    assert_eq!(
+        eq.get("cost").and_then(Json::as_str),
+        Some("60000000000000000")
+    );
+    // After a ride on NIGHT that lost and the round's end, the ride's C is in it too.
+    let over = Json::parse(&Page::casino_equinox(
+        r#"[{"kind":1,"amount":"1000000000000000000"},{"kind":12,"amount":"1000000000000000000"}]"#,
+        "0x001200ff",
+    ))
+    .unwrap();
+    assert_eq!(over.get("done"), Some(&Json::Bool(true)));
+    assert_eq!(over.get("returned").and_then(Json::as_str), Some("0"));
+    assert_eq!(
+        over.get("cost").and_then(Json::as_str),
+        Some("100000000000000000")
+    );
+    assert!(Json::parse(&Page::casino_equinox("[]", "0x00"))
+        .unwrap()
+        .get("error")
+        .is_some());
+    // A Ridge round replayed in the page by the chain's rules: Pass Line and YES 6 on a come-out
+    // 3 + 3 (byte 14): the Pass Line travels to 6, YES 6 wins 7:6.
+    let ridge = Json::parse(&Page::casino_craps(
+        r#"[{"kind":0,"amount":"10000000000000000000"},{"kind":7,"amount":"6000000000000000000"}]"#,
+        "0x0e",
+    ))
+    .unwrap();
+    assert_eq!(ridge.get("puck").and_then(Json::as_int), Some(6));
+    let lamps = ridge.get("lamps").unwrap().as_arr().unwrap();
+    assert_eq!(lamps[0].get("point").and_then(Json::as_int), Some(6));
+    assert_eq!(lamps[0].get("mayOdds"), Some(&Json::Bool(true)));
+    assert_eq!(
+        lamps[1].get("back").and_then(Json::as_str),
+        Some("13000000000000000000")
+    );
+    assert!(Json::parse(&Page::casino_craps("[]", "0x0e"))
+        .unwrap()
+        .get("error")
+        .is_some());
     let red = Json::parse(&Page::casino_catalogue(100)).unwrap();
     let row = &red.get("bets").unwrap().as_arr().unwrap()[153];
     assert_eq!(row.get("label").and_then(Json::as_str), Some("Red"));
@@ -224,6 +285,39 @@ fn a_page_bets_reads_the_house_and_settles_its_edge_from_proven_leaves() {
                 .to_string()
         )
     );
+    // The next daily close is proven too: the house leaf's closed day and the checked rules'
+    // genesis and day, the figure the gateway only says.
+    let day_ms = k.params.day_epochs * k.params.epoch_ms;
+    assert_eq!(
+        field(&limits, &["dayMs"]).as_str(),
+        Some(day_ms.to_string().as_str())
+    );
+    assert_eq!(k.house.closed, k.day);
+    assert_eq!(
+        field(&limits, &["nextCloseMs"]).as_str(),
+        Some(
+            (k.params.genesis_ms + (k.house.closed + 1) * day_ms)
+                .to_string()
+                .as_str()
+        )
+    );
+    // Both headrooms, A1 at 2% and at the long shots' 0.5%, are the kernel's.
+    for (name, long) in [("headroom", false), ("longHeadroom", true)] {
+        assert_eq!(
+            field(&limits, &[name]).as_str(),
+            Some(
+                mine_kernel::house::headroom(k, mine_house::games::ROULETTE, long)
+                    .to_string()
+                    .as_str()
+            ),
+            "{name}"
+        );
+    }
+    assert!(
+        mine_kernel::house::headroom(k, mine_house::games::ROULETTE, true)
+            < mine_kernel::house::headroom(k, mine_house::games::ROULETTE, false),
+        "with nothing open the long shots' room is the smaller"
+    );
     // An exposure reply that does not prove is no figure at all, never "no exposure".
     let mut forged = Json::parse(&reply(&world, &exposure_key)).unwrap();
     if let Json::Obj(ref mut m) = forged {
@@ -245,4 +339,244 @@ fn a_page_bets_reads_the_house_and_settles_its_edge_from_proven_leaves() {
     let claim = tx_of(&page.house_claim(nonce));
     assert_eq!(claim.call, Call::Kernel(mine_kernel::TxBody::HouseClaim));
     assert_eq!(claim.call.lane(), mine_node::types::Lane::General);
+}
+
+/// The casino's chain extras from a page (`docs/build/HOUSE-API.md`, "The page"): a gift to the
+/// Hearth, a take capped by the day's C, a gift of glow and a tip at a casino game, each signed in
+/// the chain's own bytes and landed; the account's casino day, the Hearth, a pool and a presence
+/// believed only from proven leaves at one height.
+#[test]
+fn a_page_gives_and_takes_at_the_hearth_glows_and_tips_and_reads_its_day_from_proven_leaves() {
+    use mine_kernel::{AccountId, MINE};
+    let mut world = World::new(local());
+    let key = world.sim.local.player_key(3);
+    let other = world.sim.local.player_key(2);
+    let me = AccountId(key_of(&key.public_key()));
+    let them = AccountId(key_of(&other.public_key()));
+    let mut page = Page::new(&world.anchor(), &key_hex(&key)).unwrap();
+    page.describe(&world.description().canonical()).unwrap();
+    let sub = Subscription {
+        on: true,
+        full: true,
+        watch: page.0.watch(),
+        ..Subscription::default()
+    };
+    let step = |world: &mut World, page: &mut Page, txs: Vec<Tx>| {
+        let message = block_message(&world.step(txs, true), &sub);
+        page.block(&message.canonical());
+    };
+    step(&mut world, &mut page, Vec::new());
+    let nonce = |world: &World| world.sim.chain.kernel.accounts[&me].nonce;
+
+    // A gift of 5 MINE to the Hearth.
+    let tx = tx_of(
+        &page
+            .hearth_give(&(5 * MINE).to_string(), nonce(&world))
+            .unwrap(),
+    );
+    assert!(
+        matches!(tx.call, Call::Kernel(mine_kernel::TxBody::HearthGive { amount }) if amount == 5 * MINE)
+    );
+    step(&mut world, &mut page, vec![tx]);
+    assert_eq!(world.sim.chain.kernel.hearth.balance, 5 * MINE);
+
+    // Books on 00 at 1 MINE until the account is down on the day, the other player at the
+    // same game beside it.
+    let bets = r#"[{"kind":37,"amount":"1000000000000000000"}]"#;
+    let theirs = Call::HouseBet(mine_house::HouseBet {
+        game: mine_house::games::ROULETTE,
+        bets: vec![mine_house::Bet {
+            kind: 0,
+            amount: MINE,
+        }],
+    });
+    for _ in 0..10 {
+        let mine_tx = tx_of(&page.house_bet(100, bets, nonce(&world)).unwrap());
+        let mut txs = world.sim.sign(vec![(&other, theirs.clone())]);
+        txs.insert(0, mine_tx);
+        step(&mut world, &mut page, txs);
+        for _ in 0..3 {
+            step(&mut world, &mut page, Vec::new());
+        }
+        let t = mine_kernel::hearth::today(&world.sim.chain.kernel, &me);
+        if t.returned < t.staked {
+            break;
+        }
+    }
+    // The day, the house and the Hearth proven at one height: down, its C paid, what it may take.
+    let k = |page: &Page, kind: &str| page.casino_key(kind, 0, "").unwrap();
+    let (bank_k, day_k, hearth_k) = (k(&page, "bank"), k(&page, "day"), k(&page, "hearth"));
+    let day = page.casino_day(
+        "",
+        &reply(&world, &bank_k),
+        &reply(&world, &day_k),
+        &reply(&world, &hearth_k),
+    );
+    assert_eq!(field(&day, &["status"]).as_str(), Some("proven"), "{day}");
+    let t = mine_kernel::hearth::today(&world.sim.chain.kernel, &me);
+    assert_eq!(
+        field(&day, &["day", "cost"]).as_str(),
+        Some(t.cost.to_string().as_str())
+    );
+    let may = mine_kernel::hearth::due(&t).min(5 * MINE);
+    assert_eq!(
+        field(&day, &["mayTake"]).as_str(),
+        Some(may.to_string().as_str())
+    );
+    assert!(may > 0 && may <= t.cost);
+    // A take lands what the day allows.
+    let before = world.sim.chain.kernel.accounts[&me].mine;
+    let tx = tx_of(&page.hearth_take(nonce(&world)));
+    step(&mut world, &mut page, vec![tx]);
+    assert_eq!(world.sim.chain.kernel.accounts[&me].mine, before + may);
+
+    // Both are present at Roulette: a gift of glow, free, and a tip tagged with the game.
+    let tx = tx_of(&page.house_glow(&hex(&them.0), 100, 7).unwrap());
+    assert!(matches!(tx.call, Call::HouseGlow(g) if g.to == them && g.seq == 7));
+    step(&mut world, &mut page, vec![tx]);
+    assert_eq!(world.sim.chain.houses.gifts(&me, &them).count, 1);
+    let gifts_k = page
+        .casino_key("gifts", 0, &format!("{}{}", hex(&me.0), hex(&them.0)))
+        .unwrap();
+    let gifts = page.read_casino(
+        "gifts",
+        0,
+        &format!("{}{}", hex(&me.0), hex(&them.0)),
+        &reply(&world, &gifts_k),
+    );
+    assert_eq!(
+        field(&gifts, &["leaf", "count"]).as_str(),
+        Some("1"),
+        "{gifts}"
+    );
+    let tx = tx_of(
+        &page
+            .house_tip(&hex(&them.0), 100, &MINE.to_string(), nonce(&world))
+            .unwrap(),
+    );
+    let Call::Kernel(mine_kernel::TxBody::Transfer { tag, .. }) = tx.call else {
+        panic!("a transfer")
+    };
+    assert_eq!(
+        mine_house::state::tip_game(tag),
+        Some(mine_house::games::ROULETTE)
+    );
+    let theirs_before = world.sim.chain.kernel.accounts[&them].mine;
+    step(&mut world, &mut page, vec![tx]);
+    assert_eq!(
+        world.sim.chain.kernel.accounts[&them].mine,
+        theirs_before + MINE
+    );
+
+    // Presence and a pool, proven: Roulette has no pool, so the pool is proven absent.
+    let presence_k = k(&page, "presence");
+    let presence = page.read_casino("presence", 0, "", &reply(&world, &presence_k));
+    assert_eq!(
+        field(&presence, &["leaf", "game"]).as_int(),
+        Some(100),
+        "{presence}"
+    );
+    let pool_k = page.casino_key("pool", 100, "").unwrap();
+    let pool = page.casino_jackpot(100, &MINE.to_string(), &reply(&world, &pool_k));
+    assert_eq!(field(&pool, &["status"]).as_str(), Some("proven"), "{pool}");
+    assert_eq!(field(&pool, &["pool"]), Json::Null);
+    // A reply for another key is refused.
+    assert_eq!(
+        field(
+            &page.casino_day(
+                "",
+                &reply(&world, &bank_k),
+                &reply(&world, &bank_k),
+                &reply(&world, &hearth_k)
+            ),
+            &["status"]
+        )
+        .as_str(),
+        Some("bad")
+    );
+}
+
+#[test]
+fn a_page_climbs_evermore_reads_the_stair_from_its_proven_leaf_and_steps_off() {
+    let mut world = World::new(local());
+    let key = world.sim.local.player_key(2);
+    let address = key_of(&key.public_key());
+    let mut page = Page::new(&world.anchor(), &key_hex(&key)).unwrap();
+    page.describe(&world.description().canonical()).unwrap();
+    let sub = Subscription {
+        on: true,
+        full: true,
+        watch: page.0.watch(),
+        ..Subscription::default()
+    };
+    let step = |world: &mut World, page: &mut Page, txs: Vec<Tx>| {
+        let message = block_message(&world.step(txs, true), &sub);
+        page.block(&message.canonical());
+    };
+    step(&mut world, &mut page, Vec::new());
+    // Evermore's catalogue: a bet for every tread, each at 3%.
+    let cat = Json::parse(&Page::casino_catalogue(103)).unwrap();
+    let rows = cat.get("bets").unwrap().as_arr().unwrap();
+    assert_eq!(rows.len(), 233);
+    assert_eq!(
+        rows[0].get("label").and_then(Json::as_str),
+        Some("Step off at ×1.03")
+    );
+    assert_eq!(rows[232].get("edge").and_then(Json::as_str), Some("3/100"));
+    // Played by hand: the book names the top.
+    let bets = r#"[{"kind":233,"amount":"2000000000000000000"}]"#;
+    let nonce = world.sim.chain.kernel.accounts[&mine_kernel::AccountId(address)].nonce;
+    let tx = tx_of(&page.house_bet(103, bets, nonce).unwrap());
+    step(&mut world, &mut page, vec![tx]);
+    let id = world.sim.chain.kernel.house.next_round - 1;
+    // The stair, proven, until it climbs: the round's leaf names it, the ladder's leaf has the
+    // treads held so far and nothing of the treads to come.
+    let mut stood = None;
+    for _ in 0..80 {
+        step(&mut world, &mut page, Vec::new());
+        let k = page.casino_key("shared", id, "").unwrap();
+        let sh = page.read_casino("shared", id, "", &reply(&world, &k));
+        assert_eq!(field(&sh, &["status"]).as_str(), Some("proven"), "{sh}");
+        let stage = field(&sh, &["leaf", "stage", "is"]);
+        let rung = field(&sh, &["leaf", "rung"]).as_int().unwrap();
+        if stage.as_str() == Some("ended") {
+            break;
+        }
+        if stage.as_str() == Some("climb") && rung >= 1 {
+            stood = Some(rung);
+            break;
+        }
+    }
+    let Some(_) = stood else {
+        // The stair fell at its first tread: the book's record says so.
+        let recent_key = page.casino_key("recent", 0, "").unwrap();
+        let recent = page.read_casino("recent", 0, "", &reply(&world, &recent_key));
+        let record = field(&recent, &["leaf"]).as_arr().unwrap()[0].clone();
+        assert_eq!(
+            record.get("returns").unwrap().as_arr().unwrap()[0].as_str(),
+            Some("0")
+        );
+        return;
+    };
+    // The step-off, signed by the page: it settles in the block it lands in.
+    let tx = tx_of(&page.house_act(id, 0, 0));
+    step(&mut world, &mut page, vec![tx]);
+    let landed = world.sim.chain.houses.shared(id).map(|s| s.rung).unwrap();
+    assert!(
+        world.sim.chain.houses.round(id).is_none(),
+        "stepped off and settled"
+    );
+    let record = world
+        .sim
+        .chain
+        .houses
+        .recent(&mine_kernel::AccountId(address))[0]
+        .clone();
+    let worth = mine_house::games::evermore::worth(landed).unwrap();
+    // It counted at the tread it landed on, unless the stair fell under it in that block.
+    let back = record.returns[0];
+    assert!(
+        back == 2 * mine_kernel::MINE * u128::from(worth) / 100 || back == 0,
+        "{back}"
+    );
 }

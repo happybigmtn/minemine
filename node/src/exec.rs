@@ -369,6 +369,9 @@ fn kernel_key(key: &KernelKey) -> Vec<u8> {
         KernelKey::HouseEdge(id) => edge_key(id),
         KernelKey::HousePending(day) => house_pending_key(*day),
         KernelKey::HouseClose(day) => house_close_key(*day),
+        KernelKey::HousePool(game) => jackpot_key(*game),
+        KernelKey::HouseDay(id) => day_key(id),
+        KernelKey::Hearth => hearth_key(),
         KernelKey::Globals => b"kg".to_vec(),
     }
 }
@@ -405,6 +408,9 @@ fn kernel_leaf(k: &Kernel, key: &KernelKey) -> Option<Vec<u8>> {
         KernelKey::HouseEdge(id) => k.house_edge.get(id).map(kcodec::edge_account),
         KernelKey::HousePending(day) => k.house_pending.get(day).map(|v| kcodec::amount_leaf(*v)),
         KernelKey::HouseClose(day) => k.house_closes.get(day).map(|v| kcodec::amount_leaf(*v)),
+        KernelKey::HousePool(game) => k.house_pools.get(game).map(kcodec::jackpot_pool),
+        KernelKey::HouseDay(id) => k.house_days.get(id).map(kcodec::day_tally),
+        KernelKey::Hearth => Some(kcodec::hearth(&k.hearth)),
         KernelKey::Globals => Some(kcodec::globals(k)),
     }
 }
@@ -447,6 +453,22 @@ pub fn house_pending_key(day: u64) -> Vec<u8> {
 /// The key of the reward index after a day's close.
 pub fn house_close_key(day: u64) -> Vec<u8> {
     key2(b"kd", &day.to_be_bytes())
+}
+
+/// The key of a casino game's jackpot pool (`docs/build/HOUSE-API.md`, "Jackpot pools").
+pub fn jackpot_key(game: mine_kernel::GameId) -> Vec<u8> {
+    key2(b"ky", &game.0.to_be_bytes())
+}
+
+/// The key of an account's casino day: its net against the house, the expected cost it paid and
+/// what it took from the Hearth since the last close.
+pub fn day_key(account: &AccountId) -> Vec<u8> {
+    key2(b"kv", &account.0)
+}
+
+/// The key of the Hearth's leaf.
+pub fn hearth_key() -> Vec<u8> {
+    b"ki".to_vec()
 }
 
 /// The key of one of the house layer's leaves: `B` and the house layer's own key
@@ -925,7 +947,7 @@ impl Chain {
         let Some(key) = tx.session else {
             let accounts = matches!(
                 tx.call,
-                Call::Play(_) | Call::HouseAct(_) | Call::Claim { .. }
+                Call::Play(_) | Call::HouseAct(_) | Call::HouseGlow(_) | Call::Claim { .. }
             );
             let own = mine_kernel::Owner::Key(tx.signer);
             return if accounts && !self.kernel.owns(&account, &own, &account, height) {
@@ -936,7 +958,9 @@ impl Chain {
         };
         let scope = match &tx.call {
             Call::Kernel(_) | Call::Enter { .. } | Call::AddOwner { .. } | Call::HouseBet(_) => 0,
-            Call::Play(_) | Call::HouseAct(_) | Call::Delay { .. } => mine_kernel::keys::PLAY,
+            Call::Play(_) | Call::HouseAct(_) | Call::HouseGlow(_) | Call::Delay { .. } => {
+                mine_kernel::keys::PLAY
+            }
             Call::Claim { .. } | Call::Answer { .. } | Call::First { .. } | Call::Beacon { .. } => {
                 mine_kernel::keys::MINE
             }
@@ -1223,6 +1247,17 @@ impl Chain {
                 .iter()
                 .map(|(d, v)| (house_close_key(*d), kcodec::amount_leaf(*v))),
         );
+        out.extend(
+            k.house_pools
+                .iter()
+                .map(|(g, p)| (jackpot_key(*g), kcodec::jackpot_pool(p))),
+        );
+        out.extend(
+            k.house_days
+                .iter()
+                .map(|(a, t)| (day_key(a), kcodec::day_tally(t))),
+        );
+        out.push((hearth_key(), kcodec::hearth(&k.hearth)));
         for key in self.houses.leaf_keys() {
             if let Some(value) = self.houses.leaf(&key) {
                 out.push((house_key(&key), value));
@@ -1348,6 +1383,14 @@ impl Chain {
                 .house_closes
                 .get(&u64::from_be_bytes(rest.try_into().ok()?))
                 .map(|v| kcodec::amount_leaf(*v)),
+            [b'k', b'y', rest @ ..] => k
+                .house_pools
+                .get(&mine_kernel::GameId(u32::from_be_bytes(
+                    rest.try_into().ok()?,
+                )))
+                .map(kcodec::jackpot_pool),
+            [b'k', b'v', rest @ ..] => k.house_days.get(&account(rest)?).map(kcodec::day_tally),
+            [b'k', b'i'] => Some(kcodec::hearth(&k.hearth)),
             [b'B', rest @ ..] => self.houses.leaf(rest),
             [b'T', rest @ ..] => self.tables.leaf(rest),
             [b'R'] => Some(self.registry.encode()),
@@ -1869,6 +1912,26 @@ impl Chain {
                                     Ok(None)
                                 }
                             }
+                        }
+                    }
+                    // A gift of glow moves no money: the casino layer checks that both accounts
+                    // are present at the game, and keeps it.
+                    Call::HouseGlow(glow) => {
+                        let used = plays.entry(tx.signer).or_default();
+                        *used += 1;
+                        if *used > rules.play_per_account_per_block {
+                            Err("node/play-quota".into())
+                        } else {
+                            let ctx = Ctx {
+                                height: block.height,
+                                time_ms: block.timestamp,
+                                next: after,
+                                seeds: &next.seeds,
+                            };
+                            next.houses
+                                .glow(&signer, glow, &ctx)
+                                .map(|()| None)
+                                .map_err(String::from)
                         }
                     }
                     // An owner is added only with its agreement, which the call that carries

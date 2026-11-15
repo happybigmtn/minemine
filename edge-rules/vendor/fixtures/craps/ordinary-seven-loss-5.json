@@ -1,0 +1,141 @@
+{
+  "schema_version": 1,
+  "fixture_id": "ordinary-seven-loss-5",
+  "observation_mode": "normal-demo",
+  "variant_id": "craps.us-ny.en-GB.usd.rngcraps-795c3bbe",
+  "scenario_id": "normal-core-seven-v3",
+  "initial": {
+    "balance_cents": 100000,
+    "active_stake_cents": 0,
+    "point": null
+  },
+  "bet": {
+    "target_id": "craps.seven",
+    "stake_cents": 50
+  },
+  "placed": {
+    "balance_cents": 99950,
+    "active_stake_cents": 50,
+    "point": null
+  },
+  "result": {
+    "dice": [
+      1,
+      4
+    ],
+    "kind": "Loss",
+    "net_cents": -50,
+    "gross_return_cents": 0
+  },
+  "settled": {
+    "balance_cents": 99950,
+    "active_stake_cents": 0,
+    "point": 5
+  },
+  "off_come_out": true,
+  "browser": {
+    "previous_dice": [
+      2,
+      5
+    ],
+    "result_origin": "received craps.state result.value dice glyphs AND current header SVG dot counts",
+    "fresh_game_id": true,
+    "submitted_chips": {
+      "Seven": 0.5
+    },
+    "losing_spots": [
+      "Seven"
+    ],
+    "winning_chips": {},
+    "locked_controls_at_submit": [
+      "undo-button",
+      "double-button"
+    ],
+    "restored_control": {
+      "role": "repeat-button",
+      "disabled": false
+    },
+    "wallet_balance": {
+      "value": 0,
+      "meaning": "real-wallet balanceUpdated, distinct from UI demo credits; not terminal balance"
+    },
+    "history": "first textual item 7 is the previous total; current dice total is 5"
+  },
+  "evidence": {
+    "root": "../../../research/evidence/craps/normal-core-seven-v3",
+    "recording": {
+      "file": "recording.json",
+      "sha256": "d82ee86b33b0efa69d7c7f63e73e6ebbe2a8cda094d6a50ebed7b28c0d6da799",
+      "frames": 321,
+      "duration_ms": 18552.111411,
+      "reduced_motion": "no-preference",
+      "precise_v8_coverage": false
+    },
+    "websocket": {
+      "file": "websocket.json",
+      "sha256": "dbe94c8acf8444627bf702d959545a6f0d40df898993dd32f52f53cbf3ef9bba",
+      "scope": "passive companion CDP; no interception or replacement"
+    },
+    "states": [
+      {
+        "file": "table-ready-state.json",
+        "sha256": "ac0409cd7bc0b2754dd447ced57c148040a281f60a58edab8d2e54c90c1f1ff2"
+      },
+      {
+        "file": "seven-place-state.json",
+        "sha256": "5fc7cab4b6ff4baf4e8cd108f14a1e0db45a5e1455a489a959b6164888036602"
+      },
+      {
+        "file": "submit-state.json",
+        "sha256": "eda3c6b24be94f47b627f54b0b9ee47971da8edfdc9decb5501669c667a9588b"
+      },
+      {
+        "file": "fresh-result-state.json",
+        "sha256": "aab8ea4dd7450a1804516b85496c9802275083f5d0564dcad55f34ec99029b9a"
+      },
+      {
+        "file": "betting-restored-state.json",
+        "sha256": "1211686cbf5f82455e1e546eb0ad71ade0723604e926d50d4463a242b88248a2"
+      }
+    ],
+    "rea": [
+      {
+        "step": "initial",
+        "operation": "capture_web_screenshot",
+        "evidence_id": "ev_3f0dd26e3dd2aa5f207d8e06af980d75faa9e9c53eaec68aa7974066a61d3200"
+      },
+      {
+        "step": "initial",
+        "operation": "inspect_web_page",
+        "evidence_id": "ev_510d5625c3ca44af5c885431225dfcab8fc537887e5fbe6902e4fec8d3f6361f"
+      },
+      {
+        "step": "seven-place",
+        "operation": "capture_web_screenshot",
+        "evidence_id": "ev_27e9ba8ffad83545949f984e23626266b46c1123f11fb7537649cd4171d0f921"
+      },
+      {
+        "step": "seven-place",
+        "operation": "inspect_web_page",
+        "evidence_id": "ev_84e2dd099ec9d46fc1ff2cd0bde0c15fbd0c9650a6e9d75a0fb205699e47de71"
+      },
+      {
+        "step": "final-rea-anchor",
+        "operation": "capture_web_screenshot",
+        "evidence_id": "ev_9c70a22d5837d20ad0172965eb8e2e76c1c77e16df8dfc72f558addd96da3a10"
+      },
+      {
+        "step": "final-rea-anchor",
+        "operation": "inspect_web_page",
+        "evidence_id": "ev_3522e0efb5080b6c1163e7724b74045c12e0e595313f75ccbee8ee0afb75c512"
+      }
+    ]
+  },
+  "limits": [
+    "single ordinary branch; no winning payout or fractional rounding witness",
+    "recording began after official launch; no continuous age-gate-to-ready claim",
+    "terminal timeline and camera flattening deliberately adapted",
+    "not REA cross-medium certification"
+  ],
+  "game_id": "craps"
+}

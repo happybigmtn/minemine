@@ -89,6 +89,8 @@ pub struct Subscription {
     pub full: bool,
     /// Whether it wants the table's leaf with its proof under each block's root.
     pub proofs: bool,
+    /// Whether it wants each block's casino presence events (`casino::presence_events`).
+    pub presence: bool,
     /// Other leaves it wants with their proofs under each block's root, by key: at most
     /// [`MAX_WATCH`]. A phone names its own account's leaf here, so that its balance and nonce
     /// are proven at every block and never taken on the gateway's word.
@@ -242,6 +244,7 @@ impl Sink for Hub {
         self.trades.observe(&published);
         self.casino
             .observe(&published.chain, &published.outcome.notes);
+        self.casino.observe_presence(&published);
         self.owners
             .lock()
             .unwrap()
@@ -513,6 +516,10 @@ impl Hub {
                         .get("proofs")
                         .and_then(Json::as_bool)
                         .unwrap_or(false),
+                    presence: request
+                        .get("presence")
+                        .and_then(Json::as_bool)
+                        .unwrap_or(false),
                     watch: request
                         .get("watch")
                         .and_then(Json::as_arr)
@@ -692,6 +699,18 @@ impl Hub {
             }
             // The casino (`casino`): figures with the keys of the leaves that prove them.
             "house" => Some(self.casino.answer(&chain)),
+            "jackpot" => {
+                let game = mine_kernel::GameId(u32::try_from(request.get("game")?.as_int()?).ok()?);
+                let stake = request
+                    .get("stake")
+                    .and_then(Json::as_str)
+                    .and_then(|s| s.parse::<u128>().ok());
+                Some(self.casino.jackpot(&chain, game, stake))
+            }
+            "presence" => {
+                let game = mine_kernel::GameId(u32::try_from(request.get("game")?.as_int()?).ok()?);
+                Some(self.casino.presence(&chain, game))
+            }
             "houseAccount" => {
                 let who = AccountId(
                     parse_hex(request.get("address")?.as_str()?)?
@@ -843,6 +862,9 @@ pub fn block_message(p: &Published, sub: &Subscription) -> Json {
     }
     if sub.full {
         pairs.push(("block", Json::from(hex(&bytes))));
+    }
+    if sub.presence {
+        pairs.push(("presence", Json::Arr(crate::casino::presence_events(p))));
     }
     if let Some(id) = sub.table {
         if let Some(table) = p.chain.tables.table(id) {

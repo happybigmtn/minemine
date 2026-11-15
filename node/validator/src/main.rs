@@ -368,7 +368,8 @@ fn main() {
             for i in 0..7 {
                 let (local, genesis) = (local.clone(), genesis.clone());
                 threads.push(thread::spawn(move || {
-                    Agent::new(&genesis, gateways(&local), i, local.bot_key(i), false).play_heat(0, newcomer as u64)
+                    Agent::new(&genesis, gateways(&local), i, local.bot_key(i), false)
+                        .play_heat(0, newcomer as u64)
                 }));
             }
             let mut probe = Conn::open(&addrs, 0);

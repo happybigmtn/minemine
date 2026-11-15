@@ -113,12 +113,13 @@ fn dt_round(name: &str, fx: &Value) -> usize {
         tiger: card(&fx["round"]["tiger"]),
     };
     let drawn = [d.dragon.rank, d.dragon.suit, d.tiger.rank, d.tiger.suit];
-    // The casino offers Dragon, Tiger and Tie; the engine's Suited Tie is left out (G20), so the
-    // book is the fixture's without it and its gross is the fixture's receipts for the three.
+    // The casino offers all four of the engine's targets (Mist adds Suited Tie), so the book is
+    // the fixture's and its gross is the fixture's receipts.
     let kind = |k: &str| match k {
         "dragon" => Some(dt::DRAGON),
         "tiger" => Some(dt::TIGER),
         "tie" => Some(dt::TIE),
+        "suited_tie" => Some(dt::SUITED_TIE),
         _ => None,
     };
     let book: Vec<Bet> = fx["book"]
@@ -137,9 +138,7 @@ fn dt_round(name: &str, fx: &Value) -> usize {
     match fx["receipts"].as_array() {
         Some(receipts) => {
             for r in receipts {
-                let Some(k) = kind(r["bet"].as_str().unwrap()) else {
-                    continue;
-                };
+                let k = kind(r["bet"].as_str().unwrap()).expect("every target is offered");
                 let i = book.iter().position(|b| b.kind == k).unwrap();
                 assert_eq!(
                     settled.returns[i],
@@ -149,18 +148,9 @@ fn dt_round(name: &str, fx: &Value) -> usize {
                 rows += 1;
             }
         }
-        // No receipts: the fixture's whole gross, less what its Suited Tie took by the engine.
         None => {
-            let suited = fx["book"]["suited_tie"].as_u64().map_or(0, |v| {
-                mine_edge_rules::dragon_tiger::settlement(
-                    mine_edge_rules::dragon_tiger::Bet::SuitedTie,
-                    u128::from(v) * CENT,
-                    d,
-                )
-                .gross
-            });
             assert_eq!(
-                settled.returned() + suited,
+                settled.returned(),
                 u128::from(fx["gross_cents"].as_u64().unwrap()) * CENT,
                 "{name}"
             );
@@ -184,7 +174,13 @@ fn dragon_tiger_books_settle_to_the_engines_fixtures() {
 
 #[test]
 fn every_bets_c_is_its_par_sheet_edge_exactly() {
-    for game in games::GAMES {
+    // The games of one draw, and Evermore's ladder, credit all of C at acceptance. Craps credits
+    // it roll by roll, and `par_ridge.rs` proves its EDGE exact over every path. Span's C has a
+    // 165-bit denominator and is credited by wide arithmetic: `par_span.rs` holds it.
+    for game in games::GAMES
+        .into_iter()
+        .filter(|g| *g != games::CRAPS && *g != games::SPAN)
+    {
         for e in games::catalogue(game) {
             for stake in [MINE / 10, MINE, 7 * MINE + MINE / 100, 1_000 * MINE] {
                 let q = round::quote(
@@ -206,7 +202,15 @@ fn every_bets_c_is_its_par_sheet_edge_exactly() {
                     e.label
                 );
                 assert_eq!(q.stake, stake);
-                assert_eq!(q.max_profit, stake * e.pays, "{game:?} {}", e.label);
+                // The best win: `pays` to 1, or exactly its ratio where it is not a whole one
+                // (Evermore's treads).
+                // Equinox's bets may all be ridden by hand to the top rung, ×836.68.
+                let best = match e.ratio {
+                    _ if game == games::EQUINOX => stake * 83_668 / 100 - stake,
+                    Some((n, d)) => stake * n / d,
+                    None => stake * e.pays,
+                };
+                assert_eq!(q.max_profit, best, "{game:?} {}", e.label);
             }
         }
     }
@@ -243,7 +247,7 @@ fn every_bets_c_is_its_par_sheet_edge_exactly() {
         (43, 415)
     );
     assert_eq!(games::catalogue(ROULETTE).len(), 159);
-    assert_eq!(games::catalogue(DRAGON_TIGER).len(), 3);
+    assert_eq!(games::catalogue(DRAGON_TIGER).len(), 4);
 }
 
 #[test]
@@ -334,12 +338,12 @@ fn a_book_is_refused_whole_for_any_bad_bet() {
         (
             DRAGON_TIGER,
             vec![Bet {
-                kind: 4,
+                kind: 5,
                 amount: MINE,
             }],
             "house/no-such-bet",
         ),
-        (mine_kernel::GameId(102), vec![ok], "house/no-such-game"),
+        (mine_kernel::GameId(131), vec![ok], "house/no-such-game"),
     ] {
         assert_eq!(round::quote(game, &bets), Err(why));
     }

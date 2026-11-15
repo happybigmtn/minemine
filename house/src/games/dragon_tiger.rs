@@ -1,6 +1,6 @@
-//! Dragon Tiger, with Tie: a round of one draw, two cards from a fresh 8-deck shoe (G19), the
-//! engine's settlement (`mine-edge-rules`). The worked example of a card game in
-//! `docs/build/HOUSE-API.md`.
+//! Dragon Tiger, with Tie and Suited Tie, the Adit's Mist: a round of one draw, two cards from a
+//! fresh 8-deck shoe (G19), the engine's settlement (`mine-edge-rules`). The worked example of a
+//! card game in `docs/build/HOUSE-API.md`.
 
 use crate::draw::Draws;
 use crate::games::{Bet, DRAGON_TIGER};
@@ -10,7 +10,8 @@ use mine_edge_rules::dragon_tiger::{self, Bet as Target, Round as Deal};
 use mine_edge_rules::law;
 use mine_kernel::GameId;
 
-/// The bet ids. Suited Tie is the engine's, and not offered (G20).
+/// The bet ids. Suited Tie, the engine's fourth target, is offered since Mist (CASINO-GAMES.md
+/// entry 11, which supersedes G20's list): its law is the engine's, 58/415.
 pub mod dt {
     /// Dragon higher, 1:1, half back on a tie.
     pub const DRAGON: u64 = 1;
@@ -18,6 +19,8 @@ pub mod dt {
     pub const TIGER: u64 = 2;
     /// Equal ranks, 11:1.
     pub const TIE: u64 = 3;
+    /// Equal ranks and suits, 50:1.
+    pub const SUITED_TIE: u64 = 4;
 }
 
 /// The decks in the shoe.
@@ -29,6 +32,7 @@ pub fn target(kind: u64) -> Option<Target> {
         dt::DRAGON => Some(Target::Dragon),
         dt::TIGER => Some(Target::Tiger),
         dt::TIE => Some(Target::Tie),
+        dt::SUITED_TIE => Some(Target::SuitedTie),
         _ => None,
     }
 }
@@ -57,7 +61,7 @@ impl Game for DragonTiger {
     }
 
     fn catalogue(&self) -> Vec<Entry> {
-        [dt::DRAGON, dt::TIGER, dt::TIE]
+        [dt::DRAGON, dt::TIGER, dt::TIE, dt::SUITED_TIE]
             .into_iter()
             .filter_map(|kind| {
                 let b = target(kind)?;
@@ -69,6 +73,7 @@ impl Game for DragonTiger {
                     mnemonic: b.mnemonic().to_string(),
                     wager: l.wager,
                     pays: b.win_multiple() - 1,
+                    ratio: None,
                     half_on_tie: matches!(b, Target::Dragon | Target::Tiger),
                     edge: l.edge,
                     removable: false,
