@@ -161,6 +161,10 @@ pub enum Refusal {
     HouseLimit,
     /// The casino game is switched off, or is not a casino game.
     HouseShut,
+    /// A jackpot pool's rule refused it: terms a pool may not have or that are not its own, a
+    /// feed that is not the pool's exact fraction of the stake, a draw that is not for the pool as
+    /// it stands, or an end of a pool whose game is on, has a book open, or has no one to pay.
+    HousePool,
 }
 
 /// Why a table's buy-ins went back in full.
@@ -476,6 +480,48 @@ pub enum Effect {
         queued: Amount,
         /// The EDGE issued for it, in whole units.
         edge: Amount,
+        /// What it won from its game's jackpot pool: not the house's, and no part of `returned`.
+        jackpot: Amount,
+    },
+    /// A settling book's feed went into its game's jackpot pool, and may have won it.
+    Jackpot {
+        /// The game.
+        game: GameId,
+        /// The book.
+        round: u64,
+        /// Who bet.
+        account: AccountId,
+        /// What it fed, the reserve's part included.
+        fed: Amount,
+        /// What it won: zero, or the whole pool with its own part.
+        won: Amount,
+        /// The pool on show after it.
+        balance: Amount,
+    },
+    /// A game that ended paid its jackpot pool out by the pool's rule.
+    JackpotEnded {
+        /// The game.
+        game: GameId,
+        /// The pool and its reserve.
+        amount: Amount,
+        /// The last player the final draw picked, for an end by draw.
+        to: Option<AccountId>,
+        /// The pool it rolled into, for an end by roll.
+        rolled: Option<GameId>,
+    },
+    /// An account gave MINE to the Hearth.
+    HearthGiven {
+        /// The giver.
+        account: AccountId,
+        /// What it gave.
+        amount: Amount,
+    },
+    /// An account that was down on the day took from the Hearth.
+    HearthTaken {
+        /// The taker.
+        account: AccountId,
+        /// What it took.
+        amount: Amount,
     },
     /// A step of an open round was drawn: C credited on what is at risk next.
     HouseStepped {

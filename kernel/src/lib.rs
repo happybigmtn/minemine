@@ -26,10 +26,12 @@ mod apply;
 mod day;
 pub mod effect;
 pub mod forward;
+pub mod hearth;
 pub mod house;
 pub mod input;
 mod instruct;
 pub mod invariants;
+pub mod jackpot;
 pub mod keys;
 mod ledger;
 mod market;
@@ -51,7 +53,7 @@ pub use apply::{apply, apply_in_place, apply_tracked, Key};
 pub use effect::{Effect, Refusal, Returned};
 pub use input::{
     Authority, Beacon, BlockInputs, ChainInput, Change, FirstCheck, HourCheck, Item, KeyGrant,
-    MinerShare, MiningClose, MinuteShares, Signed, TableInput, Tx, TxBody,
+    JackpotDraw, MinerShare, MiningClose, MinuteShares, Signed, TableInput, Tx, TxBody,
 };
 pub use keys::{Authoriser, KeyRing, Prompted, SessionKey};
 pub use mining::FIRST_CHECK_MINUTES;
@@ -62,8 +64,9 @@ pub use params::{
 };
 pub use staking::weight;
 pub use state::{
-    Account, EdgeAccount, EmberRule, Exposure, Forward, FwdBank, HouseBank, HouseRound,
-    Instructions, Position, Queued, Settled, SharedRound, Stake, State,
+    Account, DayTally, EdgeAccount, EmberRule, Exposure, Forward, FwdBank, Hearth, HouseBank,
+    HouseRound, Instructions, JackpotPool, PoolEnd, PoolTerms, Position, Queued, Settled,
+    SharedRound, Stake, State,
 };
 pub use types::{
     AccountId, Asset, GameId, Lobby, Owner, Payee, PlaceHolder, RuleAccount, Side, TableId,

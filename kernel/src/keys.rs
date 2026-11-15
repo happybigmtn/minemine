@@ -210,6 +210,10 @@ pub(crate) fn price(s: &State, body: &TxBody) -> Result<(u8, Cost), Refusal> {
         TxBody::HouseBet { most_stake, .. } => (PLAY, Cost::spend(*most_stake)),
         // A claim only brings the account's own accrued MINE into its balance.
         TxBody::HouseClaim => (PLAY, Cost::FREE),
+        // A gift to the Hearth is MINE given away, as a tip is; a take only brings in what the
+        // account's own day allows.
+        TxBody::HearthGive { amount } => (TIP, Cost::tip(*amount)),
+        TxBody::HearthTake => (PLAY, Cost::FREE),
         TxBody::Swap { sell, amount, .. } => (TRADE, Cost::spend(sold(s, *sell, *amount))),
         // A waiting swap that stakes what it buys would lock the account's MINE for a term.
         TxBody::SetWaiting {

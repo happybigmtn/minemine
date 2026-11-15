@@ -49,11 +49,16 @@ fn bet(round: u64, game: GameId, stake: Amount, max_profit: Amount, cost: Amount
         long: false,
         shared: None,
         exposure: max_profit,
+        feed: 0,
     }
 }
 
 fn settle(round: u64, returned: Amount) -> Item {
-    Item::Table(TableInput::HouseSettle { round, returned })
+    Item::Table(TableInput::HouseSettle {
+        round,
+        returned,
+        jackpot: None,
+    })
 }
 
 /// Takes `amount` out of house cash (and the allocation) into the treasury between blocks, so
@@ -112,6 +117,7 @@ fn a_book_locks_its_stake_and_a_loss_is_house_cash() {
             decided: false,
             shared: None,
             long: false,
+            feed: 0,
         }
     );
     assert_eq!(c.s.house.open_profit, 350 * MINE);
@@ -604,6 +610,7 @@ fn open_bet(round: u64, stake: Amount, most: Amount, max_profit: Amount, cost: A
         long: false,
         shared: None,
         exposure: max_profit,
+        feed: 0,
     }
 }
 
@@ -702,6 +709,7 @@ fn no_bet_returns_more_than_a_thousand_times_and_a_long_shot_is_held_to_half_a_p
         long: true,
         shared: None,
         exposure: max_profit,
+        feed: 0,
     };
     c.refuse_tx(u(2), long(1, 8_750 * MINE + 1), Refusal::HouseLimit);
     c.run(u(2), long(1, 8_750 * MINE));
@@ -730,6 +738,7 @@ fn a2_is_also_summed_across_the_whole_casino() {
         long: false,
         shared: None,
         exposure: max_profit,
+        feed: 0,
     };
     let books: Vec<(AccountId, TxBody)> = (0..4)
         .map(|i| {
@@ -777,6 +786,7 @@ fn the_books_of_a_shared_round_are_one_exposure_for_a1_and_a3() {
         long: false,
         shared: Some(0),
         exposure,
+        feed: 0,
     };
     // The first book opens shared round 0; a shared round's number is its first book's.
     c.refuse_tx(
@@ -792,6 +802,7 @@ fn the_books_of_a_shared_round_are_one_exposure_for_a1_and_a3() {
             long: false,
             shared: Some(7),
             exposure: 350 * MINE,
+            feed: 0,
         },
         Refusal::HouseRound,
     );
@@ -830,6 +841,7 @@ fn a_shared_round_pays_no_more_than_its_exposure_whatever_its_books_claim() {
         long: false,
         shared: Some(0),
         exposure,
+        feed: 0,
     };
     c.run(u(1), join(0, 350 * MINE, 350 * MINE));
     c.run(u(2), join(1, 350 * MINE, 360 * MINE));

@@ -140,6 +140,9 @@ pub struct Book {
     pub shared: Option<u64>,
     /// The shared round's exposure with it, or its own maximum profit.
     pub exposure: Amount,
+    /// What it pays its game's jackpot pool on top of its stake: exactly its pool's feed of the
+    /// stake, or zero at a game with no pool (`jackpot.rs`).
+    pub feed: Amount,
 }
 
 /// The A2 counts an hour carries: what was accepted in it, or zero for an older hour.
@@ -250,10 +253,11 @@ pub(crate) fn bet(s: &mut State, who: AccountId, b: &Book) -> Result<(), Refusal
             _ => return Err(Refusal::HouseRound),
         },
     };
+    crate::jackpot::check_feed(s, b.game, b.stake, b.feed)?;
     if admission(s, b.game, whole, added, long).is_some() {
         return Err(Refusal::HouseLimit);
     }
-    s.debit(who, b.stake)?;
+    s.debit(who, add(b.stake, b.feed))?;
     let hour = hour_of(s);
     let mut table = s.house_tables.get(&b.game).copied().unwrap_or_default();
     if table.hour != hour {
@@ -295,6 +299,7 @@ pub(crate) fn bet(s: &mut State, who: AccountId, b: &Book) -> Result<(), Refusal
             decided: false,
             shared: b.shared,
             long: b.long,
+            feed: b.feed,
         },
     );
     Ok(())
@@ -416,17 +421,20 @@ fn harvest(s: &mut State, fx: &mut Vec<Effect>) {
     }
 }
 
-/// The house layer decides a book: it returns `returned`, the stake included.
+/// The house layer decides a book: it returns `returned`, the stake included, and, at a game with
+/// a jackpot pool, its feed goes into the pool with the house layer's draw for it (`jackpot.rs`).
 pub(crate) fn settle(
     s: &mut State,
     id: u64,
     returned: Amount,
+    jackpot: Option<crate::input::JackpotDraw>,
     fx: &mut Vec<Effect>,
 ) -> Result<(), Refusal> {
     let round = *s.house_rounds.get(&id).ok_or(Refusal::HouseRound)?;
     if returned > add(round.stake, round.max_profit) {
         return Err(Refusal::HouseStake);
     }
+    let judged = crate::jackpot::judge(s, &round, jackpot)?;
     // A shared round's books together win at most its exposure, net of what its settled books
     // lost: the house layer settles a shared round's losing books first.
     if let Some(sid) = round.shared {
@@ -478,6 +486,8 @@ pub(crate) fn settle(
         }
     }
     let edge = issue(s, who, round.cost, round.cost_frac);
+    crate::hearth::count(s, who, round.stake, returned, round.cost, round.cost_frac);
+    let jackpot = judged.map_or(0, |j| crate::jackpot::feed(s, id, &round, j, fx));
     fx.push(Effect::HouseSettled {
         round: id,
         account: who,
@@ -488,6 +498,7 @@ pub(crate) fn settle(
         paid,
         queued,
         edge,
+        jackpot,
     });
     Ok(())
 }
@@ -506,7 +517,8 @@ pub(crate) fn give_back(
     }
     s.house_rounds.remove(&id);
     close_exposure(s, &round);
-    s.credit(round.account, round.stake);
+    // The stake and the feed: the pool takes a feed only from a book that settles.
+    s.credit(round.account, add(round.stake, round.feed));
     fx.push(Effect::HouseReturned {
         round: id,
         account: round.account,
