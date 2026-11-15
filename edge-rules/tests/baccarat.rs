@@ -174,23 +174,14 @@ fn every_c_is_the_enumerated_edge_on_a_fresh_shoe() {
     let p = |x: u128| frac(x as i128, total);
     assert_eq!(
         p(winners[0]),
-        (
-            player.outcomes[2].0.num as i128,
-            player.outcomes[2].0.den
-        )
+        (player.outcomes[2].0.num as i128, player.outcomes[2].0.den)
     );
     assert_eq!(
         p(winners[1]),
-        (
-            player.outcomes[1].0.num as i128,
-            player.outcomes[1].0.den
-        )
+        (player.outcomes[1].0.num as i128, player.outcomes[1].0.den)
     );
     assert_eq!(
         p(winners[2]),
-        (
-            player.outcomes[0].0.num as i128,
-            player.outcomes[0].0.den
-        )
+        (player.outcomes[0].0.num as i128, player.outcomes[0].0.den)
     );
 }

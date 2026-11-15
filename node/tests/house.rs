@@ -239,7 +239,10 @@ fn a_zenith_book_settles_by_the_engines_rule_with_suited_tie_beside_it() {
     let q = mine_house::round::quote(BACCARAT, &list).unwrap();
     assert_eq!(record.edge, q.cost);
     // Mist's Suited Tie on game 101 is taken and earns its own C, 58/415.
-    let txs = sim.sign(vec![(&player, book(DRAGON_TIGER, &[(dt::SUITED_TIE, MINE)]))]);
+    let txs = sim.sign(vec![(
+        &player,
+        book(DRAGON_TIGER, &[(dt::SUITED_TIE, MINE)]),
+    )]);
     ok(&sim.block(200, txs));
     until_settled(&mut sim);
     let record = sim

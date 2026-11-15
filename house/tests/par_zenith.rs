@@ -67,7 +67,14 @@ fn sheet() -> Vec<Row> {
 /// Every ordered run of six ranks of a fresh shoe with its weight, as twelve outcome bytes of
 /// the hand it deals (suits all spades: no bet here reads a suit).
 fn each_run(mut f: impl FnMut(&[u8], u128)) -> u128 {
-    fn walk(k: usize, w: u128, left: &mut [u128; 13], ranks: &mut [u8; 6], total: &mut u128, f: &mut dyn FnMut(&[u8], u128)) {
+    fn walk(
+        k: usize,
+        w: u128,
+        left: &mut [u128; 13],
+        ranks: &mut [u8; 6],
+        total: &mut u128,
+        f: &mut dyn FnMut(&[u8], u128),
+    ) {
         if k == 6 {
             let h = baccarat::deal(&mut ranks.iter().map(|&rank| Card { rank, suit: 0 })).unwrap();
             f(&zenith::outcome_of(&h), w);
@@ -95,12 +102,20 @@ fn the_par_sheet_is_the_chains_catalogue_and_its_enumeration() {
     let cat = game.catalogue();
     assert_eq!(cat.len(), 5);
     // A stake of 20 units makes Banker's 19:20 whole.
-    let book: Vec<Bet> = cat.iter().map(|e| Bet { kind: e.kind, amount: 20 }).collect();
+    let book: Vec<Bet> = cat
+        .iter()
+        .map(|e| Bet {
+            kind: e.kind,
+            amount: 20,
+        })
+        .collect();
     let mut back = vec![0u128; book.len()];
     let mut win = vec![0u128; book.len()];
     let mut push = vec![0u128; book.len()];
     let total = each_run(|outcome, w| {
-        let r = game.settle(&book, outcome).expect("every dealt hand settles");
+        let r = game
+            .settle(&book, outcome)
+            .expect("every dealt hand settles");
         for i in 0..book.len() {
             back[i] += w * r[i];
             win[i] += w * u128::from(r[i] > 20);
@@ -109,7 +124,10 @@ fn the_par_sheet_is_the_chains_catalogue_and_its_enumeration() {
     });
     assert_eq!(total, 4_998_398_275_503_360);
     for row in &rows {
-        let i = cat.iter().position(|e| e.kind == row.kind).expect("the row's bet");
+        let i = cat
+            .iter()
+            .position(|e| e.kind == row.kind)
+            .expect("the row's bet");
         let e = &cat[i];
         assert_eq!(e.wager, row.wager);
         let pays = match e.ratio {
@@ -117,19 +135,42 @@ fn the_par_sheet_is_the_chains_catalogue_and_its_enumeration() {
             None => format!("{}:1", e.pays),
         };
         assert_eq!(pays, row.pays, "{}", e.label);
-        assert_eq!((e.edge.num, e.edge.den), reduced(row.c.0, row.c.1), "{}", e.label);
+        assert_eq!(
+            (e.edge.num, e.edge.den),
+            reduced(row.c.0, row.c.1),
+            "{}",
+            e.label
+        );
         assert_eq!(baccarat::law(e.wager).unwrap().edge, e.edge);
-        assert_eq!(reduced(win[i], total), reduced(row.win.0, row.win.1), "{}: wins", e.label);
-        assert_eq!(reduced(push[i], total), reduced(row.push.0, row.push.1), "{}: pushes", e.label);
+        assert_eq!(
+            reduced(win[i], total),
+            reduced(row.win.0, row.win.1),
+            "{}: wins",
+            e.label
+        );
+        assert_eq!(
+            reduced(push[i], total),
+            reduced(row.push.0, row.push.1),
+            "{}: pushes",
+            e.label
+        );
         let cases = 20 * total;
-        assert_eq!(reduced(cases - back[i], cases), reduced(row.c.0, row.c.1), "{}: C by enumeration", e.label);
+        assert_eq!(
+            reduced(cases - back[i], cases),
+            reduced(row.c.0, row.c.1),
+            "{}: C by enumeration",
+            e.label
+        );
     }
 }
 
 #[test]
 fn an_outcome_names_only_a_hand_the_rule_deals() {
     let game = games::game(BACCARAT).unwrap();
-    let one = [Bet { kind: bc::PLAYER, amount: MINE }];
+    let one = [Bet {
+        kind: bc::PLAYER,
+        amount: MINE,
+    }];
     // Every class of the worst case is a hand the rule deals.
     for o in game.outcomes() {
         assert!(game.settle(&one, &o).is_some());
@@ -157,7 +198,7 @@ fn an_outcome_names_only_a_hand_the_rule_deals() {
     let mut n = 0u64;
     each_run(|o, _| {
         n += 1;
-        if n % 97 == 0 {
+        if n.is_multiple_of(97) {
             let h = zenith::hand_of(o).expect("a dealt hand");
             assert_eq!(zenith::outcome_of(&h), o);
         }
@@ -167,13 +208,28 @@ fn an_outcome_names_only_a_hand_the_rule_deals() {
 #[test]
 fn a_book_earns_its_bets_c_and_its_worst_case_nets_the_sides() {
     let book = [
-        Bet { kind: bc::BANKER, amount: 5 * MINE },
-        Bet { kind: bc::TIE, amount: MINE },
-        Bet { kind: bc::PLAYER_TWIN, amount: MINE },
+        Bet {
+            kind: bc::BANKER,
+            amount: 5 * MINE,
+        },
+        Bet {
+            kind: bc::TIE,
+            amount: MINE,
+        },
+        Bet {
+            kind: bc::PLAYER_TWIN,
+            amount: MINE,
+        },
     ];
     let q = round::quote(BACCARAT, &book).unwrap();
     // C to the unit: each charge's exact part summed, rounded down once.
-    let e = |k: u64| games::catalogue(BACCARAT).into_iter().find(|e| e.kind == k).unwrap().edge;
+    let e = |k: u64| {
+        games::catalogue(BACCARAT)
+            .into_iter()
+            .find(|e| e.kind == k)
+            .unwrap()
+            .edge
+    };
     let (b, t, p) = (e(bc::BANKER), e(bc::TIE), e(bc::PLAYER_TWIN));
     // Least common denominator of the three.
     let lcm = |a: u128, b: u128| a / gcd(a, b) * b;
@@ -191,15 +247,33 @@ fn a_book_earns_its_bets_c_and_its_worst_case_nets_the_sides() {
     // The worst for the house: a tie with Player's twins (TIE 8, TWIN 11, BANKER pushes).
     assert_eq!(q.max_profit, 8 * MINE + 11 * MINE);
     // PLAYER and BANKER together never both win: the worst is Player's win, 1 less 1.
-    let both = [Bet { kind: bc::PLAYER, amount: MINE }, Bet { kind: bc::BANKER, amount: MINE }];
+    let both = [
+        Bet {
+            kind: bc::PLAYER,
+            amount: MINE,
+        },
+        Bet {
+            kind: bc::BANKER,
+            amount: MINE,
+        },
+    ];
     assert_eq!(round::quote(BACCARAT, &both).unwrap().max_profit, 0);
     // Banker's 19:20 on a 0.01 MINE quantum is whole: 0.13 MINE returns 0.2535.
-    let banker_win = game_settle(&[Bet { kind: bc::BANKER, amount: 13 * MINE / 100 }], &[13, 0, 13, 1, 0, 0, 9, 0, 10, 1, 0, 0]);
+    let banker_win = game_settle(
+        &[Bet {
+            kind: bc::BANKER,
+            amount: 13 * MINE / 100,
+        }],
+        &[13, 0, 13, 1, 0, 0, 9, 0, 10, 1, 0, 0],
+    );
     assert_eq!(banker_win, vec![2535 * MINE / 10_000]);
 }
 
 fn game_settle(bets: &[Bet], outcome: &[u8]) -> Vec<u128> {
-    games::game(BACCARAT).unwrap().settle(bets, outcome).unwrap()
+    games::game(BACCARAT)
+        .unwrap()
+        .settle(bets, outcome)
+        .unwrap()
 }
 
 #[test]
@@ -231,7 +305,11 @@ fn hands_from_the_seed_have_the_sheets_chances_and_draw_only_what_the_rule_calls
         twins[0] += u64::from(h.player[0].rank == h.player[1].rank);
         twins[1] += u64::from(h.banker[0].rank == h.banker[1].rank);
     }
-    let ex = [0.446_246_609_343_596_83, 0.458_597_422_632_763, 0.095_155_968_023_640_2];
+    let ex = [
+        0.446_246_609_343_596_83,
+        0.458_597_422_632_763,
+        0.095_155_968_023_640_2,
+    ];
     let x: f64 = winners
         .iter()
         .zip(ex)

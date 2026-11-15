@@ -77,7 +77,10 @@ fn the_par_sheet_is_the_chains_catalogue_and_its_enumeration() {
         })
         .collect();
     for row in &rows {
-        let e = cat.iter().find(|e| e.kind == row.kind).expect("the row's bet");
+        let e = cat
+            .iter()
+            .find(|e| e.kind == row.kind)
+            .expect("the row's bet");
         assert_eq!(e.wager, row.wager);
         assert_eq!(e.pays, row.pays);
         assert_eq!((e.edge.num, e.edge.den), reduced(row.c.0, row.c.1));
@@ -108,7 +111,12 @@ fn the_par_sheet_is_the_chains_catalogue_and_its_enumeration() {
         // Wins in 415: of 416 × 415 deals, wins / 416.
         assert_eq!(wins % 416, 0);
         assert_eq!(wins / 416, row.wins, "{}", e.label);
-        assert_eq!(reduced(back, 2 * cases), reduced(row.ret.0, row.ret.1), "{}", e.label);
+        assert_eq!(
+            reduced(back, 2 * cases),
+            reduced(row.ret.0, row.ret.1),
+            "{}",
+            e.label
+        );
         assert_eq!(
             reduced(2 * cases - back, 2 * cases),
             reduced(row.c.0, row.c.1),
