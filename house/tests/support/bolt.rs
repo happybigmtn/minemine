@@ -48,8 +48,11 @@ pub static TEMPERS: [Lightning; 2] = [
     },
 ];
 
-/// Each bet: kind, label, hundredths returned on a win, digits it wins on, C per unit.
-const BETS: [(u64, &str, u128, &[u8], (u128, u128)); 4] = [
+/// A bet of the fixture: kind, label, hundredths returned on a win, digits it wins on, C per unit.
+type Row = (u64, &'static str, u128, &'static [u8], (u128, u128));
+
+/// Each bet.
+const BETS: [Row; 4] = [
     (LOW_CALM, "Low", 196, &[0, 1, 2, 3, 4], (1, 50)),
     (LOW_STRUCK, "Low struck", 171, &[0, 1, 2, 3, 4], (253, 10_000)),
     (HIGH_STORM, "High storm", 164, &[5, 6, 7, 8, 9], (121, 5_000)),
