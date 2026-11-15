@@ -1370,8 +1370,8 @@ fn the_house_and_an_accounts_edge_are_served_with_the_keys_that_prove_them() {
     let key = house.get("bankKey").and_then(Json::as_str).unwrap();
     assert_eq!(parse_hex(key).unwrap(), mine_node::exec::house_bank_key());
     let games = house.get("games").and_then(Json::as_arr).unwrap();
-    // Roulette, Dragon Tiger and Ridge's Craps.
-    assert_eq!(games.len(), 3);
+    // Roulette, Dragon Tiger, Ridge's Craps and Evermore's Crash.
+    assert_eq!(games.len(), 4);
     assert_eq!(
         games[2]
             .get("largest")

@@ -413,8 +413,9 @@ impl HouseParams {
             table_open_bps: 1_000,
             open_bps: 10_000,
             min_stake: MINE / 10,
-            // American Roulette (100), Dragon Tiger (101) and Craps, the Adit's Ridge (102).
-            games: 0b111,
+            // American Roulette (100), Dragon Tiger (101), Craps, the Adit's Ridge (102), and
+            // Crash, the Adit's Evermore (103).
+            games: 0b1111,
             round_max_ms: 3_600_000,
         }
     }

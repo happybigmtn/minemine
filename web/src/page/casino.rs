@@ -99,7 +99,8 @@ impl Page {
     /// The key (hex) of a casino leaf: `bank` (the house), `edge` (an account's EDGE; `account`
     /// hex, or empty for this one), `close` and `pending` (by day), `queue` (by entry),
     /// `exposure` (by game), `totals` (an account's at a game), `recent` (an account's last
-    /// rounds), `round` (an open round of the casino layer), `book` (an open book's money),
+    /// rounds), `round` (an open round of the casino layer), `shared` (an open shared round or
+    /// ladder, by its number), `book` (an open book's money),
     /// `pool` (a game's jackpot pool), `day` (an account's casino day), `hearth`, `presence` (an
     /// account's), `glow` (an account's inbox of glow) or `gifts` (`account` is the giver's hex
     /// then the receiver's).
@@ -139,6 +140,7 @@ impl Page {
             }
             "recent" => exec::house_key(&mine_house::state::recent_key(&who)),
             "round" => exec::house_key(&mine_house::state::round_key(number)),
+            "shared" => exec::house_key(&mine_house::state::shared_key(number)),
             "book" => exec::house_round_key(number),
             "pool" => exec::jackpot_key(GameId(number as u32)),
             "day" => exec::day_key(&who),
@@ -190,6 +192,7 @@ impl Page {
                     .collect(),
             ),
             "round" => view::round(&mine_house::state::decode_round(bytes).ok_or_else(no)?),
+            "shared" => view::shared(&mine_house::state::decode_shared(bytes).ok_or_else(no)?),
             "book" => {
                 let b = kcodec::read_house_round(bytes).ok_or_else(no)?;
                 Json::obj([

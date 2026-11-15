@@ -20,6 +20,11 @@
 //!   [`Game::timeout`]).
 //! - **A shared round** ([`Game::sharing`]): any number of books join one round in a window and
 //!   watch one outcome; they are one exposure.
+//! - **A shared ladder** (`Sharing::Ladder`, Crash): books join one round in a window, then it
+//!   climbs one rung a block ([`Game::rung`], [`Game::top`]); each book leaves at its automatic
+//!   rung ([`Game::leaves_at`]) or by a step-off, and settles on [`ladder_outcome`] by
+//!   [`Game::settle`]. [`Game::outcomes`] are the ladder's ends, each with every book leaving at
+//!   the last rung before it, so the kernel's exposure is every book's best together.
 //! - **A jackpot pool** ([`Game::jackpot`]): the game declares its pool's terms (the feed on top
 //!   of each stake, the reserve's share, the must-hit ceiling, the most a new pool starts at, the
 //!   end rule) and, if it has one, which outcomes light it ([`Game::lights`]). The kernel holds the
@@ -113,7 +118,43 @@ pub enum Sharing {
         /// How long a shared round takes books.
         window_ms: u64,
     },
+    /// A shared ladder (CASINO-SPEC Revision 3, Crash): books join one round for `window_ms`
+    /// from its first; then one rung a block, each rung's survival drawn from the seed of the
+    /// view after the block before ([`Game::rung`]). A book leaves at its own automatic rung
+    /// ([`Game::leaves_at`]), at the top ([`Game::top`]), or by a step-off (`houseAct` 0) that
+    /// counts at the rung it stands on when it lands, which is before the next rung's seed
+    /// exists. Every book of the round is one exposure, as for `Shared`.
+    Ladder {
+        /// How long a ladder takes books before it climbs.
+        window_ms: u64,
+    },
 }
+
+/// A ladder book's outcome, as its record keeps it: the rung the ladder fell at, then the rung
+/// the book stepped off at by hand, two bytes each, big-endian, [`LADDER_NONE`] for none (it had
+/// not fallen when the book left; the book did not step off by hand).
+pub fn ladder_outcome(fell: Option<u32>, off: Option<u32>) -> Vec<u8> {
+    let two = |x: Option<u32>| {
+        let v = x.map_or(LADDER_NONE, |v| v.min(u32::from(LADDER_NONE - 1)) as u16);
+        v.to_be_bytes()
+    };
+    [two(fell), two(off)].concat()
+}
+
+/// A ladder outcome read back: the rung it fell at and the rung stepped off at, `None` for none.
+pub fn ladder_read(outcome: &[u8]) -> Option<(Option<u32>, Option<u32>)> {
+    let [a, b, c, d] = *outcome else {
+        return None;
+    };
+    let one = |v: u16| (v != LADDER_NONE).then_some(u32::from(v));
+    Some((
+        one(u16::from_be_bytes([a, b])),
+        one(u16::from_be_bytes([c, d])),
+    ))
+}
+
+/// "None" in a ladder outcome.
+pub const LADDER_NONE: u16 = 0xFFFF;
 
 /// A casino game: its catalogue and its pure rules.
 pub trait Game: Sync {
@@ -227,6 +268,22 @@ pub trait Game: Sync {
     /// no EDGE and the catalogue's C is on the stake alone.
     fn jackpot(&self) -> Option<PoolTerms> {
         None
+    }
+
+    /// A ladder's rung `n` (1 and up): whether it holds, drawn from the draws of the block that
+    /// reveals it, conditional on rung `n - 1` having held. `None` above the top.
+    fn rung(&self, _n: u32, _draws: &mut Draws) -> Option<bool> {
+        None
+    }
+
+    /// A ladder's top rung: a book still on it there steps off there.
+    fn top(&self) -> u32 {
+        0
+    }
+
+    /// The rung at which a ladder book has left by itself: its highest automatic step-off.
+    fn leaves_at(&self, _bets: &[Bet]) -> u32 {
+        0
     }
 
     /// Whether a decided outcome lights the game's pool by its rules: the book that shows it wins

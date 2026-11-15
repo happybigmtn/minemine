@@ -307,6 +307,14 @@ pub fn shared(s: &Shared) -> Json {
             let [t, v] = seed(&target);
             Json::obj([("is", Json::Str("seed".into())), t, v])
         }
+        Joining::Climb { target } => {
+            let [t, v] = seed(&target);
+            Json::obj([("is", Json::Str("climb".into())), t, v])
+        }
+        Joining::Ended { until_ms } => Json::obj([
+            ("is", Json::Str("ended".into())),
+            ("untilMs", Json::Str(until_ms.to_string())),
+        ]),
     };
     Json::obj([
         ("id", Json::Str(s.id.to_string())),
@@ -316,6 +324,7 @@ pub fn shared(s: &Shared) -> Json {
             Json::Arr(s.books.iter().map(|b| Json::Str(b.to_string())).collect()),
         ),
         ("exposure", amount(s.exposure)),
+        ("rung", Json::Int(i64::from(s.rung))),
         ("stage", stage),
     ])
 }

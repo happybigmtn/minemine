@@ -184,8 +184,8 @@ fn dragon_tiger_books_settle_to_the_engines_fixtures() {
 
 #[test]
 fn every_bets_c_is_its_par_sheet_edge_exactly() {
-    // The games of one draw credit all of C at acceptance. Craps credits it roll by roll, and
-    // `par_ridge.rs` proves its EDGE exact over every path.
+    // The games of one draw, and Evermore's ladder, credit all of C at acceptance. Craps credits
+    // it roll by roll, and `par_ridge.rs` proves its EDGE exact over every path.
     for game in games::GAMES.into_iter().filter(|g| *g != games::CRAPS) {
         for e in games::catalogue(game) {
             for stake in [MINE / 10, MINE, 7 * MINE + MINE / 100, 1_000 * MINE] {
@@ -208,7 +208,13 @@ fn every_bets_c_is_its_par_sheet_edge_exactly() {
                     e.label
                 );
                 assert_eq!(q.stake, stake);
-                assert_eq!(q.max_profit, stake * e.pays, "{game:?} {}", e.label);
+                // The best win: `pays` to 1, or exactly its ratio where it is not a whole one
+                // (Evermore's treads).
+                let best = match e.ratio {
+                    Some((n, d)) => stake * n / d,
+                    None => stake * e.pays,
+                };
+                assert_eq!(q.max_profit, best, "{game:?} {}", e.label);
             }
         }
     }

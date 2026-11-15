@@ -49,6 +49,7 @@ fn bet(round: u64, game: GameId, stake: Amount, max_profit: Amount, cost: Amount
         long: false,
         shared: None,
         returns: Vec::new(),
+        feed: 0,
     }
 }
 
@@ -555,11 +556,12 @@ fn the_projects_keys_and_a_delegated_key_play_no_book_and_tables_must_be_open() 
 #[test]
 fn a_casino_game_takes_books_only_while_switched_on() {
     let mut c = house();
-    // The settled genesis switches on American Roulette, Dragon Tiger and Craps (Ridge) only.
+    // The settled genesis switches on American Roulette, Dragon Tiger, Craps (Ridge) and Crash
+    // (Evermore) only.
     assert!(house::is_on(&c.s, GameId(100)) && house::is_on(&c.s, GameId(101)));
-    assert!(house::is_on(&c.s, GameId(102)));
-    assert!(!house::is_on(&c.s, GameId(103)));
-    c.refuse_tx(u(1), bet(0, GameId(103), MINE, MINE, 0), Refusal::HouseShut);
+    assert!(house::is_on(&c.s, GameId(102)) && house::is_on(&c.s, GameId(103)));
+    assert!(!house::is_on(&c.s, GameId(104)));
+    c.refuse_tx(u(1), bet(0, GameId(104), MINE, MINE, 0), Refusal::HouseShut);
     // A tournament game's number is no casino game.
     c.refuse_tx(u(1), bet(0, GameId(6), MINE, MINE, 0), Refusal::HouseShut);
     c.refuse_item(
@@ -679,6 +681,7 @@ fn open_bet(round: u64, stake: Amount, most: Amount, max_profit: Amount, cost: A
         long: false,
         shared: None,
         returns: Vec::new(),
+        feed: 0,
     }
 }
 
@@ -811,6 +814,7 @@ fn no_bet_returns_more_than_a_thousand_times_and_a_long_shot_is_held_to_half_a_p
         long: true,
         shared: None,
         returns: Vec::new(),
+        feed: 0,
     };
     c.refuse_tx(u(2), long(1, 8_750 * MINE + 1), Refusal::HouseLimit);
     c.run(u(2), long(1, 8_750 * MINE));
@@ -839,6 +843,7 @@ fn a2_is_also_summed_across_the_whole_casino() {
         long: false,
         shared: None,
         returns: Vec::new(),
+        feed: 0,
     };
     let books: Vec<(AccountId, TxBody)> = (0..4)
         .map(|i| {

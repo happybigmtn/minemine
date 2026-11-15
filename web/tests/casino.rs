@@ -60,8 +60,8 @@ fn a_page_bets_reads_the_house_and_settles_its_edge_from_proven_leaves() {
 
     // The catalogue and a quote are the chain's own: Red at 10 MINE earns 10/19 EDGE.
     let games = Json::parse(&Page::casino_games()).unwrap();
-    // Roulette, Dragon Tiger and Ridge's Craps.
-    assert_eq!(games.as_arr().unwrap().len(), 3);
+    // Roulette, Dragon Tiger, Ridge's Craps and Evermore's Crash.
+    assert_eq!(games.as_arr().unwrap().len(), 4);
     // A Ridge round replayed in the page by the chain's rules: Pass Line and YES 6 on a come-out
     // 3 + 3 (byte 14): the Pass Line travels to 6, YES 6 wins 7:6.
     let ridge = Json::parse(&Page::casino_craps(
@@ -73,8 +73,14 @@ fn a_page_bets_reads_the_house_and_settles_its_edge_from_proven_leaves() {
     let lamps = ridge.get("lamps").unwrap().as_arr().unwrap();
     assert_eq!(lamps[0].get("point").and_then(Json::as_int), Some(6));
     assert_eq!(lamps[0].get("mayOdds"), Some(&Json::Bool(true)));
-    assert_eq!(lamps[1].get("back").and_then(Json::as_str), Some("13000000000000000000"));
-    assert!(Json::parse(&Page::casino_craps("[]", "0x0e")).unwrap().get("error").is_some());
+    assert_eq!(
+        lamps[1].get("back").and_then(Json::as_str),
+        Some("13000000000000000000")
+    );
+    assert!(Json::parse(&Page::casino_craps("[]", "0x0e"))
+        .unwrap()
+        .get("error")
+        .is_some());
     let red = Json::parse(&Page::casino_catalogue(100)).unwrap();
     let row = &red.get("bets").unwrap().as_arr().unwrap()[153];
     assert_eq!(row.get("label").and_then(Json::as_str), Some("Red"));
@@ -413,5 +419,90 @@ fn a_page_gives_and_takes_at_the_hearth_glows_and_tips_and_reads_its_day_from_pr
         )
         .as_str(),
         Some("bad")
+    );
+}
+
+#[test]
+fn a_page_climbs_evermore_reads_the_stair_from_its_proven_leaf_and_steps_off() {
+    let mut world = World::new(local());
+    let key = world.sim.local.player_key(2);
+    let address = key_of(&key.public_key());
+    let mut page = Page::new(&world.anchor(), &key_hex(&key)).unwrap();
+    page.describe(&world.description().canonical()).unwrap();
+    let sub = Subscription {
+        on: true,
+        full: true,
+        watch: page.0.watch(),
+        ..Subscription::default()
+    };
+    let step = |world: &mut World, page: &mut Page, txs: Vec<Tx>| {
+        let message = block_message(&world.step(txs, true), &sub);
+        page.block(&message.canonical());
+    };
+    step(&mut world, &mut page, Vec::new());
+    // Evermore's catalogue: a bet for every tread, each at 3%.
+    let cat = Json::parse(&Page::casino_catalogue(103)).unwrap();
+    let rows = cat.get("bets").unwrap().as_arr().unwrap();
+    assert_eq!(rows.len(), 233);
+    assert_eq!(
+        rows[0].get("label").and_then(Json::as_str),
+        Some("Step off at ×1.03")
+    );
+    assert_eq!(rows[232].get("edge").and_then(Json::as_str), Some("3/100"));
+    // Played by hand: the book names the top.
+    let bets = r#"[{"kind":233,"amount":"2000000000000000000"}]"#;
+    let nonce = world.sim.chain.kernel.accounts[&mine_kernel::AccountId(address)].nonce;
+    let tx = tx_of(&page.house_bet(103, bets, nonce).unwrap());
+    step(&mut world, &mut page, vec![tx]);
+    let id = world.sim.chain.kernel.house.next_round - 1;
+    // The stair, proven, until it climbs: the round's leaf names it, the ladder's leaf has the
+    // treads held so far and nothing of the treads to come.
+    let mut stood = None;
+    for _ in 0..80 {
+        step(&mut world, &mut page, Vec::new());
+        let k = page.casino_key("shared", id, "").unwrap();
+        let sh = page.read_casino("shared", id, "", &reply(&world, &k));
+        assert_eq!(field(&sh, &["status"]).as_str(), Some("proven"), "{sh}");
+        let stage = field(&sh, &["leaf", "stage", "is"]);
+        let rung = field(&sh, &["leaf", "rung"]).as_int().unwrap();
+        if stage.as_str() == Some("ended") {
+            break;
+        }
+        if stage.as_str() == Some("climb") && rung >= 1 {
+            stood = Some(rung);
+            break;
+        }
+    }
+    let Some(_) = stood else {
+        // The stair fell at its first tread: the book's record says so.
+        let recent_key = page.casino_key("recent", 0, "").unwrap();
+        let recent = page.read_casino("recent", 0, "", &reply(&world, &recent_key));
+        let record = field(&recent, &["leaf"]).as_arr().unwrap()[0].clone();
+        assert_eq!(
+            record.get("returns").unwrap().as_arr().unwrap()[0].as_str(),
+            Some("0")
+        );
+        return;
+    };
+    // The step-off, signed by the page: it settles in the block it lands in.
+    let tx = tx_of(&page.house_act(id, 0, 0));
+    step(&mut world, &mut page, vec![tx]);
+    let landed = world.sim.chain.houses.shared(id).map(|s| s.rung).unwrap();
+    assert!(
+        world.sim.chain.houses.round(id).is_none(),
+        "stepped off and settled"
+    );
+    let record = world
+        .sim
+        .chain
+        .houses
+        .recent(&mine_kernel::AccountId(address))[0]
+        .clone();
+    let worth = mine_house::games::evermore::worth(landed).unwrap();
+    // It counted at the tread it landed on, unless the stair fell under it in that block.
+    let back = record.returns[0];
+    assert!(
+        back == 2 * mine_kernel::MINE * u128::from(worth) / 100 || back == 0,
+        "{back}"
     );
 }
