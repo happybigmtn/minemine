@@ -53,7 +53,28 @@ pub fn entry(e: &Entry) -> Json {
         ("halfBackOnTie", Json::Bool(e.half_on_tie)),
         ("edge", frac(e.edge.num, e.edge.den)),
         ("removable", Json::Bool(e.removable)),
+        ("law", law(e.wager)),
     ])
+}
+
+/// A bet's law from its par-sheet row, where the row is one of a round of one draw: each net per
+/// unit and its exact chance, so a screen shows the true chance of each outcome. Null otherwise.
+fn law(wager: &str) -> Json {
+    mine_edge_rules::law::law(wager)
+        .or_else(|| mine_edge_rules::baccarat::law(wager))
+        .map_or(Json::Null, |l| {
+            Json::Arr(
+                l.outcomes
+                    .iter()
+                    .map(|(p, n)| {
+                        Json::obj([
+                            ("p", frac(p.num, p.den)),
+                            ("net", Json::Str(format!("{}/{}", n.num, n.den))),
+                        ])
+                    })
+                    .collect(),
+            )
+        })
 }
 
 /// A game's whole catalogue, with its limits: what an agent needs to play it.

@@ -113,12 +113,13 @@ fn dt_round(name: &str, fx: &Value) -> usize {
         tiger: card(&fx["round"]["tiger"]),
     };
     let drawn = [d.dragon.rank, d.dragon.suit, d.tiger.rank, d.tiger.suit];
-    // The casino offers Dragon, Tiger and Tie; the engine's Suited Tie is left out (G20), so the
-    // book is the fixture's without it and its gross is the fixture's receipts for the three.
+    // The casino offers all four of the engine's targets (Mist adds Suited Tie), so the book is
+    // the fixture's and its gross is the fixture's receipts.
     let kind = |k: &str| match k {
         "dragon" => Some(dt::DRAGON),
         "tiger" => Some(dt::TIGER),
         "tie" => Some(dt::TIE),
+        "suited_tie" => Some(dt::SUITED_TIE),
         _ => None,
     };
     let book: Vec<Bet> = fx["book"]
@@ -137,9 +138,7 @@ fn dt_round(name: &str, fx: &Value) -> usize {
     match fx["receipts"].as_array() {
         Some(receipts) => {
             for r in receipts {
-                let Some(k) = kind(r["bet"].as_str().unwrap()) else {
-                    continue;
-                };
+                let k = kind(r["bet"].as_str().unwrap()).expect("every target is offered");
                 let i = book.iter().position(|b| b.kind == k).unwrap();
                 assert_eq!(
                     settled.returns[i],
@@ -149,18 +148,9 @@ fn dt_round(name: &str, fx: &Value) -> usize {
                 rows += 1;
             }
         }
-        // No receipts: the fixture's whole gross, less what its Suited Tie took by the engine.
         None => {
-            let suited = fx["book"]["suited_tie"].as_u64().map_or(0, |v| {
-                mine_edge_rules::dragon_tiger::settlement(
-                    mine_edge_rules::dragon_tiger::Bet::SuitedTie,
-                    u128::from(v) * CENT,
-                    d,
-                )
-                .gross
-            });
             assert_eq!(
-                settled.returned() + suited,
+                settled.returned(),
                 u128::from(fx["gross_cents"].as_u64().unwrap()) * CENT,
                 "{name}"
             );
@@ -255,7 +245,7 @@ fn every_bets_c_is_its_par_sheet_edge_exactly() {
         (43, 415)
     );
     assert_eq!(games::catalogue(ROULETTE).len(), 159);
-    assert_eq!(games::catalogue(DRAGON_TIGER).len(), 3);
+    assert_eq!(games::catalogue(DRAGON_TIGER).len(), 4);
 }
 
 #[test]
@@ -346,7 +336,7 @@ fn a_book_is_refused_whole_for_any_bad_bet() {
         (
             DRAGON_TIGER,
             vec![Bet {
-                kind: 4,
+                kind: 5,
                 amount: MINE,
             }],
             "house/no-such-bet",
