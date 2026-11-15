@@ -280,7 +280,7 @@ impl Page {
             if h1 != h2 {
                 return Err("the house and the exposure were proven at different heights".into());
             }
-            let (genesis_ms, params) = self
+            let (genesis_ms, params, day_ms) = self
                 .0
                 .casino_rules
                 .ok_or("the chain's rules are not checked yet")?;
@@ -302,6 +302,14 @@ impl Page {
                 m.insert("status".into(), Json::from("proven"));
                 m.insert("height".into(), Json::Int(h1 as i64));
                 m.insert("timeMs".into(), Json::from(time_ms.to_string()));
+                // The next daily close, from the proven house leaf's last closed day and the
+                // checked rules' genesis and day: the first block at or after it closes the day.
+                let next = (house.closed + 1)
+                    .checked_mul(day_ms)
+                    .and_then(|t| t.checked_add(genesis_ms))
+                    .ok_or("the next close is past the clock")?;
+                m.insert("dayMs".into(), Json::from(day_ms.to_string()));
+                m.insert("nextCloseMs".into(), Json::from(next.to_string()));
             }
             Ok(j)
         })();

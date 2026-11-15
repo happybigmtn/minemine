@@ -285,6 +285,18 @@ fn a_page_bets_reads_the_house_and_settles_its_edge_from_proven_leaves() {
                 .to_string()
         )
     );
+    // The next daily close is proven too: the house leaf's closed day and the checked rules'
+    // genesis and day, the figure the gateway only says.
+    let day_ms = k.params.day_epochs * k.params.epoch_ms;
+    assert_eq!(
+        field(&limits, &["dayMs"]).as_str(),
+        Some(day_ms.to_string().as_str())
+    );
+    assert_eq!(k.house.closed, k.day);
+    assert_eq!(
+        field(&limits, &["nextCloseMs"]).as_str(),
+        Some((k.params.genesis_ms + (k.house.closed + 1) * day_ms).to_string().as_str())
+    );
     // Both headrooms, A1 at 2% and at the long shots' 0.5%, are the kernel's.
     for (name, long) in [("headroom", false), ("longHeadroom", true)] {
         assert_eq!(

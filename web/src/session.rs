@@ -554,13 +554,15 @@ pub struct Session {
     pub bad: u64,
     /// The market and the stake (`island`).
     island: island::Island,
-    /// The chain's genesis time and the house's limits, from the rules this session checked:
-    /// the only clock origin and limits a casino figure shown as proven is worked out with.
-    pub casino_rules: Option<(u64, mine_kernel::HouseParams)>,
+    /// The chain's genesis time, the house's limits and the length of a day, from the rules this
+    /// session checked: the only clock origin, limits and day a casino figure shown as proven is
+    /// worked out with.
+    pub casino_rules: Option<(u64, mine_kernel::HouseParams, u64)>,
 }
 
-/// The genesis time and the house's limits from a checked description's parameters.
-fn casino_rules(params: &Json) -> Option<(u64, mine_kernel::HouseParams)> {
+/// The genesis time, the house's limits and the day's length (`epochMs x dayEpochs`) from a
+/// checked description's parameters.
+fn casino_rules(params: &Json) -> Option<(u64, mine_kernel::HouseParams, u64)> {
     let num = |j: &Json, k: &str| -> Option<u128> {
         let v = j.get(k)?;
         v.as_str()
@@ -583,7 +585,10 @@ fn casino_rules(params: &Json) -> Option<(u64, mine_kernel::HouseParams)> {
     p.table_open_bps = bps("tableOpenBps")?;
     p.open_bps = bps("openBps")?;
     p.min_stake = num(h, "minStake")?;
-    Some((genesis_ms, p))
+    let epoch_ms = u64::try_from(num(params, "epochMs")?).ok()?;
+    let day_epochs = u64::try_from(num(params, "dayEpochs")?).ok()?;
+    let day_ms = epoch_ms.checked_mul(day_epochs).filter(|d| *d > 0)?;
+    Some((genesis_ms, p, day_ms))
 }
 
 fn text<'a>(json: &'a Json, key: &str) -> &'a str {
