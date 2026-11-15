@@ -157,6 +157,48 @@ fn a_page_bets_reads_the_house_and_settles_its_edge_from_proven_leaves() {
         field(&bank, &["leaf", "issuedEdge"]).as_str(),
         Some((10 * mine_kernel::MINE / 19).to_string().as_str())
     );
+    // The house's ledger for its owners, proven: Roulette's book, the day's, and the closes.
+    let ledger_key = page.casino_key("ledger", 100, "").unwrap();
+    let ledger = page.read_casino("ledger", 100, "", &reply(&world, &ledger_key));
+    assert_eq!(
+        field(&ledger, &["status"]).as_str(),
+        Some("proven"),
+        "{ledger}"
+    );
+    assert_eq!(
+        field(&ledger, &["leaf", "all", "rounds"]).as_str(),
+        Some("1")
+    );
+    assert_eq!(
+        field(&ledger, &["leaf", "today", "edge"]).as_str(),
+        Some((10 * mine_kernel::MINE / 19).to_string().as_str())
+    );
+    let today_key = page.casino_key("today", 0, "").unwrap();
+    let today = page.read_casino("today", 0, "", &reply(&world, &today_key));
+    assert_eq!(field(&today, &["leaf", "accounts"]).as_int(), Some(1));
+    assert_eq!(
+        field(&today, &["leaf", "bands"]).as_arr().map(|b| b.len()),
+        Some(11)
+    );
+    let closes_key = page.casino_key("closes", 0, "").unwrap();
+    let closes = page.read_casino("closes", 0, "", &reply(&world, &closes_key));
+    assert_eq!(
+        field(&closes, &["status"]).as_str(),
+        Some("proven"),
+        "{closes}"
+    );
+    assert_eq!(
+        field(&closes, &["leaf", "rows"]).as_arr().map(|r| r.len()),
+        Some(0)
+    );
+    let none_key = page.casino_key("ledger", 105, "").unwrap();
+    let none = page.read_casino("ledger", 105, "", &reply(&world, &none_key));
+    assert_eq!(
+        field(&none, &["leaf"]),
+        Json::Null,
+        "no book at Zenith: proven absent"
+    );
+
     // The account's last round, proven, and its settlement is the engine's on its outcome.
     let recent_key = page.casino_key("recent", 0, "").unwrap();
     let recent = page.read_casino("recent", 0, "", &reply(&world, &recent_key));
@@ -283,6 +325,24 @@ fn a_page_bets_reads_the_house_and_settles_its_edge_from_proven_leaves() {
             mine_house::view::largest_stake(k, mine_house::games::ROULETTE, 153)
                 .unwrap()
                 .to_string()
+        )
+    );
+    // How full A2 to A4 are, as the kernel counts them.
+    let cap = mine_kernel::house::capacity(k);
+    assert_eq!(
+        field(&limits, &["load", "capacity"]).as_str(),
+        Some(cap.to_string().as_str())
+    );
+    assert_eq!(
+        field(&limits, &["load", "open", "used"]).as_str(),
+        Some(k.house.open_profit.to_string().as_str())
+    );
+    assert_eq!(
+        field(&limits, &["load", "tableOpen", "cap"]).as_str(),
+        Some(
+            mine_kernel::num::part(cap, k.params.house.table_open_bps)
+                .to_string()
+                .as_str()
         )
     );
     // The next daily close is proven too: the house leaf's closed day and the checked rules'

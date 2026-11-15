@@ -377,6 +377,8 @@ pub struct Houses {
     gifts: BTreeMap<(AccountId, AccountId), Gifts>,
     /// Pools whose game ended, each with the view whose seed draws its final draw.
     ending: BTreeMap<GameId, SeedId>,
+    /// The house's ledger for its owners (`ledger.rs`).
+    ledger: crate::ledger::Ledger,
     next_round: u64,
     prepared: Vec<Prepared>,
     raising: Vec<Raising>,
@@ -458,11 +460,14 @@ impl Houses {
     pub fn with(registry: Registry) -> Houses {
         let mut dirty = BTreeSet::new();
         dirty.insert(GLOBALS.to_vec());
+        dirty.insert(crate::ledger::TODAY_KEY.to_vec());
+        dirty.insert(crate::ledger::CLOSES_KEY.to_vec());
         Houses {
             registry,
             rounds: BTreeMap::new(),
             shared: BTreeMap::new(),
             totals: BTreeMap::new(),
+            ledger: crate::ledger::Ledger::default(),
             recent: BTreeMap::new(),
             presence: BTreeMap::new(),
             inbox: BTreeMap::new(),
@@ -551,11 +556,15 @@ impl Houses {
         keys.extend(self.presence.keys().map(presence_key));
         keys.extend(self.inbox.keys().map(inbox_key));
         keys.extend(self.gifts.keys().map(|(f, t)| gifts_key(f, t)));
+        keys.extend(self.ledger.leaf_keys());
         keys
     }
 
     /// A leaf's bytes, or none.
     pub fn leaf(&self, key: &[u8]) -> Option<Vec<u8>> {
+        if let Some(leaf) = self.ledger.leaf(key) {
+            return leaf;
+        }
         match key.split_first()? {
             (b'g', []) => Some(self.encode_globals()),
             (b'r', rest) => {
@@ -1470,6 +1479,13 @@ impl Houses {
                 queued,
             });
         }
+        let changed = self.ledger.count(kernel, effects);
+        self.dirty.extend(changed);
+    }
+
+    /// The house's ledger for its owners.
+    pub fn ledger(&self) -> &crate::ledger::Ledger {
+        &self.ledger
     }
 
     /// The globals' leaf: the next round, then each pool waiting for its final draw (game, and
@@ -1525,6 +1541,7 @@ impl Houses {
             w.fixed(&t.0);
             w.bytes(&encode_gifts(g));
         }
+        self.ledger.encode(&mut w);
         w.0
     }
 
@@ -1573,6 +1590,7 @@ impl Houses {
             let t = AccountId(r.arr()?);
             h.gifts.insert((f, t), decode_gifts(r.bytes()?)?);
         }
+        h.ledger = crate::ledger::Ledger::decode(&mut r)?;
         r.done().then_some(h)
     }
 }

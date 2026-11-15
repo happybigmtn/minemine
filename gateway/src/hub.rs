@@ -719,6 +719,20 @@ impl Hub {
                 let game = mine_kernel::GameId(u32::try_from(request.get("game")?.as_int()?).ok()?);
                 Some(self.casino.presence(&chain, game))
             }
+            "holders" => {
+                let who = request
+                    .get("address")
+                    .and_then(Json::as_str)
+                    .and_then(parse_hex)
+                    .and_then(|b| <[u8; 32]>::try_from(b).ok())
+                    .map(AccountId);
+                let top = request
+                    .get("top")
+                    .and_then(Json::as_int)
+                    .unwrap_or(5)
+                    .clamp(0, 20) as usize;
+                Some(self.casino.holders(&chain, who, top))
+            }
             "houseAccount" => {
                 let who = AccountId(
                     parse_hex(request.get("address")?.as_str()?)?

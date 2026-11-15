@@ -427,6 +427,88 @@ impl Casino {
         ])
     }
 
+    /// The `holders` read (the owner's direction of 2026-11-15, past G13's "no ranking"): EDGE
+    /// holders ranked by the EDGE they own (eligible and pending, settled to the last close), the
+    /// first `top`, and for `who` its place now, its place by eligible EDGE alone (where it stood at
+    /// the last close), its percentile, and the EDGE to the next place up. This gateway's word: each
+    /// holder's EDGE can be proven from its `edgeKey`, but the order of all of them cannot.
+    pub fn holders(&self, chain: &Chain, who: Option<AccountId>, top: usize) -> Json {
+        let k = &chain.kernel;
+        let mut all: Vec<(AccountId, u128, u128)> = k
+            .house_edge
+            .keys()
+            .map(|a| {
+                let e = mine_kernel::house::edge_of(k, a);
+                let pending = e
+                    .pending
+                    .iter()
+                    .map(|(_, u)| *u)
+                    .fold(0u128, u128::saturating_add);
+                (*a, e.eligible.saturating_add(pending), e.eligible)
+            })
+            .filter(|(_, owned, _)| *owned > 0)
+            .collect();
+        // The most EDGE first; ties by account, so the order is the same for every reader.
+        all.sort_by(|x, y| y.1.cmp(&x.1).then(x.0 .0.cmp(&y.0 .0)));
+        let row = |(i, (a, owned, eligible)): (usize, &(AccountId, u128, u128))| {
+            Json::obj([
+                ("rank", num(i as u64 + 1)),
+                ("account", Json::from(hex(&a.0))),
+                ("edge", amount(*owned)),
+                ("eligible", amount(*eligible)),
+                ("edgeKey", Json::from(hex(&exec::edge_key(a)))),
+            ])
+        };
+        let mut out = vec![
+            ("t", Json::from("holders")),
+            ("height", num(k.height)),
+            ("holders", num(all.len() as u64)),
+            (
+                "top",
+                Json::Arr(all.iter().take(top).enumerate().map(row).collect()),
+            ),
+        ];
+        if let Some(who) = who {
+            let mine = all.iter().position(|(a, _, _)| *a == who);
+            let you = match mine {
+                None => Json::Null,
+                Some(i) => {
+                    let (_, owned, eligible) = all[i];
+                    // Where it stood by eligible EDGE alone: the order at the last close.
+                    let then = 1 + all
+                        .iter()
+                        .filter(|(a, _, e)| {
+                            *e > eligible || (*e == eligible && *e > 0 && a.0 < who.0)
+                        })
+                        .count();
+                    let next =
+                        (i > 0).then(|| all[i - 1].1.saturating_sub(owned).saturating_add(1));
+                    Json::obj([
+                        ("rank", num(i as u64 + 1)),
+                        (
+                            "rankAtClose",
+                            if eligible == 0 {
+                                Json::Null
+                            } else {
+                                num(then as u64)
+                            },
+                        ),
+                        ("edge", amount(owned)),
+                        ("eligible", amount(eligible)),
+                        // Holders with less EDGE, out of all of them, in basis points.
+                        (
+                            "aheadOfBps",
+                            num(((all.len() - 1 - i) as u64 * 10_000) / all.len().max(1) as u64),
+                        ),
+                        ("toNext", next.map_or(Json::Null, amount)),
+                    ])
+                }
+            };
+            out.push(("you", you));
+        }
+        Json::obj(out)
+    }
+
     /// The two standing tests: Pearson's statistic of the draws against their exact chances, and
     /// EDGE issued (the house's expected earnings) against what it really earned.
     fn fairness(&self) -> Json {

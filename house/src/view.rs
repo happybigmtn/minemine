@@ -954,3 +954,95 @@ pub fn equinox(list: &[Bet], shown: &[u8]) -> Option<Json> {
         ("costFrac", amount(cost_frac)),
     ]))
 }
+
+/// A game's ledger as stored (`ledger.rs`): all time, and the day `day`'s books, which count as
+/// nothing on any other day.
+pub fn game_ledger(g: &crate::ledger::GameLedger) -> Json {
+    Json::obj([
+        ("all", totals(&g.all)),
+        ("day", Json::Str(g.day.to_string())),
+        ("today", totals(&g.today)),
+    ])
+}
+
+fn extreme(x: &crate::ledger::Extreme) -> Json {
+    Json::obj([
+        ("amount", amount(x.amount)),
+        ("game", Json::Int(i64::from(x.game))),
+    ])
+}
+
+/// The house's day across every game (`ledger.rs`): its books, won and paid, the accounts that
+/// played and how many stand in each band of net result, the day's largest win and loss.
+pub fn ledger_today(t: &crate::ledger::Today) -> Json {
+    Json::obj([
+        ("day", Json::Str(t.day.to_string())),
+        ("books", totals(&t.books)),
+        ("won", amount(t.won)),
+        ("lost", amount(t.lost)),
+        ("accounts", Json::Int(i64::from(t.accounts))),
+        (
+            "bands",
+            Json::Arr(t.bands.iter().map(|b| Json::Int(i64::from(*b))).collect()),
+        ),
+        ("best", extreme(&t.best)),
+        ("worst", extreme(&t.worst)),
+        ("equity", amount(t.equity)),
+    ])
+}
+
+/// The closes (`ledger.rs`): every closed day summed, and the last days as rows, oldest first.
+pub fn ledger_closes(c: &crate::ledger::Closes) -> Json {
+    Json::obj([
+        ("days", Json::Str(c.days.to_string())),
+        ("books", totals(&c.books)),
+        ("won", amount(c.won)),
+        ("lost", amount(c.lost)),
+        ("holders", amount(c.holders)),
+        ("house", amount(c.house)),
+        ("retained", amount(c.retained)),
+        (
+            "rows",
+            Json::Arr(
+                c.rows
+                    .iter()
+                    .map(|x| {
+                        Json::obj([
+                            ("day", Json::Str(x.day.to_string())),
+                            ("books", totals(&x.books)),
+                            ("won", amount(x.won)),
+                            ("lost", amount(x.lost)),
+                            ("players", Json::Int(i64::from(x.players))),
+                            ("equity", amount(x.equity)),
+                            ("earnings", amount(x.earnings)),
+                            ("house", amount(x.house)),
+                            ("holders", amount(x.holders)),
+                            ("retained", amount(x.retained)),
+                            ("index", amount(x.index)),
+                            ("eligible", amount(x.eligible)),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
+    ])
+}
+
+/// An account's EDGE by the day its books earned it (`ledger.rs`): all before the kept days, then
+/// each day with play.
+pub fn edge_days(e: &crate::ledger::EdgeDays) -> Json {
+    Json::obj([
+        ("before", amount(e.before)),
+        (
+            "days",
+            Json::Arr(
+                e.days
+                    .iter()
+                    .map(|(d, x)| {
+                        Json::obj([("day", Json::Str(d.to_string())), ("edge", amount(*x))])
+                    })
+                    .collect(),
+            ),
+        ),
+    ])
+}
