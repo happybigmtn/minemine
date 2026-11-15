@@ -36,7 +36,7 @@ fn bets(list: &[Bet]) -> Json {
 
 /// One catalogue row.
 pub fn entry(e: &Entry) -> Json {
-    Json::obj([
+    let mut j = Json::obj([
         ("kind", Json::Int(e.kind as i64)),
         ("label", Json::Str(e.label.clone())),
         ("mnemonic", Json::Str(e.mnemonic.clone())),
@@ -54,7 +54,26 @@ pub fn entry(e: &Entry) -> Json {
         ("edge", frac(e.edge.num, e.edge.den)),
         ("removable", Json::Bool(e.removable)),
         ("law", law(e.wager)),
-    ])
+    ]);
+    // A Ridge bonus bet's paytable: each rung, what it pays and its exact chance from a fresh hand.
+    if let (Json::Obj(m), Some(rungs)) = (&mut j, crate::games::craps::ladder_of(e.wager)) {
+        m.insert(
+            "ladder".into(),
+            Json::Arr(
+                rungs
+                    .iter()
+                    .map(|r| {
+                        Json::obj([
+                            ("at", Json::Int(i64::from(r.at))),
+                            ("pays", Json::Str(format!("{} to {}", r.pays.0, r.pays.1))),
+                            ("p", Json::Str(r.chance.into())),
+                        ])
+                    })
+                    .collect(),
+            ),
+        );
+    }
+    j
 }
 
 /// A bet's law from its par-sheet row, where the row is one of a round of one draw: each net per
@@ -552,22 +571,38 @@ pub fn craps(list: &[Bet], events: &[u8]) -> Option<Json> {
     }
     let (lw, lf) = round::cost_of(&t.charges)?;
     let lamps = t.lamps.iter().enumerate().map(|(i, l)| {
-        let b = l.wager.bet;
+        let b = l.bet;
         let per = craps::per_roll(b);
-        let odds_pays = l.wager.point.filter(|_| b.line()).map(|p| {
+        let odds_pays = l.point.filter(|_| b.line()).map(|p| {
             let (n, d) = mine_edge_rules::craps::odds_ratio(p, b.dark());
             Json::Str(format!("{n}:{d}"))
         });
+        let bonus = match b {
+            craps::Ridge::Bonus(_) => Json::obj([
+                // What it has lit: the totals a roll landed on (LOW, HIGH, WHOLE) or the points
+                // made (BEACONS); CAIRN's stones.
+                (
+                    "marks",
+                    Json::Arr(
+                        (2..=12)
+                            .filter(|t| l.marks & (1 << t) != 0)
+                            .map(|t| Json::Int(i64::from(t)))
+                            .collect(),
+                    ),
+                ),
+                ("stones", Json::Int(i64::from(l.stones))),
+                ("at", Json::Int(i64::from(l.progress()))),
+            ]),
+            _ => Json::Null,
+        };
         Json::obj([
             ("kind", Json::Int(list[i].kind as i64)),
-            ("stake", amount(l.wager.stake)),
-            ("odds", amount(l.wager.odds)),
+            ("stake", amount(l.stake)),
+            ("odds", amount(l.odds)),
             ("oddsPays", odds_pays.unwrap_or(Json::Null)),
             (
                 "point",
-                l.wager
-                    .point
-                    .map_or(Json::Null, |p| Json::Int(i64::from(p))),
+                l.point.map_or(Json::Null, |p| Json::Int(i64::from(p))),
             ),
             ("fate", Json::Str(fate(l.fate).into())),
             ("back", amount(l.back)),
@@ -581,18 +616,20 @@ pub fn craps(list: &[Bet], events: &[u8]) -> Option<Json> {
                 let f = craps::life(b);
                 frac(f.num, f.den)
             }),
+            ("bonus", bonus),
             ("mayTake", Json::Bool(t.allows(TAKE + i as u8).is_ok())),
             ("mayOdds", Json::Bool(t.allows(ODDS + i as u8).is_ok())),
-            // What the last roll credited for it, per unit: its life's C on a line contract's or a
-            // one-roll bet's first working roll, its one-roll C on a YES, NO or Hard way.
+            // What the last roll credited for it, per unit: its life's C on a line contract's, a
+            // bonus bet's or a one-roll bet's first working roll, its one-roll C on a YES, NO or
+            // Hard way.
             ("lastEdge", {
                 let worked = l.last.is_some() && events.last().is_some_and(|e| *e < 36);
                 let e = if !worked {
                     None
-                } else if b.line() || !b.multi() {
-                    (l.rolls == 1).then(|| craps::life(b))
-                } else {
+                } else if b.standing() {
                     per
+                } else {
+                    (l.rolls == 1).then(|| craps::life(b))
                 };
                 e.map_or(Json::Null, |f| frac(f.num, f.den))
             }),

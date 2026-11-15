@@ -24,6 +24,7 @@ pub mod round;
 pub mod rules;
 pub mod state;
 pub mod view;
+pub mod wide;
 
 pub use games::{Bet, GAMES};
 pub use round::{Quote, Settled};
