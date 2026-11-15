@@ -76,7 +76,13 @@ fn a_settled_book_counts_in_its_accounts_day_and_the_close_clears_it() {
         (57 * MINE, 76 * MINE, 3 * MINE, 0)
     );
     // Net +19 against the house, 3 EDGE earned today; nothing for an account that has not played.
-    assert_eq!(hearth::today(&c.s, &u(2)), DayTally { day: c.s.day, ..DayTally::default() });
+    assert_eq!(
+        hearth::today(&c.s, &u(2)),
+        DayTally {
+            day: c.s.day,
+            ..DayTally::default()
+        }
+    );
     // At the next day's first block the day is new: the tally counts as zero, with nothing written.
     let day = c.s.day + 1;
     c.goto(day, 0, vec![]);
@@ -90,16 +96,36 @@ fn the_hearth_takes_ordinary_mine_only_and_holds_what_it_is_given() {
     let mut c = house_for(2);
     c.refuse_tx(u(1), TxBody::HearthGive { amount: 0 }, Refusal::ZeroAmount);
     // Granted (bound) MINE cannot be given: only ordinary MINE is.
-    c.ok(vec![c.tx(faucet_operator(), TxBody::FaucetGrant { to: u(9), daily: false })]);
+    c.ok(vec![c.tx(
+        faucet_operator(),
+        TxBody::FaucetGrant {
+            to: u(9),
+            daily: false,
+        },
+    )]);
     assert!(c.bound_of(u(9)) > 0 && c.mine_of(u(9)) == 0);
-    c.refuse_tx(u(9), TxBody::HearthGive { amount: MINE }, Refusal::Insufficient);
+    c.refuse_tx(
+        u(9),
+        TxBody::HearthGive { amount: MINE },
+        Refusal::Insufficient,
+    );
     // The project's keys give nothing here.
-    c.refuse_tx(treasury(), TxBody::HearthGive { amount: MINE }, Refusal::NotAllowed);
+    c.refuse_tx(
+        treasury(),
+        TxBody::HearthGive { amount: MINE },
+        Refusal::NotAllowed,
+    );
     let before = c.mine_of(u(1));
     let fx = c.ok(vec![give(&c, u(1), 5 * MINE)]);
     assert_eq!(c.mine_of(u(1)), before - 5 * MINE);
-    assert_eq!((c.s.hearth.balance, c.s.hearth.given, c.s.hearth.gifts), (5 * MINE, 5 * MINE, 1));
-    assert!(fx.contains(&Effect::HearthGiven { account: u(1), amount: 5 * MINE }));
+    assert_eq!(
+        (c.s.hearth.balance, c.s.hearth.given, c.s.hearth.gifts),
+        (5 * MINE, 5 * MINE, 1)
+    );
+    assert!(fx.contains(&Effect::HearthGiven {
+        account: u(1),
+        amount: 5 * MINE
+    }));
 }
 
 #[test]
@@ -121,7 +147,10 @@ fn an_account_down_on_the_day_takes_at_most_the_expected_cost_it_paid() {
     assert_eq!(due(&t), 6 * MINE);
     let before = c.mine_of(u(1));
     let fx = c.run(u(1), TxBody::HearthTake);
-    assert!(fx.contains(&Effect::HearthTaken { account: u(1), amount: 6 * MINE }));
+    assert!(fx.contains(&Effect::HearthTaken {
+        account: u(1),
+        amount: 6 * MINE
+    }));
     assert_eq!(c.mine_of(u(1)), before + 6 * MINE);
     // Taken once, nothing more that day.
     c.refuse_tx(u(1), TxBody::HearthTake, Refusal::ZeroAmount);
@@ -154,7 +183,9 @@ fn a_take_is_at_most_what_the_hearth_holds() {
 }
 
 /// The pockets of the American wheel that are red.
-const RED: [u8; 18] = [1, 3, 5, 7, 9, 12, 14, 16, 18, 19, 21, 23, 25, 27, 30, 32, 34, 36];
+const RED: [u8; 18] = [
+    1, 3, 5, 7, 9, 12, 14, 16, 18, 19, 21, 23, 25, 27, 30, 32, 34, 36,
+];
 
 /// What an even bet on red (`red`) or black returns on pocket `p` (37 is 00).
 fn returned_on(p: u8, red: bool, stake: Amount) -> Amount {
@@ -175,7 +206,10 @@ fn pair_round(c: &Chain, p: u8, stake: Amount) -> i128 {
     let before = (c.mine_of(a) + c.mine_of(b)) as i128;
     let r = c.s.house.next_round;
     c.ok(c.txs(&[(a, even(r, stake)), (b, even(r + 1, stake))]));
-    c.ok(vec![settle(r, returned_on(p, true, stake)), settle(r + 1, returned_on(p, false, stake))]);
+    c.ok(vec![
+        settle(r, returned_on(p, true, stake)),
+        settle(r + 1, returned_on(p, false, stake)),
+    ]);
     for who in [a, b] {
         let item = c.tx(who, TxBody::HearthTake);
         c.block(vec![item]);
@@ -222,8 +256,9 @@ fn farming_the_hearth_with_many_fake_accounts_loses() {
         for _ in 0..80 {
             let p = spin();
             let r = c.s.house.next_round;
-            let list: Vec<(AccountId, TxBody)> =
-                (0..accounts).map(|i| (u(i + 1), even(r + u64::from(i), stake))).collect();
+            let list: Vec<(AccountId, TxBody)> = (0..accounts)
+                .map(|i| (u(i + 1), even(r + u64::from(i), stake)))
+                .collect();
             let items = c.txs(&list);
             c.ok(items);
             let settles = (0..accounts)

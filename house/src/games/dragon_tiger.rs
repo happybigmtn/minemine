@@ -69,6 +69,7 @@ impl Game for DragonTiger {
                     mnemonic: b.mnemonic().to_string(),
                     wager: l.wager,
                     pays: b.win_multiple() - 1,
+                    ratio: None,
                     half_on_tie: matches!(b, Target::Dragon | Target::Tiger),
                     edge: l.edge,
                     removable: false,

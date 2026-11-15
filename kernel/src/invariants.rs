@@ -239,7 +239,9 @@ fn check_pools(s: &State) -> Result<(), Breach> {
             || !crate::jackpot::terms_ok(&pool.terms)
             || pool.last.len() > crate::jackpot::LAST
         {
-            return bad("a jackpot pool stands at or past its ceiling, or its terms are not a pool's");
+            return bad(
+                "a jackpot pool stands at or past its ceiling, or its terms are not a pool's",
+            );
         }
     }
     for round in s.house_rounds.values() {
@@ -255,11 +257,18 @@ fn check_pools(s: &State) -> Result<(), Breach> {
 fn check_hearth(s: &State) -> Result<(), Breach> {
     let h = &s.hearth;
     if add(h.balance, h.taken) != h.given {
-        return Err(Breach::House("the Hearth holds other than what was given less what was taken"));
+        return Err(Breach::House(
+            "the Hearth holds other than what was given less what was taken",
+        ));
     }
-    let taken = s.house_days.values().fold(0, |a: Amount, t| add(a, t.taken));
+    let taken = s
+        .house_days
+        .values()
+        .fold(0, |a: Amount, t| add(a, t.taken));
     if taken > h.taken || s.house_days.values().any(|t| t.taken > t.cost) {
-        return Err(Breach::House("an account took from the Hearth more than the expected cost it paid"));
+        return Err(Breach::House(
+            "an account took from the Hearth more than the expected cost it paid",
+        ));
     }
     Ok(())
 }
@@ -820,7 +829,9 @@ pub fn check_block(before: &State, after: &State, effects: &[Effect]) -> Result<
                 // and at most min(C, loss) less what it had taken.
                 let was = crate::hearth::tally_on(before.house_days.get(account), after.day);
                 if *amount > crate::hearth::due(&was) {
-                    return Err(Breach::House("a take from the Hearth passed the account's due"));
+                    return Err(Breach::House(
+                        "a take from the Hearth passed the account's due",
+                    ));
                 }
             }
             Effect::Jackpot { game, .. } => {

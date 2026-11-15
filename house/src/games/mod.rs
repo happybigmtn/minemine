@@ -2,6 +2,7 @@
 //! every book is held to, whatever its game (`docs/build/HOUSE-API.md`, "Catalogue" and "Adding a
 //! game"). A game is added here and nowhere else.
 
+pub mod craps;
 pub mod dragon_tiger;
 pub mod roulette;
 
@@ -15,8 +16,11 @@ pub const ROULETTE: GameId = GameId(100);
 /// Dragon Tiger, with Tie.
 pub const DRAGON_TIGER: GameId = GameId(101);
 
+/// Craps, the Adit's Ridge: a round of many rolls.
+pub const CRAPS: GameId = GameId(102);
+
 /// The games this build settles, by number. A game also needs its kernel flag on to take a book.
-pub const GAMES: [GameId; 2] = [ROULETTE, DRAGON_TIGER];
+pub const GAMES: [GameId; 3] = [ROULETTE, DRAGON_TIGER, CRAPS];
 
 /// Every game's rules, by number.
 #[derive(Clone, Copy)]
@@ -38,7 +42,11 @@ impl Registry {
 }
 
 /// The games of this build.
-pub static REGISTRY: Registry = Registry(&[&roulette::Roulette, &dragon_tiger::DragonTiger]);
+pub static REGISTRY: Registry = Registry(&[
+    &roulette::Roulette,
+    &dragon_tiger::DragonTiger,
+    &craps::Craps,
+]);
 
 /// A game of this build.
 pub fn game(id: GameId) -> Option<&'static dyn Game> {

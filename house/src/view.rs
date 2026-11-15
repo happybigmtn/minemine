@@ -41,7 +41,14 @@ pub fn entry(e: &Entry) -> Json {
         ("label", Json::Str(e.label.clone())),
         ("mnemonic", Json::Str(e.mnemonic.clone())),
         ("wager", Json::Str(e.wager.into())),
-        ("pays", Json::Str(format!("{} to 1", e.pays))),
+        (
+            "pays",
+            Json::Str(match e.ratio {
+                Some((n, d)) if d != 1 => format!("{n} to {d}"),
+                Some((n, _)) => format!("{n} to 1"),
+                None => format!("{} to 1", e.pays),
+            }),
+        ),
         ("profitPerUnit", Json::Int(e.pays as i64)),
         ("halfBackOnTie", Json::Bool(e.half_on_tie)),
         ("edge", frac(e.edge.num, e.edge.den)),
@@ -87,7 +94,10 @@ pub fn terms(t: &PoolTerms) -> Json {
         ("ceiling", amount(t.ceiling)),
         ("start", amount(t.start)),
         // The mean winning level of a pool started at `start`, as feeds become small against the gap.
-        ("meanLevel", amount(t.start / 2 + t.ceiling / 2 + (t.start % 2 + t.ceiling % 2) / 2)),
+        (
+            "meanLevel",
+            amount(t.start / 2 + t.ceiling / 2 + (t.start % 2 + t.ceiling % 2) / 2),
+        ),
         (
             "end",
             match t.end {
@@ -129,15 +139,17 @@ pub fn pool(game: GameId, p: &JackpotPool, stake: Option<u128>) -> Json {
             Json::Arr(
                 p.last
                     .iter()
-                    .map(|(a, w)| Json::obj([("account", Json::Str(hex(&a.0))), ("fed", amount(*w))]))
+                    .map(|(a, w)| {
+                        Json::obj([("account", Json::Str(hex(&a.0))), ("fed", amount(*w))])
+                    })
                     .collect(),
             ),
         ),
-        ("chanceOneMine", chance_of(mine_kernel::MINE).unwrap_or(Json::Null)),
         (
-            "chanceOf",
-            stake.and_then(chance_of).unwrap_or(Json::Null),
+            "chanceOneMine",
+            chance_of(mine_kernel::MINE).unwrap_or(Json::Null),
         ),
+        ("chanceOf", stake.and_then(chance_of).unwrap_or(Json::Null)),
     ])
 }
 
@@ -172,7 +184,9 @@ pub fn hearth(h: &Hearth) -> Json {
         ("takes", Json::Str(h.takes.to_string())),
         (
             "rule",
-            Json::Str("take at most min(C today, loss today) - taken today, while down on the day".into()),
+            Json::Str(
+                "take at most min(C today, loss today) - taken today, while down on the day".into(),
+            ),
         ),
     ])
 }

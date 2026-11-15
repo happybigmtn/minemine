@@ -53,6 +53,7 @@ impl Game for Beacon {
             mnemonic: "l".into(),
             wager: "fixture.beacon",
             pays: 1,
+            ratio: None,
             half_on_tie: false,
             edge: Frac { num: 1, den: 10 },
             removable: false,
@@ -166,9 +167,19 @@ fn a_game_declares_a_pool_and_its_books_feed_it_and_win_it_by_the_must_hit_rule(
     assert_eq!(pool.terms, beacon_terms());
     let key = exec::jackpot_key(BEACON);
     let (leaf, _) = sim.chain.prove(&key);
-    assert_eq!(kcodec::read_jackpot_pool(&leaf.expect("proven")), Some(pool));
+    assert_eq!(
+        kcodec::read_jackpot_pool(&leaf.expect("proven")),
+        Some(pool)
+    );
     // The quote names the feed; the catalogue names the terms.
-    let q = mine_house::round::quote_by(&Beacon, &[Bet { kind: 0, amount: 10 * MINE }]).unwrap();
+    let q = mine_house::round::quote_by(
+        &Beacon,
+        &[Bet {
+            kind: 0,
+            amount: 10 * MINE,
+        }],
+    )
+    .unwrap();
     assert_eq!((q.stake, q.feed, q.cost), (10 * MINE, MINE / 10, MINE));
     let players: Vec<ed25519::PrivateKey> = (0..4).map(|i| sim.local.player_key(i)).collect();
     let (mut wins, mut lit, mut fed) = (0u32, 0u32, 0u128);
@@ -178,7 +189,10 @@ fn a_game_declares_a_pool_and_its_books_feed_it_and_win_it_by_the_must_hit_rule(
             .iter()
             .map(|p| sim.chain.kernel.accounts[&account(p)].mine)
             .collect();
-        let calls = players.iter().map(|p| (p, book(BEACON, 10 * MINE))).collect();
+        let calls = players
+            .iter()
+            .map(|p| (p, book(BEACON, 10 * MINE)))
+            .collect();
         let txs = sim.sign(calls);
         let out = sim.block(200, txs);
         all_ok(&out);
@@ -192,12 +206,26 @@ fn a_game_declares_a_pool_and_its_books_feed_it_and_win_it_by_the_must_hit_rule(
         let mut fx = kernel_effects(&out);
         fx.extend(settle_all(&mut sim));
         for e in fx {
-            if let Effect::Jackpot { won, fed: f, account: who, round, .. } = e {
+            if let Effect::Jackpot {
+                won,
+                fed: f,
+                account: who,
+                round,
+                ..
+            } = e
+            {
                 fed += f;
                 if won > 0 {
                     wins += 1;
                     won_total += won;
-                    let r = sim.chain.houses.recent(&who).iter().find(|r| r.id == round).unwrap().clone();
+                    let r = sim
+                        .chain
+                        .houses
+                        .recent(&who)
+                        .iter()
+                        .find(|r| r.id == round)
+                        .unwrap()
+                        .clone();
                     assert_eq!(r.jackpot, won);
                     if r.outcome == vec![19] {
                         lit += 1;
@@ -236,7 +264,10 @@ fn a_game_that_ends_pays_its_pool_by_a_final_draw_among_its_last_players() {
     let last: Vec<AccountId> = pool.last.iter().map(|(a, _)| *a).collect();
     // The team switches the game off; with no book open, the end is due, and its draw comes from
     // the seed of a view after that block.
-    sim.chain.queued.push(ChainInput::HouseGame { game: BEACON, on: false });
+    sim.chain.queued.push(ChainInput::HouseGame {
+        game: BEACON,
+        on: false,
+    });
     let mut ended = None;
     for _ in 0..6 {
         let out = sim.block(200, vec![]);
@@ -263,7 +294,10 @@ fn an_accounts_day_and_the_hearth_are_proven_reads_and_a_take_is_capped_by_its_c
     let mut sim = sim();
     sim.block(200, vec![]);
     let (giver, taker) = (sim.local.player_key(0), sim.local.player_key(1));
-    let txs = sim.sign(vec![(&giver, Call::Kernel(TxBody::HearthGive { amount: 5 * MINE }))]);
+    let txs = sim.sign(vec![(
+        &giver,
+        Call::Kernel(TxBody::HearthGive { amount: 5 * MINE }),
+    )]);
     let out = sim.block(200, txs);
     assert!(out.receipts[0].ok, "the gift: {}", out.receipts[0].why);
     // Books until the taker is down on the day.
@@ -287,7 +321,10 @@ fn an_accounts_day_and_the_hearth_are_proven_reads_and_a_take_is_capped_by_its_c
     let before = sim.chain.kernel.accounts[&who].mine;
     let txs = sim.sign(vec![(&taker, Call::Kernel(TxBody::HearthTake))]);
     all_ok(&sim.block(200, txs));
-    assert_eq!(sim.chain.kernel.accounts[&who].mine, before + due.min(5 * MINE));
+    assert_eq!(
+        sim.chain.kernel.accounts[&who].mine,
+        before + due.min(5 * MINE)
+    );
     let (leaf, _) = sim.chain.prove(&exec::hearth_key());
     let h = kcodec::read_hearth(&leaf.unwrap()).unwrap();
     assert_eq!((h.given, h.taken), (5 * MINE, due.min(5 * MINE)));
@@ -301,7 +338,11 @@ fn an_accounts_day_and_the_hearth_are_proven_reads_and_a_take_is_capped_by_its_c
 fn glow_passes_only_between_two_accounts_present_at_the_same_casino_game() {
     let mut sim = sim();
     sim.block(200, vec![]);
-    let (a, b, c) = (sim.local.player_key(0), sim.local.player_key(1), sim.local.player_key(2));
+    let (a, b, c) = (
+        sim.local.player_key(0),
+        sim.local.player_key(1),
+        sim.local.player_key(2),
+    );
     let glow = |to: &ed25519::PrivateKey| {
         Call::HouseGlow(HouseGlow {
             to: account(to),
@@ -312,7 +353,11 @@ fn glow_passes_only_between_two_accounts_present_at_the_same_casino_game() {
     // Nobody is present yet.
     let txs = sim.sign(vec![(&a, glow(&b))]);
     assert_eq!(sim.block(200, txs).receipts[0].why, "house/not-present");
-    let txs = sim.sign(vec![(&a, book(BEACON, MINE)), (&b, book(BEACON, MINE)), (&c, book(GameId(100), MINE))]);
+    let txs = sim.sign(vec![
+        (&a, book(BEACON, MINE)),
+        (&b, book(BEACON, MINE)),
+        (&c, book(GameId(100), MINE)),
+    ]);
     all_ok(&sim.block(200, txs));
     let opened = sim
         .chain
@@ -324,7 +369,11 @@ fn glow_passes_only_between_two_accounts_present_at_the_same_casino_game() {
     assert_eq!(opened, 2);
     let p = sim.chain.houses.presence(&account(&a)).unwrap();
     assert_eq!(p.game, BEACON);
-    let (leaf, _) = sim.chain.prove(&exec::house_key(&mine_house::state::presence_key(&account(&a))));
+    let (leaf, _) = sim
+        .chain
+        .prove(&exec::house_key(&mine_house::state::presence_key(
+            &account(&a),
+        )));
     assert_eq!(mine_house::state::decode_presence(&leaf.unwrap()), Some(p));
     // At the same game: a glow lands, free, and is kept for the pair and in the inbox.
     let mine = sim.chain.kernel.accounts[&account(&a)].mine;
@@ -335,7 +384,10 @@ fn glow_passes_only_between_two_accounts_present_at_the_same_casino_game() {
     assert_eq!(sim.chain.houses.inbox(&account(&b))[0].from, account(&a));
     let (leaf, _) = sim
         .chain
-        .prove(&exec::house_key(&mine_house::state::gifts_key(&account(&a), &account(&b))));
+        .prove(&exec::house_key(&mine_house::state::gifts_key(
+            &account(&a),
+            &account(&b),
+        )));
     assert!(leaf.is_some());
     // Not to an account at another game, nor to oneself.
     let txs = sim.sign(vec![(&a, glow(&c))]);
@@ -347,7 +399,10 @@ fn glow_passes_only_between_two_accounts_present_at_the_same_casino_game() {
     let txs = sim.sign(vec![(&b, glow(&a))]);
     assert_eq!(sim.block(200, txs).receipts[0].why, "house/not-present");
     // A snapshot keeps it all, and the root.
-    let back = sim.chain.restore(&sim.chain.state_bytes()).expect("restores");
+    let back = sim
+        .chain
+        .restore(&sim.chain.state_bytes())
+        .expect("restores");
     assert_eq!(back.root(), sim.chain.root());
     assert_eq!(back.houses.encode(), sim.chain.houses.encode());
     assert_eq!(back.kernel.house_pools, sim.chain.kernel.house_pools);

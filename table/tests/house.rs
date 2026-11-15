@@ -94,9 +94,7 @@ fn a_lowest_tier_table_of_ordinary_mine_keeps_four_house_seats_at_roulette() {
 #[test]
 fn a_game_with_no_minimum_seats_eight_people() {
     let mut sim = with_house(8);
-    let sends = (0..8)
-        .map(|i| sim.enter_game(user(i), 0, BREAKS))
-        .collect();
+    let sends = (0..8).map(|i| sim.enter_game(user(i), 0, BREAKS)).collect();
     sim.block(200, sends);
     let events = sim.run(600);
     assert_eq!(tables(&sim, &events), [(BREAKS, 8, 0)]);
@@ -264,7 +262,10 @@ fn a_lone_newcomers_craps_table_is_seated_at_once_and_plays_to_settlement_with_h
     // sparks is its action again, once for each).
     let chips = house_chips(&all, &house);
     for seat in (0..8).filter(|&s| house[s]) {
-        assert!(chips.iter().filter(|(s, _)| *s == seat).count() >= 8, "{chips:?}");
+        assert!(
+            chips.iter().filter(|(s, _)| *s == seat).count() >= 8,
+            "{chips:?}"
+        );
     }
     assert_eq!(sim.tables.stats.missed, 0);
     assert!(scores.iter().any(|&s| s > 0));
@@ -326,7 +327,10 @@ fn a_lone_newcomers_well_table_is_seated_at_once_and_plays_to_settlement() {
     // Every house seat asked in every one of the six rounds, when the seals were opened.
     let asks = house_chips(&all, &house);
     for seat in (0..6).filter(|&s| house[s]) {
-        assert!(asks.iter().filter(|(s, _)| *s == seat).count() >= 6, "{asks:?}");
+        assert!(
+            asks.iter().filter(|(s, _)| *s == seat).count() >= 6,
+            "{asks:?}"
+        );
     }
     assert!(asks.iter().all(|(_, p)| p.starts_with('a')), "{asks:?}");
     assert_eq!(sim.tables.stats.missed, 0);

@@ -100,7 +100,10 @@ fn a_lobby_is_a_tier_and_a_game() {
         })
         .collect();
     assert_eq!(games.len(), 2, "{games:?}");
-    let asked = games.iter().find(|(g, _)| *g == SKILL_DRAGON_TIGER.0).unwrap();
+    let asked = games
+        .iter()
+        .find(|(g, _)| *g == SKILL_DRAGON_TIGER.0)
+        .unwrap();
     assert!(asked.1.iter().all(|k| (0..8).any(|i| user(i) == *k)));
     let roulette = games.iter().find(|(g, _)| *g == SKILL_ROULETTE.0).unwrap();
     assert!(roulette.1.iter().all(|k| (8..16).any(|i| user(i) == *k)));
@@ -600,7 +603,10 @@ fn nobody_who_knows_everything_public_before_the_close_can_predict_the_house_bet
             samples += 1;
             dragons += usize::from(call.starts_with('d'));
             old_rule_right += usize::from(guess[0].kind[..1] == call[..1]);
-            by_seat.entry(seat).or_default().insert(call[..1].to_string());
+            by_seat
+                .entry(seat)
+                .or_default()
+                .insert(call[..1].to_string());
         }
     }
     // Every house seat played both sides across the worlds: no function of what was public

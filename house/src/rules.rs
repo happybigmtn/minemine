@@ -44,6 +44,9 @@ pub struct Entry {
     pub wager: &'static str,
     /// What its best win pays to one staked, `b` of `b:1`: its top return is `b + 1`.
     pub pays: u128,
+    /// Its payout exactly, `(n, d)` for `n:d`, where it is not a whole `pays:1` (Craps' 7:6);
+    /// `None` where `pays` says it.
+    pub ratio: Option<(u128, u128)>,
     /// Half back on a tie (Dragon Tiger's mains).
     pub half_on_tie: bool,
     /// C per unit staked, exactly: the EDGE one MINE on it earns.

@@ -57,7 +57,14 @@ pub fn due(t: &DayTally) -> Amount {
 }
 
 /// A settled book is counted in its account's day.
-pub(crate) fn count(s: &mut State, who: AccountId, stake: Amount, returned: Amount, cost: Amount, cost_frac: u128) {
+pub(crate) fn count(
+    s: &mut State,
+    who: AccountId,
+    stake: Amount,
+    returned: Amount,
+    cost: Amount,
+    cost_frac: u128,
+) {
     let mut t = today(s, &who);
     t.staked = add(t.staked, stake);
     t.returned = add(t.returned, returned);
@@ -76,7 +83,12 @@ fn may_use(s: &State, who: &AccountId) -> Result<(), Refusal> {
 }
 
 /// An account gives ordinary MINE to the Hearth.
-pub(crate) fn give(s: &mut State, who: AccountId, amount: Amount, fx: &mut Vec<Effect>) -> Result<(), Refusal> {
+pub(crate) fn give(
+    s: &mut State,
+    who: AccountId,
+    amount: Amount,
+    fx: &mut Vec<Effect>,
+) -> Result<(), Refusal> {
     if amount == 0 {
         return Err(Refusal::ZeroAmount);
     }

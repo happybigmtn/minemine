@@ -1140,7 +1140,12 @@ impl Session {
     /// Give ordinary MINE to the Hearth (`docs/build/HOUSE-API.md`, "The Hearth"). A gift, as a
     /// tip is: a session key with the tip scope may send it inside its allowance.
     pub fn hearth_give(&mut self, amount: u128, nonce: u64) -> Signed {
-        self.sign(nonce, Call::Kernel(TxBody::HearthGive { amount }), "hearthGive", nonce)
+        self.sign(
+            nonce,
+            Call::Kernel(TxBody::HearthGive { amount }),
+            "hearthGive",
+            nonce,
+        )
     }
 
     /// Take from the Hearth what this account's day allows.
@@ -1161,7 +1166,13 @@ impl Session {
 
     /// A tip at a casino game: a transfer of MINE tagged with the game
     /// (`mine_house::state::tip_tag`), inside a session key's tip allowance.
-    pub fn house_tip(&mut self, to: Key, game: mine_kernel::GameId, amount: u128, nonce: u64) -> Signed {
+    pub fn house_tip(
+        &mut self,
+        to: Key,
+        game: mine_kernel::GameId,
+        amount: u128,
+        nonce: u64,
+    ) -> Signed {
         let body = TxBody::Transfer {
             to: AccountId(to),
             asset: Asset::Mine,

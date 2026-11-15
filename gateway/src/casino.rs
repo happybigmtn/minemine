@@ -45,8 +45,12 @@ pub fn presence_events(p: &Published) -> Vec<Json> {
     let mut out = Vec::new();
     for e in &p.chain.houses.events {
         match e {
-            HouseEvent::Opened { account, game, .. } => out.push(event(*game, "accepted", account, None)),
-            HouseEvent::Settled { account, game, .. } => out.push(event(*game, "settled", account, None)),
+            HouseEvent::Opened { account, game, .. } => {
+                out.push(event(*game, "accepted", account, None))
+            }
+            HouseEvent::Settled { account, game, .. } => {
+                out.push(event(*game, "settled", account, None))
+            }
             HouseEvent::Glowed { from, to, game } => out.push(event(*game, "glow", from, Some(to))),
             HouseEvent::Stepped { .. } | HouseEvent::Returned { .. } => {}
         }
@@ -135,18 +139,22 @@ impl Casino {
     /// the game's latest presence events, newest first. No amount.
     pub fn presence(&self, chain: &Chain, game: GameId) -> Json {
         let now = chain.kernel.time_ms;
-        let here = chain.houses.present_at(game, now).into_iter().map(|(a, p)| {
-            Json::obj([
-                ("account", Json::from(hex(&a.0))),
-                ("acceptedHeight", num(p.accepted_height)),
-                ("settledHeight", num(p.settled_height)),
-                ("seenMs", Json::from(p.seen_ms.to_string())),
-                (
-                    "key",
-                    Json::from(hex(&exec::house_key(&mine_house::state::presence_key(&a)))),
-                ),
-            ])
-        });
+        let here = chain
+            .houses
+            .present_at(game, now)
+            .into_iter()
+            .map(|(a, p)| {
+                Json::obj([
+                    ("account", Json::from(hex(&a.0))),
+                    ("acceptedHeight", num(p.accepted_height)),
+                    ("settledHeight", num(p.settled_height)),
+                    ("seenMs", Json::from(p.seen_ms.to_string())),
+                    (
+                        "key",
+                        Json::from(hex(&exec::house_key(&mine_house::state::presence_key(&a)))),
+                    ),
+                ])
+            });
         let recent = self
             .presence
             .lock()
@@ -304,7 +312,8 @@ impl Casino {
                         .map(|(g, pool)| {
                             let mut j = mine_house::view::pool(*g, pool, None);
                             if let Json::Obj(fields) = &mut j {
-                                fields.insert("key".into(), Json::from(hex(&exec::jackpot_key(*g))));
+                                fields
+                                    .insert("key".into(), Json::from(hex(&exec::jackpot_key(*g))));
                             }
                             j
                         })
@@ -384,7 +393,10 @@ impl Casino {
             ),
             // The account's casino day: its net against the house and the C it paid since the last
             // close, and what it may take from the Hearth now.
-            ("day", mine_house::view::day(&mine_kernel::hearth::today(k, &who))),
+            (
+                "day",
+                mine_house::view::day(&mine_kernel::hearth::today(k, &who)),
+            ),
             ("dayKey", Json::from(hex(&exec::day_key(&who)))),
             (
                 "hearthDue",
@@ -403,7 +415,9 @@ impl Casino {
             ),
             (
                 "presenceKey",
-                Json::from(hex(&exec::house_key(&mine_house::state::presence_key(&who)))),
+                Json::from(hex(&exec::house_key(&mine_house::state::presence_key(
+                    &who,
+                )))),
             ),
             ("glow", mine_house::view::inbox(chain.houses.inbox(&who))),
             (

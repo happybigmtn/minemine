@@ -44,6 +44,7 @@ impl Game for Roulette {
                     mnemonic: b.mnemonic(),
                     wager: l.wager,
                     pays: u128::from(b.profit_ratio()),
+                    ratio: None,
                     half_on_tie: false,
                     edge: l.edge,
                     removable: false,

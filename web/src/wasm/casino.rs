@@ -37,7 +37,13 @@ impl WebSession {
 
     /// A signed tip of `amount` (a decimal string) to `to` (hex) at a casino game.
     #[wasm_bindgen(js_name = houseTip)]
-    pub fn house_tip(&mut self, to: &str, game: u32, amount: &str, nonce: f64) -> Result<String, JsError> {
+    pub fn house_tip(
+        &mut self,
+        to: &str,
+        game: u32,
+        amount: &str,
+        nonce: f64,
+    ) -> Result<String, JsError> {
         js(self.0.house_tip(to, game, amount, nonce as u64))
     }
 

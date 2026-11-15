@@ -1459,7 +1459,11 @@ fn the_presence_stream_the_hearth_and_the_pools_are_served_without_amounts_in_th
     };
     let txs = w.sim.sign(vec![(&a, red(3 * MINE)), (&b, red(2 * MINE))]);
     publish(&mut w, txs);
-    let glow = Call::HouseGlow(mine_house::HouseGlow { to: id(&b), game: roulette, seq: 1 });
+    let glow = Call::HouseGlow(mine_house::HouseGlow {
+        to: id(&b),
+        game: roulette,
+        seq: 1,
+    });
     let tip = Call::Kernel(TxBody::Transfer {
         to: id(&a),
         asset: Asset::Mine,
@@ -1471,17 +1475,26 @@ fn the_presence_stream_the_hearth_and_the_pools_are_served_without_amounts_in_th
     for _ in 0..3 {
         publish(&mut w, Vec::new());
     }
-    let kinds: Vec<&str> = streamed.iter().filter_map(|e| e.get("is").and_then(Json::as_str)).collect();
+    let kinds: Vec<&str> = streamed
+        .iter()
+        .filter_map(|e| e.get("is").and_then(Json::as_str))
+        .collect();
     for kind in ["accepted", "settled", "glow", "tip"] {
-        assert!(kinds.contains(&kind), "the stream carries {kind}: {kinds:?}");
+        assert!(
+            kinds.contains(&kind),
+            "the stream carries {kind}: {kinds:?}"
+        );
     }
     // Games and accounts, never an amount.
     for e in &streamed {
-        let Json::Obj(fields) = e else { panic!("an event is an object") };
+        let Json::Obj(fields) = e else {
+            panic!("an event is an object")
+        };
         let mut names: Vec<&str> = fields.keys().map(String::as_str).collect();
         names.sort_unstable();
         assert!(
-            names == ["account", "game", "height", "is"] || names == ["account", "game", "height", "is", "to"],
+            names == ["account", "game", "height", "is"]
+                || names == ["account", "game", "height", "is", "to"],
             "{names:?}"
         );
     }
@@ -1490,18 +1503,28 @@ fn the_presence_stream_the_hearth_and_the_pools_are_served_without_amounts_in_th
         hub.answer(&request, &subscription(), &mut reads, Instant::now())
             .unwrap()
     };
-    let presence = ask(Json::obj([("t", Json::from("presence")), ("game", Json::Int(100))]));
+    let presence = ask(Json::obj([
+        ("t", Json::from("presence")),
+        ("game", Json::Int(100)),
+    ]));
     let present = presence.get("present").and_then(Json::as_arr).unwrap();
     assert_eq!(present.len(), 2);
     let key = present[0].get("key").and_then(Json::as_str).unwrap();
     assert!(w.sim.chain.prove(&parse_hex(key).unwrap()).0.is_some());
-    assert!(!presence.get("recent").and_then(Json::as_arr).unwrap().is_empty());
+    assert!(!presence
+        .get("recent")
+        .and_then(Json::as_arr)
+        .unwrap()
+        .is_empty());
     let account = ask(Json::obj([
         ("t", Json::from("houseAccount")),
         ("address", Json::from(hex(&id(&a).0))),
     ]));
     let day = account.get("day").unwrap();
-    assert_eq!(day.get("staked").and_then(Json::as_str), Some((3 * MINE).to_string().as_str()));
+    assert_eq!(
+        day.get("staked").and_then(Json::as_str),
+        Some((3 * MINE).to_string().as_str())
+    );
     assert_eq!(
         parse_hex(account.get("dayKey").and_then(Json::as_str).unwrap()).unwrap(),
         mine_node::exec::day_key(&id(&a))
@@ -1513,18 +1536,30 @@ fn the_presence_stream_the_hearth_and_the_pools_are_served_without_amounts_in_th
         ("t", Json::from("houseAccount")),
         ("address", Json::from(hex(&id(&b).0))),
     ]));
-    assert_eq!(inbox_b.get("glow").and_then(Json::as_arr).map(|g| g.len()), Some(1));
+    assert_eq!(
+        inbox_b.get("glow").and_then(Json::as_arr).map(|g| g.len()),
+        Some(1)
+    );
     let house = ask(Json::obj([("t", Json::from("house"))]));
     assert_eq!(
-        house.get("hearth").and_then(|h| h.get("balance")).and_then(Json::as_str),
+        house
+            .get("hearth")
+            .and_then(|h| h.get("balance"))
+            .and_then(Json::as_str),
         Some("0")
     );
     assert_eq!(
         parse_hex(house.get("hearthKey").and_then(Json::as_str).unwrap()).unwrap(),
         mine_node::exec::hearth_key()
     );
-    assert_eq!(house.get("pools").and_then(Json::as_arr).map(|p| p.len()), Some(0));
-    let jackpot = ask(Json::obj([("t", Json::from("jackpot")), ("game", Json::Int(100))]));
+    assert_eq!(
+        house.get("pools").and_then(Json::as_arr).map(|p| p.len()),
+        Some(0)
+    );
+    let jackpot = ask(Json::obj([
+        ("t", Json::from("jackpot")),
+        ("game", Json::Int(100)),
+    ]));
     assert_eq!(jackpot.get("pool"), Some(&Json::Null));
     assert_eq!(
         parse_hex(jackpot.get("key").and_then(Json::as_str).unwrap()).unwrap(),

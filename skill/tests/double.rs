@@ -27,7 +27,11 @@ fn each_operation_gives_the_machines_double() {
         let n = rng.int(10_000);
         let c = 1 + rng.int(60);
         assert_eq!(value(Double::int(n)), n as f64);
-        assert_eq!(value(Double::int(n).over(c)), n as f64 / c as f64, "{n} / {c}");
+        assert_eq!(
+            value(Double::int(n).over(c)),
+            n as f64 / c as f64,
+            "{n} / {c}"
+        );
         let k = rng.int(10_000);
         let d = 1 + rng.int(60);
         let sum = Double::int(n).over(c).plus(Double::int(k).over(d));
@@ -51,6 +55,10 @@ fn a_running_sum_halved_and_rounded_is_the_typescripts() {
             float += n as f64 / c as f64;
             assert_eq!(value(exact), float);
         }
-        assert_eq!(exact.half_rounded() as f64, js_round(float / 2.0), "{float}");
+        assert_eq!(
+            exact.half_rounded() as f64,
+            js_round(float / 2.0),
+            "{float}"
+        );
     }
 }

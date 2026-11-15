@@ -1073,11 +1073,6 @@ where
     )?))
 }
 
-
-
-
-
-
 // The skill tables keep their own show and pay phases (the reveal of each lantern, card and roll
 // is the table's design); a tier's timing sets only how long a seat has to choose.
 fn skill_roulette_options(t: Timing) -> Json {
@@ -1142,11 +1137,6 @@ const SKILL_ROULETTE_RULES: &str = "Roulette with lanterns. Eight spins in three
 const SKILL_DRAGON_TIGER_RULES: &str = "Dragon Tiger. Eight rounds in three parts, 3, 3 and 2. Every seat holds the same eight cards, 1 to 8, in the open, and plays each once. Each round every seat puts 100 points in the pot, 200 in the last two rounds, and seals one card on Dragon or on Tiger. After the seals open a card is turned for each side, two different cards of one suit, ace to king: the higher side wins, and its seats split the pot in proportion to the cards they played, rounded down; what rounding leaves, and a pot whose side nobody played, rolls into the next round, except after the last. From the second round one spark lands on every seat each round, two in the last two, to at most three held; a spark sealed on a card counts the card again and is spent won or lost. A seat that plays nothing plays its lowest card on Dragon; a seat that seals and does not reveal has its highest card played on a drawn side and scores nothing that round. Scores level for a paid place are played off in one more round. The best three scores share the pool.";
 
 const SKILL_CRAPS_RULES: &str = "Craps. Eight rounds in three parts, 3, 3 and 2. Each round every seat puts 100 points in the pot, 200 in the last two rounds, and seals one choice of 22: Pass, Don't Pass, or Yes or No on a number from 2 to 6 or 8 to 12. After the seals open the shooter rolls two dice: the come-out, then, if it set a point (4, 5, 6, 8, 9 or 10), rolls until the point or a 7. Pass wins on a come-out 7 or 11 or a point made; Don't Pass on a come-out 2, 3 or 12 or a seven out. Yes on a number wins if it is rolled before a 7; No wins if a 7 comes first; one the outcome never decides takes its 100 or 200 back. The winners split the rest of the pot in proportion to their choices' exact fair weights, (win + lose) / win from the shooter's chances (Pass 495/244, Yes 2 exactly 7), rounded down; what rounding leaves, and a pot nobody won, rolls into the next round, except after the last. From the second round one spark lands on every seat each round, two in the last two, to at most three held; a spark sealed on a choice counts its weight again and is spent won or lost. A seat that chooses nothing, or seals and does not reveal, sits the round out. Scores level for a paid place are played off on one more shooter. The best two scores share the pool.";
-
-
-
-
-
 
 static CATALOGUE: &[Game] = &[
     Game {
@@ -1567,7 +1557,9 @@ pub mod testgame {
 
     /// The spots of [`Spin`]: each covers some of the numbers 1 to 36 and pays its chips by how
     /// few it covers. A draw of 0 or 37 covers none.
-    pub const SPOTS: [&str; 7] = ["low", "high", "even", "odd", "dozen-1", "dozen-2", "dozen-3"];
+    pub const SPOTS: [&str; 7] = [
+        "low", "high", "even", "odd", "dozen-1", "dozen-2", "dozen-3",
+    ];
 
     fn covers(spot: &str, n: u64) -> bool {
         if !(1..=36).contains(&n) {
@@ -1738,7 +1730,8 @@ pub mod testgame {
                     for seat in 0..s.seats {
                         for spot in &s.chips[seat] {
                             if covers(spot, n) {
-                                next.scores[seat] += if spot.starts_with("dozen") { 300 } else { 200 };
+                                next.scores[seat] +=
+                                    if spot.starts_with("dozen") { 300 } else { 200 };
                             }
                         }
                     }

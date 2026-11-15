@@ -117,7 +117,12 @@ pub(crate) fn open(s: &mut State, game: GameId, terms: PoolTerms) -> Result<(), 
 
 /// The feed a book at `game` of stake `stake` must carry: its pool's, or zero at a game with
 /// none. `Err` if `feed` is not it.
-pub(crate) fn check_feed(s: &State, game: GameId, stake: Amount, feed: Amount) -> Result<(), Refusal> {
+pub(crate) fn check_feed(
+    s: &State,
+    game: GameId,
+    stake: Amount,
+    feed: Amount,
+) -> Result<(), Refusal> {
     let want = match s.house_pools.get(&game) {
         None => Some(0),
         Some(p) => feed_of(&p.terms, stake).filter(|f| *f > 0),
@@ -159,7 +164,12 @@ pub(crate) fn judge(
 /// A settling book's feed into a pool, as [`judge`] found it (`delta`, the reserve's part, and
 /// whether it wins): the pool after, and what the book won. The rule the kernel applies and the
 /// house layer runs ahead of it to draw the next book of the same block against the right level.
-pub fn next(pool: &mut JackpotPool, account: AccountId, feed: Amount, judged: (Amount, Amount, bool)) -> Amount {
+pub fn next(
+    pool: &mut JackpotPool,
+    account: AccountId,
+    feed: Amount,
+    judged: (Amount, Amount, bool),
+) -> Amount {
     let (delta, reserve, win) = judged;
     pool.fed = add(pool.fed, feed);
     pool.reserve = add(pool.reserve, reserve);
@@ -245,11 +255,20 @@ pub fn end_winner(pool: &JackpotPool, pick: Amount) -> Option<AccountId> {
 
 /// A game that ended pays its pool out by the pool's rule: `pick` is the house layer's draw below
 /// [`end_weight`] for an end by draw, and ignored for a roll.
-pub(crate) fn end(s: &mut State, game: GameId, pick: Amount, fx: &mut Vec<Effect>) -> Result<(), Refusal> {
+pub(crate) fn end(
+    s: &mut State,
+    game: GameId,
+    pick: Amount,
+    fx: &mut Vec<Effect>,
+) -> Result<(), Refusal> {
     if !may_end(s, game) {
         return Err(Refusal::HousePool);
     }
-    let mut pool = s.house_pools.get(&game).cloned().ok_or(Refusal::HousePool)?;
+    let mut pool = s
+        .house_pools
+        .get(&game)
+        .cloned()
+        .ok_or(Refusal::HousePool)?;
     let total = add(pool.balance, pool.reserve);
     let (to, rolled) = match pool.terms.end {
         PoolEnd::Draw => {
@@ -261,7 +280,11 @@ pub(crate) fn end(s: &mut State, game: GameId, pick: Amount, fx: &mut Vec<Effect
             (Some(who), None)
         }
         PoolEnd::Roll(target) => {
-            let mut t = s.house_pools.get(&target).cloned().ok_or(Refusal::HousePool)?;
+            let mut t = s
+                .house_pools
+                .get(&target)
+                .cloned()
+                .ok_or(Refusal::HousePool)?;
             t.reserve = add(t.reserve, total);
             t.rolled_in = add(t.rolled_in, total);
             s.house_pools.insert(target, t);

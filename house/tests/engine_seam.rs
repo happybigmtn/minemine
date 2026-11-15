@@ -184,7 +184,9 @@ fn dragon_tiger_books_settle_to_the_engines_fixtures() {
 
 #[test]
 fn every_bets_c_is_its_par_sheet_edge_exactly() {
-    for game in games::GAMES {
+    // The games of one draw credit all of C at acceptance. Craps credits it roll by roll, and
+    // `par_ridge.rs` proves its EDGE exact over every path.
+    for game in games::GAMES.into_iter().filter(|g| *g != games::CRAPS) {
         for e in games::catalogue(game) {
             for stake in [MINE / 10, MINE, 7 * MINE + MINE / 100, 1_000 * MINE] {
                 let q = round::quote(
@@ -339,7 +341,7 @@ fn a_book_is_refused_whole_for_any_bad_bet() {
             }],
             "house/no-such-bet",
         ),
-        (mine_kernel::GameId(102), vec![ok], "house/no-such-game"),
+        (mine_kernel::GameId(131), vec![ok], "house/no-such-game"),
     ] {
         assert_eq!(round::quote(game, &bets), Err(why));
     }

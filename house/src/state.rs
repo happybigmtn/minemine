@@ -641,7 +641,9 @@ impl Houses {
         let mut changed = before != self.ending.len();
         for (game, pool) in due {
             match pool.terms.end {
-                PoolEnd::Roll(_) => items.push(Item::Table(TableInput::HousePoolEnd { game, pick: 0 })),
+                PoolEnd::Roll(_) => {
+                    items.push(Item::Table(TableInput::HousePoolEnd { game, pick: 0 }))
+                }
                 PoolEnd::Draw => {
                     let weight = jackpot::end_weight(&pool);
                     if weight == 0 {
@@ -1016,7 +1018,12 @@ impl Houses {
     /// A gift of glow: free, moving no MINE, from `signer` to another account, both present at
     /// the same casino game (each with a book accepted or settled there within `PRESENT_MS`).
     /// Kept as the pair's count (what bonds are derived from) and in the receiver's inbox.
-    pub fn glow(&mut self, signer: &AccountId, call: &HouseGlow, ctx: &Ctx) -> Result<(), &'static str> {
+    pub fn glow(
+        &mut self,
+        signer: &AccountId,
+        call: &HouseGlow,
+        ctx: &Ctx,
+    ) -> Result<(), &'static str> {
         if call.to == *signer {
             return Err("house/glow-self");
         }
@@ -1347,8 +1354,8 @@ fn draw_jackpot(
     }
     let pool = pools.get_mut(&game)?;
     let (delta, reserve) = jackpot::parts(&pool.terms, k.feed);
-    let draw = jackpot::draw_range(pool, delta)
-        .map_or(0, |n| Draws::new(*seed, id, JACKPOT_STEP).int(n));
+    let draw =
+        jackpot::draw_range(pool, delta).map_or(0, |n| Draws::new(*seed, id, JACKPOT_STEP).int(n));
     let at = pool.balance;
     let win = jackpot::wins(pool, delta, draw, lit);
     jackpot::next(pool, k.account, k.feed, (delta, reserve, win));

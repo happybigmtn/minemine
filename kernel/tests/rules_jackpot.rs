@@ -84,11 +84,26 @@ fn a_pool_takes_its_terms_once_and_never_others() {
     // Terms a pool may not have: no feed, a feed above a tenth, a reserve of everything, a start
     // at the ceiling, a roll into itself; and a game that is not a casino game.
     for bad in [
-        PoolTerms { feed_bps: 0, ..terms() },
-        PoolTerms { feed_bps: 1_001, ..terms() },
-        PoolTerms { reserve_bps: 10_000, ..terms() },
-        PoolTerms { start: 50 * MINE, ..terms() },
-        PoolTerms { end: PoolEnd::Roll(ROULETTE), ..terms() },
+        PoolTerms {
+            feed_bps: 0,
+            ..terms()
+        },
+        PoolTerms {
+            feed_bps: 1_001,
+            ..terms()
+        },
+        PoolTerms {
+            reserve_bps: 10_000,
+            ..terms()
+        },
+        PoolTerms {
+            start: 50 * MINE,
+            ..terms()
+        },
+        PoolTerms {
+            end: PoolEnd::Roll(ROULETTE),
+            ..terms()
+        },
     ] {
         c.refuse_item(pool(ROULETTE, bad), Refusal::HousePool);
     }
@@ -96,7 +111,16 @@ fn a_pool_takes_its_terms_once_and_never_others() {
     c.ok(vec![pool(ROULETTE, terms())]);
     // The same terms again change nothing; other terms are refused for good.
     c.ok(vec![pool(ROULETTE, terms())]);
-    c.refuse_item(pool(ROULETTE, PoolTerms { feed_bps: 50, ..terms() }), Refusal::HousePool);
+    c.refuse_item(
+        pool(
+            ROULETTE,
+            PoolTerms {
+                feed_bps: 50,
+                ..terms()
+            },
+        ),
+        Refusal::HousePool,
+    );
     assert_eq!(c.s.house_pools[&ROULETTE].terms, terms());
 }
 
@@ -104,7 +128,11 @@ fn a_pool_takes_its_terms_once_and_never_others() {
 fn a_feed_that_is_not_the_pools_exact_fraction_refuses_the_whole_book() {
     let mut c = house();
     // At a game with no pool a book feeds nothing.
-    c.refuse_tx(u(1), bet(0, ROULETTE, 10 * MINE, MINE / 10), Refusal::HousePool);
+    c.refuse_tx(
+        u(1),
+        bet(0, ROULETTE, 10 * MINE, MINE / 10),
+        Refusal::HousePool,
+    );
     c.ok(vec![pool(ROULETTE, terms())]);
     // At a game with one, exactly 1% of the stake: neither less, nor more, nor nothing.
     for wrong in [0, MINE / 10 - 1, MINE / 10 + 1, MINE] {
@@ -129,11 +157,19 @@ fn the_feed_is_not_the_houses_and_earns_no_edge() {
     let fx = c.ok(vec![settle(0, 0, draw(0, 49 * MINE))]);
     assert_eq!(c.s.house.cash, cash + 19 * MINE);
     assert_eq!(c.s.house.day_won, 19 * MINE);
-    assert!(fx.iter().any(|e| matches!(e, Effect::HouseSettled { edge, jackpot: 0, .. } if *edge == MINE)));
+    assert!(fx
+        .iter()
+        .any(|e| matches!(e, Effect::HouseSettled { edge, jackpot: 0, .. } if *edge == MINE)));
     let p = &c.s.house_pools[&ROULETTE];
     // 0.19 MINE fed: 0.038 to the reserve, 0.152 to the pool on show.
-    assert_eq!((p.balance, p.reserve, p.fed), (152 * MINE / 1_000, 38 * MINE / 1_000, 19 * MINE / 100));
-    assert_eq!(jackpot::parts(&terms(), 19 * MINE / 100), (152 * MINE / 1_000, 38 * MINE / 1_000));
+    assert_eq!(
+        (p.balance, p.reserve, p.fed),
+        (152 * MINE / 1_000, 38 * MINE / 1_000, 19 * MINE / 100)
+    );
+    assert_eq!(
+        jackpot::parts(&terms(), 19 * MINE / 100),
+        (152 * MINE / 1_000, 38 * MINE / 1_000)
+    );
 }
 
 #[test]
@@ -161,11 +197,18 @@ fn a_book_wins_with_chance_delta_over_the_gap_and_is_paid_from_the_pool_alone() 
     let fx = c.ok(vec![settle(1, 0, draw(MINE, MINE - 1))]);
     assert_eq!(c.mine_of(u(2)), before + 2 * MINE);
     assert_eq!(c.s.house.cash, cash + stake);
-    assert!(fx.iter().any(|e| matches!(e, Effect::Jackpot { won, .. } if *won == 2 * MINE)));
-    assert!(fx.iter().any(|e| matches!(e, Effect::HouseSettled { jackpot, .. } if *jackpot == 2 * MINE)));
+    assert!(fx
+        .iter()
+        .any(|e| matches!(e, Effect::Jackpot { won, .. } if *won == 2 * MINE)));
+    assert!(fx
+        .iter()
+        .any(|e| matches!(e, Effect::HouseSettled { jackpot, .. } if *jackpot == 2 * MINE)));
     // The next pool starts from the reserve, at most 5 MINE: here the reserve's 0.5.
     let p = &c.s.house_pools[&ROULETTE];
-    assert_eq!((p.balance, p.reserve, p.wins, p.won), (MINE / 2, 0, 1, 2 * MINE));
+    assert_eq!(
+        (p.balance, p.reserve, p.wins, p.won),
+        (MINE / 2, 0, 1, 2 * MINE)
+    );
 }
 
 #[test]
@@ -207,7 +250,11 @@ fn a_jackpot_may_pay_more_than_a_thousand_times_the_stake_from_the_pool_alone() 
         let who = feeders[round as usize % 3];
         c.run(who, bet(round, ROULETTE, 100 * MINE, MINE));
         let at = balance(&c, ROULETTE);
-        c.ok(vec![settle(round, 100 * MINE, draw(at, 200 * MINE - at - 1))]);
+        c.ok(vec![settle(
+            round,
+            100 * MINE,
+            draw(at, 200 * MINE - at - 1),
+        )]);
         round += 1;
     }
     // A book of 0.1 MINE then wins 150 MINE and its own part: 1,500 times its stake. The house
@@ -266,11 +313,19 @@ fn a_game_that_ends_pays_its_pool_to_its_last_players_by_draw() {
     c.ok(vec![settle(0, 0, draw(0, 49 * MINE))]);
     c.run(u(2), bet(1, ROULETTE, 75 * MINE, 75 * MINE / 100));
     c.ok(vec![settle(1, 0, draw(2 * MINE / 10, 48 * MINE))]);
-    let end = |pick| Item::Table(TableInput::HousePoolEnd { game: ROULETTE, pick });
+    let end = |pick| {
+        Item::Table(TableInput::HousePoolEnd {
+            game: ROULETTE,
+            pick,
+        })
+    };
     // Not while the game is on.
     c.refuse_item(end(0), Refusal::HousePool);
     c.run(u(3), bet(2, ROULETTE, 10 * MINE, MINE / 10));
-    c.chain(ChainInput::HouseGame { game: ROULETTE, on: false });
+    c.chain(ChainInput::HouseGame {
+        game: ROULETTE,
+        on: false,
+    });
     // Not while one of its books is open.
     c.refuse_item(end(0), Refusal::HousePool);
     c.ok(vec![settle(2, 0, draw(8 * MINE / 10, 45 * MINE))]);
@@ -285,7 +340,9 @@ fn a_game_that_ends_pays_its_pool_to_its_last_players_by_draw() {
     let fx = c.ok(vec![end(3 * MINE / 10)]);
     assert_eq!(c.mine_of(u(2)), before + total);
     assert_eq!(c.s.house.cash, cash);
-    assert!(fx.iter().any(|e| matches!(e, Effect::JackpotEnded { to: Some(w), .. } if *w == u(2))));
+    assert!(fx
+        .iter()
+        .any(|e| matches!(e, Effect::JackpotEnded { to: Some(w), .. } if *w == u(2))));
     let p = &c.s.house_pools[&ROULETTE];
     assert_eq!((p.balance, p.reserve, p.ended), (0, 0, total));
     // An empty pool has nothing to end.
@@ -296,13 +353,25 @@ fn a_game_that_ends_pays_its_pool_to_its_last_players_by_draw() {
 fn a_game_that_ends_may_roll_its_pool_into_another_games() {
     let mut c = house();
     c.ok(vec![
-        pool(ROULETTE, PoolTerms { end: PoolEnd::Roll(OTHER), ..terms() }),
+        pool(
+            ROULETTE,
+            PoolTerms {
+                end: PoolEnd::Roll(OTHER),
+                ..terms()
+            },
+        ),
         pool(OTHER, terms()),
     ]);
     c.run(u(1), bet(0, ROULETTE, 100 * MINE, MINE));
     c.ok(vec![settle(0, 0, draw(0, 49 * MINE))]);
-    c.chain(ChainInput::HouseGame { game: ROULETTE, on: false });
-    c.ok(vec![Item::Table(TableInput::HousePoolEnd { game: ROULETTE, pick: 0 })]);
+    c.chain(ChainInput::HouseGame {
+        game: ROULETTE,
+        on: false,
+    });
+    c.ok(vec![Item::Table(TableInput::HousePoolEnd {
+        game: ROULETTE,
+        pick: 0,
+    })]);
     let other = &c.s.house_pools[&OTHER];
     assert_eq!((other.reserve, other.rolled_in), (MINE, MINE));
     assert_eq!(c.s.house_pools[&ROULETTE].ended, MINE);

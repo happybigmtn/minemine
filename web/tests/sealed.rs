@@ -84,7 +84,9 @@ fn bots(world: &mut World, keys: &[ed25519::PrivateKey], table: u64, seq: &mut u
     let leaf = Json::parse(&String::from_utf8(t.leaf()).unwrap()).unwrap();
     let heat = field(&leaf, &["heat"]).clone();
     let phase = field(&heat, &["phaseIndex"]).as_int().unwrap() as usize;
-    let sealed = (mine_table::games::game(SKILL_DRAGON_TIGER).unwrap().sealed_now)(&heat);
+    let sealed = (mine_table::games::game(SKILL_DRAGON_TIGER)
+        .unwrap()
+        .sealed_now)(&heat);
     let seals = field(&leaf, &["seals"]).as_arr().unwrap().to_vec();
     let stage = t.stage.clone();
     let mut calls: Vec<(&ed25519::PrivateKey, Call)> = Vec::new();

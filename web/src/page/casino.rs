@@ -56,7 +56,9 @@ impl Page {
 
     /// A signed gift of `amount` (a decimal string) to the Hearth.
     pub fn hearth_give(&mut self, amount: &str, nonce: u64) -> Result<String, String> {
-        let amount: u128 = amount.parse().map_err(|_| "the amount is not a decimal string".to_string())?;
+        let amount: u128 = amount
+            .parse()
+            .map_err(|_| "the amount is not a decimal string".to_string())?;
         Ok(signed(self.0.hearth_give(amount, nonce)))
     }
 
@@ -71,9 +73,22 @@ impl Page {
     }
 
     /// A signed tip of `amount` (a decimal string) to `to` (hex) at casino game `game`.
-    pub fn house_tip(&mut self, to: &str, game: u32, amount: &str, nonce: u64) -> Result<String, String> {
-        let amount: u128 = amount.parse().map_err(|_| "the amount is not a decimal string".to_string())?;
-        Ok(signed(self.0.house_tip(key(to)?, GameId(game), amount, nonce)))
+    pub fn house_tip(
+        &mut self,
+        to: &str,
+        game: u32,
+        amount: &str,
+        nonce: u64,
+    ) -> Result<String, String> {
+        let amount: u128 = amount
+            .parse()
+            .map_err(|_| "the amount is not a decimal string".to_string())?;
+        Ok(signed(self.0.house_tip(
+            key(to)?,
+            GameId(game),
+            amount,
+            nonce,
+        )))
     }
 
     /// The key (hex) of a casino leaf: `bank` (the house), `edge` (an account's EDGE; `account`
@@ -92,7 +107,9 @@ impl Page {
             // The giver's hex then the receiver's, each with or without its 0x.
             let both = account.replace("0x", "");
             if both.len() != 128 {
-                return Err("gifts names the giver's and the receiver's hex, one after the other".into());
+                return Err(
+                    "gifts names the giver's and the receiver's hex, one after the other".into(),
+                );
             }
             let (from, to) = both.split_at(64);
             return Ok(exec::house_key(&mine_house::state::gifts_key(
@@ -187,7 +204,9 @@ impl Page {
             // As stored: `casino_day` counts it as zero on another day than the house's.
             "day" => view::day(&kcodec::read_day_tally(bytes).ok_or_else(no)?),
             "hearth" => view::hearth(&kcodec::read_hearth(bytes).ok_or_else(no)?),
-            "presence" => view::presence(&mine_house::state::decode_presence(bytes).ok_or_else(no)?),
+            "presence" => {
+                view::presence(&mine_house::state::decode_presence(bytes).ok_or_else(no)?)
+            }
             "glow" => view::inbox(&mine_house::state::decode_inbox(bytes).ok_or_else(no)?),
             "gifts" => view::gifts(&mine_house::state::decode_gifts(bytes).ok_or_else(no)?),
             _ => return Err(format!("no casino leaf {kind}")),
@@ -380,7 +399,9 @@ impl Page {
     /// for a game with none) or why not.
     pub fn casino_jackpot(&mut self, game: u32, stake: &str, reply: &str) -> String {
         let out = (|| -> Result<Json, String> {
-            let stake: u128 = stake.parse().map_err(|_| "the stake is not a decimal string".to_string())?;
+            let stake: u128 = stake
+                .parse()
+                .map_err(|_| "the stake is not a decimal string".to_string())?;
             let key = self.casino_key_of("pool", u64::from(game), "")?;
             let (height, leaf) = match self.proven(&key, reply)? {
                 Ok(x) => x,
@@ -421,7 +442,9 @@ impl Page {
                 }
             }
             if proven.iter().any(|(h, _)| *h != proven[0].0) {
-                return Err("the house, the day and the Hearth were proven at different heights".into());
+                return Err(
+                    "the house, the day and the Hearth were proven at different heights".into(),
+                );
             }
             let house = proven[0]
                 .1
