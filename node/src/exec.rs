@@ -1884,7 +1884,7 @@ impl Chain {
                             };
                             let id: [u8; 32] = tx.id().as_ref().try_into().unwrap_or([0; 32]);
                             next.houses
-                                .placed(items.len() - 1, signer, id, bet, &body, &ctx);
+                                .placed(items.len() - 1, signer, tx_session, id, bet, &body, &ctx);
                             Ok(Some(items.len() - 1))
                         }
                     },
@@ -1900,7 +1900,7 @@ impl Chain {
                                 next: after,
                                 seeds: &next.seeds,
                             };
-                            match next.houses.act(&signer, act, &ctx) {
+                            match next.houses.act(&signer, tx_session, act, &ctx) {
                                 Err(why) => Err(why.into()),
                                 Ok(None) => Ok(None),
                                 // A choice that adds to the stake (a double, a split): the

@@ -837,7 +837,15 @@ pub fn check_block(before: &State, after: &State, effects: &[Effect]) -> Result<
                     return Err(Breach::House("a close's split does not add up"));
                 }
             }
-            Effect::HearthTaken { account, amount } => {
+            Effect::HearthTaken {
+                account,
+                amount,
+                edge,
+            } => {
+                // It cancels no more EDGE than it hands back.
+                if edge > amount {
+                    return Err(Breach::House("a take from the Hearth cancelled more EDGE than it took"));
+                }
                 // A take is at most what the account's day allowed before it: down on the day,
                 // and at most min(C, loss - C) less what it had taken.
                 let was = crate::hearth::tally_on(before.house_days.get(account), after.day);

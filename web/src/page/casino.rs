@@ -622,8 +622,8 @@ fn limits_of(
     let largest: BTreeMap<u64, u128> = mine_house::games::catalogue(game)
         .iter()
         .map(|e| {
-            let long = e.pays + 1 > mine_kernel::house::LONG_RETURN;
-            let most = (room(long) / e.pays.max(1)).min(mine_house::games::MOST_STAKE);
+            let (profit, long) = mine_house::view::profit_per_unit(game, e);
+            let most = (room(long) / profit.max(1)).min(mine_house::games::MOST_STAKE);
             (e.kind, most - most % mine_house::games::QUANTUM)
         })
         .collect();

@@ -204,6 +204,12 @@ pub struct Round {
     pub tx: [u8; 32],
     /// What it drew and returns, once decided and until the kernel has paid it.
     pub settled: Option<Settled>,
+    /// The session key that sent its book, if one did: only that key, or the account's own
+    /// signature, may make a choice that adds to its stake (the money path review, finding 5).
+    pub key: Option<AccountId>,
+    /// Its strikes, once its first step is drawn: one multiple per table of its game's tempers
+    /// (`draw::strikes`), 1 for a table that did not strike; empty for a book with no lightning.
+    pub strike: Vec<u32>,
 }
 
 /// Where a shared round stands.
@@ -280,6 +286,9 @@ pub struct Record {
     pub feed: u128,
     /// What it won from that pool: no part of `returns`, and not the house's.
     pub jackpot: u128,
+    /// Its round's strikes (`Round::strike`): what the page stages before the outcome and anyone
+    /// holding the seed works out again; `returns` already carry them.
+    pub strike: Vec<u32>,
 }
 
 /// An account's totals at one game: its casino leaf.
@@ -748,12 +757,14 @@ impl Houses {
                         continue;
                     };
                     let outcome = g.draw(&mut Draws::new(seed, sid, 0));
+                    // One strike for every book of the round, under the round's number.
+                    let strikes = crate::draw::strikes(&seed, sid, g.tempers());
                     let mut order: Vec<(i128, u64, Option<Settled>)> = sh
                         .books
                         .iter()
                         .filter_map(|id| {
                             let r = self.rounds.get(id)?;
-                            let settled = round::settle_by(g, &r.bets, &outcome);
+                            let settled = round::settle_struck(g, &r.bets, &outcome, &strikes);
                             let net = settled
                                 .as_ref()
                                 .map_or(i128::MIN, |s| s.returned() as i128 - r.stake as i128);
@@ -767,10 +778,14 @@ impl Houses {
                         };
                         self.dirty.insert(round_key(id));
                         r.shared = Some(sid);
+                        if round::has_lightning(g, &r.bets) {
+                            r.strike = strikes.clone();
+                        }
                         match settled {
                             Some(s) => {
                                 let lit = g.lights(&r.bets, &s.outcome);
                                 let jackpot = draw_jackpot(pools, kernel, id, sh.game, &seed, lit);
+                                hold_decided(kernel, id, items);
                                 items.push(Item::Table(TableInput::HouseSettle {
                                     round: id,
                                     returned: s.returned(),
@@ -932,11 +947,11 @@ impl Houses {
                 };
                 let most = k.stake.saturating_add(k.max_profit);
                 match r.settled.take() {
-                    // Its outcome exists and the kernel refused a return past what the book may
-                    // return: it settles at that most (CASINO-GRILL review). A decided round
-                    // settles again however it was refused, since the kernel never gives one
-                    // back.
-                    Some(s) if s.returned() > most || k.decided => {
+                    // Its outcome exists: it settles on it, at most what the book may return
+                    // (CASINO-GRILL review), however the kernel refused it and whether or not
+                    // the kernel holds it decided. An outcome drawn is public, so a round never
+                    // goes back whole once it has one (the money path review, finding 6).
+                    Some(s) => {
                         let s = s.held_to(most);
                         // A book that fed a pool draws against the pool as it stands now, from
                         // the newest seed: its outcome is already fixed, so nothing it chose can
@@ -975,17 +990,32 @@ impl Houses {
                 };
                 self.dirty.insert(round_key(id));
                 let stake = kernel.house_rounds.get(&id).map_or(r.stake, |k| k.stake);
-                let mut draws = Draws::new(seed, id, r.step);
+                // Lightning: every table's strike, drawn from the round's first seed, apart from
+                // the outcome, whatever the book; kept for the round's later steps and its record.
+                if r.step == 0 && r.choice.is_none() && round::has_lightning(g, &r.bets) {
+                    r.strike = crate::draw::strikes(&seed, id, g.tempers());
+                }
+                let mut draws = Draws::new(seed, id, r.step).with_strikes(&r.strike);
                 let step = match r.choice {
-                    None if r.step == 0 => round::open_by(g, id, &r.bets, &seed),
+                    None if r.step == 0 => round::open_struck(g, id, &r.bets, &seed, &r.strike),
                     Some(choice) => g.act(&r.bets, stake, &r.shown, choice, &mut draws),
                     None => None,
                 };
                 r.choice = None;
+                // A struck round multiplies every winning bet of its table's return.
+                let step = match step {
+                    Some(Step::Done { outcome, returns }) if !r.strike.is_empty() => {
+                        let m = round::multiples(g, &r.bets, &r.strike);
+                        round::strike_returns(&r.bets, &m, returns)
+                            .map(|returns| Step::Done { outcome, returns })
+                    }
+                    other => other,
+                };
                 match step {
                     Some(Step::Done { outcome, returns }) => {
                         let lit = g.lights(&r.bets, &outcome);
                         let jackpot = draw_jackpot(pools, kernel, id, r.game, &seed, lit);
+                        hold_decided(kernel, id, items);
                         let settled = Settled { outcome, returns };
                         items.push(Item::Table(TableInput::HouseSettle {
                             round: id,
@@ -1011,7 +1041,10 @@ impl Houses {
                     // A first step that cannot be drawn goes back whole; a later choice that
                     // cannot be carried out is dropped, and the round waits for another.
                     None if r.step == 0 => r.stage = Stage::Broken,
+                    // The dropped choice's step is spent, so the same signed choice can never be
+                    // landed again later (CASINO-GRILL, the money path review, finding 4).
                     None => {
+                        r.step += 1;
                         r.stage = Stage::Choose {
                             deadline_ms: deadline(ctx.time_ms, g.wait_ms(&r.bets, &r.shown)),
                         }
@@ -1020,11 +1053,19 @@ impl Houses {
             }
             Stage::Choose { deadline_ms } if ctx.time_ms >= deadline_ms => {
                 // The game's timeout rule: a choice made for the player, drawn like any other.
-                if let Timeout::Choose(c) = g.timeout(&r.bets, &r.shown) {
-                    if g.raise(&r.bets, r.stake, &r.shown, c) == Ok(0) {
+                self.dirty.insert(round_key(id));
+                match g.timeout(&r.bets, &r.shown) {
+                    Timeout::Choose(c) if g.raise(&r.bets, r.stake, &r.shown, c) == Ok(0) => {
                         r.choice = Some(c);
                         r.stage = Stage::Seed { target: ctx.next };
-                        self.dirty.insert(round_key(id));
+                    }
+                    // A round whose rule is to wait (or whose timeout choice is not one it takes
+                    // now) waits for the player with no deadline, so it is not replayed in every
+                    // block (CASINO-GRILL, the money path review, finding 1).
+                    _ => {
+                        r.stage = Stage::Choose {
+                            deadline_ms: u64::MAX,
+                        }
                     }
                 }
             }
@@ -1082,10 +1123,12 @@ impl Houses {
 
     /// The book [`Houses::prepare`] made is item `item` of the block, by `account`, sent by the
     /// transaction whose id is `tx`.
+    #[allow(clippy::too_many_arguments)]
     pub fn placed(
         &mut self,
         item: usize,
         account: AccountId,
+        key: Option<AccountId>,
         tx: [u8; 32],
         call: &HouseBet,
         body: &TxBody,
@@ -1140,6 +1183,8 @@ impl Houses {
                 shared,
                 tx,
                 settled: None,
+                key,
+                strike: Vec::new(),
             },
         });
     }
@@ -1151,6 +1196,7 @@ impl Houses {
     pub fn act(
         &mut self,
         signer: &AccountId,
+        session: Option<AccountId>,
         call: &HouseAct,
         ctx: &Ctx,
     ) -> Result<Option<TableInput>, &'static str> {
@@ -1195,6 +1241,13 @@ impl Houses {
             return Err("house/not-now");
         }
         let amount = g.raise(&r.bets, r.stake, &r.shown, call.action)?;
+        // A choice that adds to the stake is counted against the day of the key that sent the
+        // book (its `most_stake`): no other session key may make one, or a key limited to a
+        // little could put its owner's MINE at risk behind a book its owner opened (the money
+        // path review, finding 5). The account's own signature always may.
+        if amount > 0 && session.is_some() && session != r.key {
+            return Err("house/not-your-key");
+        }
         r.choice = Some(call.action);
         r.stage = Stage::Seed { target: ctx.next };
         self.dirty.insert(round_key(call.round));
@@ -1367,8 +1420,12 @@ impl Houses {
             };
             self.dirty.insert(round_key(x.round));
             if x.item == usize::MAX || refused.contains(&x.item) {
-                // The kernel would not lock it: the choice is dropped, and the round waits.
+                // The kernel would not lock it: the choice is dropped, and the round waits at the
+                // next step, so the same signed choice (nonce 0) is never valid again: whoever saw
+                // it cannot land it later, once the account could cover it (CASINO-GRILL, the
+                // money path review, finding 4).
                 r.choice = None;
+                r.step += 1;
                 r.stage = Stage::Choose {
                     deadline_ms: x.deadline_ms,
                 };
@@ -1465,6 +1522,7 @@ impl Houses {
                     height,
                     feed: r.quote.feed,
                     jackpot,
+                    strike: r.strike,
                 },
             );
             list.truncate(RECENT);
@@ -1624,6 +1682,25 @@ fn draw_jackpot(
     Some(JackpotDraw { at, draw, lit })
 }
 
+/// Before a round with no step yet settles on an outcome it just drew, the kernel is told it is
+/// decided (a zero-cost `TableInput::HouseStep`) wherever its settlement could be refused: a book
+/// that fed a jackpot pool, whose draw the kernel judges. A refused settlement then leaves a
+/// decided round, which neither the hour sweep nor a gap returns whole once its outcome is public
+/// (the money path review, finding 6); the round settles again in the next block.
+fn hold_decided(kernel: &Kernel, id: u64, items: &mut Vec<Item>) {
+    if kernel
+        .house_rounds
+        .get(&id)
+        .is_some_and(|k| !k.decided && k.feed > 0)
+    {
+        items.push(Item::Table(TableInput::HouseStep {
+            round: id,
+            cost: 0,
+            cost_frac: 0,
+        }));
+    }
+}
+
 /// The view of the block being run: its seed is made by the votes on this very block, so nobody
 /// knows it while the block is built. At a term's last block that view is not in `ctx`; the next
 /// view's seed, later still, stands in for it.
@@ -1746,7 +1823,27 @@ pub fn encode_round(r: &Round) -> Vec<u8> {
             write_amounts(&mut w, &s.returns);
         }
     }
+    match &r.key {
+        None => w.u8(0),
+        Some(k) => {
+            w.u8(1);
+            w.fixed(&k.0);
+        }
+    }
+    write_strike(&mut w, &r.strike);
     w.0
+}
+
+fn write_strike(w: &mut Writer, strike: &[u32]) {
+    w.u8(strike.len() as u8);
+    for m in strike {
+        w.u32(*m);
+    }
+}
+
+fn read_strike(r: &mut Reader) -> Option<Vec<u32>> {
+    let n = r.u8()?;
+    (0..n).map(|_| r.u32()).collect()
 }
 
 fn read_flag(r: &mut Reader) -> Option<bool> {
@@ -1812,6 +1909,12 @@ pub fn decode_round(bytes: &[u8]) -> Option<Round> {
         }),
         _ => return None,
     };
+    let key = match r.u8()? {
+        0 => None,
+        1 => Some(AccountId(r.arr()?)),
+        _ => return None,
+    };
+    let strike = read_strike(&mut r)?;
     r.done().then_some(Round {
         id,
         account,
@@ -1827,6 +1930,8 @@ pub fn decode_round(bytes: &[u8]) -> Option<Round> {
         shared,
         tx,
         settled,
+        key,
+        strike,
     })
 }
 
@@ -1948,6 +2053,7 @@ pub fn encode_records(list: &[Record]) -> Vec<u8> {
         w.u64(x.height);
         w.u128(x.feed);
         w.u128(x.jackpot);
+        write_strike(&mut w, &x.strike);
     }
     w.0
 }
@@ -1970,6 +2076,7 @@ pub fn decode_records(bytes: &[u8]) -> Option<Vec<Record>> {
             height: r.u64()?,
             feed: r.u128()?,
             jackpot: r.u128()?,
+            strike: read_strike(&mut r)?,
         });
     }
     r.done().then_some(out)

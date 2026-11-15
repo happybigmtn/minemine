@@ -522,6 +522,9 @@ pub enum Effect {
         account: AccountId,
         /// What it took.
         amount: Amount,
+        /// The EDGE of the day's books it cancelled with it, whole units: as much as it took,
+        /// or what was still pending from the day if that was less.
+        edge: Amount,
     },
     /// A step of an open round was drawn: C credited on what is at risk next.
     HouseStepped {

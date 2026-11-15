@@ -104,6 +104,15 @@ pub const TAKE: u8 = 0x40;
 pub const ODDS: u8 = 0x80;
 /// The last step, once every bet is decided: the round settles. The timeout rule makes it.
 pub const SETTLE: u8 = 0xFF;
+/// A choice the timeout rule makes once a round has stood [`IDLE_MS`] with a Come or Don't Come
+/// still waiting at the near edge: every waiting bet comes down whole (CASINO-GRILL, the money
+/// path review, finding 1). A waiting bet is charged nothing and risks nothing, so it must not
+/// hold the house's exposure for longer than a short wait. If nothing is left up, the round
+/// settles at once.
+pub const IDLE: u8 = 0xFE;
+/// How long a round with a bet waiting at the near edge waits for the player's next choice
+/// before [`IDLE`] takes the waiting bets down: Span's 30 seconds a decision (G31).
+pub const IDLE_MS: u64 = 30_000;
 
 /// The point totals, in order of the YES, NO bet ids.
 pub const POINTS: [u8; 6] = engine::POINTS;
@@ -761,12 +770,19 @@ impl Table {
         self.lamps.iter().all(|l| l.fate.decided())
     }
 
+    /// Whether a bet waits at the near edge, not working: a Come or Don't Come before its first
+    /// roll with the puck on.
+    pub fn waiting(&self) -> bool {
+        self.lamps.iter().any(|l| l.fate == Fate::Waiting)
+    }
+
     /// What a choice adds to the stake, or why it is not allowed now.
     pub fn allows(&self, choice: u8) -> Result<u128, &'static str> {
         let lamp = |i: u8| self.lamps.get(usize::from(i)).ok_or("house/not-now");
         match choice {
             ROLL if !self.done() => Ok(0),
             SETTLE if self.done() => Ok(0),
+            IDLE if self.waiting() => Ok(0),
             c if (TAKE..ODDS).contains(&c) => {
                 let l = lamp(c - TAKE)?;
                 let removable = match l.fate {
@@ -801,6 +817,13 @@ impl Table {
         } else {
             self.allows(event).ok()?;
             match event {
+                IDLE => {
+                    for l in self.lamps.iter_mut().filter(|l| l.fate == Fate::Waiting) {
+                        l.fate = Fate::Down;
+                        l.back = l.stake.checked_add(l.odds)?;
+                        l.last = None;
+                    }
+                }
                 c if (TAKE..ODDS).contains(&c) => {
                     let l = &mut self.lamps[usize::from(c - TAKE)];
                     l.fate = Fate::Down;
@@ -1011,14 +1034,26 @@ impl Game for Craps {
     }
 
     /// The timeout rule's clock: a millisecond, so that a round whose bets are all decided settles
-    /// in the next block. A round with a bet up waits for the player however long.
+    /// in the next block.
     fn decision_ms(&self) -> u64 {
         1
+    }
+
+    /// A round whose bets are all decided settles in the next block; one with a bet waiting at
+    /// the near edge waits [`IDLE_MS`], then the waiting bets come down; one whose bets are all
+    /// working waits for the player however long, and is not looked at again until it moves.
+    fn wait_ms(&self, bets: &[Bet], shown: &[u8]) -> u64 {
+        match replay(bets, shown) {
+            Some(t) if t.done() => 1,
+            Some(t) if t.waiting() => IDLE_MS,
+            _ => 0,
+        }
     }
 
     fn timeout(&self, bets: &[Bet], shown: &[u8]) -> Timeout {
         match replay(bets, shown) {
             Some(t) if t.done() => Timeout::Choose(SETTLE),
+            Some(t) if t.waiting() => Timeout::Choose(IDLE),
             _ => Timeout::Wait,
         }
     }

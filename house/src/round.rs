@@ -101,6 +101,17 @@ pub fn check(g: &dyn Game, bets: &[Bet]) -> Result<u128, &'static str> {
         if entry.pays >= TOP_RETURN {
             return Err("house/top-return");
         }
+        // A bet with lightning: its table must be the game's, and its top return is held to
+        // `TOP_RETURN` after the largest multiple (`docs/design/LIGHTNING.md`, "The limits").
+        if let Some(t) = g.temper(b.kind) {
+            let l = g.tempers().get(t).ok_or("house/lightning")?;
+            if !l.well_formed() || matches!(g.sharing(), crate::rules::Sharing::Ladder { .. }) {
+                return Err("house/lightning");
+            }
+            if crate::rules::top_struck(entry.pays, l) > TOP_RETURN {
+                return Err("house/top-return");
+            }
+        }
         stake = stake
             .checked_add(b.amount)
             .filter(|s| *s <= MOST_STAKE)
@@ -151,7 +162,8 @@ pub fn quote_by(g: &dyn Game, bets: &[Bet]) -> Result<Quote, &'static str> {
     let Worst {
         most_stake,
         max_profit,
-    } = g.worst(bets).ok_or("house/stake")?;
+    } = struck_worst(g, bets, stake, g.worst(bets).ok_or("house/stake")?)
+        .ok_or("house/stake")?;
     if most_stake < stake
         || most_stake > MOST_STAKE
         || most_stake
@@ -162,9 +174,16 @@ pub fn quote_by(g: &dyn Game, bets: &[Bet]) -> Result<Quote, &'static str> {
     }
     let (cost, cost_frac) = cost_of(&g.charges(bets)).ok_or("house/stake")?;
     let cat = g.catalogue();
+    // A long shot by its top return after its table's largest multiple: a struck side of a few
+    // marks is one though its plain pay is not.
     let long = bets.iter().any(|b| {
-        cat.iter()
-            .any(|e| e.kind == b.kind && e.pays + 1 > LONG_RETURN)
+        cat.iter().any(|e| {
+            e.kind == b.kind
+                && match g.temper(b.kind).and_then(|t| g.tempers().get(t)) {
+                    Some(l) => crate::rules::top_struck(e.pays, l) > LONG_RETURN,
+                    None => e.pays + 1 > LONG_RETURN,
+                }
+        })
     });
     let feed = match g.jackpot() {
         None => 0,
@@ -178,6 +197,100 @@ pub fn quote_by(g: &dyn Game, bets: &[Bet]) -> Result<Quote, &'static str> {
         cost_frac,
         long,
         feed,
+    })
+}
+
+/// The largest multiple each bet of a book may be struck with: 1 for a calm bet.
+fn largest(g: &dyn Game, bets: &[Bet]) -> Vec<u32> {
+    let tempers = g.tempers();
+    bets.iter()
+        .map(|b| {
+            g.temper(b.kind)
+                .and_then(|t| tempers.get(t))
+                .map_or(1, |l| l.largest())
+        })
+        .collect()
+}
+
+/// The worst case once lightning is counted: with every table struck at its largest multiple
+/// (`docs/design/LIGHTNING.md`, "The limits"; A1 to A4 reserve it). For a round of one draw it is
+/// the most over the game's outcomes of what the book returns with every winning bet so struck;
+/// for a round of many steps, whose returns no outcome list gives, a bound: the largest multiple
+/// in the book times the most it may return unstruck. A book with no lightning keeps its worst.
+pub fn struck_worst(g: &dyn Game, bets: &[Bet], stake: u128, w: Worst) -> Option<Worst> {
+    let most = largest(g, bets);
+    let top = most.iter().copied().max().unwrap_or(1);
+    if top <= 1 {
+        return Some(w);
+    }
+    let outcomes = g.outcomes();
+    let max_profit = if outcomes.is_empty() {
+        w.most_stake
+            .checked_add(w.max_profit)?
+            .checked_mul(u128::from(top))?
+            .checked_sub(stake)?
+    } else {
+        let mut best = 0u128;
+        for o in &outcomes {
+            let returns = strike_returns(bets, &most, g.settle(bets, o)?)?;
+            let gross = returns.iter().try_fold(0u128, |a, r| a.checked_add(*r))?;
+            best = best.max(gross.saturating_sub(stake));
+        }
+        best
+    };
+    Some(Worst {
+        most_stake: w.most_stake,
+        max_profit: max_profit.max(w.max_profit),
+    })
+}
+
+/// Each bet's return with its strike: a bet that wins ([`crate::rules::wins`]) returns `strike[i]`
+/// times what it would have; the rest return what they would have. `strike` is one multiple per
+/// bet, in the book's order.
+pub fn strike_returns(bets: &[Bet], strike: &[u32], returns: Vec<u128>) -> Option<Vec<u128>> {
+    if bets.len() != returns.len() || strike.len() != bets.len() {
+        return None;
+    }
+    bets.iter()
+        .zip(strike)
+        .zip(returns)
+        .map(|((b, m), r)| {
+            if *m > 1 && crate::rules::wins(b.amount, r) {
+                r.checked_mul(u128::from(*m))
+            } else {
+                Some(r)
+            }
+        })
+        .collect()
+}
+
+/// Each bet's multiple from a round's strikes (one per table of the game's tempers, as
+/// `draw::strikes` gives them): its table's, or 1 for a calm bet or a round with no strikes.
+pub fn multiples(g: &dyn Game, bets: &[Bet], strikes: &[u32]) -> Vec<u32> {
+    bets.iter()
+        .map(|b| {
+            g.temper(b.kind)
+                .and_then(|t| strikes.get(t))
+                .copied()
+                .unwrap_or(1)
+        })
+        .collect()
+}
+
+/// Whether any bet of a book plays under a lightning table: its round's strikes are drawn and
+/// kept.
+pub fn has_lightning(g: &dyn Game, bets: &[Bet]) -> bool {
+    bets.iter().any(|b| g.temper(b.kind).is_some())
+}
+
+/// A book settled on a drawn outcome with its round's strikes (`draw::strikes`), by its game's
+/// rule: what the chain pays a book with lightning, and what the page and anyone holding the seed
+/// work out again.
+pub fn settle_struck(g: &dyn Game, bets: &[Bet], outcome: &[u8], strikes: &[u32]) -> Option<Settled> {
+    let s = settle_by(g, bets, outcome)?;
+    Some(Settled {
+        returns: strike_returns(bets, &multiples(g, bets, strikes), s.returns)?,
+        outcome: s.outcome,
     })
 }
 
@@ -196,10 +309,13 @@ pub fn returns_on(g: &dyn Game, bets: &[Bet]) -> Option<Vec<u128>> {
     if outcomes.is_empty() {
         return None;
     }
+    // With every table struck at its largest multiple: the books of a shared round share one
+    // strike, so the sum of these is what they can win together at worst.
+    let most = largest(g, bets);
     outcomes
         .iter()
         .map(|o| {
-            g.settle(bets, o)?
+            strike_returns(bets, &most, g.settle(bets, o)?)?
                 .iter()
                 .try_fold(0u128, |a, r| a.checked_add(*r))
         })
@@ -241,17 +357,49 @@ pub fn settle(game: GameId, bets: &[Bet], outcome: &[u8]) -> Option<Settled> {
 
 /// A round's first step, from the seed of the view after its book's block.
 pub fn open_by(g: &dyn Game, round: u64, bets: &[Bet], seed: &Hash) -> Option<Step> {
+    open_struck(g, round, bets, seed, &[])
+}
+
+/// A round's first step with its strikes (`draw::strikes`), which its draws carry; the returns
+/// of a step that ends the round are the game's, before the strike is applied.
+pub fn open_struck(
+    g: &dyn Game,
+    round: u64,
+    bets: &[Bet],
+    seed: &Hash,
+    strikes: &[u32],
+) -> Option<Step> {
     check(g, bets).ok()?;
-    g.open(bets, &mut Draws::new(*seed, round, 0))
+    g.open(bets, &mut Draws::new(*seed, round, 0).with_strikes(strikes))
 }
 
 /// A whole round of one draw at a game of this build: its draw from the seed, and the book
 /// settled on it. `None` for a book that does not check or a round that does not end at once.
 pub fn play(game: GameId, round: u64, bets: &[Bet], seed: &Hash) -> Option<Settled> {
-    match open_by(games::game(game)?, round, bets, seed)? {
-        Step::Done { outcome, returns } => Some(Settled { outcome, returns }),
+    play_by(games::game(game)?, round, bets, seed)
+}
+
+/// A whole round of one draw by a game's rules, as the chain plays it: its strikes drawn from the
+/// seed if any bet has lightning, its draw, and the book settled on it with the strikes applied.
+/// With the strikes it drew.
+pub fn play_struck(g: &dyn Game, round: u64, bets: &[Bet], seed: &Hash) -> Option<(Settled, Vec<u32>)> {
+    let strikes = if has_lightning(g, bets) {
+        crate::draw::strikes(seed, round, g.tempers())
+    } else {
+        Vec::new()
+    };
+    match open_struck(g, round, bets, seed, &strikes)? {
+        Step::Done { outcome, returns } => {
+            let returns = strike_returns(bets, &multiples(g, bets, &strikes), returns)?;
+            Some((Settled { outcome, returns }, strikes))
+        }
         Step::Open { .. } => None,
     }
+}
+
+/// [`play`] by a game's rules.
+pub fn play_by(g: &dyn Game, round: u64, bets: &[Bet], seed: &Hash) -> Option<Settled> {
+    play_struck(g, round, bets, seed).map(|(s, _)| s)
 }
 
 /// The registry's game, or the refusal.

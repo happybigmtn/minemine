@@ -64,6 +64,11 @@ pub struct Sim {
     pub time_ms: u64,
     /// Whether every block's incremental root is compared with the root built from nothing.
     pub check_root: bool,
+    /// Whether the kernel's invariants (`mine_kernel::invariants::check_state`, the house's
+    /// among them) are checked after every block. On by default: the kernel checks them itself
+    /// only in debug builds, so a release test run would otherwise never see a breach (the money
+    /// path review of 2026-11-15).
+    pub check_kernel: bool,
     seed_key: Private,
     seq: u64,
 }
@@ -101,6 +106,7 @@ impl Sim {
             local,
             last: None,
             check_root: false,
+            check_kernel: true,
             seed_key,
             seq: 0,
         }
@@ -187,6 +193,15 @@ impl Sim {
     /// Build and adopt the next block, or say why it is not valid.
     pub fn try_block(&mut self, dt_ms: u64, views: u64, txs: Vec<Tx>) -> Result<Outcome, String> {
         let (block, next, outcome) = self.build(dt_ms, views, txs)?;
+        // A debug build's kernel checks them itself, on the way out of every block.
+        if self.check_kernel && !cfg!(debug_assertions) {
+            if let Err(breach) = mine_kernel::invariants::check_state(&next.kernel) {
+                panic!(
+                    "kernel invariant broken at height {}: {breach:?}",
+                    block.height
+                );
+            }
+        }
         if self.check_root {
             assert_eq!(
                 next.root(),

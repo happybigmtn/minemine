@@ -417,6 +417,36 @@ pub(crate) fn step(
     Ok(())
 }
 
+/// Takes back off the hour's A2 counts, at its table and across the casino, what a book (or a
+/// whole shared round) added to them when it was accepted, if that was in the hour they count
+/// now: a book that comes back whole used none of the house's chance, so it must not hold the
+/// hour's limit shut (CASINO-GRILL, the money path review, finding 2). A book accepted in an
+/// earlier hour counts in no hour now and gives nothing back.
+fn give_hour_back(s: &mut State, game: GameId, opened_hour: u64, amount: Amount) {
+    let now = hour_of(s);
+    if opened_hour != now {
+        return;
+    }
+    if let Some(mut table) = s.house_tables.get(&game).copied() {
+        if table.hour == now {
+            table.hour_profit = table.hour_profit.saturating_sub(amount);
+            if table == Exposure::default() {
+                s.house_tables.remove(&game);
+            } else {
+                s.house_tables.insert(game, table);
+            }
+        }
+    }
+    if s.house.hour == now {
+        s.house.hour_profit = s.house.hour_profit.saturating_sub(amount);
+    }
+}
+
+/// The A2 hour a book was accepted in.
+fn opened_hour(s: &State, round: &HouseRound) -> u64 {
+    hour_at(s.params.genesis_ms, round.opened_ms)
+}
+
 /// Takes a book's exposure off its table and the house: its own, or, once its shared round's
 /// last book is done, the shared round's.
 fn close_exposure(s: &mut State, round: &HouseRound) {
@@ -506,6 +536,15 @@ pub(crate) fn settle(
     }
     s.house_rounds.remove(&id);
     close_exposure(s, &round);
+    // A book alone that comes back at exactly its stake having been charged no C (a Come taken
+    // down before it worked, odds alone) used none of the house's chance: its hour's count comes
+    // back. A book that settled any other way keeps counting, as A2 is written: the hour's limit
+    // is on maximum profit accepted, won or lost (the money path review, finding 2).
+    if round.shared.is_none() && returned == round.stake && round.cost == 0 && round.cost_frac == 0
+    {
+        let hour = opened_hour(s, &round);
+        give_hour_back(s, round.game, hour, round.max_profit);
+    }
     let who = round.account;
     // Principal first, from the locked stake.
     s.credit(who, returned.min(round.stake));
@@ -584,9 +623,25 @@ pub(crate) fn give_back(
     if books.iter().any(|n| s.house_rounds[n].decided) {
         return Err(Refusal::HouseRound);
     }
+    // What the books added to the hour's A2 counts comes back with them: a book alone its
+    // maximum profit, a whole shared round its exposure, if every book of it was accepted in the
+    // hour they count now (otherwise part of it counted in an hour that is over).
+    let (game, opened, added) = match round.shared {
+        None => (round.game, opened_hour(s, round), round.max_profit),
+        Some(sid) => {
+            let hours: Vec<u64> = books
+                .iter()
+                .map(|n| opened_hour(s, &s.house_rounds[n]))
+                .collect();
+            let exposure = s.house_shared.get(&sid).map_or(0, |sh| sh.exposure);
+            let one = hours.iter().all(|h| *h == hours[0]);
+            (round.game, if one { hours[0] } else { u64::MAX }, exposure)
+        }
+    };
     for n in books {
         return_one(s, n, why, fx);
     }
+    give_hour_back(s, game, opened, added);
     Ok(())
 }
 
@@ -709,6 +764,33 @@ fn issue(s: &mut State, who: AccountId, cost: Amount, frac: u128) -> Amount {
     }
     s.house_edge.insert(who, a);
     units
+}
+
+/// Cancels up to `amount` of an account's EDGE still pending from the chain's day now, the
+/// day's and the house's counts with it, and returns what it cancelled: a take from the Hearth
+/// hands back MINE the account's books were expected to cost, so the EDGE that cost earned does
+/// not also stand (CASINO-GRILL, the money path review, finding 3). EDGE of earlier days, already
+/// finalized or eligible, is never touched.
+pub(crate) fn cancel_today(s: &mut State, who: AccountId, amount: Amount) -> Amount {
+    let day = s.day;
+    let Some(mut a) = s.house_edge.get(&who).cloned() else {
+        return 0;
+    };
+    let Some(entry) = a.pending.iter_mut().find(|(d, _)| *d == day) else {
+        return 0;
+    };
+    let cut = entry.1.min(amount);
+    entry.1 -= cut;
+    a.pending.retain(|(_, u)| *u > 0);
+    s.house_edge.insert(who, a);
+    let left = s.house_pending.get(&day).copied().unwrap_or(0).saturating_sub(cut);
+    if left == 0 {
+        s.house_pending.remove(&day);
+    } else {
+        s.house_pending.insert(day, left);
+    }
+    s.house.issued -= cut;
+    cut
 }
 
 /// The tiers' split of earnings `x` from equity `e`: (house, stakers), `house + stakers = x`.

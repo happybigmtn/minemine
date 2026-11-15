@@ -119,6 +119,33 @@ pub fn catalogue(game: GameId) -> Json {
                 .map_or(Json::Null, |t| terms(&t)),
         ),
     ])
+    .with_lightning(game)
+}
+
+trait WithLightning {
+    fn with_lightning(self, game: GameId) -> Json;
+}
+
+impl WithLightning for Json {
+    /// A game with lightning also carries its tables, and each bet its table's place; a game
+    /// without carries neither, so its catalogue (and the rules hash) is as it was.
+    fn with_lightning(self, game: GameId) -> Json {
+        let Some(g) = games::game(game).filter(|g| !g.tempers().is_empty()) else {
+            return self;
+        };
+        let Json::Obj(mut fields) = self else {
+            return self;
+        };
+        if let Some(Json::Arr(list)) = fields.get_mut("bets") {
+            for (b, e) in list.iter_mut().zip(g.catalogue()) {
+                if let (Json::Obj(f), Some(t)) = (b, g.temper(e.kind)) {
+                    f.insert("temper".into(), Json::Int(t as i64));
+                }
+            }
+        }
+        fields.insert("lightning".into(), tempers(g));
+        Json::Obj(fields)
+    }
 }
 
 /// A jackpot pool's terms: the feed on top of each stake and its share of what a player pays,
@@ -335,6 +362,7 @@ pub fn round(r: &Round) -> Json {
             r.shared.map_or(Json::Null, |id| Json::Str(id.to_string())),
         ),
         ("stage", stage),
+        ("strike", strike(&r.strike)),
     ])
 }
 
@@ -389,7 +417,54 @@ pub fn record(x: &Record) -> Json {
         ("height", Json::Str(x.height.to_string())),
         ("feed", amount(x.feed)),
         ("jackpot", amount(x.jackpot)),
+        ("strike", strike(&x.strike)),
     ])
+}
+
+/// A round's strikes: one multiple per table of its game's tempers (1: not struck), or an empty
+/// list for a round with no lightning.
+fn strike(list: &[u32]) -> Json {
+    Json::Arr(list.iter().map(|m| Json::Int(i64::from(*m))).collect())
+}
+
+/// A game's lightning tables (`docs/design/LIGHTNING.md`): each one's chance of a strike and its
+/// multiples with their weights, by place; a bet's `temper` names its table.
+pub fn tempers(g: &dyn crate::rules::Game) -> Json {
+    Json::Arr(
+        g.tempers()
+            .iter()
+            .map(|l| {
+                Json::obj([
+                    (
+                        "chance",
+                        Json::Arr(vec![
+                            Json::Int(i64::from(l.chance.0)),
+                            Json::Int(i64::from(l.chance.1)),
+                        ]),
+                    ),
+                    (
+                        "multiples",
+                        Json::Arr(
+                            l.multiples
+                                .iter()
+                                .map(|(m, w)| {
+                                    Json::obj([
+                                        ("multiple", Json::Int(i64::from(*m))),
+                                        ("weight", Json::Int(i64::from(*w))),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    ("largest", Json::Int(i64::from(l.largest()))),
+                    ("mean", {
+                        let f = l.mean();
+                        Json::Str(format!("{}/{}", f.num, f.den))
+                    }),
+                ])
+            })
+            .collect(),
+    )
 }
 
 /// An account's totals at a game.
@@ -498,10 +573,25 @@ pub fn largest_stake(k: &Kernel, game: GameId, kind: u64) -> Option<u128> {
     if !mine_kernel::house::is_on(k, game) {
         return Some(0);
     }
-    let long = e.pays + 1 > mine_kernel::house::LONG_RETURN;
+    let (profit, long) = profit_per_unit(game, &e);
     let room = mine_kernel::house::headroom(k, game, long);
-    let most = (room / e.pays.max(1)).min(games::MOST_STAKE);
+    let most = (room / profit.max(1)).min(games::MOST_STAKE);
     Some(most - most % QUANTUM)
+}
+
+/// What one unit of a bet can win at most, as profit, and whether it is a long shot: its best
+/// pay, or with lightning its top return at its table's largest multiple less the unit
+/// (`docs/design/LIGHTNING.md`, "The limits"). What a largest stake is worked out from.
+pub fn profit_per_unit(game: GameId, e: &Entry) -> (u128, bool) {
+    let struck = games::game(game).and_then(|g| {
+        g.temper(e.kind)
+            .and_then(|t| g.tempers().get(t))
+            .map(|l| crate::rules::top_struck(e.pays, l))
+    });
+    match struck {
+        Some(top) => (top - 1, top > mine_kernel::house::LONG_RETURN),
+        None => (e.pays, e.pays + 1 > mine_kernel::house::LONG_RETURN),
+    }
 }
 
 /// The largest stake of every bet of a game now, in catalogue order.

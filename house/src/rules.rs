@@ -30,6 +30,17 @@
 //!   end rule) and, if it has one, which outcomes light it ([`Game::lights`]). The kernel holds the
 //!   pool apart from the house; the house layer draws the must-hit chance at the step that settles
 //!   each book (`mine_kernel::jackpot`).
+//! - **Lightning** ([`Game::tempers`], [`Game::temper`]; `docs/design/LIGHTNING.md`): the game
+//!   publishes one or more tables of multiples ([`Lightning`]: a chance that a round is struck and
+//!   the multiples a strike carries, with their weights) and says which table each bet kind plays
+//!   under, if any. A bet kind is a temper (CALM, STRUCK, STORM), so a book may hold bets of
+//!   several tempers, and a per-book choice is a book of one temper. Each table's strike is drawn
+//!   from the round's first seed, apart from every draw of the outcome, by the house layer
+//!   (`draw::strike`); a struck round multiplies the return of every bet of that table that wins
+//!   (returns more than its stake). The quote reserves the struck worst case, and the 1,000x cap
+//!   on a bet's top return applies after the largest multiple (`round::check`, `lightning_ok`).
+//!   The game's catalogue states each bet's C with the strike; `tests/support/lightning.rs` works
+//!   it out exactly for a par sheet.
 
 use crate::draw::Draws;
 use crate::games::Bet;
@@ -155,6 +166,66 @@ pub fn ladder_read(outcome: &[u8]) -> Option<(Option<u32>, Option<u32>)> {
 
 /// "None" in a ladder outcome.
 pub const LADDER_NONE: u16 = 0xFFFF;
+
+/// A table of multiples for lightning (`docs/design/LIGHTNING.md`): with chance
+/// `chance.0 / chance.1` a round is struck, and a struck round carries one of `multiples`, each
+/// `(multiple, weight)` drawn with chance `weight / (sum of the weights)`. A round that is not
+/// struck is the 1x; every multiple a strike carries is a whole number from 2.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Lightning {
+    /// The chance a round is struck: numerator, then denominator (0 < num < den).
+    pub chance: (u32, u32),
+    /// Each multiple a strike may carry, from 2, and its weight, above zero.
+    pub multiples: &'static [(u32, u32)],
+}
+
+impl Lightning {
+    /// The largest multiple a strike may carry: what the struck worst case is reserved at.
+    pub fn largest(&self) -> u32 {
+        self.multiples.iter().map(|m| m.0).max().unwrap_or(1)
+    }
+
+    /// The sum of the weights.
+    pub fn weight(&self) -> u64 {
+        self.multiples.iter().map(|m| u64::from(m.1)).sum()
+    }
+
+    /// The table's mean multiple over every round, struck or not, exactly:
+    /// `E = 1 - q + q x (the multiples' mean)`, as a fraction. A game that keeps a bet's expected
+    /// return divides its pay by this.
+    pub fn mean(&self) -> Frac {
+        let (q, d) = (u128::from(self.chance.0), u128::from(self.chance.1));
+        let w = u128::from(self.weight());
+        let sum: u128 = self
+            .multiples
+            .iter()
+            .map(|(m, x)| u128::from(*m) * u128::from(*x))
+            .sum();
+        // (d - q) / d + (q / d) x (sum / w) = ((d - q) w + q sum) / (d w)
+        Frac {
+            num: (d - q) * w + q * sum,
+            den: d * w,
+        }
+    }
+
+    /// Whether the table is one a game may publish: a chance strictly between 0 and 1, at least
+    /// one multiple, each from 2 and each weight above zero.
+    pub fn well_formed(&self) -> bool {
+        let (q, d) = self.chance;
+        0 < q
+            && q < d
+            && !self.multiples.is_empty()
+            && self.multiples.len() <= 64
+            && self.multiples.iter().all(|(m, w)| *m >= 2 && *w > 0)
+    }
+}
+
+/// Whether a bet that returns `back` on an amount of `amount` wins, for lightning: it returns more
+/// than its amount as booked. A push, a half back or a loss is not helped by a strike. The one
+/// rule settlement, the worst case and the par sheets' expected cost share.
+pub fn wins(amount: u128, back: u128) -> bool {
+    back > amount
+}
 
 /// A casino game: its catalogue and its pure rules.
 pub trait Game: Sync {
@@ -299,4 +370,49 @@ pub trait Game: Sync {
     fn lights(&self, _bets: &[Bet], _outcome: &[u8]) -> bool {
         false
     }
+
+    /// Its lightning tables, if it has any (`docs/design/LIGHTNING.md`): the tempers its bets may
+    /// play under, by place. Each is drawn for every round of the game, apart from the outcome,
+    /// whatever the book holds.
+    fn tempers(&self) -> &'static [Lightning] {
+        &[]
+    }
+
+    /// The table a bet kind plays under: its place in [`Game::tempers`], or `None` for a calm bet
+    /// that a strike never touches.
+    fn temper(&self, _kind: u64) -> Option<usize> {
+        None
+    }
+}
+
+/// Whether a game's lightning is one the house takes (`docs/design/LIGHTNING.md`, "The limits"):
+/// every table well formed, every bet's temper one of the game's tables, no lightning on a shared
+/// ladder, and no bet whose top return passes `TOP_RETURN` once multiplied by its table's largest
+/// multiple. A game that breaks it has its books refused (`round::check`); the registry's test
+/// holds every game of the build to it.
+pub fn lightning_ok(g: &dyn Game) -> Result<(), &'static str> {
+    let tempers = g.tempers();
+    if !tempers.iter().all(Lightning::well_formed) {
+        return Err("house/lightning");
+    }
+    for e in g.catalogue() {
+        let Some(t) = g.temper(e.kind) else {
+            continue;
+        };
+        let l = tempers.get(t).ok_or("house/lightning")?;
+        if matches!(g.sharing(), Sharing::Ladder { .. }) {
+            return Err("house/lightning");
+        }
+        if top_struck(e.pays, l) > mine_kernel::house::TOP_RETURN {
+            return Err("house/top-return");
+        }
+    }
+    Ok(())
+}
+
+/// A bet's top return as a multiple of its stake once struck at its table's largest multiple:
+/// `(pays + 1) x largest`, saturating.
+pub fn top_struck(pays: u128, l: &Lightning) -> u128 {
+    pays.saturating_add(1)
+        .saturating_mul(u128::from(l.largest()))
 }

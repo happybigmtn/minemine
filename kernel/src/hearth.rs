@@ -121,9 +121,13 @@ pub(crate) fn take(s: &mut State, who: AccountId, fx: &mut Vec<Effect>) -> Resul
     s.hearth.taken = add(s.hearth.taken, amount);
     s.hearth.takes += 1;
     s.credit(who, amount);
+    // What the Hearth hands back cancels as much of the day's pending EDGE: the MINE came back,
+    // so the EDGE its expected cost earned does not also stand (the money path review, finding 3).
+    let edge = crate::house::cancel_today(s, who, amount);
     fx.push(Effect::HearthTaken {
         account: who,
         amount,
+        edge,
     });
     Ok(())
 }
