@@ -29,6 +29,9 @@
 //!   Come or Don't Come still waiting, comes down whole; [`ODDS`]` + i`, odds equal to the
 //!   contract's stake (the engine's 1x) behind a line contract with its own point, once, added to
 //!   the round's stake. A line contract that is working cannot be taken down, nor can a bonus bet.
+//!   [`IDLE`] takes every bet still waiting at the near edge down at once: the timeout rule makes
+//!   it once a round has stood [`IDLE_MS`] with one waiting, so that a bet charged nothing never
+//!   holds the house's exposure for long (the money path review, finding 1).
 //! - **C, exactly, per working roll** (CASINO-SPEC G17, G18): each roll's step credits, on what was
 //!   at risk on that roll, a line contract's and a bonus bet's whole C on its first working roll
 //!   (its par row over its life: it can no longer come down), a YES, NO or Hard way's one-roll C on
