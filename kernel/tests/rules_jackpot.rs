@@ -396,7 +396,10 @@ fn a_roll_into_a_game_with_no_pool_ends_by_a_final_draw_among_its_own_last_playe
         on: false,
     });
     assert!(jackpot::may_end(&c.s, ROULETTE));
-    assert_eq!(jackpot::end_route(&c.s, ROULETTE), Some(jackpot::EndRoute::Draw));
+    assert_eq!(
+        jackpot::end_route(&c.s, ROULETTE),
+        Some(jackpot::EndRoute::Draw)
+    );
     let end = |pick| {
         Item::Table(TableInput::HousePoolEnd {
             game: ROULETTE,
@@ -408,9 +411,9 @@ fn a_roll_into_a_game_with_no_pool_ends_by_a_final_draw_among_its_own_last_playe
     let before = c.mine_of(u(1));
     let fx = c.ok(vec![end(0)]);
     assert_eq!(c.mine_of(u(1)), before + MINE);
-    assert!(fx
-        .iter()
-        .any(|e| matches!(e, Effect::JackpotEnded { to: Some(w), rolled: None, .. } if *w == u(1))));
+    assert!(fx.iter().any(
+        |e| matches!(e, Effect::JackpotEnded { to: Some(w), rolled: None, .. } if *w == u(1))
+    ));
     let p = &c.s.house_pools[&ROULETTE];
     assert_eq!((p.balance, p.reserve, p.ended), (0, 0, MINE));
     assert!(!jackpot::may_end(&c.s, ROULETTE));
@@ -447,7 +450,10 @@ fn a_roll_into_a_game_that_is_off_ends_by_draw_and_nothing_is_stranded() {
         game: ROULETTE,
         on: false,
     });
-    assert_eq!(jackpot::end_route(&c.s, ROULETTE), Some(jackpot::EndRoute::Draw));
+    assert_eq!(
+        jackpot::end_route(&c.s, ROULETTE),
+        Some(jackpot::EndRoute::Draw)
+    );
     let before = c.mine_of(u(1));
     c.ok(vec![Item::Table(TableInput::HousePoolEnd {
         game: ROULETTE,

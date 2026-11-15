@@ -37,8 +37,7 @@ use crate::rules::{self, Sharing, Step, Timeout};
 use mine_core::Hash;
 use mine_kernel::jackpot;
 use mine_kernel::{
-    AccountId, Effect, GameId, Item, JackpotDraw, JackpotPool, State as Kernel,
-    TableInput, TxBody,
+    AccountId, Effect, GameId, Item, JackpotDraw, JackpotPool, State as Kernel, TableInput, TxBody,
 };
 use mine_table::{Ctx, SeedId};
 use std::collections::{BTreeMap, BTreeSet};
@@ -663,12 +662,12 @@ impl Houses {
         for (game, pool) in due {
             match jackpot::end_route(kernel, game) {
                 None => {}
-                Some(jackpot::EndRoute::Roll(_)) => items.push(Item::Table(
-                    TableInput::HousePoolEnd {
+                Some(jackpot::EndRoute::Roll(_)) => {
+                    items.push(Item::Table(TableInput::HousePoolEnd {
                         game,
                         pick: jackpot::ROLL_PICK,
-                    },
-                )),
+                    }))
+                }
                 Some(jackpot::EndRoute::Draw) => {
                     let weight = jackpot::end_weight(&pool);
                     if weight == 0 {

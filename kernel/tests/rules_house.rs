@@ -1018,7 +1018,10 @@ fn a_refused_first_book_leaves_its_rounds_number_to_the_next_book_the_kernel_acc
     assert_eq!(refusals(&effects)[0].0, 0);
     let sh = c.s.house_shared[&0].clone();
     // Red opened it at 10 of exposure, and black against it never shrinks it.
-    assert_eq!((sh.books, sh.staked, sh.exposure), (2, 20 * MINE, 10 * MINE));
+    assert_eq!(
+        (sh.books, sh.staked, sh.exposure),
+        (2, 20 * MINE, 10 * MINE)
+    );
     assert_eq!(c.s.house.next_round, 3);
     // A number an accepted book holds, or one no book has reached, opens nothing: round 1's
     // number is taken (below the next round), and 9 is past the book's own.

@@ -312,7 +312,10 @@ fn an_accounts_day_and_the_hearth_are_proven_reads_and_a_take_is_capped_by_its_c
         }
     }
     let t = mine_kernel::hearth::today(&sim.chain.kernel, &who);
-    assert!(t.returned + t.cost < t.staked, "the taker is down by more than C");
+    assert!(
+        t.returned + t.cost < t.staked,
+        "the taker is down by more than C"
+    );
     // The day's leaf and the Hearth's, proven under the root.
     let (leaf, _) = sim.chain.prove(&exec::day_key(&who));
     assert_eq!(kcodec::read_day_tally(&leaf.unwrap()), Some(t));
@@ -468,7 +471,12 @@ fn a_book_that_covers_every_pocket_takes_nothing_from_the_hearth() {
     let who = account(&farmer);
     let start = sim.chain.kernel.accounts[&who].mine;
     for round in 1..=3u128 {
-        let bets = (0..38u64).map(|k| Bet { kind: k, amount: MINE }).collect();
+        let bets = (0..38u64)
+            .map(|k| Bet {
+                kind: k,
+                amount: MINE,
+            })
+            .collect();
         let txs = sim.sign(vec![(
             &farmer,
             Call::HouseBet(HouseBet {
@@ -489,7 +497,11 @@ fn a_book_that_covers_every_pocket_takes_nothing_from_the_hearth() {
         let out = sim.block(200, txs);
         assert_eq!(out.receipts[0].why, "kernel/ZeroAmount");
     }
-    assert_eq!(sim.chain.kernel.hearth.balance, 5 * MINE, "the Hearth kept its gift");
+    assert_eq!(
+        sim.chain.kernel.hearth.balance,
+        5 * MINE,
+        "the Hearth kept its gift"
+    );
     assert_eq!(
         sim.chain.kernel.accounts[&who].mine,
         start - 6 * MINE,

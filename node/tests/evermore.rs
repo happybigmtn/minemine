@@ -286,7 +286,10 @@ fn a_refused_first_book_does_not_keep_the_rest_of_its_block_out_of_the_round() {
     let why: Vec<&str> = out.receipts.iter().map(|r| r.why.as_str()).collect();
     assert!(!out.receipts[0].ok, "the first book is refused: {why:?}");
     assert_eq!(why[0], "kernel/Insufficient");
-    assert!(out.receipts[1].ok && out.receipts[2].ok, "the others are taken: {why:?}");
+    assert!(
+        out.receipts[1].ok && out.receipts[2].ok,
+        "the others are taken: {why:?}"
+    );
     assert_eq!(sim.chain.kernel.house_rounds.len(), 2);
     // One round holds both books, in the kernel and in the house layer.
     let rounds: Vec<_> = sim.chain.kernel.house_rounds.values().collect();
@@ -301,5 +304,8 @@ fn a_refused_first_book_does_not_keep_the_rest_of_its_block_out_of_the_round() {
         }
         sim.block(200, vec![]);
     }
-    assert!(sim.chain.kernel.house_rounds.is_empty(), "both books settled");
+    assert!(
+        sim.chain.kernel.house_rounds.is_empty(),
+        "both books settled"
+    );
 }

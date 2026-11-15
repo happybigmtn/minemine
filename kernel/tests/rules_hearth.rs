@@ -219,7 +219,10 @@ fn a_day_that_covers_every_outcome_loses_exactly_its_c_and_takes_nothing() {
     c.run(u(1), straight(r, 38 * MINE, 38));
     c.ok(vec![settle(r, 36 * MINE)]);
     let t = hearth::today(&c.s, &u(1));
-    assert_eq!((t.staked - t.returned, t.cost, t.cost_frac), (2 * MINE, 2 * MINE, 0));
+    assert_eq!(
+        (t.staked - t.returned, t.cost, t.cost_frac),
+        (2 * MINE, 2 * MINE, 0)
+    );
     assert_eq!(due(&t), 0);
     c.refuse_tx(u(1), TxBody::HearthTake, Refusal::ZeroAmount);
     // 38 books of one pocket each: 37 lose, one returns 36.
