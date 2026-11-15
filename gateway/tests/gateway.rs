@@ -1481,7 +1481,7 @@ fn the_house_and_an_accounts_edge_are_served_with_the_keys_that_prove_them() {
             .and_then(Json::as_arr)
             .unwrap()
             .len(),
-        26
+        38
     );
     assert_eq!(
         games[0]

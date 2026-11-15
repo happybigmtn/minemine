@@ -36,8 +36,10 @@
 
 use crate::draw::{card_at, Draws};
 use crate::games::{Bet, SPAN};
+#[cfg(test)]
 use crate::round::SCALE;
 use crate::rules::{Charge, Entry, Game, Step, Timeout, Worst};
+use crate::wide::{self, Wide};
 use mine_edge_rules::blackjack::{self as bj, HandView, Play};
 use mine_edge_rules::law::Frac;
 use mine_kernel::GameId;
@@ -103,92 +105,16 @@ pub const COST_SHOWN: Frac = Frac {
     den: 4436688041890327707,
 };
 
-type Wide = [u64; 6];
-
-fn mul(a: u128, b: &Wide) -> Option<Wide> {
-    let (a0, a1) = (a as u64, (a >> 64) as u64);
-    let mut out = [0u64; 7];
-    for (shift, ai) in [(0usize, a0), (1, a1)] {
-        let mut carry = 0u128;
-        for (j, bj) in b.iter().enumerate() {
-            let t = u128::from(ai) * u128::from(*bj) + u128::from(out[shift + j]) + carry;
-            out[shift + j] = t as u64;
-            carry = t >> 64;
-        }
-        if shift + 6 < 7 {
-            out[shift + 6] = carry as u64;
-        } else if carry != 0 {
-            return None;
-        }
-    }
-    (out[6] == 0).then(|| out[..6].try_into().expect("six limbs"))
-}
-
-fn ge(a: &Wide, b: &Wide) -> bool {
-    for i in (0..6).rev() {
-        if a[i] != b[i] {
-            return a[i] > b[i];
-        }
-    }
-    true
-}
-
-fn sub(a: &Wide, b: &Wide) -> Wide {
-    let mut out = [0u64; 6];
-    let mut borrow = 0u64;
-    for i in 0..6 {
-        let (d, o1) = a[i].overflowing_sub(b[i]);
-        let (d, o2) = d.overflowing_sub(borrow);
-        out[i] = d;
-        borrow = u64::from(o1 || o2);
-    }
-    out
-}
-
-fn divrem(x: &Wide, d: &Wide) -> (Wide, Wide) {
-    let mut q = [0u64; 6];
-    let mut r = [0u64; 6];
-    for bit in (0..384).rev() {
-        // r = r << 1 | bit of x
-        for i in (1..6).rev() {
-            r[i] = (r[i] << 1) | (r[i - 1] >> 63);
-        }
-        r[0] = (r[0] << 1) | ((x[bit / 64] >> (bit % 64)) & 1);
-        if ge(&r, d) {
-            r = sub(&r, d);
-            q[bit / 64] |= 1 << (bit % 64);
-        }
-    }
-    (q, r)
-}
-
 /// The exact C of `amount` staked on the main bet: whole units and the rest in 10^-18 of a unit,
 /// both rounded down, as `round::cost_of` gives every other game's.
 pub fn cost_parts(amount: u128) -> Option<(u128, u128)> {
-    let (q, r) = divrem(&mul(amount, &NUM)?, &DEN);
-    if q[2..].iter().any(|l| *l != 0) {
-        return None;
-    }
-    let whole = u128::from(q[0]) | (u128::from(q[1]) << 64);
-    let (f, _) = divrem(&mul(SCALE, &r)?, &DEN);
-    let frac = u128::from(f[0]) | (u128::from(f[1]) << 64);
-    Some((whole, frac))
+    wide::cost_parts(amount, &NUM, &DEN)
 }
 
 /// The charges that credit exactly [`cost_parts`] of `amount`: its whole units at one per unit,
 /// and its rest at 10^-18 per unit.
 pub fn main_charges(amount: u128) -> Option<Vec<Charge>> {
-    let (whole, frac) = cost_parts(amount)?;
-    Some(vec![
-        Charge {
-            amount: whole,
-            edge: Frac { num: 1, den: 1 },
-        },
-        Charge {
-            amount: frac,
-            edge: Frac { num: 1, den: SCALE },
-        },
-    ])
+    wide::charges(amount, &NUM, &DEN)
 }
 
 fn gcd(mut a: u128, mut b: u128) -> u128 {
@@ -1110,21 +1036,7 @@ mod tests {
 
     #[test]
     fn limbs_are_the_decimal_strings() {
-        let parse = |s: &str| -> Wide {
-            let mut w = [0u64; 6];
-            for ch in s.bytes() {
-                w = mul(10, &w).expect("fits");
-                let d: Wide = [u64::from(ch - b'0'), 0, 0, 0, 0, 0];
-                // add
-                let mut carry = 0u128;
-                for i in 0..6 {
-                    let t = u128::from(w[i]) + u128::from(d[i]) + carry;
-                    w[i] = t as u64;
-                    carry = t >> 64;
-                }
-            }
-            w
-        };
+        let parse = |x: &str| wide::parse(x).expect("digits");
         assert_eq!(parse(COST_NUM), NUM);
         assert_eq!(parse(COST_DEN), DEN);
     }

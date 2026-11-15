@@ -160,7 +160,7 @@ fn a_ridge_round_rolls_by_the_player_credits_c_per_working_roll_and_settles_by_i
                 "C so far is the rolls' C"
             );
             // A Pass Line with its point never comes down.
-            if t.lamps[0].wager.point.is_some() && pass_refused == 0 {
+            if t.lamps[0].point.is_some() && pass_refused == 0 {
                 assert_eq!(
                     send(&mut sim, &player, act(id, step, TAKE)),
                     "house/not-now"
@@ -273,4 +273,79 @@ fn a_round_whose_last_bet_comes_down_settles_at_once_and_a_wrong_choice_is_refus
         return;
     }
     panic!("no NO 10 survived its first roll in twenty rounds");
+}
+
+#[test]
+fn next_on_a_middle_total_and_the_bonus_bets_ride_a_hand_through_the_node() {
+    let mut sim = sim();
+    let player = sim.local.player_key(2);
+    let who = account(&player);
+    let bets = [
+        (k::NEXT + 2, MINE), // NEXT 6
+        (k::HARD + 1, MINE), // Hard 6
+        (k::LOW, MINE),
+        (k::HIGH, MINE),
+        (k::WHOLE, MINE),
+        (k::BEACONS, MINE),
+        (k::CAIRN, MINE),
+    ];
+    let list: Vec<Bet> = bets
+        .iter()
+        .map(|&(kind, amount)| Bet { kind, amount })
+        .collect();
+    let staked: u128 = bets.iter().map(|b| b.1).sum();
+    let mut longest = 0;
+    let mut progressed = false;
+    for _ in 0..6 {
+        let before = sim.chain.kernel.accounts[&who].mine;
+        assert_eq!(send(&mut sim, &player, book(CRAPS, &bets)), "");
+        let id = sim.chain.kernel.house.next_round - 1;
+        let kr = sim.chain.kernel.house_rounds[&id];
+        assert_eq!((kr.stake, kr.most_stake), (staked, staked));
+        assert!(
+            kr.long,
+            "BEACONS, CAIRN and WHOLE RIDGE make it a long shot"
+        );
+        assert_eq!(
+            kr.max_profit,
+            MINE * 11 / 2 + 9 * MINE + 33 * MINE + 33 * MINE + 170 * MINE + 999 * MINE + 100 * MINE,
+            "every bet's best win, summed"
+        );
+        while let Some((step, shown)) = wait(&mut sim, id) {
+            let t = craps::replay(&list, &shown).unwrap();
+            // NEXT is decided by the first roll; the bonus bets ride on.
+            assert!(t.lamps[0].fate.decided());
+            if t.lamps[5].progress() > 0 || t.lamps[6].progress() > 0 {
+                progressed = true;
+            }
+            let kr = sim.chain.kernel.house_rounds[&id];
+            assert_eq!((kr.cost, kr.cost_frac), credited(&list, &shown), "C so far");
+            // A bonus bet never comes down.
+            assert_eq!(
+                send(&mut sim, &player, act(id, step, TAKE + 5)),
+                "house/not-now"
+            );
+            assert_eq!(send(&mut sim, &player, act(id, step, ROLL)), "");
+        }
+        let record = sim.chain.houses.recent(&who)[0].clone();
+        assert_eq!(record.id, id);
+        let t = craps::replay(&list, &record.outcome[..record.outcome.len() - 1]).unwrap();
+        assert_eq!(record.returns, t.returns().unwrap());
+        longest = longest.max(t.rolls.len());
+        let returned: u128 = record.returns.iter().sum();
+        assert_eq!(
+            sim.chain.kernel.accounts[&who].mine,
+            before - staked + returned,
+            "the balance moves by the net"
+        );
+        let c = credited(&list, &t.events).0;
+        assert!(
+            record.edge == c || record.edge == c + 1,
+            "EDGE {} for {c}",
+            record.edge
+        );
+    }
+    assert!(longest > 1, "a hand of more than one roll");
+    assert!(progressed, "a beacon lit or a stone laid in six hands");
+    assert_eq!(sim.chain.kernel.house.open_profit, 0);
 }

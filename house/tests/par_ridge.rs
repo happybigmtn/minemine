@@ -1,174 +1,348 @@
 //! Ridge's par sheet (`docs/build/par/ridge.md`) against the chain: every row's payout, C over its
-//! life and C per working roll equal game 102's catalogue and rules, and each bet's EDGE, credited
-//! roll by roll through the rules module itself, is proved equal to its exact expected cost by
-//! solving the round's chain of states exactly (every roll's 36 dice, a roll that changes nothing
-//! solved in closed form), also under take-downs and odds.
+//! life and C per working roll equal game 102's catalogue and rules, every bonus bet's paytable
+//! and chances equal its ladder, and each bet's EDGE, credited roll by roll through the rules
+//! module itself, is proved equal to its exact expected cost by solving the round's chain of
+//! states exactly (every roll's 36 dice), also under take-downs and odds.
+//!
+//! The solver works on the graph of tables a book can reach under a policy. A bonus bet's state
+//! comes back to itself over several rolls (the puck goes on at a point already made and off
+//! again), so the graph has cycles: it is cut into strongly connected components, each solved
+//! exactly as a small linear system in big rationals, the last first.
 
 use mine_edge_rules::craps::Bet as E;
 use mine_house::draw::Draws;
-use mine_house::games::craps::{self, k, Fate, Table, ODDS, ROLL, SETTLE, TAKE};
+use mine_house::games::craps::{self, k, Bonus, Fate, Ridge, Table, ODDS, ROLL, SETTLE, TAKE};
 use mine_house::games::{self, Bet, CRAPS};
 use mine_house::{Game, Step};
-use std::collections::BTreeMap;
+use num_bigint::BigInt;
+use num_rational::BigRational;
+use num_traits::{One, Zero};
+use std::collections::HashMap;
 use std::path::PathBuf;
 
-// ---- exact rationals ------------------------------------------------------------------------------
+type Q = BigRational;
 
-fn gcd(mut a: i128, mut b: i128) -> i128 {
-    a = a.abs();
-    b = b.abs();
-    while b != 0 {
-        (a, b) = (b, a % b);
-    }
-    a.max(1)
+fn q(n: i128, d: i128) -> Q {
+    Q::new(BigInt::from(n), BigInt::from(d))
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Q(i128, i128);
-impl Q {
-    const ZERO: Q = Q(0, 1);
-    fn new(n: i128, d: i128) -> Q {
-        let g = gcd(n, d);
-        let s = if d < 0 { -1 } else { 1 };
-        Q(s * n / g, s * d / g)
-    }
-    fn int(n: u128) -> Q {
-        Q(n as i128, 1)
-    }
-    fn add(self, o: Q) -> Q {
-        let g = gcd(self.1, o.1);
-        Q::new(self.0 * (o.1 / g) + o.0 * (self.1 / g), self.1 / g * o.1)
-    }
-    fn sub(self, o: Q) -> Q {
-        self.add(Q(-o.0, o.1))
-    }
-    fn mul(self, o: Q) -> Q {
-        let g1 = gcd(self.0, o.1);
-        let g2 = gcd(o.0, self.1);
-        Q::new((self.0 / g1) * (o.0 / g2), (self.1 / g2) * (o.1 / g1))
-    }
-    fn div(self, o: Q) -> Q {
-        self.mul(Q(o.1, o.0))
-    }
+fn int(n: u128) -> Q {
+    Q::from_integer(BigInt::from(n))
 }
 
-fn frac(s: &str) -> Q {
+fn qs(s: &str) -> Q {
     let (n, d) = s.trim().split_once('/').unwrap_or((s.trim(), "1"));
     Q::new(n.trim().parse().unwrap(), d.trim().parse().unwrap())
 }
 
-// ---- the exact solver -----------------------------------------------------------------------------
-
-/// What the future holds from a table, in expectation: C credited, what comes back, what is added
-/// to the stake by odds.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct V {
-    charged: Q,
-    returned: Q,
-    raised: Q,
+fn of(f: mine_edge_rules::law::Frac) -> Q {
+    Q::new(BigInt::from(f.num), BigInt::from(f.den))
 }
 
+/// A bet's exact C over its life per unit.
+fn life(b: Ridge) -> Q {
+    let (n, d) = craps::life_exact(b);
+    qs(&format!("{n}/{d}"))
+}
+
+// ---- the exact solver -----------------------------------------------------------------------------
+
+/// What a table's state is to its future: each lamp's fate, point, odds, whether it has worked,
+/// return and progress, and the puck.
 fn key(t: &Table) -> String {
-    let waiting = t.lamps.iter().any(|l| l.fate == Fate::Waiting);
     let lamps: Vec<String> = t
         .lamps
         .iter()
         .map(|l| {
             format!(
-                "{:?}{:?}{}{}{}",
+                "{:?}{:?}{}{}{}/{}/{}",
                 l.fate,
-                l.wager.point,
-                l.wager.odds,
+                l.point,
+                l.odds,
                 l.rolls > 0,
-                l.back
+                l.back,
+                l.marks,
+                l.stones
             )
         })
         .collect();
-    format!(
-        "{}|{:?}",
-        lamps.join(","),
-        if waiting { t.puck } else { None }
-    )
+    format!("{}|{:?}", lamps.join(","), t.puck)
 }
 
 fn cost(t: &Table) -> Q {
-    t.charges.iter().fold(Q::ZERO, |a, c| {
-        a.add(Q::int(c.amount).mul(Q::new(c.edge.num as i128, c.edge.den as i128)))
-    })
+    t.charges
+        .iter()
+        .fold(Q::zero(), |a, c| a + int(c.amount) * of(c.edge))
 }
 
 type Policy<'a> = &'a dyn Fn(&Table) -> Option<u8>;
+type Terminal<'a> = &'a dyn Fn(&Table) -> Vec<Q>;
 
-fn solve(t: &Table, policy: Policy, memo: &mut BTreeMap<String, V>) -> V {
-    let k = key(t);
-    if let Some(v) = memo.get(&k) {
-        return *v;
-    }
-    let v = if t.done() {
-        let back = t
-            .returns()
-            .unwrap()
-            .iter()
-            .fold(Q::ZERO, |a, r| a.add(Q::int(*r)));
-        V {
-            charged: Q::ZERO,
-            returned: back,
-            raised: Q::ZERO,
-        }
-    } else if let Some(c) = policy(t) {
-        let add = t.allows(c).expect("the policy's choice is allowed");
-        let mut n = t.clone();
-        n.apply(c).unwrap();
-        let mut v = solve(&n, policy, memo);
-        v.raised = v.raised.add(Q::int(add));
+/// The expectation from a table: C credited, what is added to the stake by odds, and the
+/// terminal measures (by default what comes back).
+#[derive(Clone, Debug, PartialEq)]
+struct V {
+    charged: Q,
+    raised: Q,
+    end: Vec<Q>,
+}
+
+impl V {
+    fn flat(&self) -> Vec<Q> {
+        let mut v = vec![self.charged.clone(), self.raised.clone()];
+        v.extend(self.end.iter().cloned());
         v
-    } else {
-        assert_eq!(t.allows(ROLL), Ok(0));
-        let p = Q::new(1, 36);
-        let (mut stay, mut stay_cost) = (Q::ZERO, Q::ZERO);
-        let mut acc = V {
-            charged: Q::ZERO,
-            returned: Q::ZERO,
-            raised: Q::ZERO,
-        };
-        for d in 0..36u8 {
+    }
+    fn unflat(v: Vec<Q>) -> V {
+        let mut it = v.into_iter();
+        V {
+            charged: it.next().unwrap(),
+            raised: it.next().unwrap(),
+            end: it.collect(),
+        }
+    }
+}
+
+/// An edge out of a state: to a state, with its chance, the C credited on the way and what it
+/// adds to the stake.
+struct Edge {
+    to: usize,
+    p: Q,
+    cost: Q,
+    add: Q,
+}
+
+struct Graph {
+    end: Vec<Option<Vec<Q>>>,
+    edges: Vec<Vec<Edge>>,
+}
+
+fn explore(start: &Table, policy: Policy, terminal: Terminal) -> Graph {
+    let mut index: HashMap<String, usize> = HashMap::new();
+    let mut tables: Vec<Table> = Vec::new();
+    let mut g = Graph {
+        end: Vec::new(),
+        edges: Vec::new(),
+    };
+    let mut push = |t: Table, tables: &mut Vec<Table>, g: &mut Graph| -> usize {
+        let k = key(&t);
+        if let Some(i) = index.get(&k) {
+            return *i;
+        }
+        let i = tables.len();
+        index.insert(k, i);
+        tables.push(t);
+        g.end.push(None);
+        g.edges.push(Vec::new());
+        i
+    };
+    push(start.clone(), &mut tables, &mut g);
+    let mut at = 0;
+    while at < tables.len() {
+        let t = tables[at].clone();
+        if t.done() {
+            g.end[at] = Some(terminal(&t));
+        } else if let Some(c) = policy(&t) {
+            let add = t.allows(c).expect("the policy's choice is allowed");
             let mut n = t.clone();
-            n.apply(d).unwrap();
-            let c = cost(&n);
-            if key(&n) == k {
-                stay = stay.add(p);
-                stay_cost = stay_cost.add(p.mul(c));
-            } else {
-                let w = solve(&n, policy, memo);
-                acc.charged = acc.charged.add(p.mul(c.add(w.charged)));
-                acc.returned = acc.returned.add(p.mul(w.returned));
-                acc.raised = acc.raised.add(p.mul(w.raised));
+            n.apply(c).unwrap();
+            let to = push(n, &mut tables, &mut g);
+            g.edges[at].push(Edge {
+                to,
+                p: Q::one(),
+                cost: Q::zero(),
+                add: int(add),
+            });
+        } else {
+            assert_eq!(t.allows(ROLL), Ok(0));
+            for d in 0..36u8 {
+                let mut n = t.clone();
+                n.apply(d).unwrap();
+                let c = cost(&n);
+                let to = push(n, &mut tables, &mut g);
+                g.edges[at].push(Edge {
+                    to,
+                    p: q(1, 36),
+                    cost: c,
+                    add: Q::zero(),
+                });
             }
         }
-        let keep = Q::new(1, 1).sub(stay);
-        V {
-            charged: acc.charged.add(stay_cost).div(keep),
-            returned: acc.returned.div(keep),
-            raised: acc.raised.div(keep),
+        at += 1;
+    }
+    g
+}
+
+/// Strongly connected components, each listed after every one it reaches (Tarjan's order).
+fn components(g: &Graph) -> Vec<Vec<usize>> {
+    let n = g.edges.len();
+    let (mut index, mut low) = (vec![usize::MAX; n], vec![0; n]);
+    let mut on = vec![false; n];
+    let (mut stack, mut out, mut next) = (Vec::new(), Vec::new(), 0);
+    // An explicit call stack: (node, edge position).
+    for root in 0..n {
+        if index[root] != usize::MAX {
+            continue;
         }
-    };
-    memo.insert(k, v);
-    v
+        let mut call = vec![(root, 0usize)];
+        index[root] = next;
+        low[root] = next;
+        next += 1;
+        stack.push(root);
+        on[root] = true;
+        while let Some(&mut (v, ref mut e)) = call.last_mut() {
+            if *e < g.edges[v].len() {
+                let w = g.edges[v][*e].to;
+                *e += 1;
+                if index[w] == usize::MAX {
+                    index[w] = next;
+                    low[w] = next;
+                    next += 1;
+                    stack.push(w);
+                    on[w] = true;
+                    call.push((w, 0));
+                } else if on[w] {
+                    low[v] = low[v].min(index[w]);
+                }
+            } else {
+                call.pop();
+                if let Some(&(u, _)) = call.last() {
+                    low[u] = low[u].min(low[v]);
+                }
+                if low[v] == index[v] {
+                    let mut c = Vec::new();
+                    loop {
+                        let w = stack.pop().unwrap();
+                        on[w] = false;
+                        c.push(w);
+                        if w == v {
+                            break;
+                        }
+                    }
+                    out.push(c);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Solves `A x = b` exactly (several right-hand sides), by Gaussian elimination.
+fn gauss(mut a: Vec<Vec<Q>>, mut b: Vec<Vec<Q>>) -> Vec<Vec<Q>> {
+    let n = a.len();
+    for col in 0..n {
+        let piv = (col..n).find(|r| !a[*r][col].is_zero()).expect("regular");
+        a.swap(col, piv);
+        b.swap(col, piv);
+        let inv = Q::one() / &a[col][col];
+        for x in a[col].iter_mut() {
+            *x *= &inv;
+        }
+        for x in b[col].iter_mut() {
+            *x *= &inv;
+        }
+        let (pa, pb) = (a[col].clone(), b[col].clone());
+        for (r, (ar, br)) in a.iter_mut().zip(b.iter_mut()).enumerate() {
+            if r != col && !ar[col].is_zero() {
+                let f = ar[col].clone();
+                for (x, p) in ar.iter_mut().zip(&pa) {
+                    *x -= &f * p;
+                }
+                for (x, p) in br.iter_mut().zip(&pb) {
+                    *x -= &f * p;
+                }
+            }
+        }
+    }
+    b
+}
+
+fn solve_graph(g: &Graph, measures: usize) -> Vec<V> {
+    let n = g.edges.len();
+    let mut val: Vec<Option<V>> = vec![None; n];
+    for comp in components(g) {
+        let pos: HashMap<usize, usize> = comp.iter().enumerate().map(|(i, v)| (*v, i)).collect();
+        let m = comp.len();
+        let width = 2 + measures;
+        let mut a = vec![vec![Q::zero(); m]; m];
+        let mut b = vec![vec![Q::zero(); width]; m];
+        for (i, v) in comp.iter().enumerate() {
+            a[i][i] += Q::one();
+            if let Some(end) = &g.end[*v] {
+                for (j, x) in end.iter().enumerate() {
+                    b[i][2 + j] += x;
+                }
+                continue;
+            }
+            for e in &g.edges[*v] {
+                b[i][0] += &e.p * &e.cost;
+                b[i][1] += &e.p * &e.add;
+                if let Some(j) = pos.get(&e.to) {
+                    a[i][*j] -= &e.p;
+                } else {
+                    let w = val[e.to].as_ref().expect("solved before").flat();
+                    for (c, x) in w.iter().enumerate() {
+                        b[i][c] += &e.p * x;
+                    }
+                }
+            }
+        }
+        for (i, x) in gauss(a, b).into_iter().enumerate() {
+            val[comp[i]] = Some(V::unflat(x));
+        }
+    }
+    val.into_iter().map(|v| v.unwrap()).collect()
+}
+
+/// The expectation of a book under a policy, from a fresh round, with terminal measures.
+fn expect_with(bets: &[Bet], policy: Policy, terminal: Terminal, measures: usize) -> V {
+    let t = Table::new(bets).unwrap();
+    let g = explore(&t, policy, terminal);
+    solve_graph(&g, measures).swap_remove(0)
 }
 
 /// The expected C credited and the expected loss of a book under a policy, from a fresh round.
 fn expect(bets: &[Bet], policy: Policy) -> (Q, Q) {
-    let t = Table::new(bets).unwrap();
-    let v = solve(&t, policy, &mut BTreeMap::new());
-    let staked = bets
-        .iter()
-        .fold(Q::ZERO, |a, b| a.add(Q::int(b.amount)))
-        .add(v.raised);
-    (v.charged, staked.sub(v.returned))
+    let back: Terminal = &|t| {
+        vec![t
+            .returns()
+            .unwrap()
+            .iter()
+            .fold(Q::zero(), |a, r| a + int(*r))]
+    };
+    let v = expect_with(bets, policy, back, 1);
+    let staked = bets.iter().fold(Q::zero(), |a, b| a + int(b.amount)) + &v.raised;
+    (v.charged, staked - &v.end[0])
 }
 
-/// A stake every payout divides: 1,320 units (the least common multiple of 5, 6, 8, 11 and 3).
+/// A stake every payout divides: 1,320 units (the least common multiple of 2, 5, 6, 8, 11 and 3).
 const S: u128 = 1_320 * 1_000_000;
+
+/// How far below its exact C a book's EDGE may be: each bonus bet's C is credited as whole units
+/// and the rest in 10^-18 of a unit, rounded down, once.
+fn slack(bets: &[Bet]) -> Q {
+    let n = bets
+        .iter()
+        .filter(|b| matches!(craps::bet_of(b.kind), Some(Ridge::Bonus(_))))
+        .count();
+    q(n as i128, 1_000_000_000_000_000_000)
+}
+
+fn assert_credits(charged: &Q, lost: &Q, bets: &[Bet], what: &str) {
+    let room = slack(bets);
+    if room.is_zero() {
+        assert_eq!(
+            charged, lost,
+            "{what}: the EDGE credited is the expected cost, exactly"
+        );
+    } else {
+        let gap = lost - charged;
+        assert!(
+            gap >= Q::zero() && gap < room,
+            "{what}: EDGE {charged} against an expected loss of {lost}"
+        );
+    }
+}
 
 // ---- the sheet ------------------------------------------------------------------------------------
 
@@ -181,34 +355,67 @@ struct Row {
     per_roll: Option<Q>,
 }
 
-fn sheet() -> Vec<Row> {
+fn sheet_text() -> String {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs/build/par/ridge.md");
-    let text = std::fs::read_to_string(&path).expect("docs/build/par/ridge.md");
-    let body = text
-        .split("<!-- par:ridge:start -->")
+    std::fs::read_to_string(&path).expect("docs/build/par/ridge.md")
+}
+
+fn between<'a>(text: &'a str, tag: &str) -> &'a str {
+    text.split(&format!("<!-- par:{tag}:start -->"))
         .nth(1)
         .unwrap()
-        .split("<!-- par:ridge:end -->")
+        .split(&format!("<!-- par:{tag}:end -->"))
         .next()
-        .unwrap();
-    body.lines()
-        .filter(|l| l.starts_with('|') && l.contains("craps."))
+        .unwrap()
+}
+
+fn sheet() -> Vec<Row> {
+    let text = sheet_text();
+    between(&text, "ridge")
+        .lines()
+        .filter(|l| l.starts_with('|') && (l.contains("craps.") || l.contains("ridge.")))
         .map(|l| {
             let c: Vec<&str> = l.split('|').map(str::trim).collect();
             let (n, d) = c[4].split_once(':').unwrap();
             Row {
                 kinds: c[2].split(',').map(|x| x.trim().parse().unwrap()).collect(),
                 wager: c[3].to_string(),
-                pays: Q::new(n.parse().unwrap(), d.parse().unwrap()),
-                life: frac(c[6]),
-                per_roll: (c[7] != "none").then(|| frac(c[7])),
+                pays: q(n.parse().unwrap(), d.parse().unwrap()),
+                life: qs(c[6]),
+                per_roll: (c[7] != "none").then(|| qs(c[7])),
             }
+        })
+        .collect()
+}
+
+/// The ladder table: each bonus bet's rungs, what each pays and its exact chance.
+fn ladder_sheet() -> Vec<(String, u8, Q, Q)> {
+    let text = sheet_text();
+    between(&text, "ridge-ladder")
+        .lines()
+        .filter(|l| l.starts_with('|') && l.contains("ridge."))
+        .map(|l| {
+            let c: Vec<&str> = l.split('|').map(str::trim).collect();
+            let (n, d) = c[4].split_once(':').unwrap();
+            (
+                c[2].to_string(),
+                c[3].parse().unwrap(),
+                q(n.parse().unwrap(), d.parse().unwrap()),
+                qs(c[5]),
+            )
         })
         .collect()
 }
 
 fn game() -> &'static dyn Game {
     games::game(CRAPS).expect("Ridge is in the registry")
+}
+
+fn bonus_of(kind: u64) -> Option<Bonus> {
+    match craps::bet_of(kind)? {
+        Ridge::Bonus(b) => Some(b),
+        _ => None,
+    }
 }
 
 #[test]
@@ -226,22 +433,37 @@ fn the_par_sheet_is_the_chains_catalogue() {
     for r in &rows {
         for kind in &r.kinds {
             let e = &cat[*kind as usize];
+            let b = craps::bet_of(*kind).unwrap();
             assert_eq!(e.kind, *kind);
             assert_eq!(e.wager, r.wager, "{kind}: par row");
             let (n, d) = e.ratio.unwrap();
-            assert_eq!(Q::new(n as i128, d as i128), r.pays, "{kind}: pays");
-            assert_eq!(
-                Q::new(e.edge.num as i128, e.edge.den as i128),
-                r.life,
-                "{kind}: C over its life"
-            );
-            let b = craps::bet_of(*kind).unwrap();
-            assert_eq!(
-                craps::per_roll(b).map(|f| Q::new(f.num as i128, f.den as i128)),
-                r.per_roll,
-                "{kind}: C per roll"
-            );
+            assert_eq!(q(n as i128, d as i128), r.pays, "{kind}: pays");
+            assert_eq!(life(b), r.life, "{kind}: C over its life");
+            if b == Ridge::Bonus(Bonus::Beacons) {
+                // The catalogue shows the nearest 63-bit fraction; every credit uses the exact.
+                let gap = of(e.edge) - &r.life;
+                let tiny = q(1, 10i128.pow(37));
+                assert!(gap < tiny && -gap < tiny, "BEACONS shown within 10^-37");
+            } else {
+                assert_eq!(of(e.edge), r.life, "{kind}: the catalogue's C");
+            }
+            assert_eq!(craps::per_roll(b).map(of), r.per_roll, "{kind}: C per roll");
         }
+    }
+    // The ladders.
+    let rungs = ladder_sheet();
+    for row in ["ridge.steps", "ridge.whole", "ridge.beacons", "ridge.cairn"] {
+        let want: Vec<(u8, Q, Q)> = craps::ladder_of(row)
+            .unwrap()
+            .iter()
+            .map(|r| (r.at, q(r.pays.0 as i128, r.pays.1 as i128), qs(r.chance)))
+            .collect();
+        let got: Vec<(u8, Q, Q)> = rungs
+            .iter()
+            .filter(|r| r.0 == row)
+            .map(|r| (r.1, r.2.clone(), r.3.clone()))
+            .collect();
+        assert_eq!(got, want, "{row}: the sheet's ladder");
     }
 }
 
@@ -252,28 +474,58 @@ fn every_bet_earns_edge_at_its_exact_expected_cost() {
         let b = craps::bet_of(kind).unwrap();
         let bets = [Bet { kind, amount: S }];
         let (charged, lost) = expect(&bets, roll);
-        let life = craps::life(b);
-        let want = Q::int(S).mul(Q::new(life.num as i128, life.den as i128));
+        let want = int(S) * life(b);
         // A Come waits for the puck, then is a Pass Line bet: the same life.
         assert_eq!(lost, want, "{kind} {b:?}: the expected loss is the par row");
-        assert_eq!(
-            charged, lost,
-            "{kind} {b:?}: the EDGE credited is the expected cost, exactly"
-        );
+        assert_credits(&charged, &lost, &bets, &format!("{kind} {b:?}"));
         // A YES, NO or Hard way: its C per roll times its expected working rolls.
         if let Some(pr) = craps::per_roll(b) {
             let ways = |t: u8| 6 - (7i128 - t as i128).abs();
             let decide = match b {
-                E::Win(t) | E::Lose(t) | E::Hard(t) => ways(t) + 6,
+                Ridge::Engine(E::Win(t) | E::Lose(t) | E::Hard(t)) => ways(t) + 6,
                 _ => unreachable!(),
             };
-            let rolls = Q::new(36, decide);
             assert_eq!(
-                Q::new(pr.num as i128, pr.den as i128).mul(rolls),
-                Q::new(life.num as i128, life.den as i128),
+                of(pr) * q(36, decide),
+                life(b),
                 "{kind}: per roll × rolls = life"
             );
         }
+    }
+}
+
+#[test]
+fn every_rung_of_every_bonus_bet_has_its_exact_chance() {
+    let roll: Policy = &|_| None;
+    for kind in [k::LOW, k::HIGH, k::WHOLE, k::BEACONS, k::CAIRN] {
+        let b = bonus_of(kind).unwrap();
+        let rungs = craps::ladder(b);
+        let at: Terminal = &|t| {
+            let l = &t.lamps[0];
+            rungs
+                .iter()
+                .map(|r| {
+                    if l.fate == Fate::Won && l.progress() == r.at {
+                        Q::one()
+                    } else {
+                        Q::zero()
+                    }
+                })
+                .collect()
+        };
+        let v = expect_with(&[Bet { kind, amount: S }], roll, at, rungs.len());
+        for (r, p) in rungs.iter().zip(&v.end) {
+            assert_eq!(*p, qs(r.chance), "{b:?} at {}", r.at);
+        }
+        // And the ladder prices the bet: 1 − Σ chance × (pays + 1) is its C.
+        let back = rungs.iter().fold(Q::zero(), |a, r| {
+            a + qs(r.chance) * (q(r.pays.0 as i128, r.pays.1 as i128) + Q::one())
+        });
+        assert_eq!(
+            Q::one() - back,
+            life(Ridge::Bonus(b)),
+            "{b:?}: its C from its ladder"
+        );
     }
 }
 
@@ -296,46 +548,26 @@ fn take_downs_and_odds_keep_edge_exact() {
     };
     // A Come taken down while it waits: nothing at risk, nothing credited.
     let come_off: Policy =
-        &|t| (t.lamps[0].fate == Fate::Waiting && t.rolls.len() >= 1).then_some(TAKE);
+        &|t| (t.lamps[0].fate == Fate::Waiting && !t.rolls.is_empty()).then_some(TAKE);
     for kind in 0..k::COUNT {
         let bets = [Bet { kind, amount: S }];
         for (name, p) in [("take", take), ("odds", odds)] {
             let (charged, lost) = expect(&bets, p);
-            assert_eq!(charged, lost, "{kind} under {name}");
+            assert_credits(&charged, &lost, &bets, &format!("{kind} under {name}"));
         }
     }
     for kind in [k::COME, k::DONT_COME] {
-        let (charged, lost) = expect(
-            &[
-                Bet { kind, amount: S },
-                Bet {
-                    kind: k::FIELD,
-                    amount: S,
-                },
-            ],
-            come_off,
-        );
+        let bets = [
+            Bet { kind, amount: S },
+            Bet {
+                kind: k::FIELD,
+                amount: S,
+            },
+        ];
+        let (charged, lost) = expect(&bets, come_off);
         assert_eq!(charged, lost, "{kind} taken down while waiting");
     }
-    // A mixed book, odds on everything, and the YES and NO taken down after two rolls.
-    let book = [
-        Bet {
-            kind: k::PASS,
-            amount: S,
-        },
-        Bet {
-            kind: k::YES + 2,
-            amount: S,
-        }, // YES 6
-        Bet {
-            kind: k::NO,
-            amount: S,
-        }, // NO 4
-        Bet {
-            kind: k::HARD + 1,
-            amount: S,
-        }, // Hard 6
-    ];
+    // Mixed books, odds on everything, and the YES and NO taken down after two rolls.
     let mixed: Policy = &|t| {
         if let Some(i) = (0..t.lamps.len() as u8).find(|i| t.allows(ODDS + i).is_ok()) {
             return Some(ODDS + i);
@@ -344,68 +576,262 @@ fn take_downs_and_odds_keep_edge_exact() {
             .find(|i| t.lamps[*i as usize].rolls >= 2 && t.allows(TAKE + i).is_ok())
             .map(|i| TAKE + i)
     };
-    let (charged, lost) = expect(&book, mixed);
-    assert_eq!(charged, lost, "a mixed book with odds and take-downs");
-    let (charged, lost) = expect(&book, &|_| None);
-    let want = [(k::PASS, 0), (k::YES + 2, 1), (k::NO, 2), (k::HARD + 1, 3)]
-        .iter()
-        .fold(Q::ZERO, |a, (kind, _)| {
-            let l = craps::life(craps::bet_of(*kind).unwrap());
-            a.add(Q::int(S).mul(Q::new(l.num as i128, l.den as i128)))
+    let b = |kind| Bet { kind, amount: S };
+    let books: [Vec<Bet>; 3] = [
+        vec![b(k::PASS), b(k::YES + 2), b(k::NO), b(k::HARD + 1)],
+        // A bonus bet rides through odds and take-downs of the rest.
+        vec![b(k::PASS), b(k::YES + 2), b(k::HARD + 1), b(k::BEACONS)],
+        vec![
+            b(k::DONT_PASS),
+            b(k::NO + 3),
+            b(k::CAIRN),
+            b(k::LOW),
+            b(k::NEXT + 2),
+        ],
+    ];
+    for book in &books {
+        let (charged, lost) = expect(book, mixed);
+        assert_credits(
+            &charged,
+            &lost,
+            book,
+            "a mixed book with odds and take-downs",
+        );
+        let (charged, lost) = expect(book, &|_| None);
+        let want = book.iter().fold(Q::zero(), |a, x| {
+            a + int(x.amount) * life(craps::bet_of(x.kind).unwrap())
         });
-    assert_eq!(
-        (charged, lost),
-        (want, want),
-        "a mixed book left up: the sum of its par rows"
+        assert_eq!(lost, want, "a mixed book left up: the sum of its par rows");
+        assert_credits(&charged, &lost, book, "a mixed book left up");
+    }
+}
+
+/// A book of one bet, rolled on the given totals as doubles where it can (`(a, b)` pairs).
+fn rolled(kind: u64, rolls: &[(u8, u8)]) -> Table {
+    let mut t = Table::new(&[Bet { kind, amount: S }]).unwrap();
+    for (a, b) in rolls {
+        t.apply(6 * (a - 1) + (b - 1)).unwrap();
+    }
+    t
+}
+
+#[test]
+fn bonus_bets_settle_on_every_path() {
+    let won = |t: &Table, x: u128| {
+        assert_eq!(t.lamps[0].fate, Fate::Won);
+        assert_eq!(t.lamps[0].back, S * x);
+    };
+    let lost = |t: &Table| {
+        assert_eq!(t.lamps[0].fate, Fate::Lost);
+        assert_eq!(t.lamps[0].back, 0);
+    };
+    let up = |t: &Table| assert_eq!(t.lamps[0].fate, Fate::Up);
+    // LOW: 2, 3, 4, 5, 6 in any order, repeats and other totals between, before any 7.
+    let t = rolled(k::LOW, &[(1, 1), (1, 2), (6, 6), (2, 2), (1, 1), (2, 3)]);
+    up(&t);
+    assert_eq!(t.lamps[0].marks, (1 << 2) | (1 << 3) | (1 << 4) | (1 << 5));
+    won(
+        &rolled(
+            k::LOW,
+            &[(1, 1), (1, 2), (6, 6), (2, 2), (1, 1), (2, 3), (3, 3)],
+        ),
+        34,
     );
+    lost(&rolled(k::LOW, &[(1, 1), (1, 2), (2, 2), (2, 3), (3, 4)]));
+    lost(&rolled(k::LOW, &[(3, 4)]));
+    // HIGH, and WHOLE over both halves.
+    won(
+        &rolled(k::HIGH, &[(2, 6), (3, 6), (5, 5), (5, 6), (6, 6)]),
+        34,
+    );
+    lost(&rolled(k::HIGH, &[(2, 6), (1, 6)]));
+    let lowhigh = [
+        (1, 1),
+        (1, 2),
+        (2, 2),
+        (2, 3),
+        (3, 3),
+        (2, 6),
+        (3, 6),
+        (5, 5),
+        (5, 6),
+    ];
+    let t = rolled(k::WHOLE, &lowhigh);
+    up(&t);
+    assert_eq!(t.lamps[0].progress(), 9);
+    won(
+        &rolled(k::WHOLE, &[lowhigh.as_slice(), &[(6, 6)]].concat()),
+        171,
+    );
+    lost(&rolled(k::WHOLE, &[lowhigh.as_slice(), &[(1, 6)]].concat()));
+    // BEACONS: a come-out 7 or craps does not end it; a point made lights its beacon; the
+    // seven-out pays by how many are lit.
+    let made = |p: u8| {
+        let (a, b) = (p / 2, p - p / 2);
+        [(a, b), (a, b)]
+    };
+    let mut path = vec![(3, 4), (1, 1), (5, 6)];
+    for p in [4, 5, 6] {
+        path.extend(made(p));
+    }
+    let t = rolled(k::BEACONS, &path);
+    up(&t);
+    assert_eq!(t.lamps[0].progress(), 3);
+    // The same point made again lights nothing new.
+    let again = rolled(k::BEACONS, &[path.as_slice(), &made(4)].concat());
+    assert_eq!(again.lamps[0].progress(), 3);
+    // A come-out 7 with three lit: nothing.
+    up(&rolled(k::BEACONS, &[path.as_slice(), &[(3, 4)]].concat()));
+    // The seven-out: three lit pays 2:1.
+    won(
+        &rolled(k::BEACONS, &[path.as_slice(), &[(4, 4), (3, 4)]].concat()),
+        3,
+    );
+    // Two lit, then the seven-out: lost.
+    lost(&rolled(
+        k::BEACONS,
+        &[made(4).as_slice(), &made(9), &[(4, 4), (3, 4)]].concat(),
+    ));
+    // The first point, then the seven-out: lost.
+    lost(&rolled(k::BEACONS, &[(2, 2), (3, 4)]));
+    let mut four = path.clone();
+    four.extend(made(8));
+    won(
+        &rolled(k::BEACONS, &[four.as_slice(), &[(4, 6), (1, 6)]].concat()),
+        26,
+    );
+    let mut five = four.clone();
+    five.extend(made(9));
+    won(
+        &rolled(k::BEACONS, &[five.as_slice(), &[(4, 6), (1, 6)]].concat()),
+        251,
+    );
+    // The sixth: 999:1 at once, the top return the house allows.
+    let mut six = five.clone();
+    six.extend(made(10));
+    won(&rolled(k::BEACONS, &six), 1000);
+    // CAIRN: come-out 7 and 11 win the line, a point made wins it; craps on the come-out loses the
+    // line but not the hand; the seven-out pays by the stones.
+    let t = rolled(k::CAIRN, &[(3, 4), (5, 6), (1, 1), (2, 2), (2, 2)]);
+    up(&t);
+    assert_eq!(t.lamps[0].stones, 3);
+    won(
+        &rolled(
+            k::CAIRN,
+            &[(3, 4), (5, 6), (1, 1), (2, 2), (2, 2), (4, 4), (3, 4)],
+        ),
+        2,
+    );
+    lost(&rolled(k::CAIRN, &[(3, 4), (5, 6), (4, 4), (3, 4)]));
+    let mut eleven = Vec::new();
+    for _ in 0..10 {
+        eleven.push((3, 4));
+    }
+    let t = rolled(k::CAIRN, &eleven);
+    up(&t);
+    assert_eq!(t.lamps[0].stones, 10);
+    won(
+        &rolled(k::CAIRN, &[eleven.as_slice(), &[(5, 6)]].concat()),
+        101,
+    );
+    // NEXT on a middle total: that total on the next roll, any way.
+    for (kind, t, x) in [
+        (k::NEXT, 4u8, (19u128, 2u128)),
+        (k::NEXT + 2, 6, (11, 2)),
+        (k::NEXT + 4, 9, (7, 1)),
+    ] {
+        for a in 1..=6u8 {
+            for b in 1..=6u8 {
+                let r = rolled(kind, &[(a, b)]);
+                if a + b == t {
+                    assert_eq!(r.lamps[0].fate, Fate::Won);
+                    assert_eq!(r.lamps[0].back, S + S * x.0 / x.1);
+                } else {
+                    lost(&r);
+                }
+            }
+        }
+    }
+    // A bonus bet never comes down.
+    let t = rolled(k::BEACONS, &[(2, 2)]);
+    assert_eq!(t.allows(TAKE), Err("house/not-now"));
+    assert_eq!(t.allows(ODDS), Err("house/not-now"));
+}
+
+#[test]
+fn the_reservation_covers_the_worst_case() {
+    let g = game();
+    // BEACONS returns 1,000 times its stake at most: the top return the house allows.
+    let w = g
+        .worst(&[Bet {
+            kind: k::BEACONS,
+            amount: S,
+        }])
+        .unwrap();
+    assert_eq!((w.most_stake, w.max_profit), (S, 999 * S));
+    let q = mine_house::round::quote(
+        CRAPS,
+        &[Bet {
+            kind: k::BEACONS,
+            amount: 10u128.pow(17),
+        }],
+    )
+    .unwrap();
+    assert!(
+        q.long,
+        "a bet above 100 times is a long shot, held to A1 at 0.5%"
+    );
+    let q = mine_house::round::quote(
+        CRAPS,
+        &[Bet {
+            kind: k::LOW,
+            amount: 10u128.pow(17),
+        }],
+    )
+    .unwrap();
+    assert!(!q.long);
+    for kind in 0..k::COUNT {
+        let e = &g.catalogue()[kind as usize];
+        assert!(
+            e.pays < mine_kernel::house::TOP_RETURN,
+            "{kind}: within 1,000 times"
+        );
+    }
 }
 
 #[test]
 fn the_rules_module_runs_rounds_as_the_table_replays_them() {
     let g = game();
+    let b = |kind| Bet { kind, amount: S };
     let book = vec![
-        Bet {
-            kind: k::PASS,
-            amount: S,
-        },
-        Bet {
-            kind: k::COME,
-            amount: S,
-        },
-        Bet {
-            kind: k::FIELD,
-            amount: S,
-        },
-        Bet {
-            kind: k::YES + 3,
-            amount: S,
-        }, // YES 8
-        Bet {
-            kind: k::NO + 5,
-            amount: S,
-        }, // NO 10
-        Bet {
-            kind: k::HARD,
-            amount: S,
-        }, // Hard 4
-        Bet {
-            kind: k::SEVEN,
-            amount: S,
-        },
+        b(k::PASS),
+        b(k::COME),
+        b(k::FIELD),
+        b(k::YES + 3), // YES 8
+        b(k::NO + 5),  // NO 10
+        b(k::HARD),    // Hard 4
+        b(k::SEVEN),
+        b(k::NEXT + 1), // NEXT 5
+        b(k::ANY_CRAPS),
+        b(k::LOW),
+        b(k::HIGH),
+        b(k::WHOLE),
+        b(k::BEACONS),
+        b(k::CAIRN),
     ];
     let w = g.worst(&book).unwrap();
     assert_eq!(
         w.most_stake,
-        9 * S,
-        "seven stakes and 1x odds on the two contracts"
+        16 * S,
+        "fourteen stakes and 1x odds on the two contracts"
     );
     let mut settled = 0;
+    let mut bonus_won = 0;
     for r in 0..400u64 {
         let seed = mine_core::keccak256(&r.to_be_bytes());
         let mut step = g.open(&book, &mut Draws::new(seed, r, 0)).unwrap();
         let mut stake = book.iter().map(|b| b.amount).sum::<u128>();
-        let mut credited = 0u128;
-        for s in 1..10_000u32 {
+        for s in 1..100_000u32 {
             match step {
                 Step::Done { outcome, returns } => {
                     assert_eq!(outcome.last(), Some(&SETTLE));
@@ -417,6 +843,7 @@ fn the_rules_module_runs_rounds_as_the_table_replays_them() {
                     let profit = returns.iter().sum::<u128>().saturating_sub(stake);
                     assert!(profit <= w.max_profit, "no path wins past the worst case");
                     assert!(stake <= w.most_stake);
+                    bonus_won += returns[9..].iter().filter(|x| **x > 0).count();
                     settled += 1;
                     break;
                 }
@@ -429,11 +856,10 @@ fn the_rules_module_runs_rounds_as_the_table_replays_them() {
                         &t.charges, charges,
                         "a step's C is the table's for its event"
                     );
-                    credited += charges
-                        .iter()
-                        .map(|c| c.amount * c.edge.num / c.edge.den)
-                        .sum::<u128>();
-                    // Odds when allowed, else roll; settle when all is decided.
+                    assert!(
+                        mine_house::round::cost_of(charges).is_some(),
+                        "a step's C sums"
+                    );
                     let choice = if t.done() {
                         assert_eq!(g.timeout(&book, shown), mine_house::Timeout::Choose(SETTLE));
                         SETTLE
@@ -457,9 +883,9 @@ fn the_rules_module_runs_rounds_as_the_table_replays_them() {
                 }
             }
         }
-        let _ = credited;
     }
     assert_eq!(settled, 400);
+    assert!(bonus_won > 0, "some bonus bet won in 400 hands");
     // Choices the table does not allow are refused.
     let t = craps::replay(&book, &[0]).unwrap(); // 1 + 1: Pass loses, Field wins double, Seven loses
     assert_eq!(
@@ -477,4 +903,6 @@ fn the_rules_module_runs_rounds_as_the_table_replays_them() {
     assert_eq!(t.allows(SETTLE), Err("house/not-now"), "bets are up");
     assert_eq!(t.lamps[2].fate, Fate::Won);
     assert_eq!(t.lamps[2].back, 3 * S, "the Field pays 2:1 on a 2");
+    assert_eq!(t.lamps[8].back, 8 * S, "Any Craps pays 7:1 on a 2");
+    assert_eq!(t.lamps[9].marks, 1 << 2, "LOW lights the 2");
 }

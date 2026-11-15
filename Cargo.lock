@@ -1914,6 +1914,9 @@ dependencies = [
  "mine-edge-rules",
  "mine-kernel",
  "mine-table",
+ "num-bigint",
+ "num-rational",
+ "num-traits",
  "proptest",
  "serde_json",
 ]
