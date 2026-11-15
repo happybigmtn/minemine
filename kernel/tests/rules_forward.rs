@@ -324,9 +324,9 @@ fn only_ordinary_mine_is_posted_and_no_more_than_the_account_holds() {
     let mut c = chain(real(), false);
     // Account 5 holds 250 ordinary MINE.
     c.refuse_tx(u(5), open(Side::Buy, 251 * MINE, 0), Refusal::Insufficient);
-    // Mined MINE that has not been through a table is not ordinary MINE (GDD 9.1).
+    // A grant's bound MINE is not ordinary MINE (GDD 9.3). Mined MINE is (decision 150).
     let account = c.s.accounts.get_mut(&u(6)).unwrap();
-    account.mined = core::mem::take(&mut account.mine);
+    account.bound = core::mem::take(&mut account.mine);
     c.refuse_tx(u(6), open(Side::Buy, 10 * MINE, 0), Refusal::Insufficient);
 }
 

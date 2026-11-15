@@ -164,7 +164,7 @@ impl Keys for Chain {
     /// All the MINE in an account's own record.
     fn held(&self, account: AccountId) -> Amount {
         let a = &self.s.accounts[&account];
-        a.mine + a.bound + a.mined + a.fresh
+        a.mine + a.bound
     }
 
     /// Empty blocks until the next block is the first of a key's day.

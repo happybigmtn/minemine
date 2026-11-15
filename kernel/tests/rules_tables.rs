@@ -77,8 +77,6 @@ fn entering_a_lobby_holds_the_tiers_buy_in() {
             payee: Payee::Account(u(1)),
             amount: MINE,
             bound: 0,
-            mined: 0,
-            fresh: 0,
         }
     );
     // The tiers are 1, 10, 100 and 1,000 MINE; a private room costs its tier's buy-in.
@@ -704,8 +702,6 @@ fn a_bot_buys_in_from_the_bots_account_and_is_paid_back_into_it() {
             payee: Payee::Bots,
             amount: MINE,
             bound: 0,
-            mined: 0,
-            fresh: 0,
         }
     );
     assert_eq!(c.s.budgets.bots_spent, MINE);

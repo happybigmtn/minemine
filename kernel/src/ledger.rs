@@ -32,64 +32,48 @@ impl State {
         self.account(id).receive(epoch, amount);
     }
 
-    /// Takes ordinary MINE from an account, or refuses if it holds less.
+    /// Takes ordinary MINE from an account, or refuses if it holds less. Mined MINE is ordinary,
+    /// so this spends it wherever ordinary MINE is spent: the casino, Trade, a transfer, a stake,
+    /// a buy-in (decision 150). The checked part of the balance goes first; of the unchecked part
+    /// (`Account::fresh`), only as much as the account may have in play unchecked, which is what
+    /// it has had checked less what it already has out (decision 75). That bound is what keeps a
+    /// key that claims an hour it did not work from spending more than it ever earned honestly
+    /// before its check voids the hour.
     pub(crate) fn debit(&mut self, id: AccountId, amount: Amount) -> Result<(), Refusal> {
-        match self.accounts.get_mut(&id) {
-            Some(account) if account.mine >= amount => {
-                account.mine -= amount;
-                Ok(())
-            }
-            Some(_) => Err(Refusal::Insufficient),
-            None => Err(Refusal::NoAccount),
-        }
+        let account = self.accounts.get_mut(&id).ok_or(Refusal::NoAccount)?;
+        let unchecked = spendable_unchecked(account, amount)?;
+        account.fresh -= unchecked;
+        account.in_play = add(account.in_play, unchecked);
+        account.mine -= amount;
+        Ok(())
     }
 
-    /// Adds mined MINE that is bound until it has been through a public table. A debt for a voided
-    /// hour is paid from it first, and what pays the debt is destroyed: it stands for the MINE
-    /// that got away (decision 68, "taken back from the account's bound MINE").
+    /// Adds mined MINE whose hour's check has passed without having landed first (an account
+    /// that had not passed a check, decision 71): ordinary MINE, after the debt of a voided hour,
+    /// and what pays the debt is destroyed: it stands for the MINE that got away (decision 68).
     pub(crate) fn credit_mined(&mut self, id: AccountId, amount: Amount) {
         if amount == 0 {
             return;
         }
+        let epoch = self.epoch;
         let account = self.account(id);
         let paid = amount.min(account.debt);
         account.debt -= paid;
-        account.mined = add(account.mined, amount - paid);
+        account.receive(epoch, amount - paid);
         self.supply.owed = sub(self.supply.owed, paid);
     }
 
-    /// Takes what an account owes for a voided hour from the bound mined MINE it holds.
+    /// Takes what an account owes for a voided hour from the MINE it holds, its unchecked part
+    /// first. What pays the debt is destroyed, as in `credit_mined`.
     pub(crate) fn collect_debt(&mut self, id: AccountId) {
         let Some(account) = self.accounts.get_mut(&id) else {
             return;
         };
-        let from_fresh = account.debt.min(account.fresh);
-        account.fresh -= from_fresh;
-        account.debt -= from_fresh;
-        let from_mined = account.debt.min(account.mined);
-        account.mined -= from_mined;
-        account.debt -= from_mined;
-        self.supply.owed = sub(self.supply.owed, from_fresh + from_mined);
-    }
-
-    /// Takes MINE from an account for a stake: checked mined MINE first, and ordinary MINE for
-    /// the rest. Never unchecked MINE (`fresh`): a void takes back what landed and never reaches a
-    /// stake (decision 75), so unchecked MINE staked would be a debt a throwaway key never pays.
-    /// Mined MINE is staked once its hour's check has passed. Returns the part that was mined.
-    pub(crate) fn take_for_stake(
-        &mut self,
-        id: AccountId,
-        amount: Amount,
-    ) -> Result<Amount, Refusal> {
-        let account = self.accounts.get_mut(&id).ok_or(Refusal::NoAccount)?;
-        let mined = account.mined.min(amount);
-        let ordinary = amount - mined;
-        if account.mine < ordinary {
-            return Err(Refusal::Insufficient);
-        }
-        account.mined -= mined;
-        account.mine -= ordinary;
-        Ok(mined)
+        let paid = account.debt.min(account.mine);
+        account.fresh -= paid.min(account.fresh);
+        account.mine -= paid;
+        account.debt -= paid;
+        self.supply.owed = sub(self.supply.owed, paid);
     }
 
     /// Adds Embers to an account.
@@ -137,4 +121,17 @@ impl State {
     pub(crate) fn is_barred(&self, id: &AccountId) -> bool {
         self.barred.contains(id)
     }
+}
+
+/// How much of a debit of `amount` from `account` is unchecked MINE, or `Insufficient` if the
+/// account cannot spend that much: more than it holds, or more of its unchecked MINE than it may
+/// have in play (`Account::in_play`, decision 75).
+pub(crate) fn spendable_unchecked(account: &Account, amount: Amount) -> Result<Amount, Refusal> {
+    let checked = account.mine - account.fresh.min(account.mine);
+    let unchecked = amount.saturating_sub(checked);
+    let room = account.checked.saturating_sub(account.in_play);
+    if account.mine < amount || unchecked > room {
+        return Err(Refusal::Insufficient);
+    }
+    Ok(unchecked)
 }

@@ -4,11 +4,12 @@
 //! it as inputs and nothing else:
 //!
 //! - `MinuteShares`: a minute closed, and these accounts did its piece. Each is credited one
-//!   equal share of the minute's pool. The share lands at once as bound MINE if the account has
-//!   passed a check before, and is provisional; otherwise it waits for the hour's check.
+//!   equal share of the minute's pool. The share lands at once as ordinary MINE if the account
+//!   has passed a check before, and is provisional (unchecked); otherwise it waits for the hour's
+//!   check (decision 150: mined MINE is ordinary MINE when it lands).
 //! - `HourCheck`: the hour's check, with the accounts that passed. The hour is made final: what
 //!   passed is mined by work and the treasury is credited one for one; what did not is void, and
-//!   what had landed is taken back from the account's bound MINE and its later shares.
+//!   what had landed is taken back from the account's MINE and its later shares.
 //!
 //! - `FirstCheck`: a new account did the whole piece of the first minute it was credited for, as
 //!   the mining layer proved. Its waiting shares land at once and from then on its shares land
@@ -87,7 +88,7 @@ pub(crate) fn minute(
 ///
 /// A minute nobody mined mints nothing, and neither does the remainder of the division, so supply
 /// can only fall short (invariant 2). An account that has passed a check is credited at once, in
-/// provisional bound MINE; one that has not, and a fleet account, waits for the hour's check
+/// provisional ordinary MINE; one that has not, and a fleet account, waits for the hour's check
 /// (decision 71). A share of an account in debt for a voided hour is kept back first (decision 68,
 /// "taken back from ... its later shares").
 fn land(s: &mut State, epoch: u64, minute: u8, accounts: &[AccountId], effects: &mut Vec<Effect>) {
@@ -147,9 +148,11 @@ fn land(s: &mut State, epoch: u64, minute: u8, accounts: &[AccountId], effects: 
     });
 }
 
-/// Lands `amount` of one of a checked account's shares in it as provisional MINE: what it owes
-/// for a voided hour is kept back first. Returns what landed. The caller writes the share back.
+/// Lands `amount` of one of a checked account's shares in it as ordinary MINE, provisional until
+/// its hour is final (`Account::fresh`): what it owes for a voided hour is kept back first.
+/// Returns what landed. The caller writes the share back.
 fn land_in(s: &mut State, id: AccountId, share: &mut Share, amount: Amount) -> Amount {
+    let epoch = s.epoch;
     let account = s.account(id);
     let kept_back = amount.min(account.debt);
     account.debt -= kept_back;
@@ -159,6 +162,7 @@ fn land_in(s: &mut State, id: AccountId, share: &mut Share, amount: Amount) -> A
         if share.landed == 0 {
             account.open_shares += 1;
         }
+        account.receive(epoch, rest);
         account.fresh = add(account.fresh, rest);
         share.landed = add(share.landed, rest);
         s.supply.unchecked = add(s.supply.unchecked, rest);
@@ -417,7 +421,7 @@ fn finalize(s: &mut State, epoch: u64, passed: Option<&[AccountId]>, effects: &m
 fn settle(
     s: &mut State,
     id: AccountId,
-    mut share: Share,
+    share: Share,
     pass: bool,
     sum: &mut Final,
     effects: &mut Vec<Effect>,
@@ -451,11 +455,11 @@ fn settle(
                 .filter_map(|e| s.shares.get(&(e, id)))
                 .fold(0, |sum: Amount, other| add(sum, other.landed));
             let account = s.account(id);
-            // What landed is no longer provisional. What is not in the account any more was
-            // played, and is no longer unchecked MINE in play.
+            // What landed is no longer provisional: it was ordinary MINE already, and is now
+            // checked. What is not in the account any more was spent, and is no longer
+            // unchecked MINE in play.
             let here = share.landed.min(account.fresh.saturating_sub(others));
             account.fresh -= here;
-            account.mined = add(account.mined, here);
             account.in_play -= account.in_play.min(share.landed - here);
             // What a first check counted is not counted again.
             account.checked = add(account.checked, sub(all, share.first));
@@ -463,28 +467,26 @@ fn settle(
                 s.credit_mined(id, share.waiting);
             }
             // What waited and what landed and is still here are checked now: an instruction
-            // acts on them, the first time it can stake them (`take_for_stake`).
+            // acts on them once, when the hour is final.
             let arrived = add(share.waiting, here);
             if arrived > 0 {
                 instruct::mine_arrived(s, id, arrived, true, effects);
             }
         }
     } else if share.minutes > 0 {
-        // Void: what landed is taken back from the account's bound MINE, then from what it won
-        // with unchecked MINE this hour; the rest is owed, and its later shares pay it. What a
-        // first check counted as checked (`share.first`) stays counted, as every earlier pass
-        // does: the first check proved its minute whole, so the allowance it gives (decision 75)
-        // stands for work done, although the MINE it landed is taken back with the hour.
+        // Void: what landed is taken back from the account's MINE, its unchecked part first;
+        // the rest is owed, and its later shares and winnings pay it. What a first check counted
+        // as checked (`share.first`) stays counted, as every earlier pass does: the first check
+        // proved its minute whole, so the allowance it gives (decision 75) stands for work done,
+        // although the MINE it landed is taken back with the hour.
         sum.voided += 1;
         if share.landed > 0 || share.withheld > 0 {
             let account = s.account(id);
             let from_fresh = share.landed.min(account.fresh);
             account.fresh -= from_fresh;
-            let from_mined = (share.landed - from_fresh).min(account.mined);
-            account.mined -= from_mined;
-            let from_held = (share.landed - from_fresh - from_mined).min(share.held);
-            share.held -= from_held;
-            let short = share.landed - from_fresh - from_mined - from_held;
+            let from_mine = share.landed.min(account.mine);
+            account.mine -= from_mine;
+            let short = share.landed - from_mine;
             account.in_play -= account.in_play.min(share.landed - from_fresh);
             // What was kept back against an older debt was not earned: the debt stands.
             account.debt = add(account.debt, add(short, share.withheld));
@@ -499,20 +501,9 @@ fn settle(
         account.open_shares -= 1;
         if account.open_shares == 0 {
             // No hour of this account is open: nothing it holds is provisional.
-            let fresh = core::mem::take(&mut account.fresh);
+            account.fresh = 0;
             account.in_play = 0;
-            s.credit_mined(id, fresh);
         }
-    }
-    if share.held > 0 {
-        // What was won with unchecked MINE in this hour: every hour that could have funded it is
-        // final now. A debt is paid from it first; the rest is the account's, as ordinary MINE.
-        let epoch = s.epoch;
-        let account = s.account(id);
-        let paid = share.held.min(account.debt);
-        account.debt -= paid;
-        account.receive(epoch, share.held - paid);
-        s.supply.owed = sub(s.supply.owed, paid);
     }
 }
 

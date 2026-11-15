@@ -295,9 +295,14 @@ pub struct AccountHead {
     /// Its bound MINE.
     pub bound: u128,
     /// The part of `bound` that is a grant's: it buys a seat at the lowest tier and nothing else.
+    /// Today all of `bound`: mined MINE is ordinary MINE (decision 150).
     pub grant: u128,
-    /// The part of `bound` that was mined and has not been through a public table.
-    pub mined: u128,
+    /// Of `mine`, what landed from mining shares whose hour is not final: a failed check takes
+    /// it back.
+    pub unchecked: u128,
+    /// What of `mine` the account can spend now, anywhere ordinary MINE is spent: all of it but
+    /// the unchecked part past what it may have in play (decision 75).
+    pub spendable: u128,
     /// Its Embers.
     pub embers: u128,
     /// Its rake credits.
@@ -320,7 +325,8 @@ impl AccountHead {
             ("mine", Json::from(self.mine.to_string())),
             ("bound", Json::from(self.bound.to_string())),
             ("grant", Json::from(self.grant.to_string())),
-            ("mined", Json::from(self.mined.to_string())),
+            ("unchecked", Json::from(self.unchecked.to_string())),
+            ("spendable", Json::from(self.spendable.to_string())),
             ("embers", Json::from(self.embers.to_string())),
             ("credits", Json::from(self.credits.to_string())),
             ("checked", Json::from(self.checked.to_string())),
@@ -1442,22 +1448,21 @@ impl Session {
         let before = self.account;
         match self.watched(height, &account_key(&self.address), message) {
             Some(Ok(leaf)) => {
-                // "Bound" is all the MINE the account can buy in with and cannot send: a grant's
-                // bound MINE and mined MINE that has not been through a public table, checked
-                // or not (GDD 9.1; decision 67).
+                // "Bound" is a grant's MINE, which buys a seat at the lowest tier and nothing
+                // else. Mined MINE is ordinary MINE, in `mine`, checked or not (decision 150).
                 let read = |leaf: &[u8]| {
                     let (nonce, mine, bound, embers, credits) = kcodec::read_account_head(leaf)?;
-                    let (mined, fresh) = kcodec::read_account_mined(leaf)?;
-                    let checked = kcodec::read_account_checked(leaf)?;
+                    let (fresh, in_play, checked) = kcodec::read_account_unchecked(leaf)?;
                     let pool =
                         kcodec::read_account(leaf).map(|a| (a.lost_to_pool, a.won_from_pool));
                     Some(AccountHead {
                         exists: true,
                         nonce,
                         mine,
-                        bound: bound + mined + fresh,
+                        bound,
                         grant: bound,
-                        mined: mined + fresh,
+                        unchecked: fresh,
+                        spendable: kcodec::spendable(mine, fresh, in_play, checked),
                         embers,
                         credits,
                         checked,

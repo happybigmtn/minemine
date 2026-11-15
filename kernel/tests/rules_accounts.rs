@@ -466,8 +466,6 @@ fn bound_mine_can_only_become_a_buy_in_at_the_public_lowest_tier() {
             payee: Payee::Account(u(9)),
             amount: MINE,
             bound: MINE,
-            mined: 0,
-            fresh: 0,
         }
     );
 }
@@ -911,7 +909,8 @@ fn an_accounts_allowance_grows_with_the_mine_it_has_at_stake_as_the_hour_began()
     assert_eq!((base, step, most), (60, 10 * MINE, 540));
     // An account that does not exist, and one that holds nothing, have the base.
     assert_eq!(c.s.allowance_of(&u(9)), base);
-    // Mined MINE that has not been through a table does not count, and neither does a grant.
+    // A grant does not count, and mined MINE does not count in the hour it came in, as any
+    // ordinary MINE that came in (decision 150: mined MINE is ordinary MINE).
     c.mine(&[(u(1), 1)]);
     c.run(
         faucet_operator(),
@@ -921,10 +920,12 @@ fn an_accounts_allowance_grows_with_the_mine_it_has_at_stake_as_the_hour_began()
         },
     );
     let held = c.s.accounts.get(&u(1)).unwrap().clone();
-    assert!(held.mine == 0 && held.bound > 0 && held.mined + held.fresh > 10 * MINE);
+    assert!(held.mine > 10 * MINE && held.bound > 0 && held.fresh == 0);
     assert_eq!(c.s.allowance_of(&u(1)), base);
-    // Ordinary MINE counts, one transaction for each ten.
+    // Ordinary MINE counts, one transaction for each ten: mined MINE among it, from the hour
+    // after it came in.
     c.fund(&[(u(2), 1), (u(3), 1)]);
+    c.after(HOUR, vec![]);
     let whole = c.mine_of(u(2));
     assert_eq!(whole, c.mine_of(u(3)));
     let extra = |mine: mine_kernel::Amount| (mine / step) as u32;
@@ -949,9 +950,9 @@ fn an_accounts_allowance_grows_with_the_mine_it_has_at_stake_as_the_hour_began()
     c.after(HOUR, vec![]);
     assert_eq!(c.s.allowance_of(&u(2)), base + extra(whole - sent));
     assert_eq!(c.s.allowance_of(&u(3)), base + extra(whole + sent));
-    // Mined MINE that is staked does not count either: account 1 stakes all it mined, and the
-    // next hour still has the base. Only the part of a stake that was ordinary MINE counts.
-    let mined = c.s.accounts.get(&u(1)).unwrap().mined;
+    // Checked mined MINE counts as ordinary MINE, staked or not: account 1 stakes all it mined,
+    // and the next hour counts it.
+    let mined = c.mine_of(u(1));
     assert!(mined > 10 * MINE);
     c.run(
         u(1),
@@ -962,8 +963,8 @@ fn an_accounts_allowance_grows_with_the_mine_it_has_at_stake_as_the_hour_began()
     );
     c.after(HOUR, vec![]);
     let stake = c.s.stakes.get(&u(1)).unwrap();
-    assert_eq!((stake.staked, stake.bound), (mined, mined));
-    assert_eq!(c.s.allowance_of(&u(1)), base);
+    assert_eq!(stake.staked, mined);
+    assert_eq!(c.s.allowance_of(&u(1)), base + extra(mined));
     assert_eq!(c.s.allowance_of(&u(3)), base + extra(whole + sent));
     // At most 540 more, however much is held.
     c.s.accounts.get_mut(&u(2)).unwrap().mine = 1_000_000 * MINE;

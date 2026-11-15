@@ -28,9 +28,16 @@
 //!   `S_v / (S + S_v)` of the staker share into retained capital R, which never leaves the house.
 //!   Holders are paid through a reward index at 10^18 with an exact carry; each account settles
 //!   lazily and claims what it has accrued.
-//! - **Only ordinary MINE.** A book stakes and pays ordinary MINE only: the bank is one pool
-//!   across every account, so a bound, mined or unchecked stake lost into it would leave as
-//!   ordinary MINE in another account's win, which only a public tournament may do (decision 74).
+//! - **Ordinary MINE, mined MINE among it.** A book stakes and pays ordinary MINE (`State::debit`).
+//!   Mined MINE is ordinary MINE the moment it lands (decision 150, which supersedes grill decision
+//!   G21 for mined MINE), so it is bet here at once. What G21 guarded: the bank is one pool across
+//!   every account, so a kind lost into it leaves as ordinary MINE in another account's win, and two
+//!   accounts betting opposite sides at a small edge could turn restricted MINE into ordinary MINE
+//!   for little. With no mined kind there is nothing mined to launder. Two things stay guarded: a
+//!   grant's bound MINE is never staked (it is free, and the house would turn it into ordinary
+//!   MINE), and unchecked mined MINE is staked only as far as the account may have it in play,
+//!   which is what it has had checked (decision 75): a void can still take back what is in the
+//!   account, and what got away is owed, never more than the key earned honestly before.
 
 use crate::effect::{Effect, Refusal, Returned};
 use crate::num::{add, div_rem_wide, mul_div, mul_wide, part, sub, Amount};

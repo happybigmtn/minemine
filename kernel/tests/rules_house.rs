@@ -505,7 +505,7 @@ fn no_staker_share_leaves_the_house_below_its_floor() {
 }
 
 #[test]
-fn only_ordinary_mine_is_staked_never_bound_mined_or_unchecked() {
+fn a_grants_bound_mine_is_never_staked_and_mined_mine_is_at_once() {
     let mut c = house();
     c.ok(vec![c.tx(
         faucet_operator(),
@@ -514,16 +514,19 @@ fn only_ordinary_mine_is_staked_never_bound_mined_or_unchecked() {
             daily: false,
         },
     )]);
-    c.mine(&[(u(9), minutes(0, 1))]);
-    assert!(c.bound_of(u(9)) > 0);
-    assert_eq!(c.mined_of(u(9)), (250 * MINE, 0));
-    let kinds = (c.bound_of(u(9)), c.mined_of(u(9)));
+    let bound = c.bound_of(u(9));
+    assert!(bound > 0 && c.mine_of(u(9)) == 0);
     c.refuse_tx(
         u(9),
         bet(0, ROULETTE, 2 * MINE, 2 * MINE, 0),
         Refusal::Insufficient,
     );
-    assert_eq!((c.bound_of(u(9)), c.mined_of(u(9))), kinds);
+    assert_eq!(c.bound_of(u(9)), bound);
+    // Mined MINE is ordinary MINE the moment it lands (decision 150, superseding G21 for it).
+    c.mine(&[(u(9), minutes(0, 1))]);
+    assert_eq!(c.mine_of(u(9)), 250 * MINE);
+    assert_eq!(c.run(u(9), bet(0, ROULETTE, 2 * MINE, 2 * MINE, 0)), vec![]);
+    assert_eq!((c.bound_of(u(9)), c.mine_of(u(9))), (bound, 248 * MINE));
 }
 
 #[test]
@@ -1143,7 +1146,7 @@ fn no_book_joins_a_shared_round_once_one_of_its_books_has_settled() {
 mod economy {
     //! Over random books, closes and claims across accounts: every invariant after every block
     //! (`Chain::apply`), players' ordinary MINE moved only by the books' own returns and claims,
-    //! no account's bound, mined or unchecked MINE moved, and every account's accrual with the
+    //! no account's bound or unchecked MINE moved, and every account's accrual with the
     //! carry exactly what closes committed.
     use super::*;
     use proptest::prelude::*;
@@ -1157,7 +1160,7 @@ mod economy {
             let mut c = house_of(120_000_000 * MINE);
             c.ok(vec![c.tx(faucet_operator(), TxBody::FaucetGrant { to: u(9), daily: false })]);
             let players = [u(1), u(2), u(3), u(4), u(9)];
-            let kinds = |c: &Chain, p: AccountId| (c.bound_of(p), c.mined_of(p));
+            let kinds = |c: &Chain, p: AccountId| (c.bound_of(p), c.unchecked_of(p));
             let start: Vec<_> = players.iter().map(|p| kinds(&c, *p)).collect();
             for (who, stake, outcome, what) in steps {
                 let round = c.s.house.next_round;

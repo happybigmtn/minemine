@@ -457,11 +457,11 @@ fn a_mining_share_makes_the_account_it_is_credited_to() {
     c.mine(&[(u(9), minutes(0, 1))]);
     let account = &c.s.accounts[&u(9)];
     assert_eq!(
-        (account.mined, account.nonce, account.born_day),
+        (account.mine, account.nonce, account.born_day),
         (250 * MINE, 0, 1)
     );
-    // And it can sign at once. What it mined is bound: it cannot be sent (GDD 9.1, decision 67).
-    c.refuse_tx(
+    // And it can sign at once. What it mined is ordinary MINE: it can be sent (decision 150).
+    let fx = c.run(
         u(9),
         TxBody::Transfer {
             to: u(8),
@@ -469,7 +469,7 @@ fn a_mining_share_makes_the_account_it_is_credited_to() {
             amount: MINE,
             tag: 7,
         },
-        Refusal::Insufficient,
     );
-    assert_eq!(c.nonce_of(u(9)), 1);
+    assert!(refusals(&fx).is_empty(), "{fx:?}");
+    assert_eq!((c.nonce_of(u(9)), c.mine_of(u(8))), (1, MINE));
 }

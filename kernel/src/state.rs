@@ -93,26 +93,28 @@ impl Account {
 pub struct Account {
     /// The number its next transaction must carry.
     pub nonce: u64,
-    /// Ordinary MINE.
+    /// Ordinary MINE, mined MINE among it: a share is ordinary MINE the moment it lands, and can
+    /// be played at a tournament or the casino, traded, sent or staked at once (GDD 9.1, "Mined
+    /// MINE is ordinary MINE"; decision 150, which ends the raw kind of decision 67 and reverses
+    /// grill decision G21 for mined MINE).
     pub mine: Amount,
-    /// Bound MINE: a grant that can only become a buy-in at the lowest tier (GDD 9.3).
+    /// Bound MINE: a grant that can only become a buy-in at the lowest tier (GDD 9.3). Never
+    /// ordinary: the casino, Trade, transfers and stakes refuse it.
     pub bound: Amount,
-    /// Mined MINE whose hour's check has passed and that has not been through a public table: it
-    /// can be a buy-in at a public table or be staked, and cannot be sent or traded (GDD 9.1,
-    /// "Mined MINE arrives bound"; decision 67; 10.7, invariant 4).
-    pub mined: Amount,
-    /// Mined MINE that is provisional: it landed when its minute closed and its hour's check has
-    /// not yet been passed. It is bound as `mined` is (decision 68; invariant 3).
+    /// The part of `mine` that landed from shares whose hour is not yet final: unchecked, so a
+    /// failed check takes it back (decision 68; invariant 3). Never more than `mine`. A debit
+    /// spends the checked part of `mine` first, and of this part only as much as the account may
+    /// have in play unchecked (`in_play`).
     pub fresh: Amount,
-    /// Unchecked MINE this account has put into buy-ins and not yet had checked. Never more than
-    /// `checked` (GDD 9.1, "an account may have in play, unchecked, no more MINE than it has had
-    /// checked"; proposed).
+    /// Unchecked MINE this account has spent (played, traded, sent or staked) and not yet had
+    /// checked. Never more than `checked` (GDD 9.1, "an account may have in play, unchecked, no
+    /// more MINE than it has had checked"; decision 75, which now holds wherever MINE is spent).
     pub in_play: Amount,
     /// All MINE of this account's shares whose hour's check has passed. Above zero, the account
     /// has passed a check, and its shares land as their minutes close (decision 71).
     pub checked: Amount,
-    /// What a failed check could not take back. It is taken from the account's bound MINE as it
-    /// returns and from its later shares (decision 68).
+    /// What a failed check could not take back. It is taken from the account's MINE as it
+    /// arrives from a table and from its later shares (decision 68).
     pub debt: Amount,
     /// How many hours not yet final hold a provisional share of this account.
     pub open_shares: u32,
@@ -169,9 +171,6 @@ pub struct Stake {
     pub months: u8,
     /// The day the lock ends. Zero until the crossing sets it.
     pub lock_end_day: u64,
-    /// The part of `staked` and `leaving` that was mined MINE not yet through a public table. It
-    /// goes back as that: a stake earns but does not free (GDD 9.1; proposed).
-    pub bound: Amount,
 }
 
 /// A buy-in held in a lobby.
@@ -181,12 +180,9 @@ pub struct Hold {
     pub payee: Payee,
     /// The buy-in.
     pub amount: Amount,
-    /// The part of it that was bound MINE, and returns as bound MINE if it is released.
+    /// The part of it that was bound MINE, and returns as bound MINE if it is released. The
+    /// rest was ordinary MINE, and returns as ordinary MINE.
     pub bound: Amount,
-    /// The part that was checked mined MINE, which a public table frees.
-    pub mined: Amount,
-    /// The part that was unchecked mined MINE. What is won with it is kept until the check.
-    pub fresh: Amount,
 }
 
 /// One seat of a seated table.
@@ -198,10 +194,6 @@ pub struct Seat {
     pub payee: Payee,
     /// The part of the buy-in that was bound MINE.
     pub bound: Amount,
-    /// The part that was checked mined MINE.
-    pub mined: Amount,
-    /// The part that was unchecked mined MINE.
-    pub fresh: Amount,
 }
 
 /// A seated table: its held pool, until the heat pays or the buy-ins go back.
@@ -734,8 +726,6 @@ pub struct Share {
     pub waiting: Amount,
     /// What was kept back from these shares against the account's debt.
     pub withheld: Amount,
-    /// What the account won in this hour with unchecked MINE, kept until the hour is final.
-    pub held: Amount,
     /// What of these shares the account's first check counted as checked (`Account::checked`):
     /// the proven minute's share, though it may have landed two minutes. The hour's check counts
     /// the rest, so nothing is counted twice.
@@ -1078,10 +1068,9 @@ impl State {
     /// the same extra in all as it gives one account, and N bases: what a farm of accounts
     /// gains is the base, which is small.
     ///
-    /// **What counts:** ordinary MINE, and staked MINE that was ordinary, both of which the
-    /// account loses if it is lost. Not a grant's play-only MINE, which the faucet gives every new account, and
-    /// not mined MINE that has not been through a table, checked or not: they are what a farm
-    /// of fresh accounts holds, and the unchecked part can still be voided.
+    /// **What counts:** ordinary MINE, mined MINE among it once checked, and staked MINE, all
+    /// of which the account loses if it is lost. Not a grant's play-only MINE, which the faucet
+    /// gives every new account, and not unchecked mined MINE: it can still be voided.
     ///
     /// **As the epoch began:** ordinary MINE that came in during this epoch is left out until
     /// the next, whatever became of it since (staked, or sent on). So moving MINE between
@@ -1097,16 +1086,14 @@ impl State {
         } else {
             0
         };
-        // A stake may hold mined MINE that has not been through a table (`Stake::bound`): that
-        // part is no more at stake than it was before it was staked, and is left out, or a farm
-        // of fresh accounts would raise its allowance by staking exactly what does not count.
+        // Unchecked MINE (`fresh`) is left out: a void can take it back, so it stands for no work
+        // yet, or a farm of fresh accounts would raise its allowance on claims it never proves.
         // A grant's MINE cannot be staked at all. MINE held as a buy-in or in a waiting swap
         // has left the account and is not counted either.
-        let staked = self
-            .stakes
-            .get(id)
-            .map_or(0, |stake| stake.staked - stake.bound.min(stake.staked));
-        let weight = account.mine.saturating_add(staked).saturating_sub(received);
+        let staked = self.stakes.get(id).map_or(0, |stake| stake.staked);
+        let weight = (account.mine - account.fresh.min(account.mine))
+            .saturating_add(staked)
+            .saturating_sub(received);
         let extra = (weight / p.allowance_step.max(1)).min(Amount::from(p.allowance_extra_most));
         p.general_allowance.saturating_add(extra as u32)
     }

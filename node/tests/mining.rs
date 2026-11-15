@@ -629,7 +629,8 @@ fn scripted_miners_claim_are_picked_and_answer_and_one_that_did_not_work_loses_i
     let c = clock(&sim);
     let rules = sim.chain.config.node;
     let supply = sim.chain.kernel.supply;
-    let was = |m: &Miner| account(&sim, &m.id()).map_or(0, |a| a.mined);
+    // Each account's checked MINE: its ordinary MINE but what landed unchecked (decision 150).
+    let was = |m: &Miner| account(&sim, &m.id()).map_or(0, |a| a.mine - a.fresh);
     let (old_mined, cheat_mined, silent_mined) = (was(&old), was(&cheat), was(&silent));
     let treasury = sim.chain.kernel.params.keys.treasury;
     let treasury_mine = sim.chain.kernel.accounts[&treasury].mine;
@@ -764,18 +765,18 @@ fn scripted_miners_claim_are_picked_and_answer_and_one_that_did_not_work_loses_i
     // What passed is mined by work, and the treasury is credited one for one.
     let k = &sim.chain.kernel;
     let a = account(&sim, &old.id()).unwrap();
-    assert_eq!((a.fresh, a.mined), (0, old_mined + shares[0]));
+    assert_eq!((a.fresh, a.mine), (0, old_mined + shares[0]));
     let a = account(&sim, &new.id()).expect("the account is made by its first check");
     assert_eq!(
-        (a.fresh, a.mined, a.mine, a.checked),
-        (0, shares[1], 0, shares[1])
+        (a.fresh, a.mine, a.checked),
+        (0, shares[1], shares[1])
     );
     // The account that claimed without the work, and the one nobody answered for, lose the
     // hour: what had landed is taken back and destroyed.
     let a = account(&sim, &cheat.id()).unwrap();
-    assert_eq!((a.fresh, a.mined, a.debt), (0, cheat_mined, 0));
+    assert_eq!((a.fresh, a.mine, a.debt), (0, cheat_mined, 0));
     let a = account(&sim, &silent.id()).unwrap();
-    assert_eq!((a.fresh, a.mined, a.debt), (0, silent_mined, 0));
+    assert_eq!((a.fresh, a.mine, a.debt), (0, silent_mined, 0));
     assert_eq!(k.supply.unchecked, 0);
     assert_eq!(k.mining.pending, 0);
     assert_eq!(k.supply.mined, supply.mined + shares[0] + shares[1]);
@@ -929,8 +930,8 @@ fn a_block_built_on_a_false_list_or_a_false_verdict_is_refused_by_every_other_va
         .unwrap();
     assert_eq!(voided(&outcome_f), Some(2));
     assert!(
-        next_f.kernel.accounts[&AccountId(cheat.id())].mined
-            > next_h.kernel.accounts[&AccountId(cheat.id())].mined
+        next_f.kernel.accounts[&AccountId(cheat.id())].mine
+            > next_h.kernel.accounts[&AccountId(cheat.id())].mine
     );
     false_block.state_root = next_f.root();
     assert!(!votes_for(&sim.chain, &false_block));
@@ -1161,7 +1162,7 @@ fn a_new_account_lands_its_first_minute_once_it_proves_that_minute_whole_and_onl
     assert_eq!(whys(&outcome), [""]);
     assert_eq!(first_checked(&outcome), [(new.id(), each, 1)]);
     let a = account(&sim, &new.id()).expect("the first check makes the account");
-    assert_eq!((a.fresh, a.mined, a.checked), (each, 0, each));
+    assert_eq!((a.fresh, a.mine, a.checked), (each, each, each));
     assert_eq!(sim.chain.kernel.mining.pending, pending - each);
     // Nothing is mined by it: the hour's check still decides.
     assert_eq!(sim.chain.kernel.supply.unchecked, each + each);

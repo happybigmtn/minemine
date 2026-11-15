@@ -187,8 +187,8 @@ fn supply_is_conserved_by_an_invite() {
     conserved_by(s, 0, tx(id(1), TxBody::Invite { to: id(to), amount }));
 }
 
-/// A stake of any amount from an account holding any ordinary MINE and any mined MINE, checked
-/// and not: the stake takes mined MINE first and remembers it.
+/// A stake of any amount from an account holding any ordinary MINE, any part of it unchecked mined
+/// MINE (decision 150): the stake takes the checked part first, then unchecked within its room.
 #[kani::proof]
 #[kani::stub(mine_kernel::num::mul_div, crate::model::ratio)]
 #[kani::stub(mine_kernel::num::checked_mul_div, crate::model::checked_ratio)]
@@ -196,12 +196,12 @@ fn supply_is_conserved_by_an_invite() {
 fn supply_is_conserved_by_a_stake() {
     let mut s = small();
     s.opened.staking = true;
-    let (mine, mined, fresh) = (any_mine(), any_mine(), any_mine());
+    let (mine, fresh) = (any_mine(), any_mine());
+    kani::assume(fresh <= mine);
     s.accounts.insert(
         id(1),
         Account {
             mine,
-            mined,
             fresh,
             checked: fresh,
             open_shares: 1,
@@ -217,7 +217,7 @@ fn supply_is_conserved_by_a_stake() {
         },
     );
     s.supply.unchecked = fresh;
-    issue(&mut s, mine + mined);
+    issue(&mut s, mine);
     let amount: u128 = kani::any();
     conserved_by(s, 0, tx(id(1), TxBody::Stake { amount, months: 0 }));
 }
@@ -231,15 +231,14 @@ fn supply_is_conserved_by_a_stake() {
 fn supply_is_conserved_by_entering_a_lobby() {
     let mut s = small();
     s.opened.tables_day = 1;
-    let (mine, bound, mined, fresh) = (any_mine(), any_mine(), any_mine(), any_mine());
+    let (mine, bound, fresh) = (any_mine(), any_mine(), any_mine());
     let (checked, in_play) = (any_mine(), any_mine());
-    kani::assume(in_play <= checked);
+    kani::assume(in_play <= checked && fresh <= mine);
     s.accounts.insert(
         id(1),
         Account {
             mine,
             bound,
-            mined,
             fresh,
             checked,
             in_play,
@@ -256,7 +255,7 @@ fn supply_is_conserved_by_entering_a_lobby() {
         },
     );
     s.supply.unchecked = fresh;
-    issue(&mut s, mine + bound + mined);
+    issue(&mut s, mine + bound);
     let room: u64 = kani::any();
     kani::assume(room <= 1);
     conserved_by(
@@ -303,24 +302,23 @@ fn supply_is_conserved_by_a_minute_landing() {
     );
 }
 
-/// An hour voided by its check, for an account holding any unchecked and any checked mined
-/// MINE, any winnings kept that hour, any amount kept back against any debt: what landed is
-/// taken back, and what cannot be is owed.
+/// An hour voided by its check, for an account holding any MINE, any part of it unchecked, any
+/// amount kept back against any debt: what landed is taken back, and what cannot be is owed.
 #[kani::proof]
 #[kani::stub(mine_kernel::num::mul_div, crate::model::ratio)]
 #[kani::stub(mine_kernel::num::checked_mul_div, crate::model::checked_ratio)]
 #[kani::unwind(11)]
 fn supply_is_conserved_by_a_voided_hour() {
     let mut s = small();
-    let (landed, withheld, held) = (any_mine(), any_mine(), any_mine());
-    let (fresh, mined, debt, in_play, checked) =
+    let (landed, withheld) = (any_mine(), any_mine());
+    let (fresh, mine, debt, in_play, checked) =
         (any_mine(), any_mine(), any_mine(), any_mine(), any_mine());
-    kani::assume(fresh <= landed && in_play <= checked && landed > 0);
+    kani::assume(fresh <= landed && fresh <= mine && in_play <= checked && landed > 0);
     s.accounts.insert(
         id(1),
         Account {
+            mine,
             fresh,
-            mined,
             debt,
             in_play,
             checked,
@@ -335,7 +333,6 @@ fn supply_is_conserved_by_a_voided_hour() {
             landed,
             waiting: 0,
             withheld,
-            held,
             first: 0,
             earliest: 0,
         },
@@ -344,7 +341,7 @@ fn supply_is_conserved_by_a_voided_hour() {
     s.supply.owed = debt + withheld;
     // What landed and is not in the account, and what is owed, exists in another account.
     s.accounts.get_mut(&id(100)).unwrap().mine = (landed - fresh) + debt + withheld;
-    issue(&mut s, mined + held);
+    issue(&mut s, mine - fresh);
     // Three hours on, the hour can be made final. Nobody passed.
     conserved_by(
         s,
@@ -370,8 +367,6 @@ fn supply_is_conserved_by_a_table_paid() {
         key: id(n),
         payee: Payee::Account(id(n)),
         bound: 0,
-        mined: 0,
-        fresh: 0,
     };
     s.tables.insert(
         TableId(0),

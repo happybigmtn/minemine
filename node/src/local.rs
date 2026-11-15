@@ -268,10 +268,9 @@ impl Local {
     /// The genesis every process builds.
     pub fn genesis(&self) -> Genesis {
         let params = self.params();
-        // Mined MINE arrives bound (GDD 9.1; decision 67): it can be a buy-in at a public table
-        // and cannot be sent. So the network has both kinds of account a real chain has. Players
-        // from `FUNDED` on mine the bootstrap's hours beside the fleet and hold mined MINE. The
-        // first `FUNDED` do not mine: the treasury, which is credited one for one with what is
+        // Two kinds of account a real chain has: players from `FUNDED` on mine the bootstrap's
+        // hours beside the fleet and hold mined MINE, which is ordinary MINE (GDD 9.1; decision
+        // 150). The first `FUNDED` do not mine: the treasury, which is credited one for one with what is
         // mined and keeps half as ordinary MINE, sends each of them ordinary MINE by a transfer,
         // inside its allowance of transactions for the hour.
         let player = |i: usize| AccountId(key_of(&self.player_key(i).public_key()));

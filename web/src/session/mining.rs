@@ -40,6 +40,12 @@ fn hour_json(h: &Hour) -> Json {
             h.beacon.map_or(Json::Null, |b| Json::Int(b.at_ms as i64)),
         ),
         ("done", Json::Bool(h.done)),
+        // For each minute of the hour, the claims taken so far: the accounts that share its
+        // pool once its list is fixed, which is what the page's estimate of a share divides by.
+        (
+            "claims",
+            Json::Arr(h.counts.iter().map(|(all, _)| Json::Int(i64::from(*all))).collect()),
+        ),
     ])
 }
 
@@ -122,8 +128,8 @@ pub fn account_share_key(hour: u64, account: &[u8; 32]) -> Vec<u8> {
 }
 
 /// A mining leaf read as JSON: `opened` gives `{seed, beacon}`, `hour` gives `{closed, beacon,
-/// beaconAtMs, done}`, `claims` gives `{marks, minutes, passed}`, `share` gives `{minutes, landed, waiting,
-/// withheld, held, first}`. `null` for no leaf; an error
+/// beaconAtMs, done, claims}`, `claims` gives `{marks, minutes, passed}`, `share` gives `{minutes, landed, waiting,
+/// withheld, first}`. `null` for no leaf; an error
 /// for bytes that are not such a leaf.
 pub fn decode(kind: &str, leaf: Option<&[u8]>) -> Result<Json, String> {
     let Some(bytes) = leaf else {
@@ -150,7 +156,6 @@ pub fn decode(kind: &str, leaf: Option<&[u8]>) -> Result<Json, String> {
                 ("landed", Json::from(s.landed.to_string())),
                 ("waiting", Json::from(s.waiting.to_string())),
                 ("withheld", Json::from(s.withheld.to_string())),
-                ("held", Json::from(s.held.to_string())),
                 ("first", Json::from(s.first.to_string())),
             ])
         }

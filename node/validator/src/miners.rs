@@ -206,7 +206,7 @@ pub fn run(local: &Local, args: Args) -> Json {
             None => Json::Null,
             Some(a) => Json::obj([
                 ("provisional", amount(a.fresh)),
-                ("mined", amount(a.mined)),
+                ("mine", amount(a.mine)),
                 ("checked", amount(a.checked)),
                 ("debt", amount(a.debt)),
             ]),

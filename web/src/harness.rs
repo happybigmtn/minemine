@@ -247,7 +247,7 @@ pub fn play_heat(uncertified: u64) -> Played {
     let balance_of = |world: &World| {
         let account =
             &world.sim.chain.kernel.accounts[&mine_kernel::AccountId(key_of(&player.public_key()))];
-        account.mine + account.bound + account.mined + account.fresh
+        account.mine + account.bound
     };
     let before = balance_of(&world);
     let mut others = Others::new((1..8).map(|i| (world.sim.local.player_key(i), 0)).collect());

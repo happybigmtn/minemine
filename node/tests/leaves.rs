@@ -266,8 +266,6 @@ fn populated() -> Chain {
             payee: Payee::Session(a(5)),
             amount: MINE,
             bound: 0,
-            mined: 0,
-            fresh: 0,
         },
     );
     s.tables.insert(
@@ -281,8 +279,6 @@ fn populated() -> Chain {
                 key: a(8),
                 payee: Payee::Mandate(a(8)),
                 bound: 0,
-                mined: 0,
-                fresh: 0,
             }],
             pool: MINE,
             opened_ms: 1,
@@ -646,7 +642,6 @@ fn mutations() -> Vec<Mutation> {
         nonce => |s| account(s).nonce += 1,
         mine => |s| account(s).mine += 1,
         bound => |s| account(s).bound += 1,
-        mined => |s| account(s).mined += 1,
         fresh => |s| account(s).fresh += 1,
         in_play => |s| account(s).in_play += 1,
         checked => |s| account(s).checked += 1,
@@ -747,14 +742,11 @@ fn mutations() -> Vec<Mutation> {
         leave_day => |s| stake(s).leave_day += 1,
         months => |s| stake(s).months += 1,
         lock_end_day => |s| stake(s).lock_end_day += 1,
-        bound => |s| stake(s).bound += 1,
     }));
     all.extend(fields!(Hold {
         payee => |s| hold(s).payee = Payee::Bots,
         amount => |s| hold(s).amount += 1,
         bound => |s| hold(s).bound += 1,
-        mined => |s| hold(s).mined += 1,
-        fresh => |s| hold(s).fresh += 1,
     }));
     all.extend(fields!(Table {
         game => |s| table(s).game = GameId(2),
@@ -771,8 +763,6 @@ fn mutations() -> Vec<Mutation> {
         key => |s| table(s).seats[0].key = a(9),
         payee => |s| table(s).seats[0].payee = Payee::Account(a(8)),
         bound => |s| table(s).seats[0].bound += 1,
-        mined => |s| table(s).seats[0].mined += 1,
-        fresh => |s| table(s).seats[0].fresh += 1,
     }));
     all.extend(fields!(Session {
         owner => |s| session(s).owner = a(9),
@@ -802,7 +792,6 @@ fn mutations() -> Vec<Mutation> {
         landed => |s| share(s).landed += 1,
         waiting => |s| share(s).waiting += 1,
         withheld => |s| share(s).withheld += 1,
-        held => |s| share(s).held += 1,
         first => |s| share(s).first += 1,
         earliest => |s| share(s).earliest += 1,
     }));

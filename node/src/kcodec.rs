@@ -829,7 +829,6 @@ pub fn account(a: &Account) -> Vec<u8> {
         nonce,
         mine,
         bound,
-        mined,
         fresh,
         in_play,
         checked,
@@ -882,7 +881,7 @@ pub fn account(a: &Account) -> Vec<u8> {
     w.u32(leaves);
     w.u64(received_epoch);
     w.u128(received);
-    for v in [mined, fresh, in_play, checked, debt] {
+    for v in [fresh, in_play, checked, debt] {
         w.u128(*v);
     }
     w.u32(*open_shares);
@@ -898,25 +897,30 @@ pub fn account(a: &Account) -> Vec<u8> {
     w.0
 }
 
-/// Where an account's mined MINE begins in its leaf, counted from the end: `mined`, `fresh`,
-/// `in_play`, `checked`, `debt` and what follows them are of fixed length.
-const ACCOUNT_TAIL: usize = 5 * 16 + 4 + 8 + 1 + 4 + 16 + 16 + 8 + 3 * 16;
+/// Where an account's mining fields begin in its leaf, counted from the end: `fresh`, `in_play`,
+/// `checked`, `debt` and what follows them are of fixed length.
+const ACCOUNT_TAIL: usize = 4 * 16 + 4 + 8 + 1 + 4 + 16 + 16 + 8 + 3 * 16;
 
-/// What a client reads of an account's mined MINE from its leaf: checked, and provisional.
-/// Mined MINE can be a buy-in at a public table or be staked; it cannot be sent or traded.
-pub fn read_account_mined(leaf: &[u8]) -> Option<(u128, u128)> {
+/// What a client reads of an account's unchecked MINE from its leaf: `fresh` (the part of its
+/// ordinary MINE whose hour is not final), `in_play` (unchecked MINE it has spent) and `checked`
+/// (all its MINE whose check passed). Mined MINE is ordinary MINE (decision 150); of its
+/// unchecked part an account can spend only `checked - in_play` (decision 75).
+pub fn read_account_unchecked(leaf: &[u8]) -> Option<(u128, u128, u128)> {
     let mut r = Reader::new(leaf.get(leaf.len().checked_sub(ACCOUNT_TAIL)?..)?);
-    Some((r.u128()?, r.u128()?))
+    Some((r.u128()?, r.u128()?, r.u128()?))
 }
 
 /// What a client reads of whether an account has passed a check: its `checked` from its leaf.
 /// Above zero, it has no first check to make (decision 138).
 pub fn read_account_checked(leaf: &[u8]) -> Option<u128> {
-    let mut r = Reader::new(leaf.get(leaf.len().checked_sub(ACCOUNT_TAIL)?..)?);
-    for _ in 0..3 {
-        r.u128()?;
-    }
-    r.u128()
+    read_account_unchecked(leaf).map(|(_, _, checked)| checked)
+}
+
+/// What of an account's ordinary MINE it can spend now: all of it but the unchecked part past
+/// what it may have in play (`mine_kernel`'s `State::debit`, decision 75).
+pub fn spendable(mine: u128, fresh: u128, in_play: u128, checked: u128) -> u128 {
+    let locked = fresh.saturating_sub(checked.saturating_sub(in_play));
+    mine.saturating_sub(locked)
 }
 
 /// What a client reads from an account's leaf: its nonce, MINE, bound MINE, Embers and rake
@@ -1040,7 +1044,6 @@ pub fn stake(s: &Stake) -> Vec<u8> {
         leave_day,
         months,
         lock_end_day,
-        bound,
     } = *s;
     let mut w = Writer::default();
     w.u128(staked);
@@ -1048,7 +1051,6 @@ pub fn stake(s: &Stake) -> Vec<u8> {
     w.u64(leave_day);
     w.u8(months);
     w.u64(lock_end_day);
-    w.u128(bound);
     w.0
 }
 
@@ -1058,12 +1060,10 @@ pub fn hold(h: &Hold) -> Vec<u8> {
         payee: whose,
         amount,
         bound,
-        mined,
-        fresh,
     } = h;
     let mut w = Writer::default();
     payee(&mut w, whose);
-    for v in [amount, bound, mined, fresh] {
+    for v in [amount, bound] {
         w.u128(*v);
     }
     w.0
@@ -1076,13 +1076,12 @@ pub fn share(s: &Share) -> Vec<u8> {
         landed,
         waiting,
         withheld,
-        held,
         first,
         earliest,
     } = *s;
     let mut w = Writer::default();
     w.u8(minutes);
-    for v in [landed, waiting, withheld, held, first, earliest] {
+    for v in [landed, waiting, withheld, first, earliest] {
         w.u128(v);
     }
     w.0
@@ -1096,7 +1095,6 @@ pub fn read_share(leaf: &[u8]) -> Option<Share> {
         landed: r.u128()?,
         waiting: r.u128()?,
         withheld: r.u128()?,
-        held: r.u128()?,
         first: r.u128()?,
         earliest: r.u128()?,
     };
@@ -1129,14 +1127,10 @@ pub fn table(t: &Table) -> Vec<u8> {
             key,
             payee: whose,
             bound,
-            mined,
-            fresh,
         } = seat;
         w.fixed(&key.0);
         payee(&mut w, whose);
-        for v in [bound, mined, fresh] {
-            w.u128(*v);
-        }
+        w.u128(*bound);
     }
     w.u128(*pool);
     w.u64(*opened_ms);
@@ -1460,7 +1454,6 @@ pub fn read_account(leaf: &[u8]) -> Option<Account> {
             received_epoch: r.u64()?,
             received: r.u128()?,
         },
-        mined: r.u128()?,
         fresh: r.u128()?,
         in_play: r.u128()?,
         checked: r.u128()?,
@@ -1488,7 +1481,6 @@ pub fn read_stake(leaf: &[u8]) -> Option<Stake> {
         leave_day: r.u64()?,
         months: r.u8()?,
         lock_end_day: r.u64()?,
-        bound: r.u128()?,
     };
     r.done().then_some(stake)
 }
@@ -1500,8 +1492,6 @@ pub fn read_hold(leaf: &[u8]) -> Option<Hold> {
         payee: read_payee(&mut r)?,
         amount: r.u128()?,
         bound: r.u128()?,
-        mined: r.u128()?,
-        fresh: r.u128()?,
     };
     r.done().then_some(hold)
 }
@@ -1519,13 +1509,11 @@ pub fn read_table(leaf: &[u8]) -> Option<Table> {
     };
     let buy_in = r.u128()?;
     let mut seats = Vec::new();
-    for _ in 0..r.count_of(32 + 1 + 3 * 16)? {
+    for _ in 0..r.count_of(32 + 1 + 16)? {
         seats.push(Seat {
             key: AccountId(r.arr()?),
             payee: read_payee(&mut r)?,
             bound: r.u128()?,
-            mined: r.u128()?,
-            fresh: r.u128()?,
         });
     }
     let table = Table {

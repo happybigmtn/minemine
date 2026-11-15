@@ -486,16 +486,12 @@ fn a_passkey_and_its_keys_drain(noise: &[u8]) -> (u128, Option<String>) {
         state = mine(&state, id(120), (1 << 60) - 1);
     }
     state = mine(&state, who, 0xff);
-    {
-        let account = state.accounts.get_mut(&who).expect("it was credited");
-        account.mine += core::mem::take(&mut account.mined);
-    }
     let rich = state.accounts.get(&who).map_or(0, |a| a.mine);
     assert!(rich >= 1_000 * MINE, "the account holds {rich}");
     let held = |s: &State| {
         s.accounts
             .get(&who)
-            .map_or(0, |a| a.mine + a.bound + a.mined + a.fresh)
+            .map_or(0, |a| a.mine + a.bound)
     };
     let (limit, tips) = state.prompt_ceilings();
     let mut g = Script::new(noise);

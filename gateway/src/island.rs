@@ -103,8 +103,8 @@ pub fn spread(holdings: &[u128], first: u128) -> Json {
     ])
 }
 
-/// The standing of a kernel state. An account's MINE is everything of its own: ordinary, a
-/// grant's, mined, staked and leaving a stake. The project's keys are not players and are
+/// The standing of a kernel state. An account's MINE is everything of its own: ordinary (mined
+/// MINE among it), a grant's, staked and leaving a stake. The project's keys are not players and are
 /// left out, as the kernel leaves them out of the Embers.
 pub fn standing(s: &State) -> Json {
     let mut mine = Vec::new();
@@ -123,8 +123,6 @@ pub fn standing(s: &State) -> Json {
         let all = [
             a.mine,
             a.bound,
-            a.mined,
-            a.fresh,
             stake.staked,
             stake.leaving,
         ]

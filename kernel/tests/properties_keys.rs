@@ -16,11 +16,10 @@ use mine_kernel::{apply, AccountId, Amount, BlockInputs, Effect, Item, Params, S
 use proptest::collection::vec;
 use proptest::prelude::*;
 
-/// All the MINE in an account's own record: ordinary, a grant's, mined and provisional.
+/// All the MINE in an account's own record: ordinary (mined MINE among it, provisional or
+/// not) and a grant's.
 fn held(s: &State, account: &AccountId) -> Amount {
-    s.accounts
-        .get(account)
-        .map_or(0, |a| a.mine + a.bound + a.mined + a.fresh)
+    s.accounts.get(account).map_or(0, |a| a.mine + a.bound)
 }
 
 /// What a run saw.

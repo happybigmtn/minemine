@@ -58,14 +58,15 @@ pub(crate) fn stake(
         next.months = months;
         next.lock_end_day = end;
     }
-    let bound = s.take_for_stake(who, amount)?;
+    // Ordinary MINE, mined MINE among it, unchecked within what the account may have in play
+    // (decision 150; `State::debit`).
+    s.debit(who, amount)?;
     let today = s.day + 1;
     let account = s.account(who);
     if account.active_day == 0 {
         account.active_day = today;
     }
     next.staked = add(next.staked, amount);
-    next.bound = add(next.bound, bound);
     s.stakes.insert(who, next);
     Ok(())
 }
@@ -169,15 +170,13 @@ pub fn weight(s: &State, who: &AccountId, stake: &Stake) -> Amount {
 /// At the start of a day: returns stakes whose notice has run, and locks that have ended.
 pub(crate) fn release_due(s: &mut State) {
     let (day, done) = (s.day, s.ending.done);
-    let mut out: Vec<(AccountId, Amount, Amount)> = Vec::new();
+    let mut out: Vec<(AccountId, Amount)> = Vec::new();
     s.stakes.for_each_mut(|id, stake| {
         if stake.leaving > 0 && day >= stake.leave_day {
-            let amount = core::mem::take(&mut stake.leaving);
-            out.push((*id, amount, leave(stake, amount)));
+            out.push((*id, core::mem::take(&mut stake.leaving)));
         }
         if done && stake.staked > 0 && day >= stake.lock_end_day {
-            let amount = core::mem::take(&mut stake.staked);
-            out.push((*id, amount, leave(stake, amount)));
+            out.push((*id, core::mem::take(&mut stake.staked)));
         }
     });
     s.stakes
@@ -185,31 +184,21 @@ pub(crate) fn release_due(s: &mut State) {
     give_back(s, out);
 }
 
-/// The part of `amount` leaving a stake that goes back as bound mined MINE: a stake earns but
-/// does not free (GDD 9.1, proposed). The bound part leaves first.
-fn leave(stake: &mut Stake, amount: Amount) -> Amount {
-    let bound = stake.bound.min(amount);
-    stake.bound -= bound;
-    bound
-}
-
-/// Returns what left stakes to their accounts: (account, amount, the bound part of it).
-fn give_back(s: &mut State, out: Vec<(AccountId, Amount, Amount)>) {
-    for (id, amount, bound) in out {
-        s.credit(id, amount - bound);
-        s.credit_mined(id, bound);
+/// Returns what left stakes to their accounts, as ordinary MINE.
+fn give_back(s: &mut State, out: Vec<(AccountId, Amount)>) {
+    for (id, amount) in out {
+        s.credit(id, amount);
     }
 }
 
 /// At the crossing: chosen terms begin to count down, and a stake whose owner chose nothing leaves.
 pub(crate) fn crossing(s: &mut State) {
     let (day, month_days) = (s.day, s.params.month_days);
-    let mut out: Vec<(AccountId, Amount, Amount)> = Vec::new();
+    let mut out: Vec<(AccountId, Amount)> = Vec::new();
     s.stakes.for_each_mut(|id, stake| {
         if stake.months == 0 {
             if stake.staked > 0 {
-                let amount = core::mem::take(&mut stake.staked);
-                out.push((*id, amount, leave(stake, amount)));
+                out.push((*id, core::mem::take(&mut stake.staked)));
             }
         } else {
             stake.lock_end_day = day.saturating_add(stake.months as u64 * month_days);

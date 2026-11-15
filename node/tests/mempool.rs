@@ -365,9 +365,10 @@ fn under_a_flood_from_funded_accounts_every_account_has_its_turn_and_an_honest_r
             "{got} of {allowance}"
         );
     }
-    // An account with nothing at stake had the base, and one that holds MINE had more.
+    // No account has less than the base, and one that holds MINE has more. (Mined MINE is
+    // ordinary MINE, decision 150, so the accounts that mined count it too.)
     let base = sim.chain.params().general_allowance;
-    assert!(before.values().any(|a| *a == base) && before.values().any(|a| *a > base));
+    assert!(before.values().all(|a| *a >= base) && before.values().any(|a| *a > base));
     assert!(
         blocks <= MAX_MEMPOOL_PER_SIGNER / PER_ACCOUNT_PER_BLOCK + 2,
         "{blocks} blocks"

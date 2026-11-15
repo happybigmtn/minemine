@@ -88,11 +88,8 @@ pub enum Breach {
 pub fn total_mine(s: &State) -> Amount {
     let mut total: Amount = 0;
     for account in s.accounts.values() {
+        // Unchecked MINE (`fresh`) is part of `mine`, not beside it.
         total = add(total, add(account.mine, account.bound));
-        total = add(total, add(account.mined, account.fresh));
-    }
-    for share in s.shares.values() {
-        total = add(total, share.held);
     }
     for balance in s.rule {
         total = add(total, balance);
@@ -496,6 +493,7 @@ pub fn check_state(s: &State) -> Result<(), Breach> {
             || account.in_play > account.checked
             || (account.open_shares == 0 && (account.fresh != 0 || account.in_play != 0))
             || (account.checked == 0 && account.fresh != 0)
+            || account.fresh > account.mine
         {
             return Err(Breach::Provisional(*id));
         }
@@ -519,7 +517,6 @@ pub fn check_state(s: &State) -> Result<(), Breach> {
             if account.embers != 0
                 || s.waiting.contains_key(key)
                 || (service && (account.mine != 0 || account.bound != 0))
-                || (service && (account.mined != 0 || account.fresh != 0))
             {
                 return Err(Breach::Balances(*key));
             }
@@ -539,11 +536,7 @@ pub fn check_state(s: &State) -> Result<(), Breach> {
         let tier = s.buy_in(lobby.tier);
         let bound_ok = hold.bound == 0
             || (lobby.kind() == TableKind::Lowest && matches!(hold.payee, Payee::Account(_)));
-        // 4. Mined MINE becomes a buy-in only at a public table, and only an account's own.
-        let mined_ok = (hold.mined == 0 && hold.fresh == 0)
-            || (lobby.room == 0 && matches!(hold.payee, Payee::Account(_)));
-        let parts = add(add(hold.bound, hold.mined), hold.fresh);
-        if tier != Some(hold.amount) || parts > hold.amount || !bound_ok || !mined_ok {
+        if tier != Some(hold.amount) || hold.bound > hold.amount || !bound_ok {
             return Err(Breach::Held);
         }
         count(hold.payee);
@@ -575,9 +568,7 @@ pub fn check_state(s: &State) -> Result<(), Breach> {
             return Err(Breach::Held);
         }
         for seat in &table.seats {
-            let mined_ok = (seat.mined == 0 && seat.fresh == 0)
-                || (table.lobby.room == 0 && matches!(seat.payee, Payee::Account(_)));
-            if add(add(seat.bound, seat.mined), seat.fresh) > table.buy_in || !mined_ok {
+            if seat.bound > table.buy_in {
                 return Err(Breach::Held);
             }
             count(seat.payee);
@@ -596,8 +587,7 @@ pub fn check_state(s: &State) -> Result<(), Breach> {
     }
     // 11. No empty stakes.
     for (id, stake) in &s.stakes {
-        if (stake.staked == 0 && stake.leaving == 0)
-            || stake.bound > add(stake.staked, stake.leaving)
+        if stake.staked == 0 && stake.leaving == 0
         {
             return Err(Breach::Stake(*id));
         }

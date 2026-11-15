@@ -545,19 +545,27 @@ impl Hub {
                         "mine",
                         Json::from(account.map_or(0, |a| a.mine).to_string()),
                     ),
-                    // MINE that can be a buy-in and cannot be sent: a grant's, and mined MINE that
-                    // has not been through a public table.
+                    // A grant's MINE: it can be a buy-in at the lowest tier and nothing else.
+                    // Mined MINE is ordinary MINE, in `mine` (decision 150).
                     (
                         "bound",
-                        Json::from(
-                            account
-                                .map_or(0, |a| a.bound + a.mined + a.fresh)
-                                .to_string(),
-                        ),
+                        Json::from(account.map_or(0, |a| a.bound).to_string()),
+                    ),
+                    // Of `mine`, what landed from shares whose hour is not final, and what of
+                    // `mine` the account can spend now (decision 75).
+                    (
+                        "unchecked",
+                        Json::from(account.map_or(0, |a| a.fresh).to_string()),
                     ),
                     (
-                        "mined",
-                        Json::from(account.map_or(0, |a| a.mined + a.fresh).to_string()),
+                        "spendable",
+                        Json::from(
+                            account
+                                .map_or(0, |a| {
+                                    mine_node::kcodec::spendable(a.mine, a.fresh, a.in_play, a.checked)
+                                })
+                                .to_string(),
+                        ),
                     ),
                     ("operatorNonce", num(chain.registry.nonce_of(&key))),
                     // The account's session keys, each with its terms, its own nonce and what
