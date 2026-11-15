@@ -84,8 +84,9 @@ pub struct HouseGlow {
     pub to: AccountId,
     /// The casino game both are present at.
     pub game: GameId,
-    /// Any number the sender chooses, so that two gifts are two transactions (a gift carries
-    /// nonce 0); the chain does not read it.
+    /// A number the sender chooses, above that of its last gift to the same receiver (the page
+    /// sends the time in milliseconds): a gift carries nonce 0, and a `seq` not above the pair's
+    /// last is refused `house/glow-again`, so the same signed gift never counts twice.
     pub seq: u64,
 }
 
@@ -122,6 +123,9 @@ pub struct Gifts {
     pub count: u64,
     /// The height of the last.
     pub height: u64,
+    /// The last one's `seq`: the next gift from the same giver to the same receiver must carry a
+    /// larger one, so that a signed gift (nonce 0) counts once (CASINO-GRILL, `HouseGlow` replay).
+    pub seq: u64,
 }
 
 /// A player's book: the call (`docs/build/HOUSE-API.md`, "Calls").
@@ -1221,9 +1225,20 @@ impl Houses {
         if !here(signer) || !here(&call.to) {
             return Err("house/not-present");
         }
-        let g = self.gifts.entry((*signer, call.to)).or_default();
+        // A gift carries nonce 0: its `seq` is what makes it once only (CASINO-GRILL, the
+        // `HouseGlow` replay). The same signed bytes again, or any older gift, change nothing.
+        let pair = (*signer, call.to);
+        if self
+            .gifts
+            .get(&pair)
+            .is_some_and(|g| g.count > 0 && call.seq <= g.seq)
+        {
+            return Err("house/glow-again");
+        }
+        let g = self.gifts.entry(pair).or_default();
         g.count += 1;
         g.height = ctx.height;
+        g.seq = call.seq;
         self.dirty.insert(gifts_key(signer, &call.to));
         let list = self.inbox.entry(call.to).or_default();
         list.insert(
@@ -1994,11 +2009,12 @@ pub fn decode_inbox(bytes: &[u8]) -> Option<Vec<Glow>> {
     r.done().then_some(out)
 }
 
-/// The gifts from one account to another: count (8), the last one's height (8).
+/// The gifts from one account to another: count (8), the last one's height (8) and `seq` (8).
 pub fn encode_gifts(g: &Gifts) -> Vec<u8> {
     let mut w = Writer::default();
     w.u64(g.count);
     w.u64(g.height);
+    w.u64(g.seq);
     w.0
 }
 
@@ -2008,6 +2024,7 @@ pub fn decode_gifts(bytes: &[u8]) -> Option<Gifts> {
     let g = Gifts {
         count: r.u64()?,
         height: r.u64()?,
+        seq: r.u64()?,
     };
     r.done().then_some(g)
 }

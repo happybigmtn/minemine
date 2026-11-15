@@ -244,6 +244,7 @@ pub fn gifts(g: &Gifts) -> Json {
     Json::obj([
         ("count", Json::Str(g.count.to_string())),
         ("height", Json::Str(g.height.to_string())),
+        ("seq", Json::Str(g.seq.to_string())),
     ])
 }
 

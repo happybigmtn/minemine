@@ -413,6 +413,58 @@ fn glow_passes_only_between_two_accounts_present_at_the_same_casino_game() {
 }
 
 #[test]
+fn a_signed_gift_of_glow_cannot_be_replayed() {
+    // CASINO-GRILL, `HouseGlow` replay: a gift carries nonce 0, so the same signed bytes could
+    // land again in a later block and count again for the pair. A gift's `seq` must now be
+    // above the last one the giver sent the same receiver: a replay, or any older gift, is
+    // refused `house/glow-again`, and a fresh gift still lands.
+    let mut sim = sim();
+    sim.block(200, vec![]);
+    let (a, b) = (sim.local.player_key(0), sim.local.player_key(1));
+    let glow = |to: &ed25519::PrivateKey, seq: u64| {
+        Call::HouseGlow(HouseGlow {
+            to: account(to),
+            game: BEACON,
+            seq,
+        })
+    };
+    let txs = sim.sign(vec![(&a, book(BEACON, MINE)), (&b, book(BEACON, MINE))]);
+    all_ok(&sim.block(200, txs));
+    let gift = sim.sign(vec![(&a, glow(&b, 1_000))]);
+    all_ok(&sim.block(200, gift.clone()));
+    assert_eq!(sim.chain.houses.gifts(&account(&a), &account(&b)).count, 1);
+    // The same signed gift, carried again: refused, and counted once.
+    assert_eq!(
+        sim.block(200, gift.clone()).receipts[0].why,
+        "house/glow-again"
+    );
+    assert_eq!(sim.chain.houses.gifts(&account(&a), &account(&b)).count, 1);
+    assert_eq!(sim.chain.houses.inbox(&account(&b)).len(), 1);
+    // Twice in one block: the second is refused.
+    let twice = sim.sign(vec![(&a, glow(&b, 2_000)), (&a, glow(&b, 2_000))]);
+    let out = sim.block(200, twice);
+    assert!(out.receipts[0].ok, "refused: {}", out.receipts[0].why);
+    assert_eq!(out.receipts[1].why, "house/glow-again");
+    // An older number is refused too; a newer one lands, and the pair's leaf holds it.
+    let txs = sim.sign(vec![(&a, glow(&b, 1_500))]);
+    assert_eq!(sim.block(200, txs).receipts[0].why, "house/glow-again");
+    let txs = sim.sign(vec![(&a, glow(&b, 2_001))]);
+    all_ok(&sim.block(200, txs));
+    let gifts = sim.chain.houses.gifts(&account(&a), &account(&b));
+    assert_eq!(gifts.count, 3);
+    let (leaf, _) = sim
+        .chain
+        .prove(&exec::house_key(&mine_house::state::gifts_key(
+            &account(&a),
+            &account(&b),
+        )));
+    assert_eq!(mine_house::state::decode_gifts(&leaf.unwrap()), Some(gifts));
+    // The receiver's gifts back are its own pair: any number of its own.
+    let txs = sim.sign(vec![(&b, glow(&a, 1))]);
+    all_ok(&sim.block(200, txs));
+}
+
+#[test]
 fn a_tip_at_a_casino_game_is_a_transfer_with_the_games_tag() {
     let tag = mine_house::state::tip_tag(BEACON);
     assert_eq!(mine_house::state::tip_game(tag), Some(BEACON));
