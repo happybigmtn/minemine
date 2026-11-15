@@ -142,6 +142,51 @@ fn a_page_bets_reads_the_house_and_settles_its_edge_from_proven_leaves() {
     .canonical();
     let now = page.edge_now("", &reply(&world, &bank_key), &edge_reply, &closes);
     assert_eq!(field(&now, &["status"]).as_str(), Some("proven"), "{now}");
+
+    // A gateway that leaves out a needed close, adds one nobody asked for, or sends one twice
+    // is refused: the page never shows a claimable figure as proven from a partial set
+    // (CASINO-GRILL finding 3).
+    let close_reply = |world: &World, page: &mut Page, day: u64| {
+        let k = page.casino_key("close", day, "").unwrap();
+        Json::obj([
+            ("day", Json::Int(day as i64)),
+            ("reply", Json::parse(&reply(world, &k)).unwrap()),
+        ])
+    };
+    let needed: Vec<u64> = days
+        .as_arr()
+        .unwrap()
+        .iter()
+        .map(|d| d.as_int().unwrap() as u64)
+        .collect();
+    assert!(!needed.is_empty());
+    let short = Json::Arr(
+        needed[1..]
+            .iter()
+            .map(|d| close_reply(&world, &mut page, *d))
+            .collect(),
+    )
+    .canonical();
+    let extra = Json::Arr(
+        needed
+            .iter()
+            .chain([&999])
+            .map(|d| close_reply(&world, &mut page, *d))
+            .collect(),
+    )
+    .canonical();
+    let twice = Json::Arr(
+        needed
+            .iter()
+            .chain([&needed[0]])
+            .map(|d| close_reply(&world, &mut page, *d))
+            .collect(),
+    )
+    .canonical();
+    for (why, list) in [("missing", short), ("unasked", extra), ("twice", twice)] {
+        let r = page.edge_now("", &reply(&world, &bank_key), &edge_reply, &list);
+        assert_eq!(field(&r, &["status"]).as_str(), Some("bad"), "{why}: {r}");
+    }
     assert_eq!(
         field(&now, &["edge", "pendingTotal"]).as_str(),
         Some((10 * mine_kernel::MINE / 19).to_string().as_str())

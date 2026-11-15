@@ -229,12 +229,20 @@ impl Page {
             };
             let stored = stored.ok_or_else(|| "not an EDGE leaf".to_string())?;
             let list = Json::parse(closes).map_err(|_| "the closes are not JSON".to_string())?;
+            // The days the stored leaf needs, derived here and never taken from the gateway:
+            // each must come back once, proven present or proven absent, and no other.
+            let mut needed: std::collections::BTreeSet<u64> =
+                stored.pending.iter().flat_map(|(d, _)| [*d, d + 1]).collect();
             let mut map = mine_kernel::store::Map::new();
             for c in list.as_arr().ok_or("the closes are not a list")? {
                 let day = c
                     .get("day")
                     .and_then(Json::as_int)
-                    .ok_or("a close has no day")? as u64;
+                    .and_then(|d| u64::try_from(d).ok())
+                    .ok_or("a close has no day")?;
+                if !needed.remove(&day) {
+                    return Err(format!("close {day} was not asked for, or came twice"));
+                }
                 let reply = c
                     .get("reply")
                     .map(Json::canonical)
@@ -242,13 +250,18 @@ impl Page {
                 let key = self.casino_key_of("close", day, "")?;
                 match self.proven(&key, &reply)? {
                     Ok((h, leaf)) if h == h1 => {
-                        if let Some(v) = leaf.as_deref().and_then(kcodec::read_amount_leaf) {
+                        if let Some(bytes) = leaf.as_deref() {
+                            let v = kcodec::read_amount_leaf(bytes)
+                                .ok_or_else(|| format!("close {day} is not a close leaf"))?;
                             map.insert(day, v);
                         }
                     }
                     Ok(_) => return Err("a close was proven at another height".into()),
                     Err(other) => return Ok(other),
                 }
+            }
+            if let Some(day) = needed.first() {
+                return Err(format!("close {day} is needed and was not sent"));
             }
             let now = mine_kernel::house::settled(&stored, house.index, &map);
             Ok(Json::obj([
