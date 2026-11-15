@@ -430,7 +430,8 @@ fn give_hour_back(s: &mut State, game: GameId, opened_hour: u64, amount: Amount)
     if let Some(mut table) = s.house_tables.get(&game).copied() {
         if table.hour == now {
             table.hour_profit = table.hour_profit.saturating_sub(amount);
-            if table == Exposure::default() {
+            // A table with nothing open and nothing counted in the hour keeps no leaf.
+            if table.open == 0 && table.hour_profit == 0 {
                 s.house_tables.remove(&game);
             } else {
                 s.house_tables.insert(game, table);

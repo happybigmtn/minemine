@@ -868,11 +868,14 @@ fn the_rules_module_runs_rounds_as_the_table_replays_them() {
                     {
                         ODDS + i
                     } else {
-                        assert_eq!(
-                            g.timeout(&book, shown),
-                            mine_house::Timeout::Wait,
-                            "bets up: it waits"
-                        );
+                        // A bet waiting at the near edge comes down once the round has waited
+                        // `IDLE_MS` (the money path review, finding 1); bets that all work wait.
+                        let rule = if t.waiting() {
+                            mine_house::Timeout::Choose(craps::IDLE)
+                        } else {
+                            mine_house::Timeout::Wait
+                        };
+                        assert_eq!(g.timeout(&book, shown), rule, "bets up: it waits");
                         ROLL
                     };
                     let add = g.raise(&book, stake, shown, choice).unwrap();

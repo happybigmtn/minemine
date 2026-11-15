@@ -146,10 +146,13 @@ fn an_account_down_on_the_day_takes_at_most_the_expected_cost_it_paid() {
     assert_eq!((t.staked - t.returned, t.cost), (38 * MINE, 6 * MINE));
     assert_eq!(due(&t), 6 * MINE);
     let before = c.mine_of(u(1));
+    let edge = c.s.house_edge[&u(1)].pending[0].1;
     let fx = c.run(u(1), TxBody::HearthTake);
+    // It cancels as much of the day's EDGE (the money path review, finding 3).
     assert!(fx.contains(&Effect::HearthTaken {
         account: u(1),
-        amount: 6 * MINE
+        amount: 6 * MINE,
+        edge: edge.min(6 * MINE),
     }));
     assert_eq!(c.mine_of(u(1)), before + 6 * MINE);
     // Taken once, nothing more that day.
