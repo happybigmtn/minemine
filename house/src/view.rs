@@ -440,8 +440,6 @@ pub fn bank(b: &HouseBank, p: &HouseParams) -> Json {
         ("tier3From", amount(p.tier3_from)),
         ("floor", amount(p.floor)),
         ("kMin", amount(p.k_min)),
-        ("genesisStake", amount(p.genesis_stake)),
-        ("sunsetDay", Json::Str(p.sunset_day.to_string())),
         ("leastBook", amount(p.min_stake)),
     ])
 }

@@ -153,11 +153,11 @@ pub struct CloseRow {
     pub house: u128,
     /// What went to EDGE holders.
     pub holders: u128,
-    /// What the genesis stake or the floor kept back as retained capital.
+    /// What closes with less than `MIN_SHARING` EDGE eligible kept back as retained capital.
     pub retained: u128,
     /// The reward index after the close (MINE per EDGE, in 10^-18).
     pub index: u128,
-    /// The EDGE that shared at the close: all eligible after it (the genesis stake apart).
+    /// The EDGE that shared at the close: all eligible after it.
     pub eligible: u128,
 }
 

@@ -565,7 +565,8 @@ pub enum Effect {
         stakers: Amount,
         /// What EDGE holders were committed.
         holders: Amount,
-        /// What the genesis stake withheld, or the gate trimmed, kept by the house.
+        /// What no eligible EDGE could take (less than `house::MIN_SHARING` eligible), kept by the house
+        /// as retained capital.
         retained: Amount,
         /// The index's step.
         step: u128,

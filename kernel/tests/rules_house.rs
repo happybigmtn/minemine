@@ -1,7 +1,7 @@
 //! The casino's money: the EDGE-1 economy at stage 1 (GDD decision 144; `docs/build/HOUSE-API.md`;
 //! `src/house.rs`): the genesis allocation, a book's admission by A1 to A4, its settlement with
 //! principal first and the FIFO queue, EDGE issued and activated, the daily close's tiered split,
-//! the floor's gate, the genesis stake, the reward index and claims, and the kinds of MINE, one
+//! the floor's gate, the reward index and claims, and the kinds of MINE, one
 //! rule a test.
 
 mod common;
@@ -335,9 +335,9 @@ fn the_tiers_split_earnings_piecewise_and_exactly() {
 }
 
 #[test]
-fn a_close_pays_holders_through_the_index_with_its_carry_and_the_genesis_stake() {
-    // A house in tier 3: every unit of earnings is the stakers'. S_v takes S/(S + S_v)'s
-    // complement into retained capital before the sunset.
+fn a_close_pays_holders_through_the_index_with_its_carry_to_players_edge_alone() {
+    // A house in tier 3: every unit of earnings is the stakers', and all of it goes to the
+    // players' eligible EDGE. No genesis stake takes a part (the owner, 2026-11-15).
     let mut c = house_of(150_000_000 * MINE);
     let cost = 3 * MINE;
     c.run(u(1), bet(0, ROULETTE, 100 * MINE, MINE, cost));
@@ -365,10 +365,8 @@ fn a_close_pays_holders_through_the_index_with_its_carry_and_the_genesis_stake()
         panic!("one close");
     };
     assert_eq!((earnings, h, stakers), (70 * MINE, 0, 70 * MINE));
-    let sv = c.s.params.house.genesis_stake;
-    assert_eq!(holders, 70 * MINE * cost / (cost + sv));
-    assert_eq!(holders + retained, stakers);
-    assert_eq!(c.s.house.retained, before + retained);
+    assert_eq!((holders, retained), (70 * MINE, 0));
+    assert_eq!(c.s.house.retained, before);
     // The index: holders x 10^18 = step x S + carry.
     assert_eq!(holders * SCALE, step * cost + c.s.house.carry);
     // The sole holder's accrual, with the carry, is exactly what was committed.
@@ -382,6 +380,139 @@ fn a_close_pays_holders_through_the_index_with_its_carry_and_the_genesis_stake()
     c.run(u(1), TxBody::HouseClaim);
     assert_eq!(c.mine_of(u(1)), before + a.accrued);
     c.refuse_tx(u(1), TxBody::HouseClaim, Refusal::ZeroAmount);
+}
+
+/// MINE moved into account `n` from the genesis pool between blocks, for a book larger than the
+/// 250 each test account starts with.
+fn pay(c: &mut Chain, n: u8, amount: Amount) {
+    c.s.pool.mine -= amount;
+    c.s.accounts.get_mut(&u(n)).expect("the account").mine += amount;
+}
+
+/// All the MINE the house has had, and where it is: `cash + paid + committed = allocation + won`.
+fn the_house_adds_up(c: &Chain) {
+    let h = &c.s.house;
+    assert_eq!(h.cash + h.paid + h.committed, h.allocation + h.won);
+}
+
+#[test]
+fn a_close_with_earnings_for_holders_and_no_eligible_edge_keeps_them_in_the_house() {
+    // The first day: a book is lost, and its player's EDGE is not yet a day old. Nothing is
+    // eligible, so the holders' part stays with the house as retained capital: no index step, no
+    // carry, no MINE made or lost.
+    let mut c = house_of(150_000_000 * MINE);
+    c.run(u(1), bet(0, ROULETTE, 100 * MINE, MINE, 3 * MINE));
+    c.ok(vec![settle(0, 0)]);
+    let cash = c.s.house.cash;
+    let effects = next_day(&mut c);
+    let [Effect::HouseClosed {
+        earnings,
+        stakers,
+        holders,
+        retained,
+        step,
+        supply,
+        ..
+    }] = closed(&effects)[..]
+    else {
+        panic!("one close");
+    };
+    assert_eq!(supply, 0);
+    assert_eq!((earnings, stakers), (100 * MINE, 100 * MINE));
+    assert_eq!((holders, retained, step), (0, 100 * MINE, 0));
+    assert_eq!((c.s.house.index, c.s.house.carry, c.s.house.committed), (0, 0, 0));
+    assert_eq!(c.s.house.retained, 100 * MINE);
+    assert_eq!(c.s.house.cash, cash);
+    the_house_adds_up(&c);
+    // Nothing to claim, then or after the EDGE becomes eligible at the next close.
+    c.refuse_tx(u(1), TxBody::HouseClaim, Refusal::ZeroAmount);
+    next_day(&mut c);
+    c.refuse_tx(u(1), TxBody::HouseClaim, Refusal::ZeroAmount);
+}
+
+#[test]
+fn a_tiny_eligible_edge_takes_a_large_holders_part_exactly() {
+    // One player's EDGE, the least that shares (0.001 EDGE) and a little over it, against a
+    // close of 1,000,000 MINE for holders: the index step is exact, the carry is under one
+    // unit of S, and the holder claims all of it but the carry.
+    for extra in [0, 7, 999_999_999] {
+        let tiny = house::MIN_SHARING + extra;
+        let mut c = house_of(150_000_000 * MINE);
+        c.run(u(1), bet(0, ROULETTE, MINE, MINE, tiny));
+        c.ok(vec![settle(0, 0)]);
+        next_day(&mut c);
+        next_day(&mut c);
+        assert_eq!(c.s.house.supply, tiny);
+        let big = 1_000_000 * MINE;
+        pay(&mut c, 2, big);
+        c.run(u(2), bet(1, ROULETTE, big, MINE, 0));
+        c.ok(vec![settle(1, 0)]);
+        let carry = c.s.house.carry;
+        let effects = next_day(&mut c);
+        let [Effect::HouseClosed {
+            stakers,
+            holders,
+            retained,
+            step,
+            ..
+        }] = closed(&effects)[..]
+        else {
+            panic!("one close");
+        };
+        assert_eq!(stakers, big);
+        assert_eq!((holders, retained), (big, 0), "{extra}: all of it to the one holder");
+        // holders x 10^18 + the carry before = step x S + the carry after, and the carry is
+        // less than S.
+        let (pay_hi, pay_lo) = mine_kernel::num::mul_wide(holders, SCALE);
+        let (lo, over) = pay_lo.overflowing_add(carry);
+        let (step_hi, step_lo) = mine_kernel::num::mul_wide(step, tiny);
+        let (lo2, over2) = step_lo.overflowing_add(c.s.house.carry);
+        assert_eq!((pay_hi + u128::from(over), lo), (step_hi + u128::from(over2), lo2));
+        assert!(c.s.house.carry < tiny);
+        let a = house::edge_of(&c.s, &u(1));
+        // What the holder accrued is what was committed, less under one unit of MINE.
+        assert!(a.accrued <= c.s.house.committed && c.s.house.committed - a.accrued <= 1);
+        let before = c.mine_of(u(1));
+        c.run(u(1), TxBody::HouseClaim);
+        assert_eq!(c.mine_of(u(1)), before + a.accrued);
+        the_house_adds_up(&c);
+    }
+}
+
+#[test]
+fn eligible_edge_under_the_least_that_shares_keeps_the_holders_part_in_the_house() {
+    // A single unit of EDGE (10^-18) against 1,000,000 MINE would step the index by 10^42, past
+    // what it holds; under `MIN_SHARING` the close keeps the holders' part as retained capital,
+    // so no account can make the index unusable for everyone after it.
+    let mut c = house_of(150_000_000 * MINE);
+    c.run(u(1), bet(0, ROULETTE, MINE, MINE, house::MIN_SHARING - 1));
+    c.ok(vec![settle(0, 0)]);
+    next_day(&mut c);
+    next_day(&mut c);
+    let big = 1_000_000 * MINE;
+    pay(&mut c, 2, big);
+    c.run(u(2), bet(1, ROULETTE, big, MINE, 0));
+    c.ok(vec![settle(1, 0)]);
+    let retained = c.s.house.retained;
+    let effects = next_day(&mut c);
+    assert!(matches!(
+        closed(&effects)[..],
+        [Effect::HouseClosed { holders: 0, step: 0, .. }]
+    ));
+    assert_eq!(c.s.house.retained, retained + big);
+    assert_eq!(c.s.house.index, 0);
+    the_house_adds_up(&c);
+    // Once more EDGE is eligible, the next close pays holders again.
+    c.run(u(3), bet(2, ROULETTE, 10 * MINE, MINE, MINE));
+    c.ok(vec![settle(2, 0)]);
+    next_day(&mut c);
+    c.run(u(4), bet(3, ROULETTE, 10 * MINE, MINE, 0));
+    c.ok(vec![settle(3, 0)]);
+    let effects = next_day(&mut c);
+    assert!(matches!(
+        closed(&effects)[..],
+        [Effect::HouseClosed { holders, .. }] if holders == 10 * MINE
+    ));
 }
 
 #[test]
@@ -411,11 +542,10 @@ fn a_losing_day_splits_nothing_and_nothing_is_split_while_a_winner_waits() {
 }
 
 /// The close that follows a day whose only book, `x` staked, lost into a house whose equity
-/// stood at `start` that morning, with EDGE in circulation and no genesis stake: the reported
+/// stood at `start` that morning, with EDGE in circulation: the reported
 /// split and the house's equity after it.
 fn close_from(start: Amount, x: Amount) -> (Amount, Amount, Amount) {
     let mut p = settled();
-    p.house.genesis_stake = 0;
     p.house.allocation = 150_000_000 * MINE;
     let mut c = house_with(p);
     // A first book's EDGE, eligible from the second close on.
@@ -442,7 +572,7 @@ fn close_from(start: Amount, x: Amount) -> (Amount, Amount, Amount) {
         panic!("one close");
     };
     assert_eq!(earnings, x);
-    assert_eq!(holders, stakers, "no genesis stake and the floor far below");
+    assert_eq!(holders, stakers, "the floor far below");
     (h, stakers, house::equity(&c.s))
 }
 

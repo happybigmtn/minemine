@@ -222,8 +222,9 @@ pub struct Table {
 pub struct HouseBank {
     /// House cash: the bankroll, retained capital R included.
     pub cash: Amount,
-    /// Retained capital R: the genesis stake's part of every staker share before the sunset. It
-    /// stays in house cash for good and is never paid to holders.
+    /// Retained capital R: the staker share of every close at which less than
+    /// `house::MIN_SHARING` EDGE was eligible (the first day's, at least). It stays in house cash
+    /// for good and is never paid to holders.
     pub retained: Amount,
     /// The genesis allocation it was given.
     pub allocation: Amount,

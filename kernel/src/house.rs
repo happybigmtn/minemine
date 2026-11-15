@@ -24,9 +24,10 @@
 //!   are split by the house's equity E against the tiers: below a third of the allocation all to
 //!   the house, up to the allocation half and half, from the allocation all to the stakers; a
 //!   close that crosses a tier splits piecewise, from the equity the day began with. No staker share is paid that would leave the
-//!   house below its floor `K0 + R`. Before the sunset the genesis stake S_v takes
-//!   `S_v / (S + S_v)` of the staker share into retained capital R, which never leaves the house.
-//!   Holders are paid through a reward index at 10^18 with an exact carry; each account settles
+//!   house below its floor `K0 + R`. The staker share goes to players' eligible EDGE alone (the
+//!   genesis stake, a virtual holder until a sunset, was removed from the split by the owner on
+//!   2026-11-15). A close with less than `MIN_SHARING` eligible, as on the first day, keeps the
+//!   staker share as retained capital R, which never leaves the house. Holders are paid through a reward index at 10^18 with an exact carry; each account settles
 //!   lazily and claims what it has accrued.
 //! - **Ordinary MINE, mined MINE among it.** A book stakes and pays ordinary MINE (`State::debit`).
 //!   Mined MINE is ordinary MINE the moment it lands (decision 150, which supersedes grill decision
@@ -47,6 +48,13 @@ use crate::types::{AccountId, GameId};
 
 /// 10^18: the scale of the reward index and of every sub-unit remainder.
 pub const SCALE: u128 = 1_000_000_000_000_000_000;
+
+/// The least eligible EDGE a close pays holders through the index: 0.001 EDGE (10^15 units).
+/// Below it the holders' part is retained capital, as when nothing is eligible: one unit of EDGE
+/// against a large close would step the index past what it can hold and stop every later close
+/// from paying. At 10^15 units, a close of all the MINE there is steps the index by under 10^31,
+/// so it holds for more than 10^7 such closes.
+pub const MIN_SHARING: Amount = SCALE / 1_000;
 
 /// The first casino game's number. Casino games are numbered from here, apart from every
 /// tournament game, so that a tournament's fault never suspends a casino game or the reverse:
@@ -784,14 +792,11 @@ fn close(s: &mut State, day: u64, first: bool, fx: &mut Vec<Effect>) {
         // The floor's gate: no staker share is paid that would leave the house below K0 + R.
         let floor = add(p.floor, s.house.retained);
         let paid = stakers.min(equity.saturating_sub(floor));
+        // The holders' part goes pro rata to players' eligible EDGE alone (the owner, 2026-11-15:
+        // the genesis stake no longer shares). With less than `MIN_SHARING` eligible, none at all
+        // on the first day, it stays in the house as retained capital.
         let supply = s.house.supply;
-        holders = if supply == 0 {
-            0
-        } else if day < p.sunset_day {
-            mul_div(paid, supply, add(supply, p.genesis_stake))
-        } else {
-            paid
-        };
+        holders = if supply < MIN_SHARING { 0 } else { paid };
         if holders > 0 {
             // pay = holders x 10^18 + carry; step = pay / S; carry = pay - step x S.
             let (hi, lo) = mul_wide(holders, SCALE);
@@ -809,8 +814,8 @@ fn close(s: &mut State, day: u64, first: bool, fx: &mut Vec<Effect>) {
                 _ => holders = 0,
             }
         }
-        // What the genesis stake withheld is retained capital; what the gate trimmed stays
-        // with the house as house cash.
+        // What no eligible EDGE could take (or an index step that would overflow) is retained
+        // capital; what the gate trimmed stays with the house as house cash.
         retained = paid - holders;
         s.house.retained = add(s.house.retained, retained);
     }

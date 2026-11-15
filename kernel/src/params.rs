@@ -365,11 +365,6 @@ pub struct HouseParams {
     /// The least capacity K: 1,750,000 MINE [H], at which A1 still admits a straight-up of the
     /// top buy-in, 1,000 MINE (35,000 of profit), whatever the house's equity.
     pub k_min: Amount,
-    /// The genesis stake S_v, the virtual holder that dilutes the first players until the
-    /// sunset: EDGE's rule, 2.76 years of the launch forecast's C, 17,680,000 EDGE [H].
-    pub genesis_stake: Amount,
-    /// The day from which holders receive the whole staker share: 1,825.
-    pub sunset_day: u64,
     /// A1: a book's maximum profit at most this share of K, in basis points: 200.
     pub book_bps: u32,
     /// A1 for a book holding any bet whose top return is above 100 times its stake: 50, 0.5%
@@ -404,8 +399,6 @@ impl HouseParams {
             tier3_from: 100_000_000 * MINE,
             floor: 5_000_000 * MINE,
             k_min: 1_750_000 * MINE,
-            genesis_stake: 17_680_000 * MINE,
-            sunset_day: 1_825,
             book_bps: 200,
             long_book_bps: 50,
             casino_hour_bps: 1_000,
