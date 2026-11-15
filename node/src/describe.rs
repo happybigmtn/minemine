@@ -477,7 +477,7 @@ pub fn schema() -> Json {
                     "18 removeOwner owner:(kind:u8 key); only an owner; holds after ownerWaitBlocks; never the last owner",
                     "19 cancelOwnerChange; only an owner; drops the waiting change, unless it removes this owner or a stronger owner asked for it",
                     "20 authoriseLater key:32 scope:u8 limit:u128 tips:u128 expires:u64; only an owner; authorised after ownerWaitBlocks, on any terms a key may have",
-                    "25 houseBet round:u64 game:u32 stake:u128 mostStake:u128 maxProfit:u128 cost:u128 costFrac:u128 long:bool shared:(0 | 1 id:u64) exposure:u128 (use call 20 instead: a bare kernel book carries no bets and is refused)",
+                    "25 houseBet round:u64 game:u32 stake:u128 mostStake:u128 maxProfit:u128 cost:u128 costFrac:u128 long:bool shared:(0 | 1 id:u64) returns:(count:u32 then u128 each, one per outcome of a shared round's draw; none alone) (use call 20 instead: a bare kernel book carries no bets and is refused)",
                     "26 houseClaim; the MINE the reward index has accrued to the account's EDGE; general lane",
                 ]
                 .into_iter()
@@ -500,7 +500,7 @@ pub fn schema() -> Json {
                     "kg -> the kernel's globals",
                     "kb -> the house: cash retained allocation won paid queueDebt:u128 queueHead queueTail:u64 openProfit:u128 nextRound:u64 dayWon dayLost:u128 closed:u64 eligibleEdge issuedEdge index carry committed claimed:u128 games:u32 hour:u64 hourProfit:u128 (the whole casino's A2)",
                     "kq+round:u64 -> an open casino book's money: account:32 game:u32 stake mostStake maxProfit cost costFrac:u128 openedMs:u64 decided:bool shared:(0 | 1 id:u64) long:bool",
-                    "kj+id:u64 -> an open shared round's exposure: game:u32 exposure:u128 books:u32 long:bool won lost:u128",
+                    "kj+id:u64 -> an open shared round's exposure: game:u32 exposure:u128 books:u32 long:bool won lost:u128 staked:u128 returns:(count:u32 then u128 each, one per outcome)",
                     "kx+entry:u64 -> a waiting winner: account:32 owed:u128 round:u64",
                     "ko+game:u32 -> a casino game's exposure: open:u128 hour:u64 hourProfit:u128",
                     "kc+account:32 -> an account's EDGE as stored: pending:count*(day:u64 units:u128) eligible frac checkpoint accrued accruedFrac claimed:u128; settle it to the last close by the closes' indexes (kd)",

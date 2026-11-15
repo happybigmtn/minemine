@@ -2170,8 +2170,13 @@ impl Chain {
         }
         let refused_at: BTreeSet<usize> = refused.keys().copied().collect();
         next.tables.after(&next.kernel, &refused_at);
-        next.houses
-            .after(&refused_at, &effects, block.height, block.timestamp);
+        next.houses.after(
+            &next.kernel,
+            &refused_at,
+            &effects,
+            block.height,
+            block.timestamp,
+        );
         for (index, lobby, who, commit, game) in entered {
             if !refused.contains_key(&index) {
                 next.tables

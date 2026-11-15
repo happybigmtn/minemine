@@ -224,7 +224,6 @@ pub(crate) fn step(s: &mut State, inputs: &BlockInputs) -> Vec<Effect> {
     changes_due(s, &mut fx);
     // 2. Tables that may not stay open: all of them across a gap, and any past its limit.
     tables::sweep(s, elapsed > s.params.gap_ms, &mut fx);
-    crate::house::sweep(s, elapsed > s.params.gap_ms, &mut fx);
     // The forward's days that closed, and in a staged launch the bank's trade.
     forward::clock(s, &inputs.seed, &mut fx);
     // 3. The end of incubation, at the announced epoch or the backstop.
@@ -284,6 +283,9 @@ pub(crate) fn step(s: &mut State, inputs: &BlockInputs) -> Vec<Effect> {
             });
         }
     }
+    // The casino's rounds that may not stay open, after the items: a round whose seed this
+    // block carries settles on its outcome first (`house::sweep`).
+    crate::house::sweep(s, elapsed > s.params.gap_ms, &mut fx);
     // 6. The prologue's latches.
     latch(s, &mut fx);
     // 7. The closed day's payment, at its hour.
@@ -654,7 +656,7 @@ fn carry_out(s: &mut State, tx: &Tx, signed: Signed, fx: &mut Vec<Effect>) -> Re
             cost_frac,
             long,
             shared,
-            exposure,
+            returns,
         } => crate::house::bet(
             s,
             who,
@@ -668,7 +670,7 @@ fn carry_out(s: &mut State, tx: &Tx, signed: Signed, fx: &mut Vec<Effect>) -> Re
                 cost_frac: *cost_frac,
                 long: *long,
                 shared: *shared,
-                exposure: *exposure,
+                returns: returns.clone(),
             },
         ),
         TxBody::HouseClaim => crate::house::claim(s, who, fx),

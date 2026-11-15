@@ -8,7 +8,8 @@
 //!    C on what is now at risk) and waits for the player's choice; a round whose time for a
 //!    choice ran out takes its game's timeout rule.
 //! 2. [`Houses::prepare`] for each `HouseBet`: the book is checked and quoted (its worst case, and
-//!    for a shared round the round's exposure with it), and the node hands the kernel the
+//!    for a shared round what it returns on each outcome, from which the kernel works out the
+//!    round's exposure over the books it accepts), and the node hands the kernel the
 //!    `TxBody::HouseBet` it returns, signed as the bet was. [`Houses::act`] for a `HouseAct`: the
 //!    choice is checked by the game's rules and waits for the seed of the view after its block;
 //!    a choice that adds to the stake gives the node a `TableInput::HouseRaise` for the kernel.
@@ -134,7 +135,8 @@ pub struct Shared {
     pub game: GameId,
     /// Its books, by number.
     pub books: Vec<u64>,
-    /// Its exposure as the kernel holds it: it never shrinks while books join.
+    /// Its exposure as the kernel holds it, worked out from the books the kernel accepted: it
+    /// never shrinks while books join.
     pub exposure: u128,
     /// Where it stands.
     pub stage: Joining,
@@ -183,7 +185,6 @@ pub struct Totals {
 struct Prepared {
     item: usize,
     round: Round,
-    body: TxBody,
     until_ms: u64,
 }
 
@@ -499,11 +500,40 @@ impl Houses {
         };
         match r.stage {
             Stage::Broken => {
-                items.push(Item::Table(TableInput::HouseReturn { round: id }));
-                r.stage = Stage::Settling;
-                r.settled = None;
-                self.settling.push((items.len() - 1, id));
                 self.dirty.insert(round_key(id));
+                let Some(k) = kernel.house_rounds.get(&id) else {
+                    return;
+                };
+                let most = k.stake.saturating_add(k.max_profit);
+                match r.settled.take() {
+                    // Its outcome exists and the kernel refused a return past what the book may
+                    // return: it settles at that most (CASINO-GRILL review). A decided round
+                    // settles again however it was refused, since the kernel never gives one
+                    // back.
+                    Some(s) if s.returned() > most || k.decided => {
+                        let s = s.held_to(most);
+                        items.push(Item::Table(TableInput::HouseSettle {
+                            round: id,
+                            returned: s.returned(),
+                        }));
+                        self.settling.push((items.len() - 1, id));
+                        r.settled = Some(s);
+                        r.stage = Stage::Settling;
+                    }
+                    // A decided round whose step the kernel refused goes on from what it has
+                    // shown: the player chooses, or its game's timeout rule does.
+                    None if k.decided => {
+                        r.stage = Stage::Choose {
+                            deadline_ms: deadline(ctx.time_ms, g.decision_ms()),
+                        };
+                    }
+                    // Nothing of it is decided in the kernel: it goes back whole.
+                    _ => {
+                        items.push(Item::Table(TableInput::HouseReturn { round: id }));
+                        self.settling.push((items.len() - 1, id));
+                        r.stage = Stage::Settling;
+                    }
+                }
             }
             Stage::Seed { target } => {
                 let Some(seed) = ctx.seeds.get(&target).copied() else {
@@ -565,49 +595,21 @@ impl Houses {
         }
     }
 
-    /// A player's book: checked and quoted, its worst case and, at a shared game, its round's
-    /// exposure with it. The node hands the kernel the body, signed as the bet was, and says
+    /// A player's book: checked and quoted, its worst case and, at a shared game, what it
+    /// returns on each outcome of the draw. The node hands the kernel the body, signed as the bet was, and says
     /// which item it is with [`Houses::placed`].
     pub fn prepare(&mut self, call: &HouseBet) -> Result<TxBody, &'static str> {
         let g = round::rules(&self.registry, call.game)?;
         let q = round::quote_by(g, &call.bets)?;
-        let (shared, exposure) = match g.sharing() {
-            Sharing::Alone => (None, q.max_profit),
-            Sharing::Shared { .. } => {
-                let sid = self.joining(call.game);
-                let mut books: Vec<&[Bet]> = self
-                    .rounds
-                    .values()
-                    .filter(|r| r.shared == Some(sid))
-                    .map(|r| r.bets.as_slice())
-                    .collect();
-                books.extend(
-                    self.prepared
-                        .iter()
-                        .filter(|p| p.round.shared == Some(sid))
-                        .map(|p| p.round.bets.as_slice()),
-                );
-                books.push(&call.bets);
-                // The kernel's exposure for the round only grows: a book that hedges the others
-                // leaves it where it was.
-                let held = self
-                    .shared
-                    .get(&sid)
-                    .map(|s| s.exposure)
-                    .into_iter()
-                    .chain(self.prepared.iter().filter_map(|p| match p.body {
-                        TxBody::HouseBet {
-                            shared: Some(x),
-                            exposure,
-                            ..
-                        } if x == sid => Some(exposure),
-                        _ => None,
-                    }))
-                    .max()
-                    .unwrap_or(0);
-                let exposure = round::exposure(g, &books).ok_or("house/stake")?;
-                (Some(sid), exposure.max(held))
-            }
+        // A book of a shared round brings what it returns on each outcome; the kernel works the
+        // round's exposure out from the books it accepts, so a book this block prepares that
+        // the kernel then refuses never counts (CASINO-GRILL finding 6).
+        let (shared, returns) = match g.sharing() {
+            Sharing::Alone => (None, Vec::new()),
+            Sharing::Shared { .. } => (
+                Some(self.joining(call.game)),
+                round::returns_on(g, &call.bets).ok_or("house/stake")?,
+            ),
         };
         Ok(TxBody::HouseBet {
             round: self.next_round,
@@ -619,7 +621,7 @@ impl Houses {
             cost_frac: q.cost_frac,
             long: q.long,
             shared,
-            exposure,
+            returns,
         })
     }
 
@@ -672,7 +674,6 @@ impl Houses {
         };
         self.prepared.push(Prepared {
             item,
-            body: body.clone(),
             until_ms: ctx.time_ms.saturating_add(window),
             round: Round {
                 id: round,
@@ -759,9 +760,10 @@ impl Houses {
         }
     }
 
-    /// Step 3 of a block: the kernel's word.
+    /// Step 3 of a block: the kernel's word, and the kernel itself after the block.
     pub fn after(
         &mut self,
+        kernel: &Kernel,
         refused: &BTreeSet<usize>,
         effects: &[Effect],
         height: u64,
@@ -786,12 +788,33 @@ impl Houses {
                     },
                 });
                 sh.books.push(id);
-                if let TxBody::HouseBet { exposure, .. } = p.body {
-                    sh.exposure = sh.exposure.max(exposure);
-                }
                 self.dirty.insert(shared_key(sid));
             }
             self.rounds.insert(id, p.round);
+        }
+        // A shared round's exposure is the kernel's, which counts only the books it accepted;
+        // it is the exposure of this layer's books as they joined, or the two layers drifted.
+        for sh in self.shared.values_mut() {
+            let Some(k) = kernel.house_shared.get(&sh.id) else {
+                continue;
+            };
+            debug_assert!(
+                k.books as usize != sh.books.len()
+                    || registry.get(sh.game).and_then(|g| {
+                        let books: Vec<&[Bet]> = sh
+                            .books
+                            .iter()
+                            .filter_map(|id| self.rounds.get(id).map(|r| r.bets.as_slice()))
+                            .collect();
+                        round::exposure(g, &books)
+                    }) == Some(k.exposure),
+                "shared round {}: the house layer's books are not the kernel's",
+                sh.id
+            );
+            if sh.exposure != k.exposure {
+                sh.exposure = k.exposure;
+                self.dirty.insert(shared_key(sh.id));
+            }
         }
         for x in std::mem::take(&mut self.raising) {
             let Some(r) = self.rounds.get_mut(&x.round) else {

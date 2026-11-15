@@ -11,7 +11,8 @@
 //!   10%, all open at most K. No bet returns more than 1,000 times its stake.
 //! - **Rounds may stay open.** A book reserves its worst case at acceptance; each step credits C
 //!   on what is then at risk; once an outcome exists nothing returns it whole. Books of a
-//!   shared round, everyone watching one outcome, are one exposure. Stage 1 has no Lundberg buffer or certificate (A5, A6):
+//!   shared round, everyone watching one outcome, are one exposure, which the kernel works out
+//!   from what each book it accepted returns on each outcome. Stage 1 has no Lundberg buffer or certificate (A5, A6):
 //!   `K` has no three days of income in it and the floor is the donated floor K0.
 //! - **Winners are never cut.** The stake comes back first; profit is paid from house cash, and
 //!   what cash cannot pay waits in a strict first-in, first-out queue that every MINE the house
@@ -22,7 +23,7 @@
 //! - **The daily close.** The day's earnings X (stakes won less profit won, never below zero)
 //!   are split by the house's equity E against the tiers: below a third of the allocation all to
 //!   the house, up to the allocation half and half, from the allocation all to the stakers; a
-//!   close that crosses a tier splits piecewise. No staker share is paid that would leave the
+//!   close that crosses a tier splits piecewise, from the equity the day began with. No staker share is paid that would leave the
 //!   house below its floor `K0 + R`. Before the sunset the genesis stake S_v takes
 //!   `S_v / (S + S_v)` of the staker share into retained capital R, which never leaves the house.
 //!   Holders are paid through a reward index at 10^18 with an exact carry; each account settles
@@ -117,8 +118,12 @@ pub const TOP_RETURN: u128 = 1_000;
 /// to A1 at `long_book_bps`, not `book_bps`.
 pub const LONG_RETURN: u128 = 100;
 
+/// The most outcomes a shared round's draw may have: what a book of one brings, one return per
+/// outcome, and its round keeps summed.
+pub const MOST_OUTCOMES: usize = 1_024;
+
 /// A book as the house layer quotes it and the kernel admits it (`TxBody::HouseBet`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Book {
     /// Its number.
     pub round: u64,
@@ -138,8 +143,8 @@ pub struct Book {
     pub long: bool,
     /// The shared round it joins.
     pub shared: Option<u64>,
-    /// The shared round's exposure with it, or its own maximum profit.
-    pub exposure: Amount,
+    /// For a book of a shared round, what it returns on each outcome of the draw; empty alone.
+    pub returns: Vec<Amount>,
 }
 
 /// The A2 counts an hour carries: what was accepted in it, or zero for an older hour.
@@ -234,21 +239,41 @@ pub(crate) fn bet(s: &mut State, who: AccountId, b: &Book) -> Result<(), Refusal
     {
         return Err(Refusal::HouseStake);
     }
-    // A book alone is its own exposure; a book of a shared round grows the round's.
+    // A book alone is its own exposure; a book of a shared round grows the round's, worked out
+    // here from the books this kernel accepted and this one (CASINO-GRILL finding 6).
     let (whole, added, long, joined) = match b.shared {
-        None if b.exposure == b.max_profit => (b.max_profit, b.max_profit, b.long, None),
+        None if b.returns.is_empty() => (b.max_profit, b.max_profit, b.long, None),
         None => return Err(Refusal::HouseStake),
-        Some(id) => match s.house_shared.get(&id).copied() {
-            Some(sh) if sh.game == b.game && b.exposure >= sh.exposure => (
-                b.exposure,
-                b.exposure - sh.exposure,
-                b.long || sh.long,
-                Some(sh),
-            ),
-            // The first book of a shared round gives it its number.
-            None if id == round => (b.exposure, b.exposure, b.long, None),
-            _ => return Err(Refusal::HouseRound),
-        },
+        Some(id) => {
+            let most = add(b.stake, b.max_profit);
+            if b.returns.is_empty()
+                || b.returns.len() > MOST_OUTCOMES
+                || b.returns.iter().any(|r| *r > most)
+            {
+                return Err(Refusal::HouseStake);
+            }
+            let mut sh = match s.house_shared.get(&id) {
+                Some(sh) if sh.game == b.game && sh.returns.len() == b.returns.len() => sh.clone(),
+                // The first book of a shared round gives it its number.
+                None if id == round => SharedRound {
+                    game: b.game,
+                    returns: vec![0; b.returns.len()],
+                    ..SharedRound::default()
+                },
+                _ => return Err(Refusal::HouseRound),
+            };
+            let was = sh.exposure;
+            sh.staked = sh.staked.checked_add(b.stake).ok_or(Refusal::HouseStake)?;
+            for (sum, r) in sh.returns.iter_mut().zip(&b.returns) {
+                *sum = sum.checked_add(*r).ok_or(Refusal::HouseStake)?;
+            }
+            // The round's exposure only grows: a book that hedges the others leaves it where
+            // it was.
+            sh.exposure = was.max(sh.worst());
+            sh.long |= b.long;
+            sh.books += 1;
+            (sh.exposure, sh.exposure - was, sh.long, Some(sh))
+        }
     };
     if admission(s, b.game, whole, added, long).is_some() {
         return Err(Refusal::HouseLimit);
@@ -270,14 +295,7 @@ pub(crate) fn bet(s: &mut State, who: AccountId, b: &Book) -> Result<(), Refusal
     s.house.hour_profit = add(s.house.hour_profit, added);
     s.house.open_profit = add(s.house.open_profit, added);
     s.house.next_round = round + 1;
-    if let Some(id) = b.shared {
-        let mut sh = joined.unwrap_or(SharedRound {
-            game: b.game,
-            ..SharedRound::default()
-        });
-        sh.exposure = whole;
-        sh.books += 1;
-        sh.long = long;
+    if let (Some(id), Some(sh)) = (b.shared, joined) {
         s.house_shared.insert(id, sh);
     }
     let opened_ms = s.time_ms;
@@ -333,7 +351,10 @@ pub(crate) fn raise(
 }
 
 /// A step of an open round was drawn: from now on it is decided, and C is credited on what is
-/// at risk at the next step, at most its stake.
+/// at risk at the next step. That may be more than the stake (a ladder's value at a high rung)
+/// but never more than the round can return, its stake and its frozen maximum profit: a C past
+/// that is credited at that most, never refused, because a step's outcome is public once drawn
+/// and a decided round refused a step would have no way to end (CASINO-GRILL review).
 pub(crate) fn step(
     s: &mut State,
     id: u64,
@@ -342,9 +363,15 @@ pub(crate) fn step(
     fx: &mut Vec<Effect>,
 ) -> Result<(), Refusal> {
     let mut round = *s.house_rounds.get(&id).ok_or(Refusal::HouseRound)?;
-    if cost_frac >= SCALE || cost > round.stake || (cost == round.stake && cost_frac > 0) {
+    if cost_frac >= SCALE {
         return Err(Refusal::HouseStake);
     }
+    let most = add(round.stake, round.max_profit);
+    let (cost, cost_frac) = if cost > most || (cost == most && cost_frac > 0) {
+        (most, 0)
+    } else {
+        (cost, cost_frac)
+    };
     round.decided = true;
     let frac = round.cost_frac + cost_frac;
     round.cost = add(add(round.cost, cost), frac / SCALE);
@@ -364,7 +391,7 @@ fn close_exposure(s: &mut State, round: &HouseRound) {
     let off = match round.shared {
         None => round.max_profit,
         Some(id) => {
-            let Some(mut sh) = s.house_shared.get(&id).copied() else {
+            let Some(mut sh) = s.house_shared.get(&id).cloned() else {
                 return;
             };
             sh.books -= 1;
@@ -430,7 +457,7 @@ pub(crate) fn settle(
     // A shared round's books together win at most its exposure, net of what its settled books
     // lost: the house layer settles a shared round's losing books first.
     if let Some(sid) = round.shared {
-        let mut sh = s.house_shared.get(&sid).copied().unwrap_or_default();
+        let mut sh = s.house_shared.get(&sid).cloned().unwrap_or_default();
         if returned >= round.stake {
             sh.lost = add(sh.lost, returned - round.stake);
         } else {
@@ -519,13 +546,17 @@ pub(crate) fn give_back(
 /// Returns every open book of which no outcome exists across a gap, and any such book open past
 /// its limit: a guard against a fault of the house layer. A round any outcome of which exists
 /// is never returned: it settles by its game's rule.
+///
+/// It runs after the block's items: the block that carries a round's seed settles the round on
+/// the outcome that seed draws, which is public from then on, so a gap before that block must
+/// not return it first (CASINO-GRILL review). A book this block accepted is not returned.
 pub(crate) fn sweep(s: &mut State, gap: bool, fx: &mut Vec<Effect>) {
     let max = s.params.house.round_max_ms;
     let now = s.time_ms;
     let due: Vec<u64> = s
         .house_rounds
         .iter()
-        .filter(|(_, r)| !r.decided && (gap || now - r.opened_ms.min(now) > max))
+        .filter(|(_, r)| !r.decided && r.opened_ms < now && (gap || now - r.opened_ms > max))
         .map(|(id, _)| *id)
         .collect();
     for id in due {
@@ -683,7 +714,11 @@ fn close(s: &mut State, day: u64, first: bool, fx: &mut Vec<Effect>) {
     s.house.day_lost = 0;
     let (mut house, mut stakers, mut holders, mut retained, mut step) = (earnings, 0, 0, 0, 0);
     if s.house.queue_debt == 0 && earnings > 0 {
-        (house, stakers) = split(s, equity, earnings);
+        // The tiers fill the house from the equity the day began with: `equity` already holds
+        // the day's earnings, and splitting from it would count them twice and pay out house
+        // capital as if the house stood in a higher tier (CASINO-GRILL review). The floor's gate
+        // below judges what the house holds now.
+        (house, stakers) = split(s, equity.saturating_sub(earnings), earnings);
         // The floor's gate: no staker share is paid that would leave the house below K0 + R.
         let floor = add(p.floor, s.house.retained);
         let paid = stakers.min(equity.saturating_sub(floor));

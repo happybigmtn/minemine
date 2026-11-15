@@ -243,9 +243,10 @@ pub enum TxBody {
         /// The shared round it joins, by the number of its first book (this book's own number
         /// for the first), or none.
         shared: Option<u64>,
-        /// The shared round's exposure with this book in it: the most all its books together
-        /// can win over every outcome. Equal to `max_profit` for a book alone.
-        exposure: Amount,
+        /// For a book of a shared round, what it returns on each outcome of its game's one draw,
+        /// its stake included, in the game's order of outcomes: the kernel sums these over the
+        /// books it accepts and works the round's exposure out from them. Empty for a book alone.
+        returns: Vec<Amount>,
     },
     /// Take the MINE the reward index has accrued to the account's EDGE. It runs in the general
     /// lane with the account's allowance (the claim finding of `docs/build/CASINO-GRILL.md`).
