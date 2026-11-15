@@ -42,7 +42,10 @@ fn tx_of(signed: &str) -> Tx {
 fn scripted(play: GameId, state: &Json, seat: usize, round: usize) -> Option<Action> {
     let tie = !field(state, &["kit", "tie"]).is_null();
     if play == SKILL_BLACKJACK {
-        if field(state, &["status"]).as_arr()?.get(seat)?.as_str()? != "in" {
+        // In a hand's first round the play goes with the seat's lowest token, a natural's too.
+        let status = field(state, &["status"]).as_arr()?.get(seat)?.as_str()?;
+        let first = field(state, &["step"]).as_int() == Some(0) && !tie;
+        if status != "in" && !(first && status == "stood") {
             return None;
         }
         let pips = |c: &i64| (c % 13 + 1).min(10);
@@ -50,7 +53,12 @@ fn scripted(play: GameId, state: &Json, seat: usize, round: usize) -> Option<Act
         let hard: i64 = hand.iter().map(pips).sum();
         let soft = hand.iter().any(|c| pips(c) == 1) && hard + 10 <= 21;
         let total = if soft { hard + 10 } else { hard };
-        return Some(Action::new(if total < 17 { "hit" } else { "stand" }));
+        let play = if total < 17 && status == "in" { "hit" } else { "stand" };
+        if !first {
+            return Some(Action::new(play));
+        }
+        let token = *ints(field(state, &["tokens"]).as_arr()?.get(seat)?).first()?;
+        return Some(Action::new(&format!("{play}-{token}")));
     }
     if play == SKILL_HOLD_THE_LINE {
         return Some(Action::new(&format!("d{}", (seat + round) % 6 + 1)));
@@ -176,10 +184,26 @@ fn taps(play: GameId, view: &Json, me: usize, variant: usize) -> Taps {
     if play == SKILL_BLACKJACK {
         // No sparks: the page first thinks of the other choice, then hits under 17 or stands.
         // Backing the dealer after a hand's first decision round is refused on the page.
+        // In a hand's first round each play goes with a token: the choice with the highest on a
+        // strong hand (by the variant's line) and the lowest otherwise, the thought with the other
+        // end. A natural only stands.
         let total = ints(field(table, &["totals"]))[me];
-        let hit = total < 12 + (variant % 7) as i64;
-        let choice = Action::new(if hit { "hit" } else { "stand" });
-        let first = Action::new(if hit { "stand" } else { "hit" });
+        let natural = field(table, &["status"]).as_arr().unwrap()[me].as_str() == Some("stood");
+        let hit = total < 12 + (variant % 7) as i64 && !natural;
+        let tokens = ints(&field(table, &["tokens"]).as_arr().unwrap()[me]);
+        let placing = field(table, &["tokenRound"]).as_bool() == Some(true);
+        let with = |play: &str, token: Option<&i64>| match (placing, token) {
+            (true, Some(t)) => Action::new(&format!("{play}-{t}")),
+            _ => Action::new(play),
+        };
+        let strong = natural || total >= 17 + (variant % 4) as i64;
+        let (pick, other) = if strong {
+            (tokens.last(), tokens.first())
+        } else {
+            (tokens.first(), tokens.last())
+        };
+        let choice = with(if hit { "hit" } else { "stand" }, pick);
+        let first = with(if hit || natural { "stand" } else { "hit" }, other);
         let late = field(table, &["step"]).as_int() != Some(0);
         return Taps {
             taps: vec![first, choice.clone()],
