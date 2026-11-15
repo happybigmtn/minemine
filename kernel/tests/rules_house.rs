@@ -487,10 +487,11 @@ fn the_projects_keys_and_a_delegated_key_play_no_book_and_tables_must_be_open() 
 #[test]
 fn a_casino_game_takes_books_only_while_switched_on() {
     let mut c = house();
-    // The settled genesis switches on American Roulette and Dragon Tiger only.
+    // The settled genesis switches on American Roulette, Dragon Tiger and Craps (Ridge) only.
     assert!(house::is_on(&c.s, GameId(100)) && house::is_on(&c.s, GameId(101)));
-    assert!(!house::is_on(&c.s, GameId(102)));
-    c.refuse_tx(u(1), bet(0, GameId(102), MINE, MINE, 0), Refusal::HouseShut);
+    assert!(house::is_on(&c.s, GameId(102)));
+    assert!(!house::is_on(&c.s, GameId(103)));
+    c.refuse_tx(u(1), bet(0, GameId(103), MINE, MINE, 0), Refusal::HouseShut);
     // A tournament game's number is no casino game.
     c.refuse_tx(u(1), bet(0, GameId(6), MINE, MINE, 0), Refusal::HouseShut);
     c.refuse_item(
