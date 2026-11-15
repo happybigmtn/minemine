@@ -608,7 +608,10 @@ fn limits_of(
         .collect();
     Json::obj([
         ("on", Json::Bool(on)),
+        // A1 at 2% for a book with no bet above 100 times, and at 0.5% for one with any: the page
+        // checks a book against the one its quote's `long` names, as the kernel does.
         ("headroom", Json::from(room(false).to_string())),
+        ("longHeadroom", Json::from(room(true).to_string())),
         (
             "largest",
             Json::Arr(

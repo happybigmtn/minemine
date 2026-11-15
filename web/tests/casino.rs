@@ -285,6 +285,23 @@ fn a_page_bets_reads_the_house_and_settles_its_edge_from_proven_leaves() {
                 .to_string()
         )
     );
+    // Both headrooms, A1 at 2% and at the long shots' 0.5%, are the kernel's.
+    for (name, long) in [("headroom", false), ("longHeadroom", true)] {
+        assert_eq!(
+            field(&limits, &[name]).as_str(),
+            Some(
+                mine_kernel::house::headroom(k, mine_house::games::ROULETTE, long)
+                    .to_string()
+                    .as_str()
+            ),
+            "{name}"
+        );
+    }
+    assert!(
+        mine_kernel::house::headroom(k, mine_house::games::ROULETTE, true)
+            < mine_kernel::house::headroom(k, mine_house::games::ROULETTE, false),
+        "with nothing open the long shots' room is the smaller"
+    );
     // An exposure reply that does not prove is no figure at all, never "no exposure".
     let mut forged = Json::parse(&reply(&world, &exposure_key)).unwrap();
     if let Json::Obj(ref mut m) = forged {
