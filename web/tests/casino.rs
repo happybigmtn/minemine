@@ -61,8 +61,8 @@ fn a_page_bets_reads_the_house_and_settles_its_edge_from_proven_leaves() {
     // The catalogue and a quote are the chain's own: Red at 10 MINE earns 10/19 EDGE.
     let games = Json::parse(&Page::casino_games()).unwrap();
     // Roulette, Dragon Tiger, Ridge's Craps, Evermore's Crash, Span's Blackjack, Zenith's
-    // Baccarat, Vane's Dice and Equinox's coin flip.
-    assert_eq!(games.as_arr().unwrap().len(), 8);
+    // Baccarat, Reach's Limbo, Pour's Sic Bo, Vane's Dice and Equinox's coin flip.
+    assert_eq!(games.as_arr().unwrap().len(), 10);
     // An Equinox round replayed in the page by the chain's rules: DAY 1 and NIGHT 2 at 1 MINE on
     // a first flip of DAY: DAY 1 has reached its rung and may ride (×3.84 next) at 1/25 a unit;
     // NIGHT 2 is lost. 0.02 + 0.04 EDGE credited so far.

@@ -1371,8 +1371,8 @@ fn the_house_and_an_accounts_edge_are_served_with_the_keys_that_prove_them() {
     assert_eq!(parse_hex(key).unwrap(), mine_node::exec::house_bank_key());
     let games = house.get("games").and_then(Json::as_arr).unwrap();
     // Roulette, Dragon Tiger, Ridge's Craps, Evermore's Crash, Span's Blackjack, Zenith's
-    // Baccarat, Vane's Dice and Equinox's coin flip.
-    assert_eq!(games.len(), 8);
+    // Baccarat, Reach's Limbo, Pour's Sic Bo, Vane's Dice and Equinox's coin flip.
+    assert_eq!(games.len(), 10);
     assert_eq!(
         games[2]
             .get("largest")

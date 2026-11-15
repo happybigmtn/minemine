@@ -6,6 +6,8 @@ pub mod craps;
 pub mod dragon_tiger;
 pub mod equinox;
 pub mod evermore;
+pub mod pour;
+pub mod reach;
 pub mod roulette;
 pub mod span;
 pub mod vane;
@@ -15,6 +17,7 @@ use crate::rules::{Entry, Game};
 use mine_kernel::{GameId, MINE};
 
 pub use dragon_tiger::dt;
+pub use pour::sb;
 pub use zenith::bc;
 
 /// American Roulette, 38 pockets (G2).
@@ -34,6 +37,12 @@ pub const SPAN: GameId = GameId(104);
 /// Baccarat, the Adit's Zenith: a round of one draw, each card drawn as the rule calls it.
 pub const BACCARAT: GameId = GameId(105);
 
+/// Limbo, the Adit's Reach: a round of one draw, the reach of a bridge of light.
+pub const REACH: GameId = GameId(106);
+
+/// Sic Bo, the Adit's Pour: a round of one draw, three basins poured.
+pub const POUR: GameId = GameId(107);
+
 /// Dice, the Adit's Vane: a round of one draw, over or under a line the player sets.
 pub const VANE: GameId = GameId(108);
 
@@ -42,13 +51,15 @@ pub const VANE: GameId = GameId(108);
 pub const EQUINOX: GameId = GameId(109);
 
 /// The games this build settles, by number. A game also needs its kernel flag on to take a book.
-pub const GAMES: [GameId; 8] = [
+pub const GAMES: [GameId; 10] = [
     ROULETTE,
     DRAGON_TIGER,
     CRAPS,
     EVERMORE,
     SPAN,
     BACCARAT,
+    REACH,
+    POUR,
     VANE,
     EQUINOX,
 ];
@@ -80,6 +91,8 @@ pub static REGISTRY: Registry = Registry(&[
     &evermore::Evermore,
     &span::Span,
     &zenith::Zenith,
+    &reach::Reach,
+    &pour::Pour,
     &vane::Vane,
     &equinox::Equinox,
 ]);
