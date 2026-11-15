@@ -138,6 +138,17 @@ impl KernelBytes for State {
             w.u64(*day);
             w.u128(*v);
         }
+        w.count(self.house_pools.len());
+        for (game, p) in &self.house_pools {
+            w.u32(game.0);
+            w.bytes(&kcodec::jackpot_pool(p));
+        }
+        w.count(self.house_days.len());
+        for (id, t) in &self.house_days {
+            w.fixed(&id.0);
+            w.bytes(&kcodec::day_tally(t));
+        }
+        w.bytes(&kcodec::hearth(&self.hearth));
         w.0
     }
 
@@ -242,6 +253,17 @@ impl KernelBytes for State {
         for _ in 0..r.count_of(24)? {
             s.house_closes.insert(r.u64()?, r.u128()?);
         }
+        for _ in 0..r.count_of(8)? {
+            s.house_pools.insert(
+                mine_kernel::GameId(r.u32()?),
+                kcodec::read_jackpot_pool(r.bytes()?)?,
+            );
+        }
+        for _ in 0..r.count_of(36)? {
+            s.house_days
+                .insert(AccountId(r.arr()?), kcodec::read_day_tally(r.bytes()?)?);
+        }
+        s.hearth = kcodec::read_hearth(r.bytes()?)?;
         r.done().then_some(s)
     }
 }

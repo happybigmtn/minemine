@@ -38,6 +38,9 @@ pub struct Quote {
     pub cost_frac: u128,
     /// Whether a bet's top return is above `LONG_RETURN` times its stake.
     pub long: bool,
+    /// What it pays its game's jackpot pool on top of the stake: the pool's exact feed of it, or
+    /// zero at a game with no pool. It earns no EDGE.
+    pub feed: u128,
 }
 
 /// A settled round.
@@ -144,6 +147,10 @@ pub fn quote_by(g: &dyn Game, bets: &[Bet]) -> Result<Quote, &'static str> {
         cat.iter()
             .any(|e| e.kind == b.kind && e.pays + 1 > LONG_RETURN)
     });
+    let feed = match g.jackpot() {
+        None => 0,
+        Some(t) => mine_kernel::jackpot::feed_of(&t, stake).ok_or("house/stake")?,
+    };
     Ok(Quote {
         stake,
         most_stake,
@@ -151,6 +158,7 @@ pub fn quote_by(g: &dyn Game, bets: &[Bet]) -> Result<Quote, &'static str> {
         cost,
         cost_frac,
         long,
+        feed,
     })
 }
 

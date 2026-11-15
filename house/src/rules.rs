@@ -20,11 +20,16 @@
 //!   [`Game::timeout`]).
 //! - **A shared round** ([`Game::sharing`]): any number of books join one round in a window and
 //!   watch one outcome; they are one exposure.
+//! - **A jackpot pool** ([`Game::jackpot`]): the game declares its pool's terms (the feed on top
+//!   of each stake, the reserve's share, the must-hit ceiling, the most a new pool starts at, the
+//!   end rule) and, if it has one, which outcomes light it ([`Game::lights`]). The kernel holds the
+//!   pool apart from the house; the house layer draws the must-hit chance at the step that settles
+//!   each book (`mine_kernel::jackpot`).
 
 use crate::draw::Draws;
 use crate::games::Bet;
 use mine_edge_rules::law::Frac;
-use mine_kernel::GameId;
+use mine_kernel::{GameId, PoolTerms};
 
 /// One row of a game's catalogue.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -212,5 +217,19 @@ pub trait Game: Sync {
     /// The timeout rule: what a round does when its time for a choice runs out.
     fn timeout(&self, _bets: &[Bet], _shown: &[u8]) -> Timeout {
         Timeout::Wait
+    }
+
+    /// Its jackpot pool's terms, if it has one: fixed for the pool's life, and given to the
+    /// kernel once. Every book of the game then pays the feed on top of its stake; the feed earns
+    /// no EDGE and the catalogue's C is on the stake alone.
+    fn jackpot(&self) -> Option<PoolTerms> {
+        None
+    }
+
+    /// Whether a decided outcome lights the game's pool by its rules: the book that shows it wins
+    /// the pool outright, whatever the must-hit draw. Its chance is part of the game's law and of
+    /// its par sheet.
+    fn lights(&self, _bets: &[Bet], _outcome: &[u8]) -> bool {
+        false
     }
 }

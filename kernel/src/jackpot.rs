@@ -156,6 +156,38 @@ pub(crate) fn judge(
     Ok(Some((delta, reserve, win)))
 }
 
+/// A settling book's feed into a pool, as [`judge`] found it (`delta`, the reserve's part, and
+/// whether it wins): the pool after, and what the book won. The rule the kernel applies and the
+/// house layer runs ahead of it to draw the next book of the same block against the right level.
+pub fn next(pool: &mut JackpotPool, account: AccountId, feed: Amount, judged: (Amount, Amount, bool)) -> Amount {
+    let (delta, reserve, win) = judged;
+    pool.fed = add(pool.fed, feed);
+    pool.reserve = add(pool.reserve, reserve);
+    pool.last.push((account, delta));
+    if pool.last.len() > LAST {
+        pool.last.remove(0);
+    }
+    if !win {
+        pool.balance = add(pool.balance, delta);
+        return 0;
+    }
+    // The pool with this book's own part; never more than the pool then holds.
+    let won = add(pool.balance, delta);
+    pool.won = add(pool.won, won);
+    pool.wins += 1;
+    // The next pool starts from the reserve, at most `start`.
+    let start = pool.reserve.min(pool.terms.start);
+    pool.reserve -= start;
+    pool.balance = start;
+    won
+}
+
+/// Whether a book feeding `delta` wins on draw `draw` (and `lit`, the game's own trigger), at the
+/// pool as it stands: the house layer's half of [`judge`].
+pub fn wins(pool: &JackpotPool, delta: Amount, draw: u128, lit: bool) -> bool {
+    lit || draw_range(pool, delta).is_none_or(|_| draw < delta)
+}
+
 /// A settling book's feed goes into its pool, and wins it as [`judge`] found: what it won.
 pub(crate) fn feed(
     s: &mut State,
@@ -164,30 +196,12 @@ pub(crate) fn feed(
     judged: (Amount, Amount, bool),
     fx: &mut Vec<Effect>,
 ) -> Amount {
-    let (delta, reserve, win) = judged;
     let Some(mut pool) = s.house_pools.get(&round.game).cloned() else {
         return 0;
     };
-    pool.fed = add(pool.fed, round.feed);
-    pool.reserve = add(pool.reserve, reserve);
-    pool.last.push((round.account, delta));
-    if pool.last.len() > LAST {
-        pool.last.remove(0);
-    }
-    let mut won = 0;
-    if win {
-        // The pool with this book's own part; never more than the pool then holds.
-        won = add(pool.balance, delta);
-        pool.balance = 0;
-        pool.won = add(pool.won, won);
-        pool.wins += 1;
-        // The next pool starts from the reserve, at most `start`.
-        let start = pool.reserve.min(pool.terms.start);
-        pool.reserve -= start;
-        pool.balance = start;
+    let won = next(&mut pool, round.account, round.feed, judged);
+    if won > 0 {
         s.credit(round.account, won);
-    } else {
-        pool.balance = add(pool.balance, delta);
     }
     fx.push(Effect::Jackpot {
         game: round.game,

@@ -216,6 +216,7 @@ fn a_bare_kernel_book_and_a_bad_book_are_refused() {
         long: false,
         shared: None,
         exposure: 0,
+        feed: 0,
     };
     let txs = sim.sign(vec![(&player, Call::Kernel(body))]);
     let out = sim.block(200, txs);
