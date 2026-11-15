@@ -8,6 +8,7 @@
 #![deny(missing_docs)]
 
 pub mod american_roulette;
+pub mod blackjack;
 pub mod card;
 pub mod craps;
 pub mod dragon_tiger;

@@ -1,7 +1,7 @@
 [workspace]
 resolver = "2"
 exclude = ["kernel", "proofs", "entropy", "mining", "bench"]
-members = ["core", "skill", "conformance", "fair", "registry", "table", "node", "gateway", "light", "node/validator", "web", "edge-rules", "house"]
+members = ["core", "skill", "conformance", "fair", "registry", "table", "node", "gateway", "light", "node/validator", "web", "edge-rules", "house", "span-solver"]
 # The kernel keeps its own workspace (chain/kernel/LANE-REPORT.md); the node lane depends on it by path.
 # So do the delay function and mining (chain/entropy is their workspace's root); the node depends on
 # the mining crate by path for the feed from its results to the kernel's inputs (node/src/mining.rs).

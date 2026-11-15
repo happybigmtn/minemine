@@ -1,0 +1,17 @@
+[package]
+name = "span-solver"
+description = "The exact basic-strategy solver for Span, the Adit's Blackjack (CASINO-SPEC Revision 3, 'Blackjack's C'): the expected cost of the main bet under the EDGE engine's rules and declared basic strategy against a fresh eight-deck shoe, composition-dependent, in exact rational arithmetic (residues modulo many primes, rebuilt by the Chinese remainder theorem)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+mine-edge-rules.workspace = true
+num-bigint = "0.4"
+num-integer = "0.1"
+num-traits = "0.2"
+
+[[bin]]
+name = "span-solve"
+path = "src/main.rs"
