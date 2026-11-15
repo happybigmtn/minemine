@@ -151,6 +151,7 @@ pub fn shared(s: &Shared) -> Json {
             "books",
             Json::Arr(s.books.iter().map(|b| Json::Str(b.to_string())).collect()),
         ),
+        ("exposure", amount(s.exposure)),
         ("stage", stage),
     ])
 }

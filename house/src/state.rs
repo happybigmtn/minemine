@@ -131,6 +131,8 @@ pub struct Shared {
     pub game: GameId,
     /// Its books, by number.
     pub books: Vec<u64>,
+    /// Its exposure as the kernel holds it: it never shrinks while books join.
+    pub exposure: u128,
     /// Where it stands.
     pub stage: Joining,
 }
@@ -176,6 +178,7 @@ pub struct Totals {
 struct Prepared {
     item: usize,
     round: Round,
+    body: TxBody,
     until_ms: u64,
 }
 
@@ -580,7 +583,25 @@ impl Houses {
                         .map(|p| p.round.bets.as_slice()),
                 );
                 books.push(&call.bets);
-                (Some(sid), round::exposure(g, &books).ok_or("house/stake")?)
+                // The kernel's exposure for the round only grows: a book that hedges the others
+                // leaves it where it was.
+                let held = self
+                    .shared
+                    .get(&sid)
+                    .map(|s| s.exposure)
+                    .into_iter()
+                    .chain(self.prepared.iter().filter_map(|p| match p.body {
+                        TxBody::HouseBet {
+                            shared: Some(x),
+                            exposure,
+                            ..
+                        } if x == sid => Some(exposure),
+                        _ => None,
+                    }))
+                    .max()
+                    .unwrap_or(0);
+                let exposure = round::exposure(g, &books).ok_or("house/stake")?;
+                (Some(sid), exposure.max(held))
             }
         };
         Ok(TxBody::HouseBet {
@@ -644,6 +665,7 @@ impl Houses {
         };
         self.prepared.push(Prepared {
             item,
+            body: body.clone(),
             until_ms: ctx.time_ms.saturating_add(window),
             round: Round {
                 id: round,
@@ -750,11 +772,15 @@ impl Houses {
                     id: sid,
                     game: p.round.game,
                     books: Vec::new(),
+                    exposure: 0,
                     stage: Joining::Open {
                         until_ms: p.until_ms,
                     },
                 });
                 sh.books.push(id);
+                if let TxBody::HouseBet { exposure, .. } = p.body {
+                    sh.exposure = sh.exposure.max(exposure);
+                }
                 self.dirty.insert(shared_key(sid));
             }
             self.rounds.insert(id, p.round);
@@ -1087,7 +1113,7 @@ pub fn decode_round(bytes: &[u8]) -> Option<Round> {
     })
 }
 
-/// An open shared round's leaf: id, game, its books' numbers, and its stage (0 and the block
+/// An open shared round's leaf: id, game, its books' numbers, its exposure, and its stage (0 and the block
 /// time its window closes at, or 1 and the view whose seed draws it).
 pub fn encode_shared(s: &Shared) -> Vec<u8> {
     let mut w = Writer::default();
@@ -1097,6 +1123,7 @@ pub fn encode_shared(s: &Shared) -> Vec<u8> {
     for b in &s.books {
         w.u64(*b);
     }
+    w.u128(s.exposure);
     match s.stage {
         Joining::Open { until_ms } => {
             w.u8(0);
@@ -1120,6 +1147,7 @@ pub fn decode_shared(bytes: &[u8]) -> Option<Shared> {
     for _ in 0..r.count(8)? {
         books.push(r.u64()?);
     }
+    let exposure = r.u128()?;
     let stage = match r.u8()? {
         0 => Joining::Open { until_ms: r.u64()? },
         1 => Joining::Seed {
@@ -1134,6 +1162,7 @@ pub fn decode_shared(bytes: &[u8]) -> Option<Shared> {
         id,
         game,
         books,
+        exposure,
         stage,
     })
 }
