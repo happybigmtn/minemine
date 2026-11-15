@@ -315,8 +315,8 @@ fn expect(bets: &[Bet], policy: Policy) -> (Q, Q) {
     (v.charged, staked - &v.end[0])
 }
 
-/// A stake every payout divides: 1,320 units (the least common multiple of 2, 5, 6, 8, 11 and 3).
-const S: u128 = 1_320 * 1_000_000;
+/// A stake every payout divides, including the new seventh-unit NO payout.
+const S: u128 = 9_240 * 1_000_000;
 
 /// How far below its exact C a book's EDGE may be: each bonus bet's C is credited as whole units
 /// and the rest in 10^-18 of a unit, rounded down, once.
@@ -415,6 +415,150 @@ fn bonus_of(kind: u64) -> Option<Bonus> {
     match craps::bet_of(kind)? {
         Ridge::Bonus(b) => Some(b),
         _ => None,
+    }
+}
+
+#[test]
+fn the_new_yes_and_no_races_settle_and_credit_their_exact_cost() {
+    // kind, total, YES, profit, lifetime cost, cost per working roll
+    let cases = [
+        (38, 2, true, (23, 4), (1, 28), (1, 144)),
+        (39, 3, true, (14, 5), (1, 20), (1, 90)),
+        (40, 11, true, (14, 5), (1, 20), (1, 90)),
+        (41, 12, true, (23, 4), (1, 28), (1, 144)),
+        (42, 2, false, (1, 7), (1, 49), (1, 252)),
+        (43, 3, false, (3, 10), (1, 40), (1, 180)),
+        (44, 11, false, (3, 10), (1, 40), (1, 180)),
+        (45, 12, false, (1, 7), (1, 49), (1, 252)),
+    ];
+    let catalogue = game().catalogue();
+    for (kind, total, yes, (n, d), (cn, cd), (rn, rd)) in cases {
+        let entry = catalogue
+            .iter()
+            .find(|e| e.kind == kind)
+            .unwrap_or_else(|| panic!("new bet {kind} is missing from the catalogue"));
+        assert_eq!(entry.ratio, Some((n, d)), "{kind}: profit");
+        assert_eq!(of(entry.edge), q(cn, cd), "{kind}: life cost");
+        let bet = craps::bet_of(kind).expect("catalogue bet has rules");
+        assert_eq!(craps::per_roll(bet).map(of), Some(q(rn, rd)));
+        let book = [Bet { kind, amount: S }];
+        for a in 1..=6u8 {
+            for b in 1..=6u8 {
+                let byte = 6 * (a - 1) + b - 1;
+                let t = craps::replay(&book, &[byte]).expect("one roll replays");
+                assert_eq!(cost(&t), int(S) * q(rn, rd), "{kind}: roll {a}+{b}");
+                let lamp = &t.lamps[0];
+                if a + b == total || a + b == 7 {
+                    let wins = (a + b == total) == yes;
+                    assert_eq!(lamp.fate, if wins { Fate::Won } else { Fate::Lost });
+                    assert_eq!(lamp.back, if wins { S + S * n / d } else { 0 });
+                } else {
+                    assert_eq!(lamp.fate, Fate::Up, "{kind}: roll {a}+{b}");
+                }
+            }
+        }
+        let (credited, lost) = expect(&book, &|_| None);
+        assert_eq!(lost, int(S) * q(cn, cd), "{kind}: expected loss");
+        assert_eq!(credited, lost, "{kind}: EDGE equals expected loss");
+    }
+}
+
+#[test]
+fn any_craps_is_retired_without_reusing_its_id_or_breaking_old_records() {
+    const RETIRED: u64 = 32;
+    assert!(game().catalogue().iter().all(|entry| entry.kind != RETIRED));
+    assert_eq!(
+        mine_house::round::quote(
+            CRAPS,
+            &[Bet {
+                kind: RETIRED,
+                amount: mine_kernel::MINE,
+            }],
+        ),
+        Err("house/no-such-bet")
+    );
+    // A record accepted before retirement still replays as Any Craps, not another bet.
+    let old = [Bet {
+        kind: RETIRED,
+        amount: S,
+    }];
+    assert_eq!(game().settle(&old, &[0, SETTLE]), Some(vec![8 * S]));
+    assert_eq!(game().settle(&old, &[5, SETTLE]), Some(vec![0]));
+}
+
+#[test]
+fn four_hard_ways_are_distinct_and_bonus_bets_cannot_be_added_after_a_roll() {
+    let catalogue = game().catalogue();
+    for (offset, total) in [4, 6, 8, 10].into_iter().enumerate() {
+        let kind = k::HARD + offset as u64;
+        let entry = catalogue.iter().find(|entry| entry.kind == kind).unwrap();
+        assert!(entry.label.contains(&format!("Hard {total}")));
+        assert_eq!(craps::bet_of(kind), Some(Ridge::Engine(E::Hard(total))));
+    }
+
+    let book: Vec<Bet> = [k::LOW, k::HIGH, k::WHOLE, k::BEACONS, k::CAIRN]
+        .into_iter()
+        .map(|kind| Bet { kind, amount: S })
+        .collect();
+    let shown = [2]; // 1 + 3 establishes a point without deciding a bonus.
+    let table = craps::replay(&book, &shown).unwrap();
+    for (i, lamp) in table.lamps.iter().enumerate() {
+        assert_eq!(lamp.rolls, 1, "bonus {} entered before the first roll", i);
+        assert_eq!(table.allows(TAKE + i as u8), Err("house/not-now"));
+        assert_eq!(table.allows(ODDS + i as u8), Err("house/not-now"));
+    }
+    for choice in u8::MIN..=u8::MAX {
+        assert!(
+            game().raise(&book, 5 * S, &shown, choice).unwrap_or(0) == 0,
+            "choice {choice} cannot add a bonus stake after a roll"
+        );
+    }
+}
+
+#[test]
+fn line_and_come_odds_require_their_own_point_and_pay_true_odds_once() {
+    let byte = |total: u8| {
+        let first = total.saturating_sub(6).max(1);
+        let second = total - first;
+        6 * (first - 1) + second - 1
+    };
+    for (kind, dark, come) in [
+        (k::PASS, false, false),
+        (k::DONT_PASS, true, false),
+        (k::COME, false, true),
+        (k::DONT_COME, true, true),
+    ] {
+        for point in [4, 5, 6, 8, 9, 10] {
+            let book = [
+                Bet { kind, amount: S },
+                Bet {
+                    kind: k::CAIRN,
+                    amount: S,
+                },
+            ];
+            let mut table = Table::new(&book).unwrap();
+            assert_eq!(table.allows(ODDS), Err("house/not-now"));
+            if come {
+                table.apply(byte(4)).unwrap();
+                assert_eq!(table.allows(ODDS), Err("house/not-now"));
+            }
+            table.apply(byte(point)).unwrap();
+            assert_eq!(table.lamps[0].point, Some(point));
+            assert_eq!(table.allows(ODDS), Ok(S));
+            table.apply(ODDS).unwrap();
+            assert!(table.charges.is_empty(), "odds earn no EDGE");
+            assert_eq!(table.allows(ODDS), Err("house/not-now"));
+            table.apply(byte(if dark { 7 } else { point })).unwrap();
+            let (n, d) = match (point, dark) {
+                (4 | 10, false) => (2, 1),
+                (4 | 10, true) => (1, 2),
+                (5 | 9, false) => (3, 2),
+                (5 | 9, true) => (2, 3),
+                (_, false) => (6, 5),
+                (_, true) => (5, 6),
+            };
+            assert_eq!(table.lamps[0].back, 3 * S + S * n / d, "{kind} on {point}");
+        }
     }
 }
 

@@ -349,3 +349,126 @@ fn next_on_a_middle_total_and_the_bonus_bets_ride_a_hand_through_the_node() {
     assert!(progressed, "a beacon lit or a stone laid in six hands");
     assert_eq!(sim.chain.kernel.house.open_profit, 0);
 }
+
+fn proven_leaf(sim: &Sim, key: Vec<u8>) -> Vec<u8> {
+    let key = mine_node::exec::house_key(&key);
+    let (leaf, proof) = sim.chain.prove(&key);
+    proof
+        .verify(&sim.chain.root(), &key, leaf.as_deref())
+        .expect("leaf proves against the block root");
+    let leaf = leaf.expect("leaf exists");
+    let mut altered = leaf.clone();
+    altered[0] ^= 1;
+    assert!(proof
+        .verify(&sim.chain.root(), &key, Some(&altered))
+        .is_err());
+    leaf
+}
+
+fn check_history(bets: &[Bet], events: &[u8]) -> usize {
+    let expected: Vec<[u8; 2]> = events.iter().filter_map(|&e| craps::dice_of(e)).collect();
+    let mut point = None;
+    for dice in &expected {
+        let total = dice[0] + dice[1];
+        point = match point {
+            None if [4, 5, 6, 8, 9, 10].contains(&total) => Some(total),
+            Some(p) if total == p || total == 7 => None,
+            other => other,
+        };
+    }
+    let view = mine_house::view::craps(bets, events).expect("proven history replays");
+    let rolls: Vec<[u8; 2]> = view
+        .get("rolls")
+        .unwrap()
+        .as_arr()
+        .unwrap()
+        .iter()
+        .map(|roll| {
+            let dice = roll.as_arr().unwrap();
+            [
+                dice[0].as_int().unwrap() as u8,
+                dice[1].as_int().unwrap() as u8,
+            ]
+        })
+        .collect();
+    assert_eq!(rolls, expected, "every roll is shown in order");
+    assert_eq!(
+        view.get("puck").and_then(|p| p.as_int()),
+        point.map(i64::from)
+    );
+    rolls.len()
+}
+
+#[test]
+fn new_total_bets_play_whole_hands_with_proven_roll_history() {
+    let mut sim = sim();
+    let player = sim.local.player_key(3);
+    let who = account(&player);
+    assert_eq!(
+        send(&mut sim, &player, book(CRAPS, &[(32, MINE)])),
+        "house/no-such-bet",
+        "retired Any Craps cannot be booked"
+    );
+    let mut bets = vec![(k::PASS, MINE)];
+    bets.extend((38..=45).map(|kind| (kind, MINE)));
+    bets.push((k::CAIRN, MINE));
+    let list: Vec<Bet> = bets
+        .iter()
+        .map(|&(kind, amount)| Bet { kind, amount })
+        .collect();
+    let staked = 10 * MINE;
+    let expected_profit = 3 * MINE
+        + 2 * (23 * MINE / 4)
+        + 2 * (14 * MINE / 5)
+        + 2 * (MINE / 7)
+        + 2 * (3 * MINE / 10)
+        + 100 * MINE;
+    let mut longest = 0;
+    let mut odds_taken = 0;
+    for _ in 0..8 {
+        let before = sim.chain.kernel.accounts[&who].mine;
+        assert_eq!(send(&mut sim, &player, book(CRAPS, &bets)), "");
+        let id = sim.chain.kernel.house.next_round - 1;
+        let money = sim.chain.kernel.house_rounds[&id];
+        assert_eq!((money.stake, money.most_stake), (staked, staked + MINE));
+        assert_eq!(money.max_profit, expected_profit);
+        let mut stake = staked;
+        let mut earlier = Vec::new();
+        while let Some((step, shown)) = wait(&mut sim, id) {
+            let leaf = proven_leaf(&sim, mine_house::state::round_key(id));
+            let open = mine_house::state::decode_round(&leaf).unwrap();
+            assert_eq!(open.bets, list);
+            assert_eq!(open.shown, shown);
+            assert!(shown.starts_with(&earlier));
+            longest = longest.max(check_history(&open.bets, &open.shown));
+            earlier = shown.clone();
+            let table = craps::replay(&list, &shown).unwrap();
+            if table.allows(ODDS).is_ok() {
+                assert_eq!(send(&mut sim, &player, act(id, step, ODDS)), "");
+                stake += MINE;
+                odds_taken += 1;
+            } else {
+                assert_eq!(send(&mut sim, &player, act(id, step, ROLL)), "");
+            }
+        }
+        let leaf = proven_leaf(&sim, mine_house::state::recent_key(&who));
+        let records = mine_house::state::decode_records(&leaf).unwrap();
+        let record = &records[0];
+        assert_eq!(record.id, id);
+        assert_eq!(record.bets, list);
+        assert!(record.outcome.starts_with(&earlier));
+        assert_eq!(record.outcome.last(), Some(&SETTLE));
+        longest = longest.max(check_history(&record.bets, &record.outcome));
+        let table = craps::replay(&list, &record.outcome[..record.outcome.len() - 1]).unwrap();
+        assert_eq!(record.returns, table.returns().unwrap());
+        assert_eq!(
+            sim.chain.kernel.accounts[&who].mine,
+            before - stake + record.returns.iter().sum::<u128>()
+        );
+        let cost = credited(&list, &table.events).0;
+        assert!(record.edge == cost || record.edge == cost + 1);
+    }
+    assert!(longest > 1, "a hand had more than one roll");
+    assert!(odds_taken > 0, "a contract took odds");
+    assert_eq!(sim.chain.kernel.house.open_profit, 0);
+}
