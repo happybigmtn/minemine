@@ -75,28 +75,33 @@ fn a_page_plays_a_whole_heat_and_is_paid_what_it_worked_out_from_proven_state() 
                 "{block:?}"
             );
         }
-        // One buy-in, six openings and twelve bets: all carried out, and each verdict read
-        // from proven state, not from a receipt.
-        assert_eq!(played.carried, (19, 0));
+        // One buy-in, an opening a round, two seals and a reveal each spin the page played: all
+        // carried out, and each verdict read from proven state, not from a receipt.
         let verdicts: Vec<&Json> = played
             .blocks
             .iter()
             .flat_map(|b| field(b, &["mine"]).as_arr().unwrap())
             .collect();
-        assert_eq!(verdicts.len(), 19);
-        for kind in ["enter", "open", "act"] {
+        assert_eq!(played.carried, (verdicts.len(), 0));
+        let count = |kind: &str| {
+            verdicts
+                .iter()
+                .filter(|v| field(v, &["kind"]).as_str() == Some(kind))
+                .count()
+        };
+        assert_eq!(count("enter"), 1);
+        assert!(count("open") >= 8, "{}", count("open"));
+        assert!(count("reveal") >= 8, "{}", count("reveal"));
+        assert_eq!(count("act"), 2 * count("reveal"));
+        assert_eq!(
+            count("enter") + count("open") + count("act") + count("reveal"),
+            verdicts.len()
+        );
+        for kind in ["enter", "open", "act", "reveal"] {
             let of_kind: Vec<_> = verdicts
                 .iter()
                 .filter(|v| field(v, &["kind"]).as_str() == Some(kind))
                 .collect();
-            assert_eq!(
-                of_kind.len(),
-                [("enter", 1), ("open", 6), ("act", 12)]
-                    .iter()
-                    .find(|k| k.0 == kind)
-                    .unwrap()
-                    .1
-            );
             assert!(
                 of_kind
                     .iter()
@@ -116,7 +121,7 @@ fn a_page_plays_a_whole_heat_and_is_paid_what_it_worked_out_from_proven_state() 
             .filter(|b| field(b, &["table", "present"]).as_bool() == Some(true))
             .count();
         assert_eq!(shown, proven);
-        assert!(proven > 300, "a heat is 84 s of blocks 200 ms apart");
+        assert!(proven > 300, "a heat is minutes of blocks 200 ms apart");
         // The settlement: what the page worked out it is owed, from the last proven leaf, is
         // what the proven balance changed by in the settling block, and is what the kernel paid.
         let settled = played
@@ -346,33 +351,23 @@ fn the_gate_moves_one_round_at_a_time_and_stops_at_the_games_count() {
 #[test]
 fn a_receipt_the_proven_state_does_not_bear_out_is_not_believed() {
     let mut s = seated();
+    // A tap of lantern 1 on a spot: in the sealed spin it goes out as a seal.
     let bet = |page: &mut Page, target: &str| {
-        let action = format!("{{\"type\":\"{target}\"}}");
+        let action = format!("{{\"type\":\"{target}\",\"worth\":1}}");
         let signed = Json::parse(&page.act(&action).unwrap()).unwrap();
         Tx::decode(&parse_hex(field(&signed, &["tx"]).as_str().unwrap()).unwrap()).unwrap()
     };
-    // An honest block: the bet was taken, and the page reads that from the state.
+    // An honest block: the seal was taken, and the page reads that from the state.
     let tx = bet(&mut s.page, "low");
     let message = s.next(vec![tx]);
     let taken = blocks(&s.page.block(&message.canonical()));
     let verdict = &field(&taken[0], &["mine"]).as_arr().unwrap()[0];
     assert_eq!(field(verdict, &["ok"]).as_bool(), Some(true));
     assert_eq!(field(verdict, &["proven"]).as_bool(), Some(true));
-    // A bet the game refuses: a spot the board does not have. The refusal is proven too, with
-    // the chain's reason.
-    let action = "{\"type\":\"nowhere\"}";
-    let signed = Json::parse(&s.page.act(action).unwrap()).unwrap();
-    let over = Tx::decode(&parse_hex(field(&signed, &["tx"]).as_str().unwrap()).unwrap()).unwrap();
-    let message = s.next(vec![over]);
-    let taken = blocks(&s.page.block(&message.canonical()));
-    let verdict = &field(&taken[0], &["mine"]).as_arr().unwrap()[0];
-    assert_eq!(field(verdict, &["ok"]).as_bool(), Some(false));
-    assert_eq!(field(verdict, &["proven"]).as_bool(), Some(true));
-    assert!(field(verdict, &["why"])
-        .as_str()
-        .unwrap()
-        .starts_with("table/game-refused"));
-    // A gateway that calls a taken bet refused: the state says otherwise, so the receipt is
+    // A tap the game would refuse (a spot the board does not have) is refused on the page with
+    // the game's reason, and nothing goes out: a seal would hide it until the reveal.
+    assert!(s.page.act("{\"type\":\"nowhere\",\"worth\":1}").is_err());
+    // A gateway that calls a taken seal refused: the state says otherwise, so the receipt is
     // passed on as unproven.
     let tx = bet(&mut s.page, "high");
     let mut message = s.next(vec![tx]);
@@ -468,17 +463,17 @@ fn a_view_that_differs_from_the_proven_leaf_is_not_shown() {
     let leaf = Json::parse(std::str::from_utf8(&leaf).unwrap()).unwrap();
     let view = field(&honest, &["table", "view"]).clone();
     assert_eq!(check_view(&leaf, &view, Some(s.seat)), Ok(()));
-    // Another seat's chips, a result that has not happened, a score, a seat's name, a round.
-    let hands = field(&view, &["table", "hands"]).as_arr().unwrap().to_vec();
-    let mut more = hands.clone();
-    more[0] = Json::Int(more[0].as_int().unwrap() + 200);
+    // Another seat's lanterns, a result that has not happened, the pot, a score, a seat's name,
+    // a round.
+    let left = field(&view, &["table", "left"]).as_arr().unwrap().to_vec();
+    let mut fewer = left.clone();
+    let other = (s.seat + 1) % 8;
+    fewer[other] = Json::arr([8i64]);
+    let pot = field(&view, &["table", "pot"]).as_int().unwrap();
     for (path, value) in [
-        (vec!["table", "hands"], Json::Arr(more)),
+        (vec!["table", "left"], Json::Arr(fewer)),
         (vec!["table", "pockets"], Json::arr([17i64])),
-        (
-            vec!["table", "last"],
-            Json::obj([("pocket", Json::Int(17))]),
-        ),
+        (vec!["table", "pot"], Json::Int(pot + 200)),
         (vec!["table", "stage"], Json::from("pay")),
         (vec!["heat"], Json::from("999")),
         (vec!["me"], Json::Int(((s.seat + 1) % 8) as i64)),

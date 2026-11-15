@@ -1,7 +1,8 @@
 // Plays heats of the skill tables (Roulette with lanterns, Dragon Tiger, Craps, Blackjack, Sprint, The
 // Well, Hold the Line) on the TypeScript rules and the shared kit, and writes what `chain/skill` must
 // reproduce: the ordered inputs to each heat and a digest of everything the heat showed after each
-// one. The format is gen.ts's (`tests/heats.rs` reads both); the older games' vectors are not touched.
+// one, in the format `tests/heats.rs` reads (that of the removed gen.ts, whose High Card heats stay in
+// vectors/heats.jsonl).
 // Each of the last three tables has a file of its own, so the first four's file stands as it is.
 //
 //   node --import ./hooks.mjs skill.ts            # writes every file below
