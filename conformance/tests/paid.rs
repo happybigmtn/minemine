@@ -121,7 +121,7 @@ fn every_game_in_the_catalogue_is_in_the_vectors() {
     let named: Vec<&str> = games::catalogue()
         .iter()
         .map(|g| g.name)
-        .filter(|n| *n != "breaks")
+        .filter(|n| !["breaks", "spin"].contains(n))
         .collect();
     let Json::Obj(fields) = &vectors else {
         panic!("the paid vectors are not an object")

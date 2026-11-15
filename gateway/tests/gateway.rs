@@ -558,10 +558,11 @@ fn agents_play_a_heat_through_the_gateway_and_one_of_them_checks_everything() {
     );
     assert!(light.proofs > 150 && light.proofs_bad == 0, "{light:?}");
     assert_eq!(results[0].1, Some(light.certificates));
-    // The heat ran no longer than its designed length on the table's clock (84 s), and shorter:
-    // betting ends once every seat has placed its five chips. The pool went through the kernel.
+    // The heat ran about its designed length on the table's clock (about three minutes, eight
+    // spins of Roulette with lanterns; docs/games/SKILL.md), the window a ceiling. The pool went
+    // through the kernel.
     assert!(
-        (40_000..=85_000).contains(&light.clock_ms),
+        (60_000..=240_000).contains(&light.clock_ms),
         "{}",
         light.clock_ms
     );

@@ -1,8 +1,8 @@
 //! The doubles the TypeScript computes for the one display value a view rounds from a float sum
 //! (Dragon Tiger's `others`), in whole numbers: every operation exact and then rounded to the
-//! nearest double, ties to even, as IEEE 754 does. Only non-negative values occur. The same
-//! arithmetic as `chain/dream-catcher/src/float.rs`, which `tests/float.rs` there checks against
-//! the machine's doubles; `tests/double.rs` here checks the sums this crate takes.
+//! nearest double, ties to even, as IEEE 754 does. Only non-negative values occur.
+//! `tests/double.rs` checks every operation, and the sums this crate takes, against the machine's
+//! doubles.
 
 /// A non-negative double, exactly: `m * 2^e`, with `m` under 2^53.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
