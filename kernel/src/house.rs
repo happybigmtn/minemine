@@ -257,8 +257,12 @@ pub(crate) fn bet(s: &mut State, who: AccountId, b: &Book) -> Result<(), Refusal
             }
             let mut sh = match s.house_shared.get(&id) {
                 Some(sh) if sh.game == b.game && sh.returns.len() == b.returns.len() => sh.clone(),
-                // The first book of a shared round gives it its number.
-                None if id == round => SharedRound {
+                // The first book the kernel accepts opens a shared round, under its own number
+                // or the number of an earlier book of its block that the kernel refused: any
+                // number from the next unused round to this one, which no accepted round has
+                // (each is below `next_round`) and none can take after this one. A refused first
+                // book then does not leave every other book of its block without a round.
+                None if s.house.next_round <= id && id <= round => SharedRound {
                     game: b.game,
                     returns: vec![0; b.returns.len()],
                     ..SharedRound::default()

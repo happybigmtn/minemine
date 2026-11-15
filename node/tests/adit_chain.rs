@@ -300,24 +300,25 @@ fn an_accounts_day_and_the_hearth_are_proven_reads_and_a_take_is_capped_by_its_c
     )]);
     let out = sim.block(200, txs);
     assert!(out.receipts[0].ok, "the gift: {}", out.receipts[0].why);
-    // Books until the taker is down on the day.
+    // Books until the taker is down on the day by more than its C.
     let who = account(&taker);
     for _ in 0..20 {
         let txs = sim.sign(vec![(&taker, book(BEACON, 10 * MINE))]);
         all_ok(&sim.block(200, txs));
         settle_all(&mut sim);
         let t = mine_kernel::hearth::today(&sim.chain.kernel, &who);
-        if t.returned < t.staked {
+        if mine_kernel::hearth::due(&t) > 0 {
             break;
         }
     }
     let t = mine_kernel::hearth::today(&sim.chain.kernel, &who);
-    assert!(t.returned < t.staked, "the taker is down");
+    assert!(t.returned + t.cost < t.staked, "the taker is down by more than C");
     // The day's leaf and the Hearth's, proven under the root.
     let (leaf, _) = sim.chain.prove(&exec::day_key(&who));
     assert_eq!(kcodec::read_day_tally(&leaf.unwrap()), Some(t));
     let due = mine_kernel::hearth::due(&t);
-    assert_eq!(due, t.cost.min(t.staked - t.returned));
+    let c_up = t.cost + u128::from(t.cost_frac > 0);
+    assert_eq!(due, t.cost.min(t.staked - t.returned - c_up));
     let before = sim.chain.kernel.accounts[&who].mine;
     let txs = sim.sign(vec![(&taker, Call::Kernel(TxBody::HearthTake))]);
     all_ok(&sim.block(200, txs));
@@ -428,4 +429,70 @@ fn a_tip_at_a_casino_game_is_a_transfer_with_the_games_tag() {
     )]);
     all_ok(&sim.block(200, txs));
     assert_eq!(sim.chain.kernel.accounts[&account(&b)].mine, before + MINE);
+}
+
+/// The review's case through the real Roulette rules: 1 MINE on each of the 38 straight-ups
+/// returns 36 on every pocket, so its loss is always its C (2 MINE) and its max profit is 0. The
+/// Hearth gives such a book nothing back: it lost what it was expected to, no more.
+#[test]
+fn a_book_that_covers_every_pocket_takes_nothing_from_the_hearth() {
+    mine_node::local::tune(Tuning {
+        hour_ms: Some(10_000),
+        ..Tuning::default()
+    });
+    let local = Local {
+        validators: 4,
+        players: 4,
+        base_port: 0,
+        start_ms: 1_800_000_000_000,
+        tick_ms: 60_000,
+        delay_steps: 300,
+        ceremony_blocks: 30,
+        takeover_blocks: 10,
+        hosts: Vec::new(),
+        house_min: false,
+        window_ms: None,
+    };
+    let mut genesis = local.genesis();
+    genesis.params.house.games |= 1; // Spire (Roulette)
+    let chain = genesis.build().expect("the genesis builds");
+    let mut sim = Sim::on(local, chain);
+    sim.check_root = true;
+    sim.block(200, vec![]);
+    let (giver, farmer) = (sim.local.player_key(0), sim.local.player_key(1));
+    let txs = sim.sign(vec![(
+        &giver,
+        Call::Kernel(TxBody::HearthGive { amount: 5 * MINE }),
+    )]);
+    all_ok(&sim.block(200, txs));
+    let who = account(&farmer);
+    let start = sim.chain.kernel.accounts[&who].mine;
+    for round in 1..=3u128 {
+        let bets = (0..38u64).map(|k| Bet { kind: k, amount: MINE }).collect();
+        let txs = sim.sign(vec![(
+            &farmer,
+            Call::HouseBet(HouseBet {
+                game: GameId(100),
+                bets,
+            }),
+        )]);
+        all_ok(&sim.block(200, txs));
+        settle_all(&mut sim);
+        let t = mine_kernel::hearth::today(&sim.chain.kernel, &who);
+        assert_eq!(
+            (t.staked - t.returned, t.cost, t.cost_frac),
+            (2 * MINE * round, 2 * MINE * round, 0),
+            "every pocket loses exactly C"
+        );
+        assert_eq!(mine_kernel::hearth::due(&t), 0);
+        let txs = sim.sign(vec![(&farmer, Call::Kernel(TxBody::HearthTake))]);
+        let out = sim.block(200, txs);
+        assert_eq!(out.receipts[0].why, "kernel/ZeroAmount");
+    }
+    assert_eq!(sim.chain.kernel.hearth.balance, 5 * MINE, "the Hearth kept its gift");
+    assert_eq!(
+        sim.chain.kernel.accounts[&who].mine,
+        start - 6 * MINE,
+        "the cover paid its three Cs"
+    );
 }

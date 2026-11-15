@@ -207,7 +207,7 @@ pub fn hearth(h: &Hearth) -> Json {
         (
             "rule",
             Json::Str(
-                "take at most min(C today, loss today) - taken today, while down on the day".into(),
+                "take at most min(C today, loss today - C today) - taken today, while down on the day by more than C".into(),
             ),
         ),
     ])

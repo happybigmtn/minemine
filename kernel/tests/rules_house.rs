@@ -1002,6 +1002,42 @@ fn a_refused_book_never_counts_in_its_shared_rounds_exposure() {
     assert_eq!(c.mine_of(u(2)), 600 * MINE);
 }
 
+#[test]
+fn a_refused_first_book_leaves_its_rounds_number_to_the_next_book_the_kernel_accepts() {
+    // The review's case: the book that gave shared round 0 its number is refused, and the books
+    // after it in the block still join round 0; the first the kernel accepts opens it.
+    let mut c = house();
+    let broke = AccountId([77; 32]);
+    let items = vec![
+        c.tx(broke, join(0, 10 * MINE, 350 * MINE, [360 * MINE, 0, 0])),
+        c.tx(u(1), join(1, 10 * MINE, 10 * MINE, [0, 20 * MINE, 0])),
+        c.tx(u(2), join(2, 10 * MINE, 10 * MINE, [0, 0, 20 * MINE])),
+    ];
+    let effects = c.block(items);
+    assert_eq!(refusals(&effects).len(), 1);
+    assert_eq!(refusals(&effects)[0].0, 0);
+    let sh = c.s.house_shared[&0].clone();
+    // Red opened it at 10 of exposure, and black against it never shrinks it.
+    assert_eq!((sh.books, sh.staked, sh.exposure), (2, 20 * MINE, 10 * MINE));
+    assert_eq!(c.s.house.next_round, 3);
+    // A number an accepted book holds, or one no book has reached, opens nothing: round 1's
+    // number is taken (below the next round), and 9 is past the book's own.
+    let mut taken = join(3, MINE, MINE, [0, 2 * MINE, 0]);
+    if let TxBody::HouseBet { shared, .. } = &mut taken {
+        *shared = Some(1);
+    }
+    c.refuse_tx(u(3), taken, Refusal::HouseRound);
+    let mut ahead = join(3, MINE, MINE, [0, 2 * MINE, 0]);
+    if let TxBody::HouseBet { shared, .. } = &mut ahead {
+        *shared = Some(9);
+    }
+    c.refuse_tx(u(3), ahead, Refusal::HouseRound);
+    // Settled together: red wins, black loses.
+    c.ok(vec![settle(2, 0), settle(1, 20 * MINE)]);
+    assert!(c.s.house_shared.is_empty());
+    assert_eq!(c.s.house.open_profit, 0);
+}
+
 mod economy {
     //! Over random books, closes and claims across accounts: every invariant after every block
     //! (`Chain::apply`), players' ordinary MINE moved only by the books' own returns and claims,

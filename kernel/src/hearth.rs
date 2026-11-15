@@ -7,19 +7,23 @@
 //!   of an earlier day counts as zero, so every tally clears at each close. Jackpot pools and their
 //!   feeds are not the house's and are not counted; tournaments are not counted at all.
 //! - **The Hearth.** Any account may give it ordinary MINE (`HearthGive`). An account may take
-//!   from it (`HearthTake`) only while it is down against the house on the day, and then at most
+//!   from it (`HearthTake`) only while it is down against the house on the day by more than the
+//!   expected cost it paid, and then at most
 //!
-//!   `min(C paid today, net loss today) - taken today`,
+//!   `min(C paid today, net loss today - C paid today) - taken today`,
 //!
-//!   in whole units, and never more than the Hearth holds; arrival order decides who is served
-//!   first. Gifts are not aimed: the Hearth is one pool.
+//!   in whole units (C rounded up where it is subtracted), and never more than the Hearth holds;
+//!   arrival order decides who is served first. Gifts are not aimed: the Hearth is one pool. Only
+//!   bad luck counts: a loss of exactly C is what the books were expected to cost, so a book (or a
+//!   day of books) that covers every outcome, and so always loses exactly C, takes nothing.
 //! - **Why farming it loses.** C is the house's exact expected take on an account's books, so for
 //!   any strategy over any number of accounts, the expected result of every account's books is
-//!   `-C`, and no account ever takes more than its C. So a group's expected result with every take
-//!   it could make is at most zero, and below zero unless every one of its accounts ends every day
-//!   down by its whole C (in which case each of them ended the day behind anyway). A hedged pair
-//!   pays the house two Cs and can take back at most one in expectation of a win; many accounts
-//!   divide the same bound and add nothing.
+//!   `-C`, and no account ever takes more than its C. A take of its whole C needs a loss of at
+//!   least 2C, so an account that took its whole C every day would lose at least 2C every day,
+//!   against an expected loss of C: impossible for C > 0. So every account's expected result with
+//!   every take it could make is below zero, and a group's is the sum of its accounts'. A hedged
+//!   pair pays the house two Cs and takes back at most one in expectation of a win; a full cover
+//!   loses exactly C and takes nothing; many accounts divide the same bound and add nothing.
 //! - **Kinds.** Only ordinary MINE is given, and a take pays ordinary MINE: a take needs a loss of
 //!   ordinary MINE to the house first (only ordinary MINE plays the casino), so no restricted MINE
 //!   becomes ordinary through it.
@@ -46,14 +50,13 @@ pub fn tally_on(t: Option<&DayTally>, day: u64) -> DayTally {
     }
 }
 
-/// What a tally may still take from the Hearth: nothing unless the account is down on the day,
-/// then `min(C, loss) - taken`.
+/// What a tally may still take from the Hearth: nothing unless the account is down on the day by
+/// more than its C, then `min(C, loss - C) - taken`, with C rounded up where it is subtracted.
 pub fn due(t: &DayTally) -> Amount {
-    if t.returned >= t.staked {
-        return 0;
-    }
-    let loss = t.staked - t.returned;
-    t.cost.min(loss).saturating_sub(t.taken)
+    let loss = t.staked.saturating_sub(t.returned);
+    let c_up = add(t.cost, u128::from(t.cost_frac > 0));
+    let bad_luck = loss.saturating_sub(c_up);
+    t.cost.min(bad_luck).saturating_sub(t.taken)
 }
 
 /// A settled book is counted in its account's day.

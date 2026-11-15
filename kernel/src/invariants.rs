@@ -830,7 +830,7 @@ pub fn check_block(before: &State, after: &State, effects: &[Effect]) -> Result<
             }
             Effect::HearthTaken { account, amount } => {
                 // A take is at most what the account's day allowed before it: down on the day,
-                // and at most min(C, loss) less what it had taken.
+                // and at most min(C, loss - C) less what it had taken.
                 let was = crate::hearth::tally_on(before.house_days.get(account), after.day);
                 if *amount > crate::hearth::due(&was) {
                     return Err(Breach::House(

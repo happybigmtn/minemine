@@ -403,7 +403,7 @@ pub fn casino() -> Json {
         (
             "social",
             Json::obj([
-                ("hearth", Json::from("hearthTake pays min(C today, net loss today) - taken today, while down against the house on the day, at most the Hearth's balance; a day is from one daily close to the next")),
+                ("hearth", Json::from("hearthTake pays min(C today, net loss today - C today) - taken today, while down against the house on the day by more than C, at most the Hearth's balance; a day is from one daily close to the next")),
                 ("presentMs", Json::from(mine_house::state::PRESENT_MS as u32)),
                 ("tipTag", Json::from("a transfer of MINE whose tag is 2^63 + game is a tip at that casino game")),
             ]),

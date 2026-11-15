@@ -1,7 +1,7 @@
 //! The social layer's money (`docs/build/HOUSE-API.md`, "The social layer"; `src/hearth.rs`): an
 //! account's casino day (its net result against the house and the expected cost it paid since
 //! the last close), and the Hearth, which takes gifts of ordinary MINE and lets an account that
-//! is down on the day take at most `min(C today, loss today) - taken today`. The farming case:
+//! is down on the day take at most `min(C today, loss today - C today) - taken today`. The farming case:
 //! many accounts in hedged pairs, each taking all it may, lose in expectation (exactly, by
 //! enumeration of every pocket through the kernel) and in a long seeded run.
 
@@ -154,10 +154,22 @@ fn an_account_down_on_the_day_takes_at_most_the_expected_cost_it_paid() {
     assert_eq!(c.mine_of(u(1)), before + 6 * MINE);
     // Taken once, nothing more that day.
     c.refuse_tx(u(1), TxBody::HearthTake, Refusal::ZeroAmount);
-    // Down less than its C: at most its loss. Account 2 stakes 19, C 1, and wins back 18.5.
+    // Down by its C or less: what the books were expected to cost, so nothing. Account 2 stakes
+    // 19, C 1, and wins back 18: down exactly 1.
     c.run(u(2), even(3, 19 * MINE));
-    c.ok(vec![settle(3, 37 * MINE / 2)]);
-    assert_eq!(due(&hearth::today(&c.s, &u(2))), MINE / 2);
+    c.ok(vec![settle(3, 18 * MINE)]);
+    assert_eq!(due(&hearth::today(&c.s, &u(2))), 0);
+    c.refuse_tx(u(2), TxBody::HearthTake, Refusal::ZeroAmount);
+    // At most its loss beyond C. Another 19 (C 1) wins back 18.5: down 1.5 on C 2, nothing
+    // beyond it. A third 19 (C 1) wins back 17: down 3.5 on C 3, so 0.5.
+    c.run(u(2), even(4, 19 * MINE));
+    c.ok(vec![settle(4, 37 * MINE / 2)]);
+    assert_eq!(due(&hearth::today(&c.s, &u(2))), 0);
+    c.run(u(2), even(5, 19 * MINE));
+    c.ok(vec![settle(5, 17 * MINE)]);
+    let t = hearth::today(&c.s, &u(2));
+    assert_eq!((t.staked - t.returned, t.cost), (MINE * 7 / 2, 3 * MINE));
+    assert_eq!(due(&t), MINE / 2);
     // At most what the Hearth holds: it holds 94, and is drained by account 2's take of 0.5.
     c.run(u(2), TxBody::HearthTake);
     assert_eq!(c.s.hearth.balance, 100 * MINE - 6 * MINE - MINE / 2);
@@ -180,6 +192,52 @@ fn a_take_is_at_most_what_the_hearth_holds() {
     c.ok(vec![give(&c, u(2), 20 * MINE)]);
     c.run(u(1), TxBody::HearthTake);
     assert_eq!(hearth::today(&c.s, &u(1)).taken, 10 * MINE);
+}
+
+#[test]
+fn a_day_that_covers_every_outcome_loses_exactly_its_c_and_takes_nothing() {
+    // The review's case: 1 MINE on each of the 38 pockets returns 36 of the 38 on every pocket,
+    // so the loss is always exactly C (2 MINE). Neither as one book nor as 38 books of one pocket
+    // each may it take anything back: the loss is what the books were expected to cost.
+    let mut c = house_for(3);
+    c.ok(vec![give(&c, u(3), 100 * MINE)]);
+    let straight = |round: u64, stake: Amount, pockets: u128| TxBody::HouseBet {
+        round,
+        game: ROULETTE,
+        stake,
+        most_stake: stake,
+        max_profit: 0,
+        cost: stake / 19,
+        cost_frac: (stake % 19) * mine_kernel::house::SCALE / 19,
+        long: pockets == 1,
+        shared: None,
+        returns: Vec::new(),
+        feed: 0,
+    };
+    // One book of the whole wheel.
+    let r = c.s.house.next_round;
+    c.run(u(1), straight(r, 38 * MINE, 38));
+    c.ok(vec![settle(r, 36 * MINE)]);
+    let t = hearth::today(&c.s, &u(1));
+    assert_eq!((t.staked - t.returned, t.cost, t.cost_frac), (2 * MINE, 2 * MINE, 0));
+    assert_eq!(due(&t), 0);
+    c.refuse_tx(u(1), TxBody::HearthTake, Refusal::ZeroAmount);
+    // 38 books of one pocket each: 37 lose, one returns 36.
+    for k in 0..38u64 {
+        let r = c.s.house.next_round;
+        let mut b = straight(r, MINE, 1);
+        if let TxBody::HouseBet { max_profit, .. } = &mut b {
+            *max_profit = 35 * MINE;
+        }
+        c.run(u(2), b);
+        c.ok(vec![settle(r, if k == 0 { 36 * MINE } else { 0 })]);
+    }
+    let t = hearth::today(&c.s, &u(2));
+    assert_eq!(t.staked - t.returned, 2 * MINE);
+    assert!(t.cost == 2 * MINE || (t.cost == 2 * MINE - 1 && t.cost_frac > 0));
+    assert_eq!(due(&t), 0);
+    c.refuse_tx(u(2), TxBody::HearthTake, Refusal::ZeroAmount);
+    assert_eq!(c.s.hearth.balance, 100 * MINE);
 }
 
 /// The pockets of the American wheel that are red.
@@ -273,7 +331,7 @@ fn farming_the_hearth_with_many_fake_accounts_loses() {
                 c.run(u(n), TxBody::HearthTake);
                 taken_total += may;
                 let t = hearth::today(&c.s, &u(n));
-                assert!(t.taken <= t.cost && t.taken <= t.staked - t.returned);
+                assert!(t.taken <= t.cost && t.taken + t.cost <= t.staked - t.returned);
             }
         }
         c.goto(day, 0, vec![]);

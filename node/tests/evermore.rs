@@ -262,3 +262,44 @@ fn an_ended_ladder_is_seen_then_dropped_and_a_new_book_opens_a_new_round() {
     }
     assert!(sim.chain.houses.shared(first).is_none());
 }
+
+/// The review's case: the first book of a new round is refused by the kernel (it stakes more
+/// than its account holds), and two ordinary books follow it in the same block. The first book
+/// the kernel accepts opens the round, under the refused book's number, and the other joins it;
+/// a refused book no longer leaves the rest of its block without a round.
+#[test]
+fn a_refused_first_book_does_not_keep_the_rest_of_its_block_out_of_the_round() {
+    let mut sim = sim();
+    sim.block(200, vec![]);
+    let (a, b, c) = (
+        sim.local.player_key(0),
+        sim.local.player_key(1),
+        sim.local.player_key(2),
+    );
+    let held = sim.chain.kernel.accounts[&account(&a)].mine;
+    let txs = sim.sign(vec![
+        (&a, book(1, held + MINE)),
+        (&b, book(1, MINE)),
+        (&c, book(2, MINE)),
+    ]);
+    let out = sim.block(200, txs);
+    let why: Vec<&str> = out.receipts.iter().map(|r| r.why.as_str()).collect();
+    assert!(!out.receipts[0].ok, "the first book is refused: {why:?}");
+    assert_eq!(why[0], "kernel/Insufficient");
+    assert!(out.receipts[1].ok && out.receipts[2].ok, "the others are taken: {why:?}");
+    assert_eq!(sim.chain.kernel.house_rounds.len(), 2);
+    // One round holds both books, in the kernel and in the house layer.
+    let rounds: Vec<_> = sim.chain.kernel.house_rounds.values().collect();
+    let sid = rounds[0].shared.expect("a book of a shared round");
+    assert_eq!(rounds[1].shared, Some(sid));
+    assert_eq!(sim.chain.kernel.house_shared.get(&sid).unwrap().books, 2);
+    assert_eq!(sim.chain.houses.shared(sid).unwrap().books.len(), 2);
+    // The round climbs and settles both books as any round does.
+    for _ in 0..(TOP + 40) {
+        if sim.chain.kernel.house_rounds.is_empty() {
+            break;
+        }
+        sim.block(200, vec![]);
+    }
+    assert!(sim.chain.kernel.house_rounds.is_empty(), "both books settled");
+}
