@@ -16,9 +16,12 @@ This crate is a pinned copy of the pure rule and maths code of the EDGE engine, 
 | `src/dragon_tiger.rs` | `src/dragon_tiger/rules.rs` | `334890e0e62cec66e6207262acd44c6857677081e6b30e2e472dc624fbe9fae9` |
 | `src/card.rs` | `src/baccarat/rules.rs` (`Card`) | `67d81de17d399a1ab726d36af3b7ba4c3efa9d558dc56a53c7965a40657108c6` |
 | `src/law.rs` and `vendor/wager-params-v2.subset.json` | `research/economics/model/inputs/wager-params-v2.json`, the rows whose `game` is `american-roulette` or `dragon-tiger`, unchanged | `217195c580ccf406b8827781f8902798b4d5506e10b5f94121adbce3c2fc1c9a` |
+| `src/craps.rs` | `src/craps/demo.rs` (`Bet`, its ratios and labels, `outcome`, `odds_ratio`, the removal rule and `DemoTable::roll`'s settlement and puck), and `src/craps/economy.rs` (`law_row`) | `284cbae557b01a4c9f10eb742af6bd44e85da07e4877fda8fee2dd6875c883d2` |
+| `vendor/wager-params-v2.craps.json` (`craps::LAWS`) | `research/economics/model/inputs/wager-params-v2.json`, the rows whose `game` is `craps`, unchanged | as above |
+| `vendor/fixtures/craps/*.json` | `games/craps/fixtures/*.json`, the twelve recorded fixtures, unchanged (copied 2026-11-15, lane/adit, for Ridge) | byte for byte equal to the commit's |
 | `vendor/fixtures/american-roulette/*.json` | `games/american-roulette/fixtures/*.json`, unchanged | listed in `tests/fixtures.rs` |
 | `vendor/fixtures/dragon-tiger/*.json` | `games/dragon-tiger/fixtures/*.json`, unchanged | listed in `tests/fixtures.rs` |
-| `vendor/source/*.rules.rs` | the two rules files above, byte for byte, kept to diff against | as above |
+| `vendor/source/*.rules.rs`, `vendor/source/craps.demo.rs` | the rules files above, byte for byte, kept to diff against | as above |
 
 ## What changed in the copy
 
@@ -28,6 +31,10 @@ The rules are the engine's; only what cannot run on a chain, or is not a rule, w
 - **Stakes are `u128` units.** The engine settles `i64` cents; here a stake is units of 10^-18 MINE, and Dragon Tiger's `settlement` is public and takes a `u128`. The arithmetic is the same: a main bet's tie returns `stake / 2`, rounded down as the engine rounds it, and the chain only accepts stakes that halve exactly.
 - **The engine's chip lists, quanta and per-target limits** stay as constants for reference; the chain's limits are its own (A1 to A4, `chain/kernel/src/house.rs`).
 - **`law.rs`** holds each wager's exact law as `u128` fractions, copied from the subset file. `tests/laws.rs` checks every figure in it against that file and against an exact enumeration of the draw, and `tests/fixtures.rs` checks every settlement against the engine's recorded fixtures.
+
+## Craps (added 2026-11-15)
+
+Craps was copied from the same commit (`src/craps/demo.rs` is unchanged between `ac167797` and the engine's head on that day). The engine keeps its craps rules inside its demonstration table rather than a `rules.rs`; `src/craps.rs` takes the rules and leaves the table: no balance, undo, rebet, chip list or per-spot limit, and stakes are `u128` units. A roll's settlement is `craps::roll`, the engine's `DemoTable::roll` loop, with profits rounded down as the engine rounds its cents. The odds cap is the engine's 1x. `tests/craps.rs` replays every round of the twelve fixtures (26 rolls: each one's net, return, point and surviving contracts and board bets, and each component's return) and computes every law row from the rules over the dice. How the chain runs a Craps round (the book, the rolls, what earns EDGE when) is `mine-house`'s `games/craps.rs`, not the engine's.
 
 ## Updating
 

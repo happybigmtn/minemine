@@ -1,0 +1,69 @@
+{
+  "game_id": "craps",
+  "observation_mode": "normal-demo",
+  "variant_id": "craps.usd.rngcraps-6bbff499",
+  "source_sha256": "7978b174d8bd6140b020819de2e81ed880bd35c11f8fbd8b9d69ae205a28f458",
+  "source_build": "rngcraps.6bbff499",
+  "off_come_out": false,
+  "evidence": {
+    "index": "../../validation/catalog-comparison/craps-contract-travel-evidence.json",
+    "index_sha256": "ca86b1cf64703bd5a41064acde57fbfa5b2c3646738e959c16e96603bbcd7edd",
+    "campaign_id": "craps-travel-ordinary-v4",
+    "recording_sha256": "881d628178997da76c5d3094e2abeba4a4fae1013852c12c28d85186533048b6",
+    "network_sha256": "c54756f03d15b2f29109ee9cda89ef156153feabb33d6d3e25067f4a3c357dca"
+  },
+  "limitations": [
+    "v3 stopped before wagers at unexpected valid initialpoint8; its failure is preserved and adaptive v4 uses the actual OFF/ON state",
+    "Captured loaded build6bbff499 is separately identified from historical795c3bbe; no unobserved version or configuration closure inferred",
+    "A neutral attached-odds hold does not resolve historicalAUD-006 seven-out contradictory balances or prove odds wins/losses/rounding",
+    "Two submitted rolls only; no additional manual shooting, Come/DC odds attachment or later resolution",
+    "Source settlement state can precede visible animation; timestamped samples preserve that boundary and do not claim uninterrupted video/exact cadence"
+  ],
+  "schema_version": 1,
+  "fixture_id": "ordinary-pass-establish8-6bbff499",
+  "initial": {
+    "balance_cents": 100000,
+    "active_stake_cents": 0,
+    "point": null
+  },
+  "bet": {
+    "target_id": "craps.pass",
+    "stake_cents": 50,
+    "terminal_shortcut": "p"
+  },
+  "placed": {
+    "balance_cents": 99950,
+    "active_stake_cents": 50,
+    "point": null
+  },
+  "result": {
+    "dice": [
+      4,
+      4
+    ],
+    "kind": "Travel",
+    "net_cents": 0,
+    "gross_return_cents": 0
+  },
+  "settled": {
+    "balance_cents": 99950,
+    "active_stake_cents": 50,
+    "point": 8
+  },
+  "surviving_targets": [
+    "craps.pass"
+  ],
+  "browser_stages": [
+    "close-table-ready",
+    "pass-half-accepted",
+    "pass-opening-fresh-result",
+    "pass-opening-restored",
+    "pass-opening-late-restored"
+  ],
+  "receipt_indices": {
+    "bet": 18,
+    "roll": 21,
+    "balance": 23,
+    "result": 24
+  }
+}

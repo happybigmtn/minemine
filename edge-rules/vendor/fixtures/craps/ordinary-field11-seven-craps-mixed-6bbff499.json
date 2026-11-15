@@ -1,0 +1,74 @@
+{
+  "schema_version": 3,
+  "game_id": "craps",
+  "fixture_id": "ordinary-field11-seven-craps-mixed-6bbff499",
+  "observation_mode": "normal-demo",
+  "variant_id": "craps.usd.rngcraps-6bbff499",
+  "scenario_id": "craps.core-mixed.normal-demo.20261013.v2",
+  "source_sha256": "7978b174d8bd6140b020819de2e81ed880bd35c11f8fbd8b9d69ae205a28f458",
+  "initial": {
+    "balance_cents": 100000,
+    "active_stake_cents": 0,
+    "point": 10
+  },
+  "initial_contracts": [],
+  "initial_rolls": 0,
+  "bet": {
+    "target_id": "craps.seven",
+    "stake_cents": 50,
+    "terminal_shortcut": "7"
+  },
+  "additional_bets": [
+    {
+      "target_id": "craps.craps",
+      "stake_cents": 50,
+      "terminal_shortcut": "x"
+    },
+    {
+      "target_id": "craps.field",
+      "stake_cents": 50,
+      "terminal_shortcut": "f"
+    }
+  ],
+  "placed": {
+    "balance_cents": 99850,
+    "active_stake_cents": 150,
+    "point": 10
+  },
+  "result": {
+    "dice": [
+      5,
+      6
+    ],
+    "kind": "Mixed",
+    "net_cents": -50,
+    "gross_return_cents": 100
+  },
+  "settled": {
+    "balance_cents": 99950,
+    "active_stake_cents": 0,
+    "point": 10
+  },
+  "settled_contracts": [],
+  "off_come_out": false,
+  "losing_targets": [
+    "craps.seven",
+    "craps.craps"
+  ],
+  "surviving_targets": [],
+  "component_returns_cents": {
+    "craps.field": 100
+  },
+  "evidence": {
+    "index": "../../validation/catalog-comparison/craps-core-mixed-11-evidence.json",
+    "sha256": "172c64083cc4ea9179546c6c2880f4c71e34f2a4cb78088ce74cd2add76185fd"
+  },
+  "limitations": [
+    "One mixed total11 witness; other outcomes remain open",
+    "No normal-demo Rebet/Undo/Double operated",
+    "Physical dice/chip transport and full timing parity remain open",
+    "Primary verification only",
+    "Full source/specification/visual reconstruction remains partial",
+    "No PaperRNG or production integration"
+  ]
+}

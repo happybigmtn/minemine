@@ -9,6 +9,7 @@
 
 pub mod american_roulette;
 pub mod card;
+pub mod craps;
 pub mod dragon_tiger;
 pub mod law;
 
