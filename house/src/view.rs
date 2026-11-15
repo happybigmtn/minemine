@@ -614,3 +614,198 @@ pub fn craps(list: &[Bet], events: &[u8]) -> Option<Json> {
         ),
     ]))
 }
+
+/// A Span (Blackjack) round replayed by the rules from its book and what it has shown (an open
+/// round's `shown`, or a settled record's outcome with its [`END`](crate::games::span::END)):
+/// the hands, the dealer's cards, the choices allowed now and what each adds to the stake, the
+/// declared strategy's choice, and the true odds at the moment from the cards not shown (under
+/// the peek's condition where it applies): each rank's chance as the next card, the chance it
+/// fits under 21, and what standing or doubling now wins, pushes and loses. Chances are exact
+/// `"n/d"` strings, or parts per million (`ppm`) where they sum several shoes.
+pub fn span(list: &[Bet], shown: &[u8]) -> Option<Json> {
+    use crate::games::span::{self as s, Phase};
+    use crate::draw::card_at;
+    let shown = match shown.split_last() {
+        Some((&s::END, rest)) => rest,
+        _ => shown,
+    };
+    let t = s::replay(list, shown)?;
+    let card = |p: u16| {
+        let c = card_at(p);
+        Json::obj([
+            ("pos", Json::Int(i64::from(p))),
+            ("rank", Json::Int(i64::from(c.rank))),
+            ("suit", Json::Int(i64::from(c.suit))),
+            ("value", Json::Int(i64::from(s::value_at(p)))),
+        ])
+    };
+    let backs = t.hand_returns();
+    let hands = t.hands.iter().enumerate().map(|(i, h)| {
+        let (total, soft) = h.score();
+        Json::obj([
+            ("cards", Json::Arr(h.cards.iter().map(|p| card(*p)).collect())),
+            ("total", Json::Int(i64::from(total))),
+            ("soft", Json::Bool(soft)),
+            ("doubled", Json::Bool(h.doubled)),
+            ("fromSplit", Json::Bool(h.from_split)),
+            ("stood", Json::Bool(h.stood)),
+            ("natural", Json::Bool(h.natural())),
+            ("stake", amount(h.stake(t.unit))),
+            (
+                "back",
+                backs
+                    .as_ref()
+                    .and_then(|b| b.get(i))
+                    .map_or(Json::Null, |b| amount(*b)),
+            ),
+        ])
+    });
+    let (dt, ds) = mine_edge_rules::blackjack::score(&t.dealer_values());
+    let phase = match t.phase {
+        Phase::Deal => "deal",
+        Phase::Insurance => "insurance",
+        Phase::Peek => "peek",
+        Phase::Player => "player",
+        Phase::DealerNext => "dealer-next",
+        Phase::Dealer => "dealer",
+        Phase::Over => "over",
+    };
+    let choices = t.choices().into_iter().map(|c| {
+        Json::obj([
+            ("choice", Json::Int(i64::from(c))),
+            ("adds", amount(t.allows(c).unwrap_or(0))),
+        ])
+    });
+    let advice = (t.phase == Phase::Player)
+        .then(|| s::advice(&t))
+        .flatten()
+        .map_or(Json::Null, |p| {
+            use mine_edge_rules::blackjack::Play;
+            Json::Str(
+                match p {
+                    Play::Hit => "hit",
+                    Play::Stand => "stand",
+                    Play::Double => "double",
+                    Play::Split => "split",
+                }
+                .into(),
+            )
+        });
+    // The odds at a hand's choice.
+    let ppm = |x: f64| Json::Int((x * 1_000_000.0).round() as i64);
+    let odds = (t.phase == Phase::Player)
+        .then(|| {
+            let h = t.hands.get(t.turn)?;
+            let up = t.up()?;
+            let barred = t.barred();
+            let (next, den) = s::next_card(&t);
+            let hard: u8 = h.values().iter().sum();
+            let ace = h.values().contains(&1);
+            // A card fits if the hand's least total with it is 21 or less.
+            let fits: u128 = (1..=13u8)
+                .filter(|r| hard + mine_edge_rules::blackjack::value(*r) <= 21)
+                .map(|r| next[usize::from(r - 1)])
+                .sum();
+            let counts = s::values_left(&t);
+            let (total, _) = h.score();
+            let (ends, all) = s::dealer_ends(&counts, up, barred)?;
+            let mut win = ends[5];
+            let mut push = 0u128;
+            for (i, e) in ends[..5].iter().enumerate() {
+                let d = 17 + i as u8;
+                if d < total {
+                    win += e;
+                } else if d == total {
+                    push += e;
+                }
+            }
+            // Doubling: one card, each value at its chance, then standing.
+            let double = (h.cards.len() == 2).then(|| -> Option<[f64; 3]> {
+                let mut acc = [0.0f64; 3];
+                for v in 1..=10u8 {
+                    let p: u128 = (1..=13u8)
+                        .filter(|r| mine_edge_rules::blackjack::value(*r) == v)
+                        .map(|r| next[usize::from(r - 1)])
+                        .sum();
+                    if p == 0 {
+                        continue;
+                    }
+                    let mut c = counts;
+                    c[usize::from(v - 1)] -= 1;
+                    let (t2, _) = mine_edge_rules::blackjack::total_of(hard + v, ace || v == 1);
+                    let o = s::stand_odds(&c, up, barred, t2)?;
+                    let w = p as f64 / den as f64;
+                    for k in 0..3 {
+                        acc[k] += w * o[k];
+                    }
+                }
+                Some(acc)
+            });
+            Some(Json::obj([
+                (
+                    "next",
+                    Json::Arr(next.iter().map(|n| Json::Str(n.to_string())).collect()),
+                ),
+                ("nextDen", Json::Str(den.to_string())),
+                ("fits", frac(fits, den)),
+                ("standWin", frac(win, all)),
+                ("standPush", frac(push, all)),
+                (
+                    "double",
+                    double
+                        .flatten()
+                        .map_or(Json::Null, |d| Json::Arr(d.iter().map(|x| ppm(*x)).collect())),
+                ),
+            ]))
+        })
+        .flatten();
+    // Insurance at the offer: its exact C and the chance of the natural it pays on.
+    let offer = t.offer.map(|(n, tens)| {
+        let c = s::insurance_cost(tens, n);
+        Json::obj([
+            ("natural", frac(tens, n)),
+            ("cost", frac(c.num, c.den)),
+        ])
+    });
+    // C credited so far: the stake's at acceptance, every double's and split's, insurance's.
+    let raises = t.hands.iter().filter(|h| h.doubled).count() + t.hands.len() - 1;
+    let main = s::cost_parts(t.unit)?;
+    let mut whole = main.0 * (1 + raises as u128);
+    let mut rest = main.1 * (1 + raises as u128);
+    if t.insured {
+        let (n, tens) = t.offer?;
+        let c = s::insurance_cost(tens, n);
+        let (w, f) = round::cost_of(&[crate::rules::Charge {
+            amount: t.unit / 2,
+            edge: c,
+        }])?;
+        whole += w;
+        rest += f;
+    }
+    whole += rest / round::SCALE;
+    rest %= round::SCALE;
+    Some(Json::obj([
+        ("phase", Json::Str(phase.into())),
+        ("unit", amount(t.unit)),
+        ("hands", Json::Arr(hands.collect())),
+        ("turn", Json::Int(t.turn as i64)),
+        ("dealer", Json::Arr(t.dealer.iter().map(|p| card(*p)).collect())),
+        ("dealerTotal", Json::Int(i64::from(dt))),
+        ("dealerSoft", Json::Bool(ds)),
+        ("dealerNatural", Json::Bool(t.dealer_natural())),
+        ("insured", Json::Bool(t.insured)),
+        ("clear", Json::Bool(t.clear)),
+        ("choices", Json::Arr(choices.collect())),
+        ("advice", advice),
+        ("odds", odds.unwrap_or(Json::Null)),
+        ("offer", offer.unwrap_or(Json::Null)),
+        ("staked", amount(t.staked())),
+        (
+            "returned",
+            t.returns().map_or(Json::Null, amount),
+        ),
+        ("cost", amount(whole)),
+        ("costFrac", amount(rest)),
+        ("costPerUnit", Json::Str(format!("{}/{}", s::COST_NUM, s::COST_DEN))),
+    ]))
+}

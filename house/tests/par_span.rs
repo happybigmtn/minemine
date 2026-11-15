@@ -374,3 +374,31 @@ fn every_raise_credits_the_exact_c_of_its_stake() {
         assert_eq!(charged, per * (extra / unit));
     }
 }
+
+#[test]
+fn the_odds_at_a_choice_are_the_shoe_s() {
+    use mine_house::view;
+    // 9 and 7 against a 2 (no peek): 413 cards not shown. A card fits a hard 16 if it is an ace to
+    // a 5: 32 of each, less the 2 shown, so 159 of 413.
+    let t = [E::C(9, 0), E::C(2, 0), E::C(7, 0)];
+    let started = std::time::Instant::now();
+    let j = view::span(&book(2), &shown(&t)).unwrap().canonical();
+    let took = started.elapsed();
+    assert!(j.contains("\"fits\":\"159/413\""), "{j}");
+    assert!(j.contains("\"phase\":\"player\""));
+    assert!(j.contains("\"advice\":\"stand\""), "16 against a 2 stands");
+    // Standing on 16 wins only on the dealer's bust: under a 2 about 35 in 100.
+    let win = j.split("\"standWin\":\"").nth(1).unwrap();
+    let (n, d) = win[..win.find('"').unwrap()].split_once('/').unwrap();
+    let p = n.parse::<f64>().unwrap() / d.parse::<f64>().unwrap();
+    assert!((0.33..0.37).contains(&p), "{p}");
+    // Under a ten after a clear peek, the next card's chances are the barred shoe's: an ace (the
+    // card that would have made the natural, so not the hidden one) weighs n - t; any other card
+    // n - t - 1.
+    let t = [E::C(9, 0), E::C(10, 0), E::C(7, 0), E::X(CLEAR)];
+    let j = view::span(&book(2), &shown(&t)).unwrap().canonical();
+    // n = 413 cards not shown, t = 32 aces: each ace weighs 381, of 381 · 412.
+    assert!(j.contains("\"nextDen\":\"156972\""), "{j}");
+    assert!(j.contains("\"next\":[\"12192\""), "{j}");
+    eprintln!("odds at a choice in {took:?}");
+}

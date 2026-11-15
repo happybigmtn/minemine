@@ -126,6 +126,12 @@ pub fn casino_settle(game: u32, bets: &str, outcome: &str) -> String {
     Page::casino_settle(game, bets, outcome)
 }
 
+/// A Span (Blackjack) round replayed by the rules, with the true odds at a choice.
+#[wasm_bindgen(js_name = casinoSpan)]
+pub fn casino_span(bets: &str, shown: &str) -> String {
+    Page::casino_span(bets, shown)
+}
+
 /// A Ridge (Craps) round replayed by the rules from its book and what it has shown.
 #[wasm_bindgen(js_name = casinoCraps)]
 pub fn casino_craps(bets: &str, shown: &str) -> String {

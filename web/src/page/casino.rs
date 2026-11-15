@@ -521,6 +521,18 @@ impl Page {
             .canonical()
     }
 
+    /// A Span (Blackjack) round replayed by the rules from its book and what it has shown (hex),
+    /// with the true odds at a choice: `mine_house::view::span`, or `{"error":…}`.
+    pub fn casino_span(bets: &str, shown: &str) -> String {
+        let out = (|| -> Result<Json, String> {
+            let list = bets_of(bets)?;
+            let e = parse_hex(shown).ok_or("the events are not hex")?;
+            view::span(&list, &e).ok_or_else(|| "not a round Span could have played".to_string())
+        })();
+        out.unwrap_or_else(|e| Json::obj([("error", Json::from(e))]))
+            .canonical()
+    }
+
     /// What a book returns on a drawn outcome (hex, as a settled round's record carries it):
     /// each bet's gross, the stake included, by the engine's rule; or `{"error":…}`.
     pub fn casino_settle(game: u32, bets: &str, outcome: &str) -> String {
