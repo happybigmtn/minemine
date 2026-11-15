@@ -17,8 +17,46 @@ impl WebSession {
         self.0.house_claim(nonce as u64)
     }
 
+    /// A signed gift of `amount` (a decimal string) to the Hearth.
+    #[wasm_bindgen(js_name = hearthGive)]
+    pub fn hearth_give(&mut self, amount: &str, nonce: f64) -> Result<String, JsError> {
+        js(self.0.hearth_give(amount, nonce as u64))
+    }
+
+    /// A signed take from the Hearth.
+    #[wasm_bindgen(js_name = hearthTake)]
+    pub fn hearth_take(&mut self, nonce: f64) -> String {
+        self.0.hearth_take(nonce as u64)
+    }
+
+    /// A signed gift of glow to `to` (hex) at a casino game; `seq` any number not used before.
+    #[wasm_bindgen(js_name = houseGlow)]
+    pub fn house_glow(&mut self, to: &str, game: u32, seq: f64) -> Result<String, JsError> {
+        js(self.0.house_glow(to, game, seq as u64))
+    }
+
+    /// A signed tip of `amount` (a decimal string) to `to` (hex) at a casino game.
+    #[wasm_bindgen(js_name = houseTip)]
+    pub fn house_tip(&mut self, to: &str, game: u32, amount: &str, nonce: f64) -> Result<String, JsError> {
+        js(self.0.house_tip(to, game, amount, nonce as u64))
+    }
+
+    /// A game's jackpot pool from a proven read, with the chance a book of `stake` wins it now.
+    #[wasm_bindgen(js_name = casinoJackpot)]
+    pub fn casino_jackpot(&mut self, game: u32, stake: &str, reply: &str) -> String {
+        self.0.casino_jackpot(game, stake, reply)
+    }
+
+    /// An account's casino day and what it may take from the Hearth, from proven reads of the
+    /// house, its day leaf and the Hearth at one height.
+    #[wasm_bindgen(js_name = casinoDay)]
+    pub fn casino_day(&mut self, account: &str, bank: &str, day: &str, hearth: &str) -> String {
+        self.0.casino_day(account, bank, day, hearth)
+    }
+
     /// The key of a casino leaf (`bank`, `edge`, `close`, `pending`, `queue`, `exposure`,
-    /// `totals`, `recent`, `round`, `book`); `account` empty for this one.
+    /// `totals`, `recent`, `round`, `book`, `pool`, `day`, `hearth`, `presence`, `glow`,
+    /// `gifts`); `account` empty for this one (for `gifts`, the giver's hex then the receiver's).
     #[wasm_bindgen(js_name = casinoKey)]
     pub fn casino_key(&self, kind: &str, number: f64, account: &str) -> Result<String, JsError> {
         js(self.0.casino_key(kind, number as u64, account))

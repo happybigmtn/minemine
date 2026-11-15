@@ -54,15 +54,52 @@ impl Page {
         signed(self.0.house_claim(nonce))
     }
 
+    /// A signed gift of `amount` (a decimal string) to the Hearth.
+    pub fn hearth_give(&mut self, amount: &str, nonce: u64) -> Result<String, String> {
+        let amount: u128 = amount.parse().map_err(|_| "the amount is not a decimal string".to_string())?;
+        Ok(signed(self.0.hearth_give(amount, nonce)))
+    }
+
+    /// A signed take from the Hearth.
+    pub fn hearth_take(&mut self, nonce: u64) -> String {
+        signed(self.0.hearth_take(nonce))
+    }
+
+    /// A signed gift of glow to `to` (hex) at casino game `game`.
+    pub fn house_glow(&mut self, to: &str, game: u32, seq: u64) -> Result<String, String> {
+        Ok(signed(self.0.house_glow(key(to)?, GameId(game), seq)))
+    }
+
+    /// A signed tip of `amount` (a decimal string) to `to` (hex) at casino game `game`.
+    pub fn house_tip(&mut self, to: &str, game: u32, amount: &str, nonce: u64) -> Result<String, String> {
+        let amount: u128 = amount.parse().map_err(|_| "the amount is not a decimal string".to_string())?;
+        Ok(signed(self.0.house_tip(key(to)?, GameId(game), amount, nonce)))
+    }
+
     /// The key (hex) of a casino leaf: `bank` (the house), `edge` (an account's EDGE; `account`
     /// hex, or empty for this one), `close` and `pending` (by day), `queue` (by entry),
     /// `exposure` (by game), `totals` (an account's at a game), `recent` (an account's last
-    /// rounds), `round` (an open round of the casino layer) or `book` (an open book's money).
+    /// rounds), `round` (an open round of the casino layer), `book` (an open book's money),
+    /// `pool` (a game's jackpot pool), `day` (an account's casino day), `hearth`, `presence` (an
+    /// account's), `glow` (an account's inbox of glow) or `gifts` (`account` is the giver's hex
+    /// then the receiver's).
     pub fn casino_key(&self, kind: &str, number: u64, account: &str) -> Result<String, String> {
         Ok(hex(&self.casino_key_of(kind, number, account)?))
     }
 
     fn casino_key_of(&self, kind: &str, number: u64, account: &str) -> Result<Vec<u8>, String> {
+        if kind == "gifts" {
+            // The giver's hex then the receiver's, each with or without its 0x.
+            let both = account.replace("0x", "");
+            if both.len() != 128 {
+                return Err("gifts names the giver's and the receiver's hex, one after the other".into());
+            }
+            let (from, to) = both.split_at(64);
+            return Ok(exec::house_key(&mine_house::state::gifts_key(
+                &AccountId(key(&format!("0x{from}"))?),
+                &AccountId(key(&format!("0x{to}"))?),
+            )));
+        }
         let who = if account.is_empty() {
             AccountId(self.0.address())
         } else {
@@ -81,12 +118,17 @@ impl Page {
             "recent" => exec::house_key(&mine_house::state::recent_key(&who)),
             "round" => exec::house_key(&mine_house::state::round_key(number)),
             "book" => exec::house_round_key(number),
+            "pool" => exec::jackpot_key(GameId(number as u32)),
+            "day" => exec::day_key(&who),
+            "hearth" => exec::hearth_key(),
+            "presence" => exec::house_key(&mine_house::state::presence_key(&who)),
+            "glow" => exec::house_key(&mine_house::state::inbox_key(&who)),
             _ => return Err(format!("no casino leaf {kind}")),
         })
     }
 
     /// A leaf of kind `kind` decoded as JSON, or `null` when there is none.
-    fn decode(kind: &str, leaf: Option<&[u8]>) -> Result<Json, String> {
+    fn decode(kind: &str, number: u64, leaf: Option<&[u8]>) -> Result<Json, String> {
         let Some(bytes) = leaf else {
             return Ok(Json::Null);
         };
@@ -135,8 +177,19 @@ impl Page {
                     ("maxProfit", Json::from(b.max_profit.to_string())),
                     ("cost", Json::from(b.cost.to_string())),
                     ("costFrac", Json::from(b.cost_frac.to_string())),
+                    ("feed", Json::from(b.feed.to_string())),
                 ])
             }
+            "pool" => {
+                let p = kcodec::read_jackpot_pool(bytes).ok_or_else(no)?;
+                view::pool(GameId(number as u32), &p, None)
+            }
+            // As stored: `casino_day` counts it as zero on another day than the house's.
+            "day" => view::day(&kcodec::read_day_tally(bytes).ok_or_else(no)?),
+            "hearth" => view::hearth(&kcodec::read_hearth(bytes).ok_or_else(no)?),
+            "presence" => view::presence(&mine_house::state::decode_presence(bytes).ok_or_else(no)?),
+            "glow" => view::inbox(&mine_house::state::decode_inbox(bytes).ok_or_else(no)?),
+            "gifts" => view::gifts(&mine_house::state::decode_gifts(bytes).ok_or_else(no)?),
             _ => return Err(format!("no casino leaf {kind}")),
         })
     }
@@ -171,7 +224,7 @@ impl Page {
                 Ok((height, leaf)) => Json::obj([
                     status("proven"),
                     ("height", Json::Int(height as i64)),
-                    ("leaf", Self::decode(kind, leaf.as_deref())?),
+                    ("leaf", Self::decode(kind, number, leaf.as_deref())?),
                 ]),
                 Err(other) => other,
             })
@@ -316,6 +369,82 @@ impl Page {
                 status("proven"),
                 ("height", Json::Int(h1 as i64)),
                 ("edge", view::edge(&now)),
+            ]))
+        })();
+        out.unwrap_or_else(|e| Json::obj([status("bad"), ("error", Json::from(e))]))
+            .canonical()
+    }
+
+    /// A game's jackpot pool from a proven read of its leaf, with the exact chance a book of
+    /// `stake` (a decimal string) would win it now: `{"status":"proven","pool":…}` (`pool` null
+    /// for a game with none) or why not.
+    pub fn casino_jackpot(&mut self, game: u32, stake: &str, reply: &str) -> String {
+        let out = (|| -> Result<Json, String> {
+            let stake: u128 = stake.parse().map_err(|_| "the stake is not a decimal string".to_string())?;
+            let key = self.casino_key_of("pool", u64::from(game), "")?;
+            let (height, leaf) = match self.proven(&key, reply)? {
+                Ok(x) => x,
+                Err(other) => return Ok(other),
+            };
+            let pool = match leaf.as_deref() {
+                None => Json::Null,
+                Some(b) => {
+                    let p = kcodec::read_jackpot_pool(b).ok_or("not a pool leaf")?;
+                    view::pool(GameId(game), &p, Some(stake))
+                }
+            };
+            Ok(Json::obj([
+                status("proven"),
+                ("height", Json::Int(height as i64)),
+                ("pool", pool),
+            ]))
+        })();
+        out.unwrap_or_else(|e| Json::obj([status("bad"), ("error", Json::from(e))]))
+            .canonical()
+    }
+
+    /// An account's casino day as it stands, from proven reads at one height of the house (its
+    /// `closed` day is the chain's day), the account's day leaf (proven present or absent) and
+    /// the Hearth: its net against the house and the C it paid since the last close, counted as
+    /// zero if the leaf is of an earlier day, and what it may take from the Hearth now (`due`,
+    /// then `mayTake` at most the Hearth's balance). `{"status":"proven",…}` or why not.
+    pub fn casino_day(&mut self, account: &str, bank: &str, day: &str, hearth: &str) -> String {
+        let out = (|| -> Result<Json, String> {
+            let bank_key = self.casino_key_of("bank", 0, "")?;
+            let day_key = self.casino_key_of("day", 0, account)?;
+            let hearth_key = self.casino_key_of("hearth", 0, "")?;
+            let mut proven = Vec::new();
+            for (key, reply) in [(&bank_key, bank), (&day_key, day), (&hearth_key, hearth)] {
+                match self.proven(key, reply)? {
+                    Ok(x) => proven.push(x),
+                    Err(other) => return Ok(other),
+                }
+            }
+            if proven.iter().any(|(h, _)| *h != proven[0].0) {
+                return Err("the house, the day and the Hearth were proven at different heights".into());
+            }
+            let house = proven[0]
+                .1
+                .as_deref()
+                .and_then(kcodec::read_house_bank)
+                .ok_or("no house leaf")?;
+            let stored = match proven[1].1.as_deref() {
+                None => None,
+                Some(b) => Some(kcodec::read_day_tally(b).ok_or("not a day leaf")?),
+            };
+            let h = proven[2]
+                .1
+                .as_deref()
+                .and_then(kcodec::read_hearth)
+                .ok_or("no Hearth leaf")?;
+            let t = mine_kernel::hearth::tally_on(stored.as_ref(), house.closed);
+            let due = mine_kernel::hearth::due(&t);
+            Ok(Json::obj([
+                status("proven"),
+                ("height", Json::Int(proven[0].0 as i64)),
+                ("day", view::day(&t)),
+                ("hearth", view::hearth(&h)),
+                ("mayTake", Json::from(due.min(h.balance).to_string())),
             ]))
         })();
         out.unwrap_or_else(|e| Json::obj([status("bad"), ("error", Json::from(e))]))

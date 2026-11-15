@@ -84,6 +84,9 @@ pub struct HouseGlow {
     pub to: AccountId,
     /// The casino game both are present at.
     pub game: GameId,
+    /// Any number the sender chooses, so that two gifts are two transactions (a gift carries
+    /// nonce 0); the chain does not read it.
+    pub seq: u64,
 }
 
 /// Where an account is in the casino: the game of its last accepted book, and when.

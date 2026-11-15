@@ -8,8 +8,11 @@
 use crate::hub::num;
 use mine_core::{hex, Json};
 use mine_house::games::{DRAGON_TIGER, ROULETTE};
-use mine_kernel::{AccountId, Effect, State};
+use mine_house::HouseEvent;
+use mine_kernel::{AccountId, Effect, GameId, State, TxBody};
+use mine_node::app::Published;
 use mine_node::exec::{self, Chain, Note};
+use mine_node::types::Call;
 use std::collections::VecDeque;
 use std::sync::Mutex;
 
@@ -18,6 +21,65 @@ pub const CLOSES_KEPT: usize = 120;
 
 /// How many queue entries a `house` answer lists.
 pub const QUEUE_LISTED: usize = 20;
+
+/// How many presence events the gateway keeps, across every game.
+pub const PRESENCE_KEPT: usize = 512;
+
+/// The presence events of a block (`docs/build/HOUSE-API.md`, "The social layer"): books accepted
+/// and settled, gifts of glow, tips tagged with a casino game and jackpots won, each with its
+/// game and account and never an amount. What the wisps are drawn from.
+pub fn presence_events(p: &Published) -> Vec<Json> {
+    let height = p.block.height;
+    let event = |game: GameId, is: &str, account: &AccountId, to: Option<&AccountId>| {
+        let mut pairs = vec![
+            ("height", num(height)),
+            ("game", num(game.0)),
+            ("is", Json::from(is)),
+            ("account", Json::from(hex(&account.0))),
+        ];
+        if let Some(to) = to {
+            pairs.push(("to", Json::from(hex(&to.0))));
+        }
+        Json::obj(pairs)
+    };
+    let mut out = Vec::new();
+    for e in &p.chain.houses.events {
+        match e {
+            HouseEvent::Opened { account, game, .. } => out.push(event(*game, "accepted", account, None)),
+            HouseEvent::Settled { account, game, .. } => out.push(event(*game, "settled", account, None)),
+            HouseEvent::Glowed { from, to, game } => out.push(event(*game, "glow", from, Some(to))),
+            HouseEvent::Stepped { .. } | HouseEvent::Returned { .. } => {}
+        }
+    }
+    for n in &p.outcome.notes {
+        if let Note::Kernel(Effect::Jackpot {
+            game, account, won, ..
+        }) = n
+        {
+            if *won > 0 {
+                out.push(event(*game, "jackpot", account, None));
+            }
+        }
+    }
+    // A tip at a casino game: a transfer of MINE that landed with the game's tag.
+    for (tx, r) in p.block.txs.iter().zip(&p.outcome.receipts) {
+        if let (
+            true,
+            Call::Kernel(TxBody::Transfer {
+                to,
+                asset: mine_kernel::Asset::Mine,
+                tag,
+                ..
+            }),
+        ) = (r.ok, &tx.call)
+        {
+            if let Some(game) = mine_house::state::tip_game(*tag) {
+                out.push(event(game, "tip", &AccountId(tx.signer), Some(to)));
+            }
+        }
+    }
+    out
+}
 
 /// The fairness tallies.
 #[derive(Clone, Debug)]
@@ -51,6 +113,7 @@ impl Default for Tally {
 pub struct Casino {
     closes: Mutex<VecDeque<Json>>,
     tally: Mutex<Tally>,
+    presence: Mutex<VecDeque<Json>>,
 }
 
 fn amount(v: u128) -> Json {
@@ -58,6 +121,70 @@ fn amount(v: u128) -> Json {
 }
 
 impl Casino {
+    /// A block is final: keep its presence events.
+    pub fn observe_presence(&self, p: &Published) {
+        let mut kept = self.presence.lock().unwrap();
+        for e in presence_events(p) {
+            kept.push_front(e);
+        }
+        kept.truncate(PRESENCE_KEPT);
+    }
+
+    /// The `presence` read: who is present at a casino game now (an account with a book accepted
+    /// or settled there in the last `PRESENT_MS`, by the casino layer's leaf, with its key) and
+    /// the game's latest presence events, newest first. No amount.
+    pub fn presence(&self, chain: &Chain, game: GameId) -> Json {
+        let now = chain.kernel.time_ms;
+        let here = chain.houses.present_at(game, now).into_iter().map(|(a, p)| {
+            Json::obj([
+                ("account", Json::from(hex(&a.0))),
+                ("acceptedHeight", num(p.accepted_height)),
+                ("settledHeight", num(p.settled_height)),
+                ("seenMs", Json::from(p.seen_ms.to_string())),
+                (
+                    "key",
+                    Json::from(hex(&exec::house_key(&mine_house::state::presence_key(&a)))),
+                ),
+            ])
+        });
+        let recent = self
+            .presence
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e.get("game").and_then(Json::as_int) == Some(i64::from(game.0)))
+            .take(64)
+            .cloned()
+            .collect();
+        Json::obj([
+            ("t", Json::from("presence")),
+            ("height", num(chain.kernel.height)),
+            ("timeMs", Json::from(now.to_string())),
+            ("game", num(game.0)),
+            ("presentMs", Json::from(mine_house::state::PRESENT_MS.to_string())),
+            ("present", Json::Arr(here.collect())),
+            ("recent", Json::Arr(recent)),
+            ("source", Json::from("present: the casino layer's leaves; recent: the gateway's count of the blocks it saw")),
+        ])
+    }
+
+    /// The `jackpot` read: a game's pool with its key, and the exact chance a book of `stake`
+    /// would win it now.
+    pub fn jackpot(&self, chain: &Chain, game: GameId, stake: Option<u128>) -> Json {
+        let pool = chain
+            .kernel
+            .house_pools
+            .get(&game)
+            .map_or(Json::Null, |p| mine_house::view::pool(game, p, stake));
+        Json::obj([
+            ("t", Json::from("jackpot")),
+            ("height", num(chain.kernel.height)),
+            ("game", num(game.0)),
+            ("pool", pool),
+            ("key", Json::from(hex(&exec::jackpot_key(game)))),
+        ])
+    }
+
     /// A block is final: keep its closes and count its settled books.
     pub fn observe(&self, chain: &Chain, notes: &[Note]) {
         let mut closes = self.closes.lock().unwrap();
@@ -169,6 +296,23 @@ impl Casino {
                 Json::Arr(self.closes.lock().unwrap().iter().cloned().collect()),
             ),
             ("fairness", self.fairness()),
+            (
+                "pools",
+                Json::Arr(
+                    k.house_pools
+                        .iter()
+                        .map(|(g, pool)| {
+                            let mut j = mine_house::view::pool(*g, pool, None);
+                            if let Json::Obj(fields) = &mut j {
+                                fields.insert("key".into(), Json::from(hex(&exec::jackpot_key(*g))));
+                            }
+                            j
+                        })
+                        .collect(),
+                ),
+            ),
+            ("hearth", mine_house::view::hearth(&k.hearth)),
+            ("hearthKey", Json::from(hex(&exec::hearth_key()))),
         ])
     }
 
@@ -237,6 +381,34 @@ impl Casino {
             (
                 "recentKey",
                 Json::from(hex(&exec::house_key(&mine_house::state::recent_key(&who)))),
+            ),
+            // The account's casino day: its net against the house and the C it paid since the last
+            // close, and what it may take from the Hearth now.
+            ("day", mine_house::view::day(&mine_kernel::hearth::today(k, &who))),
+            ("dayKey", Json::from(hex(&exec::day_key(&who)))),
+            (
+                "hearthDue",
+                Json::from(
+                    mine_kernel::hearth::due(&mine_kernel::hearth::today(k, &who))
+                        .min(k.hearth.balance)
+                        .to_string(),
+                ),
+            ),
+            (
+                "presence",
+                chain
+                    .houses
+                    .presence(&who)
+                    .map_or(Json::Null, |p| mine_house::view::presence(&p)),
+            ),
+            (
+                "presenceKey",
+                Json::from(hex(&exec::house_key(&mine_house::state::presence_key(&who)))),
+            ),
+            ("glow", mine_house::view::inbox(chain.houses.inbox(&who))),
+            (
+                "glowKey",
+                Json::from(hex(&exec::house_key(&mine_house::state::inbox_key(&who)))),
             ),
         ])
     }

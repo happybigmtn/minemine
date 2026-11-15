@@ -466,7 +466,7 @@ pub fn schema() -> Json {
                 call(10, "handoff", "chain", "handoff:bytes"),
                 call(20, "houseBet", "play", "game:u32 bets:count*(kind:u64 amount:u128); a casino book against the house (docs/build/HOUSE-API.md): game and kind from casino[].bets, each amount at least leastBet and a whole number of quantum, no kind twice; the node quotes it and the kernel admits it whole or refuses it whole; counted"),
                 call(21, "houseAct", "play", "round:u64 step:u32 action:u8; a choice in an open casino round at the step it waits at, checked by its game's rules and drawn from the seed of the view after its block; a choice that adds to the stake locks it from the round's own account; no game of this build takes one; nonce 0"),
-                call(22, "houseGlow", "play", "to:32 game:u32; a gift of glow, moving no MINE, to an account present at the same casino game as the signer (each with a book accepted or settled there in the last 120 s); kept in B+q (the pair's count) and B+w (the receiver's inbox); nonce 0"),
+                call(22, "houseGlow", "play", "to:32 game:u32 seq:u64 (any number, so that two gifts are two transactions); a gift of glow, moving no MINE, to an account present at the same casino game as the signer (each with a book accepted or settled there in the last 120 s); kept in B+q (the pair's count) and B+w (the receiver's inbox); nonce 0"),
             ]),
         ),
         (

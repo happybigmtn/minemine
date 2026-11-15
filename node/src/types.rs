@@ -437,6 +437,7 @@ impl Call {
                 w.u8(22);
                 w.fixed(&g.to.0);
                 w.u32(g.game.0);
+                w.u64(g.seq);
             }
             Call::Notice { change, epoch } => {
                 w.u8(14);
@@ -519,6 +520,7 @@ impl Call {
             22 => Call::HouseGlow(mine_house::HouseGlow {
                 to: mine_kernel::AccountId(r.arr()?),
                 game: mine_kernel::GameId(r.u32()?),
+                seq: r.u64()?,
             }),
             15 => Call::Claim {
                 minute: r.u64()?,

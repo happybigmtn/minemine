@@ -306,6 +306,7 @@ fn glow_passes_only_between_two_accounts_present_at_the_same_casino_game() {
         Call::HouseGlow(HouseGlow {
             to: account(to),
             game: BEACON,
+            seq: 0,
         })
     };
     // Nobody is present yet.

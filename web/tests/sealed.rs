@@ -69,6 +69,7 @@ impl Player {
             seat: self.seat,
             full: true,
             proofs: self.page.0.table().is_some(),
+            presence: false,
             watch: self.page.0.watch(),
         }
     }
