@@ -60,7 +60,21 @@ fn a_page_bets_reads_the_house_and_settles_its_edge_from_proven_leaves() {
 
     // The catalogue and a quote are the chain's own: Red at 10 MINE earns 10/19 EDGE.
     let games = Json::parse(&Page::casino_games()).unwrap();
-    assert_eq!(games.as_arr().unwrap().len(), 2);
+    // Roulette, Dragon Tiger and Ridge's Craps.
+    assert_eq!(games.as_arr().unwrap().len(), 3);
+    // A Ridge round replayed in the page by the chain's rules: Pass Line and YES 6 on a come-out
+    // 3 + 3 (byte 14): the Pass Line travels to 6, YES 6 wins 7:6.
+    let ridge = Json::parse(&Page::casino_craps(
+        r#"[{"kind":0,"amount":"10000000000000000000"},{"kind":7,"amount":"6000000000000000000"}]"#,
+        "0x0e",
+    ))
+    .unwrap();
+    assert_eq!(ridge.get("puck").and_then(Json::as_int), Some(6));
+    let lamps = ridge.get("lamps").unwrap().as_arr().unwrap();
+    assert_eq!(lamps[0].get("point").and_then(Json::as_int), Some(6));
+    assert_eq!(lamps[0].get("mayOdds"), Some(&Json::Bool(true)));
+    assert_eq!(lamps[1].get("back").and_then(Json::as_str), Some("13000000000000000000"));
+    assert!(Json::parse(&Page::casino_craps("[]", "0x0e")).unwrap().get("error").is_some());
     let red = Json::parse(&Page::casino_catalogue(100)).unwrap();
     let row = &red.get("bets").unwrap().as_arr().unwrap()[153];
     assert_eq!(row.get("label").and_then(Json::as_str), Some("Red"));
