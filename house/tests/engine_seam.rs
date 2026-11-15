@@ -7,8 +7,9 @@ use mine_core::keccak256;
 use mine_edge_rules::american_roulette::{Bet as RBet, Pocket};
 use mine_edge_rules::card::Card;
 use mine_edge_rules::dragon_tiger::Round as Deal;
-use mine_house::games::{self, dt, Bet, Target, DRAGON_TIGER, ROULETTE};
-use mine_house::round::{self, Drawn, SCALE};
+use mine_house::draw::Draws;
+use mine_house::games::{self, dt, roulette, Bet, DRAGON_TIGER, ROULETTE};
+use mine_house::round::{self, SCALE};
 use mine_kernel::MINE;
 use serde_json::Value;
 use std::path::PathBuf;
@@ -62,7 +63,7 @@ fn roulette_kind(v: &Value) -> u64 {
         "high" => RBet::High,
         k => panic!("target {k} is not in these fixtures"),
     };
-    games::roster().iter().position(|b| *b == bet).unwrap() as u64
+    roulette::roster().iter().position(|b| *b == bet).unwrap() as u64
 }
 
 #[test]
@@ -78,7 +79,7 @@ fn roulette_books_settle_to_the_engines_fixtures() {
                 amount: u128::from(b["stake_cents"].as_u64().unwrap()) * CENT,
             })
             .collect();
-        let drawn = Drawn::Pocket(pocket(&fx["round"]["number"]));
+        let drawn = [pocket(&fx["round"]["number"]).index()];
         let settled = round::settle(ROULETTE, &bets, &drawn).expect("a valid book");
         assert_eq!(
             settled.returned(),
@@ -107,10 +108,11 @@ fn card(v: &Value) -> Card {
 }
 
 fn dt_round(name: &str, fx: &Value) -> usize {
-    let drawn = Drawn::Cards(Deal {
+    let d = Deal {
         dragon: card(&fx["round"]["dragon"]),
         tiger: card(&fx["round"]["tiger"]),
-    });
+    };
+    let drawn = [d.dragon.rank, d.dragon.suit, d.tiger.rank, d.tiger.suit];
     // The casino offers Dragon, Tiger and Tie; the engine's Suited Tie is left out (G20), so the
     // book is the fixture's without it and its gross is the fixture's receipts for the three.
     let kind = |k: &str| match k {
@@ -150,9 +152,6 @@ fn dt_round(name: &str, fx: &Value) -> usize {
         // No receipts: the fixture's whole gross, less what its Suited Tie took by the engine.
         None => {
             let suited = fx["book"]["suited_tie"].as_u64().map_or(0, |v| {
-                let Drawn::Cards(d) = drawn else {
-                    unreachable!()
-                };
                 mine_edge_rules::dragon_tiger::settlement(
                     mine_edge_rules::dragon_tiger::Bet::SuitedTie,
                     u128::from(v) * CENT,
@@ -220,7 +219,7 @@ fn every_bets_c_is_its_par_sheet_edge_exactly() {
             .unwrap()
             .edge
     };
-    let five = games::roster()
+    let five = roulette::roster()
         .iter()
         .position(|b| *b == RBet::Five)
         .unwrap() as u64;
@@ -249,11 +248,11 @@ fn every_bets_c_is_its_par_sheet_edge_exactly() {
 
 #[test]
 fn a_books_maximum_profit_nets_its_bets_over_every_outcome() {
-    let red = games::roster()
+    let red = roulette::roster()
         .iter()
         .position(|b| *b == RBet::Red)
         .unwrap() as u64;
-    let black = games::roster()
+    let black = roulette::roster()
         .iter()
         .position(|b| *b == RBet::Black)
         .unwrap() as u64;
@@ -340,7 +339,7 @@ fn a_book_is_refused_whole_for_any_bad_bet() {
             }],
             "house/no-such-bet",
         ),
-        (games::CRAPS, vec![ok], "house/no-such-game"),
+        (mine_kernel::GameId(102), vec![ok], "house/no-such-game"),
     ] {
         assert_eq!(round::quote(game, &bets), Err(why));
     }
@@ -374,10 +373,10 @@ fn roulette_pockets_from_the_seed_match_their_exact_chances() {
     let n = 38_000u64;
     let mut counts = [0u64; 38];
     for i in 0..n {
-        match round::draw(ROULETTE, &seed(i), i).unwrap() {
-            Drawn::Pocket(p) => counts[p.index() as usize] += 1,
-            _ => unreachable!(),
-        }
+        let drawn = games::game(ROULETTE)
+            .unwrap()
+            .draw(&mut Draws::new(seed(i), i, 0));
+        counts[drawn[0] as usize] += 1;
     }
     let expected = vec![n as f64 / 38.0; 38];
     // 37 degrees of freedom: the 0.1% critical value is 69.35.
@@ -392,9 +391,10 @@ fn dragon_tiger_deals_from_the_seed_match_a_fresh_shoes_exact_chances() {
     let n = 41_500u64;
     let (mut classes, mut ranks) = ([0u64; 4], [0u64; 13]);
     for i in 0..n {
-        let Drawn::Cards(d) = round::draw(DRAGON_TIGER, &seed(i), i).unwrap() else {
-            unreachable!()
-        };
+        let drawn = games::game(DRAGON_TIGER)
+            .unwrap()
+            .draw(&mut Draws::new(seed(i), i, 0));
+        let d = games::dragon_tiger::deal_of(&drawn).unwrap();
         let class = match d.dragon.rank.cmp(&d.tiger.rank) {
             std::cmp::Ordering::Greater => 0,
             std::cmp::Ordering::Less => 1,
@@ -450,14 +450,66 @@ fn a_round_is_its_draw_settled_and_never_returns_over_its_quote() {
         };
         let q = round::quote(game, &bets).unwrap();
         let settled = round::play(game, i, &bets, &s).unwrap();
-        let drawn = round::draw(game, &s, i).unwrap();
+        let drawn = games::game(game).unwrap().draw(&mut Draws::new(s, i, 0));
         assert_eq!(settled, round::settle(game, &bets, &drawn).unwrap());
         assert!(settled.returned() <= q.stake + q.max_profit);
         assert!(q.cost <= q.stake);
-        // The targets are the engine's, one for each bet.
-        assert!(bets.iter().all(|b| matches!(
-            (game, games::target(game, b.kind)),
-            (ROULETTE, Some(Target::Roulette(_))) | (DRAGON_TIGER, Some(Target::DragonTiger(_)))
-        )));
+        assert_eq!(q.most_stake, q.stake, "a round of one draw never raises");
     }
+}
+
+#[test]
+fn a_huge_amount_is_refused_and_never_panics() {
+    // CASINO-GRILL finding 2: a book's amounts are summed and multiplied checked, and no bet or
+    // book may stake more than all the MINE there is.
+    let biggest = u128::MAX / CENT * CENT;
+    let supply = games::MOST_STAKE;
+    assert_eq!(supply, 1_000_000_000 * MINE);
+    for (game, kind) in [(ROULETTE, 0u64), (ROULETTE, 153), (DRAGON_TIGER, dt::TIE)] {
+        for amount in [biggest, u128::MAX, supply + CENT] {
+            let book = [Bet { kind, amount }];
+            assert_eq!(round::quote(game, &book), Err("house/stake"), "{amount}");
+            assert_eq!(round::play(game, 1, &book, &seed(1)), None);
+        }
+        // All the supply on one bet is a book, and its figures do not overflow.
+        let q = round::quote(
+            game,
+            &[Bet {
+                kind,
+                amount: supply,
+            }],
+        )
+        .unwrap();
+        assert_eq!(q.stake, supply);
+        assert!(round::play(
+            game,
+            1,
+            &[Bet {
+                kind,
+                amount: supply
+            }],
+            &seed(1)
+        )
+        .is_some());
+    }
+    // Bets each under the bound whose sum is over it are refused whole.
+    let half = supply / 2 + CENT;
+    let book = [
+        Bet {
+            kind: 151,
+            amount: half,
+        },
+        Bet {
+            kind: 152,
+            amount: half,
+        },
+    ];
+    assert_eq!(round::quote(ROULETTE, &book), Err("house/stake"));
+    let many: Vec<Bet> = (0..48)
+        .map(|k| Bet {
+            kind: k,
+            amount: biggest,
+        })
+        .collect();
+    assert_eq!(round::quote(ROULETTE, &many), Err("house/stake"));
 }

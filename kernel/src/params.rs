@@ -372,6 +372,12 @@ pub struct HouseParams {
     pub sunset_day: u64,
     /// A1: a book's maximum profit at most this share of K, in basis points: 200.
     pub book_bps: u32,
+    /// A1 for a book holding any bet whose top return is above 100 times its stake: 50, 0.5%
+    /// of K (`docs/build/CASINO-SPEC.md`, Revision 3, "Limits").
+    pub long_book_bps: u32,
+    /// A2 summed across all tables: the whole casino's maximum profit accepted in an hour at
+    /// most this share of K: 1,000.
+    pub casino_hour_bps: u32,
     /// A2: maximum profit accepted at a table in an hour at most this share of K: 1,000.
     pub table_hour_bps: u32,
     /// A3: open maximum profit at a table at most this share of K: 1,000.
@@ -383,8 +389,9 @@ pub struct HouseParams {
     /// The casino games switched on at genesis: bit `i` is game `house::CASINO_FIRST + i`
     /// (G24). Each later slice of the casino switches its game on here when it lands.
     pub games: u32,
-    /// A book still open this long after acceptance is returned whole: an hour. Books settle in
-    /// seconds; this bounds a fault of the house layer only.
+    /// A book still open this long after acceptance, with no outcome of it yet, is returned
+    /// whole: an hour. Books are drawn in seconds; this bounds a fault of the house layer only,
+    /// and never touches a round any outcome of which exists.
     pub round_max_ms: u64,
 }
 
@@ -400,6 +407,8 @@ impl HouseParams {
             genesis_stake: 17_680_000 * MINE,
             sunset_day: 1_825,
             book_bps: 200,
+            long_book_bps: 50,
+            casino_hour_bps: 1_000,
             table_hour_bps: 1_000,
             table_open_bps: 1_000,
             open_bps: 10_000,
@@ -720,9 +729,16 @@ impl Params {
         let h = &self.house;
         if h.tier2_from > h.tier3_from
             || h.min_stake == 0
-            || [h.book_bps, h.table_hour_bps, h.table_open_bps, h.open_bps]
-                .iter()
-                .any(|b| *b > 10_000)
+            || [
+                h.book_bps,
+                h.long_book_bps,
+                h.casino_hour_bps,
+                h.table_hour_bps,
+                h.table_open_bps,
+                h.open_bps,
+            ]
+            .iter()
+            .any(|b| *b > 10_000)
         {
             return Err("house mode's tiers are out of order, its least stake is zero, or a limit passes the whole");
         }

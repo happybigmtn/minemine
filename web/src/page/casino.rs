@@ -142,11 +142,7 @@ impl Page {
     }
 
     /// The proven leaf of a gateway's `read` reply for `key`, or why not.
-    fn proven(
-        &mut self,
-        key: &[u8],
-        reply: &str,
-    ) -> Result<Proven, String> {
+    fn proven(&mut self, key: &[u8], reply: &str) -> Result<Proven, String> {
         let reply = Json::parse(reply).map_err(|_| "not JSON".to_string())?;
         let reply = mine_light::mining::Reply::parse(&reply, key)?;
         Ok(
@@ -231,8 +227,11 @@ impl Page {
             let list = Json::parse(closes).map_err(|_| "the closes are not JSON".to_string())?;
             // The days the stored leaf needs, derived here and never taken from the gateway:
             // each must come back once, proven present or proven absent, and no other.
-            let mut needed: std::collections::BTreeSet<u64> =
-                stored.pending.iter().flat_map(|(d, _)| [*d, d + 1]).collect();
+            let mut needed: std::collections::BTreeSet<u64> = stored
+                .pending
+                .iter()
+                .flat_map(|(d, _)| [*d, d + 1])
+                .collect();
             let mut map = mine_kernel::store::Map::new();
             for c in list.as_arr().ok_or("the closes are not a list")? {
                 let day = c
@@ -306,21 +305,9 @@ impl Page {
         let out = (|| -> Result<Json, String> {
             let list = bets_of(bets)?;
             let o = parse_hex(outcome).ok_or("the outcome is not hex")?;
-            let drawn = match (GameId(game), o.as_slice()) {
-                (mine_house::games::ROULETTE, [p]) if *p < 38 => mine_house::round::Drawn::Pocket(
-                    mine_edge_rules::american_roulette::Pocket::from_index(*p),
-                ),
-                (mine_house::games::DRAGON_TIGER, [a, b, c, d]) => {
-                    let card = |rank, suit| mine_edge_rules::card::Card { rank, suit };
-                    mine_house::round::Drawn::Cards(mine_edge_rules::dragon_tiger::Round {
-                        dragon: card(*a, *b),
-                        tiger: card(*c, *d),
-                    })
-                }
-                _ => return Err("not an outcome of this game".into()),
-            };
-            let s =
-                mine_house::round::settle(GameId(game), &list, &drawn).ok_or("not a valid book")?;
+            // The rules take the outcome as their input: any game's, by its own module.
+            let s = mine_house::round::settle(GameId(game), &list, &o)
+                .ok_or("not a valid book, or not an outcome of this game")?;
             Ok(Json::obj([
                 (
                     "returns",
@@ -363,23 +350,29 @@ impl Page {
             };
             let game = GameId(game);
             let on = mine_kernel::house::game_bit(game).is_some_and(|b| house.games & b != 0);
-            let room = if on {
-                mine_kernel::house::headroom_of(
-                    &HouseParams::settled(),
-                    &house,
-                    table,
-                    mine_kernel::house::hour_at(genesis_ms, time_ms),
-                )
-            } else {
-                0
+            let room = |long: bool| {
+                if on {
+                    mine_kernel::house::headroom_of(
+                        &HouseParams::settled(),
+                        &house,
+                        table,
+                        mine_kernel::house::hour_at(genesis_ms, time_ms),
+                        long,
+                    )
+                } else {
+                    0
+                }
             };
+            // A bet above 100 times is held to A1 at 0.5%.
             let largest: BTreeMap<u64, u128> = mine_house::games::catalogue(game)
                 .iter()
                 .map(|e| {
-                    let most = room / e.pays.max(1);
+                    let long = e.pays + 1 > mine_kernel::house::LONG_RETURN;
+                    let most = (room(long) / e.pays.max(1)).min(mine_house::games::MOST_STAKE);
                     (e.kind, most - most % mine_house::games::QUANTUM)
                 })
                 .collect();
+            let room = room(false);
             Ok(Json::obj([
                 ("on", Json::Bool(on)),
                 ("headroom", Json::from(room.to_string())),

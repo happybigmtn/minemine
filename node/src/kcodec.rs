@@ -424,18 +424,33 @@ pub fn tx_body(w: &mut Writer, body: &TxBody) {
             round,
             game,
             stake,
+            most_stake,
             max_profit,
             cost,
             cost_frac,
+            long,
+            shared,
+            exposure,
         } => {
             w.u8(25);
             w.u64(*round);
             w.u32(game.0);
             w.u128(*stake);
+            w.u128(*most_stake);
             w.u128(*max_profit);
             w.u128(*cost);
             w.u128(*cost_frac);
+            w.bool(*long);
+            match shared {
+                None => w.u8(0),
+                Some(id) => {
+                    w.u8(1);
+                    w.u64(*id);
+                }
+            }
+            w.u128(*exposure);
         }
+
         TxBody::HouseClaim => w.u8(26),
         TxBody::FwdOpen {
             side: s,
@@ -746,10 +761,19 @@ pub fn read_tx_body(r: &mut Reader<'_>) -> Option<TxBody> {
             round: r.u64()?,
             game: mine_kernel::GameId(r.u32()?),
             stake: r.u128()?,
+            most_stake: r.u128()?,
             max_profit: r.u128()?,
             cost: r.u128()?,
             cost_frac: r.u128()?,
+            long: r.bool()?,
+            shared: match r.u8()? {
+                0 => None,
+                1 => Some(r.u64()?),
+                _ => return None,
+            },
+            exposure: r.u128()?,
         },
+
         26 => TxBody::HouseClaim,
         21 => TxBody::FwdOpen {
             side: read_side(r)?,
@@ -1239,6 +1263,7 @@ pub fn globals(s: &State) -> Vec<u8> {
         // `house_close`).
         house: _,
         house_rounds: _,
+        house_shared: _,
         house_queue: _,
         house_tables: _,
         house_edge: _,
@@ -1657,6 +1682,8 @@ pub fn house_bank(b: &mine_kernel::HouseBank) -> Vec<u8> {
         w.u128(v);
     }
     w.u32(b.games);
+    w.u64(b.hour);
+    w.u128(b.hour_profit);
     w.0
 }
 
@@ -1684,22 +1711,63 @@ pub fn read_house_bank(bytes: &[u8]) -> Option<mine_kernel::HouseBank> {
         committed: r.u128()?,
         claimed: r.u128()?,
         games: r.u32()?,
+        hour: r.u64()?,
+        hour_profit: r.u128()?,
     };
     r.done().then_some(b)
 }
 
-/// An open book's money, as the kernel holds it: the account, the game, the stake, the frozen
-/// maximum profit, C whole and its remainder, and the time it opened.
+/// An open book's money, as the kernel holds it: the account, the game, the stake, the most it
+/// may grow to, the frozen maximum profit, C whole and its remainder, the time it opened, whether
+/// an outcome of it exists (1 byte), its shared round (1 byte, then 8 if any), and whether it
+/// holds a long shot (1 byte).
 pub fn house_round(x: &mine_kernel::HouseRound) -> Vec<u8> {
     let mut w = Writer::default();
     w.fixed(&x.account.0);
     w.u32(x.game.0);
     w.u128(x.stake);
+    w.u128(x.most_stake);
     w.u128(x.max_profit);
     w.u128(x.cost);
     w.u128(x.cost_frac);
     w.u64(x.opened_ms);
+    w.bool(x.decided);
+    match x.shared {
+        None => w.u8(0),
+        Some(id) => {
+            w.u8(1);
+            w.u64(id);
+        }
+    }
+    w.bool(x.long);
     w.0
+}
+
+/// An open shared round's leaf: the game (4), its exposure (16), its open books (4), whether any
+/// holds a long shot (1), and what its settled books lost and won (16 each).
+pub fn house_shared(x: &mine_kernel::SharedRound) -> Vec<u8> {
+    let mut w = Writer::default();
+    w.u32(x.game.0);
+    w.u128(x.exposure);
+    w.u32(x.books);
+    w.bool(x.long);
+    w.u128(x.won);
+    w.u128(x.lost);
+    w.0
+}
+
+/// An open shared round from its leaf.
+pub fn read_house_shared(bytes: &[u8]) -> Option<mine_kernel::SharedRound> {
+    let mut r = Reader::new(bytes);
+    let x = mine_kernel::SharedRound {
+        game: mine_kernel::GameId(r.u32()?),
+        exposure: r.u128()?,
+        books: r.u32()?,
+        long: r.bool()?,
+        won: r.u128()?,
+        lost: r.u128()?,
+    };
+    r.done().then_some(x)
 }
 
 /// An open book's money from its leaf.
@@ -1709,10 +1777,18 @@ pub fn read_house_round(bytes: &[u8]) -> Option<mine_kernel::HouseRound> {
         account: AccountId(r.arr()?),
         game: mine_kernel::GameId(r.u32()?),
         stake: r.u128()?,
+        most_stake: r.u128()?,
         max_profit: r.u128()?,
         cost: r.u128()?,
         cost_frac: r.u128()?,
         opened_ms: r.u64()?,
+        decided: r.bool()?,
+        shared: match r.u8()? {
+            0 => None,
+            1 => Some(r.u64()?),
+            _ => return None,
+        },
+        long: r.bool()?,
     };
     r.done().then_some(x)
 }

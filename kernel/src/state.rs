@@ -269,25 +269,62 @@ pub struct HouseBank {
     pub claimed: Amount,
     /// The casino games switched on: bit `i` is game `house::CASINO_FIRST + i`.
     pub games: u32,
+    /// The hour `hour_profit` counts in.
+    pub hour: u64,
+    /// The maximum profit accepted at every table together in that hour: A2 summed across the
+    /// casino (`docs/build/CASINO-SPEC.md`, Revision 3, "Limits").
+    pub hour_profit: Amount,
 }
 
 /// An open house book: the account's stake locked, and what the house may have to pay.
+///
+/// A round may stay open across calls (`docs/build/HOUSE-API.md`, "Rounds"): its worst case is
+/// reserved at acceptance (`max_profit` over every path, `most_stake` the most its stake may
+/// grow to by the player's later choices), each step credits C on what is then at risk, and
+/// once any outcome exists (`decided`) nothing refunds it: it settles by its game's rule.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HouseRound {
     /// The account that bet. A book pays only it.
     pub account: AccountId,
     /// The game.
     pub game: GameId,
-    /// The stake, locked principal: ordinary MINE, always.
+    /// The stake, locked principal: ordinary MINE, always. It grows only by the player's own
+    /// raises (a double, a split), never past `most_stake`.
     pub stake: Amount,
-    /// The most profit the book can win, frozen at acceptance.
+    /// The most the stake may grow to, frozen at acceptance.
+    pub most_stake: Amount,
+    /// The most profit the book can win over every path, frozen at acceptance.
     pub max_profit: Amount,
-    /// Its expected cost C in whole units, frozen at acceptance; zero for a book that earns none.
+    /// Its expected cost C so far in whole units: what acceptance and each step credited.
     pub cost: Amount,
     /// The rest of C, in 10^-18 of a unit.
     pub cost_frac: u128,
     /// The time of the block that accepted it.
     pub opened_ms: u64,
+    /// Whether any outcome of it exists: from then on it is never returned whole.
+    pub decided: bool,
+    /// The shared round it is a book of, if any: its exposure is the shared round's.
+    pub shared: Option<u64>,
+    /// Whether one of its bets returns more than 100 times its stake (A1 at 0.5%).
+    pub long: bool,
+}
+
+/// A round that many books join, everyone watching one outcome (`docs/build/HOUSE-API.md`,
+/// "Shared rounds"): the books are one exposure for A1 and A3.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct SharedRound {
+    /// The game.
+    pub game: GameId,
+    /// The most profit all its books together can win over every outcome, as A1 to A4 count it.
+    pub exposure: Amount,
+    /// Its open books.
+    pub books: u32,
+    /// Whether any of its books holds a bet above 100 times.
+    pub long: bool,
+    /// Stakes its settled books lost to the house.
+    pub won: Amount,
+    /// Profit its settled books won from the house.
+    pub lost: Amount,
 }
 
 /// A winner's unpaid profit, waiting in the queue.
@@ -783,6 +820,8 @@ pub struct State {
     pub house: HouseBank,
     /// Open house books, by number.
     pub house_rounds: Map<u64, HouseRound>,
+    /// Open shared rounds, by the number of their first book.
+    pub house_shared: Map<u64, SharedRound>,
     /// The payout queue, by entry number, oldest first.
     pub house_queue: Map<u64, Queued>,
     /// Each table's open exposure.
@@ -879,6 +918,7 @@ impl State {
             rewards: 0,
             house: HouseBank::default(),
             house_rounds: Map::new(),
+            house_shared: Map::new(),
             house_queue: Map::new(),
             house_tables: Map::new(),
             house_edge: Map::new(),

@@ -107,6 +107,8 @@ pub fn params(p: &Params) -> Json {
                 ("genesisStake", amount(p.house.genesis_stake)),
                 ("sunsetDay", Json::from(p.house.sunset_day.to_string())),
                 ("bookBps", Json::from(p.house.book_bps)),
+                ("longBookBps", Json::from(p.house.long_book_bps)),
+                ("casinoHourBps", Json::from(p.house.casino_hour_bps)),
                 ("tableHourBps", Json::from(p.house.table_hour_bps)),
                 ("tableOpenBps", Json::from(p.house.table_open_bps)),
                 ("openBps", Json::from(p.house.open_bps)),

@@ -363,6 +363,7 @@ fn kernel_key(key: &KernelKey) -> Vec<u8> {
         KernelKey::Settled(contract) => key2(b"kz", &contract.to_be_bytes()),
         KernelKey::HouseBank => house_bank_key(),
         KernelKey::HouseRound(id) => house_round_key(*id),
+        KernelKey::HouseShared(id) => house_shared_key(*id),
         KernelKey::HouseQueue(entry) => house_queue_key(*entry),
         KernelKey::HouseTable(game) => house_exposure_key(*game),
         KernelKey::HouseEdge(id) => edge_key(id),
@@ -398,6 +399,7 @@ fn kernel_leaf(k: &Kernel, key: &KernelKey) -> Option<Vec<u8>> {
         KernelKey::Settled(contract) => k.settled.get(contract).map(kcodec::settled),
         KernelKey::HouseBank => Some(kcodec::house_bank(&k.house)),
         KernelKey::HouseRound(id) => k.house_rounds.get(id).map(kcodec::house_round),
+        KernelKey::HouseShared(id) => k.house_shared.get(id).map(kcodec::house_shared),
         KernelKey::HouseQueue(entry) => k.house_queue.get(entry).map(kcodec::house_queued),
         KernelKey::HouseTable(game) => k.house_tables.get(game).map(kcodec::house_exposure),
         KernelKey::HouseEdge(id) => k.house_edge.get(id).map(kcodec::edge_account),
@@ -415,6 +417,11 @@ pub fn house_bank_key() -> Vec<u8> {
 /// The key of an open book's money, as the kernel holds it.
 pub fn house_round_key(id: u64) -> Vec<u8> {
     key2(b"kq", &id.to_be_bytes())
+}
+
+/// The key of an open shared round's exposure, by its first book's number.
+pub fn house_shared_key(id: u64) -> Vec<u8> {
+    key2(b"kr", &id.to_be_bytes())
 }
 
 /// The key of a waiting winner's leaf, by its queue entry.
@@ -1187,6 +1194,11 @@ impl Chain {
                 .map(|(id, x)| (house_round_key(*id), kcodec::house_round(x))),
         );
         out.extend(
+            k.house_shared
+                .iter()
+                .map(|(id, x)| (house_shared_key(*id), kcodec::house_shared(x))),
+        );
+        out.extend(
             k.house_queue
                 .iter()
                 .map(|(e, q)| (house_queue_key(*e), kcodec::house_queued(q))),
@@ -1313,6 +1325,10 @@ impl Chain {
                 .house_rounds
                 .get(&u64::from_be_bytes(rest.try_into().ok()?))
                 .map(kcodec::house_round),
+            [b'k', b'r', rest @ ..] => k
+                .house_shared
+                .get(&u64::from_be_bytes(rest.try_into().ok()?))
+                .map(kcodec::house_shared),
             [b'k', b'x', rest @ ..] => k
                 .house_queue
                 .get(&u64::from_be_bytes(rest.try_into().ok()?))
@@ -1840,10 +1856,18 @@ impl Chain {
                                 next: after,
                                 seeds: &next.seeds,
                             };
-                            next.houses
-                                .act(&signer, act, &ctx)
-                                .map(|()| None)
-                                .map_err(Into::into)
+                            match next.houses.act(&signer, act, &ctx) {
+                                Err(why) => Err(why.into()),
+                                Ok(None) => Ok(None),
+                                // A choice that adds to the stake (a double, a split): the
+                                // kernel locks it from the round's own account, or refuses it
+                                // and the round waits for another choice.
+                                Ok(Some(input)) => {
+                                    items.push(Item::Table(input));
+                                    next.houses.raised(items.len() - 1, act.round);
+                                    Ok(None)
+                                }
+                            }
                         }
                     }
                     // An owner is added only with its agreement, which the call that carries
@@ -2145,7 +2169,8 @@ impl Chain {
         }
         let refused_at: BTreeSet<usize> = refused.keys().copied().collect();
         next.tables.after(&next.kernel, &refused_at);
-        next.houses.after(&refused_at, &effects, block.height);
+        next.houses
+            .after(&refused_at, &effects, block.height, block.timestamp);
         for (index, lobby, who, commit, game) in entered {
             if !refused.contains_key(&index) {
                 next.tables

@@ -171,12 +171,31 @@ fn check_house(s: &State) -> Result<(), Breach> {
     }
     let mut open: Amount = 0;
     let mut tables: BTreeMap<crate::types::GameId, Amount> = BTreeMap::new();
+    let mut books: BTreeMap<u64, u32> = BTreeMap::new();
     for (id, round) in &s.house_rounds {
         if *id >= bank.next_round {
             return bad("a book is numbered past the next");
         }
-        open = add(open, round.max_profit);
-        *tables.entry(round.game).or_insert(0) += round.max_profit;
+        if round.stake > round.most_stake {
+            return bad("a book's stake grew past its most");
+        }
+        match round.shared {
+            None => {
+                open = add(open, round.max_profit);
+                *tables.entry(round.game).or_insert(0) += round.max_profit;
+            }
+            Some(sid) => *books.entry(sid).or_insert(0) += 1,
+        }
+    }
+    for (sid, sh) in &s.house_shared {
+        if books.remove(sid) != Some(sh.books) || sh.books == 0 {
+            return bad("a shared round's books are not its open books");
+        }
+        open = add(open, sh.exposure);
+        *tables.entry(sh.game).or_insert(0) += sh.exposure;
+    }
+    if !books.is_empty() {
+        return bad("a book names a shared round that is not open");
     }
     if open != bank.open_profit {
         return bad("open exposure is not the open books'");
@@ -750,7 +769,10 @@ pub fn check_block(before: &State, after: &State, effects: &[Effect]) -> Result<
                 }
             }
             Effect::HouseReturned { round, .. } => {
-                if after.house_rounds.contains_key(round) {
+                // 17. A round any outcome of which exists is never returned whole.
+                if after.house_rounds.contains_key(round)
+                    || before.house_rounds.get(round).is_some_and(|r| r.decided)
+                {
                     return Err(Breach::House("a returned round is still open"));
                 }
             }
@@ -991,6 +1013,20 @@ pub fn check_block(before: &State, after: &State, effects: &[Effect]) -> Result<
     for (id, round) in &before.house_rounds {
         match after.house_rounds.get(id) {
             Some(same) if same == round => {}
+            // A step may mark it decided and credit C; a raise may grow its stake. Nothing else
+            // of an open round ever changes, and nothing goes back.
+            Some(now)
+                if effects.iter().any(|e| matches!(e, Effect::HouseStepped { round, .. } | Effect::HouseRaised { round, .. } if round == id))
+                    && now.account == round.account
+                    && now.game == round.game
+                    && now.most_stake == round.most_stake
+                    && now.max_profit == round.max_profit
+                    && now.opened_ms == round.opened_ms
+                    && now.shared == round.shared
+                    && now.long == round.long
+                    && now.stake >= round.stake
+                    && (now.decided || !round.decided)
+                    && (now.cost, now.cost_frac) >= (round.cost, round.cost_frac) => {}
             Some(_) => return Err(Breach::House("an open round changed")),
             None => {
                 let accounted = effects.iter().any(|e| matches!(e, Effect::HouseSettled { round, .. } | Effect::HouseReturned { round, .. } if round == id));

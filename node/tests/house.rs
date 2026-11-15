@@ -78,7 +78,7 @@ fn a_roulette_book_settles_from_the_next_views_seed_and_earns_its_edge() {
     assert_eq!(sim.chain.kernel.house.cash, 100_000_000 * MINE);
     let before = sim.chain.kernel.accounts[&who].mine;
     // Straight up on 17 and Red, a MINE each.
-    let seventeen = mine_house::games::roster()
+    let seventeen = mine_house::games::roulette::roster()
         .iter()
         .position(|b| {
             *b == mine_edge_rules::american_roulette::Bet::Straight(
@@ -88,7 +88,7 @@ fn a_roulette_book_settles_from_the_next_views_seed_and_earns_its_edge() {
         .unwrap() as u64;
     let red = 153;
     assert_eq!(
-        mine_house::games::roster()[red as usize],
+        mine_house::games::roulette::roster()[red as usize],
         mine_edge_rules::american_roulette::Bet::Red
     );
     let txs = sim.sign(vec![(
@@ -124,7 +124,7 @@ fn a_roulette_book_settles_from_the_next_views_seed_and_earns_its_edge() {
                 amount: MINE,
             },
         ],
-        &mine_house::round::Drawn::Pocket(pocket),
+        &[pocket.index()],
     )
     .unwrap();
     assert_eq!(record.returns, expect.returns, "the engine's settlement");
@@ -178,10 +178,11 @@ fn a_dragon_tiger_book_settles_by_the_engines_rule() {
     let record = sim.chain.houses.recent(&who)[0].clone();
     let o = &record.outcome;
     let card = |rank, suit| mine_edge_rules::card::Card { rank, suit };
-    let drawn = mine_house::round::Drawn::Cards(mine_edge_rules::dragon_tiger::Round {
+    let d = mine_edge_rules::dragon_tiger::Round {
         dragon: card(o[0], o[1]),
         tiger: card(o[2], o[3]),
-    });
+    };
+    let drawn = [d.dragon.rank, d.dragon.suit, d.tiger.rank, d.tiger.suit];
     let list: Vec<Bet> = bets
         .iter()
         .map(|&(kind, amount)| Bet { kind, amount })
@@ -205,9 +206,13 @@ fn a_bare_kernel_book_and_a_bad_book_are_refused() {
         round: 0,
         game: ROULETTE,
         stake: MINE,
+        most_stake: MINE,
         max_profit: 0,
         cost: MINE,
         cost_frac: 0,
+        long: false,
+        shared: None,
+        exposure: 0,
     };
     let txs = sim.sign(vec![(&player, Call::Kernel(body))]);
     let out = sim.block(200, txs);

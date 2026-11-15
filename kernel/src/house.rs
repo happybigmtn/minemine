@@ -6,8 +6,12 @@
 //!   standard game's payout, edge included; nothing here changes a payout. A book returns at most
 //!   its stake and the maximum profit frozen when it was accepted.
 //! - **Admission refuses whole books (A1 to A4).** With capacity `K = max(K_min, E)`: a book's
-//!   maximum profit at most 2% of K, a table's accepted in the hour at most 10%, a table's open
-//!   at most 10%, all open at most K. Stage 1 has no Lundberg buffer or certificate (A5, A6):
+//!   maximum profit at most 2% of K (0.5% for a book with a bet above 100 times), a table's
+//!   accepted in the hour at most 10% and the whole casino's at most 10%, a table's open at most
+//!   10%, all open at most K. No bet returns more than 1,000 times its stake.
+//! - **Rounds may stay open.** A book reserves its worst case at acceptance; each step credits C
+//!   on what is then at risk; once an outcome exists nothing returns it whole. Books of a
+//!   shared round, everyone watching one outcome, are one exposure. Stage 1 has no Lundberg buffer or certificate (A5, A6):
 //!   `K` has no three days of income in it and the floor is the donated floor K0.
 //! - **Winners are never cut.** The stake comes back first; profit is paid from house cash, and
 //!   what cash cannot pay waits in a strict first-in, first-out queue that every MINE the house
@@ -30,7 +34,7 @@
 use crate::effect::{Effect, Refusal, Returned};
 use crate::num::{add, div_rem_wide, mul_div, mul_wide, part, sub, Amount};
 use crate::params::HouseParams;
-use crate::state::{EdgeAccount, Exposure, HouseBank, HouseRound, Queued, State};
+use crate::state::{EdgeAccount, Exposure, HouseBank, HouseRound, Queued, SharedRound, State};
 use crate::types::{AccountId, GameId};
 
 /// 10^18: the scale of the reward index and of every sub-unit remainder.
@@ -104,23 +108,68 @@ pub fn hour_at(genesis_ms: u64, time_ms: u64) -> u64 {
     (time_ms - genesis_ms.min(time_ms)) / 3_600_000
 }
 
-/// Which admission rule a book of `max_profit` at `game` would break now, if any: 1 to 4.
-pub fn admission(s: &State, game: GameId, max_profit: Amount) -> Option<u8> {
-    let p = s.params.house;
-    let k = capacity(s);
-    let table = s.house_tables.get(&game).copied().unwrap_or_default();
-    let hour = if table.hour == hour_of(s) {
-        table.hour_profit
+/// The most any bet may return, its stake included, as a multiple of its stake: 1,000 in v1
+/// (`docs/build/CASINO-SPEC.md`, Revision 3, "Limits"). A book's maximum profit is at most
+/// `TOP_RETURN - 1` times the most it may stake.
+pub const TOP_RETURN: u128 = 1_000;
+
+/// A bet whose top return is above this multiple of its stake is a long shot: its book is held
+/// to A1 at `long_book_bps`, not `book_bps`.
+pub const LONG_RETURN: u128 = 100;
+
+/// A book as the house layer quotes it and the kernel admits it (`TxBody::HouseBet`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Book {
+    /// Its number.
+    pub round: u64,
+    /// The game.
+    pub game: GameId,
+    /// Its stake now.
+    pub stake: Amount,
+    /// The most its stake may grow to.
+    pub most_stake: Amount,
+    /// Its worst case: the most profit over every path.
+    pub max_profit: Amount,
+    /// C credited at acceptance, whole units.
+    pub cost: Amount,
+    /// The rest, in 10^-18 of a unit.
+    pub cost_frac: u128,
+    /// Whether it holds a bet above `LONG_RETURN`.
+    pub long: bool,
+    /// The shared round it joins.
+    pub shared: Option<u64>,
+    /// The shared round's exposure with it, or its own maximum profit.
+    pub exposure: Amount,
+}
+
+/// The A2 counts an hour carries: what was accepted in it, or zero for an older hour.
+fn in_hour(hour: u64, profit: Amount, now: u64) -> Amount {
+    if hour == now {
+        profit
     } else {
         0
-    };
-    if max_profit > part(k, p.book_bps) {
+    }
+}
+
+/// Which admission rule would refuse a book now, if any: 1 to 4. `whole` is the exposure A1
+/// judges (a book's maximum profit, or its shared round's with it), `added` what it adds to
+/// the open exposure and the hour's (the same, or the shared round's growth), and `long` whether
+/// A1 is the long shots' 0.5%. A2 holds table by table and summed across the casino.
+pub fn admission(s: &State, game: GameId, whole: Amount, added: Amount, long: bool) -> Option<u8> {
+    let p = s.params.house;
+    let k = capacity(s);
+    let now = hour_of(s);
+    let table = s.house_tables.get(&game).copied().unwrap_or_default();
+    let a1 = if long { p.long_book_bps } else { p.book_bps };
+    if whole > part(k, a1) {
         Some(1)
-    } else if add(hour, max_profit) > part(k, p.table_hour_bps) {
+    } else if add(in_hour(table.hour, table.hour_profit, now), added) > part(k, p.table_hour_bps)
+        || add(in_hour(s.house.hour, s.house.hour_profit, now), added) > part(k, p.casino_hour_bps)
+    {
         Some(2)
-    } else if add(table.open, max_profit) > part(k, p.table_open_bps) {
+    } else if add(table.open, added) > part(k, p.table_open_bps) {
         Some(3)
-    } else if add(s.house.open_profit, max_profit) > part(k, p.open_bps) {
+    } else if add(s.house.open_profit, added) > part(k, p.open_bps) {
         Some(4)
     } else {
         None
@@ -129,44 +178,42 @@ pub fn admission(s: &State, game: GameId, max_profit: Amount) -> Option<u8> {
 
 /// The most profit one more book at `game` could have and be admitted now: the least room under
 /// A1 to A4. A read shows it, divided by a bet's profit per unit, as the largest stake.
-pub fn headroom(s: &State, game: GameId) -> Amount {
+pub fn headroom(s: &State, game: GameId, long: bool) -> Amount {
     let table = s.house_tables.get(&game).copied().unwrap_or_default();
-    headroom_of(&s.params.house, &s.house, table, hour_of(s))
+    headroom_of(&s.params.house, &s.house, table, hour_of(s), long)
 }
 
 /// [`headroom`] from the house's leaf, a game's exposure leaf and the hour since genesis: what a
 /// light client works out from proven leaves.
-pub fn headroom_of(p: &HouseParams, house: &HouseBank, table: Exposure, hour: u64) -> Amount {
+pub fn headroom_of(
+    p: &HouseParams,
+    house: &HouseBank,
+    table: Exposure,
+    hour: u64,
+    long: bool,
+) -> Amount {
     let k = house.cash.saturating_sub(house.queue_debt).max(p.k_min);
-    let used = if table.hour == hour {
-        table.hour_profit
-    } else {
-        0
-    };
-    part(k, p.book_bps)
-        .min(part(k, p.table_hour_bps).saturating_sub(used))
+    let a1 = if long { p.long_book_bps } else { p.book_bps };
+    part(k, a1)
+        .min(part(k, p.table_hour_bps).saturating_sub(in_hour(table.hour, table.hour_profit, hour)))
+        .min(part(k, p.casino_hour_bps).saturating_sub(in_hour(
+            house.hour,
+            house.hour_profit,
+            hour,
+        )))
         .min(part(k, p.table_open_bps).saturating_sub(table.open))
         .min(part(k, p.open_bps).saturating_sub(house.open_profit))
 }
 
-/// A book lands: admitted whole or refused whole, its stake locked and its quote frozen.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn bet(
-    s: &mut State,
-    who: AccountId,
-    round: u64,
-    game: GameId,
-    stake: Amount,
-    max_profit: Amount,
-    cost: Amount,
-    cost_frac: u128,
-) -> Result<(), Refusal> {
+/// A book lands: admitted whole or refused whole, its stake locked and its worst case reserved.
+pub(crate) fn bet(s: &mut State, who: AccountId, b: &Book) -> Result<(), Refusal> {
     if s.opened.tables_day == 0 {
         return Err(Refusal::TablesShut);
     }
-    if !is_on(s, game) {
+    if !is_on(s, b.game) {
         return Err(Refusal::HouseShut);
     }
+    let round = b.round;
     if round < s.house.next_round || round == u64::MAX || s.house_rounds.contains_key(&round) {
         return Err(Refusal::HouseRound);
     }
@@ -175,47 +222,163 @@ pub(crate) fn bet(
         return Err(Refusal::NotAllowed);
     }
     let p = s.params.house;
-    // C is at most the stake (a book's expected cost cannot pass what it puts in).
-    if stake < p.min_stake || cost > stake || cost_frac >= SCALE || (cost == stake && cost_frac > 0)
+    // C is at most the stake (a book's expected cost cannot pass what it puts in), the stake
+    // grows to at most its frozen most, and no bet returns more than `TOP_RETURN` times.
+    let top = b.most_stake.checked_mul(TOP_RETURN - 1);
+    if b.stake < p.min_stake
+        || b.most_stake < b.stake
+        || top.is_none_or(|t| b.max_profit > t)
+        || b.cost > b.stake
+        || b.cost_frac >= SCALE
+        || (b.cost == b.stake && b.cost_frac > 0)
     {
         return Err(Refusal::HouseStake);
     }
-    if admission(s, game, max_profit).is_some() {
+    // A book alone is its own exposure; a book of a shared round grows the round's.
+    let (whole, added, long, joined) = match b.shared {
+        None if b.exposure == b.max_profit => (b.max_profit, b.max_profit, b.long, None),
+        None => return Err(Refusal::HouseStake),
+        Some(id) => match s.house_shared.get(&id).copied() {
+            Some(sh) if sh.game == b.game && b.exposure >= sh.exposure => (
+                b.exposure,
+                b.exposure - sh.exposure,
+                b.long || sh.long,
+                Some(sh),
+            ),
+            // The first book of a shared round gives it its number.
+            None if id == round => (b.exposure, b.exposure, b.long, None),
+            _ => return Err(Refusal::HouseRound),
+        },
+    };
+    if admission(s, b.game, whole, added, long).is_some() {
         return Err(Refusal::HouseLimit);
     }
-    s.debit(who, stake)?;
+    s.debit(who, b.stake)?;
     let hour = hour_of(s);
-    let mut table = s.house_tables.get(&game).copied().unwrap_or_default();
+    let mut table = s.house_tables.get(&b.game).copied().unwrap_or_default();
     if table.hour != hour {
         table.hour = hour;
         table.hour_profit = 0;
     }
-    table.hour_profit = add(table.hour_profit, max_profit);
-    table.open = add(table.open, max_profit);
-    s.house_tables.insert(game, table);
-    s.house.open_profit = add(s.house.open_profit, max_profit);
+    table.hour_profit = add(table.hour_profit, added);
+    table.open = add(table.open, added);
+    s.house_tables.insert(b.game, table);
+    if s.house.hour != hour {
+        s.house.hour = hour;
+        s.house.hour_profit = 0;
+    }
+    s.house.hour_profit = add(s.house.hour_profit, added);
+    s.house.open_profit = add(s.house.open_profit, added);
     s.house.next_round = round + 1;
+    if let Some(id) = b.shared {
+        let mut sh = joined.unwrap_or(SharedRound {
+            game: b.game,
+            ..SharedRound::default()
+        });
+        sh.exposure = whole;
+        sh.books += 1;
+        sh.long = long;
+        s.house_shared.insert(id, sh);
+    }
     let opened_ms = s.time_ms;
     s.house_rounds.insert(
         round,
         HouseRound {
             account: who,
-            game,
-            stake,
-            max_profit,
-            cost,
-            cost_frac,
+            game: b.game,
+            stake: b.stake,
+            most_stake: b.most_stake,
+            max_profit: b.max_profit,
+            cost: b.cost,
+            cost_frac: b.cost_frac,
             opened_ms,
+            decided: false,
+            shared: b.shared,
+            long: b.long,
         },
     );
     Ok(())
 }
 
-/// Takes a book's exposure off its table and the house.
+/// A player's signed choice adds to its open round's stake, up to the round's frozen most: from
+/// the round's own account, ordinary MINE, and never for a book of a shared round.
+pub(crate) fn raise(
+    s: &mut State,
+    id: u64,
+    amount: Amount,
+    fx: &mut Vec<Effect>,
+) -> Result<(), Refusal> {
+    let mut round = *s.house_rounds.get(&id).ok_or(Refusal::HouseRound)?;
+    let who = round.account;
+    if round.shared.is_some() {
+        return Err(Refusal::HouseRound);
+    }
+    if amount == 0
+        || round
+            .stake
+            .checked_add(amount)
+            .is_none_or(|t| t > round.most_stake)
+    {
+        return Err(Refusal::HouseStake);
+    }
+    s.debit(who, amount)?;
+    round.stake += amount;
+    s.house_rounds.insert(id, round);
+    fx.push(Effect::HouseRaised {
+        round: id,
+        account: who,
+        amount,
+    });
+    Ok(())
+}
+
+/// A step of an open round was drawn: from now on it is decided, and C is credited on what is
+/// at risk at the next step, at most its stake.
+pub(crate) fn step(
+    s: &mut State,
+    id: u64,
+    cost: Amount,
+    cost_frac: u128,
+    fx: &mut Vec<Effect>,
+) -> Result<(), Refusal> {
+    let mut round = *s.house_rounds.get(&id).ok_or(Refusal::HouseRound)?;
+    if cost_frac >= SCALE || cost > round.stake || (cost == round.stake && cost_frac > 0) {
+        return Err(Refusal::HouseStake);
+    }
+    round.decided = true;
+    let frac = round.cost_frac + cost_frac;
+    round.cost = add(add(round.cost, cost), frac / SCALE);
+    round.cost_frac = frac % SCALE;
+    s.house_rounds.insert(id, round);
+    fx.push(Effect::HouseStepped {
+        round: id,
+        cost,
+        cost_frac,
+    });
+    Ok(())
+}
+
+/// Takes a book's exposure off its table and the house: its own, or, once its shared round's
+/// last book is done, the shared round's.
 fn close_exposure(s: &mut State, round: &HouseRound) {
-    s.house.open_profit -= round.max_profit;
+    let off = match round.shared {
+        None => round.max_profit,
+        Some(id) => {
+            let Some(mut sh) = s.house_shared.get(&id).copied() else {
+                return;
+            };
+            sh.books -= 1;
+            if sh.books > 0 {
+                s.house_shared.insert(id, sh);
+                return;
+            }
+            s.house_shared.remove(&id);
+            sh.exposure
+        }
+    };
+    s.house.open_profit -= off;
     let mut table = s.house_tables.get(&round.game).copied().unwrap_or_default();
-    table.open -= round.max_profit;
+    table.open -= off;
     if table == Exposure::default() {
         s.house_tables.remove(&round.game);
     } else {
@@ -263,6 +426,20 @@ pub(crate) fn settle(
     let round = *s.house_rounds.get(&id).ok_or(Refusal::HouseRound)?;
     if returned > add(round.stake, round.max_profit) {
         return Err(Refusal::HouseStake);
+    }
+    // A shared round's books together win at most its exposure, net of what its settled books
+    // lost: the house layer settles a shared round's losing books first.
+    if let Some(sid) = round.shared {
+        let mut sh = s.house_shared.get(&sid).copied().unwrap_or_default();
+        if returned >= round.stake {
+            sh.lost = add(sh.lost, returned - round.stake);
+        } else {
+            sh.won = add(sh.won, round.stake - returned);
+        }
+        if sh.lost > add(sh.exposure, sh.won) {
+            return Err(Refusal::HouseStake);
+        }
+        s.house_shared.insert(sid, sh);
     }
     s.house_rounds.remove(&id);
     close_exposure(s, &round);
@@ -322,7 +499,12 @@ pub(crate) fn give_back(
     why: Returned,
     fx: &mut Vec<Effect>,
 ) -> Result<(), Refusal> {
-    let round = s.house_rounds.remove(&id).ok_or(Refusal::HouseRound)?;
+    let round = *s.house_rounds.get(&id).ok_or(Refusal::HouseRound)?;
+    // Once an outcome exists the round settles by its game's rule; it is never given back.
+    if round.decided {
+        return Err(Refusal::HouseRound);
+    }
+    s.house_rounds.remove(&id);
     close_exposure(s, &round);
     s.credit(round.account, round.stake);
     fx.push(Effect::HouseReturned {
@@ -334,15 +516,16 @@ pub(crate) fn give_back(
     Ok(())
 }
 
-/// Returns every open book across a gap, and any book open past its limit: a guard against a
-/// fault of the house layer.
+/// Returns every open book of which no outcome exists across a gap, and any such book open past
+/// its limit: a guard against a fault of the house layer. A round any outcome of which exists
+/// is never returned: it settles by its game's rule.
 pub(crate) fn sweep(s: &mut State, gap: bool, fx: &mut Vec<Effect>) {
     let max = s.params.house.round_max_ms;
     let now = s.time_ms;
     let due: Vec<u64> = s
         .house_rounds
         .iter()
-        .filter(|(_, r)| gap || now - r.opened_ms.min(now) > max)
+        .filter(|(_, r)| !r.decided && (gap || now - r.opened_ms.min(now) > max))
         .map(|(id, _)| *id)
         .collect();
     for id in due {

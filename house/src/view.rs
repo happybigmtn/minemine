@@ -3,9 +3,10 @@
 //! MINE, or of an EDGE); fractions are `"n/d"` strings. Everything here is computed from proven
 //! leaves or from the vendored rules, never from a figure the page sent.
 
-use crate::games::{self, Bet, Entry, QUANTUM};
+use crate::games::{self, Bet, QUANTUM};
 use crate::round::{self, Quote};
-use crate::state::{Record, Round, Stage, Totals};
+use crate::rules::Entry;
+use crate::state::{Joining, Record, Round, Shared, Stage, Totals};
 use mine_core::{hex, Json};
 use mine_kernel::{EdgeAccount, GameId, HouseBank, HouseParams, Queued, State as Kernel};
 
@@ -74,22 +75,44 @@ pub fn quote(game: GameId, list: &[Bet]) -> Json {
 fn quote_json(q: &Quote) -> Json {
     Json::obj([
         ("stake", amount(q.stake)),
+        ("mostStake", amount(q.most_stake)),
         ("maxProfit", amount(q.max_profit)),
         ("cost", amount(q.cost)),
         ("costFrac", amount(q.cost_frac)),
+        ("long", Json::Bool(q.long)),
     ])
 }
 
-/// An open round.
+fn seed(target: &mine_table::SeedId) -> [(&'static str, Json); 2] {
+    [
+        ("term", Json::Str(target.term.to_string())),
+        ("view", Json::Str(target.view.to_string())),
+    ]
+}
+
+/// An open round: what it has shown so far, never an outcome still to come.
 pub fn round(r: &Round) -> Json {
+    let is = |s: &str| ("is", Json::Str(s.into()));
     let stage = match r.stage {
-        Stage::Seed { target } => Json::obj([
-            ("is", Json::Str("seed".into())),
-            ("term", Json::Str(target.term.to_string())),
-            ("view", Json::Str(target.view.to_string())),
+        Stage::Seed { target } => {
+            let [t, v] = seed(&target);
+            Json::obj([is("seed"), t, v])
+        }
+        Stage::Choose { deadline_ms } => Json::obj([
+            is("choose"),
+            (
+                "deadlineMs",
+                if deadline_ms == u64::MAX {
+                    Json::Null
+                } else {
+                    Json::Str(deadline_ms.to_string())
+                },
+            ),
         ]),
-        Stage::Settling => Json::obj([("is", Json::Str("settling".into()))]),
-        Stage::Broken => Json::obj([("is", Json::Str("returning".into()))]),
+        Stage::Joining => Json::obj([is("joining")]),
+        Stage::Stepping => Json::obj([is("stepping")]),
+        Stage::Settling => Json::obj([is("settling")]),
+        Stage::Broken => Json::obj([is("returning")]),
     };
     Json::obj([
         ("id", Json::Str(r.id.to_string())),
@@ -97,7 +120,37 @@ pub fn round(r: &Round) -> Json {
         ("game", Json::Int(i64::from(r.game.0))),
         ("bets", bets(&r.bets)),
         ("quote", quote_json(&r.quote)),
+        ("stake", amount(r.stake)),
         ("height", Json::Str(r.height.to_string())),
+        ("step", Json::Int(i64::from(r.step))),
+        ("shown", Json::Str(hex(&r.shown))),
+        (
+            "shared",
+            r.shared.map_or(Json::Null, |id| Json::Str(id.to_string())),
+        ),
+        ("stage", stage),
+    ])
+}
+
+/// An open shared round.
+pub fn shared(s: &Shared) -> Json {
+    let stage = match s.stage {
+        Joining::Open { until_ms } => Json::obj([
+            ("is", Json::Str("open".into())),
+            ("untilMs", Json::Str(until_ms.to_string())),
+        ]),
+        Joining::Seed { target } => {
+            let [t, v] = seed(&target);
+            Json::obj([("is", Json::Str("seed".into())), t, v])
+        }
+    };
+    Json::obj([
+        ("id", Json::Str(s.id.to_string())),
+        ("game", Json::Int(i64::from(s.game.0))),
+        (
+            "books",
+            Json::Arr(s.books.iter().map(|b| Json::Str(b.to_string())).collect()),
+        ),
         ("stage", stage),
     ])
 }
@@ -218,16 +271,19 @@ pub fn queued(entry: u64, q: &Queued, head: u64) -> Json {
     ])
 }
 
-/// The largest stake one bet of `kind` alone would be accepted at now, by A1 to A4: the
-/// kernel's headroom divided by the bet's profit per unit, down to the quantum. `None` for an
-/// unknown bet; zero when the house takes none.
+/// The largest stake one bet of `kind` alone would be accepted at now, by A1 to A4 (A1 at 0.5%
+/// for a bet above 100 times): the kernel's headroom divided by the bet's profit per unit, down
+/// to the quantum. `None` for an unknown bet; zero when the house takes none.
 pub fn largest_stake(k: &Kernel, game: GameId, kind: u64) -> Option<u128> {
-    let t = games::target(game, kind)?;
+    let e = games::catalogue(game)
+        .into_iter()
+        .find(|e| e.kind == kind)?;
     if !mine_kernel::house::is_on(k, game) {
         return Some(0);
     }
-    let room = mine_kernel::house::headroom(k, game);
-    let most = room / games::pays(t).max(1);
+    let long = e.pays + 1 > mine_kernel::house::LONG_RETURN;
+    let room = mine_kernel::house::headroom(k, game, long);
+    let most = (room / e.pays.max(1)).min(games::MOST_STAKE);
     Some(most - most % QUANTUM)
 }
 
@@ -236,7 +292,14 @@ pub fn limits(k: &Kernel, game: GameId) -> Json {
     Json::obj([
         ("game", Json::Int(i64::from(game.0))),
         ("on", Json::Bool(mine_kernel::house::is_on(k, game))),
-        ("headroom", amount(mine_kernel::house::headroom(k, game))),
+        (
+            "headroom",
+            amount(mine_kernel::house::headroom(k, game, false)),
+        ),
+        (
+            "longHeadroom",
+            amount(mine_kernel::house::headroom(k, game, true)),
+        ),
         (
             "largest",
             Json::Arr(

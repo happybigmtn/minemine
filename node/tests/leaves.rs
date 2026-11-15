@@ -17,7 +17,7 @@ use mine_kernel::{
     },
     Account, AccountId, Asset, Authoriser, Change, EdgeAccount, EmberRule, Exposure, Forward,
     FwdBank, GameId, HouseBank, HouseRound, Instructions, KeyRing, Lobby, Payee, PlaceHolder,
-    Position, Queued, SessionKey, Settled, Stake, State, TableId, TableKind, MINE,
+    Position, Queued, SessionKey, Settled, SharedRound, Stake, State, TableId, TableKind, MINE,
 };
 use mine_node::{exec::Chain, kstate::KernelBytes, local::Local};
 
@@ -73,14 +73,36 @@ fn house_round(s: &mut State) -> &mut HouseRound {
                 account: a(1),
                 game: GameId(100),
                 stake: MINE,
+                most_stake: 2 * MINE,
                 max_profit: MINE,
                 cost: 1,
                 cost_frac: 2,
                 opened_ms: 5,
+                decided: false,
+                shared: None,
+                long: false,
             },
         );
     }
     s.house_rounds.get_mut(&77).unwrap()
+}
+
+/// An open shared round, made the first time it is asked for.
+fn shared(s: &mut State) -> &mut SharedRound {
+    if s.house_shared.get(&76).is_none() {
+        s.house_shared.insert(
+            76,
+            SharedRound {
+                game: GameId(100),
+                exposure: MINE,
+                books: 1,
+                long: false,
+                won: 0,
+                lost: 0,
+            },
+        );
+    }
+    s.house_shared.get_mut(&76).unwrap()
 }
 
 /// A waiting winner, made the first time it is asked for.
@@ -361,6 +383,9 @@ fn mutations() -> Vec<Mutation> {
         house_closes => |s| {
             s.house_closes.insert(3, 9);
         },
+        house_shared => |s| {
+            shared(s);
+        },
     } not leaves: waiting_sell_embers, waiting_sell_mine, born, batch));
     all.extend(fields!(HouseBank {
         cash => |s| s.house.cash += 1,
@@ -383,15 +408,29 @@ fn mutations() -> Vec<Mutation> {
         committed => |s| s.house.committed += 1,
         claimed => |s| s.house.claimed += 1,
         games => |s| s.house.games ^= 4,
+        hour => |s| s.house.hour += 1,
+        hour_profit => |s| s.house.hour_profit += 1,
     }));
     all.extend(fields!(HouseRound {
         account => |s| house_round(s).account = a(30),
         game => |s| house_round(s).game = GameId(101),
         stake => |s| house_round(s).stake += 1,
+        most_stake => |s| house_round(s).most_stake += 1,
         max_profit => |s| house_round(s).max_profit += 1,
         cost => |s| house_round(s).cost += 1,
         cost_frac => |s| house_round(s).cost_frac += 1,
         opened_ms => |s| house_round(s).opened_ms += 1,
+        decided => |s| house_round(s).decided = !house_round(s).decided,
+        shared => |s| house_round(s).shared = Some(9),
+        long => |s| house_round(s).long = !house_round(s).long,
+    }));
+    all.extend(fields!(SharedRound {
+        game => |s| shared(s).game = GameId(101),
+        exposure => |s| shared(s).exposure += 1,
+        books => |s| shared(s).books += 1,
+        long => |s| shared(s).long = !shared(s).long,
+        won => |s| shared(s).won += 1,
+        lost => |s| shared(s).lost += 1,
     }));
     all.extend(fields!(Queued {
         account => |s| queued(s).account = a(31),

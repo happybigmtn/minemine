@@ -228,12 +228,24 @@ pub enum TxBody {
         game: GameId,
         /// What the account stakes, all its bets together.
         stake: Amount,
-        /// The most profit the book can win.
+        /// The most its stake may grow to by the player's later choices: `stake` for a round
+        /// of one step.
+        most_stake: Amount,
+        /// The most profit the book can win over every path: its worst case, reserved now.
         max_profit: Amount,
-        /// Its expected cost C in whole units, rounded down; zero for a book that earns no EDGE.
+        /// The expected cost C credited at acceptance, in whole units, rounded down; zero for a
+        /// book that earns no EDGE.
         cost: Amount,
         /// The rest of C, in 10^-18 of a unit, rounded down.
         cost_frac: u128,
+        /// Whether any bet's top return is above 100 times its stake: A1 at 0.5%.
+        long: bool,
+        /// The shared round it joins, by the number of its first book (this book's own number
+        /// for the first), or none.
+        shared: Option<u64>,
+        /// The shared round's exposure with this book in it: the most all its books together
+        /// can win over every outcome. Equal to `max_profit` for a book alone.
+        exposure: Amount,
     },
     /// Take the MINE the reward index has accrued to the account's EDGE. It runs in the general
     /// lane with the account's allowance (the claim finding of `docs/build/CASINO-GRILL.md`).
@@ -293,6 +305,26 @@ pub enum TableInput {
         round: u64,
         /// What the book returns, the stake included.
         returned: Amount,
+    },
+    /// A player's signed choice in an open house round adds to its stake (a double, a split):
+    /// the amount is locked from that round's own account, ordinary MINE, up to the book's frozen
+    /// `most_stake`, whose whole a session key's day counted when the book was accepted. It
+    /// names a round, never an account.
+    HouseRaise {
+        /// The round.
+        round: u64,
+        /// What it adds.
+        amount: Amount,
+    },
+    /// A step of an open house round was drawn: an outcome of it now exists, so it is never
+    /// returned whole, and the expected cost of what is at risk at the next step is credited.
+    HouseStep {
+        /// The round.
+        round: u64,
+        /// C credited, whole units; at most the round's stake.
+        cost: Amount,
+        /// The rest, in 10^-18 of a unit.
+        cost_frac: u128,
     },
     /// A house book is returned whole before its chance was used: the stake to the account; it
     /// issues no EDGE.

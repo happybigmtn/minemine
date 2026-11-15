@@ -75,6 +75,8 @@ pub enum Key {
     HouseBank,
     /// An open house book, in `State::house_rounds`.
     HouseRound(u64),
+    /// An open shared round, in `State::house_shared`.
+    HouseShared(u64),
     /// A queued winner, in `State::house_queue`.
     HouseQueue(u64),
     /// A table's open exposure, in `State::house_tables`.
@@ -112,6 +114,7 @@ pub fn apply_tracked(s: &mut State, inputs: &BlockInputs) -> (Vec<Effect>, Vec<K
     s.positions.record();
     s.settled.record();
     s.house_rounds.record();
+    s.house_shared.record();
     s.house_queue.record();
     s.house_tables.record();
     s.house_edge.record();
@@ -162,6 +165,7 @@ pub fn apply_tracked(s: &mut State, inputs: &BlockInputs) -> (Vec<Effect>, Vec<K
         changed.push(Key::HouseBank);
     }
     changed.extend(s.house_rounds.changed().into_iter().map(Key::HouseRound));
+    changed.extend(s.house_shared.changed().into_iter().map(Key::HouseShared));
     changed.extend(s.house_queue.changed().into_iter().map(Key::HouseQueue));
     changed.extend(s.house_tables.changed().into_iter().map(Key::HouseTable));
     changed.extend(s.house_edge.changed().into_iter().map(Key::HouseEdge));
@@ -644,18 +648,28 @@ fn carry_out(s: &mut State, tx: &Tx, signed: Signed, fx: &mut Vec<Effect>) -> Re
             round,
             game,
             stake,
+            most_stake,
             max_profit,
             cost,
             cost_frac,
+            long,
+            shared,
+            exposure,
         } => crate::house::bet(
             s,
             who,
-            *round,
-            *game,
-            *stake,
-            *max_profit,
-            *cost,
-            *cost_frac,
+            &crate::house::Book {
+                round: *round,
+                game: *game,
+                stake: *stake,
+                most_stake: *most_stake,
+                max_profit: *max_profit,
+                cost: *cost,
+                cost_frac: *cost_frac,
+                long: *long,
+                shared: *shared,
+                exposure: *exposure,
+            },
         ),
         TxBody::HouseClaim => crate::house::claim(s, who, fx),
         TxBody::Delegate {
@@ -830,6 +844,12 @@ fn table(s: &mut State, input: &TableInput, fx: &mut Vec<Effect>) -> Result<(), 
         TableInput::HouseSettle { round, returned } => {
             crate::house::settle(s, *round, *returned, fx)
         }
+        TableInput::HouseRaise { round, amount } => crate::house::raise(s, *round, *amount, fx),
+        TableInput::HouseStep {
+            round,
+            cost,
+            cost_frac,
+        } => crate::house::step(s, *round, *cost, *cost_frac, fx),
         TableInput::HouseReturn { round } => {
             crate::house::give_back(s, *round, crate::effect::Returned::House, fx)
         }

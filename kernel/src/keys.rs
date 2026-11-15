@@ -205,7 +205,9 @@ pub(crate) fn price(s: &State, body: &TxBody) -> Result<(u8, Cost), Refusal> {
         TxBody::Enter { lobby } => (PLAY, Cost::spend(s.buy_in(lobby.tier).unwrap_or(0))),
         TxBody::Leave { .. } => (PLAY, Cost::FREE),
         // A house book counts its stake against the key's day (GDD decision 143).
-        TxBody::HouseBet { stake, .. } => (PLAY, Cost::spend(*stake)),
+        // A house book counts against the key's day all it may ever stake: its stake and every
+        // raise its later choices may make (GDD decision 143).
+        TxBody::HouseBet { most_stake, .. } => (PLAY, Cost::spend(*most_stake)),
         // A claim only brings the account's own accrued MINE into its balance.
         TxBody::HouseClaim => (PLAY, Cost::FREE),
         TxBody::Swap { sell, amount, .. } => (TRADE, Cost::spend(sold(s, *sell, *amount))),

@@ -108,6 +108,11 @@ impl KernelBytes for State {
             w.u64(*id);
             w.bytes(&kcodec::house_round(x));
         }
+        w.count(self.house_shared.len());
+        for (id, x) in &self.house_shared {
+            w.u64(*id);
+            w.bytes(&kcodec::house_shared(x));
+        }
         w.count(self.house_queue.len());
         for (entry, q) in &self.house_queue {
             w.u64(*entry);
@@ -212,6 +217,10 @@ impl KernelBytes for State {
         for _ in 0..r.count_of(12)? {
             s.house_rounds
                 .insert(r.u64()?, kcodec::read_house_round(r.bytes()?)?);
+        }
+        for _ in 0..r.count_of(12)? {
+            s.house_shared
+                .insert(r.u64()?, kcodec::read_house_shared(r.bytes()?)?);
         }
         for _ in 0..r.count_of(12)? {
             s.house_queue

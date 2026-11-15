@@ -1,22 +1,30 @@
 //! The casino layer's state and what it does in a block, beside the table layer's (`mine-table`)
-//! and in the same order:
+//! and in the same order. It runs any game of its registry (`rules::Game`) the same way:
 //!
-//! 1. [`Houses::begin`]: rounds the kernel no longer holds are dropped, and every round whose seed
-//!    has arrived is drawn and settled by the engine's rules (`round::play`); its return goes to
-//!    the kernel as `TableInput::HouseSettle`.
-//! 2. [`Houses::prepare`] for each `HouseBet`: the book is checked and quoted, and the node hands
-//!    the kernel the `TxBody::HouseBet` it returns, signed as the bet was. [`Houses::act`] for a
-//!    `HouseAct`: no game of this build takes a choice, so it is refused.
+//! 1. [`Houses::begin`]: rounds the kernel no longer holds are dropped; a shared round whose
+//!    window has closed waits for its seed; every round whose seed has arrived draws its step from
+//!    that seed alone, by its game's rules. A round that ends hands the kernel its return
+//!    (`TableInput::HouseSettle`); one that goes on hands it the step (`TableInput::HouseStep`,
+//!    C on what is now at risk) and waits for the player's choice; a round whose time for a
+//!    choice ran out takes its game's timeout rule.
+//! 2. [`Houses::prepare`] for each `HouseBet`: the book is checked and quoted (its worst case, and
+//!    for a shared round the round's exposure with it), and the node hands the kernel the
+//!    `TxBody::HouseBet` it returns, signed as the bet was. [`Houses::act`] for a `HouseAct`: the
+//!    choice is checked by the game's rules and waits for the seed of the view after its block;
+//!    a choice that adds to the stake gives the node a `TableInput::HouseRaise` for the kernel.
 //! 3. The node applies the block to the kernel, then calls [`Houses::after`] with what the kernel
-//!    refused and the kernel's effects: a book it accepted opens its round, waiting for the seed
-//!    of the view after the bet's block; a settlement it carried out goes into the account's leaf.
+//!    refused and the kernel's effects: an accepted book opens its round, an accepted step waits
+//!    for a choice, a settlement goes into the account's leaf.
 //!
 //! Money never passes through here: the kernel holds the stake, refuses a return over the stake
 //! and the frozen maximum profit, pays from house cash or the queue, and issues the EDGE.
+//! Nothing here holds a future outcome: a round's leaf has only what it has shown.
 
 use crate::codec::{Reader, Writer};
-use crate::games::Bet;
+use crate::draw::Draws;
+use crate::games::{self, Bet, Registry};
 use crate::round::{self, Quote, Settled};
+use crate::rules::{Sharing, Step, Timeout};
 use mine_kernel::{AccountId, Effect, GameId, Item, State as Kernel, TableInput, TxBody};
 use mine_table::{Ctx, SeedId};
 use std::collections::{BTreeMap, BTreeSet};
@@ -33,13 +41,13 @@ pub struct HouseBet {
     pub bets: Vec<Bet>,
 }
 
-/// A player's choice in an open round: Blackjack's decisions and Craps' rolls, in later slices.
-/// No game of this build takes one.
+/// A player's choice in an open round: what its game's rules take at a step (a hit, a roll, a
+/// cash-out).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HouseAct {
     /// The round.
     pub round: u64,
-    /// The round's step the choice is for.
+    /// The round's step the choice is for: the steps it has drawn so far.
     pub step: u32,
     /// The choice.
     pub action: u8,
@@ -48,14 +56,23 @@ pub struct HouseAct {
 /// Where an open round stands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stage {
-    /// It waits for the seed of `target`.
+    /// It waits for the seed of `target` to draw its next step.
     Seed {
-        /// The view whose seed draws the round.
+        /// The view whose seed draws the step.
         target: SeedId,
     },
+    /// It waits for the player's choice until `deadline_ms`, then takes its game's timeout rule.
+    Choose {
+        /// The block time from which its timeout rule applies; `u64::MAX` for none.
+        deadline_ms: u64,
+    },
+    /// A book of a shared round: it waits for its round's draw.
+    Joining,
+    /// Its step was handed to the kernel in this block.
+    Stepping,
     /// Its return was handed to the kernel in this block.
     Settling,
-    /// The kernel refused its return: it is returned whole in the next block.
+    /// The kernel refused its first step or its return: it is returned whole in the next block.
     Broken,
 }
 
@@ -72,12 +89,50 @@ pub struct Round {
     pub bets: Vec<Bet>,
     /// Its quote, as the kernel froze it.
     pub quote: Quote,
+    /// Its stake now: the quote's, and every raise the kernel took.
+    pub stake: u128,
     /// Where it stands.
     pub stage: Stage,
     /// The height of its bet's block.
     pub height: u64,
+    /// The steps drawn so far.
+    pub step: u32,
+    /// Everything it has shown (`rules::Step::Open`).
+    pub shown: Vec<u8>,
+    /// The choice waiting for its step's seed.
+    pub choice: Option<u8>,
+    /// The shared round it is a book of.
+    pub shared: Option<u64>,
     /// What it drew and returns, once decided and until the kernel has paid it.
     pub settled: Option<Settled>,
+}
+
+/// Where a shared round stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Joining {
+    /// It takes books until a block at or after `until_ms`.
+    Open {
+        /// The block time its window closes at.
+        until_ms: u64,
+    },
+    /// It takes no more books, and waits for the seed of `target`.
+    Seed {
+        /// The view whose seed draws it.
+        target: SeedId,
+    },
+}
+
+/// A round that many books join, everyone watching one outcome.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Shared {
+    /// Its number: its first book's.
+    pub id: u64,
+    /// The game.
+    pub game: GameId,
+    /// Its books, by number.
+    pub books: Vec<u64>,
+    /// Where it stands.
+    pub stage: Joining,
 }
 
 /// A settled round, as an account's record keeps it.
@@ -121,6 +176,16 @@ pub struct Totals {
 struct Prepared {
     item: usize,
     round: Round,
+    until_ms: u64,
+}
+
+/// A raise sent in this block, waiting for the kernel's word.
+#[derive(Clone, Copy, Debug)]
+struct Raising {
+    item: usize,
+    round: u64,
+    amount: u128,
+    deadline_ms: u64,
 }
 
 /// What the casino layer did in a block, for the gateway.
@@ -130,6 +195,13 @@ pub enum HouseEvent {
     Opened {
         /// The round.
         round: u64,
+    },
+    /// A step of a round was drawn, and it waits for a choice.
+    Stepped {
+        /// The round.
+        round: u64,
+        /// Its account.
+        account: AccountId,
     },
     /// A round settled.
     Settled {
@@ -152,22 +224,39 @@ pub enum HouseEvent {
 }
 
 /// The casino layer's whole state.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Houses {
+    registry: Registry,
     rounds: BTreeMap<u64, Round>,
+    shared: BTreeMap<u64, Shared>,
     totals: BTreeMap<(AccountId, GameId), Totals>,
     recent: BTreeMap<AccountId, Vec<Record>>,
     next_round: u64,
     prepared: Vec<Prepared>,
+    raising: Vec<Raising>,
+    stepping: Vec<(usize, u64)>,
     settling: Vec<(usize, u64)>,
     dirty: BTreeSet<Vec<u8>>,
     /// The events of the block being run.
     pub events: Vec<HouseEvent>,
 }
 
+impl Default for Houses {
+    fn default() -> Houses {
+        Houses::with(games::REGISTRY)
+    }
+}
+
 /// The key of an open round's leaf.
 pub fn round_key(id: u64) -> Vec<u8> {
     let mut k = vec![b'r'];
+    k.extend_from_slice(&id.to_be_bytes());
+    k
+}
+
+/// The key of an open shared round's leaf.
+pub fn shared_key(id: u64) -> Vec<u8> {
+    let mut k = vec![b's'];
     k.extend_from_slice(&id.to_be_bytes());
     k
 }
@@ -190,11 +279,29 @@ pub fn recent_key(account: &AccountId) -> Vec<u8> {
 const GLOBALS: &[u8] = b"g";
 
 impl Houses {
-    /// A chain with no round.
+    /// A chain with no round, playing this build's games.
     pub fn new() -> Houses {
-        let mut h = Houses::default();
-        h.dirty.insert(GLOBALS.to_vec());
-        h
+        Houses::default()
+    }
+
+    /// A chain with no round, playing the games of `registry`.
+    pub fn with(registry: Registry) -> Houses {
+        let mut dirty = BTreeSet::new();
+        dirty.insert(GLOBALS.to_vec());
+        Houses {
+            registry,
+            rounds: BTreeMap::new(),
+            shared: BTreeMap::new(),
+            totals: BTreeMap::new(),
+            recent: BTreeMap::new(),
+            next_round: 0,
+            prepared: Vec::new(),
+            raising: Vec::new(),
+            stepping: Vec::new(),
+            settling: Vec::new(),
+            dirty,
+            events: Vec::new(),
+        }
     }
 
     /// An open round.
@@ -205,6 +312,11 @@ impl Houses {
     /// Every open round.
     pub fn rounds(&self) -> impl Iterator<Item = &Round> {
         self.rounds.values()
+    }
+
+    /// An open shared round.
+    pub fn shared(&self, id: u64) -> Option<&Shared> {
+        self.shared.get(&id)
     }
 
     /// An account's totals at a game.
@@ -229,6 +341,7 @@ impl Houses {
     pub fn leaf_keys(&self) -> Vec<Vec<u8>> {
         let mut keys = vec![GLOBALS.to_vec()];
         keys.extend(self.rounds.keys().map(|id| round_key(*id)));
+        keys.extend(self.shared.keys().map(|id| shared_key(*id)));
         keys.extend(self.totals.keys().map(|(a, g)| totals_key(a, *g)));
         keys.extend(self.recent.keys().map(recent_key));
         keys
@@ -246,6 +359,10 @@ impl Houses {
                 let id = u64::from_be_bytes(rest.try_into().ok()?);
                 self.rounds.get(&id).map(encode_round)
             }
+            (b's', rest) => {
+                let id = u64::from_be_bytes(rest.try_into().ok()?);
+                self.shared.get(&id).map(encode_shared)
+            }
             (b'a', rest) if rest.len() == 36 => {
                 let account = AccountId(rest[..32].try_into().ok()?);
                 let game = GameId(u32::from_be_bytes(rest[32..].try_into().ok()?));
@@ -259,69 +376,242 @@ impl Houses {
         }
     }
 
-    /// Step 1 of a block.
-    pub fn begin(&mut self, kernel: &Kernel, ctx: &Ctx, items: &mut Vec<Item>) {
-        self.events.clear();
-        self.prepared.clear();
-        self.settling.clear();
-        self.next_round = self.next_round.max(kernel.house.next_round);
-        self.dirty.insert(GLOBALS.to_vec());
-        let ids: Vec<u64> = self.rounds.keys().copied().collect();
-        for id in ids {
-            // The kernel returned it (a gap, or open past its limit).
-            if !kernel.house_rounds.contains_key(&id) {
-                self.rounds.remove(&id);
-                self.dirty.insert(round_key(id));
-                self.events.push(HouseEvent::Returned { round: id });
-                continue;
-            }
-            let Some(r) = self.rounds.get_mut(&id) else {
-                continue;
-            };
-            match r.stage {
-                Stage::Broken => {
-                    items.push(Item::Table(TableInput::HouseReturn { round: id }));
-                    r.stage = Stage::Settling;
-                    r.settled = None;
-                    self.settling.push((items.len() - 1, id));
-                    self.dirty.insert(round_key(id));
-                }
-                Stage::Seed { target } => {
-                    let Some(seed) = ctx.seeds.get(&target).copied() else {
-                        continue;
-                    };
-                    self.dirty.insert(round_key(id));
-                    match round::play(r.game, r.id, &r.bets, &seed) {
-                        Some(settled) => {
-                            items.push(Item::Table(TableInput::HouseSettle {
-                                round: id,
-                                returned: settled.returned(),
-                            }));
-                            self.settling.push((items.len() - 1, id));
-                            r.settled = Some(settled);
-                            r.stage = Stage::Settling;
-                        }
-                        // Unreachable for a round this layer opened; returned whole if it ever is.
-                        None => r.stage = Stage::Broken,
-                    }
-                }
-                Stage::Settling => {}
+    fn drop_from_shared(&mut self, sid: u64, id: u64) {
+        if let Some(sh) = self.shared.get_mut(&sid) {
+            sh.books.retain(|b| *b != id);
+            self.dirty.insert(shared_key(sid));
+            if sh.books.is_empty() {
+                self.shared.remove(&sid);
             }
         }
     }
 
-    /// A player's book: checked, quoted and given a number. The node hands the kernel the body,
-    /// signed as the bet was, and says which item it is with [`Houses::placed`].
+    /// Step 1 of a block.
+    pub fn begin(&mut self, kernel: &Kernel, ctx: &Ctx, items: &mut Vec<Item>) {
+        self.events.clear();
+        self.prepared.clear();
+        self.raising.clear();
+        self.stepping.clear();
+        self.settling.clear();
+        self.next_round = self.next_round.max(kernel.house.next_round);
+        self.dirty.insert(GLOBALS.to_vec());
+        // The kernel returned it (a gap, or open past its limit with no outcome).
+        let gone: Vec<u64> = self
+            .rounds
+            .keys()
+            .copied()
+            .filter(|id| !kernel.house_rounds.contains_key(id))
+            .collect();
+        for id in gone {
+            if let Some(r) = self.rounds.remove(&id) {
+                if let Some(sid) = r.shared {
+                    self.drop_from_shared(sid, id);
+                }
+            }
+            self.dirty.insert(round_key(id));
+            self.events.push(HouseEvent::Returned { round: id });
+        }
+        self.begin_shared(ctx, items);
+        let ids: Vec<u64> = self.rounds.keys().copied().collect();
+        for id in ids {
+            self.begin_round(id, kernel, ctx, items);
+        }
+    }
+
+    /// Shared rounds: a window that has closed waits for the seed of the view after this block;
+    /// a round whose seed has come draws its one outcome, and every book settles on it, the
+    /// books that lose first.
+    fn begin_shared(&mut self, ctx: &Ctx, items: &mut Vec<Item>) {
+        let ids: Vec<u64> = self.shared.keys().copied().collect();
+        for sid in ids {
+            let Some(sh) = self.shared.get_mut(&sid) else {
+                continue;
+            };
+            match sh.stage {
+                Joining::Open { until_ms } if ctx.time_ms >= until_ms => {
+                    sh.stage = Joining::Seed { target: ctx.next };
+                    self.dirty.insert(shared_key(sid));
+                }
+                Joining::Seed { target } => {
+                    let Some(seed) = ctx.seeds.get(&target).copied() else {
+                        continue;
+                    };
+                    let sh = self.shared.remove(&sid).expect("just seen");
+                    self.dirty.insert(shared_key(sid));
+                    let Some(g) = self.registry.get(sh.game) else {
+                        continue;
+                    };
+                    let outcome = g.draw(&mut Draws::new(seed, sid, 0));
+                    let mut order: Vec<(i128, u64, Option<Settled>)> = sh
+                        .books
+                        .iter()
+                        .filter_map(|id| {
+                            let r = self.rounds.get(id)?;
+                            let settled = round::settle_by(g, &r.bets, &outcome);
+                            let net = settled
+                                .as_ref()
+                                .map_or(i128::MIN, |s| s.returned() as i128 - r.stake as i128);
+                            Some((net, *id, settled))
+                        })
+                        .collect();
+                    order.sort_by_key(|(net, id, _)| (*net, *id));
+                    for (_, id, settled) in order {
+                        let Some(r) = self.rounds.get_mut(&id) else {
+                            continue;
+                        };
+                        self.dirty.insert(round_key(id));
+                        r.shared = Some(sid);
+                        match settled {
+                            Some(s) => {
+                                items.push(Item::Table(TableInput::HouseSettle {
+                                    round: id,
+                                    returned: s.returned(),
+                                }));
+                                self.settling.push((items.len() - 1, id));
+                                r.settled = Some(s);
+                                r.stage = Stage::Settling;
+                            }
+                            // Unreachable for a book this layer took; returned whole if it is.
+                            None => r.stage = Stage::Broken,
+                        }
+                    }
+                }
+                Joining::Open { .. } => {}
+            }
+        }
+    }
+
+    fn begin_round(&mut self, id: u64, kernel: &Kernel, ctx: &Ctx, items: &mut Vec<Item>) {
+        let registry = self.registry;
+        let Some(r) = self.rounds.get_mut(&id) else {
+            return;
+        };
+        let Some(g) = registry.get(r.game) else {
+            return;
+        };
+        match r.stage {
+            Stage::Broken => {
+                items.push(Item::Table(TableInput::HouseReturn { round: id }));
+                r.stage = Stage::Settling;
+                r.settled = None;
+                self.settling.push((items.len() - 1, id));
+                self.dirty.insert(round_key(id));
+            }
+            Stage::Seed { target } => {
+                let Some(seed) = ctx.seeds.get(&target).copied() else {
+                    return;
+                };
+                self.dirty.insert(round_key(id));
+                let stake = kernel.house_rounds.get(&id).map_or(r.stake, |k| k.stake);
+                let mut draws = Draws::new(seed, id, r.step);
+                let step = match r.choice {
+                    None if r.step == 0 => round::open_by(g, id, &r.bets, &seed),
+                    Some(choice) => g.act(&r.bets, stake, &r.shown, choice, &mut draws),
+                    None => None,
+                };
+                r.choice = None;
+                match step {
+                    Some(Step::Done { outcome, returns }) => {
+                        let settled = Settled { outcome, returns };
+                        items.push(Item::Table(TableInput::HouseSettle {
+                            round: id,
+                            returned: settled.returned(),
+                        }));
+                        self.settling.push((items.len() - 1, id));
+                        r.settled = Some(settled);
+                        r.stage = Stage::Settling;
+                    }
+                    Some(Step::Open { shown, charges }) => {
+                        let (cost, cost_frac) = round::cost_of(&charges).unwrap_or((0, 0));
+                        items.push(Item::Table(TableInput::HouseStep {
+                            round: id,
+                            cost,
+                            cost_frac,
+                        }));
+                        self.stepping.push((items.len() - 1, id));
+                        r.shown = shown;
+                        r.step += 1;
+                        r.stage = Stage::Stepping;
+                    }
+                    // A first step that cannot be drawn goes back whole; a later choice that
+                    // cannot be carried out is dropped, and the round waits for another.
+                    None if r.step == 0 => r.stage = Stage::Broken,
+                    None => {
+                        r.stage = Stage::Choose {
+                            deadline_ms: deadline(ctx.time_ms, g.decision_ms()),
+                        }
+                    }
+                }
+            }
+            Stage::Choose { deadline_ms } if ctx.time_ms >= deadline_ms => {
+                // The game's timeout rule: a choice made for the player, drawn like any other.
+                if let Timeout::Choose(c) = g.timeout(&r.bets, &r.shown) {
+                    if g.raise(&r.bets, r.stake, &r.shown, c) == Ok(0) {
+                        r.choice = Some(c);
+                        r.stage = Stage::Seed { target: ctx.next };
+                        self.dirty.insert(round_key(id));
+                    }
+                }
+            }
+            Stage::Choose { .. } | Stage::Joining | Stage::Stepping | Stage::Settling => {}
+        }
+    }
+
+    /// A player's book: checked and quoted, its worst case and, at a shared game, its round's
+    /// exposure with it. The node hands the kernel the body, signed as the bet was, and says
+    /// which item it is with [`Houses::placed`].
     pub fn prepare(&mut self, call: &HouseBet) -> Result<TxBody, &'static str> {
-        let q = round::quote(call.game, &call.bets)?;
+        let g = round::rules(&self.registry, call.game)?;
+        let q = round::quote_by(g, &call.bets)?;
+        let (shared, exposure) = match g.sharing() {
+            Sharing::Alone => (None, q.max_profit),
+            Sharing::Shared { .. } => {
+                let sid = self.joining(call.game);
+                let mut books: Vec<&[Bet]> = self
+                    .rounds
+                    .values()
+                    .filter(|r| r.shared == Some(sid))
+                    .map(|r| r.bets.as_slice())
+                    .collect();
+                books.extend(
+                    self.prepared
+                        .iter()
+                        .filter(|p| p.round.shared == Some(sid))
+                        .map(|p| p.round.bets.as_slice()),
+                );
+                books.push(&call.bets);
+                (Some(sid), round::exposure(g, &books).ok_or("house/stake")?)
+            }
+        };
         Ok(TxBody::HouseBet {
             round: self.next_round,
             game: call.game,
             stake: q.stake,
+            most_stake: q.most_stake,
             max_profit: q.max_profit,
             cost: q.cost,
             cost_frac: q.cost_frac,
+            long: q.long,
+            shared,
+            exposure,
         })
+    }
+
+    /// The shared round of a game that takes books now: one still in its window, one a book of
+    /// this block opened, or a new one under the next book's number.
+    fn joining(&self, game: GameId) -> u64 {
+        self.shared
+            .values()
+            .find(|s| s.game == game && matches!(s.stage, Joining::Open { .. }))
+            .map(|s| s.id)
+            .or_else(|| {
+                self.prepared.iter().find_map(|p| {
+                    p.round
+                        .shared
+                        .filter(|sid| p.round.game == game && !self.shared.contains_key(sid))
+                })
+            })
+            .unwrap_or(self.next_round)
     }
 
     /// The book [`Houses::prepare`] made is item `item` of the block, by `account`.
@@ -336,17 +626,25 @@ impl Houses {
         let TxBody::HouseBet {
             round,
             stake,
+            most_stake,
             max_profit,
             cost,
             cost_frac,
+            long,
+            shared,
             ..
         } = *body
         else {
             return;
         };
         self.next_round = round + 1;
+        let window = match self.registry.get(call.game).map(|g| g.sharing()) {
+            Some(Sharing::Shared { window_ms }) => window_ms,
+            _ => 0,
+        };
         self.prepared.push(Prepared {
             item,
+            until_ms: ctx.time_ms.saturating_add(window),
             round: Round {
                 id: round,
                 account,
@@ -354,33 +652,92 @@ impl Houses {
                 bets: call.bets.clone(),
                 quote: Quote {
                     stake,
+                    most_stake,
                     max_profit,
                     cost,
                     cost_frac,
+                    long,
                 },
-                stage: Stage::Seed { target: ctx.next },
+                stake,
+                stage: match shared {
+                    None => Stage::Seed { target: ctx.next },
+                    Some(_) => Stage::Joining,
+                },
                 height: ctx.height,
+                step: 0,
+                shown: Vec::new(),
+                choice: None,
+                shared,
                 settled: None,
             },
         });
     }
 
-    /// A player's choice. No game of this build takes one.
+    /// A player's choice in its open round, for the step the round waits at: checked by the
+    /// game's rules now, drawn from the seed of the view after this block. A choice that adds to
+    /// the stake returns the `TableInput::HouseRaise` the node hands the kernel and names with
+    /// [`Houses::raised`].
     pub fn act(
         &mut self,
         signer: &AccountId,
         call: &HouseAct,
-        _ctx: &Ctx,
-    ) -> Result<(), &'static str> {
-        let r = self.rounds.get(&call.round).ok_or("house/no-such-round")?;
+        ctx: &Ctx,
+    ) -> Result<Option<TableInput>, &'static str> {
+        let registry = self.registry;
+        let r = self
+            .rounds
+            .get_mut(&call.round)
+            .ok_or("house/no-such-round")?;
         if r.account != *signer {
             return Err("house/not-your-round");
         }
-        Err("house/not-now")
+        let Stage::Choose { deadline_ms } = r.stage else {
+            return Err("house/not-now");
+        };
+        if call.step != r.step {
+            return Err("house/not-now");
+        }
+        let g = round::rules(&registry, r.game)?;
+        let amount = g.raise(&r.bets, r.stake, &r.shown, call.action)?;
+        r.choice = Some(call.action);
+        r.stage = Stage::Seed { target: ctx.next };
+        self.dirty.insert(round_key(call.round));
+        if amount == 0 {
+            return Ok(None);
+        }
+        self.raising.push(Raising {
+            item: usize::MAX,
+            round: call.round,
+            amount,
+            deadline_ms,
+        });
+        Ok(Some(TableInput::HouseRaise {
+            round: call.round,
+            amount,
+        }))
+    }
+
+    /// The raise [`Houses::act`] made is item `item` of the block.
+    pub fn raised(&mut self, item: usize, round: u64) {
+        if let Some(r) = self
+            .raising
+            .iter_mut()
+            .rev()
+            .find(|r| r.round == round && r.item == usize::MAX)
+        {
+            r.item = item;
+        }
     }
 
     /// Step 3 of a block: the kernel's word.
-    pub fn after(&mut self, refused: &BTreeSet<usize>, effects: &[Effect], height: u64) {
+    pub fn after(
+        &mut self,
+        refused: &BTreeSet<usize>,
+        effects: &[Effect],
+        height: u64,
+        time_ms: u64,
+    ) {
+        let registry = self.registry;
         for p in std::mem::take(&mut self.prepared) {
             if refused.contains(&p.item) {
                 continue;
@@ -388,7 +745,52 @@ impl Houses {
             let id = p.round.id;
             self.dirty.insert(round_key(id));
             self.events.push(HouseEvent::Opened { round: id });
+            if let Some(sid) = p.round.shared {
+                let sh = self.shared.entry(sid).or_insert_with(|| Shared {
+                    id: sid,
+                    game: p.round.game,
+                    books: Vec::new(),
+                    stage: Joining::Open {
+                        until_ms: p.until_ms,
+                    },
+                });
+                sh.books.push(id);
+                self.dirty.insert(shared_key(sid));
+            }
             self.rounds.insert(id, p.round);
+        }
+        for x in std::mem::take(&mut self.raising) {
+            let Some(r) = self.rounds.get_mut(&x.round) else {
+                continue;
+            };
+            self.dirty.insert(round_key(x.round));
+            if x.item == usize::MAX || refused.contains(&x.item) {
+                // The kernel would not lock it: the choice is dropped, and the round waits.
+                r.choice = None;
+                r.stage = Stage::Choose {
+                    deadline_ms: x.deadline_ms,
+                };
+            } else {
+                r.stake += x.amount;
+            }
+        }
+        for (item, id) in std::mem::take(&mut self.stepping) {
+            let Some(r) = self.rounds.get_mut(&id) else {
+                continue;
+            };
+            self.dirty.insert(round_key(id));
+            if refused.contains(&item) {
+                r.stage = Stage::Broken;
+                continue;
+            }
+            let wait = registry.get(r.game).map_or(0, |g| g.decision_ms());
+            r.stage = Stage::Choose {
+                deadline_ms: deadline(time_ms, wait),
+            };
+            self.events.push(HouseEvent::Stepped {
+                round: id,
+                account: r.account,
+            });
         }
         for (item, id) in std::mem::take(&mut self.settling) {
             let Some(r) = self.rounds.get_mut(&id) else {
@@ -396,6 +798,7 @@ impl Houses {
             };
             if refused.contains(&item) {
                 r.stage = Stage::Broken;
+                self.dirty.insert(round_key(id));
                 continue;
             }
             let r = self.rounds.remove(&id).expect("just seen");
@@ -420,7 +823,7 @@ impl Houses {
             let returned = settled.returned();
             let t = self.totals.entry((r.account, r.game)).or_default();
             t.rounds += 1;
-            t.staked += r.quote.stake;
+            t.staked += r.stake;
             t.returned += returned;
             t.edge += edge;
             self.dirty.insert(totals_key(&r.account, r.game));
@@ -459,6 +862,10 @@ impl Houses {
         for r in self.rounds.values() {
             w.bytes(&encode_round(r));
         }
+        w.u32(self.shared.len() as u32);
+        for s in self.shared.values() {
+            w.bytes(&encode_shared(s));
+        }
         w.u32(self.totals.len() as u32);
         for ((a, g), t) in &self.totals {
             w.fixed(&a.0);
@@ -473,7 +880,7 @@ impl Houses {
         w.0
     }
 
-    /// The state [`Houses::encode`] wrote.
+    /// The state [`Houses::encode`] wrote, playing this build's games.
     pub fn decode(bytes: &[u8]) -> Option<Houses> {
         let mut r = Reader::new(bytes);
         let mut h = Houses::new();
@@ -481,6 +888,10 @@ impl Houses {
         for _ in 0..r.count(4)? {
             let round = decode_round(r.bytes()?)?;
             h.rounds.insert(round.id, round);
+        }
+        for _ in 0..r.count(4)? {
+            let s = decode_shared(r.bytes()?)?;
+            h.shared.insert(s.id, s);
         }
         for _ in 0..r.count(36)? {
             let a = AccountId(r.arr()?);
@@ -492,6 +903,15 @@ impl Houses {
             h.recent.insert(a, decode_records(r.bytes()?)?);
         }
         r.done().then_some(h)
+    }
+}
+
+/// The block time a choice's time runs out at: `wait` after `now`, or never.
+fn deadline(now: u64, wait: u64) -> u64 {
+    if wait == 0 {
+        u64::MAX
+    } else {
+        now.saturating_add(wait)
     }
 }
 
@@ -530,8 +950,9 @@ fn read_amounts(r: &mut Reader) -> Option<Vec<u128>> {
 }
 
 /// An open round's leaf (`docs/build/HOUSE-API.md`, "Leaves"): id, account, game, bets, the
-/// quote (stake, max profit, C whole and its remainder), the bet's height, the stage, and what
-/// it drew once decided.
+/// quote (stake, most stake, max profit, C whole and its remainder, long), the stake now, the
+/// bet's height, the steps drawn, what it has shown, the choice waiting, its shared round, the
+/// stage, and what it drew once decided.
 pub fn encode_round(r: &Round) -> Vec<u8> {
     let mut w = Writer::default();
     w.u64(r.id);
@@ -539,10 +960,29 @@ pub fn encode_round(r: &Round) -> Vec<u8> {
     w.u32(r.game.0);
     write_bets(&mut w, &r.bets);
     w.u128(r.quote.stake);
+    w.u128(r.quote.most_stake);
     w.u128(r.quote.max_profit);
     w.u128(r.quote.cost);
     w.u128(r.quote.cost_frac);
+    w.u8(u8::from(r.quote.long));
+    w.u128(r.stake);
     w.u64(r.height);
+    w.u32(r.step);
+    w.bytes(&r.shown);
+    match r.choice {
+        None => w.u8(0),
+        Some(c) => {
+            w.u8(1);
+            w.u8(c);
+        }
+    }
+    match r.shared {
+        None => w.u8(0),
+        Some(id) => {
+            w.u8(1);
+            w.u64(id);
+        }
+    }
     match r.stage {
         Stage::Seed { target } => {
             w.u8(0);
@@ -551,6 +991,12 @@ pub fn encode_round(r: &Round) -> Vec<u8> {
         }
         Stage::Settling => w.u8(1),
         Stage::Broken => w.u8(2),
+        Stage::Choose { deadline_ms } => {
+            w.u8(3);
+            w.u64(deadline_ms);
+        }
+        Stage::Joining => w.u8(4),
+        Stage::Stepping => w.u8(5),
     }
     match &r.settled {
         None => w.u8(0),
@@ -563,6 +1009,14 @@ pub fn encode_round(r: &Round) -> Vec<u8> {
     w.0
 }
 
+fn read_flag(r: &mut Reader) -> Option<bool> {
+    match r.u8()? {
+        0 => Some(false),
+        1 => Some(true),
+        _ => None,
+    }
+}
+
 /// A round from its leaf.
 pub fn decode_round(bytes: &[u8]) -> Option<Round> {
     let mut r = Reader::new(bytes);
@@ -572,11 +1026,26 @@ pub fn decode_round(bytes: &[u8]) -> Option<Round> {
     let bets = read_bets(&mut r)?;
     let quote = Quote {
         stake: r.u128()?,
+        most_stake: r.u128()?,
         max_profit: r.u128()?,
         cost: r.u128()?,
         cost_frac: r.u128()?,
+        long: read_flag(&mut r)?,
     };
+    let stake = r.u128()?;
     let height = r.u64()?;
+    let step = r.u32()?;
+    let shown = r.bytes()?.to_vec();
+    let choice = match r.u8()? {
+        0 => None,
+        1 => Some(r.u8()?),
+        _ => return None,
+    };
+    let shared = match r.u8()? {
+        0 => None,
+        1 => Some(r.u64()?),
+        _ => return None,
+    };
     let stage = match r.u8()? {
         0 => Stage::Seed {
             target: SeedId {
@@ -586,6 +1055,11 @@ pub fn decode_round(bytes: &[u8]) -> Option<Round> {
         },
         1 => Stage::Settling,
         2 => Stage::Broken,
+        3 => Stage::Choose {
+            deadline_ms: r.u64()?,
+        },
+        4 => Stage::Joining,
+        5 => Stage::Stepping,
         _ => return None,
     };
     let settled = match r.u8()? {
@@ -602,9 +1076,65 @@ pub fn decode_round(bytes: &[u8]) -> Option<Round> {
         game,
         bets,
         quote,
+        stake,
         stage,
         height,
+        step,
+        shown,
+        choice,
+        shared,
         settled,
+    })
+}
+
+/// An open shared round's leaf: id, game, its books' numbers, and its stage (0 and the block
+/// time its window closes at, or 1 and the view whose seed draws it).
+pub fn encode_shared(s: &Shared) -> Vec<u8> {
+    let mut w = Writer::default();
+    w.u64(s.id);
+    w.u32(s.game.0);
+    w.u32(s.books.len() as u32);
+    for b in &s.books {
+        w.u64(*b);
+    }
+    match s.stage {
+        Joining::Open { until_ms } => {
+            w.u8(0);
+            w.u64(until_ms);
+        }
+        Joining::Seed { target } => {
+            w.u8(1);
+            w.u64(target.term);
+            w.u64(target.view);
+        }
+    }
+    w.0
+}
+
+/// A shared round from its leaf.
+pub fn decode_shared(bytes: &[u8]) -> Option<Shared> {
+    let mut r = Reader::new(bytes);
+    let id = r.u64()?;
+    let game = GameId(r.u32()?);
+    let mut books = Vec::new();
+    for _ in 0..r.count(8)? {
+        books.push(r.u64()?);
+    }
+    let stage = match r.u8()? {
+        0 => Joining::Open { until_ms: r.u64()? },
+        1 => Joining::Seed {
+            target: SeedId {
+                term: r.u64()?,
+                view: r.u64()?,
+            },
+        },
+        _ => return None,
+    };
+    r.done().then_some(Shared {
+        id,
+        game,
+        books,
+        stage,
     })
 }
 

@@ -477,6 +477,24 @@ pub enum Effect {
         /// The EDGE issued for it, in whole units.
         edge: Amount,
     },
+    /// A step of an open round was drawn: C credited on what is at risk next.
+    HouseStepped {
+        /// The round.
+        round: u64,
+        /// C credited, whole units.
+        cost: Amount,
+        /// The rest, in 10^-18 of a unit.
+        cost_frac: u128,
+    },
+    /// A player's choice added to an open round's stake.
+    HouseRaised {
+        /// The round.
+        round: u64,
+        /// The account.
+        account: AccountId,
+        /// What it added.
+        amount: Amount,
+    },
     /// A queued winner was paid, in part or in full.
     HouseQueuePaid {
         /// The queue entry.

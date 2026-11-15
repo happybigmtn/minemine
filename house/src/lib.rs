@@ -9,7 +9,10 @@
 //! draws the round from that seed alone, settles it by the engine's rule and hands the kernel
 //! what the book returns. It keeps each account's casino leaf: rounds, staked, returned and EDGE.
 //!
-//! This build plays American Roulette and Dragon Tiger, the first slice of the casino.
+//! Every game is a catalogue and a pure rules module behind one interface (`rules::Game`), drawn
+//! only through `draw::Draws`; the kernel runs rounds of one draw, rounds of many steps and
+//! shared rounds the same way for any of them. This build plays American Roulette and Dragon
+//! Tiger, the two proof games.
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 #![deny(clippy::float_arithmetic)]
@@ -18,9 +21,11 @@ pub mod codec;
 pub mod draw;
 pub mod games;
 pub mod round;
+pub mod rules;
 pub mod state;
 pub mod view;
 
 pub use games::{Bet, GAMES};
 pub use round::{Quote, Settled};
-pub use state::{HouseAct, HouseBet, HouseEvent, Houses, Record, Round, Stage, Totals};
+pub use rules::{Charge, Entry, Game, Sharing, Step, Timeout, Worst};
+pub use state::{HouseAct, HouseBet, HouseEvent, Houses, Record, Round, Shared, Stage, Totals};
