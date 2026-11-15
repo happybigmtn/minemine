@@ -4,7 +4,7 @@
 //! kernel book and a bad book refused; EDGE eligible after a close and claimed in the general
 //! lane; a snapshot with a round open.
 use commonware_cryptography::{ed25519, Signer as _};
-use mine_house::games::{dt, DRAGON_TIGER, ROULETTE};
+use mine_house::games::{bc, dt, BACCARAT, DRAGON_TIGER, ROULETTE};
 use mine_house::{Bet, HouseAct, HouseBet};
 use mine_kernel::{AccountId, GameId, TxBody, MINE};
 use mine_node::{
@@ -199,6 +199,58 @@ fn a_dragon_tiger_book_settles_by_the_engines_rule() {
     // C: 3 MINE x 31/830 and half a MINE x 43/415.
     let q = mine_house::round::quote(DRAGON_TIGER, &list).unwrap();
     assert_eq!(record.edge, q.cost);
+}
+
+#[test]
+fn a_zenith_book_settles_by_the_engines_rule_with_suited_tie_beside_it() {
+    let mut sim = sim();
+    let player = sim.local.player_key(1);
+    let who = account(&player);
+    // Baccarat, the Adit's Zenith: all five of its bets in one book.
+    let bets = [
+        (bc::PLAYER, 2 * MINE),
+        (bc::BANKER, MINE),
+        (bc::TIE, MINE / 2),
+        (bc::PLAYER_TWIN, MINE / 10),
+        (bc::BANKER_TWIN, MINE / 10),
+    ];
+    let txs = sim.sign(vec![(&player, book(BACCARAT, &bets))]);
+    ok(&sim.block(200, txs));
+    until_settled(&mut sim);
+    let record = sim.chain.houses.recent(&who)[0].clone();
+    // Twelve bytes, a hand the rule deals, settled by the rule.
+    assert_eq!(record.outcome.len(), 12);
+    let hand = mine_house::games::zenith::hand_of(&record.outcome).expect("a dealt hand");
+    let list: Vec<Bet> = bets
+        .iter()
+        .map(|&(kind, amount)| Bet { kind, amount })
+        .collect();
+    let by_rule: Vec<u128> = bets
+        .iter()
+        .map(|&(kind, amount)| {
+            mine_edge_rules::baccarat::settlement(
+                mine_house::games::zenith::target(kind).unwrap(),
+                amount,
+                &hand,
+            )
+        })
+        .collect();
+    assert_eq!(record.returns, by_rule);
+    let q = mine_house::round::quote(BACCARAT, &list).unwrap();
+    assert_eq!(record.edge, q.cost);
+    // Mist's Suited Tie on game 101 is taken and earns its own C, 58/415.
+    let txs = sim.sign(vec![(&player, book(DRAGON_TIGER, &[(dt::SUITED_TIE, MINE)]))]);
+    ok(&sim.block(200, txs));
+    until_settled(&mut sim);
+    let record = sim
+        .chain
+        .houses
+        .recent(&who)
+        .iter()
+        .find(|r| r.game == DRAGON_TIGER)
+        .cloned()
+        .expect("the Suited Tie book settled");
+    assert_eq!(record.edge, MINE * 58 / 415);
 }
 
 #[test]
