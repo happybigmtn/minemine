@@ -1,8 +1,7 @@
 {
- "heats": 1760,
- "inputs": 205027,
- "events": 203686,
- "refusals": 8004,
- "views": 1426201,
- "botHeats": 300
+ "heats": 160,
+ "inputs": 5944,
+ "events": 5860,
+ "refusals": 437,
+ "views": 40702
 }

@@ -306,8 +306,13 @@ fn dragon_tiger_is_played_with_sealed_plays_from_a_page() {
                     let Call::Play(PlayCall::Act { action, .. }) = &tx.call else {
                         panic!()
                     };
-                    assert!(
-                        !action.contains(&side),
+                    let sent = Json::parse(action).unwrap();
+                    assert_eq!(
+                        sent,
+                        Json::obj([
+                            ("hash", field(&sent, &["hash"]).clone()),
+                            ("type", Json::from("seal")),
+                        ]),
                         "the seal does not show the play: {action}"
                     );
                     pending.push(tx);

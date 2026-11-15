@@ -216,11 +216,8 @@ impl Sim {
         }
     }
 
-    /// What a seat at a table of Roulette with lanterns (the tier's rotation) sends now, by
-    /// script: while the spin's lanterns are sealed, a seal of its lowest lantern left on `spot`
-    /// (the spare lantern, worth 1, in a tie spin it plays in); in the reveal window, the reveal
-    /// of that seal; nothing otherwise. The salt is drawn from the secret of `heat`, so the reveal
-    /// is the seal's own without any memory here.
+    /// What a seat at a table of Roulette with lanterns sends now, by script ([`lantern_call`]),
+    /// under this Sim's next sequence number.
     pub fn lantern(
         &mut self,
         key: &ed25519::PrivateKey,
@@ -228,54 +225,9 @@ impl Sim {
         table: u64,
         spot: &str,
     ) -> Option<Call> {
-        use mine_core::Json;
-        let t = self.chain.tables.table(table)?;
-        let seat = t.seat_of(&AccountId(key_of(&key.public_key())))?;
-        let leaf = Json::parse(std::str::from_utf8(&t.leaf()).ok()?).ok()?;
-        let heat_json = leaf.get("heat")?;
-        let state = heat_json.get("state")?;
-        let phase = heat_json.get("phaseIndex")?.as_int()? as usize;
-        let game = mine_table::games::game(t.game)?;
-        let ints = |j: &Json| -> Vec<i64> {
-            j.as_arr()
-                .map(|a| a.iter().filter_map(Json::as_int).collect())
-                .unwrap_or_default()
-        };
-        let tie = state.get("kit").and_then(|k| k.get("tie")).filter(|t| !t.is_null());
-        if tie.is_some_and(|t| !ints(t).contains(&(seat as i64))) {
-            return None;
-        }
-        let left = ints(state.get("left")?.as_arr()?.get(seat)?);
-        let worth = if tie.is_some() {
-            1
-        } else {
-            *left.iter().min()?
-        };
-        let action = Action::new(spot).with_int("worth", worth);
-        let mut salt_input = secret_of(key, heat).to_vec();
-        salt_input.extend_from_slice(&(phase as u64).to_be_bytes());
-        let salt = keccak256(&salt_input);
-        let (seal, reveal) = mine_table::seal_and_reveal(table, phase, seat, &salt, &[action]);
-        let mine = leaf
-            .get("seals")?
-            .as_arr()?
-            .iter()
-            .find(|s| s.get("seat").and_then(Json::as_int) == Some(seat as i64))
-            .cloned();
-        let acting = t.summary().get("acting") == Some(&Json::Bool(true));
-        let send = match (&t.stage, mine) {
-            (Stage::Play, None) if acting && (game.sealed_now)(heat_json) => seal,
-            (Stage::Reveal { .. }, Some(s)) if s.get("actions").is_some_and(Json::is_null) => {
-                reveal
-            }
-            _ => return None,
-        };
+        let call = lantern_call(&self.chain, key, heat, table, spot, self.seq + 1)?;
         self.seq += 1;
-        Some(Call::Play(PlayCall::Act {
-            table,
-            seq: self.seq,
-            action: send.to_json().canonical(),
-        }))
+        Some(call)
     }
 
     /// The table a key sits at.
@@ -348,4 +300,67 @@ impl Sim {
         assert!(self.chain.tables.table(table).is_none(), "the heat ended");
         all
     }
+}
+
+/// What a seat at a table of Roulette with lanterns (the tier's rotation) sends now, by script:
+/// while the spin's lanterns are sealed, a seal of its lowest lantern left on `spot` (the spare
+/// lantern, worth 1, in a tie spin it plays in); in the reveal window, the reveal of that seal;
+/// nothing otherwise. The salt is drawn from the secret of `heat`, so the reveal is the seal's own
+/// without any memory. `seq` is the action's sequence number.
+pub fn lantern_call(
+    chain: &Chain,
+    key: &ed25519::PrivateKey,
+    heat: u64,
+    table: u64,
+    spot: &str,
+    seq: u64,
+) -> Option<Call> {
+    use mine_core::Json;
+    let t = chain.tables.table(table)?;
+    let seat = t.seat_of(&AccountId(key_of(&key.public_key())))?;
+    let leaf = Json::parse(std::str::from_utf8(&t.leaf()).ok()?).ok()?;
+    let heat_json = leaf.get("heat")?;
+    let state = heat_json.get("state")?;
+    let phase = heat_json.get("phaseIndex")?.as_int()? as usize;
+    let game = mine_table::games::game(t.game)?;
+    let ints = |j: &Json| -> Vec<i64> {
+        j.as_arr()
+            .map(|a| a.iter().filter_map(Json::as_int).collect())
+            .unwrap_or_default()
+    };
+    let tie = state
+        .get("kit")
+        .and_then(|k| k.get("tie"))
+        .filter(|t| !t.is_null());
+    if tie.is_some_and(|t| !ints(t).contains(&(seat as i64))) {
+        return None;
+    }
+    let left = ints(state.get("left")?.as_arr()?.get(seat)?);
+    let worth = if tie.is_some() {
+        1
+    } else {
+        *left.iter().min()?
+    };
+    let action = Action::new(spot).with_int("worth", worth);
+    let mut salt_input = secret_of(key, heat).to_vec();
+    salt_input.extend_from_slice(&(phase as u64).to_be_bytes());
+    let salt = keccak256(&salt_input);
+    let (seal, reveal) = mine_table::seal_and_reveal(table, phase, seat, &salt, &[action]);
+    let mine = leaf
+        .get("seals")?
+        .as_arr()?
+        .iter()
+        .find(|s| s.get("seat").and_then(Json::as_int) == Some(seat as i64))
+        .cloned();
+    let acting = t.summary().get("acting") == Some(&Json::Bool(true));
+    let send = match (&t.stage, mine) {
+        (Stage::Play, None) if acting && (game.sealed_now)(heat_json) => seal,
+        (Stage::Reveal { .. }, Some(s)) if s.get("actions").is_some_and(Json::is_null) => reveal,
+        _ => return None,
+    };
+    Some(Call::Play(PlayCall::Act {
+        table,
+        seq,
+        action: send.to_json().canonical(),
+    }))
 }

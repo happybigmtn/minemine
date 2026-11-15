@@ -40,7 +40,7 @@ use mine_node::{
     exec::Chain,
     keystore::{read_key_file, KeyStore},
     local::Local,
-    sim::{commit_of, secret_of, Sim, TxOnly},
+    sim::{commit_of, lantern_call, secret_of, Sim, TxOnly},
     snapshot::{Snapshot, SnapshotError},
     store::Store,
     sync::{self, KEPT_BLOCKS, SYNC_GAP},
@@ -140,25 +140,17 @@ fn heat_calls<'a>(
     };
     let by_key: BTreeMap<Key, &ed25519::PrivateKey> =
         keys.iter().map(|k| (key_of(&k.public_key()), k)).collect();
-    let round = t
-        .summary()
-        .get("round")
-        .and_then(|r| r.as_int())
-        .unwrap_or(0) as u32;
     let mut calls = Vec::new();
     match t.stage {
-        Stage::Play if sent.0 != Some(round) => {
-            sent.0 = Some(round);
+        Stage::Play | Stage::Reveal { .. } => {
             for (seat, s) in t.seats.iter().enumerate() {
-                sent.2 += 1;
-                // One chip on a spot: a tap, as the app's Roulette takes them.
-                let action = mine_core::Action::new(SPOTS[seat % 4]);
-                let call = Call::Play(PlayCall::Act {
-                    table,
-                    seq: sent.2,
-                    action: action.to_json().canonical(),
-                });
-                calls.push((by_key[&s.key.0], call));
+                // A lantern on a spot, sealed and then revealed, as the app's Roulette sends them.
+                let key = by_key[&s.key.0];
+                if let Some(call) = lantern_call(chain, key, 0, table, SPOTS[seat % 4], sent.2 + 1)
+                {
+                    sent.2 += 1;
+                    calls.push((key, call));
+                }
             }
         }
         Stage::Opening { round, .. } if sent.1 != Some(round) => {
@@ -273,13 +265,13 @@ fn a_snapshot_is_believed_only_with_a_certificate_of_its_block_and_the_root_that
 
     // A table's engine fed something else: the leaf commits to what the engine holds after.
     let mut lie = honest.clone();
-    let bet = b"{\"type\":\"dozen-1\"}";
+    let bet = b"\"type\":\"dozen-1\"";
     let at = lie
         .state
         .windows(bet.len())
         .position(|w| w == bet)
         .expect("a bet is in the state");
-    lie.state[at + bet.len() - 3] = b'2';
+    lie.state[at + bet.len() - 2] = b'2';
     assert_eq!(refused(lie), Some(SnapshotError::WrongRoot));
 
     // The state of the block before, under this block and its certificate.
@@ -1034,7 +1026,7 @@ fn a_validator_that_stops_starts_again_from_its_disk_with_the_state_it_had_in_th
             w.sign(&state, heat_calls(&state, table, &keys, &mut sent))
         };
 
-        // Into the third round, past a snapshot and some blocks after it.
+        // Into the heat, past a snapshot and some blocks after it.
         while w.height < 38 {
             let txs = play(&w);
             w.block(txs).await;
@@ -1068,7 +1060,7 @@ fn a_validator_that_stops_starts_again_from_its_disk_with_the_state_it_had_in_th
         while w.node(0).state().tables.table(table).is_some() {
             let txs = play(&w);
             w.block(txs).await;
-            assert!(w.height < 200, "the heat did not end");
+            assert!(w.height < 600, "the heat did not end");
         }
         assert_eq!(w.node(3).state().tables.stats.settled, 1);
         assert_eq!(w.node(3).state().tables.stats.missed, 0, "no opening was missed");

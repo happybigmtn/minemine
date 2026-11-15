@@ -525,7 +525,8 @@ pub struct SeatRange {
 }
 
 /// A game. Pure and deterministic: the same config, actions and randomness give the same state on
-/// every machine. Strategy presets are off-chain and live in mine-bots.
+/// every machine. Strategy presets are not part of it: a table's house strategy is the chain's own
+/// (`chain/skill/src/house.rs`).
 pub trait GameModule {
     type State: Clone;
 
