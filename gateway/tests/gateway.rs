@@ -303,7 +303,7 @@ fn the_chain_describes_itself_and_the_client_checks_the_hashes() {
         Some(750)
     );
     let game = &rules.get("games").unwrap().as_arr().unwrap()[0];
-    assert_eq!(game.get("name").unwrap().as_str(), Some("roulette"));
+    assert_eq!(game.get("name").unwrap().as_str(), Some("skill-roulette"));
     assert_eq!(game.get("crateHash").unwrap().as_str().unwrap().len(), 64);
     assert_eq!(
         about.get("stage").unwrap().get("name").unwrap().as_str(),
@@ -468,7 +468,9 @@ fn what_an_account_and_a_connection_may_ask_is_a_rule() {
     );
 }
 
-/// Eight agents play a whole heat of Roulette through a real socket to a gateway. The chain
+/// Eight agents play a whole heat of the tier's rotation (Roulette with lanterns) through a real
+/// socket to a gateway. One is a light client and seals its moves; the others take only the
+/// gateway's word, so they seal nothing and the table plays their idle moves. The chain
 /// behind the gateway is driven in this process: every 40 ms it takes what the gateway was
 /// sent, makes a block 200 ms of chain time later, certifies it and publishes it.
 #[test]
@@ -519,7 +521,7 @@ fn agents_play_a_heat_through_the_gateway_and_one_of_them_checks_everything() {
             let (genesis, local) = (genesis.clone(), local.clone());
             thread::spawn(move || {
                 let mut agent = Agent::new(&genesis, vec![addr], 0, local.player_key(i), i == 0);
-                let report = agent.play_heat(0, 0, i);
+                let report = agent.play_heat(0, 0);
                 (report, agent.light().map(|l| l.certificates))
             })
         })
@@ -541,9 +543,10 @@ fn agents_play_a_heat_through_the_gateway_and_one_of_them_checks_everything() {
         "{:?}",
         reports.iter().map(|r| &r.refused).collect::<Vec<_>>()
     );
-    // Every seat sent its buy-in, six openings and at least one bet a round.
+    // Every seat sent its buy-in and its openings, eight spins at least; the light client a seal
+    // and a reveal in most spins besides.
     assert!(
-        reports.iter().all(|r| r.txs >= 13),
+        reports.iter().all(|r| r.txs >= 9) && reports[0].txs >= 9 + 2 * 6,
         "{:?}",
         reports.iter().map(|r| r.txs).collect::<Vec<_>>()
     );
@@ -555,10 +558,11 @@ fn agents_play_a_heat_through_the_gateway_and_one_of_them_checks_everything() {
     );
     assert!(light.proofs > 150 && light.proofs_bad == 0, "{light:?}");
     assert_eq!(results[0].1, Some(light.certificates));
-    // The heat ran no longer than its designed length on the table's clock (84 s), and shorter:
-    // betting ends once every seat has placed its five chips. The pool went through the kernel.
+    // The heat ran about its designed length on the table's clock (about three minutes, eight
+    // spins of Roulette with lanterns; docs/games/SKILL.md), the window a ceiling. The pool went
+    // through the kernel.
     assert!(
-        (40_000..=85_000).contains(&light.clock_ms),
+        (60_000..=240_000).contains(&light.clock_ms),
         "{}",
         light.clock_ms
     );
@@ -791,7 +795,7 @@ fn a_heat_of(game: mine_kernel::GameId) -> Vec<mine_gateway::agent::HeatReport> 
                 // Every agent a light client: only an agent that proves its table's leaf seals.
                 let mut agent = Agent::new(&genesis, vec![addr], 0, local.player_key(i), true);
                 agent.game = Some(game);
-                agent.play_heat(0, 0, i)
+                agent.play_heat(0, 0)
             })
         })
         .collect();
@@ -878,30 +882,6 @@ fn a_heat_of(game: mine_kernel::GameId) -> Vec<mine_gateway::agent::HeatReport> 
         "{paid_out} of {paid_in_all}"
     );
     reports
-}
-
-#[test]
-fn agents_play_a_heat_of_craps_through_the_gateway() {
-    let reports = a_heat_of(mine_table::games::CRAPS);
-    // A buy-in, eight openings and a chip a roll.
-    assert!(reports.iter().all(|r| r.txs >= 17), "{reports:?}");
-}
-
-/// Dragon Tiger's picks are sealed (docs/build/GAMES.md, section 6): an agent seals a move by the
-/// game's house strategy and reveals it in the window, besides its buy-in and its openings. The
-/// heat is played to its end and paid through the gateway with nothing refused.
-#[test]
-fn agents_play_a_heat_of_dragon_tiger_through_the_gateway() {
-    let reports = a_heat_of(mine_table::games::DRAGON_TIGER);
-    // A buy-in, eight openings, and a seal and a reveal in each round.
-    assert!(reports.iter().all(|r| r.txs == 1 + 8 + 16), "{reports:?}");
-}
-
-/// Dream Catcher's picks are sealed too, and sealed by the agents the same way.
-#[test]
-fn agents_play_a_heat_of_dream_catcher_through_the_gateway() {
-    let reports = a_heat_of(mine_table::games::DREAM_CATCHER);
-    assert!(reports.iter().all(|r| r.txs == 1 + 8 + 16), "{reports:?}");
 }
 
 /// The skill tables (docs/build/CHAIN-TABLES.md): every choice is sealed, so an agent plays
@@ -1441,5 +1421,94 @@ fn the_trades_read_counts_each_accounts_trades_as_its_balance_moved() {
     assert_eq!(
         h.get("contract").unwrap().as_int(),
         Some(i64::from(pos.contract))
+    );
+}
+
+/// The casino through a gateway (`casino`): a book lands, its settlement is counted, and the
+/// `house` and `houseAccount` reads carry the figures and the keys of the leaves that prove them.
+#[test]
+fn the_house_and_an_accounts_edge_are_served_with_the_keys_that_prove_them() {
+    let mut w = world();
+    let hub = Hub::new(w.sim.chain.clone());
+    let player = w.sim.local.player_key(4);
+    let who = mine_kernel::AccountId(key_of(&player.public_key()));
+    let book = Call::HouseBet(mine_house::HouseBet {
+        game: mine_house::games::ROULETTE,
+        bets: vec![mine_house::Bet {
+            kind: 37,
+            amount: 3 * MINE,
+        }],
+    });
+    let txs = w.sim.sign(vec![(&player, book)]);
+    let publish = |w: &mut World, txs: Vec<Tx>| {
+        let outcome = w.sim.block(200, txs);
+        let block = w.sim.last.clone().unwrap();
+        hub.publish(Published {
+            digest: block.digest(),
+            certificate: Some(certify(&w.signers, 3, &block)),
+            chain: Arc::new(w.sim.chain.clone()),
+            outcome: Arc::new(outcome),
+            block: Arc::new(block),
+        });
+    };
+    publish(&mut w, txs);
+    for _ in 0..3 {
+        publish(&mut w, Vec::new());
+    }
+    let mut reads = Allowance::new(Instant::now());
+    let mut ask = |request: Json| {
+        hub.answer(&request, &subscription(), &mut reads, Instant::now())
+            .unwrap()
+    };
+    let house = ask(Json::obj([("t", Json::from("house"))]));
+    assert_eq!(house.get("t").and_then(Json::as_str), Some("house"));
+    let bank = house.get("bank").unwrap();
+    assert_eq!(
+        bank.get("issuedEdge").and_then(Json::as_str),
+        Some((3 * MINE / 19).to_string().as_str())
+    );
+    assert_eq!(bank.get("tier").and_then(Json::as_int), Some(3));
+    // The figures are the leaf's: the key it names proves it.
+    let key = house.get("bankKey").and_then(Json::as_str).unwrap();
+    assert_eq!(parse_hex(key).unwrap(), mine_node::exec::house_bank_key());
+    let games = house.get("games").and_then(Json::as_arr).unwrap();
+    assert_eq!(games.len(), 2);
+    assert_eq!(
+        games[0]
+            .get("largest")
+            .and_then(Json::as_arr)
+            .unwrap()
+            .len(),
+        159
+    );
+    let fair = house.get("fairness").unwrap();
+    assert_eq!(fair.get("books").and_then(Json::as_int), Some(1));
+    assert_eq!(
+        fair.get("roulette")
+            .and_then(|r| r.get("spins"))
+            .and_then(Json::as_int),
+        Some(1)
+    );
+    let account = ask(Json::obj([
+        ("t", Json::from("houseAccount")),
+        ("address", Json::from(hex(&who.0))),
+    ]));
+    assert_eq!(
+        account
+            .get("edge")
+            .and_then(|e| e.get("pendingTotal"))
+            .and_then(Json::as_str),
+        Some((3 * MINE / 19).to_string().as_str())
+    );
+    assert_eq!(
+        parse_hex(account.get("edgeKey").and_then(Json::as_str).unwrap()).unwrap(),
+        mine_node::exec::edge_key(&who)
+    );
+    assert_eq!(
+        account
+            .get("recent")
+            .and_then(Json::as_arr)
+            .map(|r| r.len()),
+        Some(1)
     );
 }

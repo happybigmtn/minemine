@@ -1,21 +1,23 @@
 # chain
 
-The MINE app chain: the game core in Rust, Roulette, and a local network on Commonware. The design is `docs/chain/ARCHITECTURE.md`, the build plan is `docs/chain/PLAN.md`, and what this lane did is `LANE-REPORT.md`.
+The MINE app chain: the game core in Rust, the skill tables, the casino, and a local network on Commonware. The design is `docs/chain/ARCHITECTURE.md`, the build plan is `docs/chain/PLAN.md`, and what this lane did is `LANE-REPORT.md`.
 
 | Crate | What it is |
 |---|---|
 | `core` | The heat engine, the action log and replay, ranking and payouts. A port of `platform/core`. Integers only |
-| `roulette` | Social Roulette. A port of `games/roulette` |
-| `bots` | The house strategies and bot timing. Off chain, floats allowed |
-| `conformance` | The vector generator (TypeScript) and the tests that hold the Rust to the TypeScript engine |
+| `skill` | The seven skill tables (`docs/build/CHAIN-TABLES.md`) and their house strategies. Ports of `app/games/*` on the shared kit |
+| `table` | The table layer: lobbies, ticks, seating, heats on the engine, the catalogue of games |
+| `conformance` | The vector generator (TypeScript) and the tests that hold the Rust to the TypeScript engine and the skill tables to the app's rules |
 | `node` | A validator (Simplex with the threshold VRF scheme), the state machine, a gateway, and bots that play through it |
+
+The five game crates of the rules before the redesign (`roulette`, `highlow`, `craps`, `dragon-tiger`, `dream-catcher`) and `bots` (Classic Roulette's strategies) were removed on 2026-11-15 (`docs/build/REMOVED.md`).
 
 ## Run
 
 Rust 1.97.1 (`rust-toolchain.toml`), Node 22 or later for the generator, Python 3 for the launcher.
 
 ```sh
-cargo test                                   # the core, Roulette, conformance (800 heats), the state machine
+cargo test                                   # the core, the skill tables, conformance, the state machine
 cargo build --release -p mine-node
 python3 scripts/localnet.py --validators 10 --heats 2 --out evidence/n10-open.json
 python3 scripts/localnet.py --validators 10 --heats 1 --sealed

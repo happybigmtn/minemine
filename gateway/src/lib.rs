@@ -12,6 +12,8 @@
 //!   and the figures across accounts the Social tab places it among: the gateway's own count.
 //! - [`trades`]: the forward's recent trades, and an account's own record of what it put in and
 //!   took out: the gateway's own count.
+//! - [`casino`]: the house and an account's EDGE, with the keys that prove them, and the closes
+//!   and fairness tests the gateway counted from the blocks it saw.
 //! - [`ws`]: the same hub for a browser, over WebSocket and plain HTTP.
 //! - [`agent`]: a bot that plays whole heats through a gateway the way any agent would.
 #![forbid(unsafe_code)]
@@ -20,6 +22,8 @@
 pub mod agent;
 // The hub serves a validator's finalized blocks and needs the consensus application; a client
 // compiled to WebAssembly (chain/web) takes the light client and the agent's checks only.
+#[cfg(not(target_arch = "wasm32"))]
+pub mod casino;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod hub;
 #[cfg(not(target_arch = "wasm32"))]

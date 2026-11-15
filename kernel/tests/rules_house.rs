@@ -1,0 +1,1032 @@
+//! The casino's money: the EDGE-1 economy at stage 1 (GDD decision 144; `docs/build/HOUSE-API.md`;
+//! `src/house.rs`): the genesis allocation, a book's admission by A1 to A4, its settlement with
+//! principal first and the FIFO queue, EDGE issued and activated, the daily close's tiered split,
+//! the floor's gate, the genesis stake, the reward index and claims, and the kinds of MINE, one
+//! rule a test.
+
+mod common;
+
+use common::*;
+use mine_kernel::house::{self, SCALE};
+use mine_kernel::state::HouseRound;
+use mine_kernel::{
+    AccountId, Amount, Effect, GameId, Item, Params, Refusal, TableInput, TxBody, MINE,
+};
+
+const ROULETTE: GameId = GameId(100);
+const CRAPS: GameId = GameId(101);
+
+/// Tables open on the settled parameters with a house of `allocation`, and accounts 1 to 4
+/// with 250 MINE each.
+fn house_of(allocation: Amount) -> Chain {
+    let mut p = settled();
+    p.house.allocation = allocation;
+    house_with(p)
+}
+
+fn house_with(p: Params) -> Chain {
+    let mut c = Chain::new(p);
+    c.open_tables();
+    let players: Vec<(AccountId, u32)> = (1..=4).map(|n| (u(n), 1)).collect();
+    c.fund(&players);
+    c
+}
+
+fn house() -> Chain {
+    house_of(1_000_000 * MINE)
+}
+
+/// A book: a stake, its maximum profit and its C in whole units of MINE / 10^6 for brevity.
+fn bet(round: u64, game: GameId, stake: Amount, max_profit: Amount, cost: Amount) -> TxBody {
+    TxBody::HouseBet {
+        round,
+        game,
+        stake,
+        most_stake: stake,
+        max_profit,
+        cost,
+        cost_frac: 0,
+        long: false,
+        shared: None,
+        returns: Vec::new(),
+    }
+}
+
+fn settle(round: u64, returned: Amount) -> Item {
+    Item::Table(TableInput::HouseSettle { round, returned })
+}
+
+/// Takes `amount` out of house cash (and the allocation) into the treasury between blocks, so
+/// that a test can stand the house near empty without a hundred losing books.
+fn drain(c: &mut Chain, amount: Amount) {
+    c.s.house.cash -= amount;
+    c.s.house.allocation -= amount;
+    c.s.accounts
+        .get_mut(&treasury())
+        .expect("the treasury")
+        .mine += amount;
+}
+
+/// To the first block of the next day: that day's close runs.
+fn next_day(c: &mut Chain) -> Vec<Effect> {
+    let day = c.s.day + 1;
+    c.goto(day, 0, vec![])
+}
+
+fn closed(effects: &[Effect]) -> Vec<Effect> {
+    effects
+        .iter()
+        .filter(|e| matches!(e, Effect::HouseClosed { .. }))
+        .cloned()
+        .collect()
+}
+
+#[test]
+fn the_house_holds_its_genesis_allocation() {
+    let c = Chain::new(Params::settled(mine_kernel::testkit::keys(), GENESIS_MS));
+    assert_eq!(c.s.house.cash, 100_000_000 * MINE);
+    assert_eq!(house::equity(&c.s), 100_000_000 * MINE);
+    assert_eq!(house::tier(&c.s, house::equity(&c.s)), 3);
+    assert_eq!(c.s.supply.genesis, 200_000_000 * MINE);
+}
+
+#[test]
+fn a_book_locks_its_stake_and_a_loss_is_house_cash() {
+    let mut c = house();
+    assert_eq!(
+        c.run(u(1), bet(0, ROULETTE, 10 * MINE, 350 * MINE, MINE / 2)),
+        vec![]
+    );
+    assert_eq!(c.mine_of(u(1)), 240 * MINE);
+    assert_eq!(
+        c.s.house_rounds[&0],
+        HouseRound {
+            account: u(1),
+            game: ROULETTE,
+            stake: 10 * MINE,
+            max_profit: 350 * MINE,
+            most_stake: 10 * MINE,
+            cost: MINE / 2,
+            cost_frac: 0,
+            opened_ms: c.s.time_ms,
+            decided: false,
+            shared: None,
+            long: false,
+        }
+    );
+    assert_eq!(c.s.house.open_profit, 350 * MINE);
+    let effects = c.ok(vec![settle(0, 0)]);
+    assert!(
+        matches!(effects[..], [Effect::HouseSettled { returned: 0, paid: 0, queued: 0, edge, .. }] if edge == MINE / 2)
+    );
+    assert_eq!(c.s.house.cash, 1_000_010 * MINE);
+    assert_eq!(c.s.house.open_profit, 0);
+}
+
+#[test]
+fn a_win_returns_the_stake_first_and_the_profit_from_house_cash() {
+    let mut c = house();
+    c.run(u(1), bet(0, ROULETTE, 10 * MINE, 350 * MINE, MINE / 2));
+    let effects = c.ok(vec![settle(0, 360 * MINE)]);
+    assert!(
+        matches!(effects[..], [Effect::HouseSettled { paid, queued: 0, .. }] if paid == 350 * MINE)
+    );
+    assert_eq!(c.mine_of(u(1)), 600 * MINE);
+    assert_eq!(c.s.house.cash, 999_650 * MINE);
+}
+
+#[test]
+fn a_book_returns_at_most_its_stake_and_maximum_profit() {
+    let mut c = house();
+    c.run(u(1), bet(0, ROULETTE, MINE, 35 * MINE, 0));
+    c.refuse_item(settle(0, 36 * MINE + 1), Refusal::HouseStake);
+    c.ok(vec![settle(0, 36 * MINE)]);
+}
+
+#[test]
+fn a_book_stakes_at_least_the_least_and_costs_no_more_than_its_stake() {
+    let mut c = house();
+    c.refuse_tx(
+        u(1),
+        bet(0, ROULETTE, MINE / 10 - 1, 0, 0),
+        Refusal::HouseStake,
+    );
+    c.refuse_tx(
+        u(1),
+        bet(0, ROULETTE, MINE, MINE, MINE + 1),
+        Refusal::HouseStake,
+    );
+    c.run(u(1), bet(0, ROULETTE, MINE / 10, 0, 0));
+}
+
+#[test]
+fn a_books_number_is_new_and_a_settlement_names_an_open_book() {
+    let mut c = house();
+    c.run(u(1), bet(4, ROULETTE, MINE, MINE, 0));
+    c.refuse_tx(u(2), bet(4, ROULETTE, MINE, MINE, 0), Refusal::HouseRound);
+    c.refuse_tx(u(2), bet(3, ROULETTE, MINE, MINE, 0), Refusal::HouseRound);
+    c.refuse_item(settle(5, 0), Refusal::HouseRound);
+    c.refuse_item(
+        Item::Table(TableInput::HouseReturn { round: 5 }),
+        Refusal::HouseRound,
+    );
+    c.run(u(2), bet(5, ROULETTE, MINE, MINE, 0));
+}
+
+#[test]
+fn admission_refuses_a_whole_book_over_a1_to_a4() {
+    // K = max(K_min, E) = 1,000,000 MINE: A1 20,000 a book, A2 and A3 100,000 a table, A4 all of K.
+    let mut p = settled();
+    p.house.allocation = 1_000_000 * MINE;
+    p.house.k_min = 250_000 * MINE;
+    let mut c = house_with(p);
+    assert_eq!(house::capacity(&c.s), 1_000_000 * MINE);
+    c.refuse_tx(
+        u(1),
+        bet(0, ROULETTE, 25 * MINE, 20_000 * MINE + 1, 0),
+        Refusal::HouseLimit,
+    );
+    assert_eq!(
+        house::admission(&c.s, ROULETTE, 20_000 * MINE + 1, 20_000 * MINE + 1, false),
+        Some(1)
+    );
+    // Five books of 20,000 fill the table's hour; a sixth is over A2.
+    let items: Vec<(AccountId, TxBody)> = (0..5)
+        .map(|i| {
+            (
+                u(1 + i as u8 % 4),
+                bet(i, ROULETTE, 25 * MINE, 20_000 * MINE, 0),
+            )
+        })
+        .collect();
+    let items = c.txs(&items);
+    c.ok(items);
+    assert_eq!(house::admission(&c.s, ROULETTE, 1, 1, false), Some(2));
+    c.refuse_tx(u(1), bet(5, ROULETTE, MINE, 1, 0), Refusal::HouseLimit);
+    // Settled, the books leave the table's open exposure, and an hour later the hour is new.
+    c.ok((0..5).map(|i| settle(i, 0)).collect());
+    assert_eq!(
+        house::admission(&c.s, ROULETTE, 20_000 * MINE, 20_000 * MINE, false),
+        Some(2)
+    );
+    c.after(3_600_000, vec![]);
+    assert_eq!(
+        house::admission(&c.s, ROULETTE, 20_000 * MINE, 20_000 * MINE, false),
+        None
+    );
+    // A3: open exposure at one table; A4: open exposure in all, at a K of K_min.
+    let mut p = settled();
+    p.house.allocation = 0;
+    let c = house_with(p);
+    assert_eq!(house::capacity(&c.s), 1_750_000 * MINE);
+    assert_eq!(
+        house::admission(&c.s, CRAPS, 35_000 * MINE, 35_000 * MINE, false),
+        None
+    );
+    assert_eq!(
+        house::admission(&c.s, CRAPS, 35_000 * MINE + 1, 35_000 * MINE + 1, false),
+        Some(1)
+    );
+}
+
+#[test]
+fn a_win_the_house_cannot_pay_waits_in_the_queue_in_order() {
+    let mut c = house_of(300_000 * MINE);
+    drain(&mut c, 300_000 * MINE - 100 * MINE);
+    // 100 MINE of cash: the first win of 150 is paid 100 now and queues 50; the second queues 30.
+    c.run(u(1), bet(0, ROULETTE, MINE, 150 * MINE, 0));
+    c.run(u(2), bet(1, ROULETTE, MINE, 150 * MINE, 0));
+    let effects = c.ok(vec![settle(0, 151 * MINE), settle(1, 31 * MINE)]);
+    assert!(
+        matches!(effects[0], Effect::HouseSettled { paid, queued, .. } if paid == 100 * MINE && queued == 50 * MINE)
+    );
+    assert!(
+        matches!(effects[1], Effect::HouseSettled { paid: 0, queued, .. } if queued == 30 * MINE)
+    );
+    assert_eq!(c.s.house.queue_debt, 80 * MINE);
+    assert_eq!(c.s.house.cash, 0);
+    // A lost stake of 60 pays the head first, in full, then 10 of the next.
+    c.run(u(3), bet(2, ROULETTE, 60 * MINE, MINE, 0));
+    let before = (c.mine_of(u(1)), c.mine_of(u(2)));
+    let effects = c.ok(vec![settle(2, 0)]);
+    let paid: Vec<(u64, Amount)> = effects
+        .iter()
+        .filter_map(|e| match e {
+            Effect::HouseQueuePaid { entry, amount, .. } => Some((*entry, *amount)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(paid, vec![(0, 50 * MINE), (1, 10 * MINE)]);
+    assert_eq!(
+        (c.mine_of(u(1)) - before.0, c.mine_of(u(2)) - before.1),
+        (50 * MINE, 10 * MINE)
+    );
+    assert_eq!(c.s.house.queue_debt, 20 * MINE);
+    // A new winner waits behind the queue, even with cash coming in the same block after it.
+    c.run(u(4), bet(3, ROULETTE, MINE, 5 * MINE, 0));
+    let effects = c.ok(vec![settle(3, 6 * MINE)]);
+    assert!(
+        matches!(effects[0], Effect::HouseSettled { paid: 0, queued, .. } if queued == 5 * MINE)
+    );
+    assert_eq!(
+        c.s.house_queue.keys().copied().collect::<Vec<_>>(),
+        vec![1, 2]
+    );
+}
+
+#[test]
+fn edge_is_issued_win_or_lose_and_is_eligible_after_the_next_close() {
+    let mut c = house();
+    c.run(
+        u(1),
+        bet(0, ROULETTE, 10 * MINE, 350 * MINE, 526_315_789_473_684_210),
+    );
+    c.ok(vec![settle(0, 360 * MINE)]);
+    c.run(
+        u(2),
+        bet(1, ROULETTE, 10 * MINE, 350 * MINE, 526_315_789_473_684_210),
+    );
+    c.ok(vec![settle(1, 0)]);
+    let a = house::edge_of(&c.s, &u(1));
+    assert_eq!(a.pending, vec![(c.s.day, 526_315_789_473_684_210)]);
+    assert_eq!(house::edge_of(&c.s, &u(2)).pending, a.pending);
+    assert_eq!(c.s.house.issued, 2 * 526_315_789_473_684_210);
+    // Not at this day's close; at the next.
+    next_day(&mut c);
+    assert_eq!(c.s.house.supply, 0);
+    assert!(house::edge_of(&c.s, &u(1)).eligible == 0);
+    next_day(&mut c);
+    assert_eq!(c.s.house.supply, 2 * 526_315_789_473_684_210);
+    assert_eq!(
+        house::edge_of(&c.s, &u(1)).eligible,
+        526_315_789_473_684_210
+    );
+}
+
+#[test]
+fn the_tiers_split_earnings_piecewise_and_exactly() {
+    let c = house();
+    let (t2, t3) = (33_333_334 * MINE, 100_000_000 * MINE);
+    // Wholly in a tier.
+    assert_eq!(house::split(&c.s, 0, 1_000), (1_000, 0));
+    assert_eq!(house::split(&c.s, t2, 1_001), (500, 501));
+    assert_eq!(house::split(&c.s, t3, 1_001), (0, 1_001));
+    // From tier 1 into tier 2: the house is filled to the edge first, then halves the rest.
+    assert_eq!(house::split(&c.s, t2 - 10, 30), (10 + 10, 10));
+    // From tier 2 into tier 3: 10 fills the house by 5 to the edge, the rest is the stakers'.
+    assert_eq!(house::split(&c.s, t3 - 5, 30), (5, 25));
+    for (e, x) in [
+        (0, 7),
+        (t2 - 1, 3),
+        (t2 - 1, 4),
+        (t3 - 1, 1),
+        (t3 - 1, 2),
+        (t2 - 7, t3),
+    ] {
+        let (h, s) = house::split(&c.s, e, x);
+        assert_eq!(h + s, x, "at {e} and {x}");
+    }
+}
+
+#[test]
+fn a_close_pays_holders_through_the_index_with_its_carry_and_the_genesis_stake() {
+    // A house in tier 3: every unit of earnings is the stakers'. S_v takes S/(S + S_v)'s
+    // complement into retained capital before the sunset.
+    let mut c = house_of(150_000_000 * MINE);
+    let cost = 3 * MINE;
+    c.run(u(1), bet(0, ROULETTE, 100 * MINE, MINE, cost));
+    c.ok(vec![settle(0, 0)]);
+    next_day(&mut c);
+    next_day(&mut c);
+    assert_eq!(c.s.house.supply, cost);
+    // The first day's 100 MINE closed while S was zero: all of it was retained.
+    let before = c.s.house.retained;
+    assert_eq!(before, 100 * MINE);
+    // A day with 70 MINE of earnings.
+    c.run(u(2), bet(1, ROULETTE, 70 * MINE, MINE, 0));
+    c.ok(vec![settle(1, 0)]);
+    let effects = next_day(&mut c);
+    let [Effect::HouseClosed {
+        earnings,
+        house: h,
+        stakers,
+        holders,
+        retained,
+        step,
+        ..
+    }] = closed(&effects)[..]
+    else {
+        panic!("one close");
+    };
+    assert_eq!((earnings, h, stakers), (70 * MINE, 0, 70 * MINE));
+    let sv = c.s.params.house.genesis_stake;
+    assert_eq!(holders, 70 * MINE * cost / (cost + sv));
+    assert_eq!(holders + retained, stakers);
+    assert_eq!(c.s.house.retained, before + retained);
+    // The index: holders x 10^18 = step x S + carry.
+    assert_eq!(holders * SCALE, step * cost + c.s.house.carry);
+    // The sole holder's accrual, with the carry, is exactly what was committed.
+    let a = house::edge_of(&c.s, &u(1));
+    assert_eq!(
+        a.accrued * SCALE + a.accrued_frac + c.s.house.carry,
+        c.s.house.committed * SCALE
+    );
+    // Claimed into ordinary MINE.
+    let before = c.mine_of(u(1));
+    c.run(u(1), TxBody::HouseClaim);
+    assert_eq!(c.mine_of(u(1)), before + a.accrued);
+    c.refuse_tx(u(1), TxBody::HouseClaim, Refusal::ZeroAmount);
+}
+
+#[test]
+fn a_losing_day_splits_nothing_and_nothing_is_split_while_a_winner_waits() {
+    let mut c = house_of(150_000_000 * MINE);
+    c.run(u(1), bet(0, ROULETTE, 10 * MINE, 350 * MINE, MINE));
+    c.ok(vec![settle(0, 360 * MINE)]);
+    let effects = next_day(&mut c);
+    // A close that earned nothing and activated nothing has no record.
+    assert!(closed(&effects).is_empty());
+    assert_eq!(c.s.house.committed, 0);
+    // A queued winner: earnings stay in the house, which pays the queue first.
+    let mut c = house_of(300_000 * MINE);
+    drain(&mut c, 300_000 * MINE - 10 * MINE);
+    c.run(u(1), bet(0, ROULETTE, MINE, 100 * MINE, 0));
+    c.ok(vec![settle(0, 101 * MINE)]);
+    assert!(c.s.house.queue_debt > 0);
+    next_day(&mut c);
+    // The next day earns 5, which pays the queue in part: 85 still waits, and nothing is split.
+    c.run(u(2), bet(1, ROULETTE, 5 * MINE, MINE, 0));
+    c.ok(vec![settle(1, 0)]);
+    assert_eq!(c.s.house.queue_debt, 85 * MINE);
+    let effects = next_day(&mut c);
+    assert!(
+        matches!(closed(&effects)[..], [Effect::HouseClosed { earnings, stakers: 0, holders: 0, .. }] if earnings == 5 * MINE)
+    );
+}
+
+/// The close that follows a day whose only book, `x` staked, lost into a house whose equity
+/// stood at `start` that morning, with EDGE in circulation and no genesis stake: the reported
+/// split and the house's equity after it.
+fn close_from(start: Amount, x: Amount) -> (Amount, Amount, Amount) {
+    let mut p = settled();
+    p.house.genesis_stake = 0;
+    p.house.allocation = 150_000_000 * MINE;
+    let mut c = house_with(p);
+    // A first book's EDGE, eligible from the second close on.
+    c.run(u(1), bet(0, ROULETTE, 10 * MINE, MINE, MINE));
+    c.ok(vec![settle(0, 0)]);
+    next_day(&mut c);
+    next_day(&mut c);
+    assert_eq!(c.s.house.supply, MINE);
+    // Stand the house at `start` this morning.
+    let cash = c.s.house.cash;
+    drain(&mut c, cash - start);
+    assert_eq!(house::equity(&c.s), start);
+    c.run(u(2), bet(1, ROULETTE, x, MINE, 0));
+    c.ok(vec![settle(1, 0)]);
+    let effects = next_day(&mut c);
+    let [Effect::HouseClosed {
+        earnings,
+        house: h,
+        stakers,
+        holders,
+        ..
+    }] = closed(&effects)[..]
+    else {
+        panic!("one close");
+    };
+    assert_eq!(earnings, x);
+    assert_eq!(holders, stakers, "no genesis stake and the floor far below");
+    (h, stakers, house::equity(&c.s))
+}
+
+#[test]
+fn a_close_splits_from_the_equity_the_day_began_with() {
+    // CASINO-GRILL review, the tiers' split: a day's earnings are split from the house's equity
+    // before them, so they are not counted twice. A house at T3 - 70 that earns 70 fills itself
+    // half the way to T3: 35 to the house, 35 to the stakers, and it ends in tier 2 at T3 - 35.
+    let (t2, t3) = (33_333_334 * MINE, 100_000_000 * MINE);
+    assert_eq!(
+        close_from(t3 - 70 * MINE, 70 * MINE),
+        (35 * MINE, 35 * MINE, t3 - 35 * MINE)
+    );
+    // Across the tier-2 edge: 10 fills the house to T2 at the rate of tier 1, the other 20 are
+    // halved.
+    assert_eq!(
+        close_from(t2 - 10 * MINE, 30 * MINE),
+        (20 * MINE, 10 * MINE, t2 + 10 * MINE)
+    );
+    // Whatever the start, the house ends where the split from that start says, and in its tier.
+    let c = house();
+    for (start, x) in [
+        (t2 - 40 * MINE, 30 * MINE),
+        (t2 - 30 * MINE, 30 * MINE),
+        (t3 - 2 * MINE, 30 * MINE),
+        (t3, 30 * MINE),
+    ] {
+        let (h, s, after) = close_from(start, x);
+        assert_eq!((h, s), house::split(&c.s, start, x), "from {start}");
+        assert_eq!(after, start + h, "from {start}");
+        if start + x <= t2 {
+            assert_eq!(s, 0, "a house that stays in tier 1 keeps it all");
+        }
+    }
+}
+
+#[test]
+fn no_staker_share_leaves_the_house_below_its_floor() {
+    // A house in tier 2 whose floor is 80 MINE under its cash earns 100: half, 50, is the
+    // stakers', and the gate pays only the 20 the house holds above its floor.
+    let mut p = settled();
+    p.house.allocation = 40_000_000 * MINE;
+    p.house.floor = 40_000_000 * MINE + 80 * MINE;
+    let mut c = house_with(p);
+    c.run(u(2), bet(0, ROULETTE, 100 * MINE, MINE, 0));
+    c.ok(vec![settle(0, 0)]);
+    let effects = next_day(&mut c);
+    let [Effect::HouseClosed {
+        stakers,
+        holders,
+        retained,
+        ..
+    }] = closed(&effects)[..]
+    else {
+        panic!("one close");
+    };
+    assert_eq!(stakers, 50 * MINE);
+    assert_eq!(holders + retained, 20 * MINE);
+    assert!(c.s.house.cash >= c.s.params.house.floor);
+}
+
+#[test]
+fn only_ordinary_mine_is_staked_never_bound_mined_or_unchecked() {
+    let mut c = house();
+    c.ok(vec![c.tx(
+        faucet_operator(),
+        TxBody::FaucetGrant {
+            to: u(9),
+            daily: false,
+        },
+    )]);
+    c.mine(&[(u(9), minutes(0, 1))]);
+    assert!(c.bound_of(u(9)) > 0);
+    assert_eq!(c.mined_of(u(9)), (250 * MINE, 0));
+    let kinds = (c.bound_of(u(9)), c.mined_of(u(9)));
+    c.refuse_tx(
+        u(9),
+        bet(0, ROULETTE, 2 * MINE, 2 * MINE, 0),
+        Refusal::Insufficient,
+    );
+    assert_eq!((c.bound_of(u(9)), c.mined_of(u(9))), kinds);
+}
+
+#[test]
+fn the_projects_keys_and_a_delegated_key_play_no_book_and_tables_must_be_open() {
+    let mut c = house();
+    c.refuse_tx(
+        treasury(),
+        bet(0, ROULETTE, MINE, MINE, 0),
+        Refusal::NotAllowed,
+    );
+    c.run(
+        u(1),
+        TxBody::Delegate {
+            key: u(7),
+            budget: 10 * MINE,
+            expires_epoch: 1_000,
+            agent_bps: 0,
+        },
+    );
+    c.refuse_tx(u(7), bet(0, ROULETTE, MINE, MINE, 0), Refusal::NotAllowed);
+    // A tournament game's fault does not shut the casino: their numbers are apart.
+    c.s.suspended.insert(ROULETTE);
+    c.s.suspended.insert(GameId(6));
+    c.run(u(1), bet(0, ROULETTE, MINE, MINE, 0));
+    let mut c = Chain::settled();
+    c.fund(&[(u(1), 1)]);
+    c.refuse_tx(u(1), bet(0, ROULETTE, MINE, 0, 0), Refusal::TablesShut);
+}
+
+#[test]
+fn a_casino_game_takes_books_only_while_switched_on() {
+    let mut c = house();
+    // The settled genesis switches on American Roulette and Dragon Tiger only.
+    assert!(house::is_on(&c.s, GameId(100)) && house::is_on(&c.s, GameId(101)));
+    assert!(!house::is_on(&c.s, GameId(102)));
+    c.refuse_tx(u(1), bet(0, GameId(102), MINE, MINE, 0), Refusal::HouseShut);
+    // A tournament game's number is no casino game.
+    c.refuse_tx(u(1), bet(0, GameId(6), MINE, MINE, 0), Refusal::HouseShut);
+    c.refuse_item(
+        Item::Chain(mine_kernel::ChainInput::HouseGame {
+            game: GameId(6),
+            on: true,
+        }),
+        Refusal::HouseShut,
+    );
+    // The team switches Roulette off: no new book, and an open one still settles.
+    c.run(u(1), bet(0, ROULETTE, MINE, 35 * MINE, 0));
+    c.ok(vec![Item::Chain(mine_kernel::ChainInput::HouseGame {
+        game: ROULETTE,
+        on: false,
+    })]);
+    c.refuse_tx(u(2), bet(1, ROULETTE, MINE, MINE, 0), Refusal::HouseShut);
+    c.ok(vec![settle(0, 36 * MINE)]);
+    c.ok(vec![Item::Chain(mine_kernel::ChainInput::HouseGame {
+        game: GameId(102),
+        on: true,
+    })]);
+    c.run(u(2), bet(1, GameId(102), MINE, MINE, 0));
+}
+
+/// A day's close that pays holders, with account 1 holding EDGE from a book lost the day before.
+fn with_accrual() -> Chain {
+    let mut c = house_of(120_000_000 * MINE);
+    c.run(u(1), bet(0, ROULETTE, 100 * MINE, 3_500 * MINE, 5 * MINE));
+    c.ok(vec![settle(0, 0)]);
+    next_day(&mut c);
+    c.run(u(2), bet(1, ROULETTE, 100 * MINE, 3_500 * MINE, 0));
+    c.ok(vec![settle(1, 0)]);
+    next_day(&mut c);
+    assert!(house::edge_of(&c.s, &u(1)).accrued > 0);
+    c
+}
+
+#[test]
+fn a_claim_costs_no_more_than_the_claiming_accounts_own_record() {
+    let mut c = with_accrual();
+    let before = c.mine_of(u(1));
+    let owed = house::edge_of(&c.s, &u(1)).accrued;
+    let others = (c.s.house_edge.get(&u(2)).cloned(), c.s.house_closes.clone());
+    let item = c.tx(u(1), TxBody::HouseClaim);
+    let inputs = mine_kernel::BlockInputs {
+        height: c.s.height + 1,
+        time_ms: c.s.time_ms,
+        beacon: None,
+        seed: [0; 32],
+        items: vec![item],
+    };
+    let mut s = c.s.clone();
+    let (effects, changed) = mine_kernel::apply_tracked(&mut s, &inputs);
+    assert_clean(&effects);
+    c.s = s;
+    assert_eq!(c.mine_of(u(1)), before + owed);
+    // It writes the account, its EDGE record and the house's totals, and reads only the index and
+    // the closes its own entries name: nothing of any other account moves.
+    for key in &changed {
+        assert!(
+            matches!(
+                key,
+                mine_kernel::Key::Account(a) | mine_kernel::Key::HouseEdge(a) if *a == u(1)
+            ) || matches!(key, mine_kernel::Key::HouseBank | mine_kernel::Key::Globals),
+            "a claim wrote {key:?}"
+        );
+    }
+    assert_eq!(
+        (c.s.house_edge.get(&u(2)).cloned(), c.s.house_closes.clone()),
+        others
+    );
+    // A second claim has nothing to take and changes nothing.
+    c.refuse_tx(u(1), TxBody::HouseClaim, Refusal::ZeroAmount);
+}
+
+#[test]
+fn a_claim_runs_in_the_general_lane_with_the_accounts_allowance() {
+    let mut c = with_accrual();
+    // Spend the account's allowance for the epoch on ordinary transfers.
+    let mut sent = 0;
+    loop {
+        let item = c.tx(u(1), transfer(u(2), 1));
+        if !refusals(&c.block(vec![item])).is_empty() {
+            break;
+        }
+        sent += 1;
+        assert!(sent < 10_000, "an allowance runs out");
+    }
+    assert!(sent > 0);
+    c.refuse_item(c.tx(u(1), TxBody::HouseClaim), Refusal::AllowanceSpent);
+}
+
+#[test]
+fn a_book_open_past_its_limit_is_returned_whole_and_earns_nothing() {
+    let mut c = house();
+    c.run(u(1), bet(0, ROULETTE, MINE, MINE, MINE / 10));
+    let limit = c.s.params.house.round_max_ms;
+    c.after(limit, vec![]);
+    let effects = c.after(1, vec![]);
+    assert!(effects
+        .iter()
+        .any(|e| matches!(e, Effect::HouseReturned { round: 0, .. })));
+    assert_eq!(c.mine_of(u(1)), 250 * MINE);
+    assert_eq!(c.s.house.issued, 0);
+}
+
+/// A book of a round that may stay open: its stake may grow to `most`, its worst case reserved.
+fn open_bet(round: u64, stake: Amount, most: Amount, max_profit: Amount, cost: Amount) -> TxBody {
+    TxBody::HouseBet {
+        round,
+        game: ROULETTE,
+        stake,
+        most_stake: most,
+        max_profit,
+        cost,
+        cost_frac: 0,
+        long: false,
+        shared: None,
+        returns: Vec::new(),
+    }
+}
+
+fn step(round: u64, cost: Amount) -> Item {
+    Item::Table(TableInput::HouseStep {
+        round,
+        cost,
+        cost_frac: 0,
+    })
+}
+
+#[test]
+fn a_round_stays_open_across_steps_with_its_worst_case_reserved_at_acceptance() {
+    let mut c = house();
+    // Blackjack's shape: one unit staked, up to eight by doubles and splits, eight won at worst.
+    c.run(
+        u(1),
+        open_bet(0, 10 * MINE, 80 * MINE, 80 * MINE, MINE / 10),
+    );
+    assert_eq!(c.s.house.open_profit, 80 * MINE);
+    // A step credits C on what is at risk next and marks the round decided.
+    c.ok(vec![step(0, MINE / 20)]);
+    assert!(c.s.house_rounds[&0].decided);
+    assert_eq!(c.s.house_rounds[&0].cost, MINE / 10 + MINE / 20);
+    // A double: the player's own MINE locked in the round, up to its frozen most and no more.
+    let raise = |round, amount| Item::Table(TableInput::HouseRaise { round, amount });
+    let effects = c.ok(vec![raise(0, 10 * MINE)]);
+    assert!(matches!(effects[..], [Effect::HouseRaised { amount, .. }] if amount == 10 * MINE));
+    assert_eq!(c.s.house_rounds[&0].stake, 20 * MINE);
+    assert_eq!(c.mine_of(u(1)), 230 * MINE);
+    assert_eq!(
+        c.s.house.open_profit,
+        80 * MINE,
+        "a raise reserves nothing more"
+    );
+    c.refuse_item(raise(0, 60 * MINE + 1), Refusal::HouseStake);
+    c.refuse_item(raise(1, MINE), Refusal::HouseRound);
+    // A later step may put more than the stake at risk (a ladder's value), and its C is credited
+    // on it; a decided round's step is never refused for its size, so no round is left with no
+    // way to end (CASINO-GRILL review): its C is held to the most the round can have at risk,
+    // its stake and its frozen maximum profit.
+    c.ok(vec![step(0, 30 * MINE)]);
+    assert_eq!(c.s.house_rounds[&0].cost, MINE / 10 + MINE / 20 + 30 * MINE);
+    c.ok(vec![step(0, 1_000 * MINE)]);
+    let c_so_far = MINE / 10 + MINE / 20 + 30 * MINE + 100 * MINE;
+    assert_eq!(c.s.house_rounds[&0].cost, c_so_far);
+    // It settles on its whole stake, the C of every step issued as EDGE.
+    let effects = c.ok(vec![settle(0, 40 * MINE)]);
+    assert!(
+        matches!(effects[..], [Effect::HouseSettled { stake, edge, paid, .. }] if stake == 20 * MINE && edge == c_so_far && paid == 20 * MINE)
+    );
+    assert_eq!(c.mine_of(u(1)), 270 * MINE);
+    assert_eq!(c.s.house.open_profit, 0);
+}
+
+#[test]
+fn the_hour_sweep_and_a_gap_never_refund_a_round_after_any_outcome_exists() {
+    let mut c = house();
+    c.run(u(1), open_bet(0, MINE, 2 * MINE, 2 * MINE, 0));
+    c.run(u(2), open_bet(1, MINE, 2 * MINE, 2 * MINE, 0));
+    c.ok(vec![step(0, 0)]);
+    let limit = c.s.params.house.round_max_ms;
+    c.after(limit, vec![]);
+    let effects = c.after(1, vec![]);
+    // The undecided round goes back whole; the decided one stays open, past the limit.
+    assert!(effects
+        .iter()
+        .any(|e| matches!(e, Effect::HouseReturned { round: 1, .. })));
+    assert!(c.s.house_rounds.contains_key(&0));
+    // Across a gap too.
+    let gap = c.s.params.gap_ms;
+    c.after(gap + 1, vec![]);
+    assert!(c.s.house_rounds.contains_key(&0));
+    // Nor may the house layer give it back: it settles by its rule.
+    c.refuse_item(
+        Item::Table(TableInput::HouseReturn { round: 0 }),
+        Refusal::HouseRound,
+    );
+    c.ok(vec![settle(0, 0)]);
+    assert_eq!(c.mine_of(u(1)), 249 * MINE);
+}
+
+#[test]
+fn a_gap_never_returns_a_round_whose_outcome_this_block_settles() {
+    // CASINO-GRILL review, the gap sweep: a round of one draw is not `decided` until it
+    // settles. The block that carries its seed settles it, even when that block comes after a
+    // gap; only what is still open after the block's items goes back whole.
+    let mut c = house();
+    c.run(u(1), bet(0, ROULETTE, MINE, 35 * MINE, 0));
+    c.run(u(2), bet(1, ROULETTE, MINE, 35 * MINE, 0));
+    let gap = c.s.params.gap_ms;
+    let opened = c.tx(u(3), bet(2, ROULETTE, MINE, 35 * MINE, 0));
+    let effects = c.after(gap + 1, vec![settle(0, 36 * MINE), opened]);
+    assert!(effects.iter().any(
+        |e| matches!(e, Effect::HouseSettled { round: 0, returned, .. } if *returned == 36 * MINE)
+    ));
+    assert!(!effects
+        .iter()
+        .any(|e| matches!(e, Effect::HouseReturned { round: 0, .. })));
+    assert_eq!(c.mine_of(u(1)), 285 * MINE);
+    // The round with no outcome goes back whole; the book this block opened stays.
+    assert!(effects
+        .iter()
+        .any(|e| matches!(e, Effect::HouseReturned { round: 1, .. })));
+    assert_eq!(c.mine_of(u(2)), 250 * MINE);
+    assert!(c.s.house_rounds.contains_key(&2));
+    assert_eq!(c.s.house.open_profit, 35 * MINE);
+}
+
+#[test]
+fn no_bet_returns_more_than_a_thousand_times_and_a_long_shot_is_held_to_half_a_percent() {
+    let mut c = house();
+    // 999 to 1 at most: a 1,000-times return.
+    c.refuse_tx(
+        u(1),
+        bet(0, ROULETTE, MINE, 999 * MINE + 1, 0),
+        Refusal::HouseStake,
+    );
+    c.run(u(1), bet(0, ROULETTE, MINE, 999 * MINE, 0));
+    // K is 1,750,000 (K_min): A1 is 35,000, and 8,750 for a book with a bet above 100 times.
+    assert_eq!(house::capacity(&c.s), 1_750_000 * MINE);
+    let long = |round, max_profit| TxBody::HouseBet {
+        round,
+        game: ROULETTE,
+        stake: 20 * MINE,
+        most_stake: 20 * MINE,
+        max_profit,
+        cost: 0,
+        cost_frac: 0,
+        long: true,
+        shared: None,
+        returns: Vec::new(),
+    };
+    c.refuse_tx(u(2), long(1, 8_750 * MINE + 1), Refusal::HouseLimit);
+    c.run(u(2), long(1, 8_750 * MINE));
+    assert_eq!(
+        house::admission(&c.s, CRAPS, 8_751 * MINE, 8_751 * MINE, false),
+        None
+    );
+    assert_eq!(
+        house::admission(&c.s, CRAPS, 8_751 * MINE, 8_751 * MINE, true),
+        Some(1)
+    );
+}
+
+#[test]
+fn a2_is_also_summed_across_the_whole_casino() {
+    // K 1,750,000: each table's hour and the casino's hour are 175,000 each.
+    let mut c = house();
+    let at = |round, game, max_profit| TxBody::HouseBet {
+        round,
+        game,
+        stake: 100 * MINE,
+        most_stake: 100 * MINE,
+        max_profit,
+        cost: 0,
+        cost_frac: 0,
+        long: false,
+        shared: None,
+        returns: Vec::new(),
+    };
+    let books: Vec<(AccountId, TxBody)> = (0..4)
+        .map(|i| {
+            let game = [ROULETTE, CRAPS][i as usize / 2];
+            (u(1 + i as u8), at(i, game, 35_000 * MINE))
+        })
+        .collect();
+    let items = c.txs(&books);
+    c.ok(items);
+    // 140,000 accepted in the hour across two tables: each table has 105,000 of room left,
+    // but the casino only 35,000.
+    assert_eq!(c.s.house.hour_profit, 140_000 * MINE);
+    assert_eq!(
+        house::admission(&c.s, GameId(102), 35_000 * MINE, 35_000 * MINE, false),
+        None
+    );
+    assert_eq!(
+        house::admission(&c.s, GameId(102), 35_000 * MINE, 35_000 * MINE + 1, false),
+        Some(2)
+    );
+    assert_eq!(house::headroom(&c.s, GameId(102), false), 35_000 * MINE);
+    // A new hour starts the casino's count again.
+    c.after(3_600_000, vec![]);
+    assert_eq!(
+        house::admission(&c.s, GameId(102), 35_000 * MINE, 175_000 * MINE, false),
+        None
+    );
+    assert_eq!(
+        house::admission(&c.s, GameId(102), 35_000 * MINE, 175_000 * MINE + 1, false),
+        Some(2)
+    );
+}
+
+/// A book of shared round 0 in a draw of three outcomes (a pocket, red, black): its stake, its
+/// maximum profit, and what it returns on each outcome.
+fn join(round: u64, stake: Amount, max_profit: Amount, returns: [Amount; 3]) -> TxBody {
+    TxBody::HouseBet {
+        round,
+        game: ROULETTE,
+        stake,
+        most_stake: stake,
+        max_profit,
+        cost: stake / 100,
+        cost_frac: 0,
+        long: false,
+        shared: Some(0),
+        returns: returns.to_vec(),
+    }
+}
+
+#[test]
+fn the_books_of_a_shared_round_are_one_exposure_for_a1_and_a3() {
+    let mut c = house();
+    let pocket = |round| join(round, 10 * MINE, 350 * MINE, [360 * MINE, 0, 0]);
+    let red = |round| join(round, 10 * MINE, 10 * MINE, [0, 20 * MINE, 0]);
+    // The first book opens shared round 0; a shared round's number is its first book's.
+    let mut stray = pocket(0);
+    if let TxBody::HouseBet { shared, .. } = &mut stray {
+        *shared = Some(7);
+    }
+    c.refuse_tx(u(1), stray, Refusal::HouseRound);
+    c.run(u(1), pocket(0));
+    assert_eq!(c.s.house_shared[&0].exposure, 350 * MINE);
+    // Red against the pocket: on the pocket the house takes red's 10, so together they risk
+    // 340; the round's exposure never shrinks as books join, and stays at 350.
+    c.run(u(2), red(1));
+    assert_eq!(c.s.house_shared[&0].worst(), 340 * MINE);
+    assert_eq!(c.s.house_shared[&0].exposure, 350 * MINE);
+    assert_eq!(c.s.house.open_profit, 350 * MINE);
+    // A second pocket: 720 back on 30 staked, one exposure of 690, not 350 + 350 + 10.
+    c.run(u(3), pocket(2));
+    let sh = c.s.house_shared[&0].clone();
+    assert_eq!(
+        (sh.books, sh.staked, sh.exposure),
+        (3, 30 * MINE, 690 * MINE)
+    );
+    assert_eq!(sh.returns, vec![720 * MINE, 20 * MINE, 0]);
+    assert_eq!(c.s.house.open_profit, 690 * MINE);
+    assert_eq!(c.s.house_tables[&ROULETTE].open, 690 * MINE);
+    // The kernel takes no figure for the round from the house layer: a book brings what it
+    // returns on each outcome, within its own stake and maximum profit, one per outcome.
+    c.refuse_tx(
+        u(4),
+        join(3, 10 * MINE, 350 * MINE, [361 * MINE, 0, 0]),
+        Refusal::HouseStake,
+    );
+    let mut short = pocket(3);
+    if let TxBody::HouseBet { returns, .. } = &mut short {
+        returns.pop();
+    }
+    c.refuse_tx(u(4), short, Refusal::HouseRound);
+    let mut none = pocket(3);
+    if let TxBody::HouseBet { returns, .. } = &mut none {
+        returns.clear();
+    }
+    c.refuse_tx(u(4), none, Refusal::HouseStake);
+    // A1 judges the round whole: 690 and 35,000 more is past 2% of K.
+    c.refuse_tx(
+        u(4),
+        join(3, 50 * MINE, 35_000 * MINE, [35_050 * MINE, 0, 0]),
+        Refusal::HouseLimit,
+    );
+    // Settled together, losers first: the books win at most the exposure net of what lost.
+    c.ok(vec![
+        settle(1, 0),
+        settle(0, 360 * MINE),
+        settle(2, 360 * MINE),
+    ]);
+    assert!(c.s.house_shared.is_empty());
+    assert_eq!(c.s.house.open_profit, 0);
+    assert_eq!(c.s.house_tables.get(&ROULETTE).map_or(0, |t| t.open), 0);
+    assert_eq!(c.mine_of(u(1)), 600 * MINE);
+    assert_eq!(c.mine_of(u(3)), 600 * MINE);
+}
+
+#[test]
+fn a_shared_round_pays_no_more_than_its_exposure_whatever_its_books_claim() {
+    let mut c = house();
+    // Two pockets: one of them at most can come up.
+    c.run(u(1), join(0, 10 * MINE, 350 * MINE, [360 * MINE, 0, 0]));
+    c.run(u(2), join(1, 10 * MINE, 350 * MINE, [0, 360 * MINE, 0]));
+    assert_eq!(c.s.house_shared[&0].exposure, 350 * MINE);
+    // Two winners of 350 each are more than one pocket can pay: the second is refused.
+    c.ok(vec![settle(0, 360 * MINE)]);
+    c.refuse_item(settle(1, 360 * MINE), Refusal::HouseStake);
+    c.ok(vec![settle(1, 0)]);
+}
+
+#[test]
+fn a_refused_book_never_counts_in_its_shared_rounds_exposure() {
+    // CASINO-GRILL finding 6: a pocket, a red book the kernel refuses, then the same pocket
+    // again, in one block. Only what the kernel accepted counts: two pockets, 700 at worst.
+    let mut c = house();
+    let broke = AccountId([77; 32]);
+    let items = vec![
+        c.tx(u(1), join(0, 10 * MINE, 350 * MINE, [360 * MINE, 0, 0])),
+        c.tx(broke, join(1, 10 * MINE, 10 * MINE, [0, 20 * MINE, 0])),
+        c.tx(u(2), join(1, 10 * MINE, 350 * MINE, [360 * MINE, 0, 0])),
+    ];
+    let effects = c.block(items);
+    assert_eq!(refusals(&effects).len(), 1);
+    assert_eq!(refusals(&effects)[0].0, 1);
+    let sh = c.s.house_shared[&0].clone();
+    assert_eq!((sh.books, sh.exposure), (2, 700 * MINE));
+    assert_eq!(c.s.house.open_profit, 700 * MINE);
+    // The pocket comes up: both winners are paid in full.
+    c.ok(vec![settle(0, 360 * MINE), settle(1, 360 * MINE)]);
+    assert_eq!(c.mine_of(u(1)), 600 * MINE);
+    assert_eq!(c.mine_of(u(2)), 600 * MINE);
+}
+
+mod economy {
+    //! Over random books, closes and claims across accounts: every invariant after every block
+    //! (`Chain::apply`), players' ordinary MINE moved only by the books' own returns and claims,
+    //! no account's bound, mined or unchecked MINE moved, and every account's accrual with the
+    //! carry exactly what closes committed.
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 16, .. ProptestConfig::default() })]
+        #[test]
+        fn books_closes_and_claims_conserve(
+            steps in proptest::collection::vec((0u8..5, 1u128..300, 0u8..3, 0u8..10), 1..40)
+        ) {
+            let mut c = house_of(120_000_000 * MINE);
+            c.ok(vec![c.tx(faucet_operator(), TxBody::FaucetGrant { to: u(9), daily: false })]);
+            let players = [u(1), u(2), u(3), u(4), u(9)];
+            let kinds = |c: &Chain, p: AccountId| (c.bound_of(p), c.mined_of(p));
+            let start: Vec<_> = players.iter().map(|p| kinds(&c, *p)).collect();
+            for (who, stake, outcome, what) in steps {
+                let round = c.s.house.next_round;
+                let stake = stake * MINE / 10;
+                let item = c.tx(players[who as usize], bet(round, ROULETTE, stake, 2 * stake, stake / 20));
+                if c.block(vec![item]).is_empty() {
+                    let returned = [0, stake, 3 * stake][outcome as usize];
+                    assert_clean(&c.block(vec![settle(round, returned)]));
+                }
+                match what {
+                    0 => { next_day(&mut c); }
+                    1 => { let item = c.tx(players[who as usize], TxBody::HouseClaim); c.block(vec![item]); }
+                    _ => {}
+                }
+            }
+            for (i, p) in players.iter().enumerate() {
+                prop_assert_eq!(kinds(&c, *p), start[i]);
+            }
+            // The index: everyone's accrual and the carry are what closes committed.
+            let mut owed: u128 = 0;
+            for p in players {
+                let a = house::edge_of(&c.s, &p);
+                owed += (a.accrued + a.claimed) * SCALE + a.accrued_frac;
+            }
+            prop_assert_eq!(owed + c.s.house.carry, c.s.house.committed * SCALE);
+        }
+    }
+}

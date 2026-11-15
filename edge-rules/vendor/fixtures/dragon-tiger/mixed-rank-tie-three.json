@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "game_id": "dragon-tiger",
+  "observation_mode": "normal-demo",
+  "fixture_id": "mixed-rank-tie-three",
+  "initial_balance_cents": 99800,
+  "initial_round": 11,
+  "initial_cards_dealt": 33,
+  "book": {
+    "dragon": 100,
+    "tiger": 100,
+    "tie": 100,
+    "suited_tie": 100
+  },
+  "round": {
+    "dragon": {
+      "rank": 3,
+      "suit": 1
+    },
+    "tiger": {
+      "rank": 3,
+      "suit": 2
+    }
+  },
+  "outcome": "Tie",
+  "after_place_balance_cents": 99400,
+  "gross_cents": 1300,
+  "settled_balance_cents": 100700
+}

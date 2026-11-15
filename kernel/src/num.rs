@@ -52,11 +52,17 @@ pub fn mul_wide(a: u128, b: u128) -> (u128, u128) {
 /// The quotient of the 256-bit number (`hi`, `lo`) by `d`, rounded down. `None` when `d` is zero or
 /// the quotient does not fit in 128 bits (which is exactly when `hi >= d`).
 pub fn div_wide(hi: u128, lo: u128, d: u128) -> Option<u128> {
+    div_rem_wide(hi, lo, d).map(|(q, _)| q)
+}
+
+/// The quotient and the remainder of the 256-bit number (`hi`, `lo`) by `d`. `None` when `d` is
+/// zero or the quotient does not fit in 128 bits (which is exactly when `hi >= d`).
+pub fn div_rem_wide(hi: u128, lo: u128, d: u128) -> Option<(u128, u128)> {
     if d == 0 || hi >= d {
         return None;
     }
     if hi == 0 {
-        return Some(lo / d);
+        return Some((lo / d, lo % d));
     }
     // Schoolbook division, one bit at a time. The running remainder stays below `d`.
     let mut rem = hi;
@@ -71,7 +77,7 @@ pub fn div_wide(hi: u128, lo: u128, d: u128) -> Option<u128> {
             q |= 1 << i;
         }
     }
-    Some(q)
+    Some((q, rem))
 }
 
 /// `a * b / d`, rounded down, or `None` when `d` is zero or the result does not fit.

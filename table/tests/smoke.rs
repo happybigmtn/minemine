@@ -3,7 +3,7 @@ use common::*;
 
 #[test]
 fn eight_ordinary_seats_play_a_whole_heat_of_roulette_and_the_pool_is_divided() {
-    let mut sim = Sim::new(8, |_| {});
+    let mut sim = Sim::new(8, spin);
     let before: Vec<u128> = (0..8).map(|i| sim.mine_of(&user(i))).collect();
     let sends = (0..8).map(|i| sim.enter(user(i), 0)).collect();
     sim.block(200, sends);

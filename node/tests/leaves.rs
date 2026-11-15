@@ -15,9 +15,9 @@ use mine_kernel::{
         Bank, DayBudgets, Ending, Hold, Ladder, LaneUse, Mining, Notice, Opened, Pool, Revenue,
         Seat, Session, Share, Supply, Table, Waiting,
     },
-    Account, AccountId, Asset, Authoriser, Change, EmberRule, Forward, FwdBank, GameId,
-    Instructions, KeyRing, Lobby, Payee, PlaceHolder, Position, SessionKey, Settled, Stake, State,
-    TableId, TableKind, MINE,
+    Account, AccountId, Asset, Authoriser, Change, EdgeAccount, EmberRule, Exposure, Forward,
+    FwdBank, GameId, HouseBank, HouseRound, Instructions, KeyRing, Lobby, Payee, PlaceHolder,
+    Position, Queued, SessionKey, Settled, SharedRound, Stake, State, TableId, TableKind, MINE,
 };
 use mine_node::{exec::Chain, kstate::KernelBytes, local::Local};
 
@@ -62,6 +62,80 @@ fn written(s: &mut State) -> &mut mine_kernel::OwnerSet {
         Authoriser::Owners(set) => set,
         Authoriser::AccountKey => unreachable!("just written"),
     }
+}
+
+/// An open house round, made the first time it is asked for.
+fn house_round(s: &mut State) -> &mut HouseRound {
+    if !s.house_rounds.contains_key(&77) {
+        s.house_rounds.insert(
+            77,
+            HouseRound {
+                account: a(1),
+                game: GameId(100),
+                stake: MINE,
+                most_stake: 2 * MINE,
+                max_profit: MINE,
+                cost: 1,
+                cost_frac: 2,
+                opened_ms: 5,
+                decided: false,
+                shared: None,
+                long: false,
+            },
+        );
+    }
+    s.house_rounds.get_mut(&77).unwrap()
+}
+
+/// An open shared round, made the first time it is asked for.
+fn shared(s: &mut State) -> &mut SharedRound {
+    if s.house_shared.get(&76).is_none() {
+        s.house_shared.insert(
+            76,
+            SharedRound {
+                game: GameId(100),
+                exposure: MINE,
+                books: 1,
+                long: false,
+                won: 0,
+                lost: 0,
+                staked: MINE,
+                returns: vec![2 * MINE, 0],
+            },
+        );
+    }
+    s.house_shared.get_mut(&76).unwrap()
+}
+
+/// A waiting winner, made the first time it is asked for.
+fn queued(s: &mut State) -> &mut Queued {
+    if !s.house_queue.contains_key(&5) {
+        s.house_queue.insert(
+            5,
+            Queued {
+                account: a(1),
+                owed: MINE,
+                round: 77,
+            },
+        );
+    }
+    s.house_queue.get_mut(&5).unwrap()
+}
+
+/// A casino game's exposure, made the first time it is asked for.
+fn exposure(s: &mut State) -> &mut Exposure {
+    if !s.house_tables.contains_key(&GameId(100)) {
+        s.house_tables.insert(GameId(100), Exposure::default());
+    }
+    s.house_tables.get_mut(&GameId(100)).unwrap()
+}
+
+/// An account's EDGE, made the first time it is asked for.
+fn edge(s: &mut State) -> &mut EdgeAccount {
+    if !s.house_edge.contains_key(&a(1)) {
+        s.house_edge.insert(a(1), EdgeAccount::default());
+    }
+    s.house_edge.get_mut(&a(1)).unwrap()
 }
 
 fn ring(s: &mut State) -> &mut KeyRing {
@@ -292,7 +366,95 @@ fn mutations() -> Vec<Mutation> {
             s.settled.remove(&7);
         },
         rewards => |s| s.rewards += 1,
+        house => |s| s.house.cash += 1,
+        house_rounds => |s| {
+            house_round(s);
+        },
+        house_queue => |s| {
+            queued(s);
+        },
+        house_tables => |s| {
+            exposure(s);
+        },
+        house_edge => |s| {
+            edge(s);
+        },
+        house_pending => |s| {
+            s.house_pending.insert(3, 9);
+        },
+        house_closes => |s| {
+            s.house_closes.insert(3, 9);
+        },
+        house_shared => |s| {
+            shared(s);
+        },
     } not leaves: waiting_sell_embers, waiting_sell_mine, born, batch));
+    all.extend(fields!(HouseBank {
+        cash => |s| s.house.cash += 1,
+        retained => |s| s.house.retained += 1,
+        allocation => |s| s.house.allocation += 1,
+        won => |s| s.house.won += 1,
+        paid => |s| s.house.paid += 1,
+        queue_debt => |s| s.house.queue_debt += 1,
+        queue_head => |s| s.house.queue_head += 1,
+        queue_tail => |s| s.house.queue_tail += 1,
+        open_profit => |s| s.house.open_profit += 1,
+        next_round => |s| s.house.next_round += 1,
+        day_won => |s| s.house.day_won += 1,
+        day_lost => |s| s.house.day_lost += 1,
+        closed => |s| s.house.closed += 1,
+        supply => |s| s.house.supply += 1,
+        issued => |s| s.house.issued += 1,
+        index => |s| s.house.index += 1,
+        carry => |s| s.house.carry += 1,
+        committed => |s| s.house.committed += 1,
+        claimed => |s| s.house.claimed += 1,
+        games => |s| s.house.games ^= 4,
+        hour => |s| s.house.hour += 1,
+        hour_profit => |s| s.house.hour_profit += 1,
+    }));
+    all.extend(fields!(HouseRound {
+        account => |s| house_round(s).account = a(30),
+        game => |s| house_round(s).game = GameId(101),
+        stake => |s| house_round(s).stake += 1,
+        most_stake => |s| house_round(s).most_stake += 1,
+        max_profit => |s| house_round(s).max_profit += 1,
+        cost => |s| house_round(s).cost += 1,
+        cost_frac => |s| house_round(s).cost_frac += 1,
+        opened_ms => |s| house_round(s).opened_ms += 1,
+        decided => |s| house_round(s).decided = !house_round(s).decided,
+        shared => |s| house_round(s).shared = Some(9),
+        long => |s| house_round(s).long = !house_round(s).long,
+    }));
+    all.extend(fields!(SharedRound {
+        game => |s| shared(s).game = GameId(101),
+        exposure => |s| shared(s).exposure += 1,
+        books => |s| shared(s).books += 1,
+        long => |s| shared(s).long = !shared(s).long,
+        won => |s| shared(s).won += 1,
+        lost => |s| shared(s).lost += 1,
+        staked => |s| shared(s).staked += 1,
+        returns => |s| shared(s).returns[0] += 1,
+    }));
+    all.extend(fields!(Queued {
+        account => |s| queued(s).account = a(31),
+        owed => |s| queued(s).owed += 1,
+        round => |s| queued(s).round += 1,
+    }));
+    all.extend(fields!(Exposure {
+        open => |s| exposure(s).open += 1,
+        hour => |s| exposure(s).hour += 1,
+        hour_profit => |s| exposure(s).hour_profit += 1,
+    }));
+    all.extend(fields!(EdgeAccount {
+        pending => |s| edge(s).pending.push((4, 2)),
+        eligible => |s| edge(s).eligible += 1,
+        frac => |s| edge(s).frac += 1,
+        checkpoint => |s| edge(s).checkpoint += 1,
+        accrued => |s| edge(s).accrued += 1,
+        accrued_frac => |s| edge(s).accrued_frac += 1,
+        claimed => |s| edge(s).claimed += 1,
+    }));
     all.extend(fields!(Forward {
         contract => |s| s.forward.contract += 1,
         open => |s| s.forward.open = !s.forward.open,

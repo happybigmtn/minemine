@@ -2,7 +2,7 @@
 //! checks; nothing in the kernel reads them back.
 
 use crate::num::Amount;
-use crate::types::{AccountId, Asset, Side, TableId};
+use crate::types::{AccountId, Asset, GameId, Side, TableId};
 
 /// Why the kernel refused something. A refusal changes nothing but, for a transaction whose nonce
 /// was right, the signer's nonce and allowance.
@@ -152,6 +152,15 @@ pub enum Refusal {
     /// The waiting change is not this owner's to cancel: it removes this owner, or a stronger
     /// owner asked for it.
     Outranked,
+    /// A house round's number is taken, or no such house round is open.
+    HouseRound,
+    /// A house round stakes less than the least, or names more than the stake and the cover.
+    HouseStake,
+    /// The house bank cannot cover the round: its cover is over what is free, over the share of
+    /// the bank open covers may take, or the round's stake times its cover is over the limit.
+    HouseLimit,
+    /// The casino game is switched off, or is not a casino game.
+    HouseShut,
 }
 
 /// Why a table's buy-ins went back in full.
@@ -163,6 +172,8 @@ pub enum Returned {
     TooOld,
     /// Its game faulted before a round was completed.
     Fault,
+    /// The house layer returned a house round whole.
+    House,
 }
 
 /// One thing a block did.
@@ -444,6 +455,94 @@ pub enum Effect {
         newcomers: Amount,
         /// Paid to their inviters.
         invites: Amount,
+    },
+    /// A house book was settled.
+    HouseSettled {
+        /// The book.
+        round: u64,
+        /// Who bet.
+        account: AccountId,
+        /// The game.
+        game: GameId,
+        /// What was staked.
+        stake: Amount,
+        /// Its frozen maximum profit.
+        max_profit: Amount,
+        /// What it returned, the stake included.
+        returned: Amount,
+        /// Of the profit, what was paid at once.
+        paid: Amount,
+        /// Of the profit, what waits in the queue.
+        queued: Amount,
+        /// The EDGE issued for it, in whole units.
+        edge: Amount,
+    },
+    /// A step of an open round was drawn: C credited on what is at risk next.
+    HouseStepped {
+        /// The round.
+        round: u64,
+        /// C credited, whole units.
+        cost: Amount,
+        /// The rest, in 10^-18 of a unit.
+        cost_frac: u128,
+    },
+    /// A player's choice added to an open round's stake.
+    HouseRaised {
+        /// The round.
+        round: u64,
+        /// The account.
+        account: AccountId,
+        /// What it added.
+        amount: Amount,
+    },
+    /// A queued winner was paid, in part or in full.
+    HouseQueuePaid {
+        /// The queue entry.
+        entry: u64,
+        /// The winner.
+        account: AccountId,
+        /// What was paid.
+        amount: Amount,
+    },
+    /// A day's close (EDGE-1 section 3.2). `house + stakers = earnings`; `holders + retained =`
+    /// the staker share after the floor's gate; the index rose by `step`.
+    HouseClosed {
+        /// The day closed.
+        day: u64,
+        /// House equity at the close's start.
+        equity: Amount,
+        /// The day's earnings X.
+        earnings: Amount,
+        /// The tiers' share to the house.
+        house: Amount,
+        /// The tiers' share to the stakers, before the gate.
+        stakers: Amount,
+        /// What EDGE holders were committed.
+        holders: Amount,
+        /// What the genesis stake withheld, or the gate trimmed, kept by the house.
+        retained: Amount,
+        /// The index's step.
+        step: u128,
+        /// Eligible EDGE after the close's activation.
+        supply: Amount,
+    },
+    /// An account claimed its accrued MINE.
+    HouseClaimed {
+        /// The account.
+        account: AccountId,
+        /// What it was paid.
+        amount: Amount,
+    },
+    /// A house round went back whole: the stake to the account, the cover to the bank.
+    HouseReturned {
+        /// The round.
+        round: u64,
+        /// The account.
+        account: AccountId,
+        /// The stake returned.
+        stake: Amount,
+        /// Why.
+        why: Returned,
     },
     /// The last batch ran and the Ember ceased to exist.
     LastBatch {

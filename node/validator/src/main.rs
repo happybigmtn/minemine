@@ -348,7 +348,7 @@ fn main() {
                             seat == 0,
                         );
                         for heat in 0..heats {
-                            let report = agent.play_heat(tier, heat as u64, seat);
+                            let report = agent.play_heat(tier, heat as u64);
                             reports.lock().unwrap().push(report);
                         }
                     }));
@@ -368,11 +368,7 @@ fn main() {
             for i in 0..7 {
                 let (local, genesis) = (local.clone(), genesis.clone());
                 threads.push(thread::spawn(move || {
-                    Agent::new(&genesis, gateways(&local), i, local.bot_key(i), false).play_heat(
-                        0,
-                        newcomer as u64,
-                        i,
-                    )
+                    Agent::new(&genesis, gateways(&local), i, local.bot_key(i), false).play_heat(0, newcomer as u64)
                 }));
             }
             let mut probe = Conn::open(&addrs, 0);
@@ -397,7 +393,7 @@ fn main() {
             assert!(granted, "the faucet granted");
             let mut agent = Agent::new(&genesis, addrs, 1, key, true);
             let began = Instant::now();
-            let mut reports = vec![agent.play_heat(0, 0, 7)];
+            let mut reports = vec![agent.play_heat(0, 0)];
             for t in threads {
                 reports.push(t.join().expect("a bot finished"));
             }

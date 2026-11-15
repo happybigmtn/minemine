@@ -16,6 +16,8 @@ mine-table.workspace = true
 mine-node.workspace = true
 mine-gateway.workspace = true
 mine-light.workspace = true
+mine-house.workspace = true
+mine-edge-rules.workspace = true
 draupnir-mining = { path = "../mining" }
 commonware-cryptography.workspace = true
 commonware-utils.workspace = true
@@ -25,7 +27,6 @@ commonware-utils.workspace = true
 wasm-bindgen = "=0.2.130"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-mine-bots.workspace = true
 commonware-codec.workspace = true
 commonware-consensus.workspace = true
 commonware-parallel.workspace = true

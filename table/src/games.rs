@@ -10,12 +10,7 @@ use mine_core::{
     keccak256, paid_places, payout_for, rank_by, Action, GameModule, Hash, Heat, HeatConfig,
     HeatEvent, HeatStatus, Json, Refusal as GameRefusal, Rng, Seat, SeatInit, SeedSource,
 };
-use mine_craps::Craps;
-use mine_dragon_tiger::DragonTiger;
-use mine_dream_catcher::DreamCatcher;
-use mine_highlow::HighLow;
 use mine_kernel::GameId;
-use mine_roulette::Roulette;
 use mine_skill::HoldTheLine as SkillHoldTheLine;
 use mine_skill::{
     Blackjack as SkillBlackjack, Craps as SkillCraps, DragonTiger as SkillDragonTiger,
@@ -158,68 +153,6 @@ where
         .unwrap_or("");
     let cues = event.get("cues").and_then(Json::as_arr).unwrap_or(&[]);
     G::cues_hold(&state, phase, cues)
-}
-
-impl Port for Roulette {
-    fn state_from_json(j: &Json) -> Option<Self::State> {
-        mine_roulette::state_from_json(j)
-    }
-
-    fn house(s: &Self::State, seat: Seat, ms_in: i64, rng: &mut Rng) -> Vec<Action> {
-        mine_roulette::house::any_ground(s, seat, ms_in, rng)
-    }
-}
-
-impl Port for HighLow {
-    fn state_from_json(j: &Json) -> Option<Self::State> {
-        mine_highlow::state_from_json(j)
-    }
-
-    fn house(s: &Self::State, seat: Seat, _: i64, rng: &mut Rng) -> Vec<Action> {
-        mine_highlow::house(s, seat, rng)
-    }
-
-    fn mark_sealed(table: &mut Json, sealed: &[Seat]) {
-        mark(table, "locked", sealed);
-    }
-}
-
-impl Port for Craps {
-    fn state_from_json(j: &Json) -> Option<Self::State> {
-        mine_craps::state_from_json(j)
-    }
-
-    fn house(s: &Self::State, seat: Seat, _: i64, rng: &mut Rng) -> Vec<Action> {
-        mine_craps::house::house(s, seat, rng)
-    }
-}
-
-impl Port for DragonTiger {
-    fn state_from_json(j: &Json) -> Option<Self::State> {
-        mine_dragon_tiger::state_from_json(j)
-    }
-
-    fn house(s: &Self::State, seat: Seat, _: i64, rng: &mut Rng) -> Vec<Action> {
-        mine_dragon_tiger::house(s, seat, rng)
-    }
-
-    fn mark_sealed(table: &mut Json, sealed: &[Seat]) {
-        mark(table, "picked", sealed);
-    }
-}
-
-impl Port for DreamCatcher {
-    fn state_from_json(j: &Json) -> Option<Self::State> {
-        mine_dream_catcher::state_from_json(j)
-    }
-
-    fn house(s: &Self::State, seat: Seat, _: i64, rng: &mut Rng) -> Vec<Action> {
-        mine_dream_catcher::house(s, seat, rng)
-    }
-
-    fn mark_sealed(table: &mut Json, sealed: &[Seat]) {
-        mark(table, "ready", sealed);
-    }
 }
 
 impl Port for SkillRoulette {
@@ -1100,8 +1033,8 @@ where
 
 impl Game {
     /// A heat of this game for a table. The config's split of the pool is the game's own for the
-    /// number of seats ([`payout`]): Craps and Dream Catcher pay two places, Dragon Tiger by seat
-    /// count, Roulette and High or Low the framework's default (three at eight seats).
+    /// number of seats ([`payout`]): Roulette with lanterns the framework's default (three at
+    /// eight seats), Dragon Tiger by seat count, the other tables two places from four seats.
     pub fn heat(
         &self,
         table: u64,
@@ -1144,47 +1077,10 @@ where
     )?))
 }
 
-fn roulette_options(t: Timing) -> Json {
-    Json::obj([
-        ("betMs", Json::Int(t.act_ms)),
-        ("spinMs", Json::Int(t.show_ms)),
-        ("payMs", Json::Int(t.pay_ms)),
-    ])
-}
 
-fn highlow_options(t: Timing) -> Json {
-    Json::obj([
-        ("pickMs", Json::Int(t.act_ms.clamp(500, 60_000))),
-        (
-            "showMs",
-            Json::Int((t.show_ms + t.pay_ms).clamp(500, 60_000)),
-        ),
-    ])
-}
 
-fn craps_options(t: Timing) -> Json {
-    Json::obj([
-        ("betMs", Json::Int(t.act_ms.clamp(100, 60_000))),
-        ("throwMs", Json::Int(t.show_ms.clamp(0, 60_000))),
-        ("payMs", Json::Int(t.pay_ms.clamp(0, 60_000))),
-    ])
-}
 
-fn dragon_tiger_options(t: Timing) -> Json {
-    Json::obj([
-        ("pickMs", Json::Int(t.act_ms.clamp(100, 60_000))),
-        ("tigerMs", Json::Int(t.show_ms.clamp(0, 60_000))),
-        ("payoutMs", Json::Int(t.pay_ms.clamp(0, 60_000))),
-    ])
-}
 
-fn dream_catcher_options(t: Timing) -> Json {
-    Json::obj([
-        ("pickMs", Json::Int(t.act_ms.clamp(100, 60_000))),
-        ("spinMs", Json::Int(t.show_ms.clamp(0, 60_000))),
-        ("payMs", Json::Int(t.pay_ms.clamp(0, 60_000))),
-    ])
-}
 
 // The skill tables keep their own show and pay phases (the reveal of each lantern, card and roll
 // is the table's design); a tier's timing sets only how long a seat has to choose.
@@ -1219,18 +1115,8 @@ fn skill_hold_the_line_options(t: Timing) -> Json {
     Json::obj([("pickMs", Json::Int(t.act_ms.clamp(100, 60_000)))])
 }
 
-/// Roulette's number in the catalogue.
-pub const ROULETTE: GameId = GameId(1);
-/// High or Low's number in the catalogue.
-pub const HIGHLOW: GameId = GameId(2);
-/// Social Craps's number in the catalogue.
-pub const CRAPS: GameId = GameId(3);
-/// Dragon Tiger's number in the catalogue.
-pub const DRAGON_TIGER: GameId = GameId(4);
-/// Dream Catcher's number in the catalogue.
-pub const DREAM_CATCHER: GameId = GameId(5);
-
-/// Roulette with lanterns' number in the catalogue (GDD decision 128).
+/// Roulette with lanterns' number in the catalogue (GDD decision 128). Numbers 1 to 5 were the
+/// pool games before the redesign (`docs/build/REMOVED.md`) and are never given again.
 pub const SKILL_ROULETTE: GameId = GameId(6);
 /// Dragon Tiger on two sides' number in the catalogue (GDD section 7).
 pub const SKILL_DRAGON_TIGER: GameId = GameId(7);
@@ -1261,132 +1147,12 @@ const SKILL_DRAGON_TIGER_RULES: &str = "Dragon Tiger. Eight rounds in three part
 
 const SKILL_CRAPS_RULES: &str = "Craps. Eight rounds in three parts, 3, 3 and 2. Each round every seat puts 100 points in the pot, 200 in the last two rounds, and seals one choice of 22: Pass, Don't Pass, or Yes or No on a number from 2 to 6 or 8 to 12. After the seals open the shooter rolls two dice: the come-out, then, if it set a point (4, 5, 6, 8, 9 or 10), rolls until the point or a 7. Pass wins on a come-out 7 or 11 or a point made; Don't Pass on a come-out 2, 3 or 12 or a seven out. Yes on a number wins if it is rolled before a 7; No wins if a 7 comes first; one the outcome never decides takes its 100 or 200 back. The winners split the rest of the pot in proportion to their choices' exact fair weights, (win + lose) / win from the shooter's chances (Pass 495/244, Yes 2 exactly 7), rounded down; what rounding leaves, and a pot nobody won, rolls into the next round, except after the last. From the second round one spark lands on every seat each round, two in the last two, to at most three held; a spark sealed on a choice counts its weight again and is spent won or lost. A seat that chooses nothing, or seals and does not reveal, sits the round out. Scores level for a paid place are played off on one more shooter. The best two scores share the pool.";
 
-const ROULETTE_RULES: &str = "Roulette. Six spins that count x1, x1, x2, x2, x3, x3. Each spin every seat is dealt five chips of 100 points and has nine seconds to place them, one chip a tap, at most three on a spot, on nine spots: day, night, even, odd, 1-18 and 19-36 pay double, the three dozens pay triple. Betting ends early once every seat has placed all five. A winning spot pays what its largest bet would have returned alone, shared among the bets on it in proportion to their chips, rounded down. On 0 and 00 nobody scores. A seat that places nothing gets one chip placed for it on its last spot. The score is the points won, times the spin's multiplier. The best three scores share the pool.";
 
-const HIGHLOW_RULES: &str = "High or Low. Five rounds; the last counts double. One card is face up, ace low to king. Every seat secretly calls the next card high or low; the next card is never the same rank. The seats that called it split a pot of 120 points, rounded down, so right and alone takes it all. Once a heat a seat may double its call after making it. A seat that calls nothing scores nothing that round. Calls are sealed until the card turns. The best scores share the pool.";
 
-const CRAPS_RULES: &str = "Social Craps. Eight rolls of two dice. Each roll every seat puts one chip on one number from 4 to 10, in the open; a chip cannot be moved once down. Each seat's chip adds its ante to the pot: 100 points on the first roll, 25 more each roll after. The seats on the number rolled split the pot, rounded down; one seat alone on it takes the pot three times. A pot nobody won stays for the next roll, except after the last. A seat that places nothing stands nowhere. Betting ends early once every seat has placed its chip. The best two scores share the pool.";
 
-const DRAGON_TIGER_RULES: &str = "Dragon Tiger. Eight rounds; the last four count double. Dragon's card is face up, never lower than a 4 or higher than a 10, from a shoe of eight decks. Every seat secretly picks Dragon or Tiger; the picks are sealed until they open together. A seat that picks nothing is put on the favourite. Tiger's card is drawn from the shoe; a card of Dragon's rank is put aside and Tiger draws again. The seats on the higher card split everyone's chips, 100 a seat a round (200 when the round counts double), rounded down, so the fewer on a side, the more each takes. Nobody on the winning side, nobody is paid. The best scores share the pool.";
 
-const DREAM_CATCHER_RULES: &str = "Dream Catcher. Eight spins of a wheel of 24 panes; the last four count double. The numbers are 1, 2, 5, 10, 20 and 40, on 9, 6, 3, 2, 1 and 1 panes, and pay 100, 200, 400, 700, 1,100 and 1,600 points; two panes multiply every prize by 2 and by 3 and spin again, at most twice a spin. Every seat secretly picks one number; the picks are sealed until they turn over together. A seat that picks nothing stays on the number it was on, the lowest on the first spin. The seats on the number the wheel stops on split its prize, rounded down; one seat alone takes it all. A prize nobody takes grows by the number's own points for the next spin. The best two scores share the pool.";
 
 static CATALOGUE: &[Game] = &[
-    Game {
-        id: ROULETTE,
-        name: "roulette",
-        pitch: mine_roulette::PITCH,
-        seats: (2, 8),
-        openings: 6,
-        round_span: 1,
-        worst_round: 0,
-        source_hash: env!("MINE_ROULETTE_SOURCE_HASH"),
-        rules: ROULETTE_RULES,
-        options: roulette_options,
-        house_min: 4,
-        check_view: check_view::<Roulette>,
-        sealed_phases: false,
-        sealed_now: sealed_now::<Roulette>,
-        preview: preview::<Roulette>,
-        payout: payout::<Roulette>,
-        tiebreak: tiebreak::<Roulette>,
-        sealed_list: sealed_list::<Roulette>,
-        house_move: house_move::<Roulette>,
-        cues_hold: cues_hold::<Roulette>,
-        make: make::<Roulette>,
-    },
-    Game {
-        id: HIGHLOW,
-        name: "highlow",
-        pitch: mine_highlow::PITCH,
-        seats: (2, 8),
-        openings: 5,
-        round_span: 1,
-        worst_round: 0,
-        source_hash: env!("MINE_HIGHLOW_SOURCE_HASH"),
-        rules: HIGHLOW_RULES,
-        options: highlow_options,
-        house_min: 0,
-        check_view: check_view::<HighLow>,
-        sealed_phases: true,
-        sealed_now: sealed_now::<HighLow>,
-        preview: preview::<HighLow>,
-        payout: payout::<HighLow>,
-        tiebreak: tiebreak::<HighLow>,
-        sealed_list: sealed_list::<HighLow>,
-        house_move: house_move::<HighLow>,
-        cues_hold: cues_hold::<HighLow>,
-        make: make::<HighLow>,
-    },
-    Game {
-        id: CRAPS,
-        name: "craps",
-        pitch: mine_craps::PITCH,
-        seats: (2, 8),
-        openings: 8,
-        round_span: 1,
-        worst_round: 0,
-        source_hash: env!("MINE_CRAPS_SOURCE_HASH"),
-        rules: CRAPS_RULES,
-        options: craps_options,
-        house_min: 3,
-        check_view: check_view::<Craps>,
-        sealed_phases: false,
-        sealed_now: sealed_now::<Craps>,
-        preview: preview::<Craps>,
-        payout: payout::<Craps>,
-        tiebreak: tiebreak::<Craps>,
-        sealed_list: sealed_list::<Craps>,
-        house_move: house_move::<Craps>,
-        cues_hold: cues_hold::<Craps>,
-        make: make::<Craps>,
-    },
-    Game {
-        id: DRAGON_TIGER,
-        name: "dragon-tiger",
-        pitch: mine_dragon_tiger::PITCH,
-        seats: (2, 8),
-        openings: 8,
-        round_span: 1,
-        worst_round: 0,
-        source_hash: env!("MINE_DRAGON_TIGER_SOURCE_HASH"),
-        rules: DRAGON_TIGER_RULES,
-        options: dragon_tiger_options,
-        house_min: 0,
-        check_view: check_view::<DragonTiger>,
-        sealed_phases: true,
-        sealed_now: sealed_now::<DragonTiger>,
-        preview: preview::<DragonTiger>,
-        payout: payout::<DragonTiger>,
-        tiebreak: tiebreak::<DragonTiger>,
-        sealed_list: sealed_list::<DragonTiger>,
-        house_move: house_move::<DragonTiger>,
-        cues_hold: cues_hold::<DragonTiger>,
-        make: make::<DragonTiger>,
-    },
-    Game {
-        id: DREAM_CATCHER,
-        name: "dream-catcher",
-        pitch: mine_dream_catcher::PITCH,
-        seats: (2, 8),
-        openings: 8,
-        round_span: 1,
-        worst_round: 0,
-        source_hash: env!("MINE_DREAM_CATCHER_SOURCE_HASH"),
-        rules: DREAM_CATCHER_RULES,
-        options: dream_catcher_options,
-        house_min: 4,
-        check_view: check_view::<DreamCatcher>,
-        sealed_phases: true,
-        sealed_now: sealed_now::<DreamCatcher>,
-        preview: preview::<DreamCatcher>,
-        payout: payout::<DreamCatcher>,
-        tiebreak: tiebreak::<DreamCatcher>,
-        sealed_list: sealed_list::<DreamCatcher>,
-        house_move: house_move::<DreamCatcher>,
-        cues_hold: cues_hold::<DreamCatcher>,
-        make: make::<DreamCatcher>,
-    },
     Game {
         id: SKILL_ROULETTE,
         name: mine_skill::roulette::ID,
@@ -1578,6 +1344,30 @@ static CATALOGUE: &[Game] = &[
         house_move: house_move::<testgame::Breaks>,
         cues_hold: cues_hold::<testgame::Breaks>,
         make: make::<testgame::Breaks>,
+    },
+    #[cfg(feature = "testgames")]
+    Game {
+        id: testgame::SPIN,
+        name: "spin",
+        pitch: "Chips on spots in the open, then a draw. For tests only.",
+        seats: (2, 8),
+        openings: 6,
+        round_span: 1,
+        worst_round: 0,
+        source_hash: "test",
+        rules: "For tests only.",
+        options: testgame::spin_options,
+        house_min: 0,
+        check_view: check_view::<testgame::Spin>,
+        sealed_phases: false,
+        sealed_now: sealed_now::<testgame::Spin>,
+        preview: preview::<testgame::Spin>,
+        payout: payout::<testgame::Spin>,
+        tiebreak: tiebreak::<testgame::Spin>,
+        sealed_list: sealed_list::<testgame::Spin>,
+        house_move: house_move::<testgame::Spin>,
+        cues_hold: cues_hold::<testgame::Spin>,
+        make: make::<testgame::Spin>,
     },
 ];
 
@@ -1773,6 +1563,226 @@ pub mod testgame {
                 ("scores", Json::arr(s.scores.iter().copied())),
                 ("tapped", Json::arr(s.tapped.iter().copied())),
                 ("broken", Json::Bool(s.broken)),
+            ])
+        }
+    }
+    /// Its number.
+    pub const SPIN: GameId = GameId(9_001);
+
+    /// The spots of [`Spin`]: each covers some of the numbers 1 to 36 and pays its chips by how
+    /// few it covers. A draw of 0 or 37 covers none.
+    pub const SPOTS: [&str; 7] = ["low", "high", "even", "odd", "dozen-1", "dozen-2", "dozen-3"];
+
+    fn covers(spot: &str, n: u64) -> bool {
+        if !(1..=36).contains(&n) {
+            return false;
+        }
+        match spot {
+            "low" => n <= 18,
+            "high" => n >= 19,
+            "even" => n % 2 == 0,
+            "odd" => n % 2 == 1,
+            "dozen-1" => n <= 12,
+            "dozen-2" => (13..=24).contains(&n),
+            "dozen-3" => n >= 25,
+            _ => false,
+        }
+    }
+
+    /// A fixture of an open betting phase, the shape the table layer's own tests of windows,
+    /// openings, delays and refusals need from a game (none on the chain has open phases since
+    /// the pool games before the redesign went, `docs/build/REMOVED.md`). Six rounds of a bet
+    /// phase in the open (`betMs`), a show (`spinMs`) and a pay (`payMs`). A seat has five chips
+    /// a round, at most three on one spot; one that places none has a chip placed for it on
+    /// `even`. The round's seed draws a number from 0 to 37; a chip
+    /// on a spot that covers it scores 200 on a half and 300 on a dozen. Not a game of the
+    /// casino or the tournaments: for tests only.
+    #[derive(Clone, Copy, Debug, Default)]
+    pub struct Spin;
+
+    /// Its state.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct SpinState {
+        seats: usize,
+        round: u32,
+        /// 0 betting, 1 the show, 2 the pay.
+        step: u8,
+        scores: Vec<i64>,
+        chips: Vec<Vec<String>>,
+        drawn: Option<u64>,
+        ms: [i64; 3],
+    }
+
+    pub(super) fn spin_options(t: Timing) -> Json {
+        Json::obj([
+            ("betMs", Json::Int(t.act_ms)),
+            ("spinMs", Json::Int(t.show_ms)),
+            ("payMs", Json::Int(t.pay_ms)),
+        ])
+    }
+
+    impl Port for Spin {
+        fn state_from_json(_: &Json) -> Option<SpinState> {
+            None
+        }
+
+        fn house(_: &SpinState, _: Seat, _: i64, _: &mut Rng) -> Vec<Action> {
+            Vec::new()
+        }
+    }
+
+    impl GameModule for Spin {
+        type State = SpinState;
+
+        fn id(&self) -> &'static str {
+            "spin"
+        }
+        fn name(&self) -> &'static str {
+            "Spin"
+        }
+        fn pitch(&self) -> &'static str {
+            "For tests only."
+        }
+        fn seats(&self) -> SeatRange {
+            SeatRange {
+                min: 2,
+                max: 8,
+                default: 8,
+            }
+        }
+        fn configure(&self, options: &Json) -> Result<Json, String> {
+            Ok(options.clone())
+        }
+        fn init(&self, config: &HeatConfig, _: &mut Rng) -> Result<SpinState, String> {
+            let ms = |key: &str| {
+                config
+                    .options
+                    .get(key)
+                    .and_then(Json::as_int)
+                    .unwrap_or(1000)
+            };
+            Ok(SpinState {
+                seats: config.seats,
+                round: 0,
+                step: 0,
+                scores: vec![0; config.seats],
+                chips: vec![Vec::new(); config.seats],
+                drawn: None,
+                ms: [ms("betMs"), ms("spinMs"), ms("payMs")],
+            })
+        }
+        fn phase(&self, s: &SpinState) -> PhaseSpec {
+            let (id, kind) = match s.step {
+                0 => ("bet", PhaseKind::Act),
+                1 => ("spin", PhaseKind::Show),
+                _ => ("pay", PhaseKind::Show),
+            };
+            PhaseSpec {
+                id: id.into(),
+                kind,
+                line: String::new(),
+                ms: s.ms[s.step as usize],
+                sealed: false,
+                round: s.round,
+                rounds: 6,
+                multiplier: 1,
+                part: None,
+                grace_ms: None,
+            }
+        }
+        fn legal(&self, s: &SpinState, _: Seat) -> Vec<ActionSpec> {
+            if s.step != 0 {
+                return Vec::new();
+            }
+            SPOTS
+                .iter()
+                .map(|kind| ActionSpec {
+                    kind: kind.to_string(),
+                    label: kind.to_string(),
+                    keys: String::new(),
+                    group: String::new(),
+                    params: Vec::new(),
+                    targets: None,
+                    target_labels: None,
+                    blocked: None,
+                })
+                .collect()
+        }
+        fn apply(
+            &self,
+            s: &SpinState,
+            seat: Seat,
+            action: &Action,
+            _: i64,
+        ) -> Result<SpinState, GameRefusal> {
+            let mine = &s.chips[seat];
+            if s.step != 0 || !SPOTS.contains(&action.kind.as_str()) {
+                return Err(GameRefusal::new("not now"));
+            }
+            if mine.len() >= 5 || mine.iter().filter(|c| **c == action.kind).count() >= 3 {
+                return Err(GameRefusal::new("no chip for that"));
+            }
+            let mut next = s.clone();
+            next.chips[seat].push(action.kind.clone());
+            Ok(next)
+        }
+        fn idle(&self, s: &SpinState, seat: Seat) -> Vec<Action> {
+            // A seat that placed nothing has one chip placed for it on `even`.
+            if s.step == 0 && s.chips[seat].is_empty() {
+                vec![Action::new("even")]
+            } else {
+                Vec::new()
+            }
+        }
+        fn advance(&self, s: &SpinState, rng: &mut Rng) -> (SpinState, Vec<Cue>) {
+            let mut next = s.clone();
+            match s.step {
+                0 => {
+                    let n = rng.int(38);
+                    for seat in 0..s.seats {
+                        for spot in &s.chips[seat] {
+                            if covers(spot, n) {
+                                next.scores[seat] += if spot.starts_with("dozen") { 300 } else { 200 };
+                            }
+                        }
+                    }
+                    next.drawn = Some(n);
+                    next.step = 1;
+                }
+                1 => next.step = 2,
+                _ => {
+                    next.step = 0;
+                    next.round += 1;
+                    next.chips = vec![Vec::new(); s.seats];
+                    next.drawn = None;
+                }
+            }
+            (next, Vec::new())
+        }
+        fn view(&self, s: &SpinState, _: Option<Seat>) -> Json {
+            self.state_json(s)
+        }
+        fn scores(&self, s: &SpinState) -> Vec<i64> {
+            s.scores.clone()
+        }
+        fn done(&self, s: &SpinState) -> bool {
+            s.round >= 6
+        }
+        fn state_json(&self, s: &SpinState) -> Json {
+            Json::obj([
+                ("round", Json::from(s.round)),
+                ("step", Json::Int(i64::from(s.step))),
+                ("scores", Json::arr(s.scores.iter().copied())),
+                (
+                    "chips",
+                    Json::Arr(
+                        s.chips
+                            .iter()
+                            .map(|c| Json::Arr(c.iter().map(Json::from).collect()))
+                            .collect(),
+                    ),
+                ),
+                ("drawn", s.drawn.map_or(Json::Null, |n| Json::Int(n as i64))),
             ])
         }
     }
@@ -1977,10 +1987,17 @@ mod well_and_sprint_cues {
                         _ => continue,
                     }
                     checked += 1;
-                    assert!(!well_cues_hold(s, phase, &bad), "{phase}: {kind} changed and still held");
+                    assert!(
+                        !well_cues_hold(s, phase, &bad),
+                        "{phase}: {kind} changed and still held"
+                    );
                 }
                 let odd = Cue::new("spin", 0, 100).amount(3).to_json();
-                assert!(!well_cues_hold(s, phase, &[cues.clone(), vec![odd]].concat()));
+                assert!(!well_cues_hold(
+                    s,
+                    phase,
+                    &[cues.clone(), vec![odd]].concat()
+                ));
                 if phase == "pour" {
                     // A pour with no result, or with two.
                     let none: Vec<Json> = cues
@@ -1993,7 +2010,11 @@ mod well_and_sprint_cues {
                         .iter()
                         .find(|c| c.get("kind").and_then(Json::as_str) == Some("result"))
                         .unwrap();
-                    assert!(!well_cues_hold(s, phase, &[cues.clone(), vec![res.clone()]].concat()));
+                    assert!(!well_cues_hold(
+                        s,
+                        phase,
+                        &[cues.clone(), vec![res.clone()]].concat()
+                    ));
                 }
             }
         }

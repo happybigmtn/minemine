@@ -1,6 +1,6 @@
 [package]
 name = "mine-fair"
-description = "Measures what a seat that knows the house seats' published strategy can take from them, with the chain's own game modules and house strategies, the house moving at the close."
+description = "Measures what a seat that knows the house seats' published strategy can take from them, with the chain's skill tables and their house strategies, the house moving at the close."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -9,8 +9,4 @@ publish.workspace = true
 [dependencies]
 mine-core = { workspace = true }
 mine-table = { workspace = true }
-mine-roulette = { workspace = true }
-mine-highlow = { workspace = true }
-mine-craps = { workspace = true }
-mine-dragon-tiger = { workspace = true }
-mine-dream-catcher = { workspace = true }
+mine-skill = { workspace = true }

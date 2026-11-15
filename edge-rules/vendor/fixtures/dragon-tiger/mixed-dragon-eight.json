@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "game_id": "dragon-tiger",
+  "observation_mode": "normal-demo",
+  "fixture_id": "mixed-dragon-eight",
+  "initial_balance_cents": 100000,
+  "initial_round": 10,
+  "initial_cards_dealt": 31,
+  "book": {
+    "dragon": 100,
+    "tiger": 100,
+    "tie": 100,
+    "suited_tie": 100
+  },
+  "round": {
+    "dragon": {
+      "rank": 8,
+      "suit": 0
+    },
+    "tiger": {
+      "rank": 4,
+      "suit": 3
+    }
+  },
+  "outcome": "Dragon",
+  "after_place_balance_cents": 99600,
+  "gross_cents": 200,
+  "settled_balance_cents": 99800
+}

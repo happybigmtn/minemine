@@ -184,6 +184,14 @@ pub enum Call {
         /// Its agreement.
         accept: wallet::Accept,
     },
+    /// A casino book (GDD decision 144; `docs/build/HOUSE-API.md`): one player against the house
+    /// at the EDGE engine's payouts. The casino layer checks the bets and quotes the book, and the
+    /// node hands the kernel `TxBody::HouseBet`, signed as this was; the same body sent bare is
+    /// refused, as a bare buy-in is. Counted: it carries the account's nonce.
+    HouseBet(mine_house::HouseBet),
+    /// A choice in an open casino round (Blackjack's and Craps' slices). It moves no money and
+    /// carries nonce 0; no game of this build takes one.
+    HouseAct(mine_house::HouseAct),
     /// A change of one of the parameters a notice can change, announced for an epoch (GDD 10.6).
     /// Sent by a seated operator; the kernel holds it to the notice the parameter needs.
     Notice {
@@ -215,7 +223,9 @@ impl Call {
         match self {
             Call::Kernel(TxBody::Enter { .. } | TxBody::Leave { .. }) => Lane::Play,
             Call::Kernel(_) | Call::AddOwner { .. } => Lane::General,
-            Call::Enter { .. } | Call::Play(_) => Lane::Play,
+            Call::Enter { .. } | Call::Play(_) | Call::HouseBet(_) | Call::HouseAct(_) => {
+                Lane::Play
+            }
             Call::Claim { .. } => Lane::Mining,
             Call::Answer { .. } | Call::First { .. } => Lane::Answers,
             _ => Lane::Chain,
@@ -228,6 +238,7 @@ impl Call {
         !matches!(
             self,
             Call::Play(_)
+                | Call::HouseAct(_)
                 | Call::Delay { .. }
                 | Call::DealerLog { .. }
                 | Call::Handoff(_)
@@ -401,6 +412,21 @@ impl Call {
                     }
                 }
             }
+            Call::HouseBet(bet) => {
+                w.u8(20);
+                w.u32(bet.game.0);
+                w.count(bet.bets.len());
+                for b in &bet.bets {
+                    w.u64(b.kind);
+                    w.u128(b.amount);
+                }
+            }
+            Call::HouseAct(act) => {
+                w.u8(21);
+                w.u64(act.round);
+                w.u32(act.step);
+                w.u8(act.action);
+            }
             Call::Notice { change, epoch } => {
                 w.u8(14);
                 kcodec::write_change(w, change);
@@ -463,6 +489,22 @@ impl Call {
                 log: r.bytes()?.to_vec(),
             },
             10 => Call::Handoff(r.bytes()?.to_vec()),
+            20 => {
+                let game = GameId(r.u32()?);
+                let mut bets = Vec::new();
+                for _ in 0..r.count_of(24)? {
+                    bets.push(mine_house::Bet {
+                        kind: r.u64()?,
+                        amount: r.u128()?,
+                    });
+                }
+                Call::HouseBet(mine_house::HouseBet { game, bets })
+            }
+            21 => Call::HouseAct(mine_house::HouseAct {
+                round: r.u64()?,
+                step: r.u32()?,
+                action: r.u8()?,
+            }),
             15 => Call::Claim {
                 minute: r.u64()?,
                 commitment: r.arr()?,

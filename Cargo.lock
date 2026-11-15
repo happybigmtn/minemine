@@ -1856,24 +1856,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d5848f5a9e8117cf94f2f90faac24a87ff81600ff8628c1e3deaab572e76bfa1"
 
 [[package]]
-name = "mine-bots"
-version = "0.1.0"
-dependencies = [
- "mine-core",
- "mine-roulette",
-]
-
-[[package]]
 name = "mine-conformance"
 version = "0.1.0"
 dependencies = [
- "mine-bots",
  "mine-core",
- "mine-craps",
- "mine-dragon-tiger",
- "mine-dream-catcher",
- "mine-highlow",
- "mine-roulette",
  "mine-skill",
  "mine-table",
 ]
@@ -1886,24 +1872,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "mine-craps"
+name = "mine-edge-rules"
 version = "0.1.0"
 dependencies = [
- "mine-core",
-]
-
-[[package]]
-name = "mine-dragon-tiger"
-version = "0.1.0"
-dependencies = [
- "mine-core",
-]
-
-[[package]]
-name = "mine-dream-catcher"
-version = "0.1.0"
-dependencies = [
- "mine-core",
+ "serde_json",
 ]
 
 [[package]]
@@ -1911,11 +1883,7 @@ name = "mine-fair"
 version = "0.1.0"
 dependencies = [
  "mine-core",
- "mine-craps",
- "mine-dragon-tiger",
- "mine-dream-catcher",
- "mine-highlow",
- "mine-roulette",
+ "mine-skill",
  "mine-table",
 ]
 
@@ -1928,22 +1896,26 @@ dependencies = [
  "commonware-cryptography",
  "commonware-parallel",
  "commonware-utils",
- "mine-bots",
  "mine-core",
+ "mine-house",
  "mine-kernel",
  "mine-light",
  "mine-node",
  "mine-registry",
- "mine-roulette",
  "mine-table",
  "rand 0.10.3",
 ]
 
 [[package]]
-name = "mine-highlow"
+name = "mine-house"
 version = "0.1.0"
 dependencies = [
  "mine-core",
+ "mine-edge-rules",
+ "mine-kernel",
+ "mine-table",
+ "proptest",
+ "serde_json",
 ]
 
 [[package]]
@@ -1981,6 +1953,8 @@ dependencies = [
  "commonware-utils",
  "draupnir-mining",
  "mine-core",
+ "mine-edge-rules",
+ "mine-house",
  "mine-kernel",
  "mine-registry",
  "mine-table",
@@ -2004,13 +1978,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "mine-roulette"
-version = "0.1.0"
-dependencies = [
- "mine-core",
-]
-
-[[package]]
 name = "mine-skill"
 version = "0.1.0"
 dependencies = [
@@ -2023,12 +1990,7 @@ name = "mine-table"
 version = "0.1.0"
 dependencies = [
  "mine-core",
- "mine-craps",
- "mine-dragon-tiger",
- "mine-dream-catcher",
- "mine-highlow",
  "mine-kernel",
- "mine-roulette",
  "mine-skill",
  "mine-table",
  "proptest",
@@ -2062,9 +2024,10 @@ dependencies = [
  "commonware-parallel",
  "commonware-utils",
  "draupnir-mining",
- "mine-bots",
  "mine-core",
+ "mine-edge-rules",
  "mine-gateway",
+ "mine-house",
  "mine-kernel",
  "mine-light",
  "mine-node",

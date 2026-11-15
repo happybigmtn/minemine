@@ -10,6 +10,8 @@ description = "Draupnir's node: blocks, execution on the money kernel and the ta
 mine-core.workspace = true
 mine-kernel.workspace = true
 mine-table.workspace = true
+mine-house.workspace = true
+mine-edge-rules.workspace = true
 mine-registry.workspace = true
 draupnir-mining = { path = "../mining" }
 # The curve of a passkey. The same release commonware-cryptography builds on.

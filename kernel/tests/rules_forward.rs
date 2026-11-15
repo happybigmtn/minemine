@@ -120,7 +120,8 @@ fn the_first_contract_opens_at_a_thousandth_of_a_dollar_with_its_floor_at_half()
         (30 * M, 5 * M, 5 * M)
     );
     assert_eq!(s.rule_balance(RuleAccount::MarketReserve), 60 * M);
-    assert_eq!(total_mine(&s), 100 * M);
+    // And the house bank's own 100 million (decision 143).
+    assert_eq!(total_mine(&s), 200 * M);
 }
 
 #[test]

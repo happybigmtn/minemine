@@ -223,6 +223,175 @@ pub struct Table {
     pub opened_ms: u64,
 }
 
+/// The house bank (GDD decision 144; `docs/build/HOUSE-API.md`): EDGE-1's house cash, its
+/// payout queue, its open exposure, its daily earnings and the EDGE ledger's globals. Nothing
+/// signs for it. `cash + paid + committed = allocation + won` always (`invariants.rs`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct HouseBank {
+    /// House cash: the bankroll, retained capital R included.
+    pub cash: Amount,
+    /// Retained capital R: the genesis stake's part of every staker share before the sunset. It
+    /// stays in house cash for good and is never paid to holders.
+    pub retained: Amount,
+    /// The genesis allocation it was given.
+    pub allocation: Amount,
+    /// All the stakes it has won.
+    pub won: Amount,
+    /// All the profit it has paid winners, at once or from the queue.
+    pub paid: Amount,
+    /// Profit owed to winners in the queue.
+    pub queue_debt: Amount,
+    /// The queue's next entry to pay.
+    pub queue_head: u64,
+    /// The number the next queue entry gets.
+    pub queue_tail: u64,
+    /// The maximum profit of every open book (A4).
+    pub open_profit: Amount,
+    /// The lowest number the next book may carry.
+    pub next_round: u64,
+    /// Stakes won since the last close.
+    pub day_won: Amount,
+    /// Profit won by players since the last close, queued or paid.
+    pub day_lost: Amount,
+    /// The last day closed, plus one; zero before the first close.
+    pub closed: u64,
+    /// Eligible EDGE: S, the units the reward index pays.
+    pub supply: Amount,
+    /// All EDGE issued, pending or eligible.
+    pub issued: Amount,
+    /// The reward index: MINE paid per unit of eligible EDGE since genesis, at 10^18.
+    pub index: u128,
+    /// The index division's exact remainder, in 10^-18 units of MINE: next close's carry in.
+    pub carry: u128,
+    /// MINE committed to holders by the index, in all.
+    pub committed: Amount,
+    /// MINE holders have claimed.
+    pub claimed: Amount,
+    /// The casino games switched on: bit `i` is game `house::CASINO_FIRST + i`.
+    pub games: u32,
+    /// The hour `hour_profit` counts in.
+    pub hour: u64,
+    /// The maximum profit accepted at every table together in that hour: A2 summed across the
+    /// casino (`docs/build/CASINO-SPEC.md`, Revision 3, "Limits").
+    pub hour_profit: Amount,
+}
+
+/// An open house book: the account's stake locked, and what the house may have to pay.
+///
+/// A round may stay open across calls (`docs/build/HOUSE-API.md`, "Rounds"): its worst case is
+/// reserved at acceptance (`max_profit` over every path, `most_stake` the most its stake may
+/// grow to by the player's later choices), each step credits C on what is then at risk, and
+/// once any outcome exists (`decided`) nothing refunds it: it settles by its game's rule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HouseRound {
+    /// The account that bet. A book pays only it.
+    pub account: AccountId,
+    /// The game.
+    pub game: GameId,
+    /// The stake, locked principal: ordinary MINE, always. It grows only by the player's own
+    /// raises (a double, a split), never past `most_stake`.
+    pub stake: Amount,
+    /// The most the stake may grow to, frozen at acceptance.
+    pub most_stake: Amount,
+    /// The most profit the book can win over every path, frozen at acceptance.
+    pub max_profit: Amount,
+    /// Its expected cost C so far in whole units: what acceptance and each step credited.
+    pub cost: Amount,
+    /// The rest of C, in 10^-18 of a unit.
+    pub cost_frac: u128,
+    /// The time of the block that accepted it.
+    pub opened_ms: u64,
+    /// Whether any outcome of it exists: from then on it is never returned whole.
+    pub decided: bool,
+    /// The shared round it is a book of, if any: its exposure is the shared round's.
+    pub shared: Option<u64>,
+    /// Whether one of its bets returns more than 100 times its stake (A1 at 0.5%).
+    pub long: bool,
+}
+
+/// A round that many books join, everyone watching one outcome (`docs/build/HOUSE-API.md`,
+/// "Shared rounds"): the books are one exposure for A1 and A3.
+///
+/// The kernel works the exposure out itself from the books it accepted, never from a figure
+/// the house layer worked out before the block's verdicts were known: each book brings what it
+/// returns on each outcome of the game's one draw, and a refused book never counts
+/// (CASINO-GRILL finding 6).
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct SharedRound {
+    /// The game.
+    pub game: GameId,
+    /// The most profit all its books together can win over every outcome, as A1 to A4 count it:
+    /// the most, over the books as each joined, of `returns[o] - staked` at the worst outcome
+    /// `o`. It never shrinks while books join.
+    pub exposure: Amount,
+    /// Its open books.
+    pub books: u32,
+    /// Whether any of its books holds a bet above 100 times.
+    pub long: bool,
+    /// Stakes its settled books lost to the house.
+    pub won: Amount,
+    /// Profit its settled books won from the house.
+    pub lost: Amount,
+    /// All its accepted books staked.
+    pub staked: Amount,
+    /// What all its accepted books return on each outcome of the draw, their stakes included,
+    /// in the game's order of outcomes.
+    pub returns: Vec<Amount>,
+}
+
+impl SharedRound {
+    /// The most its books return together, net of what they staked, over every outcome.
+    pub fn worst(&self) -> Amount {
+        self.returns
+            .iter()
+            .map(|r| r.saturating_sub(self.staked))
+            .max()
+            .unwrap_or(0)
+    }
+}
+
+/// A winner's unpaid profit, waiting in the queue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Queued {
+    /// The winner.
+    pub account: AccountId,
+    /// What is still owed.
+    pub owed: Amount,
+    /// The book.
+    pub round: u64,
+}
+
+/// A table's open exposure (A2, A3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct Exposure {
+    /// The maximum profit of its open books.
+    pub open: Amount,
+    /// The hour `hour_profit` counts in.
+    pub hour: u64,
+    /// The maximum profit of the books accepted at it in that hour.
+    pub hour_profit: Amount,
+}
+
+/// An account's EDGE (GDD decision 144; EDGE-1 sections 3.1, 3.2, 3.10). Not money, never
+/// transferable. Units finalized on day f join the eligible supply at the close of day f + 1.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct EdgeAccount {
+    /// Units issued and not yet eligible, by the day they were finalized.
+    pub pending: Vec<(u64, Amount)>,
+    /// Eligible units.
+    pub eligible: Amount,
+    /// The sub-unit remainder of its credit, in 10^-18 of a unit.
+    pub frac: u128,
+    /// The index at its last settlement.
+    pub checkpoint: u128,
+    /// MINE accrued and not yet claimed, in whole units.
+    pub accrued: Amount,
+    /// The sub-unit remainder of its accrual, in 10^-18 of a unit: holder dust.
+    pub accrued_frac: u128,
+    /// MINE it has claimed.
+    pub claimed: Amount,
+}
+
 /// A session key or a mandate: a key that may only buy in, with a budget set aside for it
 /// (GDD 10.7, invariant 9; 11A, "Mandates").
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -670,6 +839,22 @@ pub struct State {
     pub settled: Map<u32, Settled>,
     /// MINE not yet paid out as rewards (GDD 9.5, "Rewards in MINE"; decision 116).
     pub rewards: Amount,
+    /// The house bank.
+    pub house: HouseBank,
+    /// Open house books, by number.
+    pub house_rounds: Map<u64, HouseRound>,
+    /// Open shared rounds, by the number of their first book.
+    pub house_shared: Map<u64, SharedRound>,
+    /// The payout queue, by entry number, oldest first.
+    pub house_queue: Map<u64, Queued>,
+    /// Each table's open exposure.
+    pub house_tables: Map<GameId, Exposure>,
+    /// EDGE, by account.
+    pub house_edge: Map<AccountId, EdgeAccount>,
+    /// EDGE issued and not yet eligible, by the day it was finalized.
+    pub house_pending: Map<u64, Amount>,
+    /// The reward index after each day's close, by day.
+    pub house_closes: Map<u64, u128>,
 }
 
 impl State {
@@ -692,7 +877,9 @@ impl State {
             return Err("the project's named keys must all differ");
         }
         let supply = Supply {
-            genesis: params.pool_mine,
+            // The house bank's allocation is issued at genesis (GDD decision 144; its source in
+            // the settled split is pending the owner's choice).
+            genesis: params.pool_mine + params.house.allocation,
             mined: 0,
             treasury_credit: 0,
             unchecked: 0,
@@ -752,9 +939,18 @@ impl State {
             positions: Map::new(),
             settled: Map::new(),
             rewards: 0,
+            house: HouseBank::default(),
+            house_rounds: Map::new(),
+            house_shared: Map::new(),
+            house_queue: Map::new(),
+            house_tables: Map::new(),
+            house_edge: Map::new(),
+            house_pending: Map::new(),
+            house_closes: Map::new(),
             params,
         };
         crate::forward::genesis(&mut state);
+        crate::house::genesis(&mut state);
         Ok(state)
     }
 

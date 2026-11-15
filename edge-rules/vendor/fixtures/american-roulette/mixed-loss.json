@@ -1,0 +1,49 @@
+{
+  "schema_version": 1,
+  "observation_mode": "normal-demo",
+  "configuration": "american-roulette.USD.14.20260930.071017-2fbb562b",
+  "initial_balance_cents": 100000,
+  "after_place_balance_cents": 99970,
+  "final_balance_cents": 99970,
+  "gross_return_cents": 0,
+  "net_cents": -30,
+  "bets": [
+    {
+      "bet": {
+        "kind": "straight",
+        "value": {
+          "kind": "number",
+          "value": 0
+        }
+      },
+      "stake_cents": 10
+    },
+    {
+      "bet": {
+        "kind": "straight",
+        "value": {
+          "kind": "number",
+          "value": 17
+        }
+      },
+      "stake_cents": 10
+    },
+    {
+      "bet": {
+        "kind": "red"
+      },
+      "stake_cents": 10
+    }
+  ],
+  "round": {
+    "number": {
+      "kind": "number",
+      "value": 6
+    }
+  },
+  "evidence": [
+    "games/american-roulette/evidence.json#mixed-v1",
+    "research/evidence/american-roulette/mixed-v1/complete.state.json"
+  ],
+  "game_id": "american-roulette"
+}

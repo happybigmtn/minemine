@@ -217,6 +217,40 @@ pub enum TxBody {
         /// The account paid.
         account: AccountId,
     },
+    /// A book at a house table (GDD decision 144). The node makes this from a player's house bet
+    /// once the house layer has checked the bets and quoted them, as it makes `Enter` from a
+    /// buy-in; the same body sent bare is refused. The kernel admits it by A1 to A4, locks the
+    /// stake and freezes the quote.
+    HouseBet {
+        /// The book's number, at least `HouseBank::next_round`.
+        round: u64,
+        /// The game.
+        game: GameId,
+        /// What the account stakes, all its bets together.
+        stake: Amount,
+        /// The most its stake may grow to by the player's later choices: `stake` for a round
+        /// of one step.
+        most_stake: Amount,
+        /// The most profit the book can win over every path: its worst case, reserved now.
+        max_profit: Amount,
+        /// The expected cost C credited at acceptance, in whole units, rounded down; zero for a
+        /// book that earns no EDGE.
+        cost: Amount,
+        /// The rest of C, in 10^-18 of a unit, rounded down.
+        cost_frac: u128,
+        /// Whether any bet's top return is above 100 times its stake: A1 at 0.5%.
+        long: bool,
+        /// The shared round it joins, by the number of its first book (this book's own number
+        /// for the first), or none.
+        shared: Option<u64>,
+        /// For a book of a shared round, what it returns on each outcome of its game's one draw,
+        /// its stake included, in the game's order of outcomes: the kernel sums these over the
+        /// books it accepts and works the round's exposure out from them. Empty for a book alone.
+        returns: Vec<Amount>,
+    },
+    /// Take the MINE the reward index has accrued to the account's EDGE. It runs in the general
+    /// lane with the account's allowance (the claim finding of `docs/build/CASINO-GRILL.md`).
+    HouseClaim,
     /// Ask for a session key on any terms a key may have, to be authorised after the same wait:
     /// how an owner that signs by a prompt grants more than a prompt may grant at once.
     AuthoriseLater {
@@ -262,6 +296,42 @@ pub enum TableInput {
         table: TableId,
         /// The division by the last standings, if a round was completed.
         standings: Option<Vec<Amount>>,
+    },
+    /// A house book is decided: `returned` is its gross return, the stake included. It can be
+    /// no more than the stake and the frozen maximum profit, and it can pay only the account that
+    /// bet. The stake comes back first; profit is paid from house cash, and what cash cannot pay
+    /// waits in the queue.
+    HouseSettle {
+        /// The round.
+        round: u64,
+        /// What the book returns, the stake included.
+        returned: Amount,
+    },
+    /// A player's signed choice in an open house round adds to its stake (a double, a split):
+    /// the amount is locked from that round's own account, ordinary MINE, up to the book's frozen
+    /// `most_stake`, whose whole a session key's day counted when the book was accepted. It
+    /// names a round, never an account.
+    HouseRaise {
+        /// The round.
+        round: u64,
+        /// What it adds.
+        amount: Amount,
+    },
+    /// A step of an open house round was drawn: an outcome of it now exists, so it is never
+    /// returned whole, and the expected cost of what is at risk at the next step is credited.
+    HouseStep {
+        /// The round.
+        round: u64,
+        /// C credited, whole units; at most the round's stake.
+        cost: Amount,
+        /// The rest, in 10^-18 of a unit.
+        cost_frac: u128,
+    },
+    /// A house book is returned whole before its chance was used: the stake to the account; it
+    /// issues no EDGE.
+    HouseReturn {
+        /// The round.
+        round: u64,
     },
 }
 
@@ -343,6 +413,15 @@ pub enum ChainInput {
     GameReleased {
         /// The game.
         game: GameId,
+    },
+    /// The team switches a casino game on or off (`docs/build/CASINO-SPEC.md`, G24): the node
+    /// raises it from a release of the binary, as it raises `GameReleased`. A game switched off
+    /// takes no new book; its open books settle as they would have.
+    HouseGame {
+        /// The casino game, `house::CASINO_FIRST` and up.
+        game: GameId,
+        /// On or off.
+        on: bool,
     },
     /// A parameter that may change on notice is announced to change (GDD 10.6). The node raises it
     /// from a release of the binary; the kernel holds it to the notice and to what may change.

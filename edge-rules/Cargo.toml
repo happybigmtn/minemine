@@ -1,0 +1,12 @@
+[package]
+name = "mine-edge-rules"
+description = "A pinned, vendored copy of the EDGE engine's pure casino rules and exact wager laws (rsociety-company products/edge), for the casino on the Draupnir chain. Provenance in VENDOR.md. No randomness, no Solana, no terminal interface."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[dev-dependencies]
+serde_json = "1"

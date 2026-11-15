@@ -51,6 +51,15 @@ pub fn commit_of(key: &AccountId, heat: u64) -> Commit {
     }
 }
 
+/// Every tier's rotation set to the open-phase fixture `spin` (`games::testgame::Spin`): the
+/// tests of windows, openings, delays and refusals were written on an open betting phase, and no
+/// game on the chain has one since the pool games before the redesign went.
+pub fn spin(r: &mut Rules) {
+    for tier in &mut r.tiers {
+        tier.rotation = vec![mine_table::games::testgame::SPIN];
+    }
+}
+
 pub fn seed_of(view: u64) -> Hash {
     keccak256(&[b"seed".as_slice(), &view.to_be_bytes()].concat())
 }

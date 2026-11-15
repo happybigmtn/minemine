@@ -102,6 +102,42 @@ impl KernelBytes for State {
             w.u32(*contract);
             w.bytes(&kcodec::settled(x));
         }
+        w.bytes(&kcodec::house_bank(&self.house));
+        w.count(self.house_rounds.len());
+        for (id, x) in &self.house_rounds {
+            w.u64(*id);
+            w.bytes(&kcodec::house_round(x));
+        }
+        w.count(self.house_shared.len());
+        for (id, x) in &self.house_shared {
+            w.u64(*id);
+            w.bytes(&kcodec::house_shared(x));
+        }
+        w.count(self.house_queue.len());
+        for (entry, q) in &self.house_queue {
+            w.u64(*entry);
+            w.bytes(&kcodec::house_queued(q));
+        }
+        w.count(self.house_tables.len());
+        for (game, x) in &self.house_tables {
+            w.u32(game.0);
+            w.bytes(&kcodec::house_exposure(x));
+        }
+        w.count(self.house_edge.len());
+        for (id, a) in &self.house_edge {
+            w.fixed(&id.0);
+            w.bytes(&kcodec::edge_account(a));
+        }
+        w.count(self.house_pending.len());
+        for (day, v) in &self.house_pending {
+            w.u64(*day);
+            w.u128(*v);
+        }
+        w.count(self.house_closes.len());
+        for (day, v) in &self.house_closes {
+            w.u64(*day);
+            w.u128(*v);
+        }
         w.0
     }
 
@@ -176,6 +212,35 @@ impl KernelBytes for State {
         for _ in 0..r.count_of(8)? {
             s.settled
                 .insert(r.u32()?, kcodec::read_settled(r.bytes()?)?);
+        }
+        s.house = kcodec::read_house_bank(r.bytes()?)?;
+        for _ in 0..r.count_of(12)? {
+            s.house_rounds
+                .insert(r.u64()?, kcodec::read_house_round(r.bytes()?)?);
+        }
+        for _ in 0..r.count_of(12)? {
+            s.house_shared
+                .insert(r.u64()?, kcodec::read_house_shared(r.bytes()?)?);
+        }
+        for _ in 0..r.count_of(12)? {
+            s.house_queue
+                .insert(r.u64()?, kcodec::read_house_queued(r.bytes()?)?);
+        }
+        for _ in 0..r.count_of(8)? {
+            s.house_tables.insert(
+                mine_kernel::GameId(r.u32()?),
+                kcodec::read_house_exposure(r.bytes()?)?,
+            );
+        }
+        for _ in 0..r.count_of(36)? {
+            s.house_edge
+                .insert(AccountId(r.arr()?), kcodec::read_edge_account(r.bytes()?)?);
+        }
+        for _ in 0..r.count_of(24)? {
+            s.house_pending.insert(r.u64()?, r.u128()?);
+        }
+        for _ in 0..r.count_of(24)? {
+            s.house_closes.insert(r.u64()?, r.u128()?);
         }
         r.done().then_some(s)
     }

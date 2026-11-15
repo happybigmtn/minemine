@@ -335,6 +335,89 @@ pub struct Params {
     pub prompt_life_blocks: u64,
     /// The forward on MINE's launch price (GDD 9.5; `forward.rs`).
     pub forward: ForwardParams,
+    /// The casino: one player against the house at the EDGE engine's payouts (GDD decision 144;
+    /// `docs/build/HOUSE-API.md`; `house.rs`).
+    pub house: HouseParams,
+}
+
+/// The parameters of house mode: the EDGE-1 economy of rsociety-company `products/edge`
+/// (`docs/ECONOMY.md` there), scaled to MINE (GDD decision 144; `docs/build/HOUSE-API.md`). Every
+/// bet pays the standard game's payout, edge included; each accepted bet's expected cost C is
+/// credited to its player as EDGE, and a share of the house's daily earnings goes to EDGE holders.
+/// Amounts that EDGE states against its 100,000,000 supply are ten times larger here, against
+/// MINE's 1,000,000,000 [H].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HouseParams {
+    /// The house bank's genesis allocation: 10% of all MINE, 100,000,000 MINE (the owner,
+    /// 2026-11-14). It is held back from the treasury's credit, one part in 4.5 of each.
+    pub allocation: Amount,
+    /// Below this equity the house keeps all its earnings (tier 1): a third of the allocation,
+    /// 33,333,334 MINE.
+    pub tier2_from: Amount,
+    /// From this equity it pays all its earnings to EDGE holders (tier 3); between the two it
+    /// splits them evenly (tier 2): the allocation, 100,000,000 MINE.
+    pub tier3_from: Amount,
+    /// The protected floor K0, the achieved floor A at stage 1 (no buffer): 5,000,000 MINE [H],
+    /// sized to the casino demand forecast (`docs/build/HOUSE-API.md`, "Sizing"): 285 days of
+    /// the forecast's C and 428 of its daily spread. No holders' share is paid that would leave
+    /// the house below A + R.
+    pub floor: Amount,
+    /// The least capacity K: 1,750,000 MINE [H], at which A1 still admits a straight-up of the
+    /// top buy-in, 1,000 MINE (35,000 of profit), whatever the house's equity.
+    pub k_min: Amount,
+    /// The genesis stake S_v, the virtual holder that dilutes the first players until the
+    /// sunset: EDGE's rule, 2.76 years of the launch forecast's C, 17,680,000 EDGE [H].
+    pub genesis_stake: Amount,
+    /// The day from which holders receive the whole staker share: 1,825.
+    pub sunset_day: u64,
+    /// A1: a book's maximum profit at most this share of K, in basis points: 200.
+    pub book_bps: u32,
+    /// A1 for a book holding any bet whose top return is above 100 times its stake: 50, 0.5%
+    /// of K (`docs/build/CASINO-SPEC.md`, Revision 3, "Limits").
+    pub long_book_bps: u32,
+    /// A2 summed across all tables: the whole casino's maximum profit accepted in an hour at
+    /// most this share of K: 1,000.
+    pub casino_hour_bps: u32,
+    /// A2: maximum profit accepted at a table in an hour at most this share of K: 1,000.
+    pub table_hour_bps: u32,
+    /// A3: open maximum profit at a table at most this share of K: 1,000.
+    pub table_open_bps: u32,
+    /// A4: all open maximum profit at most this share of K: 10,000.
+    pub open_bps: u32,
+    /// The least a book may stake: 0.1 MINE (G29).
+    pub min_stake: Amount,
+    /// The casino games switched on at genesis: bit `i` is game `house::CASINO_FIRST + i`
+    /// (G24). Each later slice of the casino switches its game on here when it lands.
+    pub games: u32,
+    /// A book still open this long after acceptance, with no outcome of it yet, is returned
+    /// whole: an hour. Books are drawn in seconds; this bounds a fault of the house layer only,
+    /// and never touches a round any outcome of which exists.
+    pub round_max_ms: u64,
+}
+
+impl HouseParams {
+    /// The settled house mode.
+    pub fn settled() -> HouseParams {
+        HouseParams {
+            allocation: 100_000_000 * MINE,
+            tier2_from: 33_333_334 * MINE,
+            tier3_from: 100_000_000 * MINE,
+            floor: 5_000_000 * MINE,
+            k_min: 1_750_000 * MINE,
+            genesis_stake: 17_680_000 * MINE,
+            sunset_day: 1_825,
+            book_bps: 200,
+            long_book_bps: 50,
+            casino_hour_bps: 1_000,
+            table_hour_bps: 1_000,
+            table_open_bps: 1_000,
+            open_bps: 10_000,
+            min_stake: MINE / 10,
+            // American Roulette (100) and Dragon Tiger (101).
+            games: 0b11,
+            round_max_ms: 3_600_000,
+        }
+    }
 }
 
 /// The parameters of the forward on MINE's launch price (GDD 9.5, version 0.9.1; decisions 91
@@ -619,6 +702,7 @@ impl Params {
             prompt_tips_buy_ins: 2,
             prompt_life_blocks: 7 * 432_000,
             forward: ForwardParams::settled(),
+            house: HouseParams::settled(),
         }
     }
 
@@ -641,6 +725,22 @@ impl Params {
             return Err(
                 "the bot pool's band needs a floor under its top, and both under the whole",
             );
+        }
+        let h = &self.house;
+        if h.tier2_from > h.tier3_from
+            || h.min_stake == 0
+            || [
+                h.book_bps,
+                h.long_book_bps,
+                h.casino_hour_bps,
+                h.table_hour_bps,
+                h.table_open_bps,
+                h.open_bps,
+            ]
+            .iter()
+            .any(|b| *b > 10_000)
+        {
+            return Err("house mode's tiers are out of order, its least stake is zero, or a limit passes the whole");
         }
         if self.treasury_shares.total() > 10_000 {
             return Err("the treasury's shares pass the whole");

@@ -1,0 +1,108 @@
+{
+  "schema_version": 3,
+  "game_id": "dragon-tiger",
+  "observation_mode": "normal-demo",
+  "fixture_id": "ordinary-controls-tiger-dragon-journey-9a7ef72b",
+  "initial_balance_cents": 100000,
+  "initial_round": 0,
+  "initial_cards_dealt": 11,
+  "book": {
+    "dragon": 100,
+    "tiger": 100,
+    "tie": 100,
+    "suited_tie": 100
+  },
+  "round": {
+    "dragon": {
+      "rank": 3,
+      "suit": 2
+    },
+    "tiger": {
+      "rank": 11,
+      "suit": 0
+    }
+  },
+  "outcome": "Tiger",
+  "after_place_balance_cents": 99600,
+  "gross_cents": 200,
+  "settled_balance_cents": 99800,
+  "source_build": "rngdragont.regular.9a7ef72b.js",
+  "source_script_sha256": "c7aa461bff5e78e097552b16fcb20d33b89944d4ead45ec72fe1f83e24d2611d",
+  "receipts": [
+    {
+      "bet": "dragon",
+      "stake_cents": 100,
+      "gross_cents": 0
+    },
+    {
+      "bet": "tiger",
+      "stake_cents": 100,
+      "gross_cents": 200
+    },
+    {
+      "bet": "tie",
+      "stake_cents": 100,
+      "gross_cents": 0
+    },
+    {
+      "bet": "suited_tie",
+      "stake_cents": 100,
+      "gross_cents": 0
+    }
+  ],
+  "followup_rounds": [
+    {
+      "schema_version": 2,
+      "game_id": "dragon-tiger",
+      "observation_mode": "normal-demo",
+      "fixture_id": "ordinary-controls-round-2-9a7ef72b",
+      "initial_balance_cents": 99800,
+      "initial_round": 1,
+      "initial_cards_dealt": 13,
+      "book": {
+        "dragon": 100,
+        "tiger": 100,
+        "tie": 100,
+        "suited_tie": 100
+      },
+      "round": {
+        "dragon": {
+          "rank": 9,
+          "suit": 3
+        },
+        "tiger": {
+          "rank": 6,
+          "suit": 0
+        }
+      },
+      "outcome": "Dragon",
+      "after_place_balance_cents": 99400,
+      "gross_cents": 200,
+      "settled_balance_cents": 99600,
+      "source_build": "rngdragont.regular.9a7ef72b.js",
+      "source_script_sha256": "c7aa461bff5e78e097552b16fcb20d33b89944d4ead45ec72fe1f83e24d2611d",
+      "receipts": [
+        {
+          "bet": "dragon",
+          "stake_cents": 100,
+          "gross_cents": 200
+        },
+        {
+          "bet": "tiger",
+          "stake_cents": 100,
+          "gross_cents": 0
+        },
+        {
+          "bet": "tie",
+          "stake_cents": 100,
+          "gross_cents": 0
+        },
+        {
+          "bet": "suited_tie",
+          "stake_cents": 100,
+          "gross_cents": 0
+        }
+      ]
+    }
+  ]
+}

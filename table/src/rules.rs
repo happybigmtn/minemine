@@ -1,6 +1,6 @@
 //! The table layer's parameters, its refusals and what it reports.
 use crate::entropy::LinkRefusal;
-use crate::games::{Timing, ROULETTE};
+use crate::games::{Timing, SKILL_ROULETTE};
 use crate::seating::SeatingRules;
 use mine_core::{hex, Hash, Json};
 use mine_kernel::{AccountId, GameId, Lobby};
@@ -73,7 +73,7 @@ impl Rules {
             tick_ms,
             delay,
             timing,
-            rotation: vec![ROULETTE],
+            rotation: vec![SKILL_ROULETTE],
         };
         Rules {
             tiers: vec![

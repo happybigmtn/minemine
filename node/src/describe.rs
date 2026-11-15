@@ -97,6 +97,27 @@ pub fn params(p: &Params) -> Json {
         ("dayEpochs", Json::from(p.day_epochs.to_string())),
         ("forward", forward(p)),
         (
+            "house",
+            Json::obj([
+                ("allocation", amount(p.house.allocation)),
+                ("tier2From", amount(p.house.tier2_from)),
+                ("tier3From", amount(p.house.tier3_from)),
+                ("floor", amount(p.house.floor)),
+                ("kMin", amount(p.house.k_min)),
+                ("genesisStake", amount(p.house.genesis_stake)),
+                ("sunsetDay", Json::from(p.house.sunset_day.to_string())),
+                ("bookBps", Json::from(p.house.book_bps)),
+                ("longBookBps", Json::from(p.house.long_book_bps)),
+                ("casinoHourBps", Json::from(p.house.casino_hour_bps)),
+                ("tableHourBps", Json::from(p.house.table_hour_bps)),
+                ("tableOpenBps", Json::from(p.house.table_open_bps)),
+                ("openBps", Json::from(p.house.open_bps)),
+                ("minStake", amount(p.house.min_stake)),
+                ("games", Json::from(p.house.games)),
+                ("roundMaxMs", Json::from(p.house.round_max_ms.to_string())),
+            ]),
+        ),
+        (
             "treasuryShares",
             Json::obj([
                 ("places", Json::from(s.places)),
@@ -346,7 +367,31 @@ pub fn rules(p: &Params, table: &Rules, node: NodeRules, w: &WalletRules) -> Jso
         ("node", node.to_json()),
         ("wallet", wallet(w)),
         ("games", catalogue()),
+        ("casino", casino()),
         ("engineHash", Json::from(games::ENGINE_SOURCE_HASH)),
+    ])
+}
+
+/// The casino's games for agents and pages (`docs/build/HOUSE-API.md`): each one's bets with what
+/// they pay and their exact C per unit, and the engine they were vendored from.
+pub fn casino() -> Json {
+    Json::obj([
+        (
+            "engine",
+            Json::obj([
+                ("repository", Json::from(mine_edge_rules::SOURCE_REPOSITORY)),
+                ("commit", Json::from(mine_edge_rules::SOURCE_COMMIT)),
+            ]),
+        ),
+        (
+            "games",
+            Json::Arr(
+                mine_house::GAMES
+                    .iter()
+                    .map(|g| mine_house::view::catalogue(*g))
+                    .collect(),
+            ),
+        ),
     ])
 }
 
@@ -403,6 +448,8 @@ pub fn schema() -> Json {
                 call(18, "addOwner", "general", "owner:(kind:u8 key) expires:u64 accept; only an owner of the signer's account sends it, in a block no higher than expires, and accept is the agreement of the owner being added: for a plain key (kind 1) its ed25519 signature:64 under namespace DRAUPNIR_ACCEPT over chainId:32 signer:32 expires:u64; for a passkey (kind 2) authData:bytes clientData:bytes signature:64, an assertion whose challenge is sha256(0x0F \"DRAUPNIR_ACCEPT\" chainId:32 signer:32 expires:u64). Holds after ownerWaitBlocks"),
                 call(14, "notice", "chain", "change:(tag:u8 value) epoch:u64; from a seated operator. Tags: 0 firstGrantsADay:u32, 1 dailyLightsADay:u32, 2 botsDailyBudget:u128, 3 rakeSplit placesBps:u32 stakersBps:u32, 4 creditKeepPpb:u64, 5 boostExtraBps:u32"),
                 call(10, "handoff", "chain", "handoff:bytes"),
+                call(20, "houseBet", "play", "game:u32 bets:count*(kind:u64 amount:u128); a casino book against the house (docs/build/HOUSE-API.md): game and kind from casino[].bets, each amount at least leastBet and a whole number of quantum, no kind twice; the node quotes it and the kernel admits it whole or refuses it whole; counted"),
+                call(21, "houseAct", "play", "round:u64 step:u32 action:u8; a choice in an open casino round at the step it waits at, checked by its game's rules and drawn from the seed of the view after its block; a choice that adds to the stake locks it from the round's own account; no game of this build takes one; nonce 0"),
             ]),
         ),
         (
@@ -430,6 +477,8 @@ pub fn schema() -> Json {
                     "18 removeOwner owner:(kind:u8 key); only an owner; holds after ownerWaitBlocks; never the last owner",
                     "19 cancelOwnerChange; only an owner; drops the waiting change, unless it removes this owner or a stronger owner asked for it",
                     "20 authoriseLater key:32 scope:u8 limit:u128 tips:u128 expires:u64; only an owner; authorised after ownerWaitBlocks, on any terms a key may have",
+                    "25 houseBet round:u64 game:u32 stake:u128 mostStake:u128 maxProfit:u128 cost:u128 costFrac:u128 long:bool shared:(0 | 1 id:u64) returns:(count:u32 then u128 each, one per outcome of a shared round's draw; none alone) (use call 20 instead: a bare kernel book carries no bets and is refused)",
+                    "26 houseClaim; the MINE the reward index has accrued to the account's EDGE; general lane",
                 ]
                 .into_iter()
                 .map(Json::from)
@@ -449,6 +498,19 @@ pub fn schema() -> Json {
                     "kw+account:32 -> a waiting swap",
                     "kr+kind:u8+account:32 -> a day's rake by account",
                     "kg -> the kernel's globals",
+                    "kb -> the house: cash retained allocation won paid queueDebt:u128 queueHead queueTail:u64 openProfit:u128 nextRound:u64 dayWon dayLost:u128 closed:u64 eligibleEdge issuedEdge index carry committed claimed:u128 games:u32 hour:u64 hourProfit:u128 (the whole casino's A2)",
+                    "kq+round:u64 -> an open casino book's money: account:32 game:u32 stake mostStake maxProfit cost costFrac:u128 openedMs:u64 decided:bool shared:(0 | 1 id:u64) long:bool",
+                    "kj+id:u64 -> an open shared round's exposure: game:u32 exposure:u128 books:u32 long:bool won lost:u128 staked:u128 returns:(count:u32 then u128 each, one per outcome)",
+                    "kx+entry:u64 -> a waiting winner: account:32 owed:u128 round:u64",
+                    "ko+game:u32 -> a casino game's exposure: open:u128 hour:u64 hourProfit:u128",
+                    "kc+account:32 -> an account's EDGE as stored: pending:count*(day:u64 units:u128) eligible frac checkpoint accrued accruedFrac claimed:u128; settle it to the last close by the closes' indexes (kd)",
+                    "kn+day:u64 -> EDGE finalized that day, not yet eligible: u128",
+                    "kd+day:u64 -> the reward index after that day's close: u128",
+                    "B+g -> the casino layer's next round:u64",
+                    "B+r+round:u64 -> an open casino round: its bets, its quote, its stake now, its steps, what it has shown (never an outcome to come), the choice waiting, its shared round, the id of its book's transaction, its stage",
+                    "B+s+id:u64 -> an open shared round: game, its books, its exposure, its window or the view whose seed draws it",
+                    "B+a+account:32+game:u32 -> an account's casino totals at a game: rounds:u64 staked returned edge:u128",
+                    "B+l+account:32 -> an account's last settled casino rounds, each with the id of its book's transaction",
                     "T+t+table:u64 -> a table's heat, as canonical JSON",
                     "T+l+tier:u8+room:u64 -> a lobby",
                     "T+r+account:32 -> a rating",

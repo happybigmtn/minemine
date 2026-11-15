@@ -71,6 +71,22 @@ pub enum Key {
     Position(AccountId),
     /// A settled contract of the forward that still has positions to pay, in `State::settled`.
     Settled(u32),
+    /// The house bank, `State::house`.
+    HouseBank,
+    /// An open house book, in `State::house_rounds`.
+    HouseRound(u64),
+    /// An open shared round, in `State::house_shared`.
+    HouseShared(u64),
+    /// A queued winner, in `State::house_queue`.
+    HouseQueue(u64),
+    /// A table's open exposure, in `State::house_tables`.
+    HouseTable(crate::types::GameId),
+    /// An account's EDGE, in `State::house_edge`.
+    HouseEdge(AccountId),
+    /// EDGE pending by its finalization day, in `State::house_pending`.
+    HousePending(u64),
+    /// The index after a day's close, in `State::house_closes`.
+    HouseClose(u64),
     /// Everything else: the clock, the supply, the rule-bound accounts, the parameters, the
     /// latches, the pool, the bank, the day's sums, the ladder, the notices and the sets. The
     /// height is among them, so every block that is not refused whole changes this leaf.
@@ -97,6 +113,14 @@ pub fn apply_tracked(s: &mut State, inputs: &BlockInputs) -> (Vec<Effect>, Vec<K
     s.revenue.played_closed.record();
     s.positions.record();
     s.settled.record();
+    s.house_rounds.record();
+    s.house_shared.record();
+    s.house_queue.record();
+    s.house_tables.record();
+    s.house_edge.record();
+    s.house_pending.record();
+    s.house_closes.record();
+    let house_was = s.house;
     let forward_was = (s.forward.clone(), s.rewards);
     let effects = apply_in_place(s, inputs);
     let mut changed: Vec<Key> = Vec::new();
@@ -137,6 +161,16 @@ pub fn apply_tracked(s: &mut State, inputs: &BlockInputs) -> (Vec<Effect>, Vec<K
     }
     changed.extend(s.positions.changed().into_iter().map(Key::Position));
     changed.extend(s.settled.changed().into_iter().map(Key::Settled));
+    if house_was != s.house {
+        changed.push(Key::HouseBank);
+    }
+    changed.extend(s.house_rounds.changed().into_iter().map(Key::HouseRound));
+    changed.extend(s.house_shared.changed().into_iter().map(Key::HouseShared));
+    changed.extend(s.house_queue.changed().into_iter().map(Key::HouseQueue));
+    changed.extend(s.house_tables.changed().into_iter().map(Key::HouseTable));
+    changed.extend(s.house_edge.changed().into_iter().map(Key::HouseEdge));
+    changed.extend(s.house_pending.changed().into_iter().map(Key::HousePending));
+    changed.extend(s.house_closes.changed().into_iter().map(Key::HouseClose));
     // A block refused whole changes nothing. Any other block moves the height.
     if !matches!(effects.as_slice(), [Effect::BlockRefused(_)]) {
         changed.push(Key::Globals);
@@ -180,9 +214,11 @@ pub(crate) fn step(s: &mut State, inputs: &BlockInputs) -> Vec<Effect> {
     s.epoch = s.params.epoch_at(inputs.time_ms);
     let today = s.params.day_of(s.epoch);
     if today > s.day {
-        let passed = today - s.day;
+        let (passed, from) = (today - s.day, s.day);
         s.day = today;
         day::roll(s, passed, &mut fx);
+        // House mode's daily closes (EDGE-1 section 3.2), one for each day that ended.
+        crate::house::closes(s, from, today, &mut fx);
     }
     // Announced changes whose epoch has come hold from this block on (GDD 10.6).
     changes_due(s, &mut fx);
@@ -247,6 +283,9 @@ pub(crate) fn step(s: &mut State, inputs: &BlockInputs) -> Vec<Effect> {
             });
         }
     }
+    // The casino's rounds that may not stay open, after the items: a round whose seed this
+    // block carries settles on its outcome first (`house::sweep`).
+    crate::house::sweep(s, elapsed > s.params.gap_ms, &mut fx);
     // 6. The prologue's latches.
     latch(s, &mut fx);
     // 7. The closed day's payment, at its hour.
@@ -367,7 +406,10 @@ fn transact(
     if account.nonce != tx.nonce || account.nonce == u64::MAX {
         return Err(Refusal::BadNonce);
     }
-    let play = matches!(tx.body, TxBody::Enter { .. } | TxBody::Leave { .. });
+    let play = matches!(
+        tx.body,
+        TxBody::Enter { .. } | TxBody::Leave { .. } | TxBody::HouseBet { .. }
+    );
     // Once the allowance the account's owners share is spent, the strongest owner's removals
     // and cancellings are paid for from a small allowance of its own (`owners::spare`).
     let mut from_spare = false;
@@ -456,7 +498,10 @@ fn transact_for(
     if live.nonce != tx.nonce || live.nonce == u64::MAX {
         return Err(Refusal::BadNonce);
     }
-    let play = matches!(tx.body, TxBody::Enter { .. } | TxBody::Leave { .. });
+    let play = matches!(
+        tx.body,
+        TxBody::Enter { .. } | TxBody::Leave { .. } | TxBody::HouseBet { .. }
+    );
     if play {
         if lanes.play >= s.params.play_lane {
             return Err(Refusal::LaneFull);
@@ -601,6 +646,34 @@ fn carry_out(s: &mut State, tx: &Tx, signed: Signed, fx: &mut Vec<Effect>) -> Re
         TxBody::FaucetGrant { to, daily } => grant(s, who, *to, *daily),
         TxBody::Enter { lobby } => tables::enter(s, who, *lobby),
         TxBody::Leave { lobby } => tables::leave(s, who, *lobby),
+        TxBody::HouseBet {
+            round,
+            game,
+            stake,
+            most_stake,
+            max_profit,
+            cost,
+            cost_frac,
+            long,
+            shared,
+            returns,
+        } => crate::house::bet(
+            s,
+            who,
+            &crate::house::Book {
+                round: *round,
+                game: *game,
+                stake: *stake,
+                most_stake: *most_stake,
+                max_profit: *max_profit,
+                cost: *cost,
+                cost_frac: *cost_frac,
+                long: *long,
+                shared: *shared,
+                returns: returns.clone(),
+            },
+        ),
+        TxBody::HouseClaim => crate::house::claim(s, who, fx),
         TxBody::Delegate {
             key,
             budget,
@@ -770,6 +843,18 @@ fn table(s: &mut State, input: &TableInput, fx: &mut Vec<Effect>) -> Result<(), 
             seats,
         } => tables::open(s, *table, *game, *lobby, seats),
         TableInput::Release { lobby, key } => tables::release(s, *lobby, *key),
+        TableInput::HouseSettle { round, returned } => {
+            crate::house::settle(s, *round, *returned, fx)
+        }
+        TableInput::HouseRaise { round, amount } => crate::house::raise(s, *round, *amount, fx),
+        TableInput::HouseStep {
+            round,
+            cost,
+            cost_frac,
+        } => crate::house::step(s, *round, *cost, *cost_frac, fx),
+        TableInput::HouseReturn { round } => {
+            crate::house::give_back(s, *round, crate::effect::Returned::House, fx)
+        }
         TableInput::Settle { table, split } => tables::settle(s, *table, split, false, fx),
         TableInput::Fault { table, standings } => {
             tables::fault(s, *table, standings.as_deref(), fx)
@@ -829,6 +914,7 @@ fn chain(s: &mut State, input: &ChainInput) -> Result<(), Refusal> {
         ChainInput::GameReleased { game } => {
             s.suspended.remove(game);
         }
+        ChainInput::HouseGame { game, on } => crate::house::switch(s, *game, *on)?,
         ChainInput::Notice { change, epoch } => announce(s, *change, *epoch)?,
     }
     Ok(())

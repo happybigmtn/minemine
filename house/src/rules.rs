@@ -1,0 +1,216 @@
+//! The game-definition interface (`docs/build/HOUSE-API.md`, "Adding a game"): what a casino game
+//! is to the kernel. A new game is a catalogue and a pure rules module implementing [`Game`],
+//! added to the registry (`games::REGISTRY`) and switched on by its kernel flag. Nothing in the
+//! kernel, the house layer, the gateway or the light client changes for it.
+//!
+//! A game's rules are pure functions. They hold no randomness: every outcome is drawn by the
+//! step that reveals it, through the [`Draws`] the house layer hands them, from that step's seed.
+//! They hold no money: they say what each bet returns, what the book may at worst win, and the
+//! exact expected cost of what is at risk, and the kernel does the rest.
+//!
+//! - **The catalogue** ([`Game::catalogue`]): each bet's id, its top return and its exact C per
+//!   unit staked. No bet may return more than 1,000 times its stake (`TOP_RETURN`); a bet above
+//!   100 times holds its book to A1 at 0.5%.
+//! - **A round of one draw** gives [`Game::outcomes`] (one of each class an outcome can be),
+//!   [`Game::draw`] and [`Game::settle`]; the worst case, the charges and the round itself follow
+//!   from them by default.
+//! - **A round of many steps** also gives [`Game::worst`] (every path's most stake and profit,
+//!   reserved at acceptance), [`Game::open`] and [`Game::act`] for its steps, [`Game::raise`] for
+//!   a choice that adds to the stake, and its timeout rule ([`Game::decision_ms`],
+//!   [`Game::timeout`]).
+//! - **A shared round** ([`Game::sharing`]): any number of books join one round in a window and
+//!   watch one outcome; they are one exposure.
+
+use crate::draw::Draws;
+use crate::games::Bet;
+use mine_edge_rules::law::Frac;
+use mine_kernel::GameId;
+
+/// One row of a game's catalogue.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Entry {
+    /// The bet's id.
+    pub kind: u64,
+    /// Its label.
+    pub label: String,
+    /// Its short name.
+    pub mnemonic: String,
+    /// Its par-sheet row.
+    pub wager: &'static str,
+    /// What its best win pays to one staked, `b` of `b:1`: its top return is `b + 1`.
+    pub pays: u128,
+    /// Half back on a tie (Dragon Tiger's mains).
+    pub half_on_tie: bool,
+    /// C per unit staked, exactly: the EDGE one MINE on it earns.
+    pub edge: Frac,
+    /// Whether it can be taken down before it is decided.
+    pub removable: bool,
+}
+
+/// C to credit: `amount` at risk at `edge` per unit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Charge {
+    /// What is at risk.
+    pub amount: u128,
+    /// C per unit of it.
+    pub edge: Frac,
+}
+
+/// A book's worst case, reserved at acceptance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Worst {
+    /// The most its stake may grow to by the player's choices.
+    pub most_stake: u128,
+    /// The most profit it can win over every path.
+    pub max_profit: u128,
+}
+
+/// What a step of a round came to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Step {
+    /// The round is decided.
+    Done {
+        /// What was drawn and shown, as bytes.
+        outcome: Vec<u8>,
+        /// What each bet returns, the stake included, in the book's order.
+        returns: Vec<u128>,
+    },
+    /// The round goes on: what is shown so far, and C on what is at risk at the next step.
+    Open {
+        /// Everything the round has shown, as bytes: its only state. No future outcome is in
+        /// it; the next step draws its own.
+        shown: Vec<u8>,
+        /// C to credit for the next step.
+        charges: Vec<Charge>,
+    },
+}
+
+/// What a round waiting for a choice does when its time runs out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Timeout {
+    /// It waits: nothing is decided until the player moves (Craps' bets stay up).
+    Wait,
+    /// This choice is made for the player (Blackjack stands; a ladder cashes out). It must add
+    /// nothing to the stake.
+    Choose(u8),
+}
+
+/// How a game's books meet its rounds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sharing {
+    /// Each book is its own round.
+    Alone,
+    /// Books join one round for `window_ms` from its first, then everyone watches one outcome.
+    Shared {
+        /// How long a shared round takes books.
+        window_ms: u64,
+    },
+}
+
+/// A casino game: its catalogue and its pure rules.
+pub trait Game: Sync {
+    /// Its number: `mine_kernel::house::CASINO_FIRST` and up, one kernel flag each.
+    fn id(&self) -> GameId;
+
+    /// Its name.
+    fn name(&self) -> &'static str;
+
+    /// Its catalogue, in id order.
+    fn catalogue(&self) -> Vec<Entry>;
+
+    /// Whether its books share rounds.
+    fn sharing(&self) -> Sharing {
+        Sharing::Alone
+    }
+
+    /// One outcome of each class a round of one draw can come to: what a book's return can
+    /// depend on. Its worst case is the most over these.
+    fn outcomes(&self) -> Vec<Vec<u8>> {
+        Vec::new()
+    }
+
+    /// The one draw of a round of one draw.
+    fn draw(&self, _draws: &mut Draws) -> Vec<u8> {
+        Vec::new()
+    }
+
+    /// What each bet returns, the stake included, on a drawn outcome: the rule, with the outcome
+    /// as its input. `None` if the outcome is not one this game draws.
+    fn settle(&self, _bets: &[Bet], _outcome: &[u8]) -> Option<Vec<u128>> {
+        None
+    }
+
+    /// The book's worst case. By default, a round of one draw: its stake, and the most it wins
+    /// over [`Game::outcomes`] (correlated bets netted).
+    fn worst(&self, bets: &[Bet]) -> Option<Worst> {
+        let stake = bets
+            .iter()
+            .try_fold(0u128, |a, b| a.checked_add(b.amount))?;
+        let mut max_profit = 0;
+        for outcome in self.outcomes() {
+            let returns = self.settle(bets, &outcome)?;
+            let gross = returns.iter().try_fold(0u128, |a, r| a.checked_add(*r))?;
+            max_profit = max_profit.max(gross.saturating_sub(stake));
+        }
+        Some(Worst {
+            most_stake: stake,
+            max_profit,
+        })
+    }
+
+    /// C credited at acceptance. By default each bet's stake at its catalogue edge: the whole
+    /// expected cost of a round of one draw, or the first step's on the amount at risk.
+    fn charges(&self, bets: &[Bet]) -> Vec<Charge> {
+        let cat = self.catalogue();
+        bets.iter()
+            .filter_map(|b| {
+                cat.iter().find(|e| e.kind == b.kind).map(|e| Charge {
+                    amount: b.amount,
+                    edge: e.edge,
+                })
+            })
+            .collect()
+    }
+
+    /// The round's first step, from its draws. By default a round of one draw.
+    fn open(&self, bets: &[Bet], draws: &mut Draws) -> Option<Step> {
+        let outcome = self.draw(draws);
+        let returns = self.settle(bets, &outcome)?;
+        Some(Step::Done { outcome, returns })
+    }
+
+    /// What a choice adds to the stake, or why it is refused now. Every choice a round takes is
+    /// checked here when it lands, before its step is drawn.
+    fn raise(
+        &self,
+        _bets: &[Bet],
+        _stake: u128,
+        _shown: &[u8],
+        _choice: u8,
+    ) -> Result<u128, &'static str> {
+        Err("house/not-now")
+    }
+
+    /// A later step: the choice applied to what is shown, with that step's draws.
+    fn act(
+        &self,
+        _bets: &[Bet],
+        _stake: u128,
+        _shown: &[u8],
+        _choice: u8,
+        _draws: &mut Draws,
+    ) -> Option<Step> {
+        None
+    }
+
+    /// How long a round waits for a choice, from the block its step was drawn in; zero for no
+    /// limit.
+    fn decision_ms(&self) -> u64 {
+        0
+    }
+
+    /// The timeout rule: what a round does when its time for a choice runs out.
+    fn timeout(&self, _bets: &[Bet], _shown: &[u8]) -> Timeout {
+        Timeout::Wait
+    }
+}

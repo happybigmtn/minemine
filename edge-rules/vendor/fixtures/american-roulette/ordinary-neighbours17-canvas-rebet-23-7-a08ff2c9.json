@@ -1,0 +1,254 @@
+{
+  "schema_version": 3,
+  "game_id": "american-roulette",
+  "observation_mode": "normal-demo",
+  "configuration": "american-roulette.USD.14.20260930.071017-2fbb562b.a08ff2c9",
+  "initial_balance_cents": 100000,
+  "after_place_balance_cents": 99950,
+  "final_balance_cents": 99950,
+  "gross_return_cents": 0,
+  "net_cents": -50,
+  "bets": [
+    {
+      "bet": {
+        "kind": "straight",
+        "value": {
+          "kind": "number",
+          "value": 5
+        }
+      },
+      "stake_cents": 10
+    },
+    {
+      "bet": {
+        "kind": "straight",
+        "value": {
+          "kind": "number",
+          "value": 17
+        }
+      },
+      "stake_cents": 10
+    },
+    {
+      "bet": {
+        "kind": "straight",
+        "value": {
+          "kind": "number",
+          "value": 20
+        }
+      },
+      "stake_cents": 10
+    },
+    {
+      "bet": {
+        "kind": "straight",
+        "value": {
+          "kind": "number",
+          "value": 22
+        }
+      },
+      "stake_cents": 10
+    },
+    {
+      "bet": {
+        "kind": "straight",
+        "value": {
+          "kind": "number",
+          "value": 32
+        }
+      },
+      "stake_cents": 10
+    }
+  ],
+  "round": {
+    "number": {
+      "kind": "number",
+      "value": 23
+    }
+  },
+  "per_bet_returns": [
+    {
+      "bet": {
+        "kind": "straight",
+        "value": {
+          "kind": "number",
+          "value": 5
+        }
+      },
+      "gross_cents": 0
+    },
+    {
+      "bet": {
+        "kind": "straight",
+        "value": {
+          "kind": "number",
+          "value": 17
+        }
+      },
+      "gross_cents": 0
+    },
+    {
+      "bet": {
+        "kind": "straight",
+        "value": {
+          "kind": "number",
+          "value": 20
+        }
+      },
+      "gross_cents": 0
+    },
+    {
+      "bet": {
+        "kind": "straight",
+        "value": {
+          "kind": "number",
+          "value": 22
+        }
+      },
+      "gross_cents": 0
+    },
+    {
+      "bet": {
+        "kind": "straight",
+        "value": {
+          "kind": "number",
+          "value": 32
+        }
+      },
+      "gross_cents": 0
+    }
+  ],
+  "input": "place_book",
+  "evidence": [
+    "games/validation/catalog-comparison/american-canvas-rebet-evidence.json#ordinary_journey/0",
+    "research/evidence/catalog-comparison/american-canvas-rebet-ordinary-v1/journey.json"
+  ],
+  "subsequent_rounds": [
+    {
+      "schema_version": 3,
+      "game_id": "american-roulette",
+      "observation_mode": "normal-demo",
+      "configuration": "american-roulette.USD.14.20260930.071017-2fbb562b.a08ff2c9",
+      "initial_balance_cents": 99950,
+      "after_place_balance_cents": 99900,
+      "final_balance_cents": 99900,
+      "gross_return_cents": 0,
+      "net_cents": -50,
+      "bets": [
+        {
+          "bet": {
+            "kind": "straight",
+            "value": {
+              "kind": "number",
+              "value": 5
+            }
+          },
+          "stake_cents": 10
+        },
+        {
+          "bet": {
+            "kind": "straight",
+            "value": {
+              "kind": "number",
+              "value": 17
+            }
+          },
+          "stake_cents": 10
+        },
+        {
+          "bet": {
+            "kind": "straight",
+            "value": {
+              "kind": "number",
+              "value": 20
+            }
+          },
+          "stake_cents": 10
+        },
+        {
+          "bet": {
+            "kind": "straight",
+            "value": {
+              "kind": "number",
+              "value": 22
+            }
+          },
+          "stake_cents": 10
+        },
+        {
+          "bet": {
+            "kind": "straight",
+            "value": {
+              "kind": "number",
+              "value": 32
+            }
+          },
+          "stake_cents": 10
+        }
+      ],
+      "round": {
+        "number": {
+          "kind": "number",
+          "value": 7
+        }
+      },
+      "per_bet_returns": [
+        {
+          "bet": {
+            "kind": "straight",
+            "value": {
+              "kind": "number",
+              "value": 5
+            }
+          },
+          "gross_cents": 0
+        },
+        {
+          "bet": {
+            "kind": "straight",
+            "value": {
+              "kind": "number",
+              "value": 17
+            }
+          },
+          "gross_cents": 0
+        },
+        {
+          "bet": {
+            "kind": "straight",
+            "value": {
+              "kind": "number",
+              "value": 20
+            }
+          },
+          "gross_cents": 0
+        },
+        {
+          "bet": {
+            "kind": "straight",
+            "value": {
+              "kind": "number",
+              "value": 22
+            }
+          },
+          "gross_cents": 0
+        },
+        {
+          "bet": {
+            "kind": "straight",
+            "value": {
+              "kind": "number",
+              "value": 32
+            }
+          },
+          "gross_cents": 0
+        }
+      ],
+      "input": "rebet",
+      "evidence": [
+        "games/validation/catalog-comparison/american-canvas-rebet-evidence.json#ordinary_journey/1",
+        "research/evidence/catalog-comparison/american-canvas-rebet-ordinary-v1/journey.json"
+      ]
+    }
+  ]
+}

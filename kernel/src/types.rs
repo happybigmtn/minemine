@@ -71,7 +71,7 @@ pub enum Side {
 pub struct TableId(pub u64);
 
 /// A game's number in the catalogue. The kernel keeps it only to suspend a game that faulted.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct GameId(pub u32);
 
 /// Where a buy-in waits before it is seated: a tier's public lobby (`room` is zero) or a private

@@ -134,6 +134,8 @@ pub struct Hub {
     social: crate::social::Social,
     /// The forward's trades and each account's record of them (`trades`).
     trades: crate::trades::Trades,
+    /// The casino's closes and fairness tests (`casino`).
+    casino: crate::casino::Casino,
     /// Which accounts each owner is written down for (`OwnerIndex`).
     owners: Mutex<OwnerIndex>,
 }
@@ -238,6 +240,8 @@ impl Sink for Hub {
         self.island.observe(&published);
         self.social.observe(&published);
         self.trades.observe(&published);
+        self.casino
+            .observe(&published.chain, &published.outcome.notes);
         self.owners
             .lock()
             .unwrap()
@@ -354,6 +358,7 @@ impl Hub {
             submits: Mutex::new(BTreeMap::new()),
             counters: Counters::default(),
             island: crate::island::Island::default(),
+            casino: crate::casino::Casino::default(),
             social: crate::social::Social::default(),
             trades: crate::trades::Trades::default(),
         })
@@ -684,6 +689,16 @@ impl Hub {
                     None => None,
                 };
                 Some(self.trades.answer(&chain.kernel, who))
+            }
+            // The casino (`casino`): figures with the keys of the leaves that prove them.
+            "house" => Some(self.casino.answer(&chain)),
+            "houseAccount" => {
+                let who = AccountId(
+                    parse_hex(request.get("address")?.as_str()?)?
+                        .try_into()
+                        .ok()?,
+                );
+                Some(self.casino.account(&chain, who))
             }
             "handoffs" => {
                 let from = request.get("from").and_then(Json::as_int).unwrap_or(1) as u64;

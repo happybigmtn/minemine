@@ -1,0 +1,132 @@
+{
+  "schema_version": 2,
+  "game_id": "american-roulette",
+  "observation_mode": "normal-demo",
+  "configuration": "american-roulette.USD.14.20260930.071017-2fbb562b.a08ff2c9",
+  "initial_balance_cents": 100000,
+  "after_place_balance_cents": 99950,
+  "final_balance_cents": 99950,
+  "gross_return_cents": 0,
+  "net_cents": -50,
+  "bets": [
+    {
+      "bet": {
+        "kind": "straight",
+        "value": {
+          "kind": "number",
+          "value": 5
+        }
+      },
+      "stake_cents": 10
+    },
+    {
+      "bet": {
+        "kind": "straight",
+        "value": {
+          "kind": "number",
+          "value": 17
+        }
+      },
+      "stake_cents": 10
+    },
+    {
+      "bet": {
+        "kind": "straight",
+        "value": {
+          "kind": "number",
+          "value": 20
+        }
+      },
+      "stake_cents": 10
+    },
+    {
+      "bet": {
+        "kind": "straight",
+        "value": {
+          "kind": "number",
+          "value": 22
+        }
+      },
+      "stake_cents": 10
+    },
+    {
+      "bet": {
+        "kind": "straight",
+        "value": {
+          "kind": "number",
+          "value": 32
+        }
+      },
+      "stake_cents": 10
+    }
+  ],
+  "round": {
+    "number": {
+      "kind": "number",
+      "value": 11
+    }
+  },
+  "per_bet_returns": [
+    {
+      "bet": {
+        "kind": "straight",
+        "value": {
+          "kind": "number",
+          "value": 5
+        }
+      },
+      "gross_cents": 0
+    },
+    {
+      "bet": {
+        "kind": "straight",
+        "value": {
+          "kind": "number",
+          "value": 17
+        }
+      },
+      "gross_cents": 0
+    },
+    {
+      "bet": {
+        "kind": "straight",
+        "value": {
+          "kind": "number",
+          "value": 20
+        }
+      },
+      "gross_cents": 0
+    },
+    {
+      "bet": {
+        "kind": "straight",
+        "value": {
+          "kind": "number",
+          "value": 22
+        }
+      },
+      "gross_cents": 0
+    },
+    {
+      "bet": {
+        "kind": "straight",
+        "value": {
+          "kind": "number",
+          "value": 32
+        }
+      },
+      "gross_cents": 0
+    }
+  ],
+  "evidence": [
+    "games/validation/catalog-comparison/american-neighbours-evidence.json#ordinary_round",
+    "research/evidence/catalog-comparison/american-neighbours-ordinary-v2/partial-journey.json"
+  ],
+  "capture_metadata": {
+    "native_input": "One racetrack17 click with two neighbours each side; five individual straight bets",
+    "main_source_sha256": "35474f95ce7a87192a1954435b38749b613a83a3f142d0b54e7238d2314878c3",
+    "restored_canvas_control": "Blue REBET visually present; operation unresolved",
+    "timed_overlay": "Default -> Disabled/hidden",
+    "complete_ordinary_journey": false
+  }
+}

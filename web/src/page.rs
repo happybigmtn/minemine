@@ -5,6 +5,7 @@ use crate::session::{Error, Sealing, Session, SignFn, Signed, Signer, Taken};
 use mine_core::{hex, parse_hex, Json};
 use mine_node::types::Key;
 
+mod casino;
 mod island;
 mod mining;
 

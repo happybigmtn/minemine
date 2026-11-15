@@ -189,7 +189,9 @@ fn genesis_is_the_first_block_of_the_design() {
     let m = 1_000_000 * mine_kernel::MINE;
     let s = State::genesis(settled()).unwrap();
     check_state(&s).unwrap();
-    assert_eq!(total_mine(&s), 100 * m);
+    // And the house bank's 100 million, its own genesis allocation (decision 143).
+    assert_eq!(total_mine(&s), 200 * m);
+    assert_eq!(s.house.cash, 100 * m);
     assert_eq!(total_embers(&s), 0);
     assert_eq!(
         (s.pool.mine, s.pool.embers, s.bank.embers, s.incentives),
@@ -212,7 +214,7 @@ fn genesis_is_the_first_block_of_the_design() {
 fn genesis_with_the_ember_is_the_first_block_of_versions_before_0_9() {
     let s = State::genesis(Params::with_ember(mine_kernel::testkit::keys(), 1_000_000)).unwrap();
     check_state(&s).unwrap();
-    assert_eq!(total_mine(&s), 100_000_000 * mine_kernel::MINE);
+    assert_eq!(total_mine(&s), 200_000_000 * mine_kernel::MINE);
     assert_eq!(s.pool.mine, 100_000_000 * mine_kernel::MINE);
     assert_eq!(total_embers(&s), 200_000 * mine_kernel::EMBER);
     assert_eq!(

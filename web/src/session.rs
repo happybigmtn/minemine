@@ -554,6 +554,36 @@ pub struct Session {
     pub bad: u64,
     /// The market and the stake (`island`).
     island: island::Island,
+    /// The chain's genesis time and the house's limits, from the rules this session checked:
+    /// the only clock origin and limits a casino figure shown as proven is worked out with.
+    pub casino_rules: Option<(u64, mine_kernel::HouseParams)>,
+}
+
+/// The genesis time and the house's limits from a checked description's parameters.
+fn casino_rules(params: &Json) -> Option<(u64, mine_kernel::HouseParams)> {
+    let num = |j: &Json, k: &str| -> Option<u128> {
+        let v = j.get(k)?;
+        v.as_str()
+            .and_then(|t| t.parse().ok())
+            .or_else(|| v.as_int().and_then(|i| u128::try_from(i).ok()))
+    };
+    let genesis_ms = u64::try_from(num(params, "genesisMs")?).ok()?;
+    let h = params.get("house")?;
+    let bps = |k: &str| num(h, k).and_then(|v| u32::try_from(v).ok());
+    let mut p = mine_kernel::HouseParams::settled();
+    p.allocation = num(h, "allocation")?;
+    p.tier2_from = num(h, "tier2From")?;
+    p.tier3_from = num(h, "tier3From")?;
+    p.floor = num(h, "floor")?;
+    p.k_min = num(h, "kMin")?;
+    p.book_bps = bps("bookBps")?;
+    p.long_book_bps = bps("longBookBps")?;
+    p.casino_hour_bps = bps("casinoHourBps")?;
+    p.table_hour_bps = bps("tableHourBps")?;
+    p.table_open_bps = bps("tableOpenBps")?;
+    p.open_bps = bps("openBps")?;
+    p.min_stake = num(h, "minStake")?;
+    Some((genesis_ms, p))
 }
 
 fn text<'a>(json: &'a Json, key: &str) -> &'a str {
@@ -685,6 +715,7 @@ impl Session {
             proofs: 0,
             bad: 0,
             island: island::Island::default(),
+            casino_rules: None,
         }
     }
 
@@ -830,6 +861,7 @@ impl Session {
             stakers: bps(params, "rakeStakersBps").ok_or(Error::BadMessage("description"))?,
         });
         self.island.fee_bps = bps(frozen, "swapFeeBps");
+        self.casino_rules = casino_rules(params);
         self.tiers = params
             .get("tiers")
             .and_then(Json::as_arr)
@@ -1088,6 +1120,23 @@ impl Session {
         self.sign(nonce, Call::Kernel(TxBody::Leave { lobby }), "leave", nonce)
     }
 
+    /// A casino book (`docs/build/HOUSE-API.md`, "Calls"): signed by what signs play, a session
+    /// key with the play scope included.
+    pub fn house_bet(
+        &mut self,
+        game: mine_kernel::GameId,
+        bets: Vec<mine_house::Bet>,
+        nonce: u64,
+    ) -> Signed {
+        let call = Call::HouseBet(mine_house::HouseBet { game, bets });
+        self.sign(nonce, call, "houseBet", nonce)
+    }
+
+    /// Take the MINE the house's reward index has accrued to this account's EDGE.
+    pub fn house_claim(&mut self, nonce: u64) -> Signed {
+        self.sign(nonce, Call::Kernel(TxBody::HouseClaim), "houseClaim", nonce)
+    }
+
     /// Move MINE to another account. The account's own key signs: a session key sends only
     /// tips ([`Session::tip`]).
     pub fn transfer(&mut self, to: Key, amount: u128, nonce: u64) -> Signed {
@@ -1339,7 +1388,8 @@ impl Session {
                     let (nonce, mine, bound, embers, credits) = kcodec::read_account_head(leaf)?;
                     let (mined, fresh) = kcodec::read_account_mined(leaf)?;
                     let checked = kcodec::read_account_checked(leaf)?;
-                    let pool = kcodec::read_account(leaf).map(|a| (a.lost_to_pool, a.won_from_pool));
+                    let pool =
+                        kcodec::read_account(leaf).map(|a| (a.lost_to_pool, a.won_from_pool));
                     Some(AccountHead {
                         exists: true,
                         nonce,

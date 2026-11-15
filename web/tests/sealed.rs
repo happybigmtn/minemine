@@ -1,4 +1,4 @@
-//! High or Low played by two pages through a gateway they do not trust, with the calls sealed:
+//! Dragon Tiger played by two pages through a gateway they do not trust, with the plays sealed:
 //! a tap in a sealed phase goes out as a seal, the page reveals it when the proven leaf opens the
 //! window, a page reloaded mid-phase reveals from what it kept, and a page that does not reveal
 //! is told its move was withheld.
@@ -7,7 +7,7 @@ use mine_core::{parse_hex, Json};
 use mine_gateway::hub::{block_message, Subscription};
 use mine_node::sim::secret_of;
 use mine_node::types::{key_of, Call, Tx};
-use mine_table::{games::HIGHLOW, link_at, seal_and_reveal, PlayCall, Stage};
+use mine_table::{games::SKILL_DRAGON_TIGER, link_at, seal_and_reveal, PlayCall, Stage};
 use mine_web::{
     harness::{key_hex, local, World},
     page::Page,
@@ -74,7 +74,8 @@ impl Player {
     }
 }
 
-/// Six seats played by script: each seals a call in every sealed phase and reveals it.
+/// Six seats played by script: each seals its lowest card on a side in every sealed phase and
+/// reveals it.
 fn bots(world: &mut World, keys: &[ed25519::PrivateKey], table: u64, seq: &mut u64) -> Vec<Tx> {
     let Some(t) = world.sim.chain.tables.table(table) else {
         return Vec::new();
@@ -82,7 +83,7 @@ fn bots(world: &mut World, keys: &[ed25519::PrivateKey], table: u64, seq: &mut u
     let leaf = Json::parse(&String::from_utf8(t.leaf()).unwrap()).unwrap();
     let heat = field(&leaf, &["heat"]).clone();
     let phase = field(&heat, &["phaseIndex"]).as_int().unwrap() as usize;
-    let sealed = (mine_table::games::game(HIGHLOW).unwrap().sealed_now)(&heat);
+    let sealed = (mine_table::games::game(SKILL_DRAGON_TIGER).unwrap().sealed_now)(&heat);
     let seals = field(&leaf, &["seals"]).as_arr().unwrap().to_vec();
     let stage = t.stage.clone();
     let mut calls: Vec<(&ed25519::PrivateKey, Call)> = Vec::new();
@@ -94,9 +95,18 @@ fn bots(world: &mut World, keys: &[ed25519::PrivateKey], table: u64, seq: &mut u
             .iter()
             .find(|s| field(s, &["seat"]).as_int() == Some(seat as i64));
         let salt = mine_core::keccak256(&[seat as u8, phase as u8]);
-        let side = if seat % 2 == 0 { "low" } else { "high" };
-        let (seal, reveal) =
-            seal_and_reveal(table, phase, seat, &salt, &[mine_core::Action::new(side)]);
+        let state = field(&heat, &["state"]);
+        let played: Vec<i64> = field(state, &["played"]).as_arr().unwrap()[seat]
+            .as_arr()
+            .unwrap()
+            .iter()
+            .filter_map(Json::as_int)
+            .collect();
+        let tie = !field(state, &["kit", "tie"]).is_null();
+        let card = (1..=8).find(|c| tie || !played.contains(c)).unwrap_or(1);
+        let side = if seat % 2 == 0 { 'd' } else { 't' };
+        let play = mine_core::Action::new(&format!("{side}{card}"));
+        let (seal, reveal) = seal_and_reveal(table, phase, seat, &salt, &[play]);
         if let Stage::Opening { round, .. } = stage {
             if field(&leaf, &["openedNow"]).as_arr().unwrap()[seat].is_null() {
                 let link = link_at(&secret_of(key, 0), round).unwrap();
@@ -127,12 +137,12 @@ fn bots(world: &mut World, keys: &[ed25519::PrivateKey], table: u64, seq: &mut u
 }
 
 #[test]
-fn high_or_low_is_played_with_sealed_calls_from_a_page() {
+fn dragon_tiger_is_played_with_sealed_plays_from_a_page() {
     let mut world = World::new(local());
     let mut players = vec![Player::new(&world, 0), Player::new(&world, 1)];
     let bot_keys: Vec<ed25519::PrivateKey> =
         (2..8).map(|i| world.sim.local.player_key(i)).collect();
-    // Everyone asks for High or Low.
+    // Everyone asks for Dragon Tiger.
     let mut pending: Vec<Tx> = Vec::new();
     let mut nonces = Vec::new();
     for p in &mut players {
@@ -140,7 +150,7 @@ fn high_or_low_is_played_with_sealed_calls_from_a_page() {
             [&mine_kernel::AccountId(key_of(&p.key.public_key()))]
             .nonce;
         nonces.push(nonce);
-        pending.push(tx_of(&p.page.enter_game(0, nonce, HIGHLOW.0)));
+        pending.push(tx_of(&p.page.enter_game(0, nonce, SKILL_DRAGON_TIGER.0)));
     }
     let calls = bot_keys
         .iter()
@@ -160,7 +170,7 @@ fn high_or_low_is_played_with_sealed_calls_from_a_page() {
                     lobby,
                     commit,
                     pinned,
-                    game: Some(HIGHLOW),
+                    game: Some(SKILL_DRAGON_TIGER),
                 },
             )
         })
@@ -172,7 +182,7 @@ fn high_or_low_is_played_with_sealed_calls_from_a_page() {
     let mut reloaded = false;
     let mut withheld_round = None;
     let mut settled = false;
-    for step in 0..2_000 {
+    for step in 0..4_000 {
         let mut txs = std::mem::take(&mut pending);
         if let Some(table) = table {
             txs.extend(bots(&mut world, &bot_keys, table, &mut seq));
@@ -203,7 +213,7 @@ fn high_or_low_is_played_with_sealed_calls_from_a_page() {
                 Json::parse(&p.page.block(&message.canonical())).unwrap();
                 let tried = p
                     .page
-                    .act(&Json::obj([("type", Json::from("high"))]).canonical());
+                    .act(&Json::obj([("type", Json::from("d8"))]).canonical());
                 assert_eq!(
                     tried.as_ref().err().map(String::as_str),
                     Some("not taking actions now"),
@@ -245,7 +255,7 @@ fn high_or_low_is_played_with_sealed_calls_from_a_page() {
                 for signed in field(block, &["submit"]).as_arr().unwrap() {
                     if field(signed, &["kind"]).as_str() == Some("reveal") {
                         p.reveals_sent += 1;
-                        // Page 1 keeps its call to itself in round 3.
+                        // Page 1 keeps its play to itself in round 3.
                         if index == 1 && round == Some(3) {
                             withheld_round = Some(3);
                             continue;
@@ -254,12 +264,15 @@ fn high_or_low_is_played_with_sealed_calls_from_a_page() {
                     pending.push(tx_of(&signed.canonical()));
                 }
                 let sealed_phase = field(view, &["phase", "sealed"]).as_bool() == Some(true);
-                if sealed_phase && field(view, &["table", "myPick"]).as_str().is_some() {
+                let own = ["pick", "mine"]
+                    .iter()
+                    .any(|k| !field(view, &["table", k]).is_null());
+                if sealed_phase && own && p.called == round {
                     p.saw_own_call = true;
-                    // The page's own view shows its call locked, and no gateway was told it.
+                    // The page's own view shows its play sealed, and no gateway was told it.
                     let me = p.seat.unwrap();
                     assert_eq!(
-                        field(view, &["table", "locked"]).as_arr().unwrap()[me].as_bool(),
+                        field(view, &["table", "kit", "sealed"]).as_arr().unwrap()[me].as_bool(),
                         Some(true)
                     );
                 }
@@ -272,10 +285,17 @@ fn high_or_low_is_played_with_sealed_calls_from_a_page() {
                 }
                 if sealed_phase && open && round.is_some() && p.called != round {
                     p.called = round;
-                    let side = if index == 0 { "high" } else { "low" };
+                    // Its lowest card: page 0 on Dragon, page 1 on Tiger.
+                    let hand: Vec<i64> = field(view, &["table", "hand"])
+                        .as_arr()
+                        .unwrap()
+                        .iter()
+                        .filter_map(Json::as_int)
+                        .collect();
+                    let side = format!("{}{}", if index == 0 { 'd' } else { 't' }, hand[0]);
                     let signed = p
                         .page
-                        .act(&Json::obj([("type", Json::from(side))]).canonical())
+                        .act(&Json::obj([("type", Json::from(side.as_str()))]).canonical())
                         .unwrap();
                     let json = Json::parse(&signed).unwrap();
                     assert!(
@@ -286,16 +306,26 @@ fn high_or_low_is_played_with_sealed_calls_from_a_page() {
                     let Call::Play(PlayCall::Act { action, .. }) = &tx.call else {
                         panic!()
                     };
-                    assert!(
-                        !action.contains(side),
-                        "the seal does not show the call: {action}"
+                    let sent = Json::parse(action).unwrap();
+                    assert_eq!(
+                        sent,
+                        Json::obj([
+                            ("hash", field(&sent, &["hash"]).clone()),
+                            ("type", Json::from("seal")),
+                        ]),
+                        "the seal does not show the play: {action}"
                     );
                     pending.push(tx);
-                    // Page 0 doubles in round 4 once its call is in: its own view allows it.
-                    if index == 0 && round == Some(4) {
+                    // Page 0 backs its play with a spark in round 4 once its play is in: its own
+                    // view allows it, and the seal is sent again holding both.
+                    let held = field(view, &["table", "kit", "held"]).as_arr().unwrap()
+                        [p.seat.unwrap()]
+                    .as_int()
+                    .unwrap();
+                    if index == 0 && round == Some(4) && held > 0 {
                         let signed = p
                             .page
-                            .act(&Json::obj([("type", Json::from("double"))]).canonical())
+                            .act(&Json::obj([("type", Json::from(side.as_str()))]).canonical())
                             .unwrap();
                         pending.push(tx_of(&signed));
                     }
@@ -331,11 +361,13 @@ fn high_or_low_is_played_with_sealed_calls_from_a_page() {
     let (a, b) = (&players[0], &players[1]);
     assert!(a.saw_own_call && b.saw_own_call);
     assert!(a.refused_stale, "the stale leaf was tried");
-    // Page 0 revealed every round; page 1 every round but the one it withheld.
-    assert_eq!(a.reveals_in, 5, "{:?}", a.outcomes);
-    assert_eq!(b.reveals_in, 4, "{:?}", b.outcomes);
-    assert_eq!(a.outcomes.iter().filter(|o| o.1).count(), 5);
-    assert_eq!(b.outcomes.iter().filter(|o| o.1).count(), 4);
+    // Page 0 revealed every round it sealed in (eight, and a tie round it played in); page 1
+    // every round but the one it withheld.
+    assert!(a.reveals_in >= 8, "{:?}", a.outcomes);
+    assert_eq!(a.outcomes.iter().filter(|o| o.1).count(), a.reveals_in);
+    assert!(a.outcomes.iter().all(|o| o.1), "{:?}", a.outcomes);
+    assert!(b.reveals_in >= 7, "{:?}", b.outcomes);
+    assert_eq!(b.outcomes.iter().filter(|o| o.1).count(), b.reveals_in);
     assert_eq!(
         b.outcomes.iter().filter(|o| !o.1).count(),
         1,

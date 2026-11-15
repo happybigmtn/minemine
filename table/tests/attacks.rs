@@ -17,7 +17,7 @@ use mine_table::{
 /// A table of eight at `tier`, played up to the first opening window, with every seat's bets
 /// placed. Seat 0 covers the three dozens.
 fn at_first_opening(tier: u8) -> (Sim, u64) {
-    let mut sim = Sim::new(8, |_| {});
+    let mut sim = Sim::new(8, spin);
     let sends = (0..8).map(|i| sim.enter(user(i), tier)).collect();
     sim.block(200, sends);
     let table = loop {

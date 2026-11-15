@@ -32,6 +32,7 @@ use crate::{
 use commonware_codec::Encode;
 use commonware_cryptography::bls12381::primitives::{sharing::Sharing, variant::MinSig};
 use mine_core::{keccak256, Hash};
+use mine_house::Houses;
 use mine_kernel::{
     apply_tracked, AccountId, Beacon, BlockInputs, ChainInput, Effect, FirstCheck, GameId, Item,
     Key as KernelKey, Lobby, Params, PlaceHolder, State as Kernel, TableId, TxBody,
@@ -238,6 +239,8 @@ pub struct Chain {
     pub kernel: Kernel,
     /// The table layer's state.
     pub tables: Tables,
+    /// The house layer's state (`mine_house`).
+    pub houses: Houses,
     /// The registry.
     pub registry: Registry,
     /// The open key ceremony, if any.
@@ -358,6 +361,14 @@ fn kernel_key(key: &KernelKey) -> Vec<u8> {
         KernelKey::Forward => forward_key(),
         KernelKey::Position(id) => key2(b"kp", &id.0),
         KernelKey::Settled(contract) => key2(b"kz", &contract.to_be_bytes()),
+        KernelKey::HouseBank => house_bank_key(),
+        KernelKey::HouseRound(id) => house_round_key(*id),
+        KernelKey::HouseShared(id) => house_shared_key(*id),
+        KernelKey::HouseQueue(entry) => house_queue_key(*entry),
+        KernelKey::HouseTable(game) => house_exposure_key(*game),
+        KernelKey::HouseEdge(id) => edge_key(id),
+        KernelKey::HousePending(day) => house_pending_key(*day),
+        KernelKey::HouseClose(day) => house_close_key(*day),
         KernelKey::Globals => b"kg".to_vec(),
     }
 }
@@ -386,8 +397,62 @@ fn kernel_leaf(k: &Kernel, key: &KernelKey) -> Option<Vec<u8>> {
         KernelKey::Forward => k.params.forward.on().then(|| kcodec::forward(k)),
         KernelKey::Position(id) => k.positions.get(id).map(kcodec::position),
         KernelKey::Settled(contract) => k.settled.get(contract).map(kcodec::settled),
+        KernelKey::HouseBank => Some(kcodec::house_bank(&k.house)),
+        KernelKey::HouseRound(id) => k.house_rounds.get(id).map(kcodec::house_round),
+        KernelKey::HouseShared(id) => k.house_shared.get(id).map(kcodec::house_shared),
+        KernelKey::HouseQueue(entry) => k.house_queue.get(entry).map(kcodec::house_queued),
+        KernelKey::HouseTable(game) => k.house_tables.get(game).map(kcodec::house_exposure),
+        KernelKey::HouseEdge(id) => k.house_edge.get(id).map(kcodec::edge_account),
+        KernelKey::HousePending(day) => k.house_pending.get(day).map(|v| kcodec::amount_leaf(*v)),
+        KernelKey::HouseClose(day) => k.house_closes.get(day).map(|v| kcodec::amount_leaf(*v)),
         KernelKey::Globals => Some(kcodec::globals(k)),
     }
+}
+
+/// The key of the house bank's leaf (`docs/build/HOUSE-API.md`).
+pub fn house_bank_key() -> Vec<u8> {
+    b"kb".to_vec()
+}
+
+/// The key of an open book's money, as the kernel holds it.
+pub fn house_round_key(id: u64) -> Vec<u8> {
+    key2(b"kq", &id.to_be_bytes())
+}
+
+/// The key of an open shared round's exposure, by its first book's number.
+pub fn house_shared_key(id: u64) -> Vec<u8> {
+    key2(b"kj", &id.to_be_bytes())
+}
+
+/// The key of a waiting winner's leaf, by its queue entry.
+pub fn house_queue_key(entry: u64) -> Vec<u8> {
+    key2(b"kx", &entry.to_be_bytes())
+}
+
+/// The key of a casino game's open exposure.
+pub fn house_exposure_key(game: mine_kernel::GameId) -> Vec<u8> {
+    key2(b"ko", &game.0.to_be_bytes())
+}
+
+/// The key of an account's EDGE leaf.
+pub fn edge_key(account: &AccountId) -> Vec<u8> {
+    key2(b"kc", &account.0)
+}
+
+/// The key of the EDGE finalized on a day and not yet eligible.
+pub fn house_pending_key(day: u64) -> Vec<u8> {
+    key2(b"kn", &day.to_be_bytes())
+}
+
+/// The key of the reward index after a day's close.
+pub fn house_close_key(day: u64) -> Vec<u8> {
+    key2(b"kd", &day.to_be_bytes())
+}
+
+/// The key of one of the house layer's leaves: `B` and the house layer's own key
+/// (`mine_house::state`).
+pub fn house_key(key: &[u8]) -> Vec<u8> {
+    key2(b"B", key)
 }
 
 /// The key of the leaf that holds the forward on MINE's launch price.
@@ -515,6 +580,11 @@ fn chain_input(w: &mut Writer, input: &ChainInput) {
             kcodec::write_change(w, change);
             w.u64(*epoch);
         }
+        ChainInput::HouseGame { game, on } => {
+            w.u8(5);
+            w.u32(game.0);
+            w.u8(u8::from(*on));
+        }
     }
 }
 
@@ -539,6 +609,14 @@ fn read_chain_input(r: &mut Reader<'_>) -> Option<ChainInput> {
         4 => ChainInput::Notice {
             change: kcodec::read_change(r)?,
             epoch: r.u64()?,
+        },
+        5 => ChainInput::HouseGame {
+            game: mine_kernel::GameId(r.u32()?),
+            on: match r.u8()? {
+                0 => false,
+                1 => true,
+                _ => return None,
+            },
         },
         _ => return None,
     })
@@ -653,6 +731,7 @@ impl Genesis {
             head,
             kernel,
             tables,
+            houses: Houses::new(),
             registry,
             ceremony: None,
             outputs: BTreeMap::from([(0, self.output.clone())]),
@@ -701,6 +780,7 @@ impl Chain {
         }
         w.bytes(&self.seeds_leaf());
         w.bytes(&self.mining.encode());
+        w.bytes(&self.houses.encode());
         w.0
     }
 
@@ -747,6 +827,8 @@ impl Chain {
             seeds.insert(id, s.arr()?);
         }
         let mining = Mining::decode(r.bytes()?)?;
+        let mut houses = Houses::decode(r.bytes()?)?;
+        houses.take_dirty();
         if !s.done() || !r.done() {
             return None;
         }
@@ -755,6 +837,7 @@ impl Chain {
             head,
             kernel,
             tables,
+            houses,
             registry,
             ceremony,
             outputs,
@@ -783,12 +866,18 @@ impl Chain {
     /// registry input.
     pub fn next_nonce(&self, signer: &Key, session: Option<&Key>, call: &Call) -> u64 {
         match (call, session) {
-            (Call::Kernel(_) | Call::Enter { .. } | Call::AddOwner { .. }, None) => self
+            (
+                Call::Kernel(_) | Call::Enter { .. } | Call::AddOwner { .. } | Call::HouseBet(_),
+                None,
+            ) => self
                 .kernel
                 .accounts
                 .get(&AccountId(*signer))
                 .map_or(0, |a| a.nonce),
-            (Call::Kernel(_) | Call::Enter { .. } | Call::AddOwner { .. }, Some(key)) => self
+            (
+                Call::Kernel(_) | Call::Enter { .. } | Call::AddOwner { .. } | Call::HouseBet(_),
+                Some(key),
+            ) => self
                 .kernel
                 .keys
                 .get(&AccountId(*signer))
@@ -821,7 +910,7 @@ impl Chain {
         if let Some((owner, home)) = tx.proved() {
             if !matches!(
                 tx.call,
-                Call::Kernel(_) | Call::Enter { .. } | Call::AddOwner { .. }
+                Call::Kernel(_) | Call::Enter { .. } | Call::AddOwner { .. } | Call::HouseBet(_)
             ) {
                 return Err("node/owner-form".into());
             }
@@ -834,7 +923,10 @@ impl Chain {
             };
         }
         let Some(key) = tx.session else {
-            let accounts = matches!(tx.call, Call::Play(_) | Call::Claim { .. });
+            let accounts = matches!(
+                tx.call,
+                Call::Play(_) | Call::HouseAct(_) | Call::Claim { .. }
+            );
             let own = mine_kernel::Owner::Key(tx.signer);
             return if accounts && !self.kernel.owns(&account, &own, &account, height) {
                 Err(not_owner())
@@ -843,8 +935,8 @@ impl Chain {
             };
         };
         let scope = match &tx.call {
-            Call::Kernel(_) | Call::Enter { .. } | Call::AddOwner { .. } => 0,
-            Call::Play(_) | Call::Delay { .. } => mine_kernel::keys::PLAY,
+            Call::Kernel(_) | Call::Enter { .. } | Call::AddOwner { .. } | Call::HouseBet(_) => 0,
+            Call::Play(_) | Call::HouseAct(_) | Call::Delay { .. } => mine_kernel::keys::PLAY,
             Call::Claim { .. } | Call::Answer { .. } | Call::First { .. } | Call::Beacon { .. } => {
                 mine_kernel::keys::MINE
             }
@@ -867,6 +959,11 @@ impl Chain {
         let (account, height) = (AccountId(tx.signer), self.head.height + 1);
         let body = match &tx.call {
             Call::Kernel(TxBody::Enter { .. }) => return Err("node/bare-enter"),
+            Call::Kernel(TxBody::HouseBet { .. }) => return Err("node/bare-house-bet"),
+            Call::HouseBet(bet) => {
+                mine_house::round::quote(bet.game, &bet.bets)?;
+                None
+            }
             Call::Kernel(TxBody::AddOwner { .. }) => return Err("node/bare-add-owner"),
             Call::Enter { pinned, .. } if *pinned != self.config.rules_hash => {
                 return Err("node/pinned-other-rules")
@@ -1090,6 +1187,47 @@ impl Chain {
             );
         }
         out.push((b"kg".to_vec(), kcodec::globals(k)));
+        out.push((house_bank_key(), kcodec::house_bank(&k.house)));
+        out.extend(
+            k.house_rounds
+                .iter()
+                .map(|(id, x)| (house_round_key(*id), kcodec::house_round(x))),
+        );
+        out.extend(
+            k.house_shared
+                .iter()
+                .map(|(id, x)| (house_shared_key(*id), kcodec::house_shared(x))),
+        );
+        out.extend(
+            k.house_queue
+                .iter()
+                .map(|(e, q)| (house_queue_key(*e), kcodec::house_queued(q))),
+        );
+        out.extend(
+            k.house_tables
+                .iter()
+                .map(|(g, x)| (house_exposure_key(*g), kcodec::house_exposure(x))),
+        );
+        out.extend(
+            k.house_edge
+                .iter()
+                .map(|(id, a)| (edge_key(id), kcodec::edge_account(a))),
+        );
+        out.extend(
+            k.house_pending
+                .iter()
+                .map(|(d, v)| (house_pending_key(*d), kcodec::amount_leaf(*v))),
+        );
+        out.extend(
+            k.house_closes
+                .iter()
+                .map(|(d, v)| (house_close_key(*d), kcodec::amount_leaf(*v))),
+        );
+        for key in self.houses.leaf_keys() {
+            if let Some(value) = self.houses.leaf(&key) {
+                out.push((house_key(&key), value));
+            }
+        }
         if k.params.forward.on() {
             out.push((forward_key(), kcodec::forward(k)));
         }
@@ -1182,6 +1320,35 @@ impl Chain {
                 map.get(&account(rest)?).map(|v| v.to_be_bytes().to_vec())
             }
             [b'k', b'g'] => Some(kcodec::globals(k)),
+            [b'k', b'b'] => Some(kcodec::house_bank(&k.house)),
+            [b'k', b'q', rest @ ..] => k
+                .house_rounds
+                .get(&u64::from_be_bytes(rest.try_into().ok()?))
+                .map(kcodec::house_round),
+            [b'k', b'j', rest @ ..] => k
+                .house_shared
+                .get(&u64::from_be_bytes(rest.try_into().ok()?))
+                .map(kcodec::house_shared),
+            [b'k', b'x', rest @ ..] => k
+                .house_queue
+                .get(&u64::from_be_bytes(rest.try_into().ok()?))
+                .map(kcodec::house_queued),
+            [b'k', b'o', rest @ ..] => k
+                .house_tables
+                .get(&mine_kernel::GameId(u32::from_be_bytes(
+                    rest.try_into().ok()?,
+                )))
+                .map(kcodec::house_exposure),
+            [b'k', b'c', rest @ ..] => k.house_edge.get(&account(rest)?).map(kcodec::edge_account),
+            [b'k', b'n', rest @ ..] => k
+                .house_pending
+                .get(&u64::from_be_bytes(rest.try_into().ok()?))
+                .map(|v| kcodec::amount_leaf(*v)),
+            [b'k', b'd', rest @ ..] => k
+                .house_closes
+                .get(&u64::from_be_bytes(rest.try_into().ok()?))
+                .map(|v| kcodec::amount_leaf(*v)),
+            [b'B', rest @ ..] => self.houses.leaf(rest),
             [b'T', rest @ ..] => self.tables.leaf(rest),
             [b'R'] => Some(self.registry.encode()),
             [b'C'] => self.ceremony.as_ref().map(Ceremony::encode),
@@ -1217,6 +1384,9 @@ impl Chain {
         }
         for key in self.mining.take_dirty() {
             tree.set(&key, self.mining.leaf(&key).as_deref());
+        }
+        for key in self.houses.take_dirty() {
+            tree.set(&house_key(&key), self.houses.leaf(&key).as_deref());
         }
         if self.registry != before.registry {
             tree.set(b"R", Some(&self.registry.encode()));
@@ -1619,6 +1789,7 @@ impl Chain {
                 seeds: &next.seeds,
             };
             next.tables.begin(&next.kernel, &ctx, &mut items, &mut out);
+            next.houses.begin(&next.kernel, &ctx, &mut items);
         }
         // Mining: the lists of the minutes this block closes and an hour's check whose time
         // has come, made from the claims and answers of earlier blocks. They go to the kernel
@@ -1638,7 +1809,7 @@ impl Chain {
             // plays and mines from the next, and one revoked in this block until its end.
             let kernels = matches!(
                 tx.call,
-                Call::Kernel(_) | Call::Enter { .. } | Call::AddOwner { .. }
+                Call::Kernel(_) | Call::Enter { .. } | Call::AddOwner { .. } | Call::HouseBet(_)
             );
             let proved = tx.proved();
             let by = |tx: mine_kernel::Tx| match (tx_session, proved) {
@@ -1653,6 +1824,53 @@ impl Chain {
             } else {
                 match &tx.call {
                     Call::Kernel(TxBody::Enter { .. }) => Err("node/bare-enter".into()),
+                    Call::Kernel(TxBody::HouseBet { .. }) => Err("node/bare-house-bet".into()),
+                    Call::HouseBet(bet) => match next.houses.prepare(bet) {
+                        Err(why) => Err(why.into()),
+                        Ok(body) => {
+                            items.push(by(mine_kernel::Tx {
+                                signer,
+                                nonce: tx.nonce,
+                                body: body.clone(),
+                            }));
+                            let ctx = Ctx {
+                                height: block.height,
+                                time_ms: block.timestamp,
+                                next: after,
+                                seeds: &next.seeds,
+                            };
+                            let id: [u8; 32] = tx.id().as_ref().try_into().unwrap_or([0; 32]);
+                            next.houses
+                                .placed(items.len() - 1, signer, id, bet, &body, &ctx);
+                            Ok(Some(items.len() - 1))
+                        }
+                    },
+                    Call::HouseAct(act) => {
+                        let used = plays.entry(tx.signer).or_default();
+                        *used += 1;
+                        if *used > rules.play_per_account_per_block {
+                            Err("node/play-quota".into())
+                        } else {
+                            let ctx = Ctx {
+                                height: block.height,
+                                time_ms: block.timestamp,
+                                next: after,
+                                seeds: &next.seeds,
+                            };
+                            match next.houses.act(&signer, act, &ctx) {
+                                Err(why) => Err(why.into()),
+                                Ok(None) => Ok(None),
+                                // A choice that adds to the stake (a double, a split): the
+                                // kernel locks it from the round's own account, or refuses it
+                                // and the round waits for another choice.
+                                Ok(Some(input)) => {
+                                    items.push(Item::Table(input));
+                                    next.houses.raised(items.len() - 1, act.round);
+                                    Ok(None)
+                                }
+                            }
+                        }
+                    }
                     // An owner is added only with its agreement, which the call that carries
                     // it had checked with the transaction's signature.
                     Call::Kernel(TxBody::AddOwner { .. }) => Err("node/bare-add-owner".into()),
@@ -1952,6 +2170,13 @@ impl Chain {
         }
         let refused_at: BTreeSet<usize> = refused.keys().copied().collect();
         next.tables.after(&next.kernel, &refused_at);
+        next.houses.after(
+            &next.kernel,
+            &refused_at,
+            &effects,
+            block.height,
+            block.timestamp,
+        );
         for (index, lobby, who, commit, game) in entered {
             if !refused.contains_key(&index) {
                 next.tables

@@ -70,6 +70,46 @@ fn leaves_that_differ(before: &State, after: &State) -> BTreeSet<Key> {
     if (&before.forward, before.rewards) != (&after.forward, after.rewards) {
         keys.insert(Key::Forward);
     }
+    // The house bank is a leaf of its own, and each entry of its keyed collections one.
+    if before.house != after.house {
+        keys.insert(Key::HouseBank);
+    }
+    differing(
+        &before.house_rounds,
+        &after.house_rounds,
+        Key::HouseRound,
+        &mut keys,
+    );
+    differing(
+        &before.house_queue,
+        &after.house_queue,
+        Key::HouseQueue,
+        &mut keys,
+    );
+    differing(
+        &before.house_tables,
+        &after.house_tables,
+        Key::HouseTable,
+        &mut keys,
+    );
+    differing(
+        &before.house_edge,
+        &after.house_edge,
+        Key::HouseEdge,
+        &mut keys,
+    );
+    differing(
+        &before.house_pending,
+        &after.house_pending,
+        Key::HousePending,
+        &mut keys,
+    );
+    differing(
+        &before.house_closes,
+        &after.house_closes,
+        Key::HouseClose,
+        &mut keys,
+    );
     // Everything not kept by key: the two states with their keyed collections made equal.
     let mut rest = after.clone();
     rest.accounts = before.accounts.clone();
@@ -85,6 +125,13 @@ fn leaves_that_differ(before: &State, after: &State) -> BTreeSet<Key> {
     rest.settled = before.settled.clone();
     rest.forward = before.forward.clone();
     rest.rewards = before.rewards;
+    rest.house = before.house;
+    rest.house_rounds = before.house_rounds.clone();
+    rest.house_queue = before.house_queue.clone();
+    rest.house_tables = before.house_tables.clone();
+    rest.house_edge = before.house_edge.clone();
+    rest.house_pending = before.house_pending.clone();
+    rest.house_closes = before.house_closes.clone();
     if rest != *before {
         keys.insert(Key::Globals);
     }

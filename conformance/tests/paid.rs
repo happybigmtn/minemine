@@ -1,8 +1,7 @@
 //! The table layer pays each game by the game's own paid places and split, as its TypeScript
 //! module declares them (`paid`, through `payoutFor`), at every seat count the game allows.
-//! `vectors/paid.json` is written by the TypeScript, and `vectors/skill-paid.json` for the three
-//! skill tables (`gen/skill.ts`); the catalogue's split and a heat the table layer makes must
-//! equal them.
+//! `vectors/skill-paid.json`, `sprint-paid.json` and `well-paid.json` are written by the TypeScript
+//! (`gen/skill.ts`); the catalogue's split and a heat the table layer makes must equal them.
 use mine_conformance::{field, int, list, read_json};
 use mine_core::{paid_places, Json};
 use mine_table::games::{self, Timing};
@@ -13,18 +12,15 @@ const TIMING: Timing = Timing {
     pay_ms: 1_250,
 };
 
-/// Every game's split by seat count, as the TypeScript wrote it: the five older games and the
-/// three skill tables.
+/// Every game's split by seat count, as the TypeScript wrote it: the skill tables.
 fn vectors() -> Json {
-    let (Json::Obj(mut all), Json::Obj(skill), Json::Obj(sprint), Json::Obj(well)) = (
-        read_json("paid.json"),
+    let (Json::Obj(mut all), Json::Obj(sprint), Json::Obj(well)) = (
         read_json("skill-paid.json"),
         read_json("sprint-paid.json"),
         read_json("well-paid.json"),
     ) else {
         panic!("the paid vectors are not objects")
     };
-    all.extend(skill);
     all.extend(sprint);
     all.extend(well);
     Json::Obj(all)
@@ -63,31 +59,6 @@ fn check(name: &str) -> Vec<usize> {
     }
     assert!((game.payout)(max + 1).is_err() && (game.payout)(min - 1).is_err());
     places
-}
-
-#[test]
-fn roulette_pays_the_frameworks_default_three_at_eight() {
-    assert_eq!(check("roulette"), [1, 1, 2, 2, 3, 3, 3]);
-}
-
-#[test]
-fn high_or_low_pays_the_frameworks_default_as_its_module_declares_none() {
-    assert_eq!(check("highlow"), [1, 1, 2, 2, 3, 3, 3]);
-}
-
-#[test]
-fn craps_pays_two_at_every_seat_count() {
-    assert_eq!(check("craps"), [2; 7]);
-}
-
-#[test]
-fn dragon_tiger_pays_by_seat_count() {
-    assert_eq!(check("dragon-tiger"), [1, 1, 2, 2, 3, 3, 3]);
-}
-
-#[test]
-fn dream_catcher_pays_two_at_every_seat_count() {
-    assert_eq!(check("dream-catcher"), [2; 7]);
 }
 
 #[test]
@@ -150,10 +121,10 @@ fn every_game_in_the_catalogue_is_in_the_vectors() {
     let named: Vec<&str> = games::catalogue()
         .iter()
         .map(|g| g.name)
-        .filter(|n| *n != "breaks")
+        .filter(|n| !["breaks", "spin"].contains(n))
         .collect();
     let Json::Obj(fields) = &vectors else {
-        panic!("paid.json is not an object")
+        panic!("the paid vectors are not an object")
     };
     let mut have: Vec<&str> = fields.keys().map(String::as_str).collect();
     let mut want = named.clone();

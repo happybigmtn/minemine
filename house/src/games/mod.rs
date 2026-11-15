@@ -1,0 +1,79 @@
+//! The casino's games: the registry of every game's rules module (`rules::Game`) and the limits
+//! every book is held to, whatever its game (`docs/build/HOUSE-API.md`, "Catalogue" and "Adding a
+//! game"). A game is added here and nowhere else.
+
+pub mod dragon_tiger;
+pub mod roulette;
+
+use crate::rules::{Entry, Game};
+use mine_kernel::{GameId, MINE};
+
+pub use dragon_tiger::dt;
+
+/// American Roulette, 38 pockets (G2).
+pub const ROULETTE: GameId = GameId(100);
+/// Dragon Tiger, with Tie.
+pub const DRAGON_TIGER: GameId = GameId(101);
+
+/// The games this build settles, by number. A game also needs its kernel flag on to take a book.
+pub const GAMES: [GameId; 2] = [ROULETTE, DRAGON_TIGER];
+
+/// Every game's rules, by number.
+#[derive(Clone, Copy)]
+pub struct Registry(pub &'static [&'static dyn Game]);
+
+impl std::fmt::Debug for Registry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list()
+            .entries(self.0.iter().map(|g| g.id().0))
+            .finish()
+    }
+}
+
+impl Registry {
+    /// A game's rules.
+    pub fn get(&self, game: GameId) -> Option<&'static dyn Game> {
+        self.0.iter().copied().find(|g| g.id() == game)
+    }
+}
+
+/// The games of this build.
+pub static REGISTRY: Registry = Registry(&[&roulette::Roulette, &dragon_tiger::DragonTiger]);
+
+/// A game of this build.
+pub fn game(id: GameId) -> Option<&'static dyn Game> {
+    REGISTRY.get(id)
+}
+
+/// The most bets one book may hold: enough for every straight-up on the wheel and more.
+pub const MOST_BETS: usize = 48;
+
+/// Every bet is a whole number of hundredths of a MINE, so that a Dragon Tiger tie's half back
+/// is exact.
+pub const QUANTUM: u128 = MINE / 100;
+
+/// The least bet: 0.1 MINE (G29).
+pub const LEAST_BET: u128 = MINE / 10;
+
+/// The most any bet or book may stake: all the MINE there is, a billion (CASINO-GRILL finding
+/// 2). Under it every gross, sum and product of a book fits in 128 bits.
+pub const MOST_STAKE: u128 = 1_000_000_000 * MINE;
+
+/// One bet of a book: a catalogue id and its stake in units of 10^-18 MINE.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Bet {
+    /// The bet's id in its game's catalogue.
+    pub kind: u64,
+    /// Its stake.
+    pub amount: u128,
+}
+
+/// A game's catalogue, in id order; empty for an unknown game.
+pub fn catalogue(game: GameId) -> Vec<Entry> {
+    self::game(game).map_or_else(Vec::new, |g| g.catalogue())
+}
+
+/// A game's name.
+pub fn name(game: GameId) -> Option<&'static str> {
+    self::game(game).map(|g| g.name())
+}
