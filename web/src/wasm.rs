@@ -1,5 +1,5 @@
 //! [`Page`] exported to JavaScript. Nothing is decided here.
-use crate::page::{owner, Page};
+use crate::page::{owner, Page, PasskeyAssertion};
 use wasm_bindgen::prelude::*;
 
 mod casino;
@@ -99,9 +99,11 @@ impl WebSession {
             call,
             nonce as u64,
             pk,
-            auth_data,
-            client_data,
-            signature,
+            PasskeyAssertion {
+                auth_data,
+                client_data,
+                signature,
+            },
             until.map(|h| h as u64).or(self.0 .0.valid_until()),
         ))
     }

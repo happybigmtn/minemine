@@ -244,6 +244,12 @@ pub struct Signed {
     pub sealed: Option<u64>,
 }
 
+#[derive(Clone, Copy)]
+struct TxValidity {
+    nonce: u64,
+    until: Option<u64>,
+}
+
 impl Signed {
     /// As JSON for the page.
     pub fn to_json(&self) -> Json {
@@ -864,7 +870,7 @@ impl Session {
         until: Option<u64>,
     ) -> Signed {
         let owner = self.owner.as_ref().unwrap_or(&self.key);
-        self.sign_with_until(owner, None, nonce, call, kind, nonce, until)
+        self.sign_with_until(owner, None, TxValidity { nonce, until }, call, kind, nonce)
     }
 
     /// The account: the key's public half.
@@ -982,19 +988,29 @@ impl Session {
         kind: &'static str,
         number: u64,
     ) -> Signed {
-        self.sign_with_until(key, session, nonce, call, kind, number, self.valid_until())
+        self.sign_with_until(
+            key,
+            session,
+            TxValidity {
+                nonce,
+                until: self.valid_until(),
+            },
+            call,
+            kind,
+            number,
+        )
     }
 
     fn sign_with_until(
         &self,
         key: &Signer,
         session: Option<Key>,
-        nonce: u64,
+        validity: TxValidity,
         call: Call,
         kind: &'static str,
         number: u64,
-        until: Option<u64>,
     ) -> Signed {
+        let TxValidity { nonce, until } = validity;
         let chain = self.light.chain_id();
         let signature = key.sign(
             TX_NAMESPACE,

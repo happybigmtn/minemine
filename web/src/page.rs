@@ -12,6 +12,17 @@ mod mining;
 /// A session behind text.
 pub struct Page(pub Session);
 
+/// The browser's assertion, as hex.
+#[derive(Clone, Copy, Debug)]
+pub struct PasskeyAssertion<'a> {
+    /// Authenticator data.
+    pub auth_data: &'a str,
+    /// Client data.
+    pub client_data: &'a str,
+    /// DER signature.
+    pub signature: &'a str,
+}
+
 fn key(text: &str) -> Result<Key, String> {
     parse_hex(text)
         .and_then(|b| b.try_into().ok())
@@ -325,9 +336,11 @@ impl Page {
             call,
             nonce,
             pk,
-            auth_data,
-            client_data,
-            signature,
+            PasskeyAssertion {
+                auth_data,
+                client_data,
+                signature,
+            },
             self.0.valid_until(),
         )
     }
@@ -338,21 +351,19 @@ impl Page {
         call: &str,
         nonce: u64,
         pk: &str,
-        auth_data: &str,
-        client_data: &str,
-        signature: &str,
+        assertion: PasskeyAssertion<'_>,
         until: Option<u64>,
     ) -> Result<String, String> {
         let parsed = owner::call(call)?;
         let bytes = |text: &str| parse_hex(text).ok_or_else(|| "not hex".to_string());
-        let signature = mine_node::wallet::signature_from_der(&bytes(signature)?)
+        let signature = mine_node::wallet::signature_from_der(&bytes(assertion.signature)?)
             .ok_or_else(|| "not a signature".to_string())?;
         let proof = mine_node::wallet::Proof::Passkey {
             pk: bytes(pk)?
                 .try_into()
                 .map_err(|_| "not a passkey's key".to_string())?,
-            auth_data: bytes(auth_data)?,
-            client_data: bytes(client_data)?,
+            auth_data: bytes(assertion.auth_data)?,
+            client_data: bytes(assertion.client_data)?,
         };
         let kind = owner::kind(&parsed);
         Ok(signed(self.0.owner_tx(

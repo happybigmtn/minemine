@@ -9,7 +9,7 @@ use mine_node::{
     wallet::{self, soft::Passkey, WalletRules},
 };
 use mine_web::{
-    page::{owner, Page},
+    page::{owner, Page, PasskeyAssertion},
     phrase,
     session::public_of,
 };
@@ -217,9 +217,11 @@ fn a_session_with_no_key_of_the_account_has_owners_sign_outside_it() {
             &call,
             0,
             &hex(&pk),
-            &hex(&assertion.auth_data),
-            &hex(&assertion.client_data),
-            &hex(&der_of(&assertion.signature, false)),
+            PasskeyAssertion {
+                auth_data: &hex(&assertion.auth_data),
+                client_data: &hex(&assertion.client_data),
+                signature: &hex(&der_of(&assertion.signature, false)),
+            },
             Some(until),
         )
         .unwrap();
