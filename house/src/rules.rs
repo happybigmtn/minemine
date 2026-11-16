@@ -223,6 +223,11 @@ impl Lightning {
     }
 }
 
+/// The most lightning tables a game may publish: a round's leaf writes its strikes, one per
+/// table, behind a count of one byte (`state::write_strike`), so a game with more could open
+/// rounds whose leaves do not decode.
+pub const MAX_TEMPERS: usize = u8::MAX as usize;
+
 /// Whether a bet that returns `back` on an amount of `amount` wins, for lightning: it returns more
 /// than its amount as booked. A push, a half back or a loss is not helped by a strike. The one
 /// rule settlement, the worst case and the par sheets' expected cost share.
@@ -454,7 +459,7 @@ pub trait Game: Sync {
 /// holds every game of the build to it.
 pub fn lightning_ok(g: &dyn Game) -> Result<(), &'static str> {
     let tempers = g.tempers();
-    if !tempers.iter().all(Lightning::well_formed) {
+    if tempers.len() > MAX_TEMPERS || !tempers.iter().all(Lightning::well_formed) {
         return Err("house/lightning");
     }
     for e in g.catalogue() {

@@ -104,6 +104,11 @@ pub fn check(g: &dyn Game, bets: &[Bet]) -> Result<u128, &'static str> {
         // A bet with lightning: its table must be the game's, and its top return is held to
         // `TOP_RETURN` after the largest multiple (`docs/design/LIGHTNING.md`, "The limits").
         if let Some(t) = g.temper(b.kind) {
+            // The round's strikes, one per table, are written behind a count of one byte: a game
+            // with more tables than that could open rounds whose leaves do not decode.
+            if g.tempers().len() > crate::rules::MAX_TEMPERS {
+                return Err("house/lightning");
+            }
             let l = g.tempers().get(t).ok_or("house/lightning")?;
             if !l.well_formed() || matches!(g.sharing(), crate::rules::Sharing::Ladder { .. }) {
                 return Err("house/lightning");
