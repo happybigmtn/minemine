@@ -750,6 +750,7 @@ fn carry_out(s: &mut State, tx: &Tx, signed: Signed, fx: &mut Vec<Effect>) -> Re
         TxBody::HouseClaim => crate::house::claim(s, who, fx),
         TxBody::HearthGive { amount } => crate::hearth::give(s, who, *amount, fx),
         TxBody::HearthTake => crate::hearth::take(s, who, fx),
+        TxBody::HearthLeave { amount } => crate::hearth::leave(s, who, *amount, fx),
         TxBody::Delegate {
             key,
             budget,

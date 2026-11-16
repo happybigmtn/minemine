@@ -457,9 +457,9 @@ pub struct JackpotPool {
 }
 
 /// An account's casino day: its result against the house and the expected cost it paid since
-/// the last daily close, and what it took from the Hearth (`docs/build/HOUSE-API.md`, "The
-/// social layer"). A tally whose `day` is not the chain's day counts as all zero: every tally
-/// clears at each close, with nothing written.
+/// the last daily close, and what the Hearth paid it for the day, by take or by share of the
+/// light left (`docs/build/HOUSE-API.md`, "The social layer"). A tally whose `day` is not the
+/// chain's day counts as all zero: every tally clears at each close, with nothing written.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct DayTally {
     /// The day it counts in.
@@ -472,13 +472,16 @@ pub struct DayTally {
     pub cost: Amount,
     /// The rest of it, in 10^-18 of a unit.
     pub cost_frac: u128,
-    /// What it took from the Hearth that day.
+    /// What the Hearth paid it for that day: its takes, and its shares of the light left at the
+    /// day's close — `due` is the one bound over both.
     pub taken: Amount,
 }
 
 /// The Hearth (`docs/build/HOUSE-API.md`, "The Hearth"): a rule-bound account any account may
 /// give ordinary MINE to, and from which an account that is down on the day may take at most the
 /// expected cost it paid that day. Nothing signs for it, and nothing but a take leaves it.
+/// `left` is the light left for the day's close (`hearth::share`): gifts that wait for the dawn
+/// and are shared over the accounts whose day was truly against them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct Hearth {
     /// What it holds.
@@ -491,6 +494,12 @@ pub struct Hearth {
     pub gifts: u64,
     /// How many takes it paid.
     pub takes: u64,
+    /// Light left for the closes, waiting to be shared.
+    pub left: Amount,
+    /// All the light ever left for the closes.
+    pub left_given: Amount,
+    /// All the light the closes have paid out.
+    pub left_paid: Amount,
 }
 
 /// A session key or a mandate: a key that may only buy in, with a budget set aside for it

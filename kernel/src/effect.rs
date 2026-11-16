@@ -524,6 +524,25 @@ pub enum Effect {
         /// or what was still pending from the day if that was less.
         edge: Amount,
     },
+    /// An account left light for the day's close (`hearth::leave`).
+    HearthLeft {
+        /// The giver.
+        account: AccountId,
+        /// What it left.
+        amount: Amount,
+    },
+    /// A day's close paid an account its share of the light left (`hearth::share`).
+    HearthShared {
+        /// The day whose tally qualified it.
+        day: u64,
+        /// The receiver.
+        account: AccountId,
+        /// What it was paid, at most its `light_cap`.
+        amount: Amount,
+        /// The EDGE of the day's books it cancelled with it, whole units: as much as it was
+        /// paid, or what that day had left if that was less — the take's rule at the close.
+        edge: Amount,
+    },
     /// A step of an open round was drawn: C credited on what is at risk next.
     HouseStepped {
         /// The round.

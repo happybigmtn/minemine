@@ -730,7 +730,14 @@ impl Hub {
                 Some(self.casino.jackpot(&chain, game, stake))
             }
             "presence" => {
-                let game = mine_kernel::GameId(u32::try_from(request.get("game")?.as_int()?).ok()?);
+                // No game asks every game's events and the Hearth's kindness acts at once —
+                // the social layer's feed (`docs/build/SOCIAL-LAYER.md`).
+                let game = match request.get("game") {
+                    Some(v) => Some(mine_kernel::GameId(
+                        u32::try_from(v.as_int()?).ok()?,
+                    )),
+                    None => None,
+                };
                 Some(self.casino.presence(&chain, game))
             }
             "holders" => {

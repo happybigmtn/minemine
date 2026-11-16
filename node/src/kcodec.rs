@@ -467,6 +467,10 @@ pub fn tx_body(w: &mut Writer, body: &TxBody) {
             w.u128(*amount);
         }
         TxBody::HearthTake => w.u8(28),
+        TxBody::HearthLeave { amount } => {
+            w.u8(29);
+            w.u128(*amount);
+        }
         TxBody::FwdOpen {
             side: s,
             mine,
@@ -798,6 +802,7 @@ pub fn read_tx_body(r: &mut Reader<'_>) -> Option<TxBody> {
         26 => TxBody::HouseClaim,
         27 => TxBody::HearthGive { amount: r.u128()? },
         28 => TxBody::HearthTake,
+        29 => TxBody::HearthLeave { amount: r.u128()? },
         21 => TxBody::FwdOpen {
             side: read_side(r)?,
             mine: r.u128()?,
@@ -2080,7 +2085,8 @@ pub fn read_day_tally(bytes: &[u8]) -> Option<mine_kernel::DayTally> {
     r.done().then_some(t)
 }
 
-/// The Hearth's leaf: balance, given, taken (16 each), gifts, takes (8 each).
+/// The Hearth's leaf: balance, given, taken (16 each), gifts, takes (8 each), then the light
+/// left for the closes: left, left_given, left_paid (16 each).
 pub fn hearth(h: &mine_kernel::Hearth) -> Vec<u8> {
     let mut w = Writer::default();
     w.u128(h.balance);
@@ -2088,6 +2094,9 @@ pub fn hearth(h: &mine_kernel::Hearth) -> Vec<u8> {
     w.u128(h.taken);
     w.u64(h.gifts);
     w.u64(h.takes);
+    w.u128(h.left);
+    w.u128(h.left_given);
+    w.u128(h.left_paid);
     w.0
 }
 
@@ -2100,6 +2109,9 @@ pub fn read_hearth(bytes: &[u8]) -> Option<mine_kernel::Hearth> {
         taken: r.u128()?,
         gifts: r.u64()?,
         takes: r.u64()?,
+        left: r.u128()?,
+        left_given: r.u128()?,
+        left_paid: r.u128()?,
     };
     r.done().then_some(h)
 }

@@ -218,6 +218,8 @@ pub(crate) fn price(s: &State, body: &TxBody) -> Result<(u8, Cost), Refusal> {
         // account's own day allows.
         TxBody::HearthGive { amount } => (TIP, Cost::tip(*amount)),
         TxBody::HearthTake => (PLAY, Cost::FREE),
+        // Leaving light is a gift, as giving to the Hearth is.
+        TxBody::HearthLeave { amount } => (TIP, Cost::tip(*amount)),
         TxBody::Swap { sell, amount, .. } => (TRADE, Cost::spend(sold(s, *sell, *amount))),
         // A waiting swap that stakes what it buys would lock the account's MINE for a term.
         TxBody::SetWaiting {

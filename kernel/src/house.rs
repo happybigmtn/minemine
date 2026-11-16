@@ -815,25 +815,53 @@ fn issue(s: &mut State, who: AccountId, cost: Amount, frac: u128) -> Amount {
 /// not also stand (CASINO-GRILL, the money path review, finding 3). EDGE of earlier days, already
 /// finalized or eligible, is never touched.
 pub(crate) fn cancel_today(s: &mut State, who: AccountId, amount: Amount) -> Amount {
-    let day = s.day;
+    cancel_day(s, who, s.day, amount)
+}
+
+/// Cancels up to `amount` of the EDGE an account's books of `day` earned — what it still holds
+/// pending for that day first, then, when a close has already made the day's units eligible,
+/// its eligible units, out of the supply the split counts — with the day's and the house's
+/// counts, and returns what it cancelled. A take from the Hearth calls it for the chain's day
+/// now; a close's share of the light left calls it for the day it closes, and the close runs
+/// it before the holders' split so a unit it cancels never shares what that close pays
+/// (CASINO-GRILL, the money path review, finding 3 — a share is the take's same hand-back made
+/// by the close: the MINE came back, so the EDGE its expected cost earned does not also stand).
+pub(crate) fn cancel_day(s: &mut State, who: AccountId, day: u64, amount: Amount) -> Amount {
     let Some(mut a) = s.house_edge.get(&who).cloned() else {
         return 0;
     };
-    let Some(entry) = a.pending.iter_mut().find(|(d, _)| *d == day) else {
-        return 0;
-    };
-    let cut = entry.1.min(amount);
-    entry.1 -= cut;
-    a.pending.retain(|(_, u)| *u > 0);
-    s.house_edge.insert(who, a);
-    let left = s.house_pending.get(&day).copied().unwrap_or(0).saturating_sub(cut);
-    if left == 0 {
-        s.house_pending.remove(&day);
-    } else {
-        s.house_pending.insert(day, left);
+    let mut left = amount;
+    if let Some(entry) = a.pending.iter_mut().find(|(d, _)| *d == day) {
+        let cut = entry.1.min(left);
+        entry.1 -= cut;
+        left -= cut;
+        a.pending.retain(|(_, u)| *u > 0);
+        let count = s
+            .house_pending
+            .get(&day)
+            .copied()
+            .unwrap_or(0)
+            .saturating_sub(cut);
+        if count == 0 {
+            s.house_pending.remove(&day);
+        } else {
+            s.house_pending.insert(day, count);
+        }
+        s.house.issued -= cut;
     }
-    s.house.issued -= cut;
-    cut
+    if left > 0 {
+        // A close can already have folded the day's units into eligible (a share of a past day
+        // during a catch-up close): the account is brought up to date and the units are cut
+        // there, from the supply the split counts and from the house's issued.
+        a = settled(&a, s.house.index, &s.house_closes);
+        let cut = a.eligible.min(left);
+        a.eligible -= cut;
+        s.house.supply = s.house.supply.saturating_sub(cut);
+        s.house.issued -= cut;
+        left -= cut;
+    }
+    s.house_edge.insert(who, a);
+    amount - left
 }
 
 /// The tiers' split of earnings `x` from equity `e`: (house, stakers), `house + stakers = x`.
@@ -907,6 +935,11 @@ fn close(s: &mut State, day: u64, first: bool, fx: &mut Vec<Effect>) {
     };
     s.house.day_won = 0;
     s.house.day_lost = 0;
+    // The light left for this day's close is shared over the accounts whose tally of it was
+    // truly against the house (`hearth.rs`) — before the split: a share cancels as much of the
+    // day's EDGE as it pays, so no unit it cancels shares what this very close pays, and a day
+    // the house earned nothing on still shares.
+    crate::hearth::share(s, day, fx);
     let (mut house, mut stakers, mut holders, mut retained, mut step) = (earnings, 0, 0, 0, 0);
     if s.house.queue_debt == 0 && earnings > 0 {
         // The tiers fill the house from the equity the day began with: `equity` already holds
