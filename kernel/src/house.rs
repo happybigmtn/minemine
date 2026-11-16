@@ -116,12 +116,13 @@ pub fn tier(s: &State, equity: Amount) -> u8 {
 }
 
 fn hour_of(s: &State) -> u64 {
-    hour_at(s.params.genesis_ms, s.time_ms)
+    hour_at(s.params.genesis_ms, s.params.epoch_ms, s.time_ms)
 }
 
-/// The hour A2 counts in at block time `time_ms`: whole hours of the clock since genesis.
-pub fn hour_at(genesis_ms: u64, time_ms: u64) -> u64 {
-    (time_ms - genesis_ms.min(time_ms)) / 3_600_000
+/// The hour A2 counts in at block time `time_ms`: whole hours of the clock since genesis, where
+/// a chain hour is `epoch_ms` — the same hour the mining clock counts in.
+pub fn hour_at(genesis_ms: u64, epoch_ms: u64, time_ms: u64) -> u64 {
+    time_ms.saturating_sub(genesis_ms) / epoch_ms.max(1)
 }
 
 /// The most any bet may return, its stake included, as a multiple of its stake: 1,000 in v1
@@ -485,7 +486,7 @@ fn give_hour_back(s: &mut State, game: GameId, opened_hour: u64, amount: Amount)
 
 /// The A2 hour a book was accepted in.
 fn opened_hour(s: &State, round: &HouseRound) -> u64 {
-    hour_at(s.params.genesis_ms, round.opened_ms)
+    hour_at(s.params.genesis_ms, s.params.epoch_ms, round.opened_ms)
 }
 
 /// Takes a book's exposure off its table and the house: its own, or, once its shared round's
