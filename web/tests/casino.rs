@@ -40,6 +40,35 @@ fn reply(world: &World, key: &str) -> String {
 }
 
 #[test]
+fn page_signatures_expire_soon_after_the_verified_top() {
+    let mut world = World::new(local());
+    let key = world.sim.local.player_key(3);
+    let mut page = Page::new(&world.anchor(), &key_hex(&key)).unwrap();
+    page.describe(&world.description().canonical()).unwrap();
+    let sub = Subscription {
+        on: true,
+        full: true,
+        watch: page.0.watch(),
+        ..Subscription::default()
+    };
+    let message = block_message(&world.step(Vec::new(), true), &sub);
+    page.block(&message.canonical());
+    let height = world.sim.chain.head.height;
+    let signed = page
+        .house_bet(100, r#"[{"kind":153,"amount":"1000000000000000000"}]"#, 0)
+        .unwrap();
+    let tx = tx_of(&signed);
+    let until = tx.until.expect("the signed transaction has a last height");
+    assert!(until > height && until <= height + 100);
+    assert!(tx.live_at(until));
+    assert!(!tx.live_at(until + 1));
+    assert!(tx.verify(
+        &world.sim.chain.config.chain_id,
+        &world.sim.chain.config.wallet
+    ));
+}
+
+#[test]
 fn a_page_bets_reads_the_house_and_settles_its_edge_from_proven_leaves() {
     let mut world = World::new(local());
     let key = world.sim.local.player_key(3);
@@ -665,9 +694,18 @@ fn the_page_reads_the_passkey_ceiling_from_proven_leaves() {
     let read = page.prompt_ceilings(&reply(&world, &globals));
     assert_eq!(field(&read, &["status"]).as_str(), Some("proven"), "{read}");
     let (limit, tips) = world.sim.chain.kernel.prompt_ceilings();
-    assert_eq!(field(&read, &["limit"]).as_str(), Some(limit.to_string().as_str()));
-    assert_eq!(field(&read, &["tips"]).as_str(), Some(tips.to_string().as_str()));
-    assert!(limit >= 10_000 * mine_kernel::MINE, "the page's grant is within it at genesis");
+    assert_eq!(
+        field(&read, &["limit"]).as_str(),
+        Some(limit.to_string().as_str())
+    );
+    assert_eq!(
+        field(&read, &["tips"]).as_str(),
+        Some(tips.to_string().as_str())
+    );
+    assert!(
+        limit >= 10_000 * mine_kernel::MINE,
+        "the page's grant is within it at genesis"
+    );
     // A forged leaf does not prove.
     let mut forged = Json::parse(&reply(&world, &globals)).unwrap();
     if let Json::Obj(m) = &mut forged {
