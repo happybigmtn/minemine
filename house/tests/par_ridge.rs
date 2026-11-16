@@ -536,7 +536,7 @@ fn any_craps_is_retired_without_reusing_its_id_or_breaking_old_records() {
 }
 
 #[test]
-fn press_uses_the_yes_return_as_a_fresh_book_at_the_same_price() {
+fn a_fresh_yes_book_of_a_wins_return_costs_as_any_yes() {
     let kind = k::YES + 2; // YES 6
     let original = [Bet {
         kind,

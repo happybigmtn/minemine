@@ -195,8 +195,9 @@ pub enum Call {
     /// node hands the kernel `TxBody::HouseBet`, signed as this was; the same body sent bare is
     /// refused, as a bare buy-in is. Counted: it carries the account's nonce.
     HouseBet(mine_house::HouseBet),
-    /// A choice in an open casino round (Blackjack's and Craps' slices). It moves no money and
-    /// carries nonce 0; no game of this build takes one.
+    /// A choice in an open casino round (Span's moves, Ridge's roll, take-down, odds and press).
+    /// It carries nonce 0; a raise it makes is locked by the kernel. A book that joins a hand is
+    /// `HouseBet` with its `hand` (call 23).
     HouseAct(mine_house::HouseAct),
     /// A gift of glow to another account, both present at the same casino game
     /// (`docs/build/HOUSE-API.md`, "The social layer"). It moves no money and carries nonce 0.

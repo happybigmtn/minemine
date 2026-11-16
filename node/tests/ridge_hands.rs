@@ -112,6 +112,14 @@ fn settle_down(sim: &mut Sim, hand: u64) -> Option<mine_house::Hand> {
         if h.rounds.is_empty() {
             return None;
         }
+        for id in &h.rounds {
+            let r = sim.chain.houses.round(*id).expect("a hand's round is open");
+            assert_ne!(
+                r.stage,
+                Stage::Broken,
+                "round {id}: the kernel refused nothing of it"
+            );
+        }
         let ready = h.pending.is_none()
             && h.rounds.iter().all(|id| {
                 sim.chain.houses.round(*id).is_some_and(|r| {
@@ -483,6 +491,7 @@ fn a_session_key_pays_for_the_books_it_joins_and_presses_only_its_own() {
             .map(|k| k.spent)
             .unwrap()
     };
+    let mut pressed_own = false;
     for _ in 0..30 {
         // The owner opens a hand; the key joins it with a Come (its day counts the Come's stake
         // and odds) and a YES PRESSING.
@@ -538,9 +547,11 @@ fn a_session_key_pays_for_the_books_it_joins_and_presses_only_its_own() {
             sim.block(200, vec![]);
         }
         if seen_own {
+            pressed_own = true;
             break;
         }
     }
+    assert!(pressed_own, "the key pressed its own YES PRESSING");
     // The owner's YES PRESSING: the key may not press it.
     for _ in 0..40 {
         assert_eq!(send(&mut sim, &owner, book(&[(k::PRESSING + 2, MINE)])), "");
@@ -622,4 +633,64 @@ fn an_unrolled_joined_book_goes_back_whole_and_the_hand_rolls_on() {
         return;
     }
     panic!("no hand reached a second roll");
+}
+
+#[test]
+fn a_hand_whose_books_all_settled_before_a_seven_out_takes_a_join_for_a_while() {
+    let mut sim = sim();
+    let player = sim.local.player_key(0);
+    for _ in 0..40 {
+        // A YES 6 alone: decided by a 6 or a 7, the round settles; unless that was a seven-out
+        // the hand stays open, with no round, for HAND_IDLE_MS.
+        assert_eq!(send(&mut sim, &player, book(&[(k::YES + 2, MINE)])), "");
+        let hid = sim.chain.kernel.house.next_round - 1;
+        while let Some(_) = settle_down(&mut sim, hid) {
+            let r = sim.chain.houses.round(hid).unwrap().clone();
+            assert_eq!(send(&mut sim, &player, act(hid, r.step, ROLL)), "");
+        }
+        for _ in 0..3 {
+            sim.block(200, vec![]);
+        }
+        let Some(h) = sim.chain.houses.hand(hid).cloned() else {
+            panic!("a hand stays a while after its last round");
+        };
+        assert!(h.rounds.is_empty() && h.until_ms.is_some());
+        if h.over {
+            continue;
+        }
+        let puck = craps::story(&craps::rolls_of(&h.events)).puck;
+        assert_eq!(send(&mut sim, &player, join(hid, &[(k::FIELD, MINE)])), "");
+        let id = sim.chain.kernel.house.next_round - 1;
+        let h = sim.chain.houses.hand(hid).unwrap().clone();
+        assert_eq!((h.rounds.clone(), h.until_ms), (vec![id], None));
+        let r = sim.chain.houses.round(id).unwrap().clone();
+        let t = craps::replay(&r.bets, &r.shown).unwrap();
+        assert_eq!(t.puck, puck, "the hand's puck stands");
+        assert_eq!(send(&mut sim, &player, act(id, r.step, ROLL)), "");
+        for _ in 0..4 {
+            sim.block(200, vec![]);
+        }
+        let h = sim.chain.houses.hand(hid).unwrap();
+        assert_eq!(h.events.len(), r.shown.len() - 2 + 1, "the hand rolled on");
+        // And a hand left alone with no round is dropped, then is the account's last hand.
+        for _ in 0..20 {
+            if sim.chain.houses.hand(hid).unwrap().rounds.is_empty() {
+                break;
+            }
+            sim.block(200, vec![]);
+        }
+        assert!(
+            sim.chain.houses.hand(hid).unwrap().rounds.is_empty(),
+            "the Field settled"
+        );
+        sim.block(HAND_IDLE_MS + 1, vec![]);
+        sim.block(200, vec![]);
+        assert!(sim.chain.houses.hand(hid).is_none());
+        assert_eq!(
+            sim.chain.houses.last_hand(&account(&player)).map(|h| h.id),
+            Some(hid)
+        );
+        return;
+    }
+    panic!("every hand sevened out");
 }
