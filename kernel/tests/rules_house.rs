@@ -1458,3 +1458,112 @@ fn a1_and_its_long_shot_rule_judge_a_hand_as_one_exposure() {
         .sum();
     assert_eq!(c.s.house.open_profit, open);
 }
+
+/// Review item 20 (EDGE accounting): the sub-unit remainder of a book's expected cost C is
+/// never rounded away. It accumulates in the account's `frac` — inside a stepped round's
+/// `cost_frac` before that — and becomes a whole unit on a later credit, so the EDGE an
+/// account holds is the exact floor of its books' summed expected cost, win or lose, across
+/// books, steps and days.
+#[test]
+fn the_sub_unit_remainder_of_cost_carries_exactly_across_books_and_steps() {
+    let mut c = house();
+    // A bet whose whole C is zero but whose remainder is SCALE/2 + 1 (10^-18 units).
+    let half = SCALE / 2 + 1;
+    let book = |round: u64, cost: Amount, frac: u128| TxBody::HouseBet { hand: None,
+        round,
+        game: ROULETTE,
+        stake: 10 * MINE,
+        most_stake: 10 * MINE,
+        max_profit: MINE,
+        cost,
+        cost_frac: frac,
+        long: false,
+        shared: None,
+        returns: Vec::new(),
+        feed: 0,
+    };
+    // Two books of (SCALE/2 + 1) each: their exact C sums to SCALE + 2, so one whole unit is
+    // pending and the remainder is 2 — nothing of the first book's half was lost.
+    for round in 0..2 {
+        c.run(u(1), book(round, 0, half));
+        c.ok(vec![settle(round, 0)]);
+    }
+    let a = house::edge_of(&c.s, &u(1));
+    assert_eq!(a.pending, vec![(c.s.day, 1)]);
+    assert_eq!(a.frac, 2);
+    assert_eq!(c.s.house.issued, 1);
+    // A stepped book: acceptance remainder SCALE - 1, then a step of the same. Inside the
+    // round the two remainders carry to cost 1 and remainder SCALE - 2; settling adds 1 unit
+    // and that remainder to the account's 2, exactly SCALE: one more unit, remainder 0.
+    c.run(u(1), book(2, 0, SCALE - 1));
+    c.ok(vec![Item::Table(TableInput::HouseStep {
+        round: 2,
+        cost: 0,
+        cost_frac: SCALE - 1,
+    })]);
+    let r = &c.s.house_rounds[&2];
+    assert_eq!((r.cost, r.cost_frac), (1, SCALE - 2));
+    c.ok(vec![settle(2, 0)]);
+    let a = house::edge_of(&c.s, &u(1));
+    // The three books' exact C summed to exactly 3 units: the account holds 3, remainder 0.
+    assert_eq!(a.pending, vec![(c.s.day, 3)]);
+    assert_eq!(a.frac, 0);
+    assert_eq!(c.s.house.issued, 3);
+    // At the activation boundary the whole 3 become eligible and join the supply.
+    next_day(&mut c);
+    next_day(&mut c);
+    let a = house::edge_of(&c.s, &u(1));
+    assert_eq!((a.eligible, a.pending.len(), a.frac), (3, 0, 0));
+    assert_eq!(c.s.house.supply, 3);
+}
+
+/// The same carry under a take from the Hearth: the take cancels whole pending units only and
+/// leaves the account's sub-unit remainder, so what stands afterwards is still the exact
+/// floor of the expected cost less what was handed back.
+#[test]
+fn a_hearth_take_cancels_whole_units_and_keeps_the_exact_remainder() {
+    let mut c = house();
+    let gift = c.tx(u(2), TxBody::HearthGive { amount: 100 * MINE });
+    c.ok(vec![gift]);
+    // C = MINE/10 + SCALE/2: one tenth of a MINE whole, plus half a unit of remainder.
+    let book = |round: u64| TxBody::HouseBet { hand: None,
+        round,
+        game: ROULETTE,
+        stake: 40 * MINE,
+        most_stake: 40 * MINE,
+        max_profit: MINE,
+        cost: MINE / 10,
+        cost_frac: SCALE / 2,
+        long: false,
+        shared: None,
+        returns: Vec::new(),
+        feed: 0,
+    };
+    c.run(u(1), book(0));
+    c.ok(vec![settle(0, 0)]);
+    // Pending: MINE/10 whole units (the half unit is still only a remainder).
+    let a = house::edge_of(&c.s, &u(1));
+    assert_eq!(a.pending, vec![(c.s.day, MINE / 10)]);
+    assert_eq!(a.frac, SCALE / 2);
+    assert_eq!(c.s.house.issued, MINE / 10);
+    // Down by the whole stake: the take is the day's whole-unit C, MINE/10, and it cancels
+    // exactly that much of today's pending EDGE.
+    let fx = c.run(u(1), TxBody::HearthTake);
+    assert!(fx.contains(&Effect::HearthTaken {
+        account: u(1),
+        amount: MINE / 10,
+        edge: MINE / 10,
+    }));
+    let a = house::edge_of(&c.s, &u(1));
+    assert!(a.pending.is_empty());
+    assert_eq!(a.frac, SCALE / 2, "the sub-unit remainder is never cancelled");
+    assert_eq!(c.s.house.issued, 0);
+    // The next book's exact C (MINE/10 + 1/2 unit) joins the standing half unit: exactly
+    // MINE/10 + 1 whole units, remainder 0.
+    c.run(u(1), book(1));
+    c.ok(vec![settle(1, 0)]);
+    let a = house::edge_of(&c.s, &u(1));
+    assert_eq!(a.pending, vec![(c.s.day, MINE / 10 + 1)]);
+    assert_eq!(a.frac, 0);
+    assert_eq!(c.s.house.issued, MINE / 10 + 1);
+}
