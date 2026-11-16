@@ -162,7 +162,8 @@ pub fn quote_by(g: &dyn Game, bets: &[Bet]) -> Result<Quote, &'static str> {
     let Worst {
         most_stake,
         max_profit,
-    } = struck_worst(g, bets, stake, g.worst(bets).ok_or("house/stake")?).ok_or("house/stake")?;
+    } = struck_worst(g, bets, stake, g.worst(bets).ok_or("house/stake")?)
+        .ok_or("house/stake")?;
     if most_stake < stake
         || most_stake > MOST_STAKE
         || most_stake
@@ -285,12 +286,7 @@ pub fn has_lightning(g: &dyn Game, bets: &[Bet]) -> bool {
 /// A book settled on a drawn outcome with its round's strikes (`draw::strikes`), by its game's
 /// rule: what the chain pays a book with lightning, and what the page and anyone holding the seed
 /// work out again.
-pub fn settle_struck(
-    g: &dyn Game,
-    bets: &[Bet],
-    outcome: &[u8],
-    strikes: &[u32],
-) -> Option<Settled> {
+pub fn settle_struck(g: &dyn Game, bets: &[Bet], outcome: &[u8], strikes: &[u32]) -> Option<Settled> {
     let s = settle_by(g, bets, outcome)?;
     Some(Settled {
         returns: strike_returns(bets, &multiples(g, bets, strikes), s.returns)?,
@@ -386,12 +382,7 @@ pub fn play(game: GameId, round: u64, bets: &[Bet], seed: &Hash) -> Option<Settl
 /// A whole round of one draw by a game's rules, as the chain plays it: its strikes drawn from the
 /// seed if any bet has lightning, its draw, and the book settled on it with the strikes applied.
 /// With the strikes it drew.
-pub fn play_struck(
-    g: &dyn Game,
-    round: u64,
-    bets: &[Bet],
-    seed: &Hash,
-) -> Option<(Settled, Vec<u32>)> {
+pub fn play_struck(g: &dyn Game, round: u64, bets: &[Bet], seed: &Hash) -> Option<(Settled, Vec<u32>)> {
     let strikes = if has_lightning(g, bets) {
         crate::draw::strikes(seed, round, g.tempers())
     } else {
