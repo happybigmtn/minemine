@@ -606,6 +606,13 @@ fn a_page_climbs_evermore_reads_the_stair_from_its_proven_leaf_and_steps_off() {
         field(&cycle, &["leaf", "shared"]).as_str(),
         Some(id.to_string().as_str())
     );
+    // A refused early step-off advances the sequence visible in the proven book.
+    let early = tx_of(&page.house_act(id, 0, 0));
+    step(&mut world, &mut page, vec![early]);
+    let round_key = page.casino_key("round", id, "").unwrap();
+    let round = page.read_casino("round", id, "", &reply(&world, &round_key));
+    assert_eq!(field(&round, &["status"]).as_str(), Some("proven"));
+    assert_eq!(field(&round, &["leaf", "step"]).as_int(), Some(1));
     // The stair, proven, until it climbs: the round's leaf names it, the ladder's leaf has the
     // treads held so far and nothing of the treads to come.
     let mut stood = None;
@@ -636,7 +643,10 @@ fn a_page_climbs_evermore_reads_the_stair_from_its_proven_leaf_and_steps_off() {
         return;
     };
     // The step-off, signed by the page: it settles in the block it lands in.
-    let tx = tx_of(&page.house_act(id, 0, 0));
+    let round = page.read_casino("round", id, "", &reply(&world, &round_key));
+    assert_eq!(field(&round, &["status"]).as_str(), Some("proven"));
+    let next_step = u32::try_from(field(&round, &["leaf", "step"]).as_int().unwrap()).unwrap();
+    let tx = tx_of(&page.house_act(id, next_step, 0));
     step(&mut world, &mut page, vec![tx]);
     let landed = world.sim.chain.houses.shared(id).map(|s| s.rung).unwrap();
     assert!(

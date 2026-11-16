@@ -143,7 +143,7 @@ pub struct HouseBet {
 pub struct HouseAct {
     /// The round.
     pub round: u64,
-    /// The round's step the choice is for: the steps it has drawn so far.
+    /// The round's step the choice is for; a shared ladder uses its step-off sequence.
     pub step: u32,
     /// The choice.
     pub action: u8,
@@ -191,7 +191,7 @@ pub struct Round {
     pub stage: Stage,
     /// The height of its bet's block.
     pub height: u64,
-    /// The steps drawn so far.
+    /// The steps drawn so far, or a shared ladder's next step-off sequence.
     pub step: u32,
     /// Everything it has shown (`rules::Step::Open`).
     pub shown: Vec<u8>,
@@ -815,7 +815,7 @@ impl Houses {
                 .and_then(|sh| self.registry.get(sh.game))
                 .filter(|g| matches!(g.sharing(), Sharing::Ladder { .. }));
             if let Some(g) = ladder {
-                self.begin_ladder(sid, g, ctx, items);
+                self.begin_ladder(sid, g, kernel, ctx, items);
                 continue;
             }
             let Some(sh) = self.shared.get_mut(&sid) else {
@@ -897,6 +897,7 @@ impl Houses {
         &mut self,
         sid: u64,
         g: &'static dyn crate::rules::Game,
+        kernel: &Kernel,
         ctx: &Ctx,
         items: &mut Vec<Item>,
     ) {
@@ -982,15 +983,17 @@ impl Houses {
                 }
                 None if outcome_is_none(held, n, top, leaves) => {
                     // Still on the stair: from its first rung the kernel holds it decided.
-                    if r.step == 0 {
+                    if kernel
+                        .house_rounds
+                        .get(&id)
+                        .is_some_and(|round| !round.decided)
+                    {
                         items.push(Item::Table(TableInput::HouseStep {
                             round: id,
                             cost: 0,
                             cost_frac: 0,
                         }));
                         self.climbing.push((items.len() - 1, id));
-                        r.step = 1;
-                        self.dirty.insert(round_key(id));
                     }
                 }
                 // Unreachable for a book this layer took; returned whole if it is.
@@ -1321,7 +1324,16 @@ impl Houses {
             // own, which nobody knew while it was built. A book with unresolved stakes remains
             // open with its manual return fixed in `shown`.
             let sh = self.shared.get(&sid).ok_or("house/not-now")?;
-            if call.action != crate::games::evermore::STEP_OFF
+            if r.step == u32::MAX || call.step < r.step {
+                return Err("house/not-now");
+            }
+            // Even a refused choice spends its sequence: a signed early or future step-off
+            // cannot become valid later. Replays of an older sequence change nothing.
+            let current = call.step == r.step;
+            r.step = call.step.saturating_add(1);
+            self.dirty.insert(round_key(call.round));
+            if !current
+                || call.action != crate::games::evermore::STEP_OFF
                 || r.stage != Stage::Joining
                 || sh.rung == 0
                 || !matches!(sh.stage, Joining::Climb { .. })
@@ -1897,8 +1909,8 @@ fn read_amounts(r: &mut Reader) -> Option<Vec<u128>> {
 
 /// An open round's leaf (`docs/build/HOUSE-API.md`, "Leaves"): id, account, game, bets, the
 /// quote (stake, most stake, max profit, C whole and its remainder, long), the stake now, the
-/// bet's height, the steps drawn, what it has shown, the choice waiting, its shared round, the
-/// stage, and what it drew once decided.
+/// bet's height, the step or ladder action sequence, what it has shown, the choice waiting, its
+/// shared round, the stage, and what it drew once decided.
 pub fn encode_round(r: &Round) -> Vec<u8> {
     let mut w = Writer::default();
     w.u64(r.id);

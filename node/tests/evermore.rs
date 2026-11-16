@@ -178,7 +178,18 @@ fn a_ladder_round_climbs_a_tread_a_block_and_every_book_leaves_by_its_rule() {
             let txs = sim.sign(
                 pending
                     .iter()
-                    .map(|&i| (&seats[i].key, step_off(seats[i].id)))
+                    .map(|&i| {
+                        let id = seats[i].id;
+                        let step = sim.chain.houses.round(id).unwrap().step;
+                        (
+                            &seats[i].key,
+                            Call::HouseAct(HouseAct {
+                                round: id,
+                                step,
+                                action: STEP_OFF,
+                            }),
+                        )
+                    })
                     .collect(),
             );
             let out = sim.block(200, txs);
@@ -370,6 +381,89 @@ fn an_automatic_only_book_cannot_step_off_by_hand() {
         }
     }
     panic!("the test stair never reached a tread before the automatic target");
+}
+
+#[test]
+fn a_step_off_refused_in_the_window_cannot_be_replayed_during_the_climb() {
+    for rejected_step in [0, 7] {
+        let mut sim = sim();
+        let key = sim.local.player_key(0);
+        let txs = sim.sign(vec![(&key, book(evermore::MANUAL as u32, MINE))]);
+        assert!(sim.block(200, txs).receipts[0].ok);
+        let id = sim.chain.kernel.house.next_round - 1;
+        let rejected = sim
+            .sign(vec![(
+                &key,
+                Call::HouseAct(HouseAct {
+                    round: id,
+                    step: rejected_step,
+                    action: STEP_OFF,
+                }),
+            )])
+            .remove(0);
+        assert_eq!(
+            sim.block(200, vec![rejected.clone()]).receipts[0].why,
+            "house/not-now"
+        );
+        assert_eq!(sim.chain.houses.round(id).unwrap().step, rejected_step + 1);
+        assert_eq!(
+            sim.block(200, vec![rejected.clone()]).receipts[0].why,
+            "house/not-now"
+        );
+        assert_eq!(sim.chain.houses.round(id).unwrap().step, rejected_step + 1);
+        let restored = mine_house::Houses::decode(&sim.chain.houses.encode()).unwrap();
+        assert_eq!(restored.round(id).unwrap().step, rejected_step + 1);
+        sim.chain.houses = restored;
+
+        while !matches!(
+            sim.chain.houses.cycle(EVERMORE),
+            Some(LadderCycle::Climb { .. })
+        ) {
+            sim.block(200, vec![]);
+        }
+        sim.block(200, vec![]);
+        assert!(
+            sim.chain
+                .houses
+                .shared(id)
+                .is_some_and(|round| round.rung > 0 && matches!(round.stage, Joining::Climb { .. })),
+            "the fixture must survive its first tread"
+        );
+        assert!(
+            sim.chain.kernel.house_rounds[&id].decided,
+            "a refused action must not leave a drawn book refundable"
+        );
+        let before = &sim.chain.kernel;
+        let inputs = mine_kernel::BlockInputs {
+            height: before.height + 1,
+            time_ms: before.time_ms + 200,
+            beacon: None,
+            seed: [0; 32],
+            items: vec![mine_kernel::Item::Table(
+                mine_kernel::TableInput::HouseReturn { round: id },
+            )],
+        };
+        let (after, effects) = mine_kernel::apply(before, &inputs);
+        mine_kernel::invariants::check_block(before, &after, &effects).unwrap();
+        assert!(after.house_rounds[&id].decided);
+        assert!(!effects
+            .iter()
+            .any(|effect| matches!(effect, mine_kernel::Effect::HouseReturned { round, .. } if *round == id)));
+        let fresh = sim
+            .sign(vec![(
+                &key,
+                Call::HouseAct(HouseAct {
+                    round: id,
+                    step: rejected_step + 1,
+                    action: STEP_OFF,
+                }),
+            )])
+            .remove(0);
+        let out = sim.block(200, vec![rejected, fresh]);
+        assert_eq!(out.receipts[0].why, "house/not-now");
+        assert!(out.receipts[1].ok, "{:?}", out.receipts);
+        assert!(sim.chain.houses.round(id).is_none());
+    }
 }
 
 #[test]
