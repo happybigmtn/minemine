@@ -200,10 +200,13 @@ pub fn bands_from_seed(seed: &mine_core::Hash, round: u64) -> [(u8, u8); 3] {
     draw_bands(&mut draws)
 }
 
+/// A round's three lit bands, each a total and its multiple, in the order they were lit.
+pub type Bands = [(u8, u8); 3];
+
 /// A recorded outcome read: its three levels, and its bands where it carries them. `None` if it
 /// is not one the game draws: three levels of 1 to 6, then nothing or three bands of distinct
 /// totals of 4 to 17, each with a multiple of [`BANDS`].
-pub fn read(outcome: &[u8]) -> Option<([u8; 3], Option<[(u8, u8); 3]>)> {
+pub fn read(outcome: &[u8]) -> Option<([u8; 3], Option<Bands>)> {
     let d: [u8; 3] = outcome.get(..3)?.try_into().ok()?;
     if !d.iter().all(|x| (1..=6).contains(x)) {
         return None;
@@ -372,9 +375,8 @@ impl Target {
             Target::AnyTriple => triple,
             Target::Triple(n) => triple && dice[0] == n,
             Target::Bright(t) => {
-                return (sum == u32::from(t)).then(|| {
-                    reduce(u128::from(multiple) * bright_return(t) - 100, 100)
-                })
+                return (sum == u32::from(t))
+                    .then(|| reduce(u128::from(multiple) * bright_return(t) - 100, 100))
             }
         };
         win.then(|| self.best())
@@ -945,8 +947,14 @@ mod tests {
 
     #[test]
     fn the_bands_come_from_their_draws_in_order() {
-        assert_eq!(bands_from([0, 0, 0, 10, 0, 16]), Some([(4, 2), (5, 3), (6, 5)]));
-        assert_eq!(bands_from([13, 19, 12, 9, 11, 15]), Some([(17, 10), (16, 2), (15, 3)]));
+        assert_eq!(
+            bands_from([0, 0, 0, 10, 0, 16]),
+            Some([(4, 2), (5, 3), (6, 5)])
+        );
+        assert_eq!(
+            bands_from([13, 19, 12, 9, 11, 15]),
+            Some([(17, 10), (16, 2), (15, 3)])
+        );
         assert_eq!(bands_from([14, 0, 0, 0, 0, 0]), None);
         assert_eq!(bands_from([0, 20, 0, 0, 0, 0]), None);
         assert_eq!(bands_from([0, 0, 0, 0, 12, 0]), None);

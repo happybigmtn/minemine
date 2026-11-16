@@ -92,7 +92,10 @@ fn the_par_sheet_is_the_chains_catalogue_and_its_enumeration() {
     let covered: Vec<u64> = rows.iter().flat_map(|r| r.kinds.clone()).collect();
     assert_eq!(
         covered,
-        cat.iter().map(|e| e.kind).filter(|&k| k < 100).collect::<Vec<_>>(),
+        cat.iter()
+            .map(|e| e.kind)
+            .filter(|&k| k < 100)
+            .collect::<Vec<_>>(),
         "every bet has its row"
     );
     // A stake of 2 makes TOTAL 10's and 11's 13:2 whole.
@@ -324,10 +327,7 @@ fn band_classes() -> Vec<([(u8, u8); 3], u128)> {
                     for &(mb, wb) in &pour::BANDS {
                         for &(mc, wc) in &pour::BANDS {
                             // The three orders a set can be drawn in, twice over: 6 ways.
-                            out.push((
-                                [(a, ma), (b, mb), (c, mc)],
-                                6 * u128::from(wa * wb * wc),
-                            ));
+                            out.push(([(a, ma), (b, mb), (c, mc)], 6 * u128::from(wa * wb * wc)));
                         }
                     }
                 }
@@ -449,13 +449,18 @@ fn the_bright_sheet_is_the_chains_catalogue_and_its_enumeration() {
         assert_eq!(e.label, format!("Bright total {t}"));
         assert_eq!((e.edge.num, e.edge.den), row.c, "{}", e.label);
         // The plain figure, and the x10 top that the catalogue's pay and the limits read.
-        assert_eq!(reduced(pour::bright_return(t), 100), row.plain, "{}", e.label);
+        assert_eq!(
+            reduced(pour::bright_return(t), 100),
+            row.plain,
+            "{}",
+            e.label
+        );
         let (p, pq) = target(row.kind).unwrap().best();
         assert_eq!(reduced(p + pq, pq), row.top, "{}", e.label);
         assert_eq!(reduced(10 * row.plain.0, row.plain.1), row.top);
         assert_eq!(e.ratio, Some((p, pq)));
         assert_eq!(e.pays, p.div_ceil(pq));
-        assert!(e.pays + 1 <= mine_kernel::house::TOP_RETURN);
+        assert!(e.pays < mine_kernel::house::TOP_RETURN);
         assert_eq!(wins[i], row.wins, "{}", e.label);
         assert_eq!(reduced(back[i], stake * whole), row.ret, "{}", e.label);
         assert_eq!(
@@ -469,11 +474,21 @@ fn the_bright_sheet_is_the_chains_catalogue_and_its_enumeration() {
         assert_eq!(l.edge, e.edge);
         assert_eq!(l.max_profit, e.pays);
         assert_eq!(l.outcomes.len(), 6);
-        assert_eq!(l.outcomes.len(), law[i].len(), "{}: every net in the law", e.label);
+        assert_eq!(
+            l.outcomes.len(),
+            law[i].len(),
+            "{}: every net in the law",
+            e.label
+        );
         let mults = [1u128, 2, 3, 5, 10];
         for (j, (pr, net)) in l.outcomes.iter().enumerate() {
             let ways = law[i].get(&(net.num, net.den)).copied().unwrap_or(0);
-            assert_eq!(reduced(ways, whole), (pr.num, pr.den), "{}: net {net:?}", e.label);
+            assert_eq!(
+                reduced(ways, whole),
+                (pr.num, pr.den),
+                "{}: net {net:?}",
+                e.label
+            );
             if let Some(&m) = mults.get(j) {
                 let r = m * pour::bright_return(t);
                 assert_eq!((net.num, net.den), {
@@ -633,9 +648,7 @@ fn the_seeds_bands_have_the_sheets_chances_and_are_apart_from_the_book() {
     }
     // Each total lit 3 times in 14: 13 degrees of freedom, beyond 0.1% at 34.5.
     let per = (3 * n) as f64 / 14.0;
-    let chi: f64 = (4..=17)
-        .map(|t| (lit[t] as f64 - per).powi(2) / per)
-        .sum();
+    let chi: f64 = (4..=17).map(|t| (lit[t] as f64 - per).powi(2) / per).sum();
     assert!(chi < 34.5, "chi-square {chi}");
     // Multiples 10, 6, 3, 1 in 20: 3 degrees of freedom, beyond 0.1% at 16.3.
     let bands = (3 * n) as f64;
