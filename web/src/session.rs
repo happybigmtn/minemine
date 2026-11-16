@@ -54,6 +54,9 @@ pub const SECRET_NAMESPACE: &[u8] = b"DRAUPNIR_SEAT_SECRET";
 /// the same after a reload, and nobody without the key can make it or test a guess against a seal.
 pub const SEAL_NAMESPACE: &[u8] = b"DRAUPNIR_SEAL_SALT";
 
+/// A browser transaction may land for at most this many blocks after the verified top.
+pub const TX_LIFE_BLOCKS: u64 = 100;
+
 /// What this account has sealed in one sealed phase, until the phase is revealed or lost.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Sealing {
@@ -235,8 +238,16 @@ pub struct Signed {
     pub kind: &'static str,
     /// An action's sequence number, or an opening's round.
     pub number: u64,
+    /// The last height at which the transaction may land.
+    pub until: Option<u64>,
     /// For an action sent as a seal: the engine's phase index it is sealed in.
     pub sealed: Option<u64>,
+}
+
+#[derive(Clone, Copy)]
+struct TxValidity {
+    nonce: u64,
+    until: Option<u64>,
 }
 
 impl Signed {
@@ -247,6 +258,10 @@ impl Signed {
             ("id", Json::from(self.id.as_str())),
             ("kind", Json::from(self.kind)),
             ("number", Json::Int(self.number as i64)),
+            (
+                "until",
+                self.until.map_or(Json::Null, |h| Json::Int(h as i64)),
+            ),
             (
                 "sealed",
                 self.sealed.map_or(Json::Null, |p| Json::Int(p as i64)),
@@ -757,12 +772,16 @@ impl Session {
 
     /// The bytes an owner signs to send `call` for this account at the account's `nonce`, and
     /// the WebAuthn challenge a passkey signs for them.
-    pub fn owner_message(&self, nonce: u64, call: &Call) -> (Vec<u8>, [u8; 32]) {
+    pub fn owner_message(
+        &self,
+        nonce: u64,
+        call: &Call,
+        until: Option<u64>,
+    ) -> (Vec<u8>, [u8; 32]) {
         let chain = self.light.chain_id();
-        (
-            Tx::owner_bytes(&chain, &self.address, nonce, call),
-            Tx::owner_challenge(&chain, &self.address, nonce, call),
-        )
+        let bytes = Tx::owner_bytes_until(&chain, &self.address, nonce, until, call);
+        let challenge = mine_node::wallet::challenge(&bytes);
+        (bytes, challenge)
     }
 
     /// A transaction for this account carrying an owner's proof and its signature, made
@@ -774,13 +793,14 @@ impl Session {
         proof: mine_node::wallet::Proof,
         signature: Vec<u8>,
         kind: &'static str,
+        until: Option<u64>,
     ) -> Signed {
         let tx = Tx {
             signer: self.address,
             session: None,
             owner: Some(proof),
             nonce,
-            until: None,
+            until,
             call,
             signature,
         };
@@ -789,6 +809,7 @@ impl Session {
             id: hex(tx.id().as_ref()),
             kind,
             number: nonce,
+            until,
             sealed: None,
         }
     }
@@ -801,17 +822,34 @@ impl Session {
         call: Call,
         secret: &[u8],
         kind: &'static str,
+        until: Option<u64>,
     ) -> Result<Signed, Error> {
         let key = (secret.len() == 32)
             .then(|| dec::<ed25519::PrivateKey>(secret))
             .flatten()
             .ok_or(Error::BadKey)?;
-        let tx = Tx::sign_owner(&self.light.chain_id(), self.address, &key, nonce, call);
+        let chain = self.light.chain_id();
+        let signature = key.sign(
+            mine_node::wallet::OWNER_NAMESPACE,
+            &Tx::owner_bytes_until(&chain, &self.address, nonce, until, &call),
+        );
+        let tx = Tx {
+            signer: self.address,
+            session: None,
+            owner: Some(mine_node::wallet::Proof::Key {
+                pk: key_of(&key.public_key()),
+            }),
+            nonce,
+            until,
+            call,
+            signature: signature.as_ref().to_vec(),
+        };
         Ok(Signed {
             bytes: tx.encode(),
             id: hex(tx.id().as_ref()),
             kind,
             number: nonce,
+            until,
             sealed: None,
         })
     }
@@ -824,8 +862,15 @@ impl Session {
     /// A call signed by the account's own key, as its owner, in the ordinary form: what a
     /// session whose account is a key on this device, or behind the app's bridge, sends for
     /// anything only an owner may.
-    pub fn sign_as_owner(&self, nonce: u64, call: Call, kind: &'static str) -> Signed {
-        self.sign_owner(nonce, call, kind, nonce)
+    pub fn sign_as_owner(
+        &self,
+        nonce: u64,
+        call: Call,
+        kind: &'static str,
+        until: Option<u64>,
+    ) -> Signed {
+        let owner = self.owner.as_ref().unwrap_or(&self.key);
+        self.sign_with_until(owner, None, TxValidity { nonce, until }, call, kind, nonce)
     }
 
     /// The account: the key's public half.
@@ -836,6 +881,13 @@ impl Session {
     /// The light client.
     pub fn light(&self) -> &Light {
         &self.light
+    }
+
+    /// The last height for a transaction signed at the current verified top.
+    pub fn valid_until(&self) -> Option<u64> {
+        self.light
+            .height()
+            .map(|height| height.saturating_add(TX_LIFE_BLOCKS))
     }
 
     /// The account as last proven, with the height it was proven at.
@@ -936,17 +988,40 @@ impl Session {
         kind: &'static str,
         number: u64,
     ) -> Signed {
+        self.sign_with_until(
+            key,
+            session,
+            TxValidity {
+                nonce,
+                until: self.valid_until(),
+            },
+            call,
+            kind,
+            number,
+        )
+    }
+
+    fn sign_with_until(
+        &self,
+        key: &Signer,
+        session: Option<Key>,
+        validity: TxValidity,
+        call: Call,
+        kind: &'static str,
+        number: u64,
+    ) -> Signed {
+        let TxValidity { nonce, until } = validity;
         let chain = self.light.chain_id();
         let signature = key.sign(
             TX_NAMESPACE,
-            &Tx::signed_bytes(&chain, &self.address, session.as_ref(), nonce, &call),
+            &Tx::signed_bytes_until(&chain, &self.address, session.as_ref(), nonce, until, &call),
         );
         let tx = Tx {
             signer: self.address,
             session,
             owner: None,
             nonce,
-            until: None,
+            until,
             call,
             signature: signature.to_vec(),
         };
@@ -955,6 +1030,7 @@ impl Session {
             id: hex(tx.id().as_ref()),
             kind,
             number,
+            until,
             sealed: None,
         }
     }

@@ -12,6 +12,17 @@ mod mining;
 /// A session behind text.
 pub struct Page(pub Session);
 
+/// The browser's assertion, as hex.
+#[derive(Clone, Copy, Debug)]
+pub struct PasskeyAssertion<'a> {
+    /// Authenticator data.
+    pub auth_data: &'a str,
+    /// Client data.
+    pub client_data: &'a str,
+    /// DER signature.
+    pub signature: &'a str,
+}
+
 fn key(text: &str) -> Result<Key, String> {
     parse_hex(text)
         .and_then(|b| b.try_into().ok())
@@ -291,7 +302,17 @@ impl Page {
     /// account's `nonce`: `{"bytes": …, "challenge": …}`, both hex. A plain key signs the bytes
     /// under `DRAUPNIR_OWNER`; a passkey is asked for an assertion over the challenge.
     pub fn owner_message(&self, call: &str, nonce: u64) -> Result<String, String> {
-        let (bytes, challenge) = self.0.owner_message(nonce, &owner::call(call)?);
+        self.owner_message_until(call, nonce, self.0.valid_until())
+    }
+
+    /// The same challenge with an explicit last height, fixed across the owner's prompt.
+    pub fn owner_message_until(
+        &self,
+        call: &str,
+        nonce: u64,
+        until: Option<u64>,
+    ) -> Result<String, String> {
+        let (bytes, challenge) = self.0.owner_message(nonce, &owner::call(call)?, until);
         Ok(Json::obj([
             ("bytes", Json::from(hex(&bytes))),
             ("challenge", Json::from(hex(&challenge))),
@@ -311,16 +332,38 @@ impl Page {
         client_data: &str,
         signature: &str,
     ) -> Result<String, String> {
+        self.owner_tx_passkey_until(
+            call,
+            nonce,
+            pk,
+            PasskeyAssertion {
+                auth_data,
+                client_data,
+                signature,
+            },
+            self.0.valid_until(),
+        )
+    }
+
+    /// The passkey transaction with the same last height used for its challenge.
+    pub fn owner_tx_passkey_until(
+        &self,
+        call: &str,
+        nonce: u64,
+        pk: &str,
+        assertion: PasskeyAssertion<'_>,
+        until: Option<u64>,
+    ) -> Result<String, String> {
         let parsed = owner::call(call)?;
         let bytes = |text: &str| parse_hex(text).ok_or_else(|| "not hex".to_string());
-        let signature = mine_node::wallet::signature_from_der(&bytes(signature)?)
+        let signature = mine_node::wallet::signature_from_der(&bytes(assertion.signature)?)
             .ok_or_else(|| "not a signature".to_string())?;
         let proof = mine_node::wallet::Proof::Passkey {
             pk: bytes(pk)?
                 .try_into()
                 .map_err(|_| "not a passkey's key".to_string())?,
-            auth_data: bytes(auth_data)?,
-            client_data: bytes(client_data)?,
+            auth_data: bytes(assertion.auth_data)?,
+            client_data: bytes(assertion.client_data)?,
         };
         let kind = owner::kind(&parsed);
         Ok(signed(self.0.owner_tx(
@@ -329,17 +372,29 @@ impl Page {
             proof,
             signature.to_vec(),
             kind,
+            until,
         )))
     }
 
     /// The transaction a plain key that owns this account makes of `call`: `secret` is the
     /// key's 32 bytes, hex (a secret phrase's key, an exported key). It is used and not kept.
     pub fn owner_tx_key(&self, call: &str, nonce: u64, secret: &str) -> Result<String, String> {
+        self.owner_tx_key_until(call, nonce, secret, self.0.valid_until())
+    }
+
+    /// A plain owner's transaction with an explicit last height.
+    pub fn owner_tx_key_until(
+        &self,
+        call: &str,
+        nonce: u64,
+        secret: &str,
+        until: Option<u64>,
+    ) -> Result<String, String> {
         let parsed = owner::call(call)?;
         let secret = parse_hex(secret).ok_or_else(|| Error::BadKey.text())?;
         let kind = owner::kind(&parsed);
         self.0
-            .owner_tx_by_key(nonce, parsed, &secret, kind)
+            .owner_tx_by_key(nonce, parsed, &secret, kind, until)
             .map(signed)
             .map_err(|e| e.text())
     }
@@ -347,9 +402,19 @@ impl Page {
     /// The transaction the account's own key makes of `call`, in the ordinary form: for an
     /// account that is a key on this device or behind the app's bridge.
     pub fn owner_tx_own(&self, call: &str, nonce: u64) -> Result<String, String> {
+        self.owner_tx_own_until(call, nonce, self.0.valid_until())
+    }
+
+    /// The account key's transaction with an explicit last height.
+    pub fn owner_tx_own_until(
+        &self,
+        call: &str,
+        nonce: u64,
+        until: Option<u64>,
+    ) -> Result<String, String> {
         let parsed = owner::call(call)?;
         let kind = owner::kind(&parsed);
-        Ok(signed(self.0.sign_as_owner(nonce, parsed, kind)))
+        Ok(signed(self.0.sign_as_owner(nonce, parsed, kind, until)))
     }
 
     /// The call that adds the plain key whose 32 bytes are `secret` (hex) as an owner of this
@@ -529,6 +594,8 @@ impl Page {
                                 ("tips", Json::from(k.tips.to_string())),
                                 ("expires", Json::Int(k.expires as i64)),
                                 ("nonce", Json::Int(k.nonce as i64)),
+                                ("spent", Json::from(k.spent.to_string())),
+                                ("tipped", Json::from(k.tipped.to_string())),
                             ])
                         });
                         Json::obj([

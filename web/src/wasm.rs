@@ -1,5 +1,5 @@
 //! [`Page`] exported to JavaScript. Nothing is decided here.
-use crate::page::{owner, Page};
+use crate::page::{owner, Page, PasskeyAssertion};
 use wasm_bindgen::prelude::*;
 
 mod casino;
@@ -70,8 +70,17 @@ impl WebSession {
 
     /// What an owner signs to send `call` at the account's `nonce`: `{bytes, challenge}`, hex.
     #[wasm_bindgen(js_name = ownerMessage)]
-    pub fn owner_message(&self, call: &str, nonce: f64) -> Result<String, JsError> {
-        js(self.0.owner_message(call, nonce as u64))
+    pub fn owner_message(
+        &self,
+        call: &str,
+        nonce: f64,
+        until: Option<f64>,
+    ) -> Result<String, JsError> {
+        js(self.0.owner_message_until(
+            call,
+            nonce as u64,
+            until.map(|h| h as u64).or(self.0 .0.valid_until()),
+        ))
     }
 
     /// The transaction a passkey's assertion makes of `call`.
@@ -84,22 +93,51 @@ impl WebSession {
         auth_data: &str,
         client_data: &str,
         signature: &str,
+        until: Option<f64>,
     ) -> Result<String, JsError> {
-        js(self
-            .0
-            .owner_tx_passkey(call, nonce as u64, pk, auth_data, client_data, signature))
+        js(self.0.owner_tx_passkey_until(
+            call,
+            nonce as u64,
+            pk,
+            PasskeyAssertion {
+                auth_data,
+                client_data,
+                signature,
+            },
+            until.map(|h| h as u64).or(self.0 .0.valid_until()),
+        ))
     }
 
     /// The transaction a plain key that owns this account makes of `call`.
     #[wasm_bindgen(js_name = ownerTxKey)]
-    pub fn owner_tx_key(&self, call: &str, nonce: f64, secret: &str) -> Result<String, JsError> {
-        js(self.0.owner_tx_key(call, nonce as u64, secret))
+    pub fn owner_tx_key(
+        &self,
+        call: &str,
+        nonce: f64,
+        secret: &str,
+        until: Option<f64>,
+    ) -> Result<String, JsError> {
+        js(self.0.owner_tx_key_until(
+            call,
+            nonce as u64,
+            secret,
+            until.map(|h| h as u64).or(self.0 .0.valid_until()),
+        ))
     }
 
     /// The transaction the account's own key makes of `call`, in the ordinary form.
     #[wasm_bindgen(js_name = ownerTxOwn)]
-    pub fn owner_tx_own(&self, call: &str, nonce: f64) -> Result<String, JsError> {
-        js(self.0.owner_tx_own(call, nonce as u64))
+    pub fn owner_tx_own(
+        &self,
+        call: &str,
+        nonce: f64,
+        until: Option<f64>,
+    ) -> Result<String, JsError> {
+        js(self.0.owner_tx_own_until(
+            call,
+            nonce as u64,
+            until.map(|h| h as u64).or(self.0 .0.valid_until()),
+        ))
     }
 
     /// The call that adds a plain key as an owner of this account, with its agreement.
@@ -294,6 +332,12 @@ impl WebSession {
 #[wasm_bindgen(js_name = publicKeyOf)]
 pub fn public_key_of(secret: &str) -> Result<String, JsError> {
     js(Page::public_of(secret))
+}
+
+/// The number of blocks a browser transaction remains valid after the verified top.
+#[wasm_bindgen(js_name = txLifeBlocks)]
+pub fn tx_life_blocks() -> f64 {
+    crate::session::TX_LIFE_BLOCKS as f64
 }
 
 /// How the pool is split by place at a table of `game` with `seats`, in basis points, as JSON:
