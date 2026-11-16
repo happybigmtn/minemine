@@ -41,7 +41,7 @@
 //!   account, and what got away is owed, never more than the key earned honestly before.
 
 use crate::effect::{Effect, Refusal, Returned};
-use crate::num::{add, div_rem_wide, mul_div, mul_wide, part, sub, Amount};
+use crate::num::{add, div_rem_wide, mul_div, mul_wide, part, Amount};
 use crate::params::HouseParams;
 use crate::state::{EdgeAccount, Exposure, HouseBank, HouseRound, Queued, SharedRound, State};
 use crate::types::{AccountId, GameId};
@@ -742,12 +742,15 @@ fn accrue(units: Amount, delta: u128) -> (Amount, u128) {
 /// work is one step for each pending entry, and an account has at most one entry a day.
 pub fn settled(a: &EdgeAccount, index: u128, closes: &crate::store::Map<u64, u128>) -> EdgeAccount {
     let mut a = a.clone();
+    // `accrue` answers `u128::MAX` when `units x delta / 10^18` has no 128-bit answer. No honest
+    // close reaches it (a whole account's accrual is inside what the index committed, far below
+    // 2^128), but a saturated sum must not panic here: the claim pays only what was committed.
     let add_accrual = |a: &mut EdgeAccount, (q, r): (Amount, u128)| {
-        a.accrued = add(a.accrued, q);
+        a.accrued = a.accrued.saturating_add(q);
         a.accrued_frac += r;
         if a.accrued_frac >= SCALE {
             a.accrued_frac -= SCALE;
-            a.accrued = add(a.accrued, 1);
+            a.accrued = a.accrued.saturating_add(1);
         }
     };
     let since = accrue(a.eligible, index - a.checkpoint);
@@ -962,17 +965,18 @@ fn close(s: &mut State, day: u64, first: bool, fx: &mut Vec<Effect>) {
 pub(crate) fn claim(s: &mut State, who: AccountId, fx: &mut Vec<Effect>) -> Result<(), Refusal> {
     let a = s.house_edge.get(&who).ok_or(Refusal::ZeroAmount)?;
     let mut a = settled(a, s.house.index, &s.house_closes);
+    // What the index committed, less what was claimed, is the most any account can be paid: an
+    // accrual past it (`accrue` saturating at `u128::MAX`) is reachable only through an index no
+    // honest close produces, and pays what is left rather than panicking on `claimed > committed`.
+    let amount = a.accrued.min(s.house.committed.saturating_sub(s.house.claimed));
     // A refused claim changes nothing, not even the account's checkpoint.
-    if a.accrued == 0 {
+    if amount == 0 {
         return Err(Refusal::ZeroAmount);
     }
-    let amount = a.accrued;
     a.accrued = 0;
     a.claimed = add(a.claimed, amount);
     s.house_edge.insert(who, a);
     s.house.claimed = add(s.house.claimed, amount);
-    // Unreachable short of a broken index: every claim is inside what closes committed.
-    let _ = sub(s.house.committed, s.house.claimed);
     s.credit(who, amount);
     fx.push(Effect::HouseClaimed {
         account: who,
