@@ -337,6 +337,10 @@ pub struct SharedRound {
     /// back alone: the round goes back whole or not at all, so `staked` and `returns` are
     /// always exactly its open and settled books' (CASINO-GRILL finding 10).
     pub settled: u32,
+    /// The latest hour in which a book joined.
+    pub hour: u64,
+    /// The part of this round's exposure counted toward A2 in `hour`.
+    pub hour_profit: Amount,
 }
 
 impl SharedRound {

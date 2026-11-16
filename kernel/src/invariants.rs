@@ -175,6 +175,9 @@ fn check_house(s: &State) -> Result<(), Breach> {
     }
     let mut open: Amount = 0;
     let mut tables: BTreeMap<crate::types::GameId, Amount> = BTreeMap::new();
+    let now = crate::house::hour_at(s.params.genesis_ms, s.time_ms);
+    let mut shared_hour: Amount = 0;
+    let mut table_hours: BTreeMap<crate::types::GameId, Amount> = BTreeMap::new();
     // Each open shared round's open books: how many, and what they staked.
     let mut books: BTreeMap<u64, (u32, Amount)> = BTreeMap::new();
     for (id, round) in &s.house_rounds {
@@ -211,6 +214,14 @@ fn check_house(s: &State) -> Result<(), Breach> {
         if sh.returns.is_empty() || sh.exposure < sh.worst() {
             return bad("a shared round's exposure is below what its books can win");
         }
+        if sh.hour > now || sh.hour_profit > sh.exposure {
+            return bad("a shared round's hour charge is outside its exposure");
+        }
+        if sh.hour == now {
+            shared_hour = add(shared_hour, sh.hour_profit);
+            let table_hour = table_hours.entry(sh.game).or_insert(0);
+            *table_hour = add(*table_hour, sh.hour_profit);
+        }
         // Its books, open and settled, win at most its exposure on the one outcome they share,
         // net of what the settled ones lost.
         if sh.lost > add(sh.exposure, sh.won) {
@@ -224,6 +235,18 @@ fn check_house(s: &State) -> Result<(), Breach> {
     }
     if open != bank.open_profit {
         return bad("open exposure is not the open books'");
+    }
+    if shared_hour > 0 && (bank.hour != now || bank.hour_profit < shared_hour) {
+        return bad("the casino's hour charge omits open shared rounds");
+    }
+    for (game, amount) in table_hours {
+        if amount > 0
+            && s.house_tables
+                .get(&game)
+                .is_none_or(|table| table.hour != now || table.hour_profit < amount)
+        {
+            return bad("a table's hour charge omits open shared rounds");
+        }
     }
     for (game, t) in &s.house_tables {
         if t.open != tables.get(game).copied().unwrap_or(0) {
