@@ -195,6 +195,13 @@ impl WebSession {
         self.0.watch()
     }
 
+    /// Have every block's message prove the account's ring too, so a session key's terms and
+    /// nonce are known at the top without a read. Resubscribe after changing it.
+    #[wasm_bindgen(js_name = watchRing)]
+    pub fn watch_ring(&mut self, on: bool) {
+        self.0.watch_ring(on);
+    }
+
     /// Check a gateway's description; the rules it proves.
     pub fn describe(&mut self, description: &str) -> Result<String, JsError> {
         js(self.0.describe(description))
@@ -334,10 +341,17 @@ pub fn public_key_of(secret: &str) -> Result<String, JsError> {
     js(Page::public_of(secret))
 }
 
-/// The number of blocks a browser transaction remains valid after the verified top.
+/// The number of blocks an owner's transaction remains valid after the verified top.
 #[wasm_bindgen(js_name = txLifeBlocks)]
 pub fn tx_life_blocks() -> f64 {
     crate::session::TX_LIFE_BLOCKS as f64
+}
+
+/// The number of blocks a transaction the key that signs play signs remains valid after the
+/// verified top: a bet, an act, a buy-in.
+#[wasm_bindgen(js_name = playLifeBlocks)]
+pub fn play_life_blocks() -> f64 {
+    crate::session::PLAY_LIFE_BLOCKS as f64
 }
 
 /// How the pool is split by place at a table of `game` with `seats`, in basis points, as JSON:
