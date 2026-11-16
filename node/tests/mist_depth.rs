@@ -58,6 +58,7 @@ fn book(bets: &[Bet]) -> Call {
     Call::HouseBet(HouseBet {
         game: DRAGON_TIGER,
         bets: bets.to_vec(),
+        hand: None,
     })
 }
 

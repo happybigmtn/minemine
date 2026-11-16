@@ -364,6 +364,7 @@ fn fit(cues: Vec<Cue>, ms: i64) -> Vec<Cue> {
         .collect()
 }
 
+#[allow(clippy::float_arithmetic)]
 fn open_cues(opened: &[Option<Play>], phase_ms: i64) -> Vec<Cue> {
     // `Math.min(130, Math.floor(phaseMs * 0.8 / n))` in the TypeScript.
     let n = (opened.len() as f64).max(1.0);
@@ -390,6 +391,7 @@ const LEVELS: f64 = 13.0;
 const DROP_MS: f64 = 90.0;
 
 /// `Math.round` for the non-negative times here: a half rounds up.
+#[allow(clippy::float_arithmetic)]
 fn js_round(x: f64) -> i64 {
     (x + 0.5).floor() as i64
 }
@@ -406,6 +408,7 @@ struct TurnPlan {
     strike: f64,
 }
 
+#[allow(clippy::float_arithmetic)]
 fn plan(dragon: i64, tiger: i64, turn_ms: i64) -> TurnPlan {
     let winner = if dragon > tiger {
         Side::Dragon
@@ -422,7 +425,7 @@ fn plan(dragon: i64, tiger: i64, turn_ms: i64) -> TurnPlan {
     let full = turn_ms >= 3900;
     let hold = if full { 400.0 } else { (t * 0.09).min(250.0) };
     let fall_ms = if full { 400.0 } else { (t * 0.11).min(300.0) };
-    let even = ((t - 300.0 - hold - fall_ms) / LEVELS).min(150.0).max(0.0);
+    let even = ((t - 300.0 - hold - fall_ms) / LEVELS).clamp(0.0, 150.0);
     let step_of = |i: i64| {
         if full {
             240.0 - 7.0 * (i - 1) as f64
@@ -445,6 +448,7 @@ fn plan(dragon: i64, tiger: i64, turn_ms: i64) -> TurnPlan {
     }
 }
 
+#[allow(clippy::float_arithmetic)]
 fn turn_cues(out: &Outcome, phase_ms: i64) -> Vec<Cue> {
     let p = plan(out.dragon, out.tiger, phase_ms);
     let turned = |side: Side| {
@@ -470,6 +474,7 @@ fn turn_cues(out: &Outcome, phase_ms: i64) -> Vec<Cue> {
 
 /// The pay beat follows the pour: the first 1.8 s (at the default 3.8 s pay), then each winner's
 /// light rises on the gauge. At a shorter pay it is shorter.
+#[allow(clippy::float_arithmetic)]
 fn pay_cues(out: &Outcome, phase_ms: i64) -> Vec<Cue> {
     let k = (phase_ms as f64 / 3800.0).min(1.0);
     let land = js_round(1800.0 * k);

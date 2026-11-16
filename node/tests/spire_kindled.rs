@@ -56,6 +56,7 @@ fn book(bets: &[Bet]) -> Call {
     Call::HouseBet(HouseBet {
         game: ROULETTE,
         bets: bets.to_vec(),
+        hand: None,
     })
 }
 

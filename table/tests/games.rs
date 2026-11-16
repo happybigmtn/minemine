@@ -180,7 +180,7 @@ fn a_sealed_phase_takes_seals_and_then_what_was_sealed() {
         // not reveal its seal.
         let mut reveals = Vec::new();
         let mut sends = Vec::new();
-        let play = |seat: usize| format!("{}{}", if seat % 2 == 0 { 'd' } else { 't' }, rounds + 1);
+        let play = |seat: usize| format!("{}{}", if seat.is_multiple_of(2) { 'd' } else { 't' }, rounds + 1);
         for (seat, key) in keys.iter().enumerate().take(4) {
             let salt = keccak256(&[seat as u8, rounds as u8]);
             let (seal, reveal) =
