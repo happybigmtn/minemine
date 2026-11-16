@@ -277,7 +277,10 @@ impl Proof {
             Some(part)
         };
         let count = u32::from_be_bytes(take(4)?.try_into().ok()?) as usize;
-        if count > data.len() {
+        // Each entry costs at least 34 bytes (a two-byte key length, the key, 32 bytes of
+        // value hash) and the siblings are fixed, so a count the bytes cannot hold is
+        // refused before anything is reserved for it.
+        if count > data.len().saturating_sub(4 + DEPTH as usize * 32) / 34 {
             return None;
         }
         let mut bucket = Vec::with_capacity(count);

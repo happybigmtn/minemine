@@ -321,7 +321,7 @@ fn read_frame(reader: &mut impl Read, partial: &mut Option<Vec<u8>>) -> Incoming
     }
     let control = opcode >= 8;
     let carried = partial.as_ref().map_or(0, Vec::len) as u64;
-    if len + carried > MAX_MESSAGE as u64 || (control && (len > 125 || !fin)) {
+    if len.saturating_add(carried) > MAX_MESSAGE as u64 || (control && (len > 125 || !fin)) {
         return Incoming::Close;
     }
     let mut mask = [0u8; 4];
@@ -655,6 +655,7 @@ impl Hub {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
 
     fn hex20(bytes: [u8; 20]) -> String {
         bytes.iter().map(|b| format!("{b:02x}")).collect()
@@ -850,6 +851,64 @@ mod tests {
             ],
         };
         assert_eq!(doors.client(proxy, &two_lines), phone);
+    }
+
+    proptest! {
+        /// Any bytes at all as a stream of frames: the parser answers, pings or closes, and
+        /// never panics (HANDOFF.md section 7, item 29).
+        #[test]
+        fn read_frame_never_panics_on_any_bytes(
+            bytes in proptest::collection::vec(any::<u8>(), 0..4096),
+        ) {
+            let mut rest = bytes.as_slice();
+            let mut partial = None;
+            for _ in 0..16 {
+                if rest.is_empty()
+                    || matches!(read_frame(&mut rest, &mut partial), Incoming::Close)
+                {
+                    break;
+                }
+            }
+        }
+
+        /// Well-formed masked frames of every opcode and boundary, strung together:
+        /// fragments, pings, pongs, closes and reserved opcodes.
+        #[test]
+        fn framed_messages_never_panic(
+            frames in proptest::collection::vec(
+                (any::<bool>(), 0u8..16, proptest::collection::vec(any::<u8>(), 0..700)),
+                0..8,
+            ),
+        ) {
+            let mut bytes = Vec::new();
+            for (fin, opcode, payload) in &frames {
+                bytes.extend_from_slice(&masked(*fin, *opcode, payload));
+            }
+            let mut rest = bytes.as_slice();
+            let mut partial = None;
+            for _ in 0..32 {
+                if rest.is_empty()
+                    || matches!(read_frame(&mut rest, &mut partial), Incoming::Close)
+                {
+                    break;
+                }
+            }
+        }
+    }
+
+    /// A frame whose 64-bit length, added to the bytes an unfinished message already holds,
+    /// overflows: refused as a close, not a panic (found fuzzing `read_frame`, item 29).
+    #[test]
+    fn a_length_that_overflows_with_the_bytes_held_is_refused() {
+        let mut partial = Some(vec![0u8]);
+        // fin, text, masked, the 64-bit length form; then u64::MAX and the mask.
+        let mut frame = vec![0x81, 0xFF];
+        frame.extend_from_slice(&u64::MAX.to_be_bytes());
+        frame.extend_from_slice(&[0, 0, 0, 0]);
+        assert_eq!(
+            read_frame(&mut frame.as_slice(), &mut partial),
+            Incoming::Close
+        );
     }
 
     #[test]
