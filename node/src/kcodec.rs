@@ -432,6 +432,7 @@ pub fn tx_body(w: &mut Writer, body: &TxBody) {
             shared,
             returns,
             feed,
+            hand,
         } => {
             w.u8(25);
             w.u64(*round);
@@ -451,6 +452,13 @@ pub fn tx_body(w: &mut Writer, body: &TxBody) {
             }
             amounts(w, returns);
             w.u128(*feed);
+            match hand {
+                None => w.u8(0),
+                Some(h) => {
+                    w.u8(1);
+                    w.u64(*h);
+                }
+            }
         }
 
         TxBody::HouseClaim => w.u8(26),
@@ -780,6 +788,11 @@ pub fn read_tx_body(r: &mut Reader<'_>) -> Option<TxBody> {
             },
             returns: read_amounts(r)?,
             feed: r.u128()?,
+            hand: match r.u8()? {
+                0 => None,
+                1 => Some(r.u64()?),
+                _ => return None,
+            },
         },
 
         26 => TxBody::HouseClaim,
@@ -1783,6 +1796,11 @@ pub fn house_round(x: &mine_kernel::HouseRound) -> Vec<u8> {
     }
     w.bool(x.long);
     w.u128(x.feed);
+    // The hand a book joined, last, only for one that did: every other leaf is as before.
+    if let Some(h) = x.hand {
+        w.u8(1);
+        w.u64(h);
+    }
     w.0
 }
 
@@ -1859,6 +1877,14 @@ pub fn read_house_round(bytes: &[u8]) -> Option<mine_kernel::HouseRound> {
         },
         long: r.bool()?,
         feed: r.u128()?,
+        hand: if r.done() {
+            None
+        } else {
+            match r.u8()? {
+                1 => Some(r.u64()?),
+                _ => return None,
+            }
+        },
     };
     r.done().then_some(x)
 }

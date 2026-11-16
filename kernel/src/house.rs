@@ -163,6 +163,28 @@ pub struct Book {
     /// What it pays its game's jackpot pool on top of its stake: exactly its pool's feed of the
     /// stake, or zero at a game with no pool (`jackpot.rs`).
     pub feed: Amount,
+    /// The hand it joins (Ridge), by the number of the hand's first book.
+    pub hand: Option<u64>,
+}
+
+/// What the open books of a hand other than a new one can win together, and whether any holds a
+/// long shot: the hand's first book (`id`) and every book that joined it, all the account's at
+/// the game. `None` if a book of the hand is another account's, another game's, or of a shared
+/// round: a hand is one player's.
+fn hand_exposure(s: &State, who: AccountId, game: GameId, id: u64) -> Option<(Amount, bool)> {
+    let mut sum: Amount = 0;
+    let mut long = false;
+    for (r, x) in s.house_rounds.iter() {
+        if *r != id && x.hand != Some(id) {
+            continue;
+        }
+        if x.account != who || x.game != game || x.shared.is_some() {
+            return None;
+        }
+        sum = sum.checked_add(x.max_profit)?;
+        long |= x.long;
+    }
+    Some((sum, long))
 }
 
 /// The A2 counts an hour carries: what was accepted in it, or zero for an older hour.
@@ -261,6 +283,17 @@ pub(crate) fn bet(s: &mut State, who: AccountId, b: &Book) -> Result<(), Refusal
     // here from the books this kernel accepted and this one (CASINO-GRILL finding 6).
     let hour = hour_of(s);
     let (whole, added, long, joined) = match b.shared {
+        // A book that joins a hand: A1 judges it with every open book of the hand, which watch
+        // the same rolls, and at 0.5% if any of them holds a long shot; it adds its own maximum
+        // profit to A2 to A4.
+        None if b.returns.is_empty() && b.hand.is_some() => {
+            let id = b.hand.unwrap_or(round);
+            let (others, long) = hand_exposure(s, who, b.game, id).ok_or(Refusal::HouseRound)?;
+            let whole = others
+                .checked_add(b.max_profit)
+                .ok_or(Refusal::HouseStake)?;
+            (whole, b.max_profit, long || b.long, None)
+        }
         None if b.returns.is_empty() => (b.max_profit, b.max_profit, b.long, None),
         None => return Err(Refusal::HouseStake),
         Some(id) => {
@@ -351,6 +384,7 @@ pub(crate) fn bet(s: &mut State, who: AccountId, b: &Book) -> Result<(), Refusal
             shared: b.shared,
             long: b.long,
             feed: b.feed,
+            hand: b.hand,
         },
     );
     Ok(())

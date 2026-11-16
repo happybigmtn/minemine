@@ -128,6 +128,63 @@ fn a_page_bets_reads_the_house_and_settles_its_edge_from_proven_leaves() {
         over.get("cost").and_then(Json::as_str),
         Some("100000000000000000")
     );
+    // The page's replay with the strike (the chain digest's finding 4): DAY STRUCK 5 and DAY 1 at
+    // 1 MINE each, struck x5, ridden on DAY and won, then taken. The struck bet is worth 5 x 1.71
+    // after the first flip and rides at 5 x 7/200 a unit; the round's C is the acceptance's and both
+    // rides', the struck one's at x5; it returns 5 x 3.35 and 3.84.
+    let pair = r#"[{"kind":101,"amount":"5000000000000000000"},{"kind":1,"amount":"1000000000000000000"}]"#;
+    let first = Json::parse(&Page::casino_equinox_struck(pair, "0x00", "[5]")).unwrap();
+    assert_eq!(first.get("strike"), Some(&Json::Int(5)));
+    let lamps = first.get("lamps").unwrap().as_arr().unwrap();
+    assert_eq!(lamps[0].get("struck"), Some(&Json::Bool(true)));
+    assert_eq!(
+        lamps[0].get("worth").and_then(Json::as_str),
+        Some(
+            (5u128 * 5 * 10u128.pow(18) * 171 / 100)
+                .to_string()
+                .as_str()
+        )
+    );
+    assert_eq!(
+        lamps[0].get("rideEdge").and_then(Json::as_str),
+        Some("7/40")
+    );
+    // Without the strike the same round reads unstruck, which is what the page reported before.
+    let plain = Json::parse(&Page::casino_equinox(pair, "0x00")).unwrap();
+    assert_eq!(
+        plain.get("lamps").unwrap().as_arr().unwrap()[0]
+            .get("worth")
+            .and_then(Json::as_str),
+        Some((5u128 * 10u128.pow(18) * 171 / 100).to_string().as_str())
+    );
+    assert_eq!(
+        Page::casino_equinox_struck(pair, "0x00", "[]"),
+        Page::casino_equinox(pair, "0x00")
+    );
+    let taken = Json::parse(&Page::casino_equinox_struck(pair, "0x00110010ff", "[5]")).unwrap();
+    let mine = 10u128.pow(18);
+    let want_c = 5 * mine * 253 / 10_000 + mine / 50 + 5 * mine * 7 / 40 + mine / 25;
+    assert_eq!(taken.get("done"), Some(&Json::Bool(true)));
+    assert_eq!(
+        taken.get("cost").and_then(Json::as_str),
+        Some(want_c.to_string().as_str())
+    );
+    assert_eq!(
+        taken.get("returned").and_then(Json::as_str),
+        Some(
+            (5 * 5 * mine * 335 / 100 + mine * 384 / 100)
+                .to_string()
+                .as_str()
+        )
+    );
+    // A strike that is not a list of multiples, or more of them than the game has tables, is an
+    // error, not a round.
+    for bad in ["5", "[-1]", "[2,3]", "x"] {
+        assert!(Json::parse(&Page::casino_equinox_struck(pair, "0x00", bad))
+            .unwrap()
+            .get("error")
+            .is_some());
+    }
     assert!(Json::parse(&Page::casino_equinox("[]", "0x00"))
         .unwrap()
         .get("error")
@@ -473,6 +530,7 @@ fn a_page_gives_and_takes_at_the_hearth_glows_and_tips_and_reads_its_day_from_pr
     // same game beside it.
     let bets = r#"[{"kind":37,"amount":"1000000000000000000"}]"#;
     let theirs = Call::HouseBet(mine_house::HouseBet {
+        hand: None,
         game: mine_house::games::ROULETTE,
         bets: vec![mine_house::Bet {
             kind: 0,
@@ -771,4 +829,98 @@ fn the_page_reads_the_passkey_ceiling_from_proven_leaves() {
             Some(kernel.buy_in(0).unwrap().to_string().as_str())
         );
     }
+}
+
+/// Ridge's hand from a page: a book opens the hand, its leaf proven with its story; a signed join
+/// lands in it; a joined book with a press replays in the page by the chain's rules.
+#[test]
+fn a_page_reads_a_ridge_hand_from_its_proven_leaf_and_joins_it() {
+    let mut world = World::new(local());
+    let key = world.sim.local.player_key(1);
+    let address = key_of(&key.public_key());
+    let who = mine_kernel::AccountId(address);
+    let mut page = Page::new(&world.anchor(), &key_hex(&key)).unwrap();
+    page.describe(&world.description().canonical()).unwrap();
+    let sub = Subscription {
+        on: true,
+        full: true,
+        watch: page.0.watch(),
+        ..Subscription::default()
+    };
+    let step = |world: &mut World, page: &mut Page, txs: Vec<Tx>| {
+        let message = block_message(&world.step(txs, true), &sub);
+        page.block(&message.canonical());
+    };
+    step(&mut world, &mut page, Vec::new());
+    // A Don't Pass and BEACONS: a hand that lasts to its seven-out.
+    let bets =
+        r#"[{"kind":1,"amount":"1000000000000000000"},{"kind":36,"amount":"1000000000000000000"}]"#;
+    let nonce = world.sim.chain.kernel.accounts[&who].nonce;
+    let tx = tx_of(&page.house_bet(102, bets, nonce).unwrap());
+    step(&mut world, &mut page, vec![tx]);
+    let hand = world.sim.chain.kernel.house.next_round - 1;
+    for _ in 0..3 {
+        step(&mut world, &mut page, Vec::new());
+    }
+    let k = page.casino_key("hand", hand, "").unwrap();
+    assert_eq!(
+        parse_hex(&k).unwrap(),
+        mine_node::exec::house_key(&mine_house::state::hand_key(hand))
+    );
+    let read = page.read_casino("hand", hand, "", &reply(&world, &k));
+    assert_eq!(field(&read, &["status"]).as_str(), Some("proven"), "{read}");
+    assert_eq!(
+        field(&read, &["leaf", "id"]).as_str(),
+        Some(hand.to_string().as_str())
+    );
+    let rolls = field(&read, &["leaf", "story", "rolls"]);
+    assert_eq!(rolls.as_arr().map(|r| r.len()), Some(1), "the come-out");
+    let h = world.sim.chain.houses.hand(hand).unwrap().clone();
+    assert_eq!(
+        field(&read, &["leaf", "beganHeight"]).as_str(),
+        Some(h.began_height.to_string().as_str())
+    );
+    // A signed join of the hand: a book with the hand, landed in it.
+    let nonce = world.sim.chain.kernel.accounts[&who].nonce;
+    let join = r#"[{"kind":4,"amount":"1000000000000000000"}]"#;
+    let tx = tx_of(&page.house_join(102, hand, join, nonce).unwrap());
+    assert!(matches!(&tx.call, Call::HouseBet(b) if b.hand == Some(hand)));
+    step(&mut world, &mut page, vec![tx]);
+    let h = world.sim.chain.houses.hand(hand).unwrap().clone();
+    assert_eq!(h.rounds.len(), 2, "the Field joined the hand");
+    // A YES 6 PRESSING joined on a point of 5, won on a 6, pressed, then lost to the seven-out:
+    // the page replays it as the chain does, the press kept aside.
+    let pressing = r#"[{"kind":48,"amount":"6000000000000000000"}]"#;
+    // Roll bytes, 6 (a - 1) + (b - 1): 1 + 5, 1 + 4, 3 + 4.
+    let (six, five, seven) = (4u8, 3u8, 15u8);
+    let shown = hex(&[
+        mine_house::games::craps::JOIN,
+        five,
+        mine_house::games::craps::JOIN,
+        six,
+    ]);
+    let won = Json::parse(&Page::casino_craps(pressing, &shown)).unwrap();
+    assert_eq!(won.get("joined").and_then(Json::as_int), Some(1));
+    assert_eq!(won.get("mayPress"), Some(&Json::Bool(true)));
+    let shown = hex(&[
+        mine_house::games::craps::JOIN,
+        five,
+        mine_house::games::craps::JOIN,
+        six,
+        mine_house::games::craps::PRESS,
+        seven,
+    ]);
+    let lost = Json::parse(&Page::casino_craps(pressing, &shown)).unwrap();
+    let lamp = &lost.get("lamps").unwrap().as_arr().unwrap()[0];
+    assert_eq!(lamp.get("presses").and_then(Json::as_int), Some(1));
+    // 6 won 7, 13 back, all pressed (under 24): nothing kept, lost on the 7.
+    assert_eq!(
+        lamp.get("stake").and_then(Json::as_str),
+        Some("13000000000000000000")
+    );
+    assert_eq!(lamp.get("gross").and_then(Json::as_str), Some("0"));
+    assert_eq!(
+        field(&lost.canonical(), &["story", "sevenOut"]),
+        Json::Bool(true)
+    );
 }

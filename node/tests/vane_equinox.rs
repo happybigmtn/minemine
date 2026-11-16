@@ -52,6 +52,7 @@ fn account(key: &ed25519::PrivateKey) -> AccountId {
 
 fn book(game: GameId, bets: &[Bet]) -> Call {
     Call::HouseBet(HouseBet {
+        hand: None,
         game,
         bets: bets.to_vec(),
     })

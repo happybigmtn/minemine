@@ -11,8 +11,22 @@ impl WebSession {
         js(self.0.house_bet(game, bets, nonce as u64))
     }
 
-    /// A signed choice in an open casino round: Ridge's roll (0), take-down (64 + i) or odds
-    /// (128 + i).
+    /// A signed book joining this account's open hand `hand` (a decimal string): Ridge's bets
+    /// placed between rolls of a hand in progress.
+    #[wasm_bindgen(js_name = houseJoin)]
+    pub fn house_join(
+        &mut self,
+        game: u32,
+        hand: &str,
+        bets: &str,
+        nonce: f64,
+    ) -> Result<String, JsError> {
+        let hand: u64 = hand.parse().map_err(|_| JsError::new("hand"))?;
+        js(self.0.house_join(game, hand, bets, nonce as u64))
+    }
+
+    /// A signed choice in an open casino round: Ridge's roll (0), take-down (64 + i), odds
+    /// (128 + i) or PRESS (176 + i).
     #[wasm_bindgen(js_name = houseAct)]
     pub fn house_act(&mut self, round: f64, step: u32, action: u8) -> String {
         self.0.house_act(round as u64, step, action)
@@ -150,6 +164,13 @@ pub fn casino_span(bets: &str, shown: &str) -> String {
 #[wasm_bindgen(js_name = casinoEquinox)]
 pub fn casino_equinox(bets: &str, shown: &str) -> String {
     Page::casino_equinox(bets, shown)
+}
+
+/// An Equinox round replayed with its strike (`[]` for none): a struck flip's worth and ride cost
+/// at the strike's multiple, as the chain pays them.
+#[wasm_bindgen(js_name = casinoEquinoxStruck)]
+pub fn casino_equinox_struck(bets: &str, shown: &str, strike: &str) -> String {
+    Page::casino_equinox_struck(bets, shown, strike)
 }
 
 /// A Ridge (Craps) round replayed by the rules from its book and what it has shown.

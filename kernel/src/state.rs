@@ -303,6 +303,9 @@ pub struct HouseRound {
     /// What it pays its game's jackpot pool, locked beside the stake until it settles: zero at
     /// a game with no pool. Not the house's: it earns no EDGE and is no part of the stake.
     pub feed: Amount,
+    /// The hand it joined, by the number of the hand's first book: none for a book that opened
+    /// its hand or is no part of one.
+    pub hand: Option<u64>,
 }
 
 /// A round that many books join, everyone watching one outcome (`docs/build/HOUSE-API.md`,

@@ -45,6 +45,7 @@ fn account(key: &ed25519::PrivateKey) -> AccountId {
 
 fn book(tread: u32, amount: u128) -> Call {
     Call::HouseBet(HouseBet {
+        hand: None,
         game: EVERMORE,
         bets: vec![Bet {
             kind: u64::from(tread),

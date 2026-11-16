@@ -7,7 +7,7 @@ use crate::games::{self, Bet, QUANTUM};
 use crate::round::{self, Quote};
 use crate::rules::Entry;
 use crate::state::{
-    Gifts, Glow, Joining, LadderCycle, Presence, Record, Round, Shared, Stage, Totals,
+    Gifts, Glow, Hand, Joining, LadderCycle, Presence, Record, Round, Shared, Stage, Totals,
 };
 use mine_core::{hex, Json};
 use mine_kernel::{
@@ -98,6 +98,7 @@ fn law(entry: &Entry) -> Json {
         .or_else(|| crate::games::pour::law(entry.wager))
         .or_else(|| crate::games::dragon_tiger::law(entry.wager))
         .or_else(|| crate::games::zenith::law(entry.wager))
+        .or_else(|| crate::games::roulette::law(entry.wager))
         .map_or(Json::Null, |l| {
             Json::Arr(
                 l.outcomes
@@ -379,6 +380,96 @@ pub fn round(r: &Round) -> Json {
         ),
         ("stage", stage),
         ("strike", strike(&r.strike)),
+        (
+            "hand",
+            r.hand.map_or(Json::Null, |h| Json::Str(h.to_string())),
+        ),
+    ])
+}
+
+/// What a hand of Ridge has come to, from its rolls alone (`craps::story`): every roll in order,
+/// the point now and the roll that set it, the rolls that set and made a point, how often each
+/// total came (the histogram), the different points made (BEACONS) and the Pass Line wins
+/// (CAIRN), and whether it ended at a seven-out. Rolls are counted from the hand's first.
+pub fn story(s: &crate::games::craps::Story) -> Json {
+    let idx = |v: &[usize]| Json::Arr(v.iter().map(|i| Json::Int(*i as i64)).collect());
+    Json::obj([
+        (
+            "rolls",
+            Json::Arr(
+                s.rolls
+                    .iter()
+                    .map(|d| {
+                        Json::Arr(vec![Json::Int(i64::from(d[0])), Json::Int(i64::from(d[1]))])
+                    })
+                    .collect(),
+            ),
+        ),
+        (
+            "puck",
+            s.puck.map_or(Json::Null, |p| Json::Int(i64::from(p))),
+        ),
+        (
+            "pointAt",
+            s.point_at.map_or(Json::Null, |i| Json::Int(i as i64)),
+        ),
+        ("set", idx(&s.set)),
+        ("made", idx(&s.made)),
+        (
+            "totals",
+            Json::obj((2..=12usize).map(|t| {
+                (
+                    [
+                        "", "", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12",
+                    ][t],
+                    Json::Int(i64::from(s.totals[t])),
+                )
+            })),
+        ),
+        (
+            "pointsMade",
+            Json::Arr(
+                crate::games::craps::POINTS
+                    .iter()
+                    .filter(|p| s.points_made & (1 << **p) != 0)
+                    .map(|p| Json::Int(i64::from(*p)))
+                    .collect(),
+            ),
+        ),
+        ("passWins", Json::Int(i64::from(s.pass_wins))),
+        ("sevenOut", Json::Bool(s.seven_out)),
+    ])
+}
+
+/// A hand (`docs/build/HOUSE-API.md`, "Hands"): its number, account and game, when it began (the
+/// block time and height its first book was accepted at: a bonus bet is taken only in that book,
+/// before its first roll), its events, its open rounds, whether a choice of it waits for its seed,
+/// whether it is over, when it is dropped with no round open, and for Ridge its story.
+pub fn hand(h: &Hand) -> Json {
+    let story = (h.game == games::CRAPS).then(|| {
+        story(&crate::games::craps::story(&crate::games::craps::rolls_of(
+            &h.events,
+        )))
+    });
+    Json::obj([
+        ("id", Json::Str(h.id.to_string())),
+        ("account", Json::Str(hex(&h.account.0))),
+        ("game", Json::Int(i64::from(h.game.0))),
+        ("beganMs", Json::Str(h.began_ms.to_string())),
+        ("beganHeight", Json::Str(h.began_height.to_string())),
+        ("events", Json::Str(hex(&h.events))),
+        ("throws", Json::Int(h.events.len() as i64)),
+        (
+            "rounds",
+            Json::Arr(h.rounds.iter().map(|r| Json::Str(r.to_string())).collect()),
+        ),
+        ("rolling", Json::Bool(h.pending.is_some())),
+        ("over", Json::Bool(h.over)),
+        (
+            "untilMs",
+            h.until_ms.map_or(Json::Null, |t| Json::Str(t.to_string())),
+        ),
+        ("story", story.unwrap_or(Json::Null)),
     ])
 }
 
@@ -660,7 +751,7 @@ pub fn limits(k: &Kernel, game: GameId) -> Json {
 /// did to each bet and the C it credited, and the choices the round takes now. `None` if the book
 /// or an event is not one the round could have taken.
 pub fn craps(list: &[Bet], events: &[u8]) -> Option<Json> {
-    use crate::games::craps::{self, Fate, ODDS, ROLL, SETTLE, TAKE};
+    use crate::games::craps::{self, Fate, ODDS, PRESS, ROLL, SETTLE, TAKE};
     use mine_edge_rules::craps::Kind;
     let events = match events.split_last() {
         Some((&SETTLE, rest)) => rest,
@@ -729,6 +820,13 @@ pub fn craps(list: &[Bet], events: &[u8]) -> Option<Json> {
             ),
             ("fate", Json::Str(fate(l.fate).into())),
             ("back", amount(l.back)),
+            // A YES PRESSING's first stake, what its presses kept aside (returned with it), and
+            // how often it was pressed; `gross` is what it returns once decided.
+            ("first", amount(l.first)),
+            ("banked", amount(l.banked)),
+            ("presses", Json::Int(i64::from(l.presses))),
+            ("gross", amount(l.gross().unwrap_or(u128::MAX))),
+            ("mayPress", Json::Bool(t.allows(PRESS + i as u8).is_ok())),
             ("rolls", Json::Int(i64::from(l.rolls))),
             (
                 "last",
@@ -780,6 +878,16 @@ pub fn craps(list: &[Bet], events: &[u8]) -> Option<Json> {
         ),
         ("done", Json::Bool(t.done())),
         ("mayRoll", Json::Bool(t.allows(ROLL).is_ok())),
+        // Whether a YES PRESSING that won on the latest roll may still be pressed.
+        ("mayPress", Json::Bool(t.pressable())),
+        // For a book that joined a hand, the hand's rolls before it joined (the first of
+        // `rolls`); null for a book that opened its hand.
+        (
+            "joined",
+            t.joined.map_or(Json::Null, |n| Json::Int(n as i64)),
+        ),
+        // The hand as this round has seen it: every roll from the hand's first.
+        ("story", story(&t.story())),
         ("lamps", Json::Arr(lamps.collect())),
         ("lastCost", amount(lw)),
         ("lastCostFrac", amount(lf)),
@@ -791,7 +899,7 @@ pub fn craps(list: &[Bet], events: &[u8]) -> Option<Json> {
                 t.lamps
                     .iter()
                     .filter(|l| l.fate.decided())
-                    .map(|l| l.back)
+                    .map(|l| l.back + l.banked)
                     .sum(),
             ),
         ),
@@ -1000,16 +1108,28 @@ pub fn span(list: &[Bet], shown: &[u8]) -> Option<Json> {
 /// (`live`, `lost`, `reached`, `taken`), what it is worth now and what it would be worth ridden one
 /// rung higher, the choices the round takes now, and the C credited so far (the bets' at
 /// acceptance and every ride's), exactly. `None` for a round Equinox could not have played.
+/// A round with no strike: [`equinox_struck`] with none.
 pub fn equinox(list: &[Bet], shown: &[u8]) -> Option<Json> {
+    equinox_struck(list, shown, &[])
+}
+
+/// [`equinox`] for a round with its strikes (the open round's or the record's `strike`): a struck
+/// flip's lamp (`struck`) climbs the struck ladder, and its `worth`, `next` and `back` are the
+/// strike's multiple times its ladder's, as the chain pays; its `rideEdge` and the round's `cost`
+/// are priced at the multiple too. `strike` is that multiple, 1 for none.
+pub fn equinox_struck(list: &[Bet], shown: &[u8], strikes: &[u32]) -> Option<Json> {
     use crate::games::equinox::{self as e, Fate};
     let shown = match shown.split_last() {
         Some((&e::END, rest)) => rest,
         _ => shown,
     };
-    let (d, charges) = e::replay_charged(list, shown)?;
+    let (d, charges) = e::replay_struck(list, shown, strikes)?;
     let (cost, cost_frac) = round::cost_of(&charges)?;
-    let worth = |stake: u128, k: u8| e::worth(k).map(|m| stake * m / 100);
+    let m = u128::from(d.multiple);
     let lamps = d.lamps.iter().zip(list).map(|(l, b)| {
+        // A struck lamp's every win is above its stake, so the strike multiplies it.
+        let by = if l.struck { m } else { 1 };
+        let worth = |stake: u128, k: u8| l.worth_at(k).map(|w| stake * w / 100 * by);
         let fate = match l.fate {
             Fate::Live => "live",
             Fate::Lost => "lost",
@@ -1024,7 +1144,11 @@ pub fn equinox(list: &[Bet], shown: &[u8]) -> Option<Json> {
             ("target", Json::Int(i64::from(l.target))),
             ("wins", Json::Int(i64::from(l.wins))),
             ("fate", Json::Str(fate.into())),
-            ("back", opt(l.back())),
+            ("struck", Json::Bool(l.struck)),
+            (
+                "back",
+                opt(l.back().map(|x| if x > l.stake { x * by } else { x })),
+            ),
             (
                 "worth",
                 opt(if l.fate == Fate::Lost {
@@ -1044,7 +1168,8 @@ pub fn equinox(list: &[Bet], shown: &[u8]) -> Option<Json> {
             (
                 "rideEdge",
                 if l.fate == Fate::Reached {
-                    e::ride_edge(l.wins).map_or(Json::Null, |f| frac(f.num, f.den))
+                    l.ride_edge_at(l.wins, d.multiple)
+                        .map_or(Json::Null, |f| frac(f.num, f.den))
                 } else {
                     Json::Null
                 },
@@ -1059,6 +1184,7 @@ pub fn equinox(list: &[Bet], shown: &[u8]) -> Option<Json> {
         ("waiting", Json::Bool(d.waiting())),
         ("rideDue", Json::Bool(d.ride_due)),
         ("done", Json::Bool(d.done())),
+        ("strike", Json::Int(i64::from(d.multiple))),
         (
             "choices",
             Json::Arr(
@@ -1071,7 +1197,15 @@ pub fn equinox(list: &[Bet], shown: &[u8]) -> Option<Json> {
         ("lamps", Json::Arr(lamps.collect())),
         (
             "returned",
-            d.returns().map_or(Json::Null, |r| amount(r.iter().sum())),
+            d.returns()
+                .and_then(|r| {
+                    round::strike_returns(
+                        list,
+                        &round::multiples(&e::Equinox, list, &[d.multiple]),
+                        r,
+                    )
+                })
+                .map_or(Json::Null, |r| amount(r.iter().sum())),
         ),
         ("cost", amount(cost)),
         ("costFrac", amount(cost_frac)),

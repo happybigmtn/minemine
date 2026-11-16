@@ -195,8 +195,9 @@ pub enum Call {
     /// node hands the kernel `TxBody::HouseBet`, signed as this was; the same body sent bare is
     /// refused, as a bare buy-in is. Counted: it carries the account's nonce.
     HouseBet(mine_house::HouseBet),
-    /// A choice in an open casino round (Blackjack's and Craps' slices). It moves no money and
-    /// carries nonce 0; no game of this build takes one.
+    /// A choice in an open casino round (Span's moves, Ridge's roll, take-down, odds and press).
+    /// It carries nonce 0; a raise it makes is locked by the kernel. A book that joins a hand is
+    /// `HouseBet` with its `hand` (call 23).
     HouseAct(mine_house::HouseAct),
     /// A gift of glow to another account, both present at the same casino game
     /// (`docs/build/HOUSE-API.md`, "The social layer"). It moves no money and carries nonce 0.
@@ -425,8 +426,18 @@ impl Call {
                 }
             }
             Call::HouseBet(bet) => {
-                w.u8(20);
-                w.u32(bet.game.0);
+                // A book that joins a hand is call 23, with the hand after the game.
+                match bet.hand {
+                    None => {
+                        w.u8(20);
+                        w.u32(bet.game.0);
+                    }
+                    Some(h) => {
+                        w.u8(23);
+                        w.u32(bet.game.0);
+                        w.u64(h);
+                    }
+                }
                 w.count(bet.bets.len());
                 for b in &bet.bets {
                     w.u64(b.kind);
@@ -507,8 +518,9 @@ impl Call {
                 log: r.bytes()?.to_vec(),
             },
             10 => Call::Handoff(r.bytes()?.to_vec()),
-            20 => {
+            tag @ (20 | 23) => {
                 let game = GameId(r.u32()?);
+                let hand = if tag == 23 { Some(r.u64()?) } else { None };
                 let mut bets = Vec::new();
                 for _ in 0..r.count_of(24)? {
                     bets.push(mine_house::Bet {
@@ -516,7 +528,7 @@ impl Call {
                         amount: r.u128()?,
                     });
                 }
-                Call::HouseBet(mine_house::HouseBet { game, bets })
+                Call::HouseBet(mine_house::HouseBet { game, bets, hand })
             }
             21 => Call::HouseAct(mine_house::HouseAct {
                 round: r.u64()?,
@@ -714,7 +726,14 @@ impl Tx {
         let session = key_of(&key.public_key());
         let signature = key.sign(
             TX_NAMESPACE,
-            &Self::signed_bytes_until(chain_id, &account, Some(&session), nonce, Some(until), &call),
+            &Self::signed_bytes_until(
+                chain_id,
+                &account,
+                Some(&session),
+                nonce,
+                Some(until),
+                &call,
+            ),
         );
         Tx {
             signer: account,
@@ -894,8 +913,13 @@ impl Tx {
                 if self.session.is_some() {
                     return Err(BAD);
                 }
-                let bytes =
-                    Self::owner_bytes_until(chain_id, &self.signer, self.nonce, self.until, &self.call);
+                let bytes = Self::owner_bytes_until(
+                    chain_id,
+                    &self.signer,
+                    self.nonce,
+                    self.until,
+                    &self.call,
+                );
                 match proof {
                     Proof::Key { pk } => wallet::check_key(pk, &bytes, &self.signature),
                     Proof::Passkey {

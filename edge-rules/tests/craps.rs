@@ -266,7 +266,7 @@ fn life(bet: Bet, odds_at: Option<u8>) -> Vec<(Q, Q)> {
             out.push((p, net));
         }
     };
-    let unit = 1_320_000u128; // a multiple of every ratio's denominator, so every net is exact
+    let unit = 9_240_000u128; // a multiple of every ratio's denominator, so every net is exact
     let per = |g: u128, staked: u128| Q::new(g as i128 - staked as i128, staked as i128);
     // Resolve a wager from `w` by racing its deciding rolls; `scale` is the chance of reaching it.
     fn race(
@@ -449,6 +449,44 @@ fn every_law_is_the_engines_row_and_the_exact_computation() {
         assert!(
             craps::law(craps::odds_row(p, false)).is_some()
                 && craps::law(craps::odds_row(p, true)).is_some()
+        );
+    }
+}
+
+#[test]
+fn ridge_total_races_have_exact_laws_and_round_trip_their_targets() {
+    for (bet, row) in [
+        (Bet::Win(2), "ridge.yes.2"),
+        (Bet::Win(12), "ridge.yes.2"),
+        (Bet::Win(3), "ridge.yes.3"),
+        (Bet::Win(11), "ridge.yes.3"),
+        (Bet::Lose(2), "ridge.no.2"),
+        (Bet::Lose(12), "ridge.no.2"),
+        (Bet::Lose(3), "ridge.no.3"),
+        (Bet::Lose(11), "ridge.no.3"),
+    ] {
+        assert_eq!(Bet::from_target(&bet.target_id()), Some(bet));
+        assert_eq!(craps::law_row(bet), row);
+        let law = craps::law(row).expect("the new race has a law");
+        let mut got = life(bet, None);
+        let mut want: Vec<(Q, Q)> = law
+            .outcomes
+            .iter()
+            .map(|(p, n)| {
+                (
+                    Q::new(p.num as i128, p.den as i128),
+                    Q::new(n.num, n.den as i128),
+                )
+            })
+            .collect();
+        let key = |x: &(Q, Q)| (x.1 .0 * 1_000_000 / x.1 .1, x.0 .0, x.0 .1);
+        got.sort_by_key(key);
+        want.sort_by_key(key);
+        assert_eq!(got, want, "{bet:?}: exact settlement distribution");
+        let mean = got.iter().fold(Q::new(0, 1), |a, (p, n)| a.add(p.mul(*n)));
+        assert_eq!(
+            Q::new(-mean.0, mean.1),
+            Q::new(law.edge.num as i128, law.edge.den as i128)
         );
     }
 }

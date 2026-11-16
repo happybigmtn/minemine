@@ -135,6 +135,9 @@ pub struct HouseBet {
     pub game: GameId,
     /// The bets, 1 to `games::MOST_BETS`, no id twice.
     pub bets: Vec<Bet>,
+    /// The hand it joins, at a game whose rounds are hands (Ridge): an open hand of the same
+    /// account, by its number (its first book's round). `None` opens a hand of its own.
+    pub hand: Option<u64>,
 }
 
 /// A player's choice in an open round: what its game's rules take at a step (a hit, a roll, a
@@ -210,6 +213,41 @@ pub struct Round {
     /// Its strikes, once its first step is drawn: one multiple per table of its game's tempers
     /// (`draw::strikes`), 1 for a table that did not strike; empty for a book with no lightning.
     pub strike: Vec<u32>,
+    /// The hand it is a round of, at a game whose rounds are hands: its own number for the book
+    /// that opened the hand, the hand's for a book that joined it.
+    pub hand: Option<u64>,
+}
+
+/// How long a hand with no open round stays: to be joined, if it has not ended, and to be seen.
+/// Then it is the account's last finished hand.
+pub const HAND_IDLE_MS: u64 = 30_000;
+
+/// A hand (Ridge: a shooter's hand): the rounds of one account that watch the same rolls. Its
+/// first book opens it; later books of the account join it; each of its choices that moves the
+/// hand (a roll) is drawn once, under the hand's number, for every open round of it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Hand {
+    /// Its number: its first book's round.
+    pub id: u64,
+    /// Whose hand it is.
+    pub account: AccountId,
+    /// The game.
+    pub game: GameId,
+    /// When it began: the block time and height its first book was accepted at. Its first roll
+    /// is drawn from the seed of the view after that block; a bonus bet is taken only before it.
+    pub began_ms: u64,
+    /// The height its first book was accepted at.
+    pub began_height: u64,
+    /// Its events, in order: every roll of the hand.
+    pub events: Vec<u8>,
+    /// Its open rounds, in the order they joined.
+    pub rounds: Vec<u64>,
+    /// The hand's choice waiting for its seed, and the view whose seed draws it.
+    pub pending: Option<(SeedId, u8)>,
+    /// Whether it is over (a seven-out): no book joins it.
+    pub over: bool,
+    /// With no open round: the block time it is dropped at, to be the account's last hand.
+    pub until_ms: Option<u64>,
 }
 
 fn spend_ladder_step(round: &mut Round, step: u32) -> Option<bool> {
@@ -417,6 +455,15 @@ pub struct Houses {
     ending: BTreeMap<GameId, SeedId>,
     /// The house's ledger for its owners (`ledger.rs`).
     ledger: crate::ledger::Ledger,
+    /// The open hands, by number.
+    hands: BTreeMap<u64, Hand>,
+    /// Each account's last finished hand.
+    finished: BTreeMap<AccountId, Hand>,
+    /// The hands a book of this block joins: none of their choices that move the hand lands in
+    /// the same block, so every book of the hand takes the same rolls.
+    joins: BTreeSet<u64>,
+    /// The hands whose choice was drawn in this block, with the event count it was drawn at.
+    drawn: BTreeMap<u64, u32>,
     next_round: u64,
     prepared: Vec<Prepared>,
     raising: Vec<Raising>,
@@ -461,6 +508,20 @@ pub fn totals_key(account: &AccountId, game: GameId) -> Vec<u8> {
     let mut k = vec![b'a'];
     k.extend_from_slice(&account.0);
     k.extend_from_slice(&game.0.to_be_bytes());
+    k
+}
+
+/// The key of an open hand's leaf.
+pub fn hand_key(id: u64) -> Vec<u8> {
+    let mut k = vec![b'k'];
+    k.extend_from_slice(&id.to_be_bytes());
+    k
+}
+
+/// The key of an account's last finished hand.
+pub fn last_hand_key(account: &AccountId) -> Vec<u8> {
+    let mut k = vec![b'f'];
+    k.extend_from_slice(&account.0);
     k
 }
 
@@ -534,6 +595,10 @@ impl Houses {
             inbox: BTreeMap::new(),
             gifts: BTreeMap::new(),
             ending: BTreeMap::new(),
+            hands: BTreeMap::new(),
+            finished: BTreeMap::new(),
+            joins: BTreeSet::new(),
+            drawn: BTreeMap::new(),
             next_round: 0,
             prepared: Vec::new(),
             raising: Vec::new(),
@@ -563,6 +628,16 @@ impl Houses {
     /// The current window or climb of a shared ladder.
     pub fn cycle(&self, game: GameId) -> Option<&LadderCycle> {
         self.cycles.get(&game)
+    }
+
+    /// An open hand.
+    pub fn hand(&self, id: u64) -> Option<&Hand> {
+        self.hands.get(&id)
+    }
+
+    /// An account's last finished hand.
+    pub fn last_hand(&self, account: &AccountId) -> Option<&Hand> {
+        self.finished.get(account)
     }
 
     /// An account's totals at a game.
@@ -623,6 +698,8 @@ impl Houses {
         keys.extend(self.presence.keys().map(presence_key));
         keys.extend(self.inbox.keys().map(inbox_key));
         keys.extend(self.gifts.keys().map(|(f, t)| gifts_key(f, t)));
+        keys.extend(self.hands.keys().map(|id| hand_key(*id)));
+        keys.extend(self.finished.keys().map(last_hand_key));
         keys.extend(self.ledger.leaf_keys());
         keys
     }
@@ -668,7 +745,71 @@ impl Houses {
                 let to = AccountId(rest[32..].try_into().ok()?);
                 self.gifts.get(&(from, to)).map(encode_gifts)
             }
+            (b'k', rest) => {
+                let id = u64::from_be_bytes(rest.try_into().ok()?);
+                self.hands.get(&id).map(encode_hand)
+            }
+            (b'f', rest) => {
+                let account = AccountId(rest.try_into().ok()?);
+                self.finished.get(&account).map(encode_hand)
+            }
             _ => None,
+        }
+    }
+
+    /// A round of a hand is gone (settled or returned): the hand no longer waits for it, and a
+    /// hand left with no open round stays [`HAND_IDLE_MS`], then is the account's last hand.
+    fn leave_hand(&mut self, hand: Option<u64>, id: u64, time_ms: u64) {
+        let Some(h) = hand.and_then(|h| self.hands.get_mut(&h)) else {
+            return;
+        };
+        h.rounds.retain(|r| *r != id);
+        if h.rounds.is_empty() && h.until_ms.is_none() {
+            h.until_ms = Some(time_ms.saturating_add(HAND_IDLE_MS));
+        }
+        self.dirty.insert(hand_key(h.id));
+    }
+
+    /// Step 1 of a block, for hands: a hand whose time with no round ran out becomes its
+    /// account's last hand; a hand's choice whose seed has arrived is drawn once, under the
+    /// hand's number at its event count, and every round of the hand draws the same in its step.
+    fn begin_hands(&mut self, ctx: &Ctx) {
+        let registry = self.registry;
+        let done: Vec<u64> = self
+            .hands
+            .values()
+            .filter(|h| {
+                h.rounds.is_empty()
+                    && h.pending.is_none()
+                    && h.until_ms.is_some_and(|t| ctx.time_ms >= t)
+            })
+            .map(|h| h.id)
+            .collect();
+        for id in done {
+            if let Some(h) = self.hands.remove(&id) {
+                self.dirty.insert(hand_key(id));
+                self.dirty.insert(last_hand_key(&h.account));
+                self.finished.insert(h.account, h);
+            }
+        }
+        for h in self.hands.values_mut() {
+            let Some((target, choice)) = h.pending else {
+                continue;
+            };
+            let Some(seed) = ctx.seeds.get(&target).copied() else {
+                continue;
+            };
+            let Some(g) = registry.get(h.game) else {
+                continue;
+            };
+            let n = h.events.len() as u32;
+            h.pending = None;
+            if let Some(e) = g.hand_event(choice, &mut Draws::new(seed, h.id, n)) {
+                h.events.push(e);
+                h.over = g.hand_over(&h.events);
+                self.drawn.insert(h.id, n);
+            }
+            self.dirty.insert(hand_key(h.id));
         }
     }
 
@@ -709,6 +850,8 @@ impl Houses {
         self.stepping.clear();
         self.settling.clear();
         self.climbing.clear();
+        self.joins.clear();
+        self.drawn.clear();
         self.next_round = self.next_round.max(kernel.house.next_round);
         self.dirty.insert(GLOBALS.to_vec());
         // The kernel returned it (a gap, or open past its limit with no outcome).
@@ -723,6 +866,7 @@ impl Houses {
                 if let Some(sid) = r.shared {
                     self.drop_from_shared(sid, id);
                 }
+                self.leave_hand(r.hand, id, ctx.time_ms);
             }
             self.dirty.insert(round_key(id));
             self.events.push(HouseEvent::Returned { round: id });
@@ -748,6 +892,7 @@ impl Houses {
         }
         // The pools as the kernel will hold them through this block's settlements, in order.
         let mut pools: BTreeMap<GameId, JackpotPool> = BTreeMap::new();
+        self.begin_hands(ctx);
         self.begin_shared(kernel, &mut pools, ctx, items);
         let ids: Vec<u64> = self.rounds.keys().copied().collect();
         for id in ids {
@@ -1101,8 +1246,22 @@ impl Houses {
                 if r.step == 0 && r.choice.is_none() && round::has_lightning(g, &r.bets) {
                     r.strike = crate::draw::strikes(&seed, id, g.tempers());
                 }
-                let mut draws = Draws::new(seed, id, r.step).with_strikes(&r.strike);
+                // A choice that moves a hand is drawn under the hand, as the hand drew it, so that
+                // every round of the hand shows the same event.
+                let hand_draw = match (r.hand, r.choice) {
+                    (Some(h), Some(c)) if g.hand_choice(c) => {
+                        Some(self.drawn.get(&h).map(|n| (h, *n)))
+                    }
+                    _ => None,
+                };
+                let mut draws = match hand_draw {
+                    Some(Some((h, n))) => Draws::new(seed, h, n),
+                    _ => Draws::new(seed, id, r.step).with_strikes(&r.strike),
+                };
                 let step = match r.choice {
+                    // A hand's choice the hand did not draw (it cannot happen: they wait for one
+                    // seed) is dropped, never drawn apart from the hand.
+                    Some(_) if hand_draw == Some(None) => None,
                     None if r.step == 0 => round::open_struck(g, id, &r.bets, &seed, &r.strike),
                     Some(choice) => g.act(&r.bets, stake, &r.shown, choice, &mut draws),
                     None => None,
@@ -1182,7 +1341,7 @@ impl Houses {
     /// A player's book: checked and quoted, its worst case and, at a shared game, what it
     /// returns on each outcome of the draw. The node hands the kernel the body, signed as the bet was, and says
     /// which item it is with [`Houses::placed`].
-    pub fn prepare(&mut self, call: &HouseBet) -> Result<TxBody, &'static str> {
+    pub fn prepare(&mut self, signer: &AccountId, call: &HouseBet) -> Result<TxBody, &'static str> {
         let g = round::rules(&self.registry, call.game)?;
         if matches!(g.sharing(), Sharing::Ladder { .. })
             && !matches!(
@@ -1193,6 +1352,26 @@ impl Houses {
             return Err("house/not-now");
         }
         let q = round::quote_by(g, &call.bets)?;
+        // A book that joins a hand: the account's own open hand at this game, not over, with no
+        // choice of the hand waiting for its seed, and a book the hand may take now.
+        if let Some(id) = call.hand {
+            let h = self
+                .hands
+                .get(&id)
+                .filter(|h| h.game == call.game)
+                .ok_or("house/no-such-hand")?;
+            if h.account != *signer {
+                return Err("house/not-your-hand");
+            }
+            if h.over {
+                return Err("house/hand-over");
+            }
+            if h.pending.is_some() {
+                return Err("house/not-now");
+            }
+            g.join(&call.bets, &h.events)?;
+            self.joins.insert(id);
+        }
         // A book of a shared round brings what it returns on each outcome; the kernel works the
         // round's exposure out from the books it accepts, so a book this block prepares that
         // the kernel then refuses never counts (CASINO-GRILL finding 6).
@@ -1215,6 +1394,7 @@ impl Houses {
             shared,
             returns,
             feed: q.feed,
+            hand: call.hand,
         })
     }
 
@@ -1272,6 +1452,32 @@ impl Houses {
             },
             _ => ctx.time_ms,
         };
+        let registry = self.registry;
+        let g = registry.get(call.game);
+        let hand = match call.hand {
+            Some(h) => Some(h),
+            None => g.filter(|g| g.hands()).map(|_| round),
+        };
+        // A book that joins a hand shows the hand's rolls so far and waits for its next roll; a
+        // book that opens one, or any other book, waits for its first step's seed.
+        let joined = call
+            .hand
+            .and_then(|h| self.hands.get(&h))
+            .zip(g)
+            .and_then(|(h, g)| g.join(&call.bets, &h.events).ok());
+        let (stage, shown) = match (&joined, shared) {
+            (Some(shown), _) => (
+                Stage::Choose {
+                    deadline_ms: deadline(
+                        ctx.time_ms,
+                        g.map_or(0, |g| g.wait_ms(&call.bets, shown)),
+                    ),
+                },
+                shown.clone(),
+            ),
+            (None, None) => (Stage::Seed { target: ctx.next }, Vec::new()),
+            (None, Some(_)) => (Stage::Joining, Vec::new()),
+        };
         self.prepared.push(Prepared {
             item,
             until_ms,
@@ -1290,19 +1496,17 @@ impl Houses {
                     feed,
                 },
                 stake,
-                stage: match shared {
-                    None => Stage::Seed { target: ctx.next },
-                    Some(_) => Stage::Joining,
-                },
+                stage,
                 height: ctx.height,
                 step: 0,
-                shown: Vec::new(),
+                shown,
                 choice: None,
                 shared,
                 tx,
                 settled: None,
                 key,
                 strike: Vec::new(),
+                hand,
             },
         });
     }
@@ -1372,12 +1576,15 @@ impl Houses {
             return Err("house/not-now");
         }
         let amount = g.raise(&r.bets, r.stake, &r.shown, call.action)?;
-        // A choice that adds to the stake is counted, when the kernel locks it, against the day
-        // and terms of the key that sends it (the chain digest's finding 1). Only the key that
-        // sent the book may make one: no other session key may, or a key limited to a little
-        // could put its owner's MINE at risk behind a book its owner opened (the money path
-        // review, finding 5). The account's own signature always may.
-        if amount > 0 && session.is_some() && session != r.key {
+        if let (Some(h), true) = (r.hand, g.hand_choice(call.action)) {
+            return self.act_hand(h, call, ctx).map(|()| None);
+        }
+        // A choice that adds to the stake (or presses) is counted, when the kernel locks it,
+        // against the day and terms of the key that sends it (the chain digest's finding 1). Only
+        // the key that sent the book may make one: no other session key may, or a key limited to
+        // a little could put its owner's MINE at risk behind a book its owner opened (the money
+        // path review, finding 5). The account's own signature always may.
+        if (amount > 0 || g.presses(call.action)) && session.is_some() && session != r.key {
             return Err("house/not-your-key");
         }
         r.choice = Some(call.action);
@@ -1419,6 +1626,51 @@ impl Houses {
         if spend_ladder_step(r, call.step).is_some() {
             self.dirty.insert(round_key(call.round));
         }
+    }
+
+    /// A choice that moves a hand (Ridge's ROLL), sent at one of its rounds: every open round of
+    /// the hand takes it, drawn from one seed, under the hand. Refused while a book joins the hand
+    /// in this block, while the hand's last choice waits for its seed, and while any of its rounds
+    /// waits for a choice of its own; a round of it that is all decided settles with it instead
+    /// (its chance to press, if any, ends with the roll).
+    fn act_hand(&mut self, hand: u64, call: &HouseAct, ctx: &Ctx) -> Result<(), &'static str> {
+        let registry = self.registry;
+        let h = self.hands.get(&hand).ok_or("house/not-now")?;
+        if h.pending.is_some() || h.over || self.joins.contains(&hand) {
+            return Err("house/not-now");
+        }
+        let g = round::rules(&registry, h.game)?;
+        let mut moves = Vec::new();
+        for id in &h.rounds {
+            let r = self.rounds.get(id).ok_or("house/not-now")?;
+            let takes = g.raise(&r.bets, r.stake, &r.shown, call.action) == Ok(0);
+            let rule = match g.timeout(&r.bets, &r.shown) {
+                Timeout::Choose(c) if g.raise(&r.bets, r.stake, &r.shown, c) == Ok(0) => Some(c),
+                _ => None,
+            };
+            match r.stage {
+                Stage::Choose { .. } if takes => moves.push((*id, call.action)),
+                // A round of the hand that cannot take it (all its bets decided) takes its own
+                // timeout rule with it: it settles, and a chance to press ends with the roll.
+                Stage::Choose { .. } => moves.push((*id, rule.ok_or("house/not-now")?)),
+                // On its way out already.
+                Stage::Seed { .. } if !takes && rule.is_some() && r.choice == rule => {}
+                Stage::Settling => {}
+                _ => return Err("house/not-now"),
+            }
+        }
+        for (id, c) in moves {
+            if let Some(r) = self.rounds.get_mut(&id) {
+                r.choice = Some(c);
+                r.stage = Stage::Seed { target: ctx.next };
+                self.dirty.insert(round_key(id));
+            }
+        }
+        if let Some(h) = self.hands.get_mut(&hand) {
+            h.pending = Some((ctx.next, call.action));
+            self.dirty.insert(hand_key(hand));
+        }
+        Ok(())
     }
 
     /// A gift of glow: free, moving no MINE, from `signer` to another account, both present at
@@ -1529,6 +1781,37 @@ impl Houses {
                 },
             );
             self.dirty.insert(presence_key(&p.round.account));
+            if let Some(hid) = p.round.hand {
+                if hid == id {
+                    // A book that opens a hand: its first roll is the round's first step, drawn
+                    // from the same seed under the same number.
+                    let target = match p.round.stage {
+                        Stage::Seed { target } => Some(target),
+                        _ => None,
+                    };
+                    self.hands.insert(
+                        id,
+                        Hand {
+                            id,
+                            account: p.round.account,
+                            game: p.round.game,
+                            began_ms: time_ms,
+                            began_height: height,
+                            events: Vec::new(),
+                            rounds: vec![id],
+                            // The first step is the hand's first event, drawn as its game's hand
+                            // choice would draw it (Ridge: the come-out roll).
+                            pending: target.map(|t| (t, crate::games::craps::ROLL)),
+                            over: false,
+                            until_ms: None,
+                        },
+                    );
+                } else if let Some(h) = self.hands.get_mut(&hid) {
+                    h.rounds.push(id);
+                    h.until_ms = None;
+                }
+                self.dirty.insert(hand_key(hid));
+            }
             if let Some(sid) = p.round.shared {
                 let sh = self.shared.entry(sid).or_insert_with(|| Shared {
                     id: sid,
@@ -1636,6 +1919,7 @@ impl Houses {
             }
             let r = self.rounds.remove(&id).expect("just seen");
             self.dirty.insert(round_key(id));
+            self.leave_hand(r.hand, id, time_ms);
             let Some(settled) = r.settled else {
                 self.events.push(HouseEvent::Returned { round: id });
                 continue;
@@ -1767,6 +2051,14 @@ impl Houses {
             w.bytes(&encode_gifts(g));
         }
         self.ledger.encode(&mut w);
+        w.u32(self.hands.len() as u32);
+        for h in self.hands.values() {
+            w.bytes(&encode_hand(h));
+        }
+        w.u32(self.finished.len() as u32);
+        for h in self.finished.values() {
+            w.bytes(&encode_hand(h));
+        }
         w.0
     }
 
@@ -1821,6 +2113,17 @@ impl Houses {
             h.gifts.insert((f, t), decode_gifts(r.bytes()?)?);
         }
         h.ledger = crate::ledger::Ledger::decode(&mut r)?;
+        // A snapshot written before hands has none.
+        if !r.done() {
+            for _ in 0..r.count(4)? {
+                let x = decode_hand(r.bytes()?)?;
+                h.hands.insert(x.id, x);
+            }
+            for _ in 0..r.count(4)? {
+                let x = decode_hand(r.bytes()?)?;
+                h.finished.insert(x.account, x);
+            }
+        }
         r.done().then_some(h)
     }
 }
@@ -2003,7 +2306,96 @@ pub fn encode_round(r: &Round) -> Vec<u8> {
         }
     }
     write_strike(&mut w, &r.strike);
+    write_option(&mut w, r.hand);
     w.0
+}
+
+fn write_option(w: &mut Writer, x: Option<u64>) {
+    match x {
+        None => w.u8(0),
+        Some(v) => {
+            w.u8(1);
+            w.u64(v);
+        }
+    }
+}
+
+fn read_option(r: &mut Reader) -> Option<Option<u64>> {
+    match r.u8()? {
+        0 => Some(None),
+        1 => Some(Some(r.u64()?)),
+        _ => None,
+    }
+}
+
+/// A hand's leaf (`docs/build/HOUSE-API.md`, "Hands"): id (8), account (32), game (4), began at
+/// (8, block time) and its height (8), its events (length and bytes: every roll, in order), its
+/// open rounds (count, then 8 each), its waiting choice (0, or 1, the view (8, 8) and the choice),
+/// whether it is over (1), and when it is dropped with no round open (0, or 1 and 8).
+pub fn encode_hand(h: &Hand) -> Vec<u8> {
+    let mut w = Writer::default();
+    w.u64(h.id);
+    w.fixed(&h.account.0);
+    w.u32(h.game.0);
+    w.u64(h.began_ms);
+    w.u64(h.began_height);
+    w.bytes(&h.events);
+    w.u32(h.rounds.len() as u32);
+    for r in &h.rounds {
+        w.u64(*r);
+    }
+    match h.pending {
+        None => w.u8(0),
+        Some((t, c)) => {
+            w.u8(1);
+            w.u64(t.term);
+            w.u64(t.view);
+            w.u8(c);
+        }
+    }
+    w.u8(u8::from(h.over));
+    write_option(&mut w, h.until_ms);
+    w.0
+}
+
+/// A hand from its leaf.
+pub fn decode_hand(bytes: &[u8]) -> Option<Hand> {
+    let mut r = Reader::new(bytes);
+    let id = r.u64()?;
+    let account = AccountId(r.arr()?);
+    let game = GameId(r.u32()?);
+    let began_ms = r.u64()?;
+    let began_height = r.u64()?;
+    let events = r.bytes()?.to_vec();
+    let mut rounds = Vec::new();
+    for _ in 0..r.count(8)? {
+        rounds.push(r.u64()?);
+    }
+    let pending = match r.u8()? {
+        0 => None,
+        1 => Some((
+            SeedId {
+                term: r.u64()?,
+                view: r.u64()?,
+            },
+            r.u8()?,
+        )),
+        _ => return None,
+    };
+    let over = read_flag(&mut r)?;
+    let until_ms = read_option(&mut r)?;
+    r.done().then_some(Hand {
+        id,
+        account,
+        game,
+        began_ms,
+        began_height,
+        events,
+        rounds,
+        pending,
+        over,
+        until_ms,
+    })
 }
 
 fn write_strike(w: &mut Writer, strike: &[u32]) {
@@ -2087,6 +2479,8 @@ pub fn decode_round(bytes: &[u8]) -> Option<Round> {
         _ => return None,
     };
     let strike = read_strike(&mut r)?;
+    // A leaf written before hands has none.
+    let hand = if r.done() { None } else { read_option(&mut r)? };
     r.done().then_some(Round {
         id,
         account,
@@ -2104,6 +2498,7 @@ pub fn decode_round(bytes: &[u8]) -> Option<Round> {
         settled,
         key,
         strike,
+        hand,
     })
 }
 

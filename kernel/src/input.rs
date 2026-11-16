@@ -250,6 +250,10 @@ pub enum TxBody {
         /// What it pays its game's jackpot pool on top of the stake: exactly the pool's feed of
         /// the stake, or zero at a game with no pool.
         feed: Amount,
+        /// The hand it joins (Ridge: a shooter's hand), by the number of the hand's first book,
+        /// or none. A1 and its long-shot rule judge the hand as one exposure: the books of one
+        /// hand watch the same rolls.
+        hand: Option<u64>,
     },
     /// Give ordinary MINE to the Hearth (`hearth.rs`). General lane.
     HearthGive {
