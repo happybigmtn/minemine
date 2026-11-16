@@ -280,7 +280,8 @@ fn a_bare_kernel_book_and_a_bad_book_are_refused() {
         (book(ROULETTE, &[(159, MINE)]), "house/no-such-bet"),
         (book(ROULETTE, &[(0, MINE / 20)]), "house/stake"),
         (book(GameId(6), &[(0, MINE)]), "house/no-such-game"),
-        (book(DRAGON_TIGER, &[(5, MINE)]), "house/no-such-bet"),
+        // Kinds 5 to 7 are Mist's depth bets since lane/rules-mist; 8 is no bet.
+        (book(DRAGON_TIGER, &[(8, MINE)]), "house/no-such-bet"),
     ] {
         let txs = sim.sign(vec![(&player, call)]);
         let out = sim.block(200, txs);
