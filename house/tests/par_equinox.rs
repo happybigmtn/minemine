@@ -533,13 +533,22 @@ fn the_struck_rows_of_the_par_sheet_are_the_chains_catalogue_and_its_enumeration
             );
         }
     }
-    assert_eq!(struck_ride_edge(STRUCK_TOP, 5), None, "no ride from the top");
+    assert_eq!(
+        struck_ride_edge(STRUCK_TOP, 5),
+        None,
+        "no ride from the top"
+    );
 }
 
 /// The least and the most a book can come to under a given strike from what it has shown, over
 /// every policy: its return (struck, by `round::settle_struck`) plus every ride's C still to come,
 /// each ride's charges taken from `Game::act` with the strike in its draws.
-fn solve_struck(bets: &[Bet], shown: &mut Vec<u8>, strikes: &[u32], depth: usize) -> (BigRational, BigRational) {
+fn solve_struck(
+    bets: &[Bet],
+    shown: &mut Vec<u8>,
+    strikes: &[u32],
+    depth: usize,
+) -> (BigRational, BigRational) {
     let game = games::game(EQUINOX).unwrap();
     let d = replay(bets, shown).expect("a round the rules replay");
     if d.done() {
@@ -563,14 +572,28 @@ fn solve_struck(bets: &[Bet], shown: &mut Vec<u8>, strikes: &[u32], depth: usize
     }
     let mut best: Option<(BigRational, BigRational)> = None;
     for choice in [TAKE, RIDE_DAY, RIDE_NIGHT] {
-        assert_eq!(game.raise(bets, 0, shown, choice), Ok(0), "a choice adds no stake");
+        assert_eq!(
+            game.raise(bets, 0, shown, choice),
+            Ok(0),
+            "a choice adds no stake"
+        );
         let mut c = BigRational::zero();
         if choice != TAKE {
             let seed = keccak256(b"draupnir/equinox/struck/solve");
             let step = game
-                .act(bets, 0, shown, choice, &mut Draws::new(seed, 1, 1).with_strikes(strikes))
+                .act(
+                    bets,
+                    0,
+                    shown,
+                    choice,
+                    &mut Draws::new(seed, 1, 1).with_strikes(strikes),
+                )
                 .expect("a ride the round takes");
-            let Step::Open { charges, shown: after } = step else {
+            let Step::Open {
+                charges,
+                shown: after,
+            } = step
+            else {
                 panic!("a ride waits for its flip");
             };
             assert_eq!(after.last(), Some(&(TAKE_MARK + choice)));
@@ -594,7 +617,10 @@ fn solve_struck(bets: &[Bet], shown: &mut Vec<u8>, strikes: &[u32], depth: usize
 /// stake exactly.
 fn proves_struck(book: &[(u64, u128)]) {
     let game = games::game(EQUINOX).unwrap();
-    let bets: Vec<Bet> = book.iter().map(|&(kind, amount)| Bet { kind, amount }).collect();
+    let bets: Vec<Bet> = book
+        .iter()
+        .map(|&(kind, amount)| Bet { kind, amount })
+        .collect();
     let mut at_acceptance = BigRational::zero();
     for ch in game.charges(&bets) {
         at_acceptance += big(ch.amount, 1) * big(ch.edge.num, ch.edge.den);
@@ -608,8 +634,16 @@ fn proves_struck(book: &[(u64, u128)]) {
         lo += p.clone() * a;
         hi += p * b;
     }
-    assert_eq!(lo + at_acceptance.clone(), big(stake, 1), "the worst policy, {book:?}");
-    assert_eq!(hi + at_acceptance, big(stake, 1), "the best policy, {book:?}");
+    assert_eq!(
+        lo + at_acceptance.clone(),
+        big(stake, 1),
+        "the worst policy, {book:?}"
+    );
+    assert_eq!(
+        hi + at_acceptance,
+        big(stake, 1),
+        "the best policy, {book:?}"
+    );
 }
 
 #[test]
@@ -621,7 +655,11 @@ fn every_policy_under_every_strike_credits_exactly_the_expected_cost() {
     // multiplied; a calm bet riding on to a higher rung of its own while the struck one waits.
     proves_struck(&[(STRUCK_DAY, 2 * MINE), (1, MINE)]);
     proves_struck(&[(STRUCK_DAY, MINE), (3, MINE), (11, MINE)]);
-    proves_struck(&[(STRUCK_NIGHT, MINE / 10), (12, MINE), (STRUCK_DAY, 5 * MINE)]);
+    proves_struck(&[
+        (STRUCK_NIGHT, MINE / 10),
+        (12, MINE),
+        (STRUCK_DAY, 5 * MINE),
+    ]);
 }
 
 #[test]
@@ -635,7 +673,11 @@ fn a_struck_book_reserves_its_struck_worst_and_a_mixed_one_is_over_reserved() {
     assert_eq!(q.most_stake, MINE);
     assert_eq!(q.max_profit, 5 * MINE * 18_957 / 100 - MINE);
     // Both faces: only one can win.
-    let q = round::quote(EQUINOX, &[one(STRUCK_DAY, MINE), one(STRUCK_NIGHT, 2 * MINE)]).unwrap();
+    let q = round::quote(
+        EQUINOX,
+        &[one(STRUCK_DAY, MINE), one(STRUCK_NIGHT, 2 * MINE)],
+    )
+    .unwrap();
     assert_eq!(q.max_profit, 5 * 2 * MINE * 18_957 / 100 - 3 * MINE);
     // The interface's bound for a round of many steps multiplies the ladder's bets by 5 too: a
     // book with a large calm part is refused by the 1,000-times bound on the whole book ...
@@ -656,7 +698,11 @@ fn a_struck_book_reserves_its_struck_worst_and_a_mixed_one_is_over_reserved() {
     assert_eq!(q.max_profit, reserved);
     assert!(q.max_profit > truly);
     // The ladder's books are as they were.
-    let q = round::quote(EQUINOX, &[one(1, MINE), one(11, MINE), one(3, MINE), one(12, MINE)]).unwrap();
+    let q = round::quote(
+        EQUINOX,
+        &[one(1, MINE), one(11, MINE), one(3, MINE), one(12, MINE)],
+    )
+    .unwrap();
     assert_eq!(q.max_profit, 2 * MINE * 83_668 / 100 - 4 * MINE);
 }
 
@@ -678,7 +724,14 @@ fn struck_rounds_from_real_seeds_carry_their_strike_into_every_ride() {
     let n = 12_500u64;
     for r in 0..n {
         let seed = |s: u32| {
-            keccak256(&[b"draupnir/equinox/struck".as_slice(), &r.to_be_bytes(), &s.to_be_bytes()].concat())
+            keccak256(
+                &[
+                    b"draupnir/equinox/struck".as_slice(),
+                    &r.to_be_bytes(),
+                    &s.to_be_bytes(),
+                ]
+                .concat(),
+            )
         };
         let strikes = mine_house::draw::strikes(&seed(0), r, game.tempers());
         let m = strikes[0];
@@ -689,7 +742,12 @@ fn struck_rounds_from_real_seeds_carry_their_strike_into_every_ride() {
             match step {
                 Step::Done { outcome, returns } => {
                     // The house applies the multiple to the winning struck bet only.
-                    let paid = round::strike_returns(&bets, &round::multiples(game, &bets, &strikes), returns.clone()).unwrap();
+                    let paid = round::strike_returns(
+                        &bets,
+                        &round::multiples(game, &bets, &strikes),
+                        returns.clone(),
+                    )
+                    .unwrap();
                     assert_eq!(
                         Some(paid.clone()),
                         round::settle_struck(game, &bets, &outcome, &strikes).map(|x| x.returns)
@@ -713,10 +771,19 @@ fn struck_rounds_from_real_seeds_carry_their_strike_into_every_ride() {
                         TAKE
                     };
                     step = game
-                        .act(&bets, 0, &shown, choice, &mut Draws::new(seed(s), r, s).with_strikes(&strikes))
+                        .act(
+                            &bets,
+                            0,
+                            &shown,
+                            choice,
+                            &mut Draws::new(seed(s), r, s).with_strikes(&strikes),
+                        )
                         .unwrap();
                     if let (RIDE_DAY, Step::Open { charges, .. }) = (choice, &step) {
-                        for (c, l) in charges.iter().zip(d.lamps.iter().filter(|l| l.fate == Fate::Reached)) {
+                        for (c, l) in charges
+                            .iter()
+                            .zip(d.lamps.iter().filter(|l| l.fate == Fate::Reached))
+                        {
                             let want = if l.struck {
                                 struck_ride_edge(l.wins, m)
                             } else {
@@ -736,9 +803,18 @@ fn struck_rounds_from_real_seeds_carry_their_strike_into_every_ride() {
     // One round in 12.5 struck, within four standard deviations; then x2 to x5 by weight.
     let struck = n - seen[1];
     let sd = (n as f64 * 0.08 * 0.92).sqrt();
-    assert!((struck as f64 - n as f64 * 0.08).abs() < 4.0 * sd, "{struck} of {n}");
-    assert!(seen[2] > seen[3] && seen[3] > seen[4] && seen[4] > seen[5] && seen[5] > 0, "{seen:?}");
-    assert!(struck_rides > 100 && wins_struck > 100, "{struck_rides} {wins_struck}");
+    assert!(
+        (struck as f64 - n as f64 * 0.08).abs() < 4.0 * sd,
+        "{struck} of {n}"
+    );
+    assert!(
+        seen[2] > seen[3] && seen[3] > seen[4] && seen[4] > seen[5] && seen[5] > 0,
+        "{seen:?}"
+    );
+    assert!(
+        struck_rides > 100 && wins_struck > 100,
+        "{struck_rides} {wins_struck}"
+    );
 }
 
 #[test]
@@ -757,10 +833,17 @@ fn the_replay_shows_a_struck_lamp_at_its_multiple() {
     let v = mine_house::view::equinox_struck(&bets, &[DAY], &[5]).unwrap();
     assert_eq!(v.get("strike"), Some(&mine_core::Json::Int(5)));
     let lamps = v.get("lamps").unwrap().as_arr().unwrap();
-    let s = |l: &mine_core::Json, k: &str| l.get(k).and_then(mine_core::Json::as_str).map(String::from);
+    let s =
+        |l: &mine_core::Json, k: &str| l.get(k).and_then(mine_core::Json::as_str).map(String::from);
     assert_eq!(lamps[0].get("struck"), Some(&mine_core::Json::Bool(true)));
-    assert_eq!(s(&lamps[0], "worth"), Some((5 * MINE * 171 / 100).to_string()));
-    assert_eq!(s(&lamps[0], "next"), Some((5 * MINE * 335 / 100).to_string()));
+    assert_eq!(
+        s(&lamps[0], "worth"),
+        Some((5 * MINE * 171 / 100).to_string())
+    );
+    assert_eq!(
+        s(&lamps[0], "next"),
+        Some((5 * MINE * 335 / 100).to_string())
+    );
     assert_eq!(s(&lamps[0], "rideEdge").as_deref(), Some("7/40"));
     assert_eq!(lamps[1].get("struck"), Some(&mine_core::Json::Bool(false)));
     assert_eq!(s(&lamps[1], "worth"), Some((MINE * 196 / 100).to_string()));
@@ -770,7 +853,10 @@ fn the_replay_shows_a_struck_lamp_at_its_multiple() {
     let shown = [DAY, TAKE_MARK + RIDE_DAY, DAY, TAKE_MARK + TAKE, END];
     let v = mine_house::view::equinox_struck(&bets, &shown, &[5]).unwrap();
     let want_c = MINE * 253 / 10_000 + MINE / 50 + MINE * 7 / 40 + MINE / 25;
-    assert_eq!(v.get("cost").and_then(mine_core::Json::as_str), Some(want_c.to_string().as_str()));
+    assert_eq!(
+        v.get("cost").and_then(mine_core::Json::as_str),
+        Some(want_c.to_string().as_str())
+    );
     let paid = round::settle_struck(games::game(EQUINOX).unwrap(), &bets, &shown, &[5]).unwrap();
     assert_eq!(paid.returns, vec![5 * MINE * 335 / 100, MINE * 384 / 100]);
     assert_eq!(

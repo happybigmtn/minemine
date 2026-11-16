@@ -464,23 +464,25 @@ impl Game for Equinox {
                     removable: false,
                 }
             })
-            .chain([(STRUCK_DAY, "Day", "ds"), (STRUCK_NIGHT, "Night", "ns")].map(
-                |(kind, word, mnemonic)| {
-                    let top = STRUCK_HUNDREDTHS[usize::from(STRUCK_TOP) - 1];
-                    Entry {
-                        kind,
-                        label: format!("{word} struck (×1.71, ×2 to ×5 when struck)"),
-                        mnemonic: mnemonic.into(),
-                        wager: "equinox-struck",
-                        // Ridden by hand to the struck ladder's top, before the strike.
-                        pays: (top - 100).div_ceil(100),
-                        ratio: Some(lowest_pair(STRUCK_HUNDREDTHS[0] - 100, 100)),
-                        half_on_tie: false,
-                        edge: STRUCK_EDGE,
-                        removable: false,
-                    }
-                },
-            ))
+            .chain(
+                [(STRUCK_DAY, "Day", "ds"), (STRUCK_NIGHT, "Night", "ns")].map(
+                    |(kind, word, mnemonic)| {
+                        let top = STRUCK_HUNDREDTHS[usize::from(STRUCK_TOP) - 1];
+                        Entry {
+                            kind,
+                            label: format!("{word} struck (×1.71, ×2 to ×5 when struck)"),
+                            mnemonic: mnemonic.into(),
+                            wager: "equinox-struck",
+                            // Ridden by hand to the struck ladder's top, before the strike.
+                            pays: (top - 100).div_ceil(100),
+                            ratio: Some(lowest_pair(STRUCK_HUNDREDTHS[0] - 100, 100)),
+                            half_on_tie: false,
+                            edge: STRUCK_EDGE,
+                            removable: false,
+                        }
+                    },
+                ),
+            )
             .collect()
     }
 

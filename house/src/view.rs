@@ -1055,7 +1055,13 @@ pub fn equinox_struck(list: &[Bet], shown: &[u8], strikes: &[u32]) -> Option<Jso
         (
             "returned",
             d.returns()
-                .and_then(|r| round::strike_returns(list, &round::multiples(&e::Equinox, list, &[d.multiple]), r))
+                .and_then(|r| {
+                    round::strike_returns(
+                        list,
+                        &round::multiples(&e::Equinox, list, &[d.multiple]),
+                        r,
+                    )
+                })
                 .map_or(Json::Null, |r| amount(r.iter().sum())),
         ),
         ("cost", amount(cost)),
