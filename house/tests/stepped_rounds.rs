@@ -786,129 +786,304 @@ fn hashed(key: &[u8]) -> u64 {
 
 fn explore_span_book(g: &dyn Game, bets: &[Bet], f: &Frozen) -> Tally {
     let mut tally = Tally::default();
-    let mut seen: HashSet<u64> = HashSet::new();
-    // Depth-first: the breadth-first queue of tables ran to tens of gigabytes on this space;
-    // the stack holds one table per event deep, the frontier nothing.
-    let mut stack: Vec<span::Table> = Vec::new();
-    let start = span::Table::new(bets).expect("the book is on the table");
-    seen.insert(hashed(&span_key(&start)));
-    stack.push(start);
-    while let Some(t) = stack.pop() {
+    // The space is partitioned by the dealer's up card: it is dealt once at the third event
+    // and never changes, so the ten subspaces are disjoint and `seen` stays a tenth of the
+    // size the whole-space run needs — which passed this host's memory. The eleven states
+    // before the up card exists (the empty table and one first card of each value) belong
+    // to no partition; they are `Want::Card` states whose only assertion is that a card
+    // applies, checked directly below.
+    let pre = span::Table::new(bets).expect("the book is on the table");
+    assert!(matches!(pre.wants(), span::Want::Card(span::Kind::Open)));
+    tally.states += 1;
+    for v in 1..=10u8 {
+        let mut t = pre.clone();
+        let (counts, pos) = span_left(&t);
+        assert!(counts[v as usize] > 0);
+        let p = span_pos_of(&pos, v).expect("a counted value has a card");
+        assert!(t.apply_event(&span_card_event(p)).is_some());
         tally.states += 1;
-        if tally.states % 1_000_000 == 0 {
-            eprintln!("  span: {} states so far", tally.states);
+        tally.moves += 1;
+        assert!(matches!(t.wants(), span::Want::Card(span::Kind::Open)));
+    }
+    // `SPAN_UPS` selects the partitions this run explores (`"1-4"` or `"1,3,7"`): the ten
+    // subspaces are disjoint, so parallel runs over disjoint lists cover the whole space
+    // and their tallies sum.
+    let ups: Vec<u8> = match std::env::var("SPAN_UPS") {
+        Ok(s) => s
+            .split(',')
+            .flat_map(|part| {
+                let mut ends = part.split('-').map(|e| e.parse::<u8>().expect("SPAN_UPS"));
+                let (a, b) = (ends.next().expect("SPAN_UPS"), ends.next().unwrap_or(0));
+                if b == 0 { a..=a } else { a..=b }
+            })
+            .collect(),
+        Err(_) => (1..=10).collect(),
+    };
+    for up in ups {
+        let before = tally.states;
+        explore_span_up(g, bets, f, up, &mut tally);
+        eprintln!("span up={up}: {} states", tally.states - before);
+    }
+    tally
+}
+
+/// How many hands a split may make (span's [`bj::MOST_HANDS`]).
+const SPAN_PARTS: usize = 4;
+
+/// A boundary record between parts of a partition: the state's own `events` (which replays
+/// to it exactly) prefixed by the first card's value of the deal lineage it came from.
+fn span_frontier_write<W: std::io::Write>(w: &mut W, lineage: u8, events: &[u8]) {
+    w.write_all(&[lineage]).unwrap();
+    w.write_all(&(events.len() as u16).to_le_bytes()).unwrap();
+    w.write_all(events).unwrap();
+}
+
+fn span_frontier_path(up: u8, hands: usize) -> std::path::PathBuf {
+    // The first-card selector names the file too, so runs over disjoint `SPAN_C1` sets for
+    // one up card never share a frontier.
+    let c = match std::env::var("SPAN_C1") {
+        Ok(s) => s.replace(',', "-").replace('-', "_"),
+        Err(_) => "all".to_string(),
+    };
+    std::env::temp_dir().join(format!("draupnir-span-frontier-u{up}-h{hands}-c{c}.bin"))
+}
+
+/// Replays a seed record into its table and pushes it when its key is new to `seen`.
+fn span_seed(
+    seen: &mut HashSet<u64>,
+    stack: &mut Vec<(span::Table, u8)>,
+    bets: &[Bet],
+    lineage: u8,
+    events: &[u8],
+) {
+    let t = span::replay(bets, events).expect("a seed replays");
+    let k = span_key(&t);
+    if seen.insert(hashed(&k)) {
+        stack.push((t, lineage));
+    }
+}
+
+/// The states whose dealer's up card has value `up`, explored part by part over the number
+/// of hands. Hands only grow (a split inserts one and none is ever removed), so the spaces
+/// of one, two, three and four hands are disjoint and a state descends to a deeper part
+/// only across a split. While part `k` runs, every `k + 1`-hand successor it finds is
+/// appended to a frontier file instead of being explored; when the part drains, the
+/// file's states are replayed in bounded chunks as the next part's seeds and deduplicated
+/// on the next part's fresh `seen`. A whole-`up` `seen` passed this host's memory; a
+/// part's does not.
+fn explore_span_up(g: &dyn Game, bets: &[Bet], f: &Frozen, up: u8, tally: &mut Tally) {
+    use std::io::{BufReader, BufWriter, Read};
+    // `SPAN_C1` selects the first-card values this run starts from (`"1-4"` or `"1,3,7"`):
+    // a finer split for a partition too big for one run's `seen`. The frontier records
+    // carry the lineage so a deep part can be re-run for a subset of first cards. Every
+    // state's first hand keeps its deal's first card, so each state belongs to exactly
+    // one lineage and disjoint `SPAN_C1` lists give disjoint subspaces.
+    let c1s: Vec<u8> = match std::env::var("SPAN_C1") {
+        Ok(s) => s
+            .split(',')
+            .flat_map(|part| {
+                let mut ends = part.split('-').map(|e| e.parse::<u8>().expect("SPAN_C1"));
+                let (a, b) = (ends.next().expect("SPAN_C1"), ends.next().unwrap_or(0));
+                if b == 0 { a..=a } else { a..=b }
+            })
+            .collect(),
+        Err(_) => (1..=10).collect(),
+    };
+    // The first part's seeds: the two-card deals with this up card, one per first card.
+    let mut seeds: Vec<(u8, Vec<u8>)> = Vec::new();
+    for c1 in &c1s {
+        let mut t = span::Table::new(bets).expect("the book is on the table");
+        for v in [*c1, up] {
+            let (counts, pos) = span_left(&t);
+            assert!(counts[v as usize] > 0, "the shoe has no card of value {v}");
+            let p = span_pos_of(&pos, v).expect("a counted value has a card");
+            assert!(t.apply_event(&span_card_event(p)).is_some());
         }
-        // The timeout rule is consulted only where a step ends waiting for a choice; mid-draw
-        // states (`Want::Card`, `Want::Peek`) are inside a step and have no deadline.
-        if matches!(t.wants(), span::Want::Choice) {
-            if let Some(c) = timeout_choice(g, bets, t.staked(), &t.events) {
-                assert!(
-                    t.allows(c).is_ok(),
-                    "the timeout's choice {c} is not one the table takes"
-                );
+        seeds.push((*c1, t.events));
+    }
+    for hands in 1..=SPAN_PARTS {
+        // Depth-first: the breadth-first queue of tables ran to tens of gigabytes on this
+        // space; the stack holds one table per event deep, the frontier nothing.
+        let mut stack: Vec<(span::Table, u8)> = Vec::new();
+        let mut seen: HashSet<u64> = HashSet::new();
+        // Seeds for hands == 1 are the deals; for deeper parts they are the previous
+        // part's frontier file, read in bounded chunks as the stack drains so the seed
+        // set never sits in memory as tables. A `SPAN_C1` run keeps only its own
+        // first-card lineages.
+        let mut fr = if hands == 1 {
+            for (lineage, events) in &seeds {
+                span_seed(&mut seen, &mut stack, bets, *lineage, events);
             }
-        }
-        let m0 = tally.moves;
-        let mut push = |t2: span::Table| {
-            tally.moves += 1;
-            let k = span_key(&t2);
-            if seen.insert(hashed(&k)) {
-                stack.push(t2);
-            }
+            None
+        } else {
+            Some(BufReader::new(
+                std::fs::File::open(span_frontier_path(up, hands - 1)).expect("frontier"),
+            ))
         };
-        match t.wants() {
-            span::Want::End => {
-                tally.settled += 1;
-                let mut outcome = t.events.clone();
-                outcome.push(span::END);
-                let returns = vec![t.returns().expect("a decided table returns")];
-                settled(g, bets, f, t.staked(), &outcome, &returns);
-            }
-            span::Want::Choice => {
-                for c in t.choices() {
-                    // The interface agrees the choice is taken.
-                    assert!(
-                        g.raise(bets, t.staked(), &t.events, c).is_ok(),
-                        "the interface refused an allowed choice {c}"
-                    );
-                    let mut t2 = t.clone();
-                    assert!(
-                        t2.apply_event(&[c]).is_some(),
-                        "an allowed choice {c} did not apply"
-                    );
-                    push(t2);
-                }
-                // Refusals the interface and the table agree on.
-                for c in [0u8, 9, 10, 100, 255] {
-                    assert_eq!(
-                        g.raise(bets, t.staked(), &t.events, c).is_ok(),
-                        t.allows(c).is_ok(),
-                        "raise and the table disagree on {c}"
-                    );
-                    if !t.allows(c).is_ok() {
-                        let mut t2 = t.clone();
-                        assert!(t2.apply_event(&[c]).is_none());
-                    }
-                }
-            }
-            span::Want::Peek => {
-                let (counts, pos) = span_left(&t);
-                let up = t.up().expect("the peek has an up card");
-                let hole = mine_edge_rules::blackjack::natural_hole(up)
-                    .expect("the peek is under an ace or a ten");
-                let unseen_total: u32 = counts.iter().sum();
-                assert!(unseen_total > 0, "the shoe ran out mid-round");
-                // A drawn card that is not the natural is not kept: CLEAR. Possible while an
-                // unseen value other than the hole's remains.
-                if (1..=10).any(|v| v != hole && counts[v as usize] > 0) {
-                    let mut t2 = t.clone();
-                    assert!(t2.apply_event(&[span::CLEAR]).is_some());
-                    push(t2);
-                }
-                // The natural's card.
-                if let Some(p) = span_pos_of(&pos, hole) {
-                    let mut t2 = t.clone();
-                    assert!(t2.apply_event(&span_card_event(p)).is_some());
-                    push(t2);
-                }
-            }
-            span::Want::Card(kind) => {
-                let (counts, pos) = span_left(&t);
-                let n: u32 = counts.iter().sum();
-                assert!(n > 0, "the shoe ran out mid-round");
-                let mut values: Vec<u8> = Vec::new();
-                match (kind, t.barred()) {
-                    (span::Kind::Open, _) | (_, None) => {
-                        values.extend((1..=10).filter(|v| counts[*v as usize] > 0));
-                    }
-                    (span::Kind::Hole, Some(b)) => {
-                        values.extend((1..=10).filter(|v| *v != b && counts[*v as usize] > 0));
-                    }
-                    (span::Kind::Barred, Some(b)) => {
-                        let tb = counts[b as usize];
-                        assert!(n > tb, "the barred shoe emptied");
-                        for v in 1..=10u8 {
-                            let w = if v == b { n - tb } else { n - tb - 1 };
-                            if counts[v as usize] > 0 && w > 0 {
-                                values.push(v);
+        let mut fr_done = false;
+        let file = std::fs::File::create(span_frontier_path(up, hands)).expect("frontier");
+        let mut fw = BufWriter::new(file);
+        loop {
+            while stack.is_empty() && !fr_done {
+                match fr.as_mut() {
+                    None => fr_done = true,
+                    Some(r) => {
+                        for _ in 0..(1 << 16) {
+                            let mut head = [0u8; 3];
+                            if r.read_exact(&mut head).is_err() {
+                                fr_done = true;
+                                break;
+                            }
+                            let (lineage, len) = (head[0], u16::from_le_bytes([head[1], head[2]]));
+                            let mut events = vec![0u8; len as usize];
+                            r.read_exact(&mut events).expect("a frontier record");
+                            if c1s.contains(&lineage) {
+                                span_seed(&mut seen, &mut stack, bets, lineage, &events);
                             }
                         }
                     }
                 }
-                for v in values {
-                    let p = span_pos_of(&pos, v).expect("a counted value has a card");
-                    let mut t2 = t.clone();
+            }
+            let Some((t, lineage)) = stack.pop() else {
+                break;
+            };
+            tally.states += 1;
+            if tally.states % 1_000_000 == 0 {
+                eprintln!("  span up={up} hands={hands}: {} states", tally.states);
+            }
+            // The timeout rule is consulted only where a step ends waiting for a choice;
+            // mid-draw states (`Want::Card`, `Want::Peek`) are inside a step and have no
+            // deadline.
+            if matches!(t.wants(), span::Want::Choice) {
+                if let Some(c) = timeout_choice(g, bets, t.staked(), &t.events) {
                     assert!(
-                        t2.apply_event(&span_card_event(p)).is_some(),
-                        "a drawn card did not apply"
+                        t.allows(c).is_ok(),
+                        "the timeout's choice {c} is not one the table takes"
                     );
-                    push(t2);
                 }
             }
+            let m0 = tally.moves;
+            // A successor stays in this part or crosses the split boundary into the next:
+            // hands only ever grow, one at a time.
+            let mut push = |t2: span::Table| {
+                tally.moves += 1;
+                let h = t2.hands.len();
+                let k = span_key(&t2);
+                if h == hands {
+                    if seen.insert(hashed(&k)) {
+                        stack.push((t2, lineage));
+                    }
+                } else if h == hands + 1 {
+                    // A boundary state goes to the next part's file undeduplicated —
+                    // the file would outgrow a second in-memory set — and the seed
+                    // load drops repeats on `seen` instead.
+                    span_frontier_write(&mut fw, lineage, &t2.events);
+                } else {
+                    unreachable!("a move gave {h} hands in part {hands}");
+                }
+            };
+            match t.wants() {
+                span::Want::End => {
+                    tally.settled += 1;
+                    let mut outcome = t.events.clone();
+                    outcome.push(span::END);
+                    let returns = vec![t.returns().expect("a decided table returns")];
+                    settled(g, bets, f, t.staked(), &outcome, &returns);
+                }
+                span::Want::Choice => {
+                    for c in t.choices() {
+                        // The interface agrees the choice is taken.
+                        assert!(
+                            g.raise(bets, t.staked(), &t.events, c).is_ok(),
+                            "the interface refused an allowed choice {c}"
+                        );
+                        let mut t2 = t.clone();
+                        assert!(
+                            t2.apply_event(&[c]).is_some(),
+                            "an allowed choice {c} did not apply"
+                        );
+                        push(t2);
+                    }
+                    // Refusals the interface and the table agree on.
+                    for c in [0u8, 9, 10, 100, 255] {
+                        assert_eq!(
+                            g.raise(bets, t.staked(), &t.events, c).is_ok(),
+                            t.allows(c).is_ok(),
+                            "raise and the table disagree on {c}"
+                        );
+                        if !t.allows(c).is_ok() {
+                            let mut t2 = t.clone();
+                            assert!(t2.apply_event(&[c]).is_none());
+                        }
+                    }
+                }
+                span::Want::Peek => {
+                    let (counts, pos) = span_left(&t);
+                    let up = t.up().expect("the peek has an up card");
+                    let hole = mine_edge_rules::blackjack::natural_hole(up)
+                        .expect("the peek is under an ace or a ten");
+                    let unseen_total: u32 = counts.iter().sum();
+                    assert!(unseen_total > 0, "the shoe ran out mid-round");
+                    // A drawn card that is not the natural is not kept: CLEAR. Possible
+                    // while an unseen value other than the hole's remains.
+                    if (1..=10).any(|v| v != hole && counts[v as usize] > 0) {
+                        let mut t2 = t.clone();
+                        assert!(t2.apply_event(&[span::CLEAR]).is_some());
+                        push(t2);
+                    }
+                    // The natural's card.
+                    if let Some(p) = span_pos_of(&pos, hole) {
+                        let mut t2 = t.clone();
+                        assert!(t2.apply_event(&span_card_event(p)).is_some());
+                        push(t2);
+                    }
+                }
+                span::Want::Card(kind) => {
+                    let (counts, pos) = span_left(&t);
+                    let n: u32 = counts.iter().sum();
+                    assert!(n > 0, "the shoe ran out mid-round");
+                    let mut values: Vec<u8> = Vec::new();
+                    match (kind, t.barred()) {
+                        (span::Kind::Open, _) | (_, None) => {
+                            values.extend((1..=10).filter(|v| counts[*v as usize] > 0));
+                        }
+                        (span::Kind::Hole, Some(b)) => {
+                            values
+                                .extend((1..=10).filter(|v| *v != b && counts[*v as usize] > 0));
+                        }
+                        (span::Kind::Barred, Some(b)) => {
+                            let tb = counts[b as usize];
+                            assert!(n > tb, "the barred shoe emptied");
+                            for v in 1..=10u8 {
+                                let w = if v == b { n - tb } else { n - tb - 1 };
+                                if counts[v as usize] > 0 && w > 0 {
+                                    values.push(v);
+                                }
+                            }
+                        }
+                    }
+                    for v in values {
+                        let p = span_pos_of(&pos, v).expect("a counted value has a card");
+                        let mut t2 = t.clone();
+                        assert!(
+                            t2.apply_event(&span_card_event(p)).is_some(),
+                            "a drawn card did not apply"
+                        );
+                        push(t2);
+                    }
+                }
+            }
+            assert!(
+                tally.moves > m0 || matches!(t.wants(), span::Want::End),
+                "a live Span state offered no move"
+            );
         }
-        assert!(tally.moves > m0 || matches!(t.wants(), span::Want::End), "a live Span state offered no move");
+        drop(fw);
+        eprintln!(
+            "  span up={up} hands={hands}: part done at {} states",
+            tally.states
+        );
     }
-    tally
 }
 
 #[test]
