@@ -1433,6 +1433,7 @@ fn the_house_and_an_accounts_edge_are_served_with_the_keys_that_prove_them() {
     let player = w.sim.local.player_key(4);
     let who = mine_kernel::AccountId(key_of(&player.public_key()));
     let book = Call::HouseBet(mine_house::HouseBet {
+        hand: None,
         game: mine_house::games::ROULETTE,
         bets: vec![mine_house::Bet {
             kind: 37,
@@ -1442,6 +1443,7 @@ fn the_house_and_an_accounts_edge_are_served_with_the_keys_that_prove_them() {
     // A second holder with less EDGE: a book of 1 MINE.
     let other = w.sim.local.player_key(5);
     let small = Call::HouseBet(mine_house::HouseBet {
+        hand: None,
         game: mine_house::games::ROULETTE,
         bets: vec![mine_house::Bet {
             kind: 37,
@@ -1513,7 +1515,7 @@ fn the_house_and_an_accounts_edge_are_served_with_the_keys_that_prove_them() {
             .and_then(Json::as_arr)
             .unwrap()
             .len(),
-        38
+        mine_house::games::craps::k::COUNT as usize
     );
     assert_eq!(
         games[0]
@@ -1571,6 +1573,7 @@ fn the_presence_stream_the_hearth_and_the_pools_are_served_without_amounts_in_th
     let roulette = mine_house::games::ROULETTE;
     let red = |amount| {
         Call::HouseBet(mine_house::HouseBet {
+            hand: None,
             game: roulette,
             bets: vec![mine_house::Bet { kind: 153, amount }],
         })

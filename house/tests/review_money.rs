@@ -120,7 +120,10 @@ fn a_waiting_come_comes_down_beside_a_working_pass_line() {
 fn the_strike_is_drawn_apart_from_the_outcome_at_its_stated_chances() {
     let n = 200_000u64;
     let mut struck = [0u64; 2];
-    let mut by = [std::collections::BTreeMap::<u32, u64>::new(), Default::default()];
+    let mut by = [
+        std::collections::BTreeMap::<u32, u64>::new(),
+        Default::default(),
+    ];
     for s in 0..n {
         let strikes = draw::strikes(&seed(s), s, &TEMPERS);
         assert_eq!(strikes.len(), 2);
@@ -158,7 +161,12 @@ fn the_strike_is_drawn_apart_from_the_outcome_at_its_stated_chances() {
 #[test]
 fn the_quote_reserves_the_struck_worst_case() {
     let stake = 10 * MINE;
-    let one = |kind| [Bet { kind, amount: stake }];
+    let one = |kind| {
+        [Bet {
+            kind,
+            amount: stake,
+        }]
+    };
     let quote = |b: &[Bet]| round::quote_by(&Bolt, b).unwrap();
     // CALM: x1.96, as with no lightning.
     let q0 = quote(&one(LOW_CALM));
@@ -293,13 +301,14 @@ fn a_drawn_round_whose_settlement_was_refused_settles_again_and_is_never_returne
     let mut houses = Houses::default();
     let who = mine_kernel::AccountId([7; 32]);
     let call = HouseBet {
+        hand: None,
         game: mine_house::games::ROULETTE,
         bets: vec![Bet {
             kind: 153,
             amount: MINE,
         }],
     };
-    let body = houses.prepare(&call).unwrap();
+    let body = houses.prepare(&who, &call).unwrap();
     let mine_kernel::TxBody::HouseBet {
         round: id,
         stake,
@@ -325,6 +334,7 @@ fn a_drawn_round_whose_settlement_was_refused_settles_again_and_is_never_returne
     kernel.house_rounds.insert(
         id,
         mine_kernel::HouseRound {
+            hand: None,
             account: who,
             game: call.game,
             stake,
@@ -345,7 +355,9 @@ fn a_drawn_round_whose_settlement_was_refused_settles_again_and_is_never_returne
     houses.begin(&kernel, &ctx(2, 3), &mut items);
     let at = items
         .iter()
-        .position(|i| matches!(i, Item::Table(TableInput::HouseSettle { round, .. }) if *round == id))
+        .position(
+            |i| matches!(i, Item::Table(TableInput::HouseSettle { round, .. }) if *round == id),
+        )
         .expect("settled");
     houses.after(&kernel, &[at].into(), &[], 2, 400);
     // The next block settles it again, on the same outcome; it never sends it back.
@@ -360,7 +372,9 @@ fn a_drawn_round_whose_settlement_was_refused_settles_again_and_is_never_returne
         );
         let at = items
             .iter()
-            .position(|i| matches!(i, Item::Table(TableInput::HouseSettle { round, .. }) if *round == id))
+            .position(
+                |i| matches!(i, Item::Table(TableInput::HouseSettle { round, .. }) if *round == id),
+            )
             .expect("settled again");
         houses.after(&kernel, &[at].into(), &[], h, h * 200);
     }

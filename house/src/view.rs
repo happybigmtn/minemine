@@ -6,7 +6,7 @@
 use crate::games::{self, Bet, QUANTUM};
 use crate::round::{self, Quote};
 use crate::rules::Entry;
-use crate::state::{Gifts, Glow, Joining, Presence, Record, Round, Shared, Stage, Totals};
+use crate::state::{Gifts, Glow, Hand, Joining, Presence, Record, Round, Shared, Stage, Totals};
 use mine_core::{hex, Json};
 use mine_kernel::{
     DayTally, EdgeAccount, GameId, Hearth, HouseBank, HouseParams, JackpotPool, PoolEnd, PoolTerms,
@@ -366,6 +366,96 @@ pub fn round(r: &Round) -> Json {
         ),
         ("stage", stage),
         ("strike", strike(&r.strike)),
+        (
+            "hand",
+            r.hand.map_or(Json::Null, |h| Json::Str(h.to_string())),
+        ),
+    ])
+}
+
+/// What a hand of Ridge has come to, from its rolls alone (`craps::story`): every roll in order,
+/// the point now and the roll that set it, the rolls that set and made a point, how often each
+/// total came (the histogram), the different points made (BEACONS) and the Pass Line wins
+/// (CAIRN), and whether it ended at a seven-out. Rolls are counted from the hand's first.
+pub fn story(s: &crate::games::craps::Story) -> Json {
+    let idx = |v: &[usize]| Json::Arr(v.iter().map(|i| Json::Int(*i as i64)).collect());
+    Json::obj([
+        (
+            "rolls",
+            Json::Arr(
+                s.rolls
+                    .iter()
+                    .map(|d| {
+                        Json::Arr(vec![Json::Int(i64::from(d[0])), Json::Int(i64::from(d[1]))])
+                    })
+                    .collect(),
+            ),
+        ),
+        (
+            "puck",
+            s.puck.map_or(Json::Null, |p| Json::Int(i64::from(p))),
+        ),
+        (
+            "pointAt",
+            s.point_at.map_or(Json::Null, |i| Json::Int(i as i64)),
+        ),
+        ("set", idx(&s.set)),
+        ("made", idx(&s.made)),
+        (
+            "totals",
+            Json::obj((2..=12usize).map(|t| {
+                (
+                    [
+                        "", "", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12",
+                    ][t],
+                    Json::Int(i64::from(s.totals[t])),
+                )
+            })),
+        ),
+        (
+            "pointsMade",
+            Json::Arr(
+                crate::games::craps::POINTS
+                    .iter()
+                    .filter(|p| s.points_made & (1 << **p) != 0)
+                    .map(|p| Json::Int(i64::from(*p)))
+                    .collect(),
+            ),
+        ),
+        ("passWins", Json::Int(i64::from(s.pass_wins))),
+        ("sevenOut", Json::Bool(s.seven_out)),
+    ])
+}
+
+/// A hand (`docs/build/HOUSE-API.md`, "Hands"): its number, account and game, when it began (the
+/// block time and height its first book was accepted at: a bonus bet is taken only in that book,
+/// before its first roll), its events, its open rounds, whether a choice of it waits for its seed,
+/// whether it is over, when it is dropped with no round open, and for Ridge its story.
+pub fn hand(h: &Hand) -> Json {
+    let story = (h.game == games::CRAPS).then(|| {
+        story(&crate::games::craps::story(&crate::games::craps::rolls_of(
+            &h.events,
+        )))
+    });
+    Json::obj([
+        ("id", Json::Str(h.id.to_string())),
+        ("account", Json::Str(hex(&h.account.0))),
+        ("game", Json::Int(i64::from(h.game.0))),
+        ("beganMs", Json::Str(h.began_ms.to_string())),
+        ("beganHeight", Json::Str(h.began_height.to_string())),
+        ("events", Json::Str(hex(&h.events))),
+        ("throws", Json::Int(h.events.len() as i64)),
+        (
+            "rounds",
+            Json::Arr(h.rounds.iter().map(|r| Json::Str(r.to_string())).collect()),
+        ),
+        ("rolling", Json::Bool(h.pending.is_some())),
+        ("over", Json::Bool(h.over)),
+        (
+            "untilMs",
+            h.until_ms.map_or(Json::Null, |t| Json::Str(t.to_string())),
+        ),
+        ("story", story.unwrap_or(Json::Null)),
     ])
 }
 
@@ -628,7 +718,7 @@ pub fn limits(k: &Kernel, game: GameId) -> Json {
 /// did to each bet and the C it credited, and the choices the round takes now. `None` if the book
 /// or an event is not one the round could have taken.
 pub fn craps(list: &[Bet], events: &[u8]) -> Option<Json> {
-    use crate::games::craps::{self, Fate, ODDS, ROLL, SETTLE, TAKE};
+    use crate::games::craps::{self, Fate, ODDS, PRESS, ROLL, SETTLE, TAKE};
     use mine_edge_rules::craps::Kind;
     let events = match events.split_last() {
         Some((&SETTLE, rest)) => rest,
@@ -697,6 +787,13 @@ pub fn craps(list: &[Bet], events: &[u8]) -> Option<Json> {
             ),
             ("fate", Json::Str(fate(l.fate).into())),
             ("back", amount(l.back)),
+            // A YES PRESSING's first stake, what its presses kept aside (returned with it), and
+            // how often it was pressed; `gross` is what it returns once decided.
+            ("first", amount(l.first)),
+            ("banked", amount(l.banked)),
+            ("presses", Json::Int(i64::from(l.presses))),
+            ("gross", amount(l.gross().unwrap_or(u128::MAX))),
+            ("mayPress", Json::Bool(t.allows(PRESS + i as u8).is_ok())),
             ("rolls", Json::Int(i64::from(l.rolls))),
             (
                 "last",
@@ -748,6 +845,16 @@ pub fn craps(list: &[Bet], events: &[u8]) -> Option<Json> {
         ),
         ("done", Json::Bool(t.done())),
         ("mayRoll", Json::Bool(t.allows(ROLL).is_ok())),
+        // Whether a YES PRESSING that won on the latest roll may still be pressed.
+        ("mayPress", Json::Bool(t.pressable())),
+        // For a book that joined a hand, the hand's rolls before it joined (the first of
+        // `rolls`); null for a book that opened its hand.
+        (
+            "joined",
+            t.joined.map_or(Json::Null, |n| Json::Int(n as i64)),
+        ),
+        // The hand as this round has seen it: every roll from the hand's first.
+        ("story", story(&t.story())),
         ("lamps", Json::Arr(lamps.collect())),
         ("lastCost", amount(lw)),
         ("lastCostFrac", amount(lf)),
@@ -759,7 +866,7 @@ pub fn craps(list: &[Bet], events: &[u8]) -> Option<Json> {
                 t.lamps
                     .iter()
                     .filter(|l| l.fate.decided())
-                    .map(|l| l.back)
+                    .map(|l| l.back + l.banked)
                     .sum(),
             ),
         ),

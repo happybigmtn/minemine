@@ -264,6 +264,7 @@ fn account(key: &ed25519::PrivateKey) -> AccountId {
 
 fn book(game: GameId, bets: &[(u64, u128)]) -> Call {
     Call::HouseBet(HouseBet {
+        hand: None,
         game,
         bets: bets
             .iter()
