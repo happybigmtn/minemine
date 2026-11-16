@@ -73,7 +73,7 @@ pub fn tip_tag(game: GameId) -> u64 {
 
 /// The casino game a transfer's tag names as a tip, if any.
 pub fn tip_game(tag: u64) -> Option<GameId> {
-    (tag & TIP_TAG != 0 && tag >> 32 == TIP_TAG >> 32).then(|| GameId(tag as u32))
+    (tag & TIP_TAG != 0 && tag >> 32 == TIP_TAG >> 32).then_some(GameId(tag as u32))
 }
 
 /// A gift of glow (`docs/build/HOUSE-API.md`, "The social layer"): free, moving no MINE, from one
@@ -143,7 +143,7 @@ pub struct HouseBet {
 pub struct HouseAct {
     /// The round.
     pub round: u64,
-    /// The round's step the choice is for: the steps it has drawn so far.
+    /// The round's step the choice is for; a shared ladder uses its step-off sequence.
     pub step: u32,
     /// The choice.
     pub action: u8,
@@ -191,7 +191,7 @@ pub struct Round {
     pub stage: Stage,
     /// The height of its bet's block.
     pub height: u64,
-    /// The steps drawn so far.
+    /// The steps drawn so far, or a shared ladder's next step-off sequence.
     pub step: u32,
     /// Everything it has shown (`rules::Step::Open`).
     pub shown: Vec<u8>,
@@ -210,6 +210,15 @@ pub struct Round {
     /// Its strikes, once its first step is drawn: one multiple per table of its game's tempers
     /// (`draw::strikes`), 1 for a table that did not strike; empty for a book with no lightning.
     pub strike: Vec<u32>,
+}
+
+fn spend_ladder_step(round: &mut Round, step: u32) -> Option<bool> {
+    if round.step == u32::MAX || step < round.step {
+        return None;
+    }
+    let current = step == round.step;
+    round.step = step.saturating_add(1);
+    Some(current)
 }
 
 /// Where a shared round stands.
@@ -234,6 +243,25 @@ pub enum Joining {
     Ended {
         /// The block time from which it is dropped.
         until_ms: u64,
+    },
+}
+
+/// The current window or climb of a shared ladder, including an empty window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LadderCycle {
+    /// The window is empty and waits for its first book.
+    Waiting,
+    /// The window closes at `until_ms`; its shared round is numbered by its first accepted book.
+    Open {
+        /// The verified block time at which the window closes.
+        until_ms: u64,
+        /// The shared round, once a book has been accepted.
+        shared: Option<u64>,
+    },
+    /// This shared round is climbing and takes no further books.
+    Climb {
+        /// The shared round's number.
+        shared: u64,
     },
 }
 
@@ -379,6 +407,7 @@ pub struct Houses {
     registry: Registry,
     rounds: BTreeMap<u64, Round>,
     shared: BTreeMap<u64, Shared>,
+    cycles: BTreeMap<GameId, LadderCycle>,
     totals: BTreeMap<(AccountId, GameId), Totals>,
     recent: BTreeMap<AccountId, Vec<Record>>,
     presence: BTreeMap<AccountId, Presence>,
@@ -417,6 +446,13 @@ pub fn round_key(id: u64) -> Vec<u8> {
 pub fn shared_key(id: u64) -> Vec<u8> {
     let mut k = vec![b's'];
     k.extend_from_slice(&id.to_be_bytes());
+    k
+}
+
+/// The key of a shared ladder's current window and climb.
+pub fn cycle_key(game: GameId) -> Vec<u8> {
+    let mut k = vec![b'c'];
+    k.extend_from_slice(&game.0.to_be_bytes());
     k
 }
 
@@ -471,10 +507,26 @@ impl Houses {
         dirty.insert(GLOBALS.to_vec());
         dirty.insert(crate::ledger::TODAY_KEY.to_vec());
         dirty.insert(crate::ledger::CLOSES_KEY.to_vec());
+        // A custom registry can replace the genesis registry, so its absent cycles are deletions.
+        for game in games::REGISTRY.0 {
+            if matches!(game.sharing(), Sharing::Ladder { .. }) {
+                dirty.insert(cycle_key(game.id()));
+            }
+        }
+        let cycles = registry
+            .0
+            .iter()
+            .filter(|g| matches!(g.sharing(), Sharing::Ladder { .. }))
+            .map(|g| {
+                dirty.insert(cycle_key(g.id()));
+                (g.id(), LadderCycle::Waiting)
+            })
+            .collect();
         Houses {
             registry,
             rounds: BTreeMap::new(),
             shared: BTreeMap::new(),
+            cycles,
             totals: BTreeMap::new(),
             ledger: crate::ledger::Ledger::default(),
             recent: BTreeMap::new(),
@@ -506,6 +558,11 @@ impl Houses {
     /// An open shared round.
     pub fn shared(&self, id: u64) -> Option<&Shared> {
         self.shared.get(&id)
+    }
+
+    /// The current window or climb of a shared ladder.
+    pub fn cycle(&self, game: GameId) -> Option<&LadderCycle> {
+        self.cycles.get(&game)
     }
 
     /// An account's totals at a game.
@@ -560,6 +617,7 @@ impl Houses {
         let mut keys = vec![GLOBALS.to_vec()];
         keys.extend(self.rounds.keys().map(|id| round_key(*id)));
         keys.extend(self.shared.keys().map(|id| shared_key(*id)));
+        keys.extend(self.cycles.keys().map(|game| cycle_key(*game)));
         keys.extend(self.totals.keys().map(|(a, g)| totals_key(a, *g)));
         keys.extend(self.recent.keys().map(recent_key));
         keys.extend(self.presence.keys().map(presence_key));
@@ -583,6 +641,10 @@ impl Houses {
             (b's', rest) => {
                 let id = u64::from_be_bytes(rest.try_into().ok()?);
                 self.shared.get(&id).map(encode_shared)
+            }
+            (b'c', rest) => {
+                let game = GameId(u32::from_be_bytes(rest.try_into().ok()?));
+                self.cycles.get(&game).map(encode_cycle)
             }
             (b'a', rest) if rest.len() == 36 => {
                 let account = AccountId(rest[..32].try_into().ok()?);
@@ -611,11 +673,30 @@ impl Houses {
     }
 
     fn drop_from_shared(&mut self, sid: u64, id: u64) {
-        if let Some(sh) = self.shared.get_mut(&sid) {
+        let empty = if let Some(sh) = self.shared.get_mut(&sid) {
             sh.books.retain(|b| *b != id);
             self.dirty.insert(shared_key(sid));
-            if sh.books.is_empty() {
-                self.shared.remove(&sid);
+            sh.books.is_empty().then_some(sh.game)
+        } else {
+            None
+        };
+        if let Some(game) = empty {
+            self.shared.remove(&sid);
+            if let Some(cycle) = self.cycles.get_mut(&game) {
+                match *cycle {
+                    LadderCycle::Open {
+                        until_ms,
+                        shared: Some(round),
+                    } if round == sid => {
+                        *cycle = LadderCycle::Open {
+                            until_ms,
+                            shared: None,
+                        };
+                    }
+                    LadderCycle::Climb { shared } if shared == sid => *cycle = LadderCycle::Waiting,
+                    _ => return,
+                }
+                self.dirty.insert(cycle_key(game));
             }
         }
     }
@@ -645,6 +726,13 @@ impl Houses {
             }
             self.dirty.insert(round_key(id));
             self.events.push(HouseEvent::Returned { round: id });
+        }
+        for (game, cycle) in &mut self.cycles {
+            if matches!(*cycle, LadderCycle::Open { until_ms, shared: None } if ctx.time_ms >= until_ms)
+            {
+                *cycle = LadderCycle::Waiting;
+                self.dirty.insert(cycle_key(*game));
+            }
         }
         // A game whose rules declare a pool has it opened in the kernel, with its terms, before
         // any book of this block can feed it.
@@ -736,7 +824,7 @@ impl Houses {
                 .and_then(|sh| self.registry.get(sh.game))
                 .filter(|g| matches!(g.sharing(), Sharing::Ladder { .. }));
             if let Some(g) = ladder {
-                self.begin_ladder(sid, g, ctx, items);
+                self.begin_ladder(sid, g, kernel, ctx, items);
                 continue;
             }
             let Some(sh) = self.shared.get_mut(&sid) else {
@@ -809,8 +897,8 @@ impl Houses {
     /// each rung drawn from the seed of the view of the block before (CASINO-SPEC: "each rung's
     /// survival drawn from that block's seed"), which nobody knew while that block, and the
     /// step-offs it carries, was being built; it is revealed here, before this block's own
-    /// step-offs, which count at it. A rung that holds settles every riding book whose own rung
-    /// it is (or every one, at the top); a rung that falls settles every riding book on it. A
+    /// step-offs, which count at it. A rung that holds settles each book whose stakes are all
+    /// decided (or every book, at the top); a rung that falls settles every remaining book. A
     /// riding book's first rung is a step for the kernel: from then on the book is decided, and
     /// neither the sweep nor a gap ever returns it. An ended ladder stays to be seen for
     /// [`LADDER_SEEN_MS`].
@@ -818,6 +906,7 @@ impl Houses {
         &mut self,
         sid: u64,
         g: &'static dyn crate::rules::Game,
+        kernel: &Kernel,
         ctx: &Ctx,
         items: &mut Vec<Item>,
     ) {
@@ -830,6 +919,9 @@ impl Houses {
                     sh.stage = Joining::Climb {
                         target: own_view(ctx),
                     };
+                    self.cycles
+                        .insert(sh.game, LadderCycle::Climb { shared: sid });
+                    self.dirty.insert(cycle_key(sh.game));
                     self.dirty.insert(shared_key(sid));
                 }
                 return;
@@ -856,6 +948,16 @@ impl Houses {
         }
         let ended = !held || n >= top;
         sh.stage = if ended {
+            if let Sharing::Ladder { window_ms, .. } = g.sharing() {
+                self.cycles.insert(
+                    sh.game,
+                    LadderCycle::Open {
+                        until_ms: ctx.time_ms.saturating_add(window_ms),
+                        shared: None,
+                    },
+                );
+                self.dirty.insert(cycle_key(sh.game));
+            }
             Joining::Ended {
                 until_ms: ctx.time_ms.saturating_add(LADDER_SEEN_MS),
             }
@@ -874,10 +976,12 @@ impl Houses {
             if r.stage != Stage::Joining {
                 continue;
             }
+            let off = rules::ladder_read(&r.shown).and_then(|(_, off)| off);
+            let leaves = g.leaves_after(&r.bets, off);
             let outcome = if !held {
-                Some(rules::ladder_outcome(Some(n), None))
-            } else if n >= top || g.leaves_at(&r.bets) <= n {
-                Some(rules::ladder_outcome(None, None))
+                Some(rules::ladder_outcome(Some(n), off))
+            } else if n >= top || leaves <= n {
+                Some(rules::ladder_outcome(None, off))
             } else {
                 None
             };
@@ -886,17 +990,19 @@ impl Houses {
                     let net = settled.returned() as i128 - r.stake as i128;
                     leaving.push((net, id, settled));
                 }
-                None if outcome_is_none(held, n, top, g.leaves_at(&r.bets)) => {
+                None if outcome_is_none(held, n, top, leaves) => {
                     // Still on the stair: from its first rung the kernel holds it decided.
-                    if r.step == 0 {
+                    if kernel
+                        .house_rounds
+                        .get(&id)
+                        .is_some_and(|round| !round.decided)
+                    {
                         items.push(Item::Table(TableInput::HouseStep {
                             round: id,
                             cost: 0,
                             cost_frac: 0,
                         }));
                         self.climbing.push((items.len() - 1, id));
-                        r.step = 1;
-                        self.dirty.insert(round_key(id));
                     }
                 }
                 // Unreachable for a book this layer took; returned whole if it is.
@@ -1078,6 +1184,14 @@ impl Houses {
     /// which item it is with [`Houses::placed`].
     pub fn prepare(&mut self, call: &HouseBet) -> Result<TxBody, &'static str> {
         let g = round::rules(&self.registry, call.game)?;
+        if matches!(g.sharing(), Sharing::Ladder { .. })
+            && !matches!(
+                self.cycles.get(&call.game),
+                Some(LadderCycle::Waiting | LadderCycle::Open { .. })
+            )
+        {
+            return Err("house/not-now");
+        }
         let q = round::quote_by(g, &call.bets)?;
         // A book of a shared round brings what it returns on each outcome; the kernel works the
         // round's exposure out from the books it accepts, so a book this block prepares that
@@ -1150,13 +1264,17 @@ impl Houses {
             return;
         };
         self.next_round = round + 1;
-        let window = match self.registry.get(call.game).map(|g| g.sharing()) {
-            Some(Sharing::Shared { window_ms } | Sharing::Ladder { window_ms }) => window_ms,
-            _ => 0,
+        let until_ms = match self.registry.get(call.game).map(|g| g.sharing()) {
+            Some(Sharing::Shared { window_ms }) => ctx.time_ms.saturating_add(window_ms),
+            Some(Sharing::Ladder { idle_ms, .. }) => match self.cycles.get(&call.game) {
+                Some(LadderCycle::Open { until_ms, .. }) => *until_ms,
+                _ => ctx.time_ms.saturating_add(idle_ms),
+            },
+            _ => ctx.time_ms,
         };
         self.prepared.push(Prepared {
             item,
-            until_ms: ctx.time_ms.saturating_add(window),
+            until_ms,
             round: Round {
                 id: round,
                 account,
@@ -1212,14 +1330,27 @@ impl Houses {
         if let (Some(sid), Sharing::Ladder { .. }) = (r.shared, g.sharing()) {
             // A step-off counts at the rung the book stands on now: this block's rung was drawn
             // in step 1, before any choice of the block, and the next rung's seed is this block's
-            // own, which nobody knew while it was built. It settles in this block.
+            // own, which nobody knew while it was built. A book with unresolved stakes remains
+            // open with its manual return fixed in `shown`.
             let sh = self.shared.get(&sid).ok_or("house/not-now")?;
-            if call.action != crate::games::evermore::STEP_OFF
+            // Even a refused choice spends its sequence: a signed early or future step-off
+            // cannot become valid later. Replays of an older sequence change nothing.
+            let current = spend_ladder_step(r, call.step).ok_or("house/not-now")?;
+            self.dirty.insert(round_key(call.round));
+            if !current
+                || call.action != crate::games::evermore::STEP_OFF
                 || r.stage != Stage::Joining
                 || sh.rung == 0
                 || !matches!(sh.stage, Joining::Climb { .. })
+                || !g.can_step_off(&r.bets)
+                || rules::ladder_read(&r.shown).is_some_and(|(_, off)| off.is_some())
             {
                 return Err("house/not-now");
+            }
+            r.shown = rules::ladder_outcome(None, Some(sh.rung));
+            self.dirty.insert(round_key(call.round));
+            if g.leaves_after(&r.bets, Some(sh.rung)) > sh.rung {
+                return Ok(None);
             }
             let settled = round::settle_by(g, &r.bets, &rules::ladder_outcome(None, Some(sh.rung)))
                 .ok_or("house/not-now")?;
@@ -1264,6 +1395,28 @@ impl Houses {
             round: call.round,
             amount,
         }))
+    }
+
+    /// Spend an authenticated ladder action rejected by the node before it could be executed.
+    pub fn refuse_ladder_act(&mut self, signer: &AccountId, call: &HouseAct) {
+        let Some(r) = self.rounds.get_mut(&call.round) else {
+            return;
+        };
+        let Some(sid) = r.shared else {
+            return;
+        };
+        if r.account != *signer
+            || !self.shared.contains_key(&sid)
+            || !self
+                .registry
+                .get(r.game)
+                .is_some_and(|g| matches!(g.sharing(), Sharing::Ladder { .. }))
+        {
+            return;
+        }
+        if spend_ladder_step(r, call.step).is_some() {
+            self.dirty.insert(round_key(call.round));
+        }
     }
 
     /// A gift of glow: free, moving no MINE, from `signer` to another account, both present at
@@ -1387,6 +1540,13 @@ impl Houses {
                 });
                 sh.books.push(id);
                 self.dirty.insert(shared_key(sid));
+                if let Some(cycle) = self.cycles.get_mut(&p.round.game) {
+                    *cycle = LadderCycle::Open {
+                        until_ms: p.until_ms,
+                        shared: Some(sid),
+                    };
+                    self.dirty.insert(cycle_key(p.round.game));
+                }
             }
             self.rounds.insert(id, p.round);
         }
@@ -1572,6 +1732,11 @@ impl Houses {
         for s in self.shared.values() {
             w.bytes(&encode_shared(s));
         }
+        w.u32(self.cycles.len() as u32);
+        for (game, cycle) in &self.cycles {
+            w.u32(game.0);
+            w.bytes(&encode_cycle(cycle));
+        }
         w.u32(self.totals.len() as u32);
         for ((a, g), t) in &self.totals {
             w.fixed(&a.0);
@@ -1626,6 +1791,11 @@ impl Houses {
             let s = decode_shared(r.bytes()?)?;
             h.shared.insert(s.id, s);
         }
+        h.cycles.clear();
+        for _ in 0..r.count(8)? {
+            let game = GameId(r.u32()?);
+            h.cycles.insert(game, decode_cycle(r.bytes()?)?);
+        }
         for _ in 0..r.count(36)? {
             let a = AccountId(r.arr()?);
             let g = GameId(r.u32()?);
@@ -1669,8 +1839,8 @@ fn draw_jackpot(
     if k.feed == 0 {
         return None;
     }
-    if !pools.contains_key(&game) {
-        pools.insert(game, kernel.house_pools.get(&game)?.clone());
+    if let std::collections::btree_map::Entry::Vacant(entry) = pools.entry(game) {
+        entry.insert(kernel.house_pools.get(&game)?.clone());
     }
     let pool = pools.get_mut(&game)?;
     let (delta, reserve) = jackpot::parts(&pool.terms, k.feed);
@@ -1766,8 +1936,8 @@ fn read_amounts(r: &mut Reader) -> Option<Vec<u128>> {
 
 /// An open round's leaf (`docs/build/HOUSE-API.md`, "Leaves"): id, account, game, bets, the
 /// quote (stake, most stake, max profit, C whole and its remainder, long), the stake now, the
-/// bet's height, the steps drawn, what it has shown, the choice waiting, its shared round, the
-/// stage, and what it drew once decided.
+/// bet's height, the step or ladder action sequence, what it has shown, the choice waiting, its
+/// shared round, the stage, and what it drew once decided.
 pub fn encode_round(r: &Round) -> Vec<u8> {
     let mut w = Writer::default();
     w.u64(r.id);
@@ -1970,6 +2140,50 @@ pub fn encode_shared(s: &Shared) -> Vec<u8> {
         }
     }
     w.0
+}
+
+/// The bytes of a shared ladder's current window or climb.
+pub fn encode_cycle(cycle: &LadderCycle) -> Vec<u8> {
+    let mut w = Writer::default();
+    match cycle {
+        LadderCycle::Waiting => w.u8(0),
+        LadderCycle::Open { until_ms, shared } => {
+            w.u8(1);
+            w.u64(*until_ms);
+            match shared {
+                Some(id) => {
+                    w.u8(1);
+                    w.u64(*id);
+                }
+                None => w.u8(0),
+            }
+        }
+        LadderCycle::Climb { shared } => {
+            w.u8(2);
+            w.u64(*shared);
+        }
+    }
+    w.0
+}
+
+/// A shared ladder's current window or climb from its leaf.
+pub fn decode_cycle(bytes: &[u8]) -> Option<LadderCycle> {
+    let mut r = Reader::new(bytes);
+    let cycle = match r.u8()? {
+        0 => LadderCycle::Waiting,
+        1 => {
+            let until_ms = r.u64()?;
+            let shared = match r.u8()? {
+                0 => None,
+                1 => Some(r.u64()?),
+                _ => return None,
+            };
+            LadderCycle::Open { until_ms, shared }
+        }
+        2 => LadderCycle::Climb { shared: r.u64()? },
+        _ => return None,
+    };
+    r.done().then_some(cycle)
 }
 
 /// A shared round from its leaf.

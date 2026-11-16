@@ -6,7 +6,9 @@
 use crate::games::{self, Bet, QUANTUM};
 use crate::round::{self, Quote};
 use crate::rules::Entry;
-use crate::state::{Gifts, Glow, Joining, Presence, Record, Round, Shared, Stage, Totals};
+use crate::state::{
+    Gifts, Glow, Joining, LadderCycle, Presence, Record, Round, Shared, Stage, Totals,
+};
 use mine_core::{hex, Json};
 use mine_kernel::{
     DayTally, EdgeAccount, GameId, Hearth, HouseBank, HouseParams, JackpotPool, PoolEnd, PoolTerms,
@@ -53,7 +55,7 @@ pub fn entry(e: &Entry) -> Json {
         ("halfBackOnTie", Json::Bool(e.half_on_tie)),
         ("edge", frac(e.edge.num, e.edge.den)),
         ("removable", Json::Bool(e.removable)),
-        ("law", law(e.wager)),
+        ("law", law(e)),
     ]);
     // A Ridge bonus bet's paytable: each rung, what it pays and its exact chance from a fresh hand.
     if let (Json::Obj(m), Some(rungs)) = (&mut j, crate::games::craps::ladder_of(e.wager)) {
@@ -78,10 +80,22 @@ pub fn entry(e: &Entry) -> Json {
 
 /// A bet's law from its par-sheet row, where the row is one of a round of one draw: each net per
 /// unit and its exact chance, so a screen shows the true chance of each outcome. Null otherwise.
-fn law(wager: &str) -> Json {
-    mine_edge_rules::law::law(wager)
-        .or_else(|| mine_edge_rules::baccarat::law(wager))
-        .or_else(|| crate::games::pour::law(wager))
+fn law(entry: &Entry) -> Json {
+    if entry.wager == "evermore-fall" {
+        if let Some(p) = crate::games::evermore::fall_chance(entry.kind) {
+            let (net, den) = entry.ratio.unwrap_or((entry.pays, 1));
+            return Json::Arr(vec![
+                Json::obj([
+                    ("p", frac(p.den - p.num, p.den)),
+                    ("net", Json::Str("-1/1".into())),
+                ]),
+                Json::obj([("p", frac(p.num, p.den)), ("net", frac(net, den))]),
+            ]);
+        }
+    }
+    mine_edge_rules::law::law(entry.wager)
+        .or_else(|| mine_edge_rules::baccarat::law(entry.wager))
+        .or_else(|| crate::games::pour::law(entry.wager))
         .map_or(Json::Null, |l| {
             Json::Arr(
                 l.outcomes
@@ -364,6 +378,25 @@ pub fn round(r: &Round) -> Json {
         ("stage", stage),
         ("strike", strike(&r.strike)),
     ])
+}
+
+/// A shared ladder's current window or climb.
+pub fn ladder_cycle(cycle: &LadderCycle) -> Json {
+    match cycle {
+        LadderCycle::Waiting => Json::obj([("is", Json::Str("waiting".into()))]),
+        LadderCycle::Open { until_ms, shared } => Json::obj([
+            ("is", Json::Str("open".into())),
+            ("untilMs", Json::Str(until_ms.to_string())),
+            (
+                "shared",
+                shared.map_or(Json::Null, |id| Json::Str(id.to_string())),
+            ),
+        ]),
+        LadderCycle::Climb { shared } => Json::obj([
+            ("is", Json::Str("climb".into())),
+            ("shared", Json::Str(shared.to_string())),
+        ]),
+    }
 }
 
 /// An open shared round.

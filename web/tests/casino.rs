@@ -574,21 +574,53 @@ fn a_page_climbs_evermore_reads_the_stair_from_its_proven_leaf_and_steps_off() {
         page.block(&message.canonical());
     };
     step(&mut world, &mut page, Vec::new());
-    // Evermore's catalogue: a bet for every tread, each at 3%.
+    // The empty cycle is proven even before the first book exists.
+    let cycle_key = page.casino_key("cycle", 103, "").unwrap();
+    let mut gateway = Json::parse(&reply(&world, &cycle_key)).unwrap();
+    if let Json::Obj(ref mut fields) = gateway {
+        fields.insert("timeMs".into(), Json::from("1"));
+    }
+    let cycle = page.read_casino("cycle", 103, "", &gateway.canonical());
+    assert_eq!(field(&cycle, &["status"]).as_str(), Some("proven"));
+    assert_eq!(field(&cycle, &["leaf", "is"]).as_str(), Some("waiting"));
+    let time = world.sim.time_ms.to_string();
+    assert_eq!(field(&cycle, &["timeMs"]).as_str(), Some(time.as_str()));
+    // Every tread keeps its bet, followed by the fall bets and manual stake.
     let cat = Json::parse(&Page::casino_catalogue(103)).unwrap();
     let rows = cat.get("bets").unwrap().as_arr().unwrap();
-    assert_eq!(rows.len(), 233);
+    assert_eq!(rows.len(), 239);
     assert_eq!(
         rows[0].get("label").and_then(Json::as_str),
         Some("Step off at ×1.03")
     );
     assert_eq!(rows[232].get("edge").and_then(Json::as_str), Some("3/100"));
-    // Played by hand: the book names the top.
-    let bets = r#"[{"kind":233,"amount":"2000000000000000000"}]"#;
+    // Played by hand: the manual stake has its own kind.
+    let bets = r#"[{"kind":239,"amount":"2000000000000000000"}]"#;
     let nonce = world.sim.chain.kernel.accounts[&mine_kernel::AccountId(address)].nonce;
     let tx = tx_of(&page.house_bet(103, bets, nonce).unwrap());
     step(&mut world, &mut page, vec![tx]);
     let id = world.sim.chain.kernel.house.next_round - 1;
+    let cycle = page.read_casino("cycle", 103, "", &reply(&world, &cycle_key));
+    assert_eq!(field(&cycle, &["status"]).as_str(), Some("proven"));
+    assert_eq!(field(&cycle, &["leaf", "is"]).as_str(), Some("open"));
+    let time = world.sim.time_ms.to_string();
+    assert_eq!(field(&cycle, &["timeMs"]).as_str(), Some(time.as_str()));
+    let deadline = (world.sim.time_ms + 5_000).to_string();
+    assert_eq!(
+        field(&cycle, &["leaf", "untilMs"]).as_str(),
+        Some(deadline.as_str())
+    );
+    assert_eq!(
+        field(&cycle, &["leaf", "shared"]).as_str(),
+        Some(id.to_string().as_str())
+    );
+    // A refused early step-off advances the sequence visible in the proven book.
+    let early = tx_of(&page.house_act(id, 0, 0));
+    step(&mut world, &mut page, vec![early]);
+    let round_key = page.casino_key("round", id, "").unwrap();
+    let round = page.read_casino("round", id, "", &reply(&world, &round_key));
+    assert_eq!(field(&round, &["status"]).as_str(), Some("proven"));
+    assert_eq!(field(&round, &["leaf", "step"]).as_int(), Some(1));
     // The stair, proven, until it climbs: the round's leaf names it, the ladder's leaf has the
     // treads held so far and nothing of the treads to come.
     let mut stood = None;
@@ -619,7 +651,10 @@ fn a_page_climbs_evermore_reads_the_stair_from_its_proven_leaf_and_steps_off() {
         return;
     };
     // The step-off, signed by the page: it settles in the block it lands in.
-    let tx = tx_of(&page.house_act(id, 0, 0));
+    let round = page.read_casino("round", id, "", &reply(&world, &round_key));
+    assert_eq!(field(&round, &["status"]).as_str(), Some("proven"));
+    let next_step = u32::try_from(field(&round, &["leaf", "step"]).as_int().unwrap()).unwrap();
+    let tx = tx_of(&page.house_act(id, next_step, 0));
     step(&mut world, &mut page, vec![tx]);
     let landed = world.sim.chain.houses.shared(id).map(|s| s.rung).unwrap();
     assert!(
@@ -665,9 +700,18 @@ fn the_page_reads_the_passkey_ceiling_from_proven_leaves() {
     let read = page.prompt_ceilings(&reply(&world, &globals));
     assert_eq!(field(&read, &["status"]).as_str(), Some("proven"), "{read}");
     let (limit, tips) = world.sim.chain.kernel.prompt_ceilings();
-    assert_eq!(field(&read, &["limit"]).as_str(), Some(limit.to_string().as_str()));
-    assert_eq!(field(&read, &["tips"]).as_str(), Some(tips.to_string().as_str()));
-    assert!(limit >= 10_000 * mine_kernel::MINE, "the page's grant is within it at genesis");
+    assert_eq!(
+        field(&read, &["limit"]).as_str(),
+        Some(limit.to_string().as_str())
+    );
+    assert_eq!(
+        field(&read, &["tips"]).as_str(),
+        Some(tips.to_string().as_str())
+    );
+    assert!(
+        limit >= 10_000 * mine_kernel::MINE,
+        "the page's grant is within it at genesis"
+    );
     // A forged leaf does not prove.
     let mut forged = Json::parse(&reply(&world, &globals)).unwrap();
     if let Json::Obj(m) = &mut forged {
