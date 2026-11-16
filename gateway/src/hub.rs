@@ -797,8 +797,25 @@ impl Hub {
                     ("clock", Json::Int(chain.tables.clock)),
                 ]))
             }
+            // The gateway's own counts since it started (`Counters`): no proof covers them, and
+            // they say nothing of any account. What tells a pause at this gateway from one of the
+            // chain (`client/scripts/feed-probe.mjs`): a `streamed` that stops while `height` moves.
+            "stats" => Some(self.stats(&chain)),
             _ => None,
         }
+    }
+
+    /// The answer to `stats`: the counters, read once each, and the height of the state served.
+    pub fn stats(&self, chain: &Chain) -> Json {
+        let load = |c: &AtomicU64| num(c.load(Ordering::Relaxed));
+        Json::obj([
+            ("t", Json::from("stats")),
+            ("height", num(chain.head.height)),
+            ("submitted", load(&self.counters.submitted)),
+            ("throttled", load(&self.counters.throttled)),
+            ("streamed", load(&self.counters.streamed)),
+            ("streamedBytes", load(&self.counters.streamed_bytes)),
+        ])
     }
 
     fn connection(self: Arc<Self>, stream: TcpStream) {
