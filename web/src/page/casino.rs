@@ -259,16 +259,30 @@ impl Page {
     }
 
     /// A gateway's answer to `read` of the casino leaf `kind` `number` (`account` as in
-    /// [`Page::casino_key`]), held against a root this session verified.
+    /// [`Page::casino_key`]), held against a root this session verified. A cycle read includes
+    /// the verified block time at that root's height.
     pub fn read_casino(&mut self, kind: &str, number: u64, account: &str, reply: &str) -> String {
         let out = (|| -> Result<Json, String> {
             let key = self.casino_key_of(kind, number, account)?;
             Ok(match self.proven(&key, reply)? {
-                Ok((height, leaf)) => Json::obj([
-                    status("proven"),
-                    ("height", Json::Int(height as i64)),
-                    ("leaf", Self::decode(kind, number, leaf.as_deref())?),
-                ]),
+                Ok((height, leaf)) => {
+                    let mut result = Json::obj([
+                        status("proven"),
+                        ("height", Json::Int(height as i64)),
+                        ("leaf", Self::decode(kind, number, leaf.as_deref())?),
+                    ]);
+                    if kind == "cycle" {
+                        let time = self
+                            .0
+                            .light()
+                            .time_at(height)
+                            .ok_or("no verified block at the proven height")?;
+                        if let Json::Obj(ref mut fields) = result {
+                            fields.insert("timeMs".into(), Json::from(time.to_string()));
+                        }
+                    }
+                    result
+                }
                 Err(other) => other,
             })
         })();

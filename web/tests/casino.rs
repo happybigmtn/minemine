@@ -576,9 +576,15 @@ fn a_page_climbs_evermore_reads_the_stair_from_its_proven_leaf_and_steps_off() {
     step(&mut world, &mut page, Vec::new());
     // The empty cycle is proven even before the first book exists.
     let cycle_key = page.casino_key("cycle", 103, "").unwrap();
-    let cycle = page.read_casino("cycle", 103, "", &reply(&world, &cycle_key));
+    let mut gateway = Json::parse(&reply(&world, &cycle_key)).unwrap();
+    if let Json::Obj(ref mut fields) = gateway {
+        fields.insert("timeMs".into(), Json::from("1"));
+    }
+    let cycle = page.read_casino("cycle", 103, "", &gateway.canonical());
     assert_eq!(field(&cycle, &["status"]).as_str(), Some("proven"));
     assert_eq!(field(&cycle, &["leaf", "is"]).as_str(), Some("waiting"));
+    let time = world.sim.time_ms.to_string();
+    assert_eq!(field(&cycle, &["timeMs"]).as_str(), Some(time.as_str()));
     // Every tread keeps its bet, followed by the fall bets and manual stake.
     let cat = Json::parse(&Page::casino_catalogue(103)).unwrap();
     let rows = cat.get("bets").unwrap().as_arr().unwrap();
@@ -597,6 +603,8 @@ fn a_page_climbs_evermore_reads_the_stair_from_its_proven_leaf_and_steps_off() {
     let cycle = page.read_casino("cycle", 103, "", &reply(&world, &cycle_key));
     assert_eq!(field(&cycle, &["status"]).as_str(), Some("proven"));
     assert_eq!(field(&cycle, &["leaf", "is"]).as_str(), Some("open"));
+    let time = world.sim.time_ms.to_string();
+    assert_eq!(field(&cycle, &["timeMs"]).as_str(), Some(time.as_str()));
     let deadline = (world.sim.time_ms + 5_000).to_string();
     assert_eq!(
         field(&cycle, &["leaf", "untilMs"]).as_str(),
