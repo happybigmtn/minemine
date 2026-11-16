@@ -903,8 +903,29 @@ impl Chain {
                 .kernel
                 .keys
                 .get(&AccountId(*signer))
-                .and_then(|ring| ring.get(&AccountId(*key)))
-                .map_or(0, |live| live.nonce),
+                .map_or(0, |ring| {
+                    let key = AccountId(*key);
+                    match ring.get(&key) {
+                        Some(live) => live.nonce,
+                        // A grant whose height has come but that is not written into the ring
+                        // yet is written there, at the floor, by the key's first counted
+                        // transaction (`owners::settle`); as `key_may` honours it, so must
+                        // this, or the nonce it gives is refused.
+                        None => match ring.due_grant(self.head.height + 1) {
+                            Some(grant)
+                                if grant.key == key
+                                    && ring.has_room(
+                                        &key,
+                                        self.head.height + 1,
+                                        self.kernel.params.keys_most as usize,
+                                    ) =>
+                            {
+                                ring.floor
+                            }
+                            _ => 0,
+                        },
+                    }
+                }),
             _ => self.registry.nonce_of(signer),
         }
     }

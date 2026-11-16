@@ -990,3 +990,86 @@ fn a_grant_that_waited_and_finds_the_ring_full_is_never_honoured() {
     assert!(c.s.keys.get(&who).unwrap().get(&k(9)).is_none());
     assert_eq!(c.s.keys.get(&who).unwrap().keys.len(), 4);
 }
+
+/// The session-key review's one finding (`docs/build/reviews/session-key.md`): a key whose
+/// waiting grant has landed holds from that height for what moves no money, and its first
+/// counted transaction writes the grant into the ring — at the ring's floor. The node's
+/// `next_nonce` reads the ring alone, where the unwritten grant names no key, so it told such
+/// a key zero while the kernel waited for the floor (`chain/node/tests/keys.rs`,
+/// `next_nonce_names_the_floor_of_a_grant_that_has_landed_but_is_not_written`).
+#[test]
+fn a_due_grants_first_counted_transaction_signs_at_the_floor_not_zero() {
+    let mut c = chain();
+    // A first key sends one counted transaction and is revoked: the floor is one.
+    c.run(u(1), authorise(grant(k(1), 10 * MINE, 5 * MINE, c.s.height + 100)));
+    let item = Item::Session {
+        key: k(1),
+        tx: Tx {
+            signer: u(1),
+            nonce: 0,
+            body: transfer(u(2), MINE),
+        },
+    };
+    c.ok(vec![item]);
+    c.run(
+        u(1),
+        TxBody::RevokeKey {
+            by: Authority::AccountKey,
+            key: k(1),
+        },
+    );
+    assert_eq!(c.s.keys[&u(1)].floor, 1);
+    // A grant of another key waits the owners' wait.
+    let lands = c.s.height + 1 + WAIT;
+    let wide = grant(k(2), 10 * MINE, 5 * MINE, lands + 900);
+    c.run_by(u(1), own(u(1)), TxBody::AuthoriseLater { grant: wide });
+    assert_eq!(
+        c.pending(u(1)),
+        Some(Pending {
+            change: OwnerChange::Grant(wide),
+            lands,
+            by: Owner::Key(u(1).0),
+        })
+    );
+    while c.s.height + 1 < lands {
+        c.block(vec![]);
+    }
+    assert_eq!(c.s.height + 1, lands);
+    // In the block at `lands` it holds for what moves no money (`key_may`, which the node
+    // asks): the node says it may sign. The ring does not have it, so `next_nonce` — which
+    // asked `ring.get` — said its nonce was zero.
+    assert_eq!(c.s.key_may(&u(1), &k(2), 0, lands), Ok(()));
+    assert!(c.s.keys[&u(1)].get(&k(2)).is_none());
+    // At zero it is refused: the settle that ran first wrote the grant at the floor, and the
+    // kernel asks the nonce the floor gives.
+    let item = Item::Session {
+        key: k(2),
+        tx: Tx {
+            signer: u(1),
+            nonce: 0,
+            body: transfer(u(2), MINE),
+        },
+    };
+    let effects = c.block(vec![item]);
+    assert_eq!(
+        effects,
+        vec![Effect::Refused {
+            item: 0,
+            why: Refusal::BadNonce
+        }]
+    );
+    let ring = &c.s.keys[&u(1)];
+    assert_eq!(ring.get(&k(2)).map(|live| live.nonce), Some(1));
+    assert_eq!(c.pending(u(1)), None);
+    // At the floor it signs, on the terms that waited.
+    let item = Item::Session {
+        key: k(2),
+        tx: Tx {
+            signer: u(1),
+            nonce: 1,
+            body: transfer(u(2), MINE),
+        },
+    };
+    c.ok(vec![item]);
+    assert_eq!(c.s.keys[&u(1)].get(&k(2)).map(|live| live.tipped), Some(MINE));
+}
