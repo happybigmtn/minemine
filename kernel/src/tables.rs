@@ -283,12 +283,7 @@ fn pay(s: &mut State, payee: Payee, amount: Amount, effects: &mut Vec<Effect>) {
             // What a table pays is ordinary MINE, at once, whatever the buy-in was (decision 150).
             // A debt for a voided hour is paid from it first (decision 68).
             // What pays it is destroyed: it stands for the MINE that got away.
-            let account = s.account(id);
-            let paid = amount.min(account.debt);
-            account.debt -= paid;
-            s.supply.owed = crate::num::sub(s.supply.owed, paid);
-            let free = amount - paid;
-            s.credit(id, free);
+            let free = s.credit_winnings(id, amount);
             instruct::mine_arrived(s, id, free, false, effects);
         }
         Payee::Bots => {
@@ -304,8 +299,8 @@ fn pay(s: &mut State, payee: Payee, amount: Amount, effects: &mut Vec<Effect>) {
                 }
                 None => key,
             };
-            s.credit(owner, amount);
-            instruct::mine_arrived(s, owner, amount, false, effects);
+            let free = s.credit_winnings(owner, amount);
+            instruct::mine_arrived(s, owner, free, false, effects);
         }
         // A mandate's winnings return to its escrow; the agent's share is of the net, at the end.
         Payee::Mandate(key) => match s.sessions.get_mut(&key) {

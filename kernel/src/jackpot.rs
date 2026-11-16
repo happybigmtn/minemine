@@ -215,7 +215,7 @@ pub(crate) fn feed(
     };
     let won = next(&mut pool, round.account, round.feed, judged);
     if won > 0 {
-        s.credit(round.account, won);
+        s.credit_winnings(round.account, won);
     }
     fx.push(Effect::Jackpot {
         game: round.game,
@@ -308,7 +308,7 @@ pub(crate) fn end(
                 return Err(Refusal::HousePool);
             }
             let who = end_winner(&pool, pick).ok_or(Refusal::HousePool)?;
-            s.credit(who, total);
+            s.credit_winnings(who, total);
             (Some(who), None)
         }
         EndRoute::Roll(target) => {

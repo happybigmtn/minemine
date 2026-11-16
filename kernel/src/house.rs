@@ -531,7 +531,7 @@ fn harvest(s: &mut State, fx: &mut Vec<Effect>) {
         s.house.paid = add(s.house.paid, pay);
         s.house.queue_debt -= pay;
         q.owed -= pay;
-        s.credit(q.account, pay);
+        s.credit_winnings(q.account, pay);
         fx.push(Effect::HouseQueuePaid {
             entry,
             account: q.account,
@@ -587,8 +587,9 @@ pub(crate) fn settle(
         give_hour_back(s, round.game, hour, round.max_profit);
     }
     let who = round.account;
-    // Principal first, from the locked stake.
-    s.credit(who, returned.min(round.stake));
+    // Principal first, from the locked stake. What a book pays is winnings, as a table's
+    // split is: a debt for a voided hour is paid from it first (decision 68).
+    s.credit_winnings(who, returned.min(round.stake));
     let (mut paid, mut queued) = (0, 0);
     if returned < round.stake {
         let won = round.stake - returned;
@@ -603,7 +604,7 @@ pub(crate) fn settle(
             paid = profit.min(s.house.cash);
             s.house.cash -= paid;
             s.house.paid = add(s.house.paid, paid);
-            s.credit(who, paid);
+            s.credit_winnings(who, paid);
         }
         queued = profit - paid;
         if queued > 0 {
@@ -688,8 +689,10 @@ fn return_one(s: &mut State, id: u64, why: Returned, fx: &mut Vec<Effect>) {
         return;
     };
     close_exposure(s, &round);
-    // The stake and the feed: the pool takes a feed only from a book that settles.
+    // The stake and the feed: the pool takes a feed only from a book that settles. As a
+    // returned buy-in does at a table, what comes back pays a voided hour's debt first.
     s.credit(round.account, add(round.stake, round.feed));
+    s.collect_debt(round.account);
     fx.push(Effect::HouseReturned {
         round: id,
         account: round.account,

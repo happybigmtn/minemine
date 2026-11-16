@@ -8,8 +8,8 @@ mod common;
 use common::*;
 use mine_kernel::state::Share;
 use mine_kernel::{
-    AccountId, Asset, Effect, FirstCheck, HourCheck, Item, MiningClose, MinuteShares, Refusal,
-    TxBody, MINE,
+    AccountId, Amount, Asset, Effect, FirstCheck, GameId, HourCheck, Item, MiningClose,
+    MinuteShares, Refusal, TableInput, TxBody, MINE,
 };
 
 fn landing(epoch: u64, minute: u8, accounts: &[AccountId]) -> Item {
@@ -371,6 +371,110 @@ fn what_a_failed_check_cannot_take_back_is_owed_and_later_shares_pay_it() {
     assert_eq!(c.s.supply.mined, supply.mined + 250 * MINE);
     assert_eq!(c.s.supply.owed, 0);
     assert_eq!((c.mine_of(u(1)), c.unchecked_of(u(1))), (150 * MINE, 0));
+}
+
+/// `proven` with a house that has a million MINE of cash, for the casino's books.
+fn house_proven() -> Chain {
+    let mut p = settled();
+    p.house.allocation = 1_000_000 * MINE;
+    let mut c = Chain::new(p);
+    c.open_tables();
+    c.fund(&[(u(1), 4), (u(2), 4)]);
+    let next = c.s.epoch + 1;
+    c.goto(next / 24, next % 24, vec![]);
+    c
+}
+
+/// The voided hour of `what_a_failed_check_cannot_take_back_is_owed_and_later_shares_pay_it`:
+/// account 1 lands a minute, sends its checked MINE away, loses part of the unchecked at a
+/// table, and the hour's check fails. It owes 100 MINE that got away.
+fn voided(c: &mut Chain) {
+    let epoch = land(c, u(1), 1);
+    assert_eq!(c.run(u(1), transfer(u(3), 1_000 * MINE)), vec![]);
+    c.seat(0, 1, batched(2), &[u(1), u(2)]);
+    c.settle(0, vec![0, 196 * MINE]);
+    to_check(c, epoch);
+    c.ok(vec![check(epoch, &[])]);
+    assert_eq!(c.s.accounts[&u(1)].debt, 100 * MINE);
+    assert_eq!(c.s.supply.owed, 100 * MINE);
+}
+
+/// A book on Roulette: `stake`, able to pay `max_profit` over it, `cost` of EDGE at risk.
+fn book(round: u64, stake: Amount, max_profit: Amount, cost: Amount) -> TxBody {
+    TxBody::HouseBet { hand: None,
+        round,
+        game: GameId(100),
+        stake,
+        most_stake: stake,
+        max_profit,
+        cost,
+        cost_frac: 0,
+        long: false,
+        shared: None,
+        returns: Vec::new(),
+        feed: 0,
+    }
+}
+
+/// The house layer's settlement of a book.
+fn settle_book(round: u64, returned: Amount) -> Item {
+    Item::Table(TableInput::HouseSettle {
+        round,
+        returned,
+        jackpot: None,
+    })
+}
+
+#[test]
+fn a_casino_win_pays_a_voided_hours_debt_as_a_table_win_does() {
+    let mut c = house_proven();
+    voided(&mut c);
+    // Account 1 can still bet: account 2 sends it 200 checked MINE.
+    c.run(u(2), transfer(u(1), 200 * MINE));
+    let purse = c.mine_of(u(1));
+    // It bets 100 and the book returns 250: 100 of principal and 150 of profit, all of it
+    // winnings the way a table's split is.
+    let round = c.s.house.next_round;
+    c.run(u(1), book(round, 100 * MINE, 150 * MINE, 5 * MINE));
+    c.ok(vec![settle_book(round, 250 * MINE)]);
+    // The debt takes its 100 first and what pays it is destroyed, as at a table; 150 lands.
+    assert_eq!(c.s.accounts[&u(1)].debt, 0);
+    assert_eq!(c.s.supply.owed, 0);
+    assert_eq!(c.mine_of(u(1)), purse + 50 * MINE);
+}
+
+#[test]
+fn a_session_keys_table_winnings_pay_its_owners_debt_for_a_voided_hour() {
+    let mut c = proven();
+    voided(&mut c);
+    // The owner, its debt standing, has MINE again (account 3 holds what got away) and
+    // delegates a key that may play at batched tables.
+    c.run(u(3), transfer(u(1), 400 * MINE));
+    assert_eq!(
+        c.run(
+            u(1),
+            TxBody::Delegate {
+                key: u(50),
+                budget: 150 * MINE,
+                expires_epoch: 500,
+                agent_bps: 0,
+            }
+        ),
+        vec![]
+    );
+    // The key takes a seat at a batched table and its split is its owner's (invariant 9).
+    let mut items = c.txs(&[
+        (u(50), enter(batched(2))),
+        (u(2), enter(batched(2))),
+    ]);
+    items.push(open(1, 2, batched(2), &[u(50), u(2)]));
+    c.ok(items);
+    let purse = c.mine_of(u(1));
+    c.settle(1, vec![196 * MINE, 0]);
+    // The owner's debt takes its 100 of the 196 first, as a seat of its own would pay it.
+    assert_eq!(c.s.accounts[&u(1)].debt, 0);
+    assert_eq!(c.s.supply.owed, 0);
+    assert_eq!(c.mine_of(u(1)), purse + 96 * MINE);
 }
 
 #[test]

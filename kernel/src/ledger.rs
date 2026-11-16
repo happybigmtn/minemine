@@ -63,6 +63,26 @@ impl State {
         self.supply.owed = sub(self.supply.owed, paid);
     }
 
+    /// Adds ordinary MINE paid as winnings — a table's split, a casino book's return, a
+    /// jackpot or a queued winner's pay: the account's debt for a voided hour is paid first,
+    /// the paid part retired against `supply.owed` as in `credit_mined`, and the rest
+    /// credited. Returns what was credited.
+    pub(crate) fn credit_winnings(&mut self, id: AccountId, amount: Amount) -> Amount {
+        if amount == 0 {
+            return 0;
+        }
+        let epoch = self.epoch;
+        let paid = {
+            let account = self.account(id);
+            let paid = amount.min(account.debt);
+            account.debt -= paid;
+            account.receive(epoch, amount - paid);
+            paid
+        };
+        self.supply.owed = sub(self.supply.owed, paid);
+        amount - paid
+    }
+
     /// Takes what an account owes for a voided hour from the MINE it holds, its unchecked part
     /// first. What pays the debt is destroyed, as in `credit_mined`.
     pub(crate) fn collect_debt(&mut self, id: AccountId) {
