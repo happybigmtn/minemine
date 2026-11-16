@@ -13,7 +13,7 @@
 //! held buy-ins, release this one, divide this table's pool so. The kernel checks every division
 //! against the pool less the rake (GDD 10.2).
 use crate::entropy::{mix, round_seed, Commit, Delay, DelayOutput, Links};
-use crate::games::{catalogue, game, Game, Play};
+use crate::games::{catalogue, game, BindCtx, Game, Play};
 use crate::rules::{Event, FaultKind, Refusal, Rules};
 use crate::seating::{seat, Entrant as TickEntrant, SeatingRules};
 use crate::snapshot::Fed;
@@ -247,6 +247,31 @@ pub fn settle_places(adjusted: &[i64], scores: &[i64], keys: Option<&[i64]>) -> 
         }
     }
     rank_by(adjusted, Some(&fair)).places
+}
+
+/// Shares `total` across `weights`, floors plus the leftover to the seats of the largest
+/// weights (ties to the lower seat): a whole-number split that sums exactly to `total`, in the
+/// weights it was denominated in. All zeros when there is nothing or no weight to share.
+fn apportion(total: u128, weights: &[u128]) -> Vec<u128> {
+    let whole: u128 = weights.iter().sum();
+    if total == 0 || whole == 0 {
+        return vec![0; weights.len()];
+    }
+    let mut shares: Vec<u128> = weights
+        .iter()
+        .map(|w| total.saturating_mul(*w) / whole)
+        .collect();
+    let mut order: Vec<usize> = (0..weights.len()).collect();
+    order.sort_by(|&a, &b| weights[b].cmp(&weights[a]).then(a.cmp(&b)));
+    let mut left = total - shares.iter().sum::<u128>();
+    for &seat in order.iter().cycle() {
+        if left == 0 {
+            break;
+        }
+        shares[seat] += 1;
+        left -= 1;
+    }
+    shares
 }
 
 /// The most actions one seal may hold.
@@ -1211,6 +1236,48 @@ impl Tables {
                 }
                 HeatEvent::Over { result, .. } => {
                     Self::complete_round(table, worst);
+                    if let Some(cash) = table.heat.cash_out() {
+                        // A pot game (POKER-HEADSUP §6): the pool is divided as the game says,
+                        // the rake charged on `pot`. `rake_by_seat` is denominated in each
+                        // seat's contribution into the pot; the cost to each payout in its
+                        // share of it.
+                        let taken = rake(cash.pot);
+                        let rake_cost = apportion(taken, &cash.pot_shares);
+                        let split: Vec<u128> = cash
+                            .gross
+                            .iter()
+                            .zip(&rake_cost)
+                            .map(|(g, r)| g - r)
+                            .collect();
+                        let rake_by_seat = apportion(taken, &cash.weights);
+                        out.push(Event::Settled {
+                            table: id,
+                            scores: result.scores.clone(),
+                            penalties: table.penalties.clone(),
+                            split: split.clone(),
+                            log_hash: result.log_hash,
+                        });
+                        if table.lobby.kind() == TableKind::Batched {
+                            let buy_in = table.pool / table.seats.len() as u128;
+                            for (seat, paid) in table.seats.iter().zip(&split) {
+                                if seat.house {
+                                    continue;
+                                }
+                                let change = (*paid as i128 - buy_in as i128) / unit as i128;
+                                *self.ratings.entry(seat.key).or_insert(0) += change as i64;
+                                self.dirty.insert(rating_key(&seat.key));
+                            }
+                        }
+                        table.stage = Stage::Done;
+                        self.stats.settled += 1;
+                        closed = Some(TableInput::SettlePot {
+                            table: TableId(id),
+                            pot: cash.pot,
+                            split,
+                            rake_by_seat,
+                        });
+                        continue;
+                    }
                     let adjusted = table.adjusted();
                     // Seats level on score are ordered by the game's tie-break where it has one
                     // (the skill tables' tie round); otherwise they share the places they span.
@@ -1313,7 +1380,13 @@ impl Tables {
             data.extend_from_slice(seed);
         }
         let init = keccak256(&data);
-        let Ok(mut heat) = play.heat(id, keys.len(), buy_in, tier.timing, init) else {
+        let bind = BindCtx {
+            chain_id: self.rules.chain_id,
+            table: id,
+            hand: id,
+            roster: keys.iter().map(|k| k.0).collect(),
+        };
+        let Ok(mut heat) = play.heat(id, keys.len(), buy_in, tier.timing, init, &bind) else {
             return false;
         };
         let names: Vec<String> = keys.iter().map(name_of).collect();
@@ -1379,6 +1452,7 @@ impl Tables {
                 table: TableId(id),
                 game: play.id,
                 lobby,
+                refundable: play.refundable,
                 seats: keys,
             },
             Emitted::Open(id),

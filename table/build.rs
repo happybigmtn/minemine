@@ -40,4 +40,12 @@ fn main() {
         "cargo:rustc-env=MINE_SKILL_SOURCE_HASH={}",
         hash_dir(&chain.join("skill/src"))
     );
+    println!(
+        "cargo:rustc-env=MINE_POKER_SOURCE_HASH={}",
+        hash_dir(&chain.join("poker/src"))
+    );
+    println!(
+        "cargo:rustc-env=MINE_POKER_CRYPTO_SOURCE_HASH={}",
+        hash_dir(&chain.join("poker-crypto/src"))
+    );
 }

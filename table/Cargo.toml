@@ -14,6 +14,7 @@ testgames = []
 [dependencies]
 mine-core.workspace = true
 mine-skill.workspace = true
+mine-poker.workspace = true
 mine-kernel.workspace = true
 
 [build-dependencies]
@@ -22,3 +23,6 @@ sha3.workspace = true
 [dev-dependencies]
 proptest.workspace = true
 mine-table = { path = ".", features = ["testgames"] }
+# The poker harness drives hands through real calls: it proves with the crate's prover paths
+# and the toy shuffle backend, which the gates keep out of every release path.
+mine-poker-crypto = { workspace = true, features = ["toy", "prover"] }

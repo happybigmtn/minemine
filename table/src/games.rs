@@ -7,10 +7,12 @@
 //! what the validators run.
 use mine_core::heat::over_phase;
 use mine_core::{
-    keccak256, paid_places, payout_for, rank_by, Action, GameModule, Hash, Heat, HeatConfig,
-    HeatEvent, HeatStatus, Json, Refusal as GameRefusal, Rng, Seat, SeatInit, SeedSource,
+    hex, keccak256, paid_places, payout_for, rank_by, Action, CashOut, GameModule, Hash, Heat,
+    HeatConfig, HeatEvent, HeatStatus, Json, Refusal as GameRefusal, Rng, Seat, SeatInit,
+    SeedSource,
 };
 use mine_kernel::GameId;
+use mine_poker::{PokerHu, ID as POKER_HU_ID};
 use mine_skill::HoldTheLine as SkillHoldTheLine;
 use mine_skill::{
     Blackjack as SkillBlackjack, Craps as SkillCraps, DragonTiger as SkillDragonTiger,
@@ -86,6 +88,10 @@ pub trait Play: Send + Sync {
     /// How the pool is split by place, in basis points: the game's own split for the seats
     /// the heat was made with ([`Game::payout`]).
     fn payout_bps(&self) -> Vec<u32>;
+    /// The game's own settlement once its heat is over, where the game pays a pot rather than
+    /// places (POKER-HEADSUP §6). None for a game that settles by place: its table emits
+    /// `TableInput::Settle` as before.
+    fn cash_out(&self) -> Option<CashOut>;
 }
 
 /// What the table layer needs of a game crate beyond `GameModule`: the state read back from the
@@ -552,6 +558,18 @@ impl Port for SkillHoldTheLine {
     }
 }
 
+impl Port for PokerHu {
+    fn state_from_json(j: &Json) -> Option<Self::State> {
+        mine_poker::state_from_json(j)
+    }
+
+    // A poker table seats no house seats (POKER-HEADSUP §10, `house_min: 0`), so this is never
+    // called: an idle seat falls to the game's own idle move at the phase's close.
+    fn house(_s: &Self::State, _seat: Seat, _ms_in: i64, _rng: &mut Rng) -> Vec<Action> {
+        Vec::new()
+    }
+}
+
 /// The kit's own list of who has sealed, inside a skill table's view.
 fn mark_kit(table: &mut Json, sealed: &[Seat]) {
     if let Json::Obj(fields) = table {
@@ -798,6 +816,10 @@ where
     fn payout_bps(&self) -> Vec<u32> {
         self.config().payout_bps.clone()
     }
+
+    fn cash_out(&self) -> Option<CashOut> {
+        self.state().and_then(|s| self.game().cash_out(s))
+    }
 }
 
 /// Check what a gateway says one seat (or a spectator) sees against the heat a proven leaf
@@ -900,6 +922,24 @@ pub struct Timing {
 /// How a game makes a heat: the table's number, the heat's config and its own seed.
 type Make = fn(u64, HeatConfig, Hash) -> Result<Box<dyn Play>, String>;
 
+/// What binds a heat to its chain, table, hand and roster (POKER-HEADSUP §4.4's `h0` inputs).
+/// The table layer builds it at `open` from its rules and the seated keys; a game whose
+/// `bind` is set writes it into the heat's options before `configure` runs.
+#[derive(Clone, Debug)]
+pub struct BindCtx {
+    /// The chain's identity as the node sets it in `Rules` (all-zero in a local harness).
+    pub chain_id: Hash,
+    /// The table's number.
+    pub table: u64,
+    /// The hand's number on the table: the table's own for the one-hand harness.
+    pub hand: u64,
+    /// The seats' account keys, in seat order.
+    pub roster: Vec<Hash>,
+}
+
+/// A game's options-binding hook: writes `ctx` into the heat's options (POKER-HEADSUP §4.4).
+pub type Bind = fn(&Game, &BindCtx, &mut Json);
+
 /// One game of the catalogue.
 pub struct Game {
     /// Its number, as the kernel suspends it by.
@@ -925,6 +965,13 @@ pub struct Game {
     pub rules: &'static str,
     /// The options it is played with at a table of this timing.
     pub options: fn(Timing) -> Json,
+    /// Whether a table of it may see its buy-ins returned by a sweep, a gap or a fault with no
+    /// completed round. A game whose state can hold private information (poker) opens
+    /// non-refundable: its only terminal input is `SettlePot` (POKER-HEADSUP §6).
+    pub refundable: bool,
+    /// The options-binding hook, where a game binds its hand to chain, table, hand and roster.
+    /// None where a game binds nothing (every game but poker).
+    pub bind: Option<Bind>,
     /// The fewest house seats a table of it keeps where the chain seats house seats (GDD section 7,
     /// decision 62).
     pub house_min: usize,
@@ -1042,7 +1089,12 @@ impl Game {
         buy_in: u128,
         timing: Timing,
         init: Hash,
+        bind: &BindCtx,
     ) -> Result<Box<dyn Play>, String> {
+        let mut options = (self.options)(timing);
+        if let Some(b) = self.bind {
+            b(self, bind, &mut options);
+        }
         let config = HeatConfig {
             game: self.name.to_string(),
             seats,
@@ -1052,7 +1104,7 @@ impl Game {
             heats: None,
             tally: None,
             room: None,
-            options: (self.options)(timing),
+            options,
         };
         (self.make)(table, config, init)
     }
@@ -1110,6 +1162,41 @@ fn skill_hold_the_line_options(t: Timing) -> Json {
     Json::obj([("pickMs", Json::Int(t.act_ms.clamp(100, 60_000)))])
 }
 
+fn poker_hu_options(t: Timing) -> Json {
+    mine_poker::options(t.act_ms)
+}
+
+/// Binds a poker hand to its chain, rules, table, hand and roster: the `h0` of POKER-HEADSUP
+/// §4.4, written into the options before `configure` runs. The rules hash covers the poker
+/// crate's and the crypto crate's source plus the rules text.
+fn poker_hu_bind(game: &Game, ctx: &BindCtx, options: &mut Json) {
+    let rules_hash = keccak256(
+        format!(
+            "{}{}{}",
+            game.source_hash,
+            env!("MINE_POKER_CRYPTO_SOURCE_HASH"),
+            game.rules
+        )
+        .as_bytes(),
+    );
+    let Json::Obj(o) = options else {
+        return;
+    };
+    o.insert(
+        "ctx".to_string(),
+        Json::obj([
+            ("chainId", Json::from(hex(&ctx.chain_id))),
+            ("rulesHash", Json::from(hex(&rules_hash))),
+            ("table", Json::Int(ctx.table as i64)),
+            ("hand", Json::Int(ctx.hand as i64)),
+            (
+                "roster",
+                Json::Arr(ctx.roster.iter().map(|k| Json::from(hex(k))).collect()),
+            ),
+        ]),
+    );
+}
+
 /// Roulette with lanterns' number in the catalogue (GDD decision 128). Numbers 1 to 5 were the
 /// pool games before the redesign (`docs/build/REMOVED.md`) and are never given again.
 pub const SKILL_ROULETTE: GameId = GameId(6);
@@ -1136,6 +1223,13 @@ pub const SKILL_HOLD_THE_LINE: GameId = GameId(12);
 const SKILL_BLACKJACK_RULES: &str = "Blackjack with tokens. Six seats, six hands, every hand worth the same. Every seat holds six tokens, worth 1 to 6, and uses each once. Each hand every seat is dealt two cards face up and the dealer shows one; every card is drawn on its own, in a full deck's proportions. Then decision rounds. In a hand's first round every seat seals one unused token with Hit, Stand or Back the dealer; a two-card 21 seals a token and stands. A seat that seals nothing burns its lowest unused token, stands, and scores nothing that hand; a seat that seals and does not reveal stands with its highest unused token and scores nothing that hand. In each later round every seat still in seals Hit or Stand; a seat that seals nothing stands. The seals open together and each hit's card is drawn after they open. Over 21 is out; a seat on 21 and a seat that has hit five times stand. When nobody is still in, the dealer draws to 17 and stands on every 17. A hand that stood and beat the dealer scores its token's value; a two-card 21 beats any other 21. A push or a loss scores 0. If no hand beats the dealer, the seats that backed it score their tokens, unless a standing hand is level with the dealer: a push. Scores level for a paid place are played off in one more hand, Hit or Stand only, without tokens: a hand over the dealer ranks first, then the better hand. The best two scores share the pool.";
 const SKILL_HOLD_THE_LINE_RULES: &str = "Hold the Line. Six seats, six rides in three parts, 2, 2 and 2. Each ride every seat seals one depth from 1 to 6. Every level of the shaft holds 60 points of light, 180 in the last two rides. After the seals open the lamp goes down a level at a time and goes out at one level, drawn from the chain's seed: of 16, level 2 four times, 3 and 4 three times each, 5 and 6 twice each, and twice it reaches the bottom; level 1 is always lit. Each lit level's light is split evenly, rounded down, among the seats whose depth is at least that level; a seat steps off after its own depth and keeps what it took. Seats still on when the lamp goes out keep nothing from the ride. Light nobody took and the odd units of a split are lost; nothing rolls on. A seat that seals nothing steps off at level 1; a seat that seals and does not reveal scores nothing for the ride. No sparks. Scores level for a paid place are played off in one more ride among the tied seats, for order only. The best two scores share the pool.";
 
+/// Heads-up Hold'em on shared-shuffle private cards, its number in the catalogue
+/// (docs/build/POKER-HEADSUP.md). Two seats, one hand; the table leaves the kernel only through
+/// `SettlePot`.
+pub const POKER_HU: GameId = GameId(13);
+
+const POKER_HU_RULES: &str = "Heads-up Hold'em. Two seats, one hand, the buy-in as chips, the big blind a hundredth of it and the small blind half that. Each seat posts a key share; each shuffles and rerandomises the deck in turn; each posts the decryption tokens for the other's two hole cards. Preflop the button acts first, then every street the other seat; each may fold, check or call, or raise by at least the last raise's size — a raise that does not cover the last full raise does not reopen the betting. A street ends when bets match, or at once on a fold. The flop is three cards, the turn and the river one each, each revealed when both seats post its tokens; a seat that withholds a token it owes when its phase closes concedes the hand. At showdown each seat posts the tokens for its own holes or mucks face-down, then the best five-card hand takes the pot; level hands split it and the odd chip goes to the seat after the button. An unmatched bet comes back; a hand that never forms returns every buy-in. The rake, if the chain charges one, comes out of the pot.";
+
 const SKILL_ROULETTE_RULES: &str = "Roulette with lanterns. Eight spins in three parts, 3, 3 and 2. Every seat holds eight lanterns worth 1 to 8 and plays each once. Each spin every seat puts 100 points in the pot, 300 in the last two spins, and seals one lantern on one of nine spots: day, night, even, odd, 1-18 and 19-36 are halves, the three dozens are thirds. The wheel has 36 pockets and no zero, and is spun after the seals open. Every seat on a winning spot takes a part of the pot in proportion to its lantern's worth times its spot's number, 2 on a half and 3 on a third, rounded down; what rounding leaves, and a pot nobody won, rolls into the next spin. From the second spin one spark lands on every seat each spin, two in the last two, to at most three held; a spark sealed on a lantern counts the lantern again and is spent won or lost. A seat that places nothing keeps its lanterns and takes nothing; a seat that seals and does not reveal has its largest lantern played on a drawn spot and scores nothing that spin. Scores level for a paid place are played off in one more spin with a spare lantern worth 1. The best three scores share the pool.";
 
 const SKILL_DRAGON_TIGER_RULES: &str = "Dragon Tiger. Eight rounds in three parts, 3, 3 and 2. Every seat holds the same eight cards, 1 to 8, in the open, and plays each once. Each round every seat puts 100 points in the pot, 200 in the last two rounds, and seals one card on Dragon or on Tiger. After the seals open a card is turned for each side, two different cards of one suit, ace to king: the higher side wins, and its seats split the pot in proportion to the cards they played, rounded down; what rounding leaves, and a pot whose side nobody played, rolls into the next round, except after the last. From the second round one spark lands on every seat each round, two in the last two, to at most three held; a spark sealed on a card counts the card again and is spent won or lost. A seat that plays nothing plays its lowest card on Dragon; a seat that seals and does not reveal has its highest card played on a drawn side and scores nothing that round. Scores level for a paid place are played off in one more round. The best three scores share the pool.";
@@ -1155,6 +1249,8 @@ static CATALOGUE: &[Game] = &[
         source_hash: env!("MINE_SKILL_SOURCE_HASH"),
         rules: SKILL_ROULETTE_RULES,
         options: skill_roulette_options,
+        refundable: true,
+        bind: None,
         house_min: 4,
         check_view: check_view::<SkillRoulette>,
         sealed_phases: true,
@@ -1179,6 +1275,8 @@ static CATALOGUE: &[Game] = &[
         source_hash: env!("MINE_SKILL_SOURCE_HASH"),
         rules: SKILL_DRAGON_TIGER_RULES,
         options: skill_dragon_tiger_options,
+        refundable: true,
+        bind: None,
         house_min: 4,
         check_view: check_view::<SkillDragonTiger>,
         sealed_phases: true,
@@ -1203,6 +1301,8 @@ static CATALOGUE: &[Game] = &[
         source_hash: env!("MINE_SKILL_SOURCE_HASH"),
         rules: SKILL_CRAPS_RULES,
         options: skill_craps_options,
+        refundable: true,
+        bind: None,
         house_min: 3,
         check_view: check_view::<SkillCraps>,
         sealed_phases: true,
@@ -1227,6 +1327,8 @@ static CATALOGUE: &[Game] = &[
         source_hash: env!("MINE_SKILL_SOURCE_HASH"),
         rules: SKILL_BLACKJACK_RULES,
         options: skill_blackjack_options,
+        refundable: true,
+        bind: None,
         house_min: 3,
         check_view: check_view::<SkillBlackjack>,
         sealed_phases: true,
@@ -1251,6 +1353,8 @@ static CATALOGUE: &[Game] = &[
         source_hash: env!("MINE_SKILL_SOURCE_HASH"),
         rules: SKILL_SPRINT_RULES,
         options: skill_sprint_options,
+        refundable: true,
+        bind: None,
         house_min: 3,
         check_view: check_view::<SkillSprint>,
         sealed_phases: true,
@@ -1275,6 +1379,8 @@ static CATALOGUE: &[Game] = &[
         source_hash: env!("MINE_SKILL_SOURCE_HASH"),
         rules: SKILL_THE_WELL_RULES,
         options: skill_the_well_options,
+        refundable: true,
+        bind: None,
         house_min: 3,
         check_view: check_view::<SkillWell>,
         sealed_phases: true,
@@ -1299,6 +1405,8 @@ static CATALOGUE: &[Game] = &[
         source_hash: env!("MINE_SKILL_SOURCE_HASH"),
         rules: SKILL_HOLD_THE_LINE_RULES,
         options: skill_hold_the_line_options,
+        refundable: true,
+        bind: None,
         house_min: 3,
         check_view: check_view::<SkillHoldTheLine>,
         sealed_phases: true,
@@ -1310,6 +1418,33 @@ static CATALOGUE: &[Game] = &[
         house_move: house_move::<SkillHoldTheLine>,
         cues_hold: cues_hold::<SkillHoldTheLine>,
         make: make::<SkillHoldTheLine>,
+    },
+    Game {
+        id: POKER_HU,
+        name: POKER_HU_ID,
+        pitch: mine_poker::PITCH,
+        seats: (2, 2),
+        // One opening for the whole hand: every phase draws from the table's round-0 seed.
+        openings: 1,
+        round_span: 1,
+        worst_round: 0,
+        source_hash: env!("MINE_POKER_SOURCE_HASH"),
+        rules: POKER_HU_RULES,
+        options: poker_hu_options,
+        refundable: false,
+        bind: Some(poker_hu_bind),
+        house_min: 0,
+        check_view: check_view::<PokerHu>,
+        // Poker's actions are public posts; nothing seals.
+        sealed_phases: false,
+        sealed_now: sealed_now::<PokerHu>,
+        preview: preview::<PokerHu>,
+        payout: payout::<PokerHu>,
+        tiebreak: tiebreak::<PokerHu>,
+        sealed_list: sealed_list::<PokerHu>,
+        house_move: house_move::<PokerHu>,
+        cues_hold: cues_hold::<PokerHu>,
+        make: make::<PokerHu>,
     },
     #[cfg(feature = "testgames")]
     Game {
@@ -1323,6 +1458,8 @@ static CATALOGUE: &[Game] = &[
         source_hash: "test",
         rules: "For tests only.",
         options: testgame::options,
+        refundable: true,
+        bind: None,
         house_min: 0,
         check_view: check_view::<testgame::Breaks>,
         sealed_phases: false,
@@ -1347,6 +1484,8 @@ static CATALOGUE: &[Game] = &[
         source_hash: "test",
         rules: "For tests only.",
         options: testgame::spin_options,
+        refundable: true,
+        bind: None,
         house_min: 0,
         check_view: check_view::<testgame::Spin>,
         sealed_phases: false,

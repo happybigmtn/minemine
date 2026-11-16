@@ -21,6 +21,9 @@ pub struct TierRules {
 /// Every number the table layer uses. Those the design tags [H] are hypotheses.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Rules {
+    /// The chain's identity, bound into each poker hand's transcript (POKER-HEADSUP §4.4). The
+    /// node sets it from the genesis it builds; it is not a rule, so it is not in `to_json`.
+    pub chain_id: Hash,
     /// The tiers, lowest first.
     pub tiers: Vec<TierRules>,
     /// How a tick's entrants become tables.
@@ -76,6 +79,7 @@ impl Rules {
             rotation: vec![SKILL_ROULETTE],
         };
         Rules {
+            chain_id: [0; 32],
             tiers: vec![
                 tier(0, false, quick),
                 tier(60_000, false, quick),

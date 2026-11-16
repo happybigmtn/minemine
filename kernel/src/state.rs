@@ -213,6 +213,9 @@ pub struct Table {
     pub pool: Amount,
     /// The time of the block that seated it.
     pub opened_ms: u64,
+    /// Whether the buy-ins may go back in full: `false` for a game whose state can hold private
+    /// information (poker), which resolves only through `SettlePot`.
+    pub refundable: bool,
 }
 
 /// The house bank (GDD decision 144; `docs/build/HOUSE-API.md`): EDGE-1's house cash, its

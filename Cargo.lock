@@ -1973,6 +1973,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "mine-poker"
+version = "0.1.0"
+dependencies = [
+ "mine-core",
+ "mine-poker-crypto",
+ "proptest",
+ "rs_poker",
+ "sha3 0.10.9",
+]
+
+[[package]]
+name = "mine-poker-crypto"
+version = "0.1.0"
+dependencies = [
+ "commonware-codec",
+ "commonware-cryptography",
+ "commonware-math",
+ "mine-poker-crypto",
+ "sha3 0.10.9",
+]
+
+[[package]]
 name = "mine-registry"
 version = "0.1.0"
 dependencies = [
@@ -1998,6 +2020,8 @@ version = "0.1.0"
 dependencies = [
  "mine-core",
  "mine-kernel",
+ "mine-poker",
+ "mine-poker-crypto",
  "mine-skill",
  "mine-table",
  "proptest",
@@ -2760,6 +2784,16 @@ checksum = "b4a459cddafb3fe76b31fd8f1108007566c40301feb64dc7b54656eb7388172b"
 dependencies = [
  "crypto-bigint",
  "hmac",
+]
+
+[[package]]
+name = "rs_poker"
+version = "5.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b773ee9ce87668d3842124279a523f70e89cb689c601e7d01b95a59a3c41d1a1"
+dependencies = [
+ "rand 0.10.3",
+ "thiserror",
 ]
 
 [[package]]

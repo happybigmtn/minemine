@@ -285,6 +285,7 @@ fn populated() -> Chain {
             }],
             pool: MINE,
             opened_ms: 1,
+            refundable: true,
         },
     );
     s.sessions.insert(
@@ -767,6 +768,7 @@ fn mutations() -> Vec<Mutation> {
         },
         pool => |s| table(s).pool += 1,
         opened_ms => |s| table(s).opened_ms += 1,
+        refundable => |s| table(s).refundable = false,
     }));
     all.extend(fields!(Seat {
         key => |s| table(s).seats[0].key = a(9),
