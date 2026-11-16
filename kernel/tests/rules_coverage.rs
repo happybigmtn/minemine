@@ -120,10 +120,6 @@ fn covered_by(why: Refusal) -> (&'static str, &'static str) {
             FORWARD,
             "a_close_needs_the_shares_and_takes_out_the_least_a_trade_may_unless_it_is_the_whole_position",
         ),
-        Refusal::FwdBand => (
-            FORWARD,
-            "a_session_key_trades_only_near_the_last_days_price_and_an_owners_key_is_not_bound",
-        ),
         Refusal::FwdFault => (
             FORWARD,
             "a_sum_that_would_go_below_nothing_refuses_its_transaction_and_undoes_it_and_no_validator_stops",
@@ -253,7 +249,7 @@ fn covered_by(why: Refusal) -> (&'static str, &'static str) {
 
 /// Every refusal. `covered_by` keeps this honest: a variant missing here is still a compile error
 /// there, and the count below is checked against the kernel's own source.
-const ALL: [Refusal; 72] = [
+const ALL: [Refusal; 71] = [
     Refusal::WrongHeight,
     Refusal::TimeWentBack,
     Refusal::NoAccount,
@@ -283,7 +279,6 @@ const ALL: [Refusal; 72] = [
     Refusal::FwdTooSmall,
     Refusal::FwdUnmet,
     Refusal::FwdNoPosition,
-    Refusal::FwdBand,
     Refusal::FwdFault,
     Refusal::SplitDoesNotAddUp,
     Refusal::StakingShut,

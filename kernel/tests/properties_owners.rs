@@ -449,8 +449,7 @@ fn a_passkey_and_its_keys_drain(noise: &[u8]) -> (u128, Option<String>) {
     // The ceiling the scripts can reach in a few hundred blocks: what is tested is that no day
     // passes it, whatever it is (the settled 10,000 buy-ins would leave the scripts far below).
     params.prompt_limit_buy_ins = 100;
-    // The forward's pool at its settled depth: a session key trades only near the last day's
-    // price, and sixty MINE must not be a move of the price.
+    // The forward's pool at its settled depth.
     params.forward.depth_least = 1_000_000 * MINE;
     params.forward.depth_most = 5_000_000 * MINE;
     let mut state = State::genesis(params).expect("the parameters begin a chain");

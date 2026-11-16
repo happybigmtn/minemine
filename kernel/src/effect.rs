@@ -66,8 +66,6 @@ pub enum Refusal {
     FwdUnmet,
     /// The account has no such shares.
     FwdNoPosition,
-    /// A session key's trade whose own price is too far from the last closed day's.
-    FwdBand,
     /// A sum of the forward's did not fit or would have gone below nothing, or the step left
     /// one of its invariants broken. Everything the step changed was put back.
     FwdFault,

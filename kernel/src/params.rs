@@ -481,9 +481,6 @@ pub struct ForwardParams {
     pub depth_band_bps: u32,
     /// Depth the schedule asks for is added over this many blocks: 100 [H].
     pub depth_blocks: u32,
-    /// A session key's trade is refused if its own price is further than this many basis
-    /// points from the last closed day's: 200 (decision 122) [H]. An owner's key is not bound.
-    pub key_band_bps: u32,
     /// The time the first contract's clock begins: until then no day of it closes and the bank
     /// does not trade, and its life is counted from the first block at or after it. Zero is
     /// genesis. A test network whose genesis sits before its start sets it to the start.
@@ -531,7 +528,6 @@ impl ForwardParams {
             min_trade: MINE / 10,
             depth_band_bps: 50,
             depth_blocks: 100,
-            key_band_bps: 200,
             open_ms: 0,
             day_ms: 86_400_000,
             life_days: 0,
@@ -776,7 +772,6 @@ impl Params {
                 || f.bank_blocks == 0
                 || f.depth_blocks == 0
                 || f.depth_band_bps > 10_000
-                || f.key_band_bps > 10_000
                 || f.maker_mine < f.depth_least
                 || f.depth_least == 0
                 || f.depth_least > f.depth_most

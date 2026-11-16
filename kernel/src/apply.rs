@@ -705,7 +705,6 @@ fn session_key(
 /// A transaction's own rule, for the account it acts for.
 fn carry_out(s: &mut State, tx: &Tx, signed: Signed, fx: &mut Vec<Effect>) -> Result<(), Refusal> {
     let who = tx.signer;
-    let by_key = matches!(signed, Signed::Session(_));
     match &tx.body {
         TxBody::Transfer {
             to,
@@ -775,13 +774,13 @@ fn carry_out(s: &mut State, tx: &Tx, signed: Signed, fx: &mut Vec<Effect>) -> Re
         } => market::set_waiting(s, who, *sell, *amount, *min_out, *then_stake),
         TxBody::CancelWaiting => market::cancel_waiting(s, who),
         TxBody::FwdOpen { side, mine, least } => {
-            forward::trade(s, who, *side, *mine, *least, by_key, fx)
+            forward::trade(s, who, *side, *mine, *least, fx)
         }
         TxBody::FwdClose {
             side,
             shares,
             least,
-        } => forward::close_shares(s, who, *side, *shares, *least, by_key, fx),
+        } => forward::close_shares(s, who, *side, *shares, *least, fx),
         TxBody::FwdClaim => forward::claim(s, who, fx),
         TxBody::FwdPayOut { account } => forward::claim(s, *account, fx),
         TxBody::Instruct(i) => instruct::set(s, who, *i),
