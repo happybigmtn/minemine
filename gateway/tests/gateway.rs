@@ -1603,6 +1603,95 @@ fn submits_are_counted_against_the_connections_reads() {
     );
 }
 
+/// The `stats` read (`docs/build/NODE.md` section 6): the gateway's own counters as it counted
+/// them — transactions taken, requests refused for quota, block messages and their bytes written
+/// to subscribers — with the height of the state it serves, over a real socket.
+#[test]
+fn the_stats_read_returns_the_gateways_counters() {
+    use std::io::{BufRead, BufReader, Write};
+    let local = local(4);
+    let mut sim = Sim::new(local.clone());
+    let hub = Hub::new(sim.chain.clone());
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let addr = listener.local_addr().unwrap();
+    hub.serve(listener);
+    let stream = std::net::TcpStream::connect(addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let mut out = stream.try_clone().unwrap();
+    let mut lines = BufReader::new(stream);
+    let mut line = || {
+        let mut text = String::new();
+        lines.read_line(&mut text).unwrap();
+        text
+    };
+    let stats = |out: &mut std::net::TcpStream, line: &mut dyn FnMut() -> String| {
+        out.write_all(b"{\"t\":\"stats\"}\n").unwrap();
+        let reply = Json::parse(&line()).unwrap();
+        assert_eq!(reply.get("t").and_then(Json::as_str), Some("stats"));
+        let n = |k: &str| reply.get(k).and_then(Json::as_int).unwrap();
+        [
+            n("height"),
+            n("submitted"),
+            n("throttled"),
+            n("streamed"),
+            n("streamedBytes"),
+        ]
+    };
+    // A subscription, then the counters: the read is answered after the subscription is taken.
+    out.write_all(b"{\"t\":\"sub\"}\n").unwrap();
+    let height = sim.chain.head.height as i64;
+    assert_eq!(stats(&mut out, &mut line), [height, 0, 0, 0, 0]);
+
+    // Two blocks streamed to this connection.
+    let mut bytes = 0;
+    for _ in 0..2 {
+        let outcome: Outcome = sim.block(200, Vec::new());
+        let block = sim.last.clone().unwrap();
+        hub.publish(Published {
+            digest: block.digest(),
+            block: Arc::new(block),
+            certificate: None,
+            chain: Arc::new(sim.chain.clone()),
+            outcome: Arc::new(outcome),
+        });
+        let text = line();
+        assert!(text.contains("\"t\":\"block\""), "{text}");
+        bytes += text.len() as i64;
+    }
+    // An account's allowance of transactions taken, and one more refused for quota.
+    let limit = sim.chain.config.node.submits_per_ten_seconds as u64;
+    let key = local.player_key(0);
+    let now = Instant::now();
+    for n in 0..=limit {
+        let tx = Tx::sign(
+            &sim.chain.config.chain_id,
+            &key,
+            n,
+            Call::Kernel(TxBody::CancelWaiting),
+        );
+        let _ = hub.accept(tx.encode(), now);
+    }
+    let height = sim.chain.head.height as i64;
+    assert_eq!(
+        stats(&mut out, &mut line),
+        [height, limit as i64, 1, 2, bytes]
+    );
+    // The same figures as the hub's own.
+    let counters = &hub.counters;
+    let load = |c: &std::sync::atomic::AtomicU64| c.load(std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(
+        [
+            load(&counters.submitted),
+            load(&counters.throttled),
+            load(&counters.streamed),
+            load(&counters.streamed_bytes)
+        ],
+        [limit, 1, 2, bytes as u64]
+    );
+}
+
 /// The casino's social layer through a gateway (`casino`; `docs/build/HOUSE-API.md`, "The social
 /// layer"): the presence stream of a block (books accepted and settled, a gift of glow, a tip
 /// tagged with a casino game) carries games and accounts and never an amount; the `presence`
