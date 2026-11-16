@@ -789,3 +789,18 @@ fn a_window_across_the_a2_hour_keeps_open_exposure_and_counts_new_growth() {
         shared.exposure - first
     );
 }
+
+#[test]
+fn replacing_the_game_registry_removes_the_old_cycle_leaf_from_the_root() {
+    static WITHOUT_LADDER: mine_house::games::Registry = mine_house::games::Registry(&[
+        &mine_house::games::roulette::Roulette,
+        &mine_house::games::dragon_tiger::DragonTiger,
+    ]);
+    let mut sim = sim();
+    assert!(sim.chain.houses.cycle(EVERMORE).is_some());
+    sim.chain.houses = mine_house::Houses::with(WITHOUT_LADDER);
+    sim.block(200, vec![]);
+    let key = mine_node::exec::house_key(&mine_house::state::cycle_key(EVERMORE));
+    assert!(sim.chain.leaf(&key).is_none());
+    assert_eq!(sim.chain.root(), sim.chain.rebuilt_root());
+}

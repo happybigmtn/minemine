@@ -498,6 +498,12 @@ impl Houses {
         dirty.insert(GLOBALS.to_vec());
         dirty.insert(crate::ledger::TODAY_KEY.to_vec());
         dirty.insert(crate::ledger::CLOSES_KEY.to_vec());
+        // A custom registry can replace the genesis registry, so its absent cycles are deletions.
+        for game in games::REGISTRY.0 {
+            if matches!(game.sharing(), Sharing::Ladder { .. }) {
+                dirty.insert(cycle_key(game.id()));
+            }
+        }
         let cycles = registry
             .0
             .iter()
