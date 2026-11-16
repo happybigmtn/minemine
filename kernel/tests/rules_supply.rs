@@ -6,9 +6,9 @@
 mod common;
 
 use common::*;
-use mine_kernel::invariants::{issued_mine, total_mine};
+use mine_kernel::invariants::{check_state, issued_mine, total_mine};
 use mine_kernel::testkit::{play, quick_params};
-use mine_kernel::{Params, MINE};
+use mine_kernel::{Params, RuleAccount, State, MINE};
 
 const MILLION: u128 = 1_000_000 * MINE;
 
@@ -82,6 +82,89 @@ fn the_treasury_is_credited_one_for_one_with_mine_mined_by_work_and_with_nothing
     // An hour nobody mined credits the treasury nothing.
     c.mine(&[]);
     assert_eq!(c.s.supply.treasury_credit, 15_000 * MINE);
+}
+
+// ---- The settled split (GDD 9.1, decision 143) ----
+//
+// The tests above run the Ember's chain (`common::settled`), whose supply predates the split.
+// These run `Params::settled`, the forward's chain, whose genesis carries the owner's split:
+// 10% LP, 10% house, 30% community, 30% investors, 20% team.
+
+/// The whole supply the split is of: `all_mine` beside the house's genesis allocation.
+fn whole(p: &Params) -> u128 {
+    p.all_mine + p.house.allocation
+}
+
+#[test]
+fn the_settled_supply_is_one_billion_in_the_five_shares_of_decision_143() {
+    let p = Params::settled(mine_kernel::testkit::keys(), GENESIS_MS);
+    assert_eq!(whole(&p), 1_000 * MILLION);
+    // LP: the first block's pool, the Trade page's (the maker's, the bank's, the rewards' and
+    // the market's reserve). House: the casino's allocation. Community: the mining schedule's
+    // whole, mined by work and the treasury's equal credit. Investors and team: rule-bound
+    // shares no rule spends.
+    assert_eq!(p.pool_mine, 100 * MILLION);
+    assert_eq!(p.house.allocation, 100 * MILLION);
+    assert_eq!(2 * p.mined_cap, 300 * MILLION);
+    assert_eq!(p.investors_mine, 300 * MILLION);
+    assert_eq!(p.team_mine, 200 * MILLION);
+    assert_eq!(
+        p.pool_mine + p.house.allocation + 2 * p.mined_cap + p.investors_mine + p.team_mine,
+        whole(&p)
+    );
+}
+
+#[test]
+fn the_genesis_state_holds_each_share_at_its_percentage_and_conserves() {
+    let p = Params::settled(mine_kernel::testkit::keys(), GENESIS_MS);
+    let s = State::genesis(p.clone()).unwrap();
+    check_state(&s).unwrap();
+    let whole = whole(&p);
+    // The five classes, as balances at the first block. The community's share is not yet a
+    // balance: it is what the schedule and the treasury's credit can still issue.
+    let lp = s.forward.maker
+        + s.forward.pot
+        + s.forward.bank.mine
+        + s.rewards
+        + s.rule_balance(RuleAccount::MarketReserve);
+    let classes = [
+        ("LP", lp),
+        ("house", s.house.cash),
+        ("community", 2 * p.mined_cap),
+        ("investors", s.rule_balance(RuleAccount::Investors)),
+        ("team", s.rule_balance(RuleAccount::Team)),
+    ];
+    let mut sum = 0;
+    for (name, held) in classes {
+        sum += held;
+        // Exactly the percentage of the whole: a tenth, a tenth, three tenths, three tenths,
+        // a fifth.
+        assert_eq!(held * 100, whole * match name {
+            "LP" | "house" => 10,
+            "community" | "investors" => 30,
+            _ => 20,
+        });
+    }
+    assert_eq!(sum, whole);
+    // Conservation at the first block: what is held is what was issued, and what was issued
+    // plus what the community's share can still mint is the whole supply.
+    assert_eq!(total_mine(&s), issued_mine(&s));
+    assert_eq!(issued_mine(&s) + 2 * p.mined_cap, whole);
+    // Nobody can spend the investors' or the team's share: they are balances of rule-bound
+    // accounts, which no key signs for.
+    assert!(s.accounts.values().all(|a| a.mine == 0));
+}
+
+#[test]
+fn the_schedule_is_resized_to_fit_inside_the_communitys_thirty_percent() {
+    let p = Params::settled(mine_kernel::testkit::keys(), GENESIS_MS);
+    // 15,000 MINE an epoch as before, halving every 5,000 epochs: the whole sum is the
+    // community's mined half, 150 million, and never passes it.
+    assert_eq!(p.minute_pool(0) * 60, 15_000 * MINE);
+    assert_eq!(p.minute_pool(4_999) * 60, 15_000 * MINE);
+    assert_eq!(p.minute_pool(5_000) * 60, 7_500 * MINE);
+    // The schedule's whole, twice the first pool times the era, is exactly the cap.
+    assert_eq!(2 * p.epoch_pool * p.halving_epochs as u128, p.mined_cap);
 }
 
 #[test]

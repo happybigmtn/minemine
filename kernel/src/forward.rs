@@ -363,7 +363,7 @@ impl State {
 struct Saved {
     forward: crate::state::Forward,
     rewards: Amount,
-    rule: [Amount; 9],
+    rule: [Amount; 11],
     account: Option<(AccountId, Option<crate::state::Account>)>,
     position: Option<(AccountId, Option<Position>)>,
     records: Vec<(u32, Option<Settled>)>,

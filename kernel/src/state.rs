@@ -881,7 +881,7 @@ pub struct State {
     /// Mining shares of hours not yet final, by epoch and account.
     pub shares: Map<(u64, AccountId), Share>,
     /// The balances of the rule-bound accounts, by `RuleAccount::index`.
-    pub rule: [Amount; 9],
+    pub rule: [Amount; 11],
     /// Mining.
     pub mining: Mining,
     /// The prologue's latches.
@@ -983,9 +983,14 @@ impl State {
             return Err("the project's named keys must all differ");
         }
         let supply = Supply {
-            // The house bank's allocation is issued at genesis (GDD decision 144; its source in
-            // the settled split is pending the owner's choice).
-            genesis: params.pool_mine + params.house.allocation,
+            // The house bank's allocation, the investors' share and the team's share are issued
+            // at genesis (GDD decisions 143 and 144). The community's share is not a balance:
+            // it is the mining schedule's and the treasury's equal credit, issued as work is
+            // done (`mined_cap`).
+            genesis: params.pool_mine
+                + params.house.allocation
+                + params.investors_mine
+                + params.team_mine,
             mined: 0,
             treasury_credit: 0,
             unchecked: 0,
@@ -1002,7 +1007,7 @@ impl State {
             supply,
             accounts,
             shares: Map::new(),
-            rule: [0; 9],
+            rule: [0; 11],
             mining: Mining::default(),
             opened: Opened::default(),
             budgets: DayBudgets::default(),
@@ -1060,6 +1065,8 @@ impl State {
         };
         crate::forward::genesis(&mut state);
         crate::house::genesis(&mut state);
+        state.rule_add(RuleAccount::Investors, state.params.investors_mine);
+        state.rule_add(RuleAccount::Team, state.params.team_mine);
         Ok(state)
     }
 

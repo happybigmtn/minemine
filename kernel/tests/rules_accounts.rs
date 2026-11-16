@@ -31,7 +31,7 @@ fn genesis_is_the_pool_the_bank_and_the_unpaid_embers_and_nothing_else() {
             (0, 0, 0, 0)
         );
     }
-    assert_eq!(s.rule, [0; 9]);
+    assert_eq!(s.rule, [0; 11]);
     assert!(s.holds.is_empty() && s.tables.is_empty() && s.sessions.is_empty());
     assert!(s.stakes.is_empty() && s.waiting.is_empty() && s.batch.is_empty());
     assert_eq!((s.revenue.mine_today, s.revenue.embers_today), (0, 0));

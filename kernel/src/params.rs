@@ -92,17 +92,30 @@ pub struct Params {
     pub day_epochs: u64,
 
     // ---- Supply and mining (GDD 9.1; frozen by 10.6) ----
-    /// All MINE there can ever be: one billion (GDD 9.1, "Where all MINE comes from"; the owner's
-    /// "something like 1b in total"). Genesis requires the pool's tenth, what work can mine and
-    /// the treasury's equal credit to add up to exactly this.
+    /// All MINE the first block's pool, the mining schedule, the treasury's equal credit and the
+    /// named rule-bound shares can issue: 900 million (GDD 9.1, "Where all MINE comes from"; the
+    /// owner's "something like 1b in total"). The house bank's genesis allocation is outside it
+    /// (`HouseParams::allocation`), and the two make the one billion of decision 143. Genesis
+    /// requires the pool's tenth, what work can mine, the treasury's equal credit, the
+    /// investors' and the team's shares to add up to exactly this.
     pub all_mine: Amount,
-    /// MINE created in the Ember's pool at the first block: 100 million.
+    /// The first block's share for the Trade page's pool (the LP share of decision 143): 100
+    /// million MINE. With the forward it is the maker's, the bank's, the rewards' and the
+    /// market's reserve (`forward::genesis`); with the Ember, the pool's.
     pub pool_mine: Amount,
-    /// The most that work can ever mine: 450 million. The treasury's credit has the same bound.
+    /// The investors' share of all MINE at the first block: 30%, 300 million (decision 143). It
+    /// sits in a rule-bound account that no rule spends.
+    pub investors_mine: Amount,
+    /// The team's share of all MINE at the first block: 20%, 200 million (decision 143). The
+    /// tournaments' house bots are funded from it; no rule spends it yet.
+    pub team_mine: Amount,
+    /// The most that work can ever mine: 150 million, half of the community's 300 million
+    /// (decision 143). The treasury's credit has the same bound.
     pub mined_cap: Amount,
     /// The miners' pool of the first era's epochs: 15,000 MINE.
     pub epoch_pool: Amount,
-    /// Epochs in an era, after which the pool halves: 15,000.
+    /// Epochs in an era, after which the pool halves: 5,000, sized so that the schedule's whole
+    /// sum, twice the first pool times the era, is exactly `mined_cap`.
     pub halving_epochs: u64,
     /// Share periods in an epoch: 60, one a minute.
     pub minutes: u32,
@@ -579,6 +592,14 @@ impl Params {
             bank_embers: 20_000 * EMBER,
             incentive_embers: 80_000 * EMBER,
             forward: ForwardParams::off(),
+            // The chain of versions 0.3 to 0.8 predates decision 143's split: its supply is the
+            // old one, 100 million in the pool, 450 million mined and 450 million of treasury
+            // credit, and no investors' or team's share.
+            all_mine: 1_000_000_000 * MINE,
+            mined_cap: 450_000_000 * MINE,
+            halving_epochs: 15_000,
+            investors_mine: 0,
+            team_mine: 0,
             ..Params::settled(keys, genesis_ms)
         }
     }
@@ -591,11 +612,13 @@ impl Params {
             genesis_ms,
             epoch_ms: 3_600_000,
             day_epochs: 24,
-            all_mine: 1_000_000_000 * MINE,
+            all_mine: 900_000_000 * MINE,
             pool_mine: 100_000_000 * MINE,
-            mined_cap: 450_000_000 * MINE,
+            investors_mine: 300_000_000 * MINE,
+            team_mine: 200_000_000 * MINE,
+            mined_cap: 150_000_000 * MINE,
             epoch_pool: 15_000 * MINE,
-            halving_epochs: 15_000,
+            halving_epochs: 5_000,
             minutes: 60,
             credit_after_epochs: 3,
             treasury_shares: TreasuryShares {
@@ -793,17 +816,20 @@ impl Params {
                 );
             }
         }
-        // GDD 9.1: all MINE is the pool's part, what is mined by work, and the treasury's credit,
-        // one for one with what is mined.
+        // GDD 9.1 and decision 143: all MINE is the first block's shares (the LP pool's, the
+        // house's, the investors', the team's) beside what work can mine and the treasury's
+        // equal credit. The house's allocation is outside `all_mine`, as it always was.
         let parts = self
             .pool_mine
             .checked_add(self.mined_cap)
-            .and_then(|v| v.checked_add(self.mined_cap));
+            .and_then(|v| v.checked_add(self.mined_cap))
+            .and_then(|v| v.checked_add(self.investors_mine))
+            .and_then(|v| v.checked_add(self.team_mine));
         if parts.is_none_or(|all| all > u128::MAX / 4) {
             return Err("all MINE must leave room for sums");
         }
         if parts != Some(self.all_mine) {
-            return Err("the pool, the mined part and the treasury's equal part must be all MINE");
+            return Err("the pool, the mined part, the treasury's equal part, the investors' and the team's shares must be all MINE");
         }
         // The schedule's whole sum, twice the first pool times the era, must not pass the cap.
         let schedule = self

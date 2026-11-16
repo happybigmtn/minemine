@@ -92,7 +92,9 @@ fn the_house_holds_its_genesis_allocation() {
     assert_eq!(c.s.house.cash, 100_000_000 * MINE);
     assert_eq!(house::equity(&c.s), 100_000_000 * MINE);
     assert_eq!(house::tier(&c.s, house::equity(&c.s)), 3);
-    assert_eq!(c.s.supply.genesis, 200_000_000 * MINE);
+    // The genesis shares: the LP pool's 100 million, the house's, the investors' 300 million
+    // and the team's 200 million (decision 143).
+    assert_eq!(c.s.supply.genesis, 700_000_000 * MINE);
 }
 
 #[test]

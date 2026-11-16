@@ -447,7 +447,8 @@ pub fn total_embers(s: &State) -> Amount {
     )
 }
 
-/// What the mint rule has issued less what was burned: the first block's 100 million, MINE mined
+/// What the mint rule has issued less what was burned: the first block's shares (the LP pool's,
+/// the house's, the investors' and the team's), MINE mined
 /// by work, the treasury's equal credit, shares that have landed and are not yet final, and what
 /// voided shares could not give back.
 pub fn issued_mine(s: &State) -> Amount {
@@ -478,9 +479,11 @@ pub fn check_state(s: &State) -> Result<(), Breach> {
         return Err(Breach::Supply { held, issued });
     }
     check_house(s)?;
-    // 1. Never more than all MINE: one billion (GDD 9.1).
+    // 1. Never more than all MINE: `all_mine` beside the house's allocation is one billion
+    // (GDD 9.1, decision 143).
     if issued > p.all_mine + p.house.allocation
-        || s.supply.genesis != p.pool_mine + p.house.allocation
+        || s.supply.genesis
+            != p.pool_mine + p.house.allocation + p.investors_mine + p.team_mine
     {
         return Err(Breach::Supply { held, issued });
     }

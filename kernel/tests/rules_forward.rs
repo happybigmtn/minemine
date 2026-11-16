@@ -55,6 +55,20 @@ fn chain(params: Params, rich: bool) -> Chain {
     c
 }
 
+/// Fills the mining schedule's cap less what this chain has already issued of it, and parks the
+/// matching treasury credit in held back: the supply then reads as decision 143's community
+/// half fully issued, 150 million MINE mined and as much credited.
+fn fill_mined(c: &mut Chain) {
+    let counted = c.s.supply.mined
+        + c.s.supply.unchecked
+        + c.s.supply.owed
+        + c.s.mining.pending;
+    let room = c.s.params.mined_cap.saturating_sub(counted);
+    c.s.supply.mined += room;
+    c.s.supply.treasury_credit += room;
+    c.s.rule[RuleAccount::HeldBack.index()] += 2 * room;
+}
+
 fn open(side: Side, mine: Amount, least: Amount) -> TxBody {
     TxBody::FwdOpen { side, mine, least }
 }
@@ -120,8 +134,11 @@ fn the_first_contract_opens_at_a_thousandth_of_a_dollar_with_its_floor_at_half()
         (30 * M, 5 * M, 5 * M)
     );
     assert_eq!(s.rule_balance(RuleAccount::MarketReserve), 60 * M);
-    // And the house bank's own 100 million (decision 143).
-    assert_eq!(total_mine(&s), 200 * M);
+    // And the house bank's own 100 million, the investors' 300 and the team's 200 (decision
+    // 143): 700 million in all at the first block, the community's 300 still to be issued.
+    assert_eq!(total_mine(&s), 700 * M);
+    assert_eq!(s.rule_balance(RuleAccount::Investors), 300 * M);
+    assert_eq!(s.rule_balance(RuleAccount::Team), 200 * M);
 }
 
 #[test]
@@ -934,13 +951,11 @@ fn the_depth_follows_the_supply_a_slice_a_block_and_is_never_more_than_two_fifth
     let opened = c.s.forward.opened_day;
     to_day(&mut c, opened + 30);
     assert_eq!((c.s.forward.pool_in, c.s.forward.depth_due), (M, 0));
-    // With 150 million mined, 2% is 3 million: at the next thirtieth day the schedule asks for
-    // 2 million more (and 40 MINE for the 2,000 this chain's accounts mined themselves).
-    c.s.supply.mined += 150 * M;
-    c.s.supply.treasury_credit += 150 * M;
-    c.s.rule[RuleAccount::HeldBack.index()] += 300 * M;
+    // With the schedule's whole 150 million mined, 2% is 3 million: at the next thirtieth day
+    // the schedule asks for 2 million more.
+    fill_mined(&mut c);
     let fx = to_day(&mut c, opened + 60);
-    let asked = 2 * M + 40 * MINE;
+    let asked = 2 * M;
     // It is not added whole (decision 125): one hundredth in this block, and one in each block
     // after, at the pool's own ratio, so the price does not move.
     let slice = asked / 100;
@@ -956,7 +971,7 @@ fn the_depth_follows_the_supply_a_slice_a_block_and_is_never_more_than_two_fifth
     let depth = c.s.forward.pool_in;
     assert_eq!(c.s.forward.depth_due, 0);
     assert!(
-        (3 * M + 40 * MINE - 100 * SET..=3 * M + 40 * MINE).contains(&depth),
+        (3 * M - 100 * SET..=3 * M).contains(&depth),
         "{depth}"
     );
     assert_eq!(c.s.forward_price(), 1_000_000_000);
@@ -981,9 +996,7 @@ fn the_maker_adds_no_depth_while_the_pool_shows_a_price_away_from_the_last_days(
     p.forward.life_days = 200;
     let mut c = chain(p, true);
     let opened = c.s.forward.opened_day;
-    c.s.supply.mined += 150 * M;
-    c.s.supply.treasury_credit += 150 * M;
-    c.s.rule[RuleAccount::HeldBack.index()] += 300 * M;
+    fill_mined(&mut c);
     // In the last block before the schedule's review, a buyer pushes the price 10%.
     to_day(&mut c, opened + 29);
     let p = c.s.params.clone();
@@ -995,7 +1008,7 @@ fn the_maker_adds_no_depth_while_the_pool_shows_a_price_away_from_the_last_days(
     );
     let fx = to_day(&mut c, opened + 30);
     // The depth is asked for, and none is added: the pool shows 5% over the day's price.
-    assert!(c.s.forward.depth_due > 2 * M && c.s.forward.pool_in < M + 110_000 * MINE);
+    assert!(c.s.forward.depth_due >= 2 * M && c.s.forward.pool_in < M + 110_000 * MINE);
     assert!(!fx.iter().any(|e| matches!(e, Effect::FwdDeepened { .. })));
     for _ in 0..20 {
         let fx = c.block(vec![]);
@@ -1675,9 +1688,7 @@ fn a_trader_around_a_review_of_the_depth_is_not_paid_by_the_maker() {
             c.s.rule[RuleAccount::MarketReserve.index()] -= 20 * M;
             c.s.accounts.get_mut(&eve).unwrap().mine += 20 * M;
             // The schedule will ask for two million more at day 30.
-            c.s.supply.mined += 150 * M;
-            c.s.supply.treasury_credit += 150 * M;
-            c.s.rule[RuleAccount::HeldBack.index()] += 300 * M;
+            fill_mined(&mut c);
             let opened = c.s.forward.opened_day;
             to_day(&mut c, opened + 29);
             let p = c.s.params.clone();
@@ -1978,9 +1989,7 @@ fn no_size_of_push_around_a_review_or_a_step_ends_ahead() {
         let mut c = chain(p, true);
         c.s.rule[RuleAccount::MarketReserve.index()] -= 2 * M;
         c.s.accounts.get_mut(&u(1)).unwrap().mine += 2 * M;
-        c.s.supply.mined += 150 * M;
-        c.s.supply.treasury_credit += 150 * M;
-        c.s.rule[RuleAccount::HeldBack.index()] += 300 * M;
+        fill_mined(&mut c);
         let opened = c.s.forward.opened_day;
         to_day(&mut c, opened + 29);
         c
