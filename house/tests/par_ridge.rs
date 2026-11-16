@@ -315,7 +315,7 @@ fn expect(bets: &[Bet], policy: Policy) -> (Q, Q) {
     (v.charged, staked - &v.end[0])
 }
 
-/// A stake every payout divides, including the new seventh-unit NO payout.
+/// A stake every payout and odds ratio divides.
 const S: u128 = 9_240 * 1_000_000;
 
 /// How far below its exact C a book's EDGE may be: each bonus bet's C is credited as whole units
@@ -426,10 +426,10 @@ fn the_new_yes_and_no_races_settle_and_credit_their_exact_cost() {
         (39, 3, true, (14, 5), (1, 20), (1, 90)),
         (40, 11, true, (14, 5), (1, 20), (1, 90)),
         (41, 12, true, (23, 4), (1, 28), (1, 144)),
-        (42, 2, false, (1, 7), (1, 49), (1, 252)),
+        (42, 2, false, (7, 50), (4, 175), (1, 225)),
         (43, 3, false, (3, 10), (1, 40), (1, 180)),
         (44, 11, false, (3, 10), (1, 40), (1, 180)),
-        (45, 12, false, (1, 7), (1, 49), (1, 252)),
+        (45, 12, false, (7, 50), (4, 175), (1, 225)),
     ];
     let catalogue = game().catalogue();
     for (kind, total, yes, (n, d), (cn, cd), (rn, rd)) in cases {
@@ -439,6 +439,11 @@ fn the_new_yes_and_no_races_settle_and_credit_their_exact_cost() {
             .unwrap_or_else(|| panic!("new bet {kind} is missing from the catalogue"));
         assert_eq!(entry.ratio, Some((n, d)), "{kind}: profit");
         assert_eq!(of(entry.edge), q(cn, cd), "{kind}: life cost");
+        assert_eq!(
+            games::QUANTUM * n % d,
+            0,
+            "{kind}: no payout rounding at any valid stake"
+        );
         let bet = craps::bet_of(kind).expect("catalogue bet has rules");
         assert_eq!(craps::per_roll(bet).map(of), Some(q(rn, rd)));
         let book = [Bet { kind, amount: S }];
@@ -460,6 +465,22 @@ fn the_new_yes_and_no_races_settle_and_credit_their_exact_cost() {
         let (credited, lost) = expect(&book, &|_| None);
         assert_eq!(lost, int(S) * q(cn, cd), "{kind}: expected loss");
         assert_eq!(credited, lost, "{kind}: EDGE equals expected loss");
+        for amount in [
+            games::LEAST_BET,
+            games::LEAST_BET + games::QUANTUM,
+            mine_kernel::MINE,
+        ] {
+            let legal = [Bet { kind, amount }];
+            let quote = mine_house::round::quote(CRAPS, &legal).unwrap();
+            assert_eq!(quote.max_profit * d, amount * n, "{kind}: exact payout");
+            let (credited, lost) = expect(&legal, &|_| None);
+            assert_eq!(
+                lost,
+                int(amount) * q(cn, cd),
+                "{kind}: legal stake {amount}"
+            );
+            assert_eq!(credited, lost, "{kind}: EDGE on legal stake {amount}");
+        }
     }
 }
 
@@ -569,14 +590,11 @@ fn the_par_sheet_is_the_chains_catalogue() {
     assert_eq!(cat.len() as u64, k::COUNT);
     let mut seen: Vec<u64> = rows.iter().flat_map(|r| r.kinds.clone()).collect();
     seen.sort();
-    assert_eq!(
-        seen,
-        (0..k::COUNT).collect::<Vec<_>>(),
-        "every bet has one row"
-    );
+    let catalogue_ids: Vec<u64> = cat.iter().map(|entry| entry.kind).collect();
+    assert_eq!(seen, catalogue_ids, "every bet has one row");
     for r in &rows {
         for kind in &r.kinds {
-            let e = &cat[*kind as usize];
+            let e = cat.iter().find(|entry| entry.kind == *kind).unwrap();
             let b = craps::bet_of(*kind).unwrap();
             assert_eq!(e.kind, *kind);
             assert_eq!(e.wager, r.wager, "{kind}: par row");
@@ -614,7 +632,7 @@ fn the_par_sheet_is_the_chains_catalogue() {
 #[test]
 fn every_bet_earns_edge_at_its_exact_expected_cost() {
     let roll: Policy = &|_| None;
-    for kind in 0..k::COUNT {
+    for kind in game().catalogue().into_iter().map(|entry| entry.kind) {
         let b = craps::bet_of(kind).unwrap();
         let bets = [Bet { kind, amount: S }];
         let (charged, lost) = expect(&bets, roll);
@@ -693,7 +711,7 @@ fn take_downs_and_odds_keep_edge_exact() {
     // A Come taken down while it waits: nothing at risk, nothing credited.
     let come_off: Policy =
         &|t| (t.lamps[0].fate == Fate::Waiting && !t.rolls.is_empty()).then_some(TAKE);
-    for kind in 0..k::COUNT {
+    for kind in game().catalogue().into_iter().map(|entry| entry.kind) {
         let bets = [Bet { kind, amount: S }];
         for (name, p) in [("take", take), ("odds", odds)] {
             let (charged, lost) = expect(&bets, p);
@@ -934,11 +952,11 @@ fn the_reservation_covers_the_worst_case() {
     )
     .unwrap();
     assert!(!q.long);
-    for kind in 0..k::COUNT {
-        let e = &g.catalogue()[kind as usize];
+    for e in g.catalogue() {
         assert!(
             e.pays < mine_kernel::house::TOP_RETURN,
-            "{kind}: within 1,000 times"
+            "{}: within 1,000 times",
+            e.kind
         );
     }
 }
@@ -955,8 +973,8 @@ fn the_rules_module_runs_rounds_as_the_table_replays_them() {
         b(k::NO + 5),  // NO 10
         b(k::HARD),    // Hard 4
         b(k::SEVEN),
-        b(k::NEXT + 1), // NEXT 5
-        b(k::ANY_CRAPS),
+        b(k::NEXT + 1),  // NEXT 5
+        b(k::YES_OUTER), // YES 2
         b(k::LOW),
         b(k::HIGH),
         b(k::WHOLE),
@@ -1050,6 +1068,6 @@ fn the_rules_module_runs_rounds_as_the_table_replays_them() {
     assert_eq!(t.allows(SETTLE), Err("house/not-now"), "bets are up");
     assert_eq!(t.lamps[2].fate, Fate::Won);
     assert_eq!(t.lamps[2].back, 3 * S, "the Field pays 2:1 on a 2");
-    assert_eq!(t.lamps[8].back, 8 * S, "Any Craps pays 7:1 on a 2");
+    assert_eq!(t.lamps[8].back, S + 23 * S / 4, "YES 2 pays 23:4");
     assert_eq!(t.lamps[9].marks, 1 << 2, "LOW lights the 2");
 }

@@ -16,7 +16,7 @@
 //!   Pass work from the first roll. Come and Don't Come wait at the near edge while the puck is off
 //!   and work from the first roll made with it on: a lamp that walks to its level. YES (the
 //!   engine's Place to Win), NO (Place to Lose) and the Hard ways work on every roll until
-//!   decided; YES and NO are on the six point levels. The Field, Any Craps and NEXT on any total
+//!   decided; YES and NO are on every total except 7. The Field and NEXT on any total
 //!   (the engine's Two, Three, Seven, Eleven and Twelve, and Ridge's own on 4, 5, 6, 8, 9, 10) are
 //!   decided by the first roll.
 //! - **The bonus bets** ([`Bonus`]) ride the hand from its first roll and cannot come down: LOW
@@ -83,7 +83,7 @@ pub mod k {
     pub const TWELVE: u64 = 25;
     /// NEXT on 4, 5, 6, 8, 9, 10 (Ridge's own): that total on the next roll, 26 to 31.
     pub const NEXT: u64 = 26;
-    /// Any Craps: 2, 3 or 12 on the next roll, 7:1.
+    /// Retired Any Craps id, kept only to replay existing rounds.
     pub const ANY_CRAPS: u64 = 32;
     /// LOW STEPS: every total from 2 to 6 before a 7.
     pub const LOW: u64 = 33;
@@ -95,8 +95,14 @@ pub mod k {
     pub const BEACONS: u64 = 36;
     /// CAIRN: Pass Line wins before the seven-out.
     pub const CAIRN: u64 = 37;
-    /// How many there are.
-    pub const COUNT: u64 = 38;
+    /// YES on 2, 3, 11, 12, in that order: ids 38 to 41.
+    pub const YES_OUTER: u64 = 38;
+    /// NO on 2, 3, 11, 12, in that order: ids 42 to 45.
+    pub const NO_OUTER: u64 = 42;
+    /// The exclusive upper bound on assigned ids, including the retired id.
+    pub const END: u64 = 46;
+    /// The number of bets in the catalogue.
+    pub const COUNT: u64 = 45;
 }
 
 /// A choice: roll the dice.
@@ -119,6 +125,8 @@ pub const IDLE_MS: u64 = 30_000;
 
 /// The point totals, in order of the YES, NO bet ids.
 pub const POINTS: [u8; 6] = engine::POINTS;
+/// The additional YES and NO totals, in order of their bet ids.
+pub const OUTER_TOTALS: [u8; 4] = engine::OUTER_TOTALS;
 /// The hard totals, in order of the Hard bet ids.
 pub const HARDS: [u8; 4] = engine::HARD_TOTALS;
 
@@ -217,6 +225,8 @@ pub fn bet_of(kind: u64) -> Option<Ridge> {
         k::WHOLE => Ridge::Bonus(Bonus::Whole),
         k::BEACONS => Ridge::Bonus(Bonus::Beacons),
         k::CAIRN => Ridge::Bonus(Bonus::Cairn),
+        38..=41 => Ridge::Engine(E::Win(OUTER_TOTALS[(kind - k::YES_OUTER) as usize])),
+        42..=45 => Ridge::Engine(E::Lose(OUTER_TOTALS[(kind - k::NO_OUTER) as usize])),
         _ => return None,
     })
 }
@@ -941,7 +951,8 @@ impl Game for Craps {
     }
 
     fn catalogue(&self) -> Vec<Entry> {
-        (0..k::COUNT)
+        (0..k::END)
+            .filter(|kind| *kind != k::ANY_CRAPS)
             .map(|kind| {
                 let b = bet_of(kind).expect("every id names a bet");
                 let (label, mnemonic) = names(b);
@@ -1085,9 +1096,11 @@ mod tests {
     fn every_step_of_a_book_of_every_bet_sums_its_charges() {
         // The bonus bets credit at denominators 1 and 10^18, so the least common denominator of a
         // roll's charges stays small, whatever else is up.
-        let bets: Vec<Bet> = (0..k::COUNT)
-            .map(|kind| Bet {
-                kind,
+        let bets: Vec<Bet> = Craps
+            .catalogue()
+            .into_iter()
+            .map(|entry| Bet {
+                kind: entry.kind,
                 amount: 1_234_567 * 10u128.pow(16),
             })
             .collect();

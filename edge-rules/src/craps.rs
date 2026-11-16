@@ -2,12 +2,13 @@
 //! functions. A table is the point and the wagers on it; a roll of two dice moves it on, and each
 //! wager either stays up, travels to a point, or is decided. Nothing here draws: the dice are given.
 //!
-//! The rules are the engine's, unchanged: Pass and Come win on 7 or 11 and lose on 2, 3 or 12 on
+//! The original wagers use the engine's rules: Pass and Come win on 7 or 11 and lose on 2, 3 or 12 on
 //! their first roll, travel to any other total and then win on it before a 7; Don't Pass and Don't
 //! Come mirror them, with 12 a push on their first roll; Place to Win (our YES) wins on its number
 //! before a 7, Place to Lose (our NO) on a 7 before its number; a Hard way wins on its double before
 //! an easy way or a 7; the Field and the one-roll bets decide on the next roll. Odds ride behind a
 //! line contract with a point, at true odds, up to the contract's own stake (1x).
+//! Ridge adds the same Win and Lose races on 2, 3, 11 and 12 with its own prices and laws.
 //!
 //! Profits are rounded down to the unit, as the engine rounds its cents down: a stake here is units
 //! of 10^-18 MINE, so what is rounded away is less than one unit a win.
@@ -16,6 +17,8 @@ use crate::law::{Frac, Net};
 
 /// The six totals a point can be.
 pub const POINTS: [u8; 6] = [4, 5, 6, 8, 9, 10];
+/// The other totals with Ridge Win and Lose races.
+pub const OUTER_TOTALS: [u8; 4] = [2, 3, 11, 12];
 /// The totals with a hard way.
 pub const HARD_TOTALS: [u8; 4] = [4, 6, 8, 10];
 
@@ -30,9 +33,9 @@ pub enum Bet {
     Come,
     /// Don't Come.
     DontCome,
-    /// Place to Win on a point.
+    /// Place to Win on a total.
     Win(u8),
-    /// Place to Lose on a point.
+    /// Place to Lose on a total.
     Lose(u8),
     /// A hard way: 4, 6, 8 or 10.
     Hard(u8),
@@ -82,7 +85,7 @@ impl Bet {
         Self::all().into_iter().find(|b| b.target_id() == id)
     }
 
-    /// The engine's catalogue, in its order.
+    /// The engine's catalogue followed by Ridge's additional races.
     pub fn all() -> Vec<Self> {
         let mut bets = vec![
             Self::Pass,
@@ -103,6 +106,8 @@ impl Bet {
             Self::Twelve,
             Self::Ce,
         ]);
+        bets.extend(OUTER_TOTALS.map(Self::Win));
+        bets.extend(OUTER_TOTALS.map(Self::Lose));
         bets
     }
 
@@ -157,6 +162,9 @@ impl Bet {
     /// Its profit ratio on a win at `total`, `(n, d)` for `n:d`: the profit, not the return.
     /// The Field and C · E depend on the roll.
     pub fn ratio(self, total: u8) -> (u128, u128) {
+        if let Some(law) = ridge_law(self) {
+            return (law.max_profit.num, law.max_profit.den);
+        }
         match self {
             Self::Win(4 | 10) => (9, 5),
             Self::Win(5 | 9) => (7, 5),
@@ -559,8 +567,49 @@ pub const LAWS: &[CrapsLaw] = &[
     },
 ];
 
+/// Ridge's added races, separate from the engine's unchanged par-sheet rows.
+pub const RIDGE_LAWS: &[CrapsLaw] = &[
+    CrapsLaw {
+        wager: "ridge.yes.2",
+        edge: f(1, 28),
+        max_profit: f(23, 4),
+        outcomes: &[(f(6, 7), n(-1, 1)), (f(1, 7), n(23, 4))],
+    },
+    CrapsLaw {
+        wager: "ridge.yes.3",
+        edge: f(1, 20),
+        max_profit: f(14, 5),
+        outcomes: &[(f(3, 4), n(-1, 1)), (f(1, 4), n(14, 5))],
+    },
+    CrapsLaw {
+        wager: "ridge.no.2",
+        edge: f(4, 175),
+        max_profit: f(7, 50),
+        outcomes: &[(f(1, 7), n(-1, 1)), (f(6, 7), n(7, 50))],
+    },
+    CrapsLaw {
+        wager: "ridge.no.3",
+        edge: f(1, 40),
+        max_profit: f(3, 10),
+        outcomes: &[(f(1, 4), n(-1, 1)), (f(3, 4), n(3, 10))],
+    },
+];
+
+fn ridge_law(bet: Bet) -> Option<&'static CrapsLaw> {
+    match bet {
+        Bet::Win(2 | 12) => Some(&RIDGE_LAWS[0]),
+        Bet::Win(3 | 11) => Some(&RIDGE_LAWS[1]),
+        Bet::Lose(2 | 12) => Some(&RIDGE_LAWS[2]),
+        Bet::Lose(3 | 11) => Some(&RIDGE_LAWS[3]),
+        _ => None,
+    }
+}
+
 /// The law row the engine prices a bet under.
 pub fn law_row(bet: Bet) -> &'static str {
+    if let Some(law) = ridge_law(bet) {
+        return law.wager;
+    }
     match bet {
         Bet::Pass | Bet::Come => "craps.pass_come",
         Bet::DontPass | Bet::DontCome => "craps.dont_pass_come",
@@ -595,5 +644,5 @@ pub fn odds_row(point: u8, dark: bool) -> &'static str {
 
 /// The law of a craps wager id.
 pub fn law(wager: &str) -> Option<&'static CrapsLaw> {
-    LAWS.iter().find(|l| l.wager == wager)
+    LAWS.iter().chain(RIDGE_LAWS).find(|l| l.wager == wager)
 }

@@ -420,7 +420,7 @@ fn new_total_bets_play_whole_hands_with_proven_roll_history() {
     let expected_profit = 3 * MINE
         + 2 * (23 * MINE / 4)
         + 2 * (14 * MINE / 5)
-        + 2 * (MINE / 7)
+        + 2 * (7 * MINE / 50)
         + 2 * (3 * MINE / 10)
         + 100 * MINE;
     let mut longest = 0;
@@ -471,4 +471,65 @@ fn new_total_bets_play_whole_hands_with_proven_roll_history() {
     assert!(longest > 1, "a hand had more than one roll");
     assert!(odds_taken > 0, "a contract took odds");
     assert_eq!(sim.chain.kernel.house.open_profit, 0);
+}
+
+#[test]
+fn prebooked_come_and_dont_come_take_odds_after_their_points_through_the_node() {
+    let mut sim = sim();
+    let player = sim.local.player_key(0);
+    let who = account(&player);
+    let bets = [
+        (k::COME, 2 * MINE),
+        (k::DONT_COME, 2 * MINE),
+        (k::CAIRN, MINE),
+    ];
+    let list: Vec<Bet> = bets
+        .iter()
+        .map(|&(kind, amount)| Bet { kind, amount })
+        .collect();
+    let mut seen = [false, false];
+    for _ in 0..12 {
+        let before = sim.chain.kernel.accounts[&who].mine;
+        assert_eq!(send(&mut sim, &player, book(CRAPS, &bets)), "");
+        let id = sim.chain.kernel.house.next_round - 1;
+        let money = sim.chain.kernel.house_rounds[&id];
+        assert_eq!((money.stake, money.most_stake), (5 * MINE, 9 * MINE));
+        let mut stake = 5 * MINE;
+        while let Some((step, shown)) = wait(&mut sim, id) {
+            let table = craps::replay(&list, &shown).unwrap();
+            if let Some(i) = (0..2u8).find(|i| table.allows(ODDS + i).is_ok()) {
+                assert!(table.lamps[usize::from(i)].point.is_some());
+                let balance = sim.chain.kernel.accounts[&who].mine;
+                assert_eq!(send(&mut sim, &player, act(id, step, ODDS + i)), "");
+                assert_eq!(sim.chain.kernel.accounts[&who].mine, balance - 2 * MINE);
+                stake += 2 * MINE;
+                seen[usize::from(i)] = true;
+            } else {
+                assert_eq!(send(&mut sim, &player, act(id, step, ROLL)), "");
+            }
+        }
+        let record = &sim.chain.houses.recent(&who)[0];
+        assert_eq!(record.id, id);
+        assert_eq!(game_returns(&list, &record.outcome), record.returns);
+        assert_eq!(
+            sim.chain.kernel.accounts[&who].mine,
+            before - stake + record.returns.iter().sum::<u128>()
+        );
+        if seen == [true, true] {
+            break;
+        }
+    }
+    assert_eq!(
+        seen,
+        [true, true],
+        "both prebooked Come contracts took odds"
+    );
+    assert_eq!(sim.chain.kernel.house.open_profit, 0);
+}
+
+fn game_returns(bets: &[Bet], outcome: &[u8]) -> Vec<u128> {
+    mine_house::games::game(CRAPS)
+        .unwrap()
+        .settle(bets, outcome)
+        .expect("record settles by the rules")
 }
