@@ -1290,6 +1290,19 @@ impl Session {
         self.sign(nonce, Call::Kernel(TxBody::HearthTake), "hearthTake", nonce)
     }
 
+    /// Leave light for the day's close (`docs/build/SOCIAL-LAYER.md`): ordinary MINE into the
+    /// pool each close shares over the accounts whose day was truly against the house. A gift,
+    /// as giving to the Hearth is: a session key with the tip scope may send it inside its
+    /// allowance.
+    pub fn hearth_leave(&mut self, amount: u128, nonce: u64) -> Signed {
+        self.sign(
+            nonce,
+            Call::Kernel(TxBody::HearthLeave { amount }),
+            "hearthLeave",
+            nonce,
+        )
+    }
+
     /// A gift of glow to an account present at the same casino game: free, nonce 0; `seq` makes
     /// two gifts two transactions.
     pub fn house_glow(&mut self, to: Key, game: mine_kernel::GameId, seq: u64) -> Signed {

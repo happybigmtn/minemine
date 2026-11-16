@@ -267,10 +267,13 @@ pub fn hearth(h: &Hearth) -> Json {
         ("taken", amount(h.taken)),
         ("gifts", Json::Str(h.gifts.to_string())),
         ("takes", Json::Str(h.takes.to_string())),
+        ("left", amount(h.left)),
+        ("leftGiven", amount(h.left_given)),
+        ("leftPaid", amount(h.left_paid)),
         (
             "rule",
             Json::Str(
-                "take at most min(C today, loss today - C today) - taken today, while down on the day by more than C".into(),
+                "take at most min(C today, loss today - C today) - taken today, while down on the day by more than C; light left is shared at each close over the day's real losses, weighted by the day's EDGE, capped at the loss beyond C less what was taken".into(),
             ),
         ),
     ])

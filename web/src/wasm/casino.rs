@@ -50,6 +50,12 @@ impl WebSession {
         self.0.hearth_take(nonce as u64)
     }
 
+    /// A signed gift of `amount` (a decimal string) of light left for the day's close.
+    #[wasm_bindgen(js_name = hearthLeave)]
+    pub fn hearth_leave(&mut self, amount: &str, nonce: f64) -> Result<String, JsError> {
+        js(self.0.hearth_leave(amount, nonce as u64))
+    }
+
     /// A signed gift of glow to `to` (hex) at a casino game; `seq` any number not used before.
     #[wasm_bindgen(js_name = houseGlow)]
     pub fn house_glow(&mut self, to: &str, game: u32, seq: f64) -> Result<String, JsError> {

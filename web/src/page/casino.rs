@@ -98,6 +98,14 @@ impl Page {
         signed(self.0.hearth_take(nonce))
     }
 
+    /// A signed gift of `amount` (a decimal string) of light left for the day's close.
+    pub fn hearth_leave(&mut self, amount: &str, nonce: u64) -> Result<String, String> {
+        let amount: u128 = amount
+            .parse()
+            .map_err(|_| "the amount is not a decimal string".to_string())?;
+        Ok(signed(self.0.hearth_leave(amount, nonce)))
+    }
+
     /// A signed gift of glow to `to` (hex) at casino game `game`.
     pub fn house_glow(&mut self, to: &str, game: u32, seq: u64) -> Result<String, String> {
         Ok(signed(self.0.house_glow(key(to)?, GameId(game), seq)))

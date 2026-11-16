@@ -264,6 +264,12 @@ pub enum TxBody {
     /// day, at most the expected cost it paid that day, less what it took (`hearth.rs`). General
     /// lane.
     HearthTake,
+    /// Leave light for the day's close (`hearth.rs`): ordinary MINE given to the pool the next
+    /// close shares over the accounts whose day was truly against the house. General lane.
+    HearthLeave {
+        /// How much.
+        amount: Amount,
+    },
     /// Take the MINE the reward index has accrued to the account's EDGE. It runs in the general
     /// lane with the account's allowance (the claim finding of `docs/build/CASINO-GRILL.md`).
     HouseClaim,

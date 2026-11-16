@@ -944,6 +944,10 @@ fn close(s: &mut State, day: u64, first: bool, fx: &mut Vec<Effect>) {
         retained = paid - holders;
         s.house.retained = add(s.house.retained, retained);
     }
+    // The light left for this day's close is shared over the accounts whose tally of it was
+    // truly against the house — before the early return: a day the house earned nothing on
+    // still shares (`hearth.rs`).
+    crate::hearth::share(s, day, fx);
     s.house_closes.insert(day, s.house.index);
     s.house.closed = day + 1;
     // A close that earned nothing and activated nothing changed nothing worth a record.

@@ -138,7 +138,7 @@ pub fn total_mine(s: &State) -> Amount {
     for pool in s.house_pools.values() {
         total = add(total, add(pool.balance, pool.reserve));
     }
-    total = add(total, s.hearth.balance);
+    total = add(total, add(s.hearth.balance, s.hearth.left));
     add(
         add(total, add(s.pool.mine, s.bank.mine)),
         add(s.revenue.mine_today, s.revenue.mine_closed),
@@ -302,6 +302,11 @@ fn check_hearth(s: &State) -> Result<(), Breach> {
     if add(h.balance, h.taken) != h.given {
         return Err(Breach::House(
             "the Hearth holds other than what was given less what was taken",
+        ));
+    }
+    if add(h.left, h.left_paid) != h.left_given {
+        return Err(Breach::House(
+            "the light left holds other than what was left less what the closes paid",
         ));
     }
     let taken = s
@@ -875,6 +880,16 @@ pub fn check_block(before: &State, after: &State, effects: &[Effect]) -> Result<
                 if *amount > crate::hearth::due(&was) {
                     return Err(Breach::House(
                         "a take from the Hearth passed the account's due",
+                    ));
+                }
+            }
+            Effect::HearthShared { day, account, amount } => {
+                // A share of the light left is at most what the account's tally of that day
+                // could take: its bad-luck loss less what the Hearth already paid it.
+                let was = crate::hearth::tally_on(before.house_days.get(account), *day);
+                if *amount > crate::hearth::light_cap(&was) {
+                    return Err(Breach::House(
+                        "a share of the light left passed the account's cap",
                     ));
                 }
             }

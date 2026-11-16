@@ -479,6 +479,8 @@ pub struct DayTally {
 /// The Hearth (`docs/build/HOUSE-API.md`, "The Hearth"): a rule-bound account any account may
 /// give ordinary MINE to, and from which an account that is down on the day may take at most the
 /// expected cost it paid that day. Nothing signs for it, and nothing but a take leaves it.
+/// `left` is the light left for the day's close (`hearth::share`): gifts that wait for the dawn
+/// and are shared over the accounts whose day was truly against them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct Hearth {
     /// What it holds.
@@ -491,6 +493,12 @@ pub struct Hearth {
     pub gifts: u64,
     /// How many takes it paid.
     pub takes: u64,
+    /// Light left for the closes, waiting to be shared.
+    pub left: Amount,
+    /// All the light ever left for the closes.
+    pub left_given: Amount,
+    /// All the light the closes have paid out.
+    pub left_paid: Amount,
 }
 
 /// A session key or a mandate: a key that may only buy in, with a budget set aside for it
