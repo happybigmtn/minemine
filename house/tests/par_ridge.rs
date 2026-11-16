@@ -508,6 +508,24 @@ fn any_craps_is_retired_without_reusing_its_id_or_breaking_old_records() {
 }
 
 #[test]
+fn press_uses_the_yes_return_as_a_fresh_book_at_the_same_price() {
+    let kind = k::YES + 2; // YES 6
+    let original = [Bet {
+        kind,
+        amount: 6 * mine_kernel::MINE,
+    }];
+    let won = craps::replay(&original, &[14]).unwrap().returns().unwrap()[0];
+    assert_eq!(won, 13 * mine_kernel::MINE);
+    let pressed = [Bet { kind, amount: won }];
+    let quote = mine_house::round::quote(CRAPS, &pressed).unwrap();
+    assert_eq!(quote.stake, won);
+    assert_eq!(quote.cost, 0, "a YES is charged on each roll");
+    let table = craps::replay(&pressed, &[14]).unwrap();
+    assert_eq!(table.lamps[0].back, won + won * 7 / 6);
+    assert_eq!(cost(&table), int(won) * q(1, 216));
+}
+
+#[test]
 fn four_hard_ways_are_distinct_and_bonus_bets_cannot_be_added_after_a_roll() {
     let catalogue = game().catalogue();
     for (offset, total) in [4, 6, 8, 10].into_iter().enumerate() {
