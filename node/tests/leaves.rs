@@ -514,6 +514,9 @@ fn mutations() -> Vec<Mutation> {
         taken => |s| s.hearth.taken += 1,
         gifts => |s| s.hearth.gifts += 1,
         takes => |s| s.hearth.takes += 1,
+        left => |s| s.hearth.left += 1,
+        left_given => |s| s.hearth.left_given += 1,
+        left_paid => |s| s.hearth.left_paid += 1,
     }));
     all.extend(fields!(SharedRound {
         game => |s| shared(s).game = GameId(101),
