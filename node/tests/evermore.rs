@@ -790,6 +790,40 @@ fn a_window_across_the_a2_hour_keeps_open_exposure_and_counts_new_growth() {
 }
 
 #[test]
+fn a_whole_round_return_restores_the_growth_counted_in_the_current_hour() {
+    let mut sim = sim();
+    let a = sim.local.player_key(0);
+    let b = sim.local.player_key(1);
+    let hour_end = sim.chain.kernel.params.genesis_ms + 3_600_000;
+    sim.block(hour_end - sim.time_ms - 1_000, vec![]);
+    let txs = sim.sign(vec![(&a, book(1, MINE))]);
+    assert!(sim.block(200, txs).receipts[0].ok);
+    let opened = sim.time_ms;
+    let id = sim.chain.kernel.house.next_round - 1;
+    let txs = sim.sign(vec![(&b, book(2, MINE))]);
+    assert!(sim.block(1_000, txs).receipts[0].ok);
+    assert_eq!(sim.chain.kernel.house.hour_profit, 6 * MINE / 100);
+
+    let returned_at = opened + sim.chain.kernel.params.house.round_max_ms + 1;
+    assert!(returned_at < hour_end + 3_600_000);
+    let elapsed = returned_at - sim.time_ms;
+    assert!(elapsed < sim.chain.kernel.params.gap_ms);
+    sim.block(elapsed, vec![]);
+
+    assert!(!sim.chain.kernel.house_shared.contains_key(&id));
+    assert_eq!(sim.chain.kernel.house.open_profit, 0);
+    assert_eq!(sim.chain.kernel.house.hour_profit, 0);
+    assert_eq!(
+        sim.chain
+            .kernel
+            .house_tables
+            .get(&EVERMORE)
+            .map_or(0, |table| table.hour_profit),
+        0
+    );
+}
+
+#[test]
 fn replacing_the_game_registry_removes_the_old_cycle_leaf_from_the_root() {
     static WITHOUT_LADDER: mine_house::games::Registry = mine_house::games::Registry(&[
         &mine_house::games::roulette::Roulette,

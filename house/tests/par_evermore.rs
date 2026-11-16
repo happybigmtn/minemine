@@ -234,7 +234,7 @@ fn every_way_of_stepping_off_returns_ninety_seven_hundredths_of_the_stake() {
         );
     }
     // By hand, at a tread decided from what is seen: always a tread, so the same.
-    for at in [1u32, 2, 7, 24, 78, 156, 232] {
+    for at in 1..=TOP {
         let bets = [Bet {
             kind: evermore::MANUAL,
             amount: 3 * s,
@@ -245,6 +245,15 @@ fn every_way_of_stepping_off_returns_ninety_seven_hundredths_of_the_stake() {
             "by hand at {at}"
         );
     }
+    let manual = [Bet {
+        kind: evermore::MANUAL,
+        amount: 3 * s,
+    }];
+    assert_eq!(
+        expected(&manual, &|_| false),
+        Q::new(97 * 3 * s, 100),
+        "a manual stake that rides to the top"
+    );
     // Automatic stakes continue to their own treads after the manual stake steps off.
     let bets = [
         Bet { kind: 3, amount: s },
