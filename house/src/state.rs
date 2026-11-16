@@ -846,6 +846,19 @@ impl Houses {
         }
     }
 
+    /// A round the kernel no longer holds (returned, a gap, or open past its limit with no
+    /// outcome): gone from its shared round and its hand, its leaf deleted, and said once.
+    fn forget(&mut self, id: u64, time_ms: u64) {
+        if let Some(r) = self.rounds.remove(&id) {
+            if let Some(sid) = r.shared {
+                self.drop_from_shared(sid, id);
+            }
+            self.leave_hand(r.hand, id, time_ms);
+        }
+        self.dirty.insert(round_key(id));
+        self.events.push(HouseEvent::Returned { round: id });
+    }
+
     /// Step 1 of a block.
     pub fn begin(&mut self, kernel: &Kernel, ctx: &Ctx, items: &mut Vec<Item>) {
         self.events.clear();
@@ -866,14 +879,7 @@ impl Houses {
             .filter(|id| !kernel.house_rounds.contains_key(id))
             .collect();
         for id in gone {
-            if let Some(r) = self.rounds.remove(&id) {
-                if let Some(sid) = r.shared {
-                    self.drop_from_shared(sid, id);
-                }
-                self.leave_hand(r.hand, id, ctx.time_ms);
-            }
-            self.dirty.insert(round_key(id));
-            self.events.push(HouseEvent::Returned { round: id });
+            self.forget(id, ctx.time_ms);
         }
         for (game, cycle) in &mut self.cycles {
             if matches!(*cycle, LadderCycle::Open { until_ms, shared: None } if ctx.time_ms >= until_ms)
@@ -1196,10 +1202,14 @@ impl Houses {
         };
         match r.stage {
             Stage::Broken => {
-                self.dirty.insert(round_key(id));
+                // Unreachable: `begin` forgets every round the kernel no longer holds before any
+                // round begins, against this same kernel. Were it reached, the round is forgotten
+                // as `begin` would forget it, never kept and rewritten (wide review, M3).
                 let Some(k) = kernel.house_rounds.get(&id) else {
+                    self.forget(id, ctx.time_ms);
                     return;
                 };
+                self.dirty.insert(round_key(id));
                 let most = k.stake.saturating_add(k.max_profit);
                 match r.settled.take() {
                     // Its outcome exists: it settles on it, at most what the book may return
@@ -2786,4 +2796,75 @@ pub fn decode_gifts(bytes: &[u8]) -> Option<Gifts> {
         seq: r.u64()?,
     };
     r.done().then_some(g)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::games::ROULETTE;
+    use mine_kernel::MINE;
+
+    /// The wide review's M3: `begin_round`'s `Broken` arm reached with no kernel book (which
+    /// `begin`'s own sweep makes unreachable) forgets the round as that sweep does, rather than
+    /// keeping it and marking its leaf every block.
+    #[test]
+    fn a_broken_round_begun_with_no_kernel_book_is_forgotten() {
+        let keys = mine_kernel::ProjectKeys {
+            treasury: AccountId([1; 32]),
+            faucet_operator: AccountId([2; 32]),
+            bots: Vec::new(),
+            fleet: Vec::new(),
+        };
+        let kernel = mine_kernel::State::genesis(mine_kernel::Params::settled(keys, 0)).unwrap();
+        let mut houses = Houses::default();
+        let who = AccountId([7; 32]);
+        let call = HouseBet {
+            hand: None,
+            game: ROULETTE,
+            bets: vec![Bet {
+                kind: 153,
+                amount: MINE,
+            }],
+        };
+        let body = houses.prepare(&who, &call).unwrap();
+        let TxBody::HouseBet { round: id, .. } = body.clone() else {
+            panic!()
+        };
+        let seeds: BTreeMap<SeedId, Hash> = BTreeMap::new();
+        let ctx = Ctx {
+            height: 1,
+            time_ms: 200,
+            next: SeedId { term: 0, view: 2 },
+            seeds: &seeds,
+        };
+        houses.placed(0, who, None, [0; 32], &call, &body, &ctx);
+        let mut p = houses.prepared.pop().expect("prepared");
+        p.round.stage = Stage::Broken;
+        houses.rounds.insert(id, p.round);
+        houses.take_dirty();
+        assert!(!kernel.house_rounds.contains_key(&id));
+
+        let mut items = Vec::new();
+        houses.begin_round(id, &kernel, &mut BTreeMap::new(), &ctx, &mut items);
+        assert!(
+            items.is_empty(),
+            "nothing is sent for a book the kernel does not hold"
+        );
+        assert!(!houses.rounds.contains_key(&id), "gone from the round map");
+        assert_eq!(houses.leaf(&round_key(id)), None, "its leaf is deleted");
+        assert!(houses.take_dirty().contains(&round_key(id)));
+        let said = |h: &Houses| {
+            h.events
+                .iter()
+                .filter(|e| matches!(e, HouseEvent::Returned { round } if *round == id))
+                .count()
+        };
+        assert_eq!(said(&houses), 1);
+
+        // Begun again, there is nothing to begin: no mark, no word.
+        houses.events.clear();
+        houses.begin_round(id, &kernel, &mut BTreeMap::new(), &ctx, &mut items);
+        assert!(houses.take_dirty().is_empty());
+        assert_eq!(said(&houses), 0);
+    }
 }
