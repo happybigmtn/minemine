@@ -135,11 +135,17 @@ pub enum RuleAccount {
     MarketReserve,
     /// The protocol's liquidity after the last batch: what is left of the Ember pool's MINE, and the bank's.
     Liquidity,
+    /// The investors' share of the first block: 30% of all MINE (GDD decision 143). No rule
+    /// spends it yet; on this network nothing can.
+    Investors,
+    /// The team's share of the first block: 20% of all MINE (GDD decision 143). The
+    /// tournaments' house bots are to be funded from it; no rule spends it yet.
+    Team,
 }
 
 impl RuleAccount {
     /// Every rule-bound account, in the order their balances are stored.
-    pub const ALL: [RuleAccount; 9] = [
+    pub const ALL: [RuleAccount; 11] = [
         RuleAccount::Places,
         RuleAccount::PlacesStore,
         RuleAccount::Bench,
@@ -149,6 +155,8 @@ impl RuleAccount {
         RuleAccount::Bots,
         RuleAccount::MarketReserve,
         RuleAccount::Liquidity,
+        RuleAccount::Investors,
+        RuleAccount::Team,
     ];
 
     /// This account's position in `ALL`.
@@ -163,6 +171,8 @@ impl RuleAccount {
             RuleAccount::Bots => 6,
             RuleAccount::MarketReserve => 7,
             RuleAccount::Liquidity => 8,
+            RuleAccount::Investors => 9,
+            RuleAccount::Team => 10,
         }
     }
 }

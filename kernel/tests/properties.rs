@@ -183,15 +183,22 @@ fn the_generator_reaches_every_rule() {
 
 #[test]
 fn genesis_is_the_first_block_of_the_design() {
-    // GDD 9.1 and decision 115: of the first block's 100 million, 60 million kept for the
-    // crossing, 30 million the forward's maker, 5 million its bank, 5 million rewards in MINE.
-    // No Ember exists (decision 97).
+    // GDD 9.1, decision 143: of the one billion, 100 million LP (the first block's reserve:
+    // 60 million kept for the crossing, 30 million the forward's maker, 5 million its bank,
+    // 5 million rewards in MINE), 100 million the house bank's genesis allocation, 300
+    // million investors' and 200 million the team's, the last two rule-bound. The community's
+    // 300 million — 150 million mined by work and the treasury's equal credit — is not yet
+    // issued. No Ember exists (decision 97).
     let m = 1_000_000 * mine_kernel::MINE;
     let s = State::genesis(settled()).unwrap();
     check_state(&s).unwrap();
-    // And the house bank's 100 million, its own genesis allocation (decision 143).
-    assert_eq!(total_mine(&s), 200 * m);
+    assert_eq!(total_mine(&s), 700 * m);
     assert_eq!(s.house.cash, 100 * m);
+    assert_eq!(
+        s.rule_balance(mine_kernel::RuleAccount::Investors),
+        300 * m
+    );
+    assert_eq!(s.rule_balance(mine_kernel::RuleAccount::Team), 200 * m);
     assert_eq!(total_embers(&s), 0);
     assert_eq!(
         (s.pool.mine, s.pool.embers, s.bank.embers, s.incentives),

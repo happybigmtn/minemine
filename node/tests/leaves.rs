@@ -17,8 +17,8 @@ use mine_kernel::{
     },
     Account, AccountId, Asset, Authoriser, Change, DayTally, EdgeAccount, EmberRule, Exposure,
     Forward, FwdBank, GameId, Hearth, HouseBank, HouseRound, Instructions, JackpotPool, KeyRing,
-    Lobby, Payee, PlaceHolder, PoolEnd, PoolTerms, Position, Queued, SessionKey, Settled,
-    SharedRound, Stake, State, TableId, TableKind, MINE,
+    Lobby, Payee, PlaceHolder, PoolEnd, PoolTerms, Position, Queued, RuleAccount, SessionKey,
+    Settled, SharedRound, Stake, State, TableId, TableKind, MINE,
 };
 use mine_node::{exec::Chain, kstate::KernelBytes, local::Local};
 
@@ -638,10 +638,10 @@ fn mutations() -> Vec<Mutation> {
     ] {
         all.push((name, change));
     }
-    for i in 0..9 {
+    for account in RuleAccount::ALL {
         all.push((
             "State::rule[i]",
-            Box::new(move |s: &mut State| s.rule[i] += 1),
+            Box::new(move |s: &mut State| s.rule[account.index()] += 1),
         ));
     }
     all.extend(fields!(Account {

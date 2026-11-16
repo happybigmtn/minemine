@@ -261,7 +261,11 @@ pub fn quick_params() -> Params {
     // house cannot pay waits in its queue (`tests/properties_conservation.rs` funds it); the
     // bot pool's band is a share of all MINE in existence: a house of 100 million would put the
     // band out of a script's reach.
+    // The investors' and team's shares are left out too, and `all_mine` is what the rest can issue.
     p.house.allocation = 0;
+    p.investors_mine = 0;
+    p.team_mine = 0;
+    p.all_mine = p.pool_mine + 2 * p.mined_cap;
     p
 }
 
