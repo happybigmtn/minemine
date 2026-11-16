@@ -55,18 +55,22 @@ fn key(t: &Table) -> String {
         .iter()
         .map(|l| {
             format!(
-                "{:?}{:?}{}{}{}/{}/{}",
+                "{:?}{:?}{}{}{}/{}/{}/{}/{}/{}",
                 l.fate,
                 l.point,
                 l.odds,
                 l.rolls > 0,
                 l.back,
                 l.marks,
-                l.stones
+                l.stones,
+                l.stake,
+                l.banked,
+                // Whether a press may still follow: it won on the latest roll.
+                l.won_at.is_some_and(|w| w + 1 == t.rolls.len())
             )
         })
         .collect();
-    format!("{}|{:?}", lamps.join(","), t.puck)
+    format!("{}|{:?}|{}", lamps.join(","), t.puck, t.before)
 }
 
 fn cost(t: &Table) -> Q {
@@ -299,6 +303,21 @@ fn expect_with(bets: &[Bet], policy: Policy, terminal: Terminal, measures: usize
     let t = Table::new(bets).unwrap();
     let g = explore(&t, policy, terminal);
     solve_graph(&g, measures).swap_remove(0)
+}
+
+/// The expected C credited and the expected loss of a book under a policy, from a table (a book
+/// that joined a hand in progress, say).
+fn expect_from(t: &Table, bets: &[Bet], policy: Policy) -> (Q, Q) {
+    let back: Terminal = &|t| {
+        vec![t
+            .returns()
+            .unwrap()
+            .iter()
+            .fold(Q::zero(), |a, r| a + int(*r))]
+    };
+    let v = solve_graph(&explore(t, policy, back), 1).swap_remove(0);
+    let staked = bets.iter().fold(Q::zero(), |a, b| a + int(b.amount)) + &v.raised;
+    (v.charged, staked - &v.end[0])
 }
 
 /// The expected C credited and the expected loss of a book under a policy, from a fresh round.
@@ -672,7 +691,7 @@ fn every_bet_earns_edge_at_its_exact_expected_cost() {
         if let Some(pr) = craps::per_roll(b) {
             let ways = |t: u8| 6 - (7i128 - t as i128).abs();
             let decide = match b {
-                Ridge::Engine(E::Win(t) | E::Lose(t) | E::Hard(t)) => ways(t) + 6,
+                Ridge::Engine(E::Win(t) | E::Lose(t) | E::Hard(t)) | Ridge::Press(t) => ways(t) + 6,
                 _ => unreachable!(),
             };
             assert_eq!(
@@ -1098,4 +1117,626 @@ fn the_rules_module_runs_rounds_as_the_table_replays_them() {
     assert_eq!(t.lamps[2].back, 3 * S, "the Field pays 2:1 on a 2");
     assert_eq!(t.lamps[8].back, S + 23 * S / 4, "YES 2 pays 23:4");
     assert_eq!(t.lamps[9].marks, 1 << 2, "LOW lights the 2");
+}
+
+// ---- YES PRESSING, books that join a hand, and the hand's story -----------------------------------
+
+/// A stake every pressed amount and every win of a YES PRESSING divides exactly: 9 MINE.
+const P: u128 = 900 * games::QUANTUM;
+
+/// The pressing kinds, each with its total.
+fn pressing() -> Vec<(u64, u8)> {
+    let mut v: Vec<(u64, u8)> = craps::POINTS
+        .iter()
+        .enumerate()
+        .map(|(i, t)| (k::PRESSING + i as u64, *t))
+        .collect();
+    v.extend(
+        craps::OUTER_TOTALS
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (k::PRESSING_OUTER + i as u64, *t)),
+    );
+    v
+}
+
+/// The plain YES on a total.
+fn plain_yes(t: u8) -> u64 {
+    match craps::POINTS.iter().position(|p| *p == t) {
+        Some(i) => k::YES + i as u64,
+        None => k::YES_OUTER + craps::OUTER_TOTALS.iter().position(|p| *p == t).unwrap() as u64,
+    }
+}
+
+/// A roll of a total, as dice: the lower die as low as it can be.
+fn byte_of(total: u8) -> u8 {
+    let a = total.saturating_sub(6).max(1);
+    6 * (a - 1) + (total - a) - 1
+}
+
+/// Every table a book can reach under every choice the rules allow at each step (every take-down,
+/// odds, press and roll), with every roll's 36 dice: the most any path returns.
+fn most_returned(start: &Table) -> u128 {
+    let mut seen: HashMap<String, ()> = HashMap::new();
+    let mut stack = vec![start.clone()];
+    let mut most = 0u128;
+    while let Some(t) = stack.pop() {
+        if seen.insert(key(&t), ()).is_some() {
+            continue;
+        }
+        if t.done() {
+            most = most.max(t.returns().unwrap().iter().sum());
+        }
+        let n = t.lamps.len() as u8;
+        let mut choices: Vec<u8> = Vec::new();
+        for i in 0..n {
+            choices.extend([TAKE + i, ODDS + i, craps::PRESS + i]);
+        }
+        for c in choices {
+            if t.allows(c).is_ok() {
+                let mut x = t.clone();
+                x.apply(c).unwrap();
+                stack.push(x);
+            }
+        }
+        if t.allows(ROLL).is_ok() {
+            for d in 0..36u8 {
+                let mut x = t.clone();
+                x.apply(d).unwrap();
+                stack.push(x);
+            }
+        }
+    }
+    most
+}
+
+#[test]
+fn yes_pressing_pays_and_costs_as_its_yes_and_reserves_every_press() {
+    let cat = game().catalogue();
+    for (kind, t) in pressing() {
+        let e = cat
+            .iter()
+            .find(|e| e.kind == kind)
+            .expect("in the catalogue");
+        let yes = cat.iter().find(|e| e.kind == plain_yes(t)).unwrap();
+        assert_eq!(e.ratio, yes.ratio, "{kind}: pays as YES {t}");
+        assert_eq!(e.edge, yes.edge, "{kind}: costs as YES {t}");
+        assert_eq!(e.wager, yes.wager, "{kind}: YES {t}'s par row");
+        assert!(e.removable);
+        let b = craps::bet_of(kind).unwrap();
+        assert_eq!(b, Ridge::Press(t));
+        assert_eq!(
+            craps::per_roll(b),
+            craps::per_roll(Ridge::Engine(E::Win(t)))
+        );
+        // The plain YES is unchanged: it reserves one win.
+        let w = game()
+            .worst(&[Bet {
+                kind: plain_yes(t),
+                amount: P,
+            }])
+            .unwrap();
+        let (n, d) = E::Win(t).best_ratio();
+        assert_eq!(w.max_profit, P * n / d, "YES {t} reserves one win");
+        // A YES PRESSING reserves its whole chain of presses, and no path wins more.
+        for amount in [
+            games::LEAST_BET,
+            games::LEAST_BET + games::QUANTUM,
+            mine_kernel::MINE,
+            P,
+        ] {
+            let book = [Bet { kind, amount }];
+            let w = game().worst(&book).unwrap();
+            assert_eq!(
+                w.most_stake, amount,
+                "a press takes no MINE from the account"
+            );
+            assert_eq!(w.max_profit, craps::press_chain(t, amount).unwrap());
+            let most = most_returned(&Table::new(&book).unwrap());
+            assert_eq!(
+                most - amount,
+                w.max_profit,
+                "{kind} at {amount}: the worst case is the most any path wins"
+            );
+            let q = mine_house::round::quote(CRAPS, &book).unwrap();
+            assert!(!q.long, "a pressed YES is no long shot");
+            assert!(w.max_profit < 999 * amount, "within 1,000 times");
+        }
+    }
+}
+
+#[test]
+fn press_puts_stake_and_winnings_back_up_to_four_times_the_first_stake() {
+    // YES 6 PRESSING at 9 MINE: a 6 wins 10.5, so 19.5 goes back up; a 6 again wins 22.75,
+    // 42.25 back: 36 (four times 9) goes up and 6.25 is kept; a 6 again wins 42 and it is done.
+    let kind = k::PRESSING + 2;
+    let book = [Bet { kind, amount: P }];
+    let six = byte_of(6);
+    let mut t = Table::new(&book).unwrap();
+    assert_eq!(
+        t.allows(craps::PRESS),
+        Err("house/not-now"),
+        "nothing has won"
+    );
+    t.apply(six).unwrap();
+    assert_eq!(t.lamps[0].fate, Fate::Won);
+    assert_eq!(t.lamps[0].back, P + P * 7 / 6);
+    assert!(t.done() && t.pressable());
+    assert_eq!(
+        game().wait_ms(&book, &t.events),
+        craps::PRESS_MS,
+        "a press may follow"
+    );
+    assert_eq!(
+        t.allows(craps::PRESS),
+        Ok(0),
+        "a press adds nothing to the round's stake"
+    );
+    t.apply(craps::PRESS).unwrap();
+    assert_eq!((t.lamps[0].stake, t.lamps[0].banked), (P * 13 / 6, 0));
+    assert_eq!(t.lamps[0].fate, Fate::Up);
+    assert!(
+        t.charges.is_empty(),
+        "a press is charged nothing: its rolls are"
+    );
+    t.apply(six).unwrap();
+    assert_eq!(
+        cost(&t),
+        int(P * 13 / 6) * q(1, 216),
+        "C per roll on what is up"
+    );
+    t.apply(craps::PRESS).unwrap();
+    let back = P * 13 / 6 + P * 13 / 6 * 7 / 6;
+    assert_eq!((t.lamps[0].stake, t.lamps[0].banked), (4 * P, back - 4 * P));
+    t.apply(six).unwrap();
+    assert_eq!(
+        t.allows(craps::PRESS),
+        Err("house/not-now"),
+        "at four times it is done"
+    );
+    assert_eq!(
+        t.returns().unwrap(),
+        vec![4 * P + 4 * P * 7 / 6 + back - 4 * P]
+    );
+    assert_eq!(
+        t.returns().unwrap()[0] - P,
+        craps::press_chain(6, P).unwrap(),
+        "the path that presses every time is the worst case"
+    );
+    // Its record settles again by its outcome.
+    let mut outcome = t.events.clone();
+    outcome.push(SETTLE);
+    assert_eq!(game().settle(&book, &outcome), t.returns());
+    // A pressed YES that then loses returns what its press kept.
+    let mut t = Table::new(&book).unwrap();
+    t.apply(six).unwrap();
+    t.apply(craps::PRESS).unwrap();
+    t.apply(six).unwrap();
+    t.apply(craps::PRESS).unwrap();
+    t.apply(byte_of(7)).unwrap();
+    assert_eq!(t.returns().unwrap(), vec![back - 4 * P]);
+    // Taken down after a press: its stake and what was kept.
+    let mut t = Table::new(&book).unwrap();
+    t.apply(six).unwrap();
+    t.apply(craps::PRESS).unwrap();
+    t.apply(TAKE).unwrap();
+    assert_eq!(t.returns().unwrap(), vec![P * 13 / 6]);
+    // The plain YES cannot be pressed.
+    let mut t = Table::new(&[Bet {
+        kind: k::YES + 2,
+        amount: P,
+    }])
+    .unwrap();
+    t.apply(six).unwrap();
+    assert_eq!(t.allows(craps::PRESS), Err("house/not-now"));
+    assert_eq!(
+        game().wait_ms(
+            &[Bet {
+                kind: k::YES + 2,
+                amount: P
+            }],
+            &t.events
+        ),
+        1
+    );
+    // A pressed stake is a whole number of 0.01 MINE; the rest is kept.
+    let small = [Bet {
+        kind,
+        amount: games::LEAST_BET,
+    }];
+    let mut t = Table::new(&small).unwrap();
+    t.apply(six).unwrap();
+    t.apply(craps::PRESS).unwrap();
+    let won = games::LEAST_BET + games::LEAST_BET * 7 / 6;
+    assert_eq!(t.lamps[0].stake, won - won % games::QUANTUM);
+    assert_eq!(t.lamps[0].banked, won % games::QUANTUM);
+}
+
+#[test]
+fn a_press_is_gone_after_the_next_roll() {
+    let kind = k::PRESSING + 2;
+    let two = [
+        Bet { kind, amount: P },
+        Bet {
+            kind: k::NO,
+            amount: P,
+        },
+    ];
+    let mut t = Table::new(&two).unwrap();
+    t.apply(byte_of(6)).unwrap();
+    assert!(t.allows(craps::PRESS).is_ok());
+    t.apply(byte_of(5)).unwrap();
+    assert_eq!(t.allows(craps::PRESS), Err("house/not-now"));
+    assert_eq!(t.lamps[0].back, P + P * 7 / 6, "it is paid as it won");
+}
+
+#[test]
+fn yes_pressing_earns_edge_at_its_exact_expected_cost_however_it_is_pressed() {
+    let press_all: Policy = &|t| {
+        (0..t.lamps.len() as u8)
+            .find(|i| t.allows(craps::PRESS + i).is_ok())
+            .map(|i| craps::PRESS + i)
+    };
+    // Press once, then take it down after one more roll.
+    let press_then_take: Policy = &|t| {
+        let l = &t.lamps[0];
+        if l.presses == 0 && t.allows(craps::PRESS).is_ok() {
+            Some(craps::PRESS)
+        } else if l.presses == 1 && l.rolls >= 2 && t.allows(TAKE).is_ok() {
+            Some(TAKE)
+        } else {
+            None
+        }
+    };
+    for (kind, t) in pressing() {
+        let book = [Bet { kind, amount: P }];
+        let never: Policy = &|_| None;
+        for (name, p) in [
+            ("never pressed", never),
+            ("pressed every time", press_all),
+            ("pressed once, then taken down", press_then_take),
+        ] {
+            let (charged, lost) = expect(&book, p);
+            assert_eq!(
+                charged, lost,
+                "YES {t} PRESSING {name}: EDGE is the expected loss"
+            );
+            assert!(
+                charged >= int(P) * life(Ridge::Press(t)),
+                "{name}: pressing puts more up"
+            );
+        }
+        let (charged, _) = expect(&book, &|_| None);
+        assert_eq!(
+            charged,
+            int(P) * life(Ridge::Press(t)),
+            "never pressed: its par row"
+        );
+        // Beside other bets, pressed every time, with odds.
+        let mixed = [
+            Bet { kind, amount: P },
+            Bet {
+                kind: k::PASS,
+                amount: P,
+            },
+            Bet {
+                kind: k::HARD + 1,
+                amount: P,
+            },
+        ];
+        let all: Policy = &|t| {
+            (0..t.lamps.len() as u8).find_map(|i| {
+                [craps::PRESS + i, ODDS + i]
+                    .into_iter()
+                    .find(|c| t.allows(*c).is_ok())
+            })
+        };
+        let (charged, lost) = expect(&mixed, all);
+        assert_eq!(charged, lost, "YES {t} PRESSING in a mixed book");
+    }
+}
+
+/// The table of a book that joined a hand after `rolls` (totals), or why it may not.
+fn joined(bets: &[Bet], rolls: &[u8]) -> Result<Table, &'static str> {
+    let events: Vec<u8> = rolls.iter().map(|t| byte_of(*t)).collect();
+    let shown = game().join(bets, &events)?;
+    assert_eq!(shown.first(), Some(&craps::JOIN));
+    assert_eq!(shown.last(), Some(&craps::JOIN));
+    Ok(craps::replay(bets, &shown).expect("a joined book replays"))
+}
+
+#[test]
+fn a_book_that_joins_a_hand_earns_edge_at_its_exact_cost_from_any_puck() {
+    // A come-out to join on (the puck off), and each point to join on.
+    let mut hands: Vec<Vec<u8>> = vec![vec![4, 4], vec![2], vec![7]];
+    hands.extend(craps::POINTS.iter().map(|p| vec![*p]));
+    let roll: Policy = &|_| None;
+    let odds: Policy = &|t| {
+        (0..t.lamps.len() as u8)
+            .find(|i| t.allows(ODDS + i).is_ok())
+            .map(|i| ODDS + i)
+    };
+    for rolls in &hands {
+        let puck = craps::story(&craps::rolls_of(
+            &rolls.iter().map(|t| byte_of(*t)).collect::<Vec<_>>(),
+        ))
+        .puck;
+        for kind in game().catalogue().into_iter().map(|e| e.kind) {
+            let b = craps::bet_of(kind).unwrap();
+            let bets = [Bet { kind, amount: S }];
+            let t = match joined(&bets, rolls) {
+                Err(why) => {
+                    if b.bonus() {
+                        assert_eq!(
+                            why, "house/bonus-locked",
+                            "{kind}: bonus bets only before the first roll"
+                        );
+                    } else {
+                        assert!(
+                            puck.is_some() && matches!(b, Ridge::Engine(E::Pass | E::DontPass)),
+                            "{kind} after {rolls:?}: refused {why}"
+                        );
+                        assert_eq!(why, "house/not-now");
+                    }
+                    continue;
+                }
+                Ok(t) => t,
+            };
+            assert!(!b.bonus());
+            assert_eq!(t.puck, puck, "the hand's puck");
+            assert_eq!(t.joined, Some(rolls.len()));
+            assert!(
+                t.charges.is_empty() && t.lamps[0].rolls == 0,
+                "nothing worked yet"
+            );
+            let (charged, lost) = expect_from(&t, &bets, roll);
+            assert_eq!(
+                lost,
+                int(S) * life(b),
+                "{kind} joined after {rolls:?}: its par row"
+            );
+            assert_eq!(
+                charged, lost,
+                "{kind} joined after {rolls:?}: EDGE is its cost"
+            );
+            let (charged, lost) = expect_from(&t, &bets, odds);
+            assert_eq!(charged, lost, "{kind} joined after {rolls:?}, with odds");
+        }
+    }
+    // A Pass Line and a Don't Pass join on a come-out, never on a point.
+    for kind in [k::PASS, k::DONT_PASS] {
+        let bets = [Bet { kind, amount: S }];
+        assert!(joined(&bets, &[6, 6]).is_ok());
+        assert_eq!(joined(&bets, &[6]).err(), Some("house/not-now"));
+    }
+    // No book joins before a hand's first roll, or after its seven-out.
+    let field = [Bet {
+        kind: k::FIELD,
+        amount: S,
+    }];
+    assert_eq!(game().join(&field, &[]).err(), Some("house/not-now"));
+    assert_eq!(joined(&field, &[6, 7]).err(), Some("house/hand-over"));
+    assert!(
+        joined(&field, &[7]).is_ok(),
+        "a come-out 7 does not end the hand"
+    );
+    // A mixed book joined on a point, with odds and take-downs.
+    let mixed = [
+        Bet {
+            kind: k::COME,
+            amount: S,
+        },
+        Bet {
+            kind: k::DONT_COME,
+            amount: S,
+        },
+        Bet {
+            kind: k::YES + 1,
+            amount: S,
+        },
+        Bet {
+            kind: k::NO + 4,
+            amount: S,
+        },
+        Bet {
+            kind: k::FIELD,
+            amount: S,
+        },
+        Bet {
+            kind: k::HARD + 2,
+            amount: S,
+        },
+        Bet {
+            kind: k::PRESSING + 3,
+            amount: P,
+        },
+    ];
+    let t = joined(&mixed, &[9]).unwrap();
+    let busy: Policy = &|t| {
+        (0..t.lamps.len() as u8).find_map(|i| {
+            let l = &t.lamps[i as usize];
+            [ODDS + i, craps::PRESS + i]
+                .into_iter()
+                .chain((l.rolls >= 2).then_some(TAKE + i))
+                .find(|c| t.allows(*c).is_ok())
+        })
+    };
+    let (charged, lost) = expect_from(&t, &mixed, busy);
+    assert_eq!(charged, lost, "a mixed book joined on a point");
+}
+
+#[test]
+fn a_joined_come_waits_for_the_next_roll_and_a_joined_record_replays() {
+    let bets = [
+        Bet {
+            kind: k::COME,
+            amount: S,
+        },
+        Bet {
+            kind: k::YES + 2,
+            amount: S,
+        },
+    ];
+    let mut t = joined(&bets, &[5]).unwrap();
+    assert_eq!(t.lamps[0].fate, Fate::Waiting);
+    assert_eq!(t.allows(ODDS), Err("house/not-now"));
+    // A 6: the Come travels to 6 and the YES 6 wins.
+    t.apply(byte_of(6)).unwrap();
+    assert_eq!(t.lamps[0].point, Some(6));
+    assert_eq!(t.lamps[1].fate, Fate::Won);
+    assert_eq!(t.allows(ODDS), Ok(S));
+    t.apply(ODDS).unwrap();
+    // The puck is the hand's: still on at 5.
+    assert_eq!(t.puck, Some(5));
+    t.apply(byte_of(7)).unwrap();
+    assert!(t.done());
+    let mut outcome = t.events.clone();
+    outcome.push(SETTLE);
+    assert_eq!(game().settle(&bets, &outcome), t.returns());
+    assert_eq!(t.returns().unwrap(), vec![0, S + S * 7 / 6]);
+    // The story is the whole hand's: the 5 before the book joined, then its own rolls.
+    let s = t.story();
+    assert_eq!(s.rolls.len(), 3);
+    assert_eq!(s.set, vec![0]);
+    assert!(s.seven_out);
+    // Before the closing JOIN the book is not on the table: no choice is taken.
+    let pending = craps::replay(&bets, &[craps::JOIN, byte_of(5)]).unwrap();
+    assert!(pending.before && !pending.done());
+    assert_eq!(pending.allows(ROLL), Err("house/not-now"));
+    // JOIN only opens and closes the hand's rolls.
+    assert!(craps::replay(&bets, &[byte_of(5), craps::JOIN]).is_none());
+    assert!(craps::replay(&bets, &[craps::JOIN, craps::JOIN]).is_none());
+}
+
+#[test]
+fn the_hands_story_is_what_beacons_and_cairn_count_on_every_path() {
+    // Every run of six totals (the story depends on totals alone), each total as its dice:
+    // BEACONS' beacons are the story's points made, CAIRN's stones its Pass Line wins, the
+    // totals its histogram, and the point and the roll that set it the puck's.
+    let book = [
+        Bet {
+            kind: k::BEACONS,
+            amount: S,
+        },
+        Bet {
+            kind: k::CAIRN,
+            amount: S,
+        },
+    ];
+    let totals: Vec<u8> = (2..=12).collect();
+    let mut checked = 0u64;
+    let mut stack: Vec<Vec<u8>> = vec![Vec::new()];
+    while let Some(run) = stack.pop() {
+        let events: Vec<u8> = run.iter().map(|t| byte_of(*t)).collect();
+        let t = craps::replay(&book, &events).expect("a hand of totals replays");
+        let s = t.story();
+        assert_eq!(s, craps::story(&craps::rolls_of(&events)));
+        let mut counts = [0u32; 13];
+        for x in &run {
+            counts[usize::from(*x)] += 1;
+        }
+        assert_eq!(s.totals, counts);
+        assert_eq!(s.puck, t.puck);
+        if t.lamps[0].fate == Fate::Up {
+            assert_eq!(s.points_made, t.lamps[0].marks, "{run:?}: beacons");
+        }
+        if t.lamps[1].fate == Fate::Up {
+            assert_eq!(s.pass_wins, u32::from(t.lamps[1].stones), "{run:?}: stones");
+        }
+        // The point now was set by the last roll that set one, and nothing since made it.
+        match s.point_at {
+            Some(i) => {
+                assert_eq!(s.set.last(), Some(&i));
+                assert_eq!(Some(run[i]), s.puck);
+            }
+            None => assert!(s.puck.is_none()),
+        }
+        // Each point made is a Pass Line win; the rest are come-out 7s and 11s.
+        let naturals = s
+            .rolls
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| {
+                let before = craps::story(&s.rolls[..*i]).puck;
+                let x = s.rolls[*i][0] + s.rolls[*i][1];
+                before.is_none() && (x == 7 || x == 11)
+            })
+            .count();
+        assert_eq!(s.pass_wins as usize, s.made.len() + naturals);
+        checked += 1;
+        if run.len() < 6 && !s.seven_out {
+            for x in &totals {
+                let mut next = run.clone();
+                next.push(*x);
+                stack.push(next);
+            }
+        }
+        // The hand is over at its seven-out, and the bonus bets with it.
+        if s.seven_out {
+            assert!(
+                t.done(),
+                "{run:?}: every bonus bet is decided at the seven-out"
+            );
+            assert!(game().hand_over(&events));
+        } else {
+            assert!(!game().hand_over(&events));
+        }
+    }
+    assert!(checked > 1_000_000, "{checked} runs");
+}
+
+#[test]
+fn a_hands_roll_is_the_draw_each_of_its_rounds_makes() {
+    // The hand draws its event under its number at its event count; the book that opened it
+    // draws its come-out under its own number at step 0: the same draw.
+    let book = [Bet {
+        kind: k::PASS,
+        amount: S,
+    }];
+    for r in 0..200u64 {
+        let seed = mine_core::keccak256(&r.to_be_bytes());
+        let e = game()
+            .hand_event(ROLL, &mut Draws::new(seed, r, 0))
+            .unwrap();
+        let Step::Open { shown, .. } = game().open(&book, &mut Draws::new(seed, r, 0)).unwrap()
+        else {
+            panic!("a come-out with a Pass Line up goes on or settles later");
+        };
+        assert_eq!(shown, vec![e]);
+        assert!(game().hand_choice(ROLL));
+        assert!(!game().hand_choice(ODDS));
+    }
+}
+
+#[test]
+fn the_sheets_press_reservations_are_the_chains() {
+    let text = sheet_text();
+    let rows: Vec<(Vec<u64>, Q)> = between(&text, "ridge-press")
+        .lines()
+        .filter(|l| l.starts_with("| YES"))
+        .map(|l| {
+            let c: Vec<&str> = l.split('|').map(str::trim).collect();
+            (
+                c[2].split(',').map(|x| x.trim().parse().unwrap()).collect(),
+                qs(c[4]),
+            )
+        })
+        .collect();
+    let mut kinds: Vec<u64> = rows.iter().flat_map(|r| r.0.clone()).collect();
+    kinds.sort();
+    assert_eq!(kinds, (k::PRESSING..k::END).collect::<Vec<_>>());
+    for (kinds, per_unit) in rows {
+        for kind in kinds {
+            let Some(Ridge::Press(t)) = craps::bet_of(kind) else {
+                panic!("{kind} is a YES PRESSING");
+            };
+            assert_eq!(
+                int(craps::press_chain(t, P).unwrap()),
+                int(P) * &per_unit,
+                "{kind}"
+            );
+            let w = game().worst(&[Bet { kind, amount: P }]).unwrap();
+            assert_eq!(int(w.max_profit), int(P) * &per_unit);
+        }
+    }
 }

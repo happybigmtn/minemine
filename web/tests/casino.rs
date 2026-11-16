@@ -444,6 +444,7 @@ fn a_page_gives_and_takes_at_the_hearth_glows_and_tips_and_reads_its_day_from_pr
     // same game beside it.
     let bets = r#"[{"kind":37,"amount":"1000000000000000000"}]"#;
     let theirs = Call::HouseBet(mine_house::HouseBet {
+        hand: None,
         game: mine_house::games::ROULETTE,
         bets: vec![mine_house::Bet {
             kind: 0,

@@ -49,6 +49,19 @@ impl Page {
         Ok(signed(self.0.house_bet(GameId(game), bets, nonce)))
     }
 
+    /// A signed book that joins this account's open hand (Ridge: bets placed between rolls of a
+    /// hand in progress; no bonus bet, and a Pass Line or Don't Pass only on a come-out).
+    pub fn house_join(
+        &mut self,
+        game: u32,
+        hand: u64,
+        bets: &str,
+        nonce: u64,
+    ) -> Result<String, String> {
+        let bets = bets_of(bets)?;
+        Ok(signed(self.0.house_join(GameId(game), hand, bets, nonce)))
+    }
+
     /// A signed choice in an open round: `houseAct` (Ridge's roll, take-down or odds).
     pub fn house_act(&mut self, round: u64, step: u32, action: u8) -> String {
         signed(self.0.house_act(round, step, action))

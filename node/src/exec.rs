@@ -1876,7 +1876,7 @@ impl Chain {
                 match &tx.call {
                     Call::Kernel(TxBody::Enter { .. }) => Err("node/bare-enter".into()),
                     Call::Kernel(TxBody::HouseBet { .. }) => Err("node/bare-house-bet".into()),
-                    Call::HouseBet(bet) => match next.houses.prepare(bet) {
+                    Call::HouseBet(bet) => match next.houses.prepare(&signer, bet) {
                         Err(why) => Err(why.into()),
                         Ok(body) => {
                             items.push(by(mine_kernel::Tx {
@@ -1891,8 +1891,15 @@ impl Chain {
                                 seeds: &next.seeds,
                             };
                             let id: [u8; 32] = tx.id().as_ref().try_into().unwrap_or([0; 32]);
-                            next.houses
-                                .placed(items.len() - 1, signer, tx_session, id, bet, &body, &ctx);
+                            next.houses.placed(
+                                items.len() - 1,
+                                signer,
+                                tx_session,
+                                id,
+                                bet,
+                                &body,
+                                &ctx,
+                            );
                             Ok(Some(items.len() - 1))
                         }
                     },

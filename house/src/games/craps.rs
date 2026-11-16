@@ -99,10 +99,15 @@ pub mod k {
     pub const YES_OUTER: u64 = 38;
     /// NO on 2, 3, 11, 12, in that order: ids 42 to 45.
     pub const NO_OUTER: u64 = 42;
+    /// YES PRESSING on 4, 5, 6, 8, 9, 10: a YES that may be pressed ([`super::PRESS`]), ids 46 to
+    /// 51. It pays and costs as the YES on its total; it reserves its presses.
+    pub const PRESSING: u64 = 46;
+    /// YES PRESSING on 2, 3, 11, 12, in that order: ids 52 to 55.
+    pub const PRESSING_OUTER: u64 = 52;
     /// The exclusive upper bound on assigned ids, including the retired id.
-    pub const END: u64 = 46;
+    pub const END: u64 = 56;
     /// The number of bets in the catalogue.
-    pub const COUNT: u64 = 45;
+    pub const COUNT: u64 = 55;
 }
 
 /// A choice: roll the dice.
@@ -111,6 +116,21 @@ pub const ROLL: u8 = 0;
 pub const TAKE: u8 = 0x40;
 /// A choice: odds behind bet `i` of the book, `ODDS + i`.
 pub const ODDS: u8 = 0x80;
+/// A choice: PRESS a YES PRESSING, bet `i` of the book, that won on the hand's latest roll,
+/// `PRESS + i`: its stake and winnings go back up on its total, at most [`PRESS_CAP`] times its
+/// first stake, the rest kept for it until the round settles.
+pub const PRESS: u8 = 0xB0;
+/// The end of the PRESS choices: `PRESS + i` for `i` below `games::MOST_BETS`.
+const PRESS_END: u8 = PRESS + crate::games::MOST_BETS as u8;
+/// The first event of a book that joined a hand in progress, and the event after the rolls the
+/// hand had thrown before it joined: `JOIN`, those rolls, `JOIN`, then the book's own events.
+/// The rolls between move the puck and touch none of its bets.
+pub const JOIN: u8 = 0xFD;
+/// A YES PRESSING is pressed to at most this many times its first stake.
+pub const PRESS_CAP: u128 = 4;
+/// How long a round whose bets are all decided waits before it settles while a YES PRESSING in
+/// it that won on the latest roll may still be pressed. The page shows PRESS for 1.2 s.
+pub const PRESS_MS: u64 = 3_000;
 /// The last step, once every bet is decided: the round settles. The timeout rule makes it.
 pub const SETTLE: u8 = 0xFF;
 /// A choice the timeout rule makes once a round has stood [`IDLE_MS`] with a Come or Don't Come
@@ -155,9 +175,21 @@ pub enum Ridge {
     Next(u8),
     /// A bonus bet.
     Bonus(Bonus),
+    /// YES PRESSING on a total: the engine's YES (Place to Win) on it, settled by the engine's
+    /// rules, which may be pressed after it wins ([`PRESS`]).
+    Press(u8),
 }
 
 impl Ridge {
+    /// The engine's bet it is settled as, if any: a YES PRESSING is the engine's YES.
+    pub fn engine(self) -> Option<E> {
+        match self {
+            Ridge::Engine(b) => Some(b),
+            Ridge::Press(t) => Some(E::Win(t)),
+            Ridge::Next(_) | Ridge::Bonus(_) => None,
+        }
+    }
+
     /// A line contract: Pass, Don't Pass, Come, Don't Come.
     pub fn line(self) -> bool {
         matches!(self, Ridge::Engine(b) if b.line())
@@ -173,22 +205,31 @@ impl Ridge {
         match self {
             Ridge::Engine(b) => !b.multi(),
             Ridge::Next(_) => true,
-            Ridge::Bonus(_) => false,
+            Ridge::Bonus(_) | Ridge::Press(_) => false,
         }
     }
 
     /// A YES, NO or Hard way: up until decided, and removable while up.
     pub fn standing(self) -> bool {
-        matches!(self, Ridge::Engine(E::Win(_) | E::Lose(_) | E::Hard(_)))
+        matches!(
+            self,
+            Ridge::Engine(E::Win(_) | E::Lose(_) | E::Hard(_)) | Ridge::Press(_)
+        )
     }
 
-    /// Its best profit ratio over every roll, `(n, d)` for `n:d`, odds not included.
+    /// Its best profit ratio on one win, `(n, d)` for `n:d`, odds and presses not included.
     pub fn best_ratio(self) -> (u128, u128) {
         match self {
             Ridge::Engine(b) => b.best_ratio(),
+            Ridge::Press(t) => E::Win(t).best_ratio(),
             Ridge::Next(t) => next_ratio(t),
             Ridge::Bonus(b) => ladder(b).last().map_or((0, 1), |r| r.pays),
         }
+    }
+
+    /// A bonus bet: placed only in the book that opens a hand, before its first roll.
+    pub fn bonus(self) -> bool {
+        matches!(self, Ridge::Bonus(_))
     }
 }
 
@@ -227,6 +268,8 @@ pub fn bet_of(kind: u64) -> Option<Ridge> {
         k::CAIRN => Ridge::Bonus(Bonus::Cairn),
         38..=41 => Ridge::Engine(E::Win(OUTER_TOTALS[(kind - k::YES_OUTER) as usize])),
         42..=45 => Ridge::Engine(E::Lose(OUTER_TOTALS[(kind - k::NO_OUTER) as usize])),
+        46..=51 => Ridge::Press(POINTS[(kind - k::PRESSING) as usize]),
+        52..=55 => Ridge::Press(OUTER_TOTALS[(kind - k::PRESSING_OUTER) as usize]),
         _ => return None,
     })
 }
@@ -262,6 +305,10 @@ fn names(b: Ridge) -> (String, String) {
             ),
             E::Ce => (e.label(), e.target_id()),
         },
+        Ridge::Press(n) => (
+            format!("YES {n} PRESSING: {n} before a 7, and may be pressed after it wins"),
+            format!("p{n}"),
+        ),
         Ridge::Next(t) => one(
             t,
             match t {
@@ -302,6 +349,7 @@ fn names(b: Ridge) -> (String, String) {
 pub fn row(b: Ridge) -> &'static str {
     match b {
         Ridge::Engine(e) => engine::law_row(e),
+        Ridge::Press(t) => engine::law_row(E::Win(t)),
         Ridge::Next(4 | 10) => "ridge.next.4",
         Ridge::Next(5 | 9) => "ridge.next.5",
         Ridge::Next(_) => "ridge.next.6",
@@ -461,6 +509,7 @@ pub fn life(b: Ridge) -> Frac {
                 .expect("every Ridge bet has its engine row")
                 .edge
         }
+        Ridge::Press(t) => life(Ridge::Engine(E::Win(t))),
         Ridge::Next(4 | 10) => f(1, 8),
         Ridge::Next(5 | 9) => f(1, 9),
         Ridge::Next(_) => f(7, 72),
@@ -511,8 +560,39 @@ fn best_odds(dark: bool) -> (u128, u128) {
     }
 }
 
-/// The most a bet of `stake` can win, odds included, rounded down as it is paid.
+/// A pressed stake: what comes back (`back`, stake and winnings), up to `cap`, down to a whole
+/// number of 0.01 MINE, as a book's stakes are. What is not pressed is kept for the bet.
+pub fn pressed(back: u128, cap: u128) -> u128 {
+    let at = back.min(cap);
+    at - at % crate::games::QUANTUM
+}
+
+/// The most a YES PRESSING of `stake` on `t` can win over its whole life: it wins, is pressed
+/// back up (stake and winnings, at most [`PRESS_CAP`] times its first stake), wins again, until it
+/// stands at the cap and wins once more. A bet at the cap cannot be pressed again, so the chain
+/// is finite: every win more than doubles what is up. Each win's profit is rounded down as the
+/// engine pays it.
+pub fn press_chain(t: u8, stake: u128) -> Option<u128> {
+    let (n, d) = E::Win(t).best_ratio();
+    let cap = stake.checked_mul(PRESS_CAP)?;
+    let (mut at, mut profit) = (stake, 0u128);
+    for _ in 0..16 {
+        let p = at.checked_mul(n)? / d;
+        profit = profit.checked_add(p)?;
+        let next = pressed(at.checked_add(p)?, cap);
+        if at >= cap || next <= at {
+            return Some(profit);
+        }
+        at = next;
+    }
+    None
+}
+
+/// The most a bet of `stake` can win, odds and presses included, rounded down as it is paid.
 pub fn best_win(b: Ridge, stake: u128) -> Option<u128> {
+    if let Ridge::Press(t) = b {
+        return press_chain(t, stake);
+    }
     let (n, d) = b.best_ratio();
     let mut p = stake.checked_mul(n)? / d;
     if b.line() {
@@ -527,8 +607,10 @@ pub fn best_win(b: Ridge, stake: u128) -> Option<u128> {
 /// double alone for a Hard way), `against` the ways it loses on. `None` for every other bet.
 pub fn per_roll(b: Ridge) -> Option<Frac> {
     let ways = |t: u8| u128::from(6 - (7i16 - i16::from(t)).unsigned_abs() as u8);
-    let Ridge::Engine(e) = b else {
-        return None;
+    let e = match b {
+        Ridge::Engine(e) => e,
+        Ridge::Press(t) => E::Win(t),
+        _ => return None,
     };
     let (win, lose) = match e {
         E::Win(t) => (ways(t), 6),
@@ -619,20 +701,32 @@ pub struct Lamp {
     pub marks: u16,
     /// CAIRN's stones: the Pass Line wins of the hand so far.
     pub stones: u8,
+    /// Its stake as booked: what a YES PRESSING's presses are capped against.
+    pub first: u128,
+    /// What its presses left aside: the part of a win not pressed back up, returned with the bet
+    /// whatever then becomes of it.
+    pub banked: u128,
+    /// The roll it won on, counted from the round's first roll, while a press may still follow.
+    pub won_at: Option<usize>,
+    /// How many times it was pressed.
+    pub presses: u8,
 }
 
 impl Lamp {
-    /// The engine's wager, for one of the engine's bets.
+    /// The engine's wager, for one of the engine's bets (a YES PRESSING is the engine's YES).
     pub fn wager(&self) -> Option<engine::Wager> {
-        match self.bet {
-            Ridge::Engine(bet) => Some(engine::Wager {
-                bet,
-                stake: self.stake,
-                odds: self.odds,
-                point: self.point,
-            }),
-            _ => None,
-        }
+        self.bet.engine().map(|bet| engine::Wager {
+            bet,
+            stake: self.stake,
+            odds: self.odds,
+            point: self.point,
+        })
+    }
+
+    /// What it returns, the stake included, once decided: its own return and what its presses
+    /// kept aside.
+    pub fn gross(&self) -> Option<u128> {
+        self.back.checked_add(self.banked)
     }
 
     /// How far a bonus bet has come: levels lit, beacons lit or stones standing.
@@ -718,7 +812,7 @@ impl Lamp {
                     self.pay_at(Bonus::Cairn)?;
                 }
             }
-            Ridge::Engine(_) => return None,
+            Ridge::Engine(_) | Ridge::Press(_) => return None,
         }
         Some(())
     }
@@ -737,6 +831,12 @@ pub struct Table {
     pub charges: Vec<Charge>,
     /// Every event so far.
     pub events: Vec<u8>,
+    /// For a book that joined a hand in progress, the rolls the hand had thrown before it joined
+    /// (they are the first of `rolls`); `None` for a book that opened its hand.
+    pub joined: Option<usize>,
+    /// Whether the rolls before the book joined are still being replayed: its bets are not yet
+    /// on the table.
+    pub before: bool,
 }
 
 /// The dice a roll's byte names.
@@ -766,6 +866,10 @@ impl Table {
                     last: None,
                     marks: 0,
                     stones: 0,
+                    first: b.amount,
+                    banked: 0,
+                    won_at: None,
+                    presses: 0,
                 })
             })
             .collect::<Option<Vec<_>>>()?;
@@ -775,12 +879,33 @@ impl Table {
             rolls: Vec::new(),
             charges: Vec::new(),
             events: Vec::new(),
+            joined: None,
+            before: false,
         })
     }
 
     /// Whether every bet is decided: the round waits only for [`SETTLE`].
     pub fn done(&self) -> bool {
-        self.lamps.iter().all(|l| l.fate.decided())
+        !self.before && self.lamps.iter().all(|l| l.fate.decided())
+    }
+
+    /// Whether a YES PRESSING that won on the latest roll may be pressed now.
+    pub fn pressable(&self) -> bool {
+        (0..self.lamps.len()).any(|i| self.press_of(i).is_some())
+    }
+
+    /// What PRESS would put back up on bet `i` now, if it may be pressed: a YES PRESSING that won
+    /// on the hand's latest roll, standing below its cap, whose stake and winnings come to more
+    /// than it stands at.
+    fn press_of(&self, i: usize) -> Option<u128> {
+        let l = self.lamps.get(i)?;
+        let latest = self.rolls.len().checked_sub(1)?;
+        if !matches!(l.bet, Ridge::Press(_)) || l.fate != Fate::Won || l.won_at != Some(latest) {
+            return None;
+        }
+        let cap = l.first.checked_mul(PRESS_CAP)?;
+        let at = pressed(l.back, cap);
+        (l.stake < cap && at > l.stake).then_some(at)
     }
 
     /// Whether a bet waits at the near edge, not working: a Come or Don't Come before its first
@@ -792,6 +917,9 @@ impl Table {
     /// What a choice adds to the stake, or why it is not allowed now.
     pub fn allows(&self, choice: u8) -> Result<u128, &'static str> {
         let lamp = |i: u8| self.lamps.get(usize::from(i)).ok_or("house/not-now");
+        if self.before {
+            return Err("house/not-now");
+        }
         match choice {
             ROLL if !self.done() => Ok(0),
             SETTLE if self.done() => Ok(0),
@@ -809,7 +937,7 @@ impl Table {
                     Err("house/not-now")
                 }
             }
-            c if (ODDS..SETTLE).contains(&c) => {
+            c if (ODDS..PRESS).contains(&c) => {
                 let l = lamp(c - ODDS)?;
                 if l.fate == Fate::Up && l.bet.line() && l.point.is_some() && l.odds == 0 {
                     Ok(l.stake)
@@ -817,6 +945,12 @@ impl Table {
                     Err("house/not-now")
                 }
             }
+            // A press adds nothing to the round's stake: what goes back up is the bet's own
+            // stake and winnings, which the round's worst case reserved.
+            c if (PRESS..PRESS_END).contains(&c) => self
+                .press_of(usize::from(c - PRESS))
+                .map(|_| 0)
+                .ok_or("house/not-now"),
             _ => Err("house/not-now"),
         }
     }
@@ -824,7 +958,22 @@ impl Table {
     /// Applies one event; `None` if it is not one the table allows now.
     pub fn apply(&mut self, event: u8) -> Option<()> {
         self.charges.clear();
-        if let Some(dice) = dice_of(event) {
+        if event == JOIN {
+            if self.events.is_empty() {
+                self.before = true;
+            } else if self.before && !self.rolls.is_empty() {
+                joinable(&self.lamps, self.puck).ok()?;
+                self.before = false;
+                self.joined = Some(self.rolls.len());
+            } else {
+                return None;
+            }
+        } else if self.before {
+            // A roll of the hand before this book joined: the puck moves, no bet is touched.
+            let dice = dice_of(event)?;
+            self.puck = engine::next_point(self.puck, dice[0] + dice[1]);
+            self.rolls.push(dice);
+        } else if let Some(dice) = dice_of(event) {
             self.allows(ROLL).ok()?;
             self.roll(dice)?;
         } else {
@@ -843,9 +992,21 @@ impl Table {
                     l.back = l.stake.checked_add(l.odds)?;
                     l.last = None;
                 }
-                c if (ODDS..SETTLE).contains(&c) => {
+                c if (ODDS..PRESS).contains(&c) => {
                     let l = &mut self.lamps[usize::from(c - ODDS)];
                     l.odds = l.stake;
+                }
+                c if (PRESS..PRESS_END).contains(&c) => {
+                    let i = usize::from(c - PRESS);
+                    let at = self.press_of(i)?;
+                    let l = &mut self.lamps[i];
+                    l.banked = l.banked.checked_add(l.back.checked_sub(at)?)?;
+                    l.stake = at;
+                    l.back = 0;
+                    l.fate = Fate::Up;
+                    l.last = None;
+                    l.won_at = None;
+                    l.presses += 1;
                 }
                 _ => return None,
             }
@@ -871,7 +1032,7 @@ impl Table {
         let engine_lamps: Vec<usize> = working
             .iter()
             .copied()
-            .filter(|i| matches!(self.lamps[*i].bet, Ridge::Engine(_)))
+            .filter(|i| self.lamps[*i].bet.engine().is_some())
             .collect();
         let wagers: Vec<engine::Wager> = engine_lamps
             .iter()
@@ -884,13 +1045,16 @@ impl Table {
             self.charges
                 .extend(roll_charges(l.bet, l.stake, l.rolls == 0)?);
             l.rolls += 1;
-            if matches!(l.bet, Ridge::Engine(_)) {
+            if l.bet.engine().is_some() {
                 let (_, s) = settled.next()?;
                 l.last = Some(s.kind);
                 match s.kind {
                     Kind::Win => {
                         l.fate = Fate::Won;
                         l.back = s.gross;
+                        if matches!(l.bet, Ridge::Press(_)) {
+                            l.won_at = Some(self.rolls.len());
+                        }
                     }
                     Kind::Loss => {
                         l.fate = Fate::Lost;
@@ -914,9 +1078,110 @@ impl Table {
 
     /// Each bet's return, the stake included: once every bet is decided.
     pub fn returns(&self) -> Option<Vec<u128>> {
-        self.done()
-            .then(|| self.lamps.iter().map(|l| l.back).collect())
+        if !self.done() {
+            return None;
+        }
+        self.lamps.iter().map(Lamp::gross).collect()
     }
+
+    /// The hand as the table has seen it: every roll, the book's own and those before it joined.
+    pub fn story(&self) -> Story {
+        story(&self.rolls)
+    }
+}
+
+/// Whether a book may join a hand whose puck stands at `puck`: no bonus bet (they ride a hand
+/// from its first roll and are priced from it), and a Pass Line or Don't Pass only on a come-out
+/// (their C is their life from a come-out roll; a Don't Pass set on a point would be a bet the
+/// player is favoured on). Every other bet's C does not depend on the puck: a Come or Don't Come
+/// is priced from its own first roll, and YES, NO, the Hard ways, the Field and NEXT per roll.
+pub fn joinable(lamps: &[Lamp], puck: Option<u8>) -> Result<(), &'static str> {
+    for l in lamps {
+        if l.bet.bonus() {
+            return Err("house/bonus-locked");
+        }
+        if puck.is_some() && matches!(l.bet, Ridge::Engine(E::Pass | E::DontPass)) {
+            return Err("house/not-now");
+        }
+        if matches!(l.bet, Ridge::Engine(E::Craps | E::Ce)) {
+            return Err("house/no-such-bet");
+        }
+    }
+    Ok(())
+}
+
+/// What a hand of rolls has come to, whatever was bet on it: what the page shows on the wall and
+/// what BEACONS and CAIRN count.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Story {
+    /// Every roll, in order.
+    pub rolls: Vec<[u8; 2]>,
+    /// The puck now: the table's point, or off.
+    pub puck: Option<u8>,
+    /// The roll that set the point now on, counted from the hand's first roll.
+    pub point_at: Option<usize>,
+    /// Each roll that set a point (the puck went on), in order.
+    pub set: Vec<usize>,
+    /// Each roll that made a point (its total again before a 7), in order.
+    pub made: Vec<usize>,
+    /// How many times each total was thrown, by total (2 to 12; 0 and 1 stay zero).
+    pub totals: [u32; 13],
+    /// The different points made, as bit `p`: BEACONS' beacons.
+    pub points_made: u16,
+    /// The Pass Line wins of the hand: a come-out 7 or 11, or a point made. CAIRN's stones.
+    pub pass_wins: u32,
+    /// Whether the hand has ended: its last roll was a seven-out (a 7 with the puck on).
+    pub seven_out: bool,
+}
+
+/// The story of a hand from its rolls. A roll after a seven-out starts nothing: the hand is over.
+pub fn story(rolls: &[[u8; 2]]) -> Story {
+    let mut s = Story {
+        rolls: rolls.to_vec(),
+        puck: None,
+        point_at: None,
+        set: Vec::new(),
+        made: Vec::new(),
+        totals: [0; 13],
+        points_made: 0,
+        pass_wins: 0,
+        seven_out: false,
+    };
+    for (i, d) in rolls.iter().enumerate() {
+        let t = d[0] + d[1];
+        s.totals[usize::from(t.min(12))] += 1;
+        s.seven_out = false;
+        match s.puck {
+            None => {
+                if t == 7 || t == 11 {
+                    s.pass_wins += 1;
+                }
+            }
+            Some(p) if t == p => {
+                s.pass_wins += 1;
+                s.points_made |= 1 << p;
+                s.made.push(i);
+            }
+            Some(_) if t == 7 => s.seven_out = true,
+            Some(_) => {}
+        }
+        let next = engine::next_point(s.puck, t);
+        if s.puck.is_none() && next.is_some() {
+            s.set.push(i);
+            s.point_at = Some(i);
+        }
+        if next.is_none() {
+            s.point_at = None;
+        }
+        s.puck = next;
+    }
+    s
+}
+
+/// The rolls among a round's events, in order: the hand's rolls before the book joined and its
+/// own, never a choice.
+pub fn rolls_of(events: &[u8]) -> Vec<[u8; 2]> {
+    events.iter().filter_map(|e| dice_of(*e)).collect()
 }
 
 /// The table a book and its events come to, every event checked by the rules. `None` if the book
@@ -1037,8 +1302,9 @@ impl Game for Craps {
             choice
         };
         t.apply(event)?;
-        // A take-down that leaves nothing up settles at once: no roll is waiting to be charged.
-        if event >= 36 && t.done() {
+        // A take-down that leaves nothing up settles at once: no roll is waiting to be charged
+        // (unless a YES PRESSING that won on the latest roll may still be pressed).
+        if event >= 36 && t.done() && !t.pressable() {
             let returns = t.returns()?;
             let mut outcome = t.events;
             outcome.push(SETTLE);
@@ -1058,6 +1324,7 @@ impl Game for Craps {
     /// working waits for the player however long, and is not looked at again until it moves.
     fn wait_ms(&self, bets: &[Bet], shown: &[u8]) -> u64 {
         match replay(bets, shown) {
+            Some(t) if t.done() && t.pressable() => PRESS_MS,
             Some(t) if t.done() => 1,
             Some(t) if t.waiting() => IDLE_MS,
             _ => 0,
@@ -1079,6 +1346,48 @@ impl Game for Craps {
             return None;
         }
         replay(bets, events)?.returns()
+    }
+
+    /// A round is a shooter's hand: a later book of the same account may join it.
+    fn hands(&self) -> bool {
+        true
+    }
+
+    /// ROLL moves the whole hand.
+    fn hand_choice(&self, choice: u8) -> bool {
+        choice == ROLL
+    }
+
+    /// A roll: the dice, as every round's own step draws them.
+    fn hand_event(&self, choice: u8, draws: &mut Draws) -> Option<u8> {
+        (choice == ROLL).then(|| draws.int(36) as u8)
+    }
+
+    /// A hand is over at its seven-out.
+    fn hand_over(&self, events: &[u8]) -> bool {
+        story(&rolls_of(events)).seven_out
+    }
+
+    /// A book joins a hand after its first roll and before its seven-out, with no bonus bet, and
+    /// a Pass Line or Don't Pass only on a come-out ([`joinable`]): its round shows [`JOIN`], the
+    /// hand's rolls so far, [`JOIN`].
+    fn join(&self, bets: &[Bet], events: &[u8]) -> Result<Vec<u8>, &'static str> {
+        let rolls = rolls_of(events);
+        if rolls.is_empty() || rolls.len() != events.len() {
+            return Err("house/not-now");
+        }
+        let s = story(&rolls);
+        if s.seven_out {
+            return Err("house/hand-over");
+        }
+        let table = Table::new(bets).ok_or("house/no-such-bet")?;
+        joinable(&table.lamps, s.puck)?;
+        let mut shown = Vec::with_capacity(events.len() + 2);
+        shown.push(JOIN);
+        shown.extend_from_slice(events);
+        shown.push(JOIN);
+        replay(bets, &shown).ok_or("house/not-now")?;
+        Ok(shown)
     }
 }
 

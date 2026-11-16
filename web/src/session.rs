@@ -1152,8 +1152,30 @@ impl Session {
         bets: Vec<mine_house::Bet>,
         nonce: u64,
     ) -> Signed {
-        let call = Call::HouseBet(mine_house::HouseBet { game, bets });
+        let call = Call::HouseBet(mine_house::HouseBet {
+            game,
+            bets,
+            hand: None,
+        });
         self.sign(nonce, call, "houseBet", nonce)
+    }
+
+    /// A casino book that joins the account's open hand (call 23; Ridge: a bet placed between
+    /// rolls of a hand in progress), signed as a book is: counted, and priced against a session
+    /// key's day on the day it lands.
+    pub fn house_join(
+        &mut self,
+        game: mine_kernel::GameId,
+        hand: u64,
+        bets: Vec<mine_house::Bet>,
+        nonce: u64,
+    ) -> Signed {
+        let call = Call::HouseBet(mine_house::HouseBet {
+            game,
+            bets,
+            hand: Some(hand),
+        });
+        self.sign(nonce, call, "houseJoin", nonce)
     }
 
     /// A choice in an open casino round (`houseAct`, call 21): signed by what signs play, nonce 0,

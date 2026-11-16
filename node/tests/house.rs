@@ -45,6 +45,7 @@ fn account(key: &ed25519::PrivateKey) -> AccountId {
 
 fn book(game: GameId, bets: &[(u64, u128)]) -> Call {
     Call::HouseBet(HouseBet {
+        hand: None,
         game,
         bets: bets
             .iter()
@@ -261,6 +262,7 @@ fn a_bare_kernel_book_and_a_bad_book_are_refused() {
     let mut sim = sim();
     let player = sim.local.player_key(1);
     let body = TxBody::HouseBet {
+        hand: None,
         round: 0,
         game: ROULETTE,
         stake: MINE,

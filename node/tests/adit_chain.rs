@@ -116,6 +116,7 @@ fn account(key: &ed25519::PrivateKey) -> AccountId {
 
 fn book(game: GameId, amount: u128) -> Call {
     Call::HouseBet(HouseBet {
+        hand: None,
         game,
         bets: vec![Bet { kind: 0, amount }],
     })
@@ -532,6 +533,7 @@ fn a_book_that_covers_every_pocket_takes_nothing_from_the_hearth() {
         let txs = sim.sign(vec![(
             &farmer,
             Call::HouseBet(HouseBet {
+                hand: None,
                 game: GameId(100),
                 bets,
             }),

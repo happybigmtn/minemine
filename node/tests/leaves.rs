@@ -71,6 +71,7 @@ fn house_round(s: &mut State) -> &mut HouseRound {
         s.house_rounds.insert(
             77,
             HouseRound {
+                hand: None,
                 account: a(1),
                 game: GameId(100),
                 stake: MINE,
@@ -477,6 +478,7 @@ fn mutations() -> Vec<Mutation> {
         shared => |s| house_round(s).shared = Some(9),
         long => |s| house_round(s).long = !house_round(s).long,
         feed => |s| house_round(s).feed += 1,
+        hand => |s| house_round(s).hand = Some(9),
     }));
     all.extend(fields!(JackpotPool {
         terms => |s| jackpot(s).terms.feed_bps += 1,
