@@ -212,6 +212,15 @@ pub struct Round {
     pub strike: Vec<u32>,
 }
 
+fn spend_ladder_step(round: &mut Round, step: u32) -> Option<bool> {
+    if round.step == u32::MAX || step < round.step {
+        return None;
+    }
+    let current = step == round.step;
+    round.step = step.saturating_add(1);
+    Some(current)
+}
+
 /// Where a shared round stands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Joining {
@@ -1324,13 +1333,9 @@ impl Houses {
             // own, which nobody knew while it was built. A book with unresolved stakes remains
             // open with its manual return fixed in `shown`.
             let sh = self.shared.get(&sid).ok_or("house/not-now")?;
-            if r.step == u32::MAX || call.step < r.step {
-                return Err("house/not-now");
-            }
             // Even a refused choice spends its sequence: a signed early or future step-off
             // cannot become valid later. Replays of an older sequence change nothing.
-            let current = call.step == r.step;
-            r.step = call.step.saturating_add(1);
+            let current = spend_ladder_step(r, call.step).ok_or("house/not-now")?;
             self.dirty.insert(round_key(call.round));
             if !current
                 || call.action != crate::games::evermore::STEP_OFF
@@ -1390,6 +1395,28 @@ impl Houses {
             round: call.round,
             amount,
         }))
+    }
+
+    /// Spend an authenticated ladder action rejected by the node before it could be executed.
+    pub fn refuse_ladder_act(&mut self, signer: &AccountId, call: &HouseAct) {
+        let Some(r) = self.rounds.get_mut(&call.round) else {
+            return;
+        };
+        let Some(sid) = r.shared else {
+            return;
+        };
+        if r.account != *signer
+            || !self.shared.contains_key(&sid)
+            || !self
+                .registry
+                .get(r.game)
+                .is_some_and(|g| matches!(g.sharing(), Sharing::Ladder { .. }))
+        {
+            return;
+        }
+        if spend_ladder_step(r, call.step).is_some() {
+            self.dirty.insert(round_key(call.round));
+        }
     }
 
     /// A gift of glow: free, moving no MINE, from `signer` to another account, both present at

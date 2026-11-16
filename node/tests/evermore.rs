@@ -475,17 +475,33 @@ fn a_quota_refused_step_off_cannot_be_replayed_during_the_climb() {
     let id = sim.chain.kernel.house.next_round - 1;
 
     let limit = sim.chain.config.node.play_per_account_per_block;
+    let other = sim.local.player_key(1);
     let mut calls: Vec<_> = (0..limit)
-        .map(|i| (&key, step_off(id + u64::from(i) + 100)))
+        .map(|i| (&other, step_off(id + u64::from(i) + 100)))
         .collect();
+    calls.push((
+        &other,
+        Call::HouseAct(HouseAct {
+            round: id,
+            step: 7,
+            action: STEP_OFF,
+        }),
+    ));
+    calls.extend((0..limit).map(|i| (&key, step_off(id + u64::from(i) + 100))));
     calls.push((&key, step_off(id)));
     let txs = sim.sign(calls);
     let rejected = txs.last().unwrap().clone();
     let out = sim.block(200, txs);
-    assert!(out.receipts[..limit as usize]
-        .iter()
-        .all(|receipt| receipt.why == "house/no-such-round"));
     assert_eq!(out.receipts[limit as usize].why, "node/play-quota");
+    assert_eq!(out.receipts.last().unwrap().why, "node/play-quota");
+    assert_eq!(
+        sim.chain.houses.round(id).unwrap().step,
+        1,
+        "the owner's choice was spent; the other account's was not"
+    );
+    let restored = mine_house::Houses::decode(&sim.chain.houses.encode()).unwrap();
+    assert_eq!(restored.round(id).unwrap().step, 1);
+    sim.chain.houses = restored;
 
     while !matches!(
         sim.chain.houses.cycle(EVERMORE),
@@ -499,9 +515,17 @@ fn a_quota_refused_step_off_cannot_be_replayed_during_the_climb() {
         .houses
         .shared(id)
         .is_some_and(|round| round.rung > 0 && matches!(round.stage, Joining::Climb { .. })));
-    let out = sim.block(200, vec![rejected]);
+    let fresh = sim.sign(vec![(
+        &key,
+        Call::HouseAct(HouseAct {
+            round: id,
+            step: 1,
+            action: STEP_OFF,
+        }),
+    )]);
+    let out = sim.block(200, vec![rejected, fresh[0].clone()]);
     assert_eq!(out.receipts[0].why, "house/not-now");
-    assert!(sim.chain.houses.round(id).is_some());
+    assert!(out.receipts[1].ok, "{:?}", out.receipts);
 }
 
 #[test]
