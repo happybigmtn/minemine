@@ -10,6 +10,7 @@ use mine_edge_rules::dragon_tiger::Round as Deal;
 use mine_house::draw::Draws;
 use mine_house::games::{self, dt, roulette, Bet, DRAGON_TIGER, ROULETTE};
 use mine_house::round::{self, SCALE};
+use mine_house::rules::Game;
 use mine_kernel::MINE;
 use serde_json::Value;
 use std::path::PathBuf;
@@ -205,7 +206,17 @@ fn every_bets_c_is_its_par_sheet_edge_exactly() {
                 // The best win: `pays` to 1, or exactly its ratio where it is not a whole one
                 // (Evermore's treads).
                 // Equinox's bets may all be ridden by hand to the top rung, ×836.68.
+                // A bet with lightning: its best win struck at its table's largest multiple
+                // (Vane's STRUCK and STORM sides, `docs/build/par/vane.md`).
+                let g = games::game(game).unwrap();
+                let largest = g
+                    .temper(e.kind)
+                    .and_then(|t| g.tempers().get(t))
+                    .map(|l| u128::from(l.largest()));
                 let best = match e.ratio {
+                    Some((n, d)) if largest.is_some() => {
+                        (stake + stake * n / d) * largest.unwrap() - stake
+                    }
                     _ if game == games::EQUINOX => stake * 83_668 / 100 - stake,
                     Some((n, d)) => stake * n / d,
                     None => stake * e.pays,
