@@ -16,7 +16,7 @@ const ROULETTE: GameId = GameId(100);
 
 /// A book of `stake` on Roulette that can win up to its stake again.
 fn bet(round: u64, stake: Amount) -> TxBody {
-    TxBody::HouseBet {
+    TxBody::HouseBet { hand: None,
         round,
         game: ROULETTE,
         stake,

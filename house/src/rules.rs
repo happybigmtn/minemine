@@ -311,6 +311,13 @@ pub trait Game: Sync {
         Err("house/not-now")
     }
 
+    /// Whether a choice puts more of the player's winnings at risk without adding to the stake
+    /// (Ridge's PRESS): like a raise, it is taken only from the session key that sent the book or
+    /// the account's own key.
+    fn presses(&self, _choice: u8) -> bool {
+        false
+    }
+
     /// A later step: the choice applied to what is shown, with that step's draws.
     fn act(
         &self,
@@ -382,6 +389,38 @@ pub trait Game: Sync {
     /// that a strike never touches.
     fn temper(&self, _kind: u64) -> Option<usize> {
         None
+    }
+
+    /// Whether its rounds are **hands** (Ridge, a shooter's hand): a later book of the same
+    /// account may join a hand in progress, and from then every roll of the hand is drawn once,
+    /// under the hand, for every open round of it at once (`docs/build/HOUSE-API.md`, "Hands").
+    fn hands(&self) -> bool {
+        false
+    }
+
+    /// Whether `choice` moves the whole hand: every open round of it takes it in the same block,
+    /// each from the same draws, those of the hand's number and the hand's event count.
+    fn hand_choice(&self, _choice: u8) -> bool {
+        false
+    }
+
+    /// The event a hand's choice comes to, from the hand's draws: what every round of the hand
+    /// shows for it (Ridge's ROLL: the dice). It is the same draw each round's own step makes.
+    fn hand_event(&self, _choice: u8, _draws: &mut Draws) -> Option<u8> {
+        None
+    }
+
+    /// Whether a hand whose events so far are `events` is over: it takes no more books, and its
+    /// rounds are all decided (Ridge: a seven-out).
+    fn hand_over(&self, _events: &[u8]) -> bool {
+        true
+    }
+
+    /// A book joining a hand whose events so far are `events`: the joined round's first `shown`,
+    /// or why the book may not join it now. The round draws nothing at acceptance; it waits for
+    /// the hand's next choice.
+    fn join(&self, _bets: &[Bet], _events: &[u8]) -> Result<Vec<u8>, &'static str> {
+        Err("house/not-now")
     }
 }
 

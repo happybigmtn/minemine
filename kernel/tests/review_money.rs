@@ -26,7 +26,7 @@ fn house_for(players: u8) -> Chain {
 
 /// Reach's top island (x1,000) as the house layer quotes it: C = 2/100 of the stake.
 fn island_1000(round: u64, stake: Amount) -> TxBody {
-    TxBody::HouseBet {
+    TxBody::HouseBet { hand: None,
         round,
         game: REACH,
         stake,
@@ -120,7 +120,7 @@ fn books_that_come_back_whole_give_the_hours_limit_back() {
     let mut c = Chain::new(p);
     c.open_tables();
     c.fund(&[(u(1), 1), (u(2), 1)]);
-    let come = |round: u64| TxBody::HouseBet {
+    let come = |round: u64| TxBody::HouseBet { hand: None,
         round,
         game: CRAPS,
         stake: 6 * MINE,
@@ -154,7 +154,7 @@ fn books_that_come_back_whole_give_the_hours_limit_back() {
     assert_eq!(c.s.house.hour_profit, 0, "and hold nothing of the hour's limit");
     assert!(!c.s.house_tables.contains_key(&CRAPS));
     // Another player, another game, a book of 11 MINE of maximum profit: admitted.
-    let red = TxBody::HouseBet {
+    let red = TxBody::HouseBet { hand: None,
         round: 5,
         game: ROULETTE,
         stake: 11 * MINE,
@@ -189,7 +189,7 @@ fn a_settled_book_keeps_its_count_and_a_returned_one_gives_it_back() {
     })]);
     assert_eq!(c.s.house.hour_profit, 999 * MINE);
     // A book charged C that comes back at exactly its stake (a push) keeps counting too.
-    let push = TxBody::HouseBet {
+    let push = TxBody::HouseBet { hand: None,
         round: 1,
         game: ROULETTE,
         stake: MINE,

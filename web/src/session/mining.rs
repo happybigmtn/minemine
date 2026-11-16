@@ -44,7 +44,12 @@ fn hour_json(h: &Hour) -> Json {
         // pool once its list is fixed, which is what the page's estimate of a share divides by.
         (
             "claims",
-            Json::Arr(h.counts.iter().map(|(all, _)| Json::Int(i64::from(*all))).collect()),
+            Json::Arr(
+                h.counts
+                    .iter()
+                    .map(|(all, _)| Json::Int(i64::from(*all)))
+                    .collect(),
+            ),
         ),
     ])
 }

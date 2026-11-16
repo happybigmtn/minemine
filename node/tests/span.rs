@@ -51,6 +51,7 @@ fn account(key: &ed25519::PrivateKey) -> AccountId {
 
 fn book(unit: u128) -> Call {
     Call::HouseBet(HouseBet {
+        hand: None,
         game: SPAN,
         bets: vec![Bet {
             kind: MAIN,

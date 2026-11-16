@@ -49,6 +49,19 @@ impl Page {
         Ok(signed(self.0.house_bet(GameId(game), bets, nonce)))
     }
 
+    /// A signed book that joins this account's open hand (Ridge: bets placed between rolls of a
+    /// hand in progress; no bonus bet, and a Pass Line or Don't Pass only on a come-out).
+    pub fn house_join(
+        &mut self,
+        game: u32,
+        hand: u64,
+        bets: &str,
+        nonce: u64,
+    ) -> Result<String, String> {
+        let bets = bets_of(bets)?;
+        Ok(signed(self.0.house_join(GameId(game), hand, bets, nonce)))
+    }
+
     /// A signed choice in an open round: `houseAct` (Ridge's roll, take-down or odds).
     pub fn house_act(&mut self, round: u64, step: u32, action: u8) -> String {
         signed(self.0.house_act(round, step, action))
@@ -142,6 +155,8 @@ impl Page {
             "recent" => exec::house_key(&mine_house::state::recent_key(&who)),
             "round" => exec::house_key(&mine_house::state::round_key(number)),
             "shared" => exec::house_key(&mine_house::state::shared_key(number)),
+            "hand" => exec::house_key(&mine_house::state::hand_key(number)),
+            "lastHand" => exec::house_key(&mine_house::state::last_hand_key(&who)),
             "book" => exec::house_round_key(number),
             "pool" => exec::jackpot_key(GameId(number as u32)),
             "day" => exec::day_key(&who),
@@ -198,6 +213,9 @@ impl Page {
             ),
             "round" => view::round(&mine_house::state::decode_round(bytes).ok_or_else(no)?),
             "shared" => view::shared(&mine_house::state::decode_shared(bytes).ok_or_else(no)?),
+            "hand" | "lastHand" => {
+                view::hand(&mine_house::state::decode_hand(bytes).ok_or_else(no)?)
+            }
             "book" => {
                 let b = kcodec::read_house_round(bytes).ok_or_else(no)?;
                 Json::obj([
@@ -208,6 +226,10 @@ impl Page {
                     ("cost", Json::from(b.cost.to_string())),
                     ("costFrac", Json::from(b.cost_frac.to_string())),
                     ("feed", Json::from(b.feed.to_string())),
+                    (
+                        "hand",
+                        b.hand.map_or(Json::Null, |h| Json::from(h.to_string())),
+                    ),
                 ])
             }
             "pool" => {

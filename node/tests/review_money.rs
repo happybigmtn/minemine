@@ -50,6 +50,7 @@ fn account(key: &ed25519::PrivateKey) -> AccountId {
 
 fn book(game: GameId, bets: &[(u64, u128)]) -> Call {
     Call::HouseBet(HouseBet {
+        hand: None,
         game,
         bets: bets
             .iter()
@@ -127,8 +128,14 @@ fn a_ridge_round_that_waits_for_its_player_has_no_deadline() {
             continue;
         };
         if let Stage::Choose { deadline_ms } = r.stage {
-            let t = mine_house::games::craps::replay(&[Bet { kind: k::PASS, amount: MINE }], &r.shown)
-                .unwrap();
+            let t = mine_house::games::craps::replay(
+                &[Bet {
+                    kind: k::PASS,
+                    amount: MINE,
+                }],
+                &r.shown,
+            )
+            .unwrap();
             if !t.done() {
                 assert_eq!(deadline_ms, u64::MAX, "a point is on: it waits for the roll");
                 return;
@@ -584,15 +591,16 @@ fn a_session_key_with_the_play_scope_may_take_from_the_hearth() {
         ),
         (
             &giver,
-            Call::Kernel(TxBody::HearthGive {
-                amount: 100 * MINE,
-            }),
+            Call::Kernel(TxBody::HearthGive { amount: 100 * MINE }),
         ),
     ]);
     assert!(sim.block(200, txs).receipts.iter().all(|r| r.ok));
     // Lose books at Spire until the day is down by more than its C.
     for _ in 0..40 {
-        let txs = sim.sign(vec![(&owner, book(mine_house::games::ROULETTE, &[(0, 10 * MINE)]))]);
+        let txs = sim.sign(vec![(
+            &owner,
+            book(mine_house::games::ROULETTE, &[(0, 10 * MINE)]),
+        )]);
         sim.block(200, txs);
         for _ in 0..3 {
             sim.block(200, vec![]);

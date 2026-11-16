@@ -729,6 +729,7 @@ fn carry_out(s: &mut State, tx: &Tx, signed: Signed, fx: &mut Vec<Effect>) -> Re
             shared,
             returns,
             feed,
+            hand,
         } => crate::house::bet(
             s,
             who,
@@ -744,6 +745,7 @@ fn carry_out(s: &mut State, tx: &Tx, signed: Signed, fx: &mut Vec<Effect>) -> Re
                 shared: *shared,
                 returns: returns.clone(),
                 feed: *feed,
+                hand: *hand,
             },
         ),
         TxBody::HouseClaim => crate::house::claim(s, who, fx),
