@@ -2256,6 +2256,18 @@ impl Chain {
             items,
         };
         let (effects, changed) = apply_tracked(&mut next.kernel, &inputs);
+        // A debug build's kernel checked the block's invariants on the way out of `apply`; a
+        // release build checks them here, where `self.kernel` is still the state the block was
+        // applied to. The scan is the same order as the `next = self.clone()` above.
+        #[cfg(not(debug_assertions))]
+        if let Err(breach) =
+            mine_kernel::invariants::check_block(&self.kernel, &next.kernel, &effects)
+        {
+            panic!(
+                "kernel invariant broken at height {}: {breach:?}",
+                block.height
+            );
+        }
         let mut refused: BTreeMap<usize, String> = BTreeMap::new();
         for effect in &effects {
             match effect {
