@@ -175,7 +175,7 @@ fn check_house(s: &State) -> Result<(), Breach> {
     }
     let mut open: Amount = 0;
     let mut tables: BTreeMap<crate::types::GameId, Amount> = BTreeMap::new();
-    let now = crate::house::hour_at(s.params.genesis_ms, s.time_ms);
+    let now = crate::house::hour_at(s.params.genesis_ms, s.params.epoch_ms, s.time_ms);
     let mut shared_hour: Amount = 0;
     let mut table_hours: BTreeMap<crate::types::GameId, Amount> = BTreeMap::new();
     // Each open shared round's open books: how many, and what they staked.

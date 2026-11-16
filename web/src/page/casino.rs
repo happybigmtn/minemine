@@ -392,7 +392,7 @@ impl Page {
             if h1 != h2 {
                 return Err("the house and the exposure were proven at different heights".into());
             }
-            let (genesis_ms, params, day_ms) = self
+            let (genesis_ms, params, epoch_ms, day_ms) = self
                 .0
                 .casino_rules
                 .ok_or("the chain's rules are not checked yet")?;
@@ -409,7 +409,8 @@ impl Page {
                 None => Default::default(),
                 Some(b) => kcodec::read_house_exposure(b).ok_or("not an exposure leaf")?,
             };
-            let mut j = limits_of(GameId(game), &params, &house, table, genesis_ms, time_ms);
+            let mut j =
+                limits_of(GameId(game), &params, &house, table, genesis_ms, epoch_ms, time_ms);
             if let Json::Obj(ref mut m) = j {
                 m.insert("status".into(), Json::from("proven"));
                 m.insert("height".into(), Json::Int(h1 as i64));
@@ -748,6 +749,7 @@ fn limits_of(
     house: &mine_kernel::HouseBank,
     table: mine_kernel::Exposure,
     genesis_ms: u64,
+    epoch_ms: u64,
     time_ms: u64,
 ) -> Json {
     let on = mine_kernel::house::game_bit(game).is_some_and(|b| house.games & b != 0);
@@ -757,7 +759,7 @@ fn limits_of(
                 params,
                 house,
                 table,
-                mine_kernel::house::hour_at(genesis_ms, time_ms),
+                mine_kernel::house::hour_at(genesis_ms, epoch_ms, time_ms),
                 long,
             )
         } else {
@@ -778,7 +780,7 @@ fn limits_of(
         .cash
         .saturating_sub(house.queue_debt)
         .max(params.k_min);
-    let hour = mine_kernel::house::hour_at(genesis_ms, time_ms);
+    let hour = mine_kernel::house::hour_at(genesis_ms, epoch_ms, time_ms);
     let in_hour = |h: u64, profit: u128| if h == hour { profit } else { 0 };
     let part = mine_kernel::num::part;
     let gauge = |used: u128, cap: u128| {
