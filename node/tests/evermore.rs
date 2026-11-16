@@ -6,11 +6,12 @@
 
 use commonware_cryptography::{ed25519, Signer as _};
 use mine_house::games::evermore::{self, STEP_OFF, TOP};
-use mine_house::games::EVERMORE;
+use mine_house::games::{EVERMORE, VANE};
 use mine_house::rules::ladder_read;
 use mine_house::{Bet, Game, HouseAct, HouseBet, Joining, LadderCycle};
 use mine_kernel::{AccountId, MINE};
 use mine_node::{
+    kstate::KernelBytes,
     local::{Local, Tuning},
     sim::Sim,
     types::{key_of, Call},
@@ -794,6 +795,7 @@ fn a_whole_round_return_restores_the_growth_counted_in_the_current_hour() {
     let mut sim = sim();
     let a = sim.local.player_key(0);
     let b = sim.local.player_key(1);
+    let other = sim.local.player_key(2);
     let hour_end = sim.chain.kernel.params.genesis_ms + 3_600_000;
     sim.block(hour_end - sim.time_ms - 1_000, vec![]);
     let txs = sim.sign(vec![(&a, book(1, MINE))]);
@@ -803,16 +805,44 @@ fn a_whole_round_return_restores_the_growth_counted_in_the_current_hour() {
     let txs = sim.sign(vec![(&b, book(2, MINE))]);
     assert!(sim.block(1_000, txs).receipts[0].ok);
     assert_eq!(sim.chain.kernel.house.hour_profit, 6 * MINE / 100);
+    let restored = mine_kernel::State::from_bytes(
+        sim.chain.kernel.params.clone(),
+        &sim.chain.kernel.to_bytes(),
+    )
+    .expect("the kernel snapshot restores");
+    assert_eq!(
+        restored.house_shared.get(&id),
+        sim.chain.kernel.house_shared.get(&id)
+    );
+    sim.chain.kernel = restored;
 
     let returned_at = opened + sim.chain.kernel.params.house.round_max_ms + 1;
     assert!(returned_at < hour_end + 3_600_000);
     let elapsed = returned_at - sim.time_ms;
     assert!(elapsed < sim.chain.kernel.params.gap_ms);
-    sim.block(elapsed, vec![]);
+    let other_bets = vec![Bet {
+        kind: 50,
+        amount: MINE,
+    }];
+    let other_profit = mine_house::round::quote(VANE, &other_bets)
+        .expect("the other book is valid")
+        .max_profit;
+    let txs = sim.sign(vec![(
+        &other,
+        Call::HouseBet(HouseBet {
+            game: VANE,
+            bets: other_bets,
+        }),
+    )]);
+    assert!(sim.block(elapsed, txs).receipts[0].ok);
 
     assert!(!sim.chain.kernel.house_shared.contains_key(&id));
-    assert_eq!(sim.chain.kernel.house.open_profit, 0);
-    assert_eq!(sim.chain.kernel.house.hour_profit, 0);
+    assert_eq!(sim.chain.kernel.house.open_profit, other_profit);
+    assert_eq!(sim.chain.kernel.house.hour_profit, other_profit);
+    assert_eq!(
+        sim.chain.kernel.house_tables[&VANE].hour_profit,
+        other_profit
+    );
     assert_eq!(
         sim.chain
             .kernel
