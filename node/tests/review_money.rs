@@ -314,6 +314,154 @@ fn a_session_key_cannot_raise_a_round_it_did_not_open() {
     panic!("not every case came up: refused {refused}, owner {by_owner}, opener {by_opener}");
 }
 
+/// A sim whose session keys count their limits over a short day, with the session key
+/// `session` of player 0 granted `limit` a day in the play scope.
+fn keyed(limit: u128, day_blocks: u64) -> (Sim, ed25519::PrivateKey, ed25519::PrivateKey) {
+    let local = local();
+    let mut genesis = local.genesis();
+    genesis.params.key_day_blocks = day_blocks;
+    let chain = genesis.build().expect("the genesis builds");
+    let mut sim = Sim::on(local, chain);
+    sim.check_root = true;
+    let owner = sim.local.player_key(0);
+    let session = ed25519::PrivateKey::from_seed(9_002);
+    let txs = sim.sign(vec![(&owner, grant(&sim, &session, limit))]);
+    assert!(sim.block(200, txs).receipts[0].ok);
+    (sim, owner, session)
+}
+
+/// The owner's grant of `session` in the play scope at `limit` a day.
+fn grant(sim: &Sim, session: &ed25519::PrivateKey, limit: u128) -> Call {
+    use mine_kernel::{keys::PLAY, Authority, KeyGrant, TxBody};
+    Call::Kernel(TxBody::Authorise {
+        by: Authority::AccountKey,
+        grant: KeyGrant {
+            key: AccountId(key_of(&session.public_key())),
+            scope: PLAY,
+            limit,
+            tips: 0,
+            expires: sim.chain.head.height + 5_000,
+        },
+    })
+}
+
+/// `call` signed by `session` for player 0, at the key's next nonce.
+fn by_key(sim: &Sim, session: &ed25519::PrivateKey, call: Call) -> mine_node::types::Tx {
+    let who = account(&sim.local.player_key(0));
+    let skey = AccountId(key_of(&session.public_key()));
+    let nonce = sim.chain.next_nonce(&who.0, Some(&skey.0), &call);
+    mine_node::types::Tx::sign_for(&sim.chain.config.chain_id, who.0, session, nonce, call)
+}
+
+/// A PASS of 10 MINE the session key opened, played to a point: its round and the step its
+/// ODDS would be taken at.
+fn a_key_opened_point(sim: &mut Sim, session: &ed25519::PrivateKey) -> (u64, u32) {
+    use mine_house::games::craps;
+    let bets = [Bet {
+        kind: k::PASS,
+        amount: 10 * MINE,
+    }];
+    for _ in 0..60 {
+        let tx = by_key(sim, session, book(CRAPS, &[(k::PASS, 10 * MINE)]));
+        let out = sim.block(200, vec![tx]);
+        assert!(out.receipts[0].ok, "{}", out.receipts[0].why);
+        let id = sim.chain.kernel.house.next_round - 1;
+        for _ in 0..4 {
+            sim.block(200, vec![]);
+        }
+        let Some(r) = sim.chain.houses.round(id).cloned() else {
+            continue;
+        };
+        let t = craps::replay(&bets, &r.shown).unwrap();
+        if t.lamps[0].point.is_some() && !t.done() && matches!(r.stage, Stage::Choose { .. }) {
+            return (id, r.step);
+        }
+        for _ in 0..4 {
+            sim.block(200, vec![]);
+        }
+    }
+    panic!("no point in sixty come-outs");
+}
+
+fn key_spent(sim: &Sim, session: &ed25519::PrivateKey) -> u128 {
+    let who = account(&sim.local.player_key(0));
+    let skey = AccountId(key_of(&session.public_key()));
+    sim.chain.kernel.keys[&who].get(&skey).unwrap().spent
+}
+
+/// The chain digest's finding 1, the first probe: a session key opened a PASS book on one of its
+/// days, then on the next spent its whole new day's limit on another book. Its ODDS on the old
+/// book is new risk on the new day, and the new day has no room for it: it is refused, the stake
+/// stays and the key's day stays at its limit. The owner's own signature still may.
+#[test]
+fn a_raise_by_the_key_that_opened_the_round_counts_against_its_day_now() {
+    use mine_house::games::{craps::ODDS, ROULETTE};
+    const DAY: u64 = 40;
+    let (mut sim, owner, session) = keyed(100 * MINE, DAY);
+    let (id, step) = a_key_opened_point(&mut sim, &session);
+    // The next day of the key.
+    let day = sim.chain.kernel.key_day();
+    while sim.chain.kernel.key_day() == day || sim.chain.head.height % DAY > DAY - 6 {
+        sim.block(200, vec![]);
+    }
+    assert!(matches!(sim.chain.houses.round(id).unwrap().stage, Stage::Choose { .. }));
+    // The whole of the new day on one even-money book, and the ODDS in the same block.
+    let whole = by_key(&sim, &session, book(ROULETTE, &[(153, 95 * MINE)]));
+    let out = sim.block(200, vec![whole]);
+    assert!(out.receipts[0].ok, "{}", out.receipts[0].why);
+    let spent = key_spent(&sim, &session);
+    assert_eq!(spent, 95 * MINE, "the new day counts the new book");
+    let odds = by_key(&sim, &session, act(id, step, ODDS));
+    sim.block(200, vec![odds]);
+    sim.block(200, vec![]);
+    assert_eq!(sim.chain.kernel.house_rounds[&id].stake, 10 * MINE, "the raise is refused");
+    assert_eq!(key_spent(&sim, &session), spent, "nothing more is counted");
+    // The round still takes a choice: the owner's own signature, counted against no key.
+    let r = sim.chain.houses.round(id).cloned().unwrap();
+    assert!(matches!(r.stage, Stage::Choose { .. }));
+    let txs = sim.sign(vec![(&owner, act(id, r.step, ODDS))]);
+    let out = sim.block(200, txs);
+    assert!(out.receipts[0].ok, "{}", out.receipts[0].why);
+    sim.block(200, vec![]);
+    assert_eq!(sim.chain.kernel.house_rounds[&id].stake, 20 * MINE);
+    assert_eq!(key_spent(&sim, &session), spent);
+}
+
+/// The chain digest's finding 1, the second probe: the owner lowers the opening key's limit to
+/// zero while its PASS waits at a point. The key may then add nothing to it, on the same day.
+#[test]
+fn a_raise_by_the_opening_key_is_held_to_the_keys_terms_now() {
+    use mine_house::games::craps::ODDS;
+    let (mut sim, owner, session) = keyed(100 * MINE, 1_000_000);
+    let (id, step) = a_key_opened_point(&mut sim, &session);
+    let txs = sim.sign(vec![(&owner, grant(&sim, &session, 0))]);
+    let out = sim.block(200, txs);
+    assert!(out.receipts[0].ok, "{}", out.receipts[0].why);
+    let spent = key_spent(&sim, &session);
+    let odds = by_key(&sim, &session, act(id, step, ODDS));
+    sim.block(200, vec![odds]);
+    sim.block(200, vec![]);
+    assert_eq!(sim.chain.kernel.house_rounds[&id].stake, 10 * MINE, "the raise is refused");
+    assert_eq!(key_spent(&sim, &session), spent);
+}
+
+/// A raise by the opening key within its day is taken and counted when it is made: the PASS
+/// counts its stake at acceptance, the ODDS its own amount.
+#[test]
+fn a_raise_by_the_opening_key_within_its_day_is_taken_and_counted() {
+    use mine_house::games::craps::ODDS;
+    let (mut sim, _owner, session) = keyed(100 * MINE, 1_000_000);
+    let before = key_spent(&sim, &session);
+    let (id, step) = a_key_opened_point(&mut sim, &session);
+    let opened = key_spent(&sim, &session);
+    let odds = by_key(&sim, &session, act(id, step, ODDS));
+    sim.block(200, vec![odds]);
+    sim.block(200, vec![]);
+    assert_eq!(sim.chain.kernel.house_rounds[&id].stake, 20 * MINE);
+    assert_eq!(key_spent(&sim, &session), opened + 10 * MINE);
+    assert!(opened > before);
+}
+
 /// The kernel's invariants (`check_house` among them) run in release through `Sim`: a state
 /// whose open exposure is not its books' stops the next block.
 #[test]

@@ -846,7 +846,13 @@ fn a_round_stays_open_across_steps_with_its_worst_case_reserved_at_acceptance() 
     assert!(c.s.house_rounds[&0].decided);
     assert_eq!(c.s.house_rounds[&0].cost, MINE / 10 + MINE / 20);
     // A double: the player's own MINE locked in the round, up to its frozen most and no more.
-    let raise = |round, amount| Item::Table(TableInput::HouseRaise { round, amount });
+    let raise = |round, amount| {
+        Item::Table(TableInput::HouseRaise {
+            round,
+            amount,
+            key: None,
+        })
+    };
     let effects = c.ok(vec![raise(0, 10 * MINE)]);
     assert!(matches!(effects[..], [Effect::HouseRaised { amount, .. }] if amount == 10 * MINE));
     assert_eq!(c.s.house_rounds[&0].stake, 20 * MINE);
@@ -1318,4 +1324,69 @@ mod economy {
             prop_assert_eq!(owed + c.s.house.carry, c.s.house.committed * SCALE);
         }
     }
+}
+
+/// The chain digest's finding 1 in the kernel: a book a session key sends counts its stake
+/// against the key's day, and each raise counts when it is made, against the key's day and
+/// terms as they then stand. The account's own signature counts against no key; a key the
+/// account does not have raises nothing.
+#[test]
+fn a_raise_by_a_session_key_counts_against_its_day_and_terms_now() {
+    use mine_kernel::keys::EVERY_SCOPE;
+    use mine_kernel::{Authority, KeyGrant, Tx};
+    let mut c = house();
+    let key = mine_kernel::testkit::id(61);
+    let terms = |c: &Chain, limit| TxBody::Authorise {
+        by: Authority::AccountKey,
+        grant: KeyGrant {
+            key,
+            scope: EVERY_SCOPE,
+            limit,
+            tips: 0,
+            expires: c.s.height + 10_000,
+        },
+    };
+    let grant = terms(&c, 50 * MINE);
+    c.run(u(1), grant);
+    let nonce = |c: &Chain| c.s.keys[&u(1)].get(&key).unwrap().nonce;
+    let spent = |c: &Chain| c.s.keys[&u(1)].get(&key).unwrap().spent;
+    let item = Item::Session {
+        key,
+        tx: Tx {
+            signer: u(1),
+            nonce: nonce(&c),
+            body: open_bet(0, 10 * MINE, 80 * MINE, 80 * MINE, MINE / 10),
+        },
+    };
+    c.ok(vec![item]);
+    assert_eq!(spent(&c), 10 * MINE, "the book counts what it takes now");
+    let raise = |amount, key| {
+        Item::Table(TableInput::HouseRaise {
+            round: 0,
+            amount,
+            key,
+        })
+    };
+    c.ok(vec![raise(30 * MINE, Some(key))]);
+    assert_eq!((spent(&c), c.s.house_rounds[&0].stake), (40 * MINE, 40 * MINE));
+    // Past the day's limit: refused, nothing locked or counted.
+    c.refuse_item(raise(20 * MINE, Some(key)), Refusal::OverLimit);
+    assert_eq!((spent(&c), c.s.house_rounds[&0].stake), (40 * MINE, 40 * MINE));
+    // The owner's own signature.
+    c.ok(vec![raise(20 * MINE, None)]);
+    assert_eq!((spent(&c), c.s.house_rounds[&0].stake), (40 * MINE, 60 * MINE));
+    // A key the account does not have.
+    let stranger = mine_kernel::testkit::id(62);
+    c.refuse_item(raise(MINE, Some(stranger)), Refusal::NoSuchKey);
+    // Terms lowered under what it spent today: it adds nothing more today.
+    let lower = terms(&c, 40 * MINE);
+    c.run(u(1), lower);
+    c.refuse_item(raise(MINE, Some(key)), Refusal::OverLimit);
+    // The next day counts from nothing, against the terms now.
+    let day = c.s.key_day();
+    while c.s.key_day() == day {
+        c.block(vec![]);
+    }
+    c.ok(vec![raise(10 * MINE, Some(key))]);
+    assert_eq!((spent(&c), c.s.house_rounds[&0].stake), (10 * MINE, 70 * MINE));
 }
