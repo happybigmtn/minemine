@@ -257,10 +257,20 @@ pub fn quick_params() -> Params {
     p.forward.depth_least = 2_000 * MINE;
     p.forward.depth_most = 20_000 * MINE;
     p.forward.min_trade = MINE / 1_000;
-    // The generator plays no house book (`tests/rules_house.rs` does), and the bot pool's band is
-    // a share of all MINE in existence: a house of 100 million would put the band out of a
-    // script's reach.
+    // The generator's books are admitted against `k_min` with no bank behind them, so what the
+    // house cannot pay waits in its queue (`tests/properties_conservation.rs` funds it); the
+    // bot pool's band is a share of all MINE in existence: a house of 100 million would put the
+    // band out of a script's reach.
     p.house.allocation = 0;
+    p
+}
+
+/// `quick_params` with the house bank funded at its settled allocation and its games on, so
+/// generated blocks reach books, raises, steps, returns, settlements, the payout queue, the
+/// daily closes, the reward index, the Hearth and jackpot pools (`tests/properties_conservation.rs`).
+pub fn quick_params_house() -> Params {
+    let mut p = quick_params();
+    p.house.allocation = 100_000_000 * MINE;
     p
 }
 
@@ -390,10 +400,16 @@ fn tx(g: &mut Script, s: &State) -> Tx {
     if g.below(40) == 0 {
         nonce += 1;
     }
-    // A chain with the forward trades it about a quarter of the time.
-    let kinds = if s.forward.contract != 0 { 36 } else { 26 };
-    let body = match g.below(kinds) {
-        26..=35 => forward_body(g, s, signer, mine),
+    // A chain with the forward trades it about a quarter of the time; every chain can reach
+    // the house, the Hearth and the claims.
+    let forward = usize::from(s.forward.contract != 0) * 10;
+    let pick = g.below(26 + forward + 8);
+    let body = if pick >= 26 + forward {
+        house_body(g, s, signer, mine)
+    } else if pick >= 26 {
+        forward_body(g, s, signer, mine)
+    } else {
+        match pick {
         0 | 1 => TxBody::Transfer {
             to: anyone(g),
             asset: Asset::Mine,
@@ -521,12 +537,158 @@ fn tx(g: &mut Script, s: &State) -> Tx {
                 stake_months: g.below(50) as u8,
             })
         }
+        }
     };
     Tx {
         signer,
         nonce,
         body,
     }
+}
+
+/// The casino's own asks: a book at the house, a gift to the Hearth, a take from it, a claim
+/// of accrued MINE, or now and then a book with deliberately wild terms.
+fn house_body(g: &mut Script, s: &State, signer: AccountId, mine: Amount) -> TxBody {
+    match g.below(8) {
+        0..=3 => house_bet(g, s, signer, mine, false),
+        4 => TxBody::HearthGive {
+            amount: amount(g, mine),
+        },
+        5 => TxBody::HearthTake,
+        6 => TxBody::HouseClaim,
+        _ => house_bet(g, s, signer, mine, true),
+    }
+}
+
+/// A book at a house table. Mostly shaped to be admitted: a game that is on, a stake the
+/// account can cover, a maximum profit under A1 with room for A2 to A4. Some join a shared
+/// round or a hand, some feed a jackpot pool, and the wild ones break the bounds on purpose.
+fn house_bet(g: &mut Script, s: &State, signer: AccountId, mine: Amount, wild: bool) -> TxBody {
+    let p = &s.params.house;
+    // A game that is on, or now and then one that is not or does not exist.
+    let on: Vec<u32> = (0..32)
+        .filter(|i| s.house.games & (1 << i) != 0)
+        .collect();
+    let game = if !on.is_empty() && g.below(12) != 0 {
+        GameId(crate::house::CASINO_FIRST + on[g.below(on.len())])
+    } else {
+        GameId(crate::house::CASINO_FIRST as u32 + g.below(40) as u32)
+    };
+    // A round number that is new, an old one, or one far ahead.
+    let next = s.house.next_round;
+    let round = match g.below(12) {
+        0..=8 => next + g.below(3) as u64,
+        9..=10 => next.saturating_sub(1 + g.below(3) as u64),
+        _ => g.word(),
+    };
+    let long = g.below(5) == 0;
+    // A stake the account may cover, or now and then more than it holds.
+    let stake = if wild && g.below(3) == 0 {
+        amount(g, mine)
+    } else {
+        match g.below(6) {
+            0 => p.min_stake,
+            1 => MINE * (1 + g.below(10) as Amount),
+            2 => MINE * (10 + g.below(90) as Amount),
+            3 => amount(g, mine.min(1_000 * MINE)),
+            _ => MINE * (100 + g.below(900) as Amount),
+        }
+    };
+    // At a game with a pool the feed must be exact, which a stake of whole MINE always makes.
+    let pooled = s.house_pools.contains_key(&game);
+    let stake = if pooled && !wild {
+        (stake / MINE).max(1) * MINE
+    } else {
+        stake
+    };
+    // The most profit: usually well under A1 so A2 to A4 have room, sometimes near it or over.
+    let k = crate::house::capacity(s);
+    let cap = crate::num::part(k, if long { p.long_book_bps } else { p.book_bps });
+    let max_profit = if wild && g.below(4) == 0 {
+        amount(g, mine)
+    } else {
+        match g.below(10) {
+            0..=5 => cap / (8 + g.below(40) as Amount),
+            6..=7 => cap / (1 + g.below(4) as Amount),
+            8 => cap + 1 + g.below(1_000) as Amount,
+            _ => stake.saturating_mul(500),
+        }
+    };
+    let most_stake = if wild && g.below(4) == 0 {
+        stake
+    } else {
+        stake + max_profit / 500 + MINE / 10
+    };
+    let cost = match g.below(8) {
+        0 => stake,
+        1 => stake + 1,
+        _ => stake / (1 + g.below(4) as Amount),
+    };
+    // A book alone, the first of a shared round, or one joining an open shared round.
+    let (shared, returns) = match g.below(10) {
+        0..=5 => (None, Vec::new()),
+        6..=7 => (Some(round), round_returns(g, stake, max_profit)),
+        _ => match s
+            .house_shared
+            .iter()
+            .filter(|(_, sh)| sh.settled == 0 && sh.game == game)
+            .map(|(id, _)| *id)
+            .nth(g.below(4))
+        {
+            Some(id) => {
+                let n = s.house_shared.get(&id).map_or(1, |sh| sh.returns.len());
+                (Some(id), round_returns_n(g, stake, max_profit, n.max(1)))
+            }
+            None => (None, Vec::new()),
+        },
+    };
+    // A hand of the account's own at this game, fresh or one already open.
+    let hand = match g.below(12) {
+        0..=8 => None,
+        _ => {
+            let open = s
+                .house_rounds
+                .values()
+                .filter(|r| r.account == signer && r.game == game && r.shared.is_none())
+                .find_map(|r| r.hand);
+            Some(open.unwrap_or(round))
+        }
+    };
+    let feed = match s.house_pools.get(&game) {
+        Some(pool) => crate::jackpot::feed_of(&pool.terms, stake).unwrap_or(0),
+        None => 0,
+    };
+    TxBody::HouseBet {
+        round,
+        game,
+        stake,
+        most_stake,
+        max_profit,
+        cost,
+        cost_frac: if wild && g.below(20) == 0 {
+            crate::house::SCALE
+        } else {
+            g.word() as u128 % (crate::house::SCALE / 100)
+        },
+        long,
+        shared,
+        returns,
+        feed,
+        hand,
+    }
+}
+
+/// What one book of a shared round returns on each outcome: its stake everywhere, its profit
+/// on one of them.
+fn round_returns(g: &mut Script, stake: Amount, max_profit: Amount) -> Vec<Amount> {
+    let n = 2 + g.below(3);
+    round_returns_n(g, stake, max_profit, n)
+}
+
+fn round_returns_n(g: &mut Script, stake: Amount, max_profit: Amount, n: usize) -> Vec<Amount> {
+    let mut returns = vec![stake; n];
+    returns[g.below(n)] += max_profit / 2;
+    returns
 }
 
 /// Something a session key is likely to be allowed: a buy-in at a low public tier, a leaving,
@@ -658,7 +820,7 @@ fn split(g: &mut Script, s: &State, pool: Amount, seats: usize) -> Vec<Amount> {
 }
 
 fn table_input(g: &mut Script, s: &State) -> TableInput {
-    match g.below(8) {
+    match g.below(16) {
         0..=2 => {
             // Seat a lobby that has buy-ins held.
             let lobbies: Vec<Lobby> = s.holds.keys().map(|(l, _)| *l).collect();
@@ -711,7 +873,7 @@ fn table_input(g: &mut Script, s: &State) -> TableInput {
                 TableInput::Settle { table: *id, split }
             }
         }
-        _ => {
+        6 | 7 => {
             let holds: Vec<_> = s.holds.keys().collect();
             if holds.is_empty() {
                 TableInput::Release {
@@ -726,6 +888,160 @@ fn table_input(g: &mut Script, s: &State) -> TableInput {
                 }
             }
         }
+        8 => house_settle(g, s),
+        9 => house_raise(g, s),
+        10 => house_step(g, s),
+        11 => house_return(g, s),
+        12 => house_pool(g, s),
+        _ => house_pool_end(g, s),
+    }
+}
+
+/// The round a house item names: an open one, or now and then a number that is not.
+fn house_round(g: &mut Script, s: &State) -> u64 {
+    if s.house_rounds.is_empty() || g.below(8) == 0 {
+        return s.house.next_round + g.below(3) as u64;
+    }
+    let rounds: Vec<u64> = s.house_rounds.keys().copied().collect();
+    rounds[g.below(rounds.len())]
+}
+
+/// A book decided by the house layer: what it returns, the stake included, and the jackpot
+/// draw its feed needs.
+fn house_settle(g: &mut Script, s: &State) -> TableInput {
+    let round = house_round(g, s);
+    let (stake, most) = s
+        .house_rounds
+        .get(&round)
+        .map_or((0, 0), |r| (r.stake, r.max_profit));
+    let most_ret = stake.saturating_add(most);
+    let returned = match g.below(8) {
+        0 => 0,
+        1..=3 => stake / (1 + g.below(4) as Amount),
+        4..=5 => most_ret,
+        6 => amount(g, most_ret.saturating_add(MINE)),
+        _ => stake + most / (1 + g.below(3) as Amount),
+    };
+    let jackpot = s.house_rounds.get(&round).and_then(|r| {
+        if r.feed == 0 {
+            return None;
+        }
+        let pool = s.house_pools.get(&r.game)?;
+        let (delta, _) = crate::jackpot::parts(&pool.terms, r.feed);
+        let (at, draw, lit) = match crate::jackpot::draw_range(pool, delta) {
+            Some(n) => (pool.balance, (g.word() as u128) % n, g.below(10) == 0),
+            None => (pool.balance, 0, g.below(10) == 0),
+        };
+        Some(crate::input::JackpotDraw { at, draw, lit })
+    });
+    TableInput::HouseSettle {
+        round,
+        returned,
+        jackpot,
+    }
+}
+
+/// A player's choice adds to an open round's stake.
+fn house_raise(g: &mut Script, s: &State) -> TableInput {
+    let round = house_round(g, s);
+    let room = s.house_rounds.get(&round).map_or(0, |r| {
+        r.most_stake.saturating_sub(r.stake)
+    });
+    let amount = match g.below(6) {
+        0 => room,
+        1 => room / 2,
+        2 => 1 + g.below(100) as Amount * MINE / 10,
+        3 => room + 1 + g.below(10) as Amount,
+        _ => amount(g, room.max(MINE)),
+    };
+    TableInput::HouseRaise {
+        round,
+        amount,
+        key: if g.below(4) == 0 {
+            Some(id(SESSION_KEYS[g.below(3)]))
+        } else {
+            None
+        },
+    }
+}
+
+/// A step of an open round was drawn.
+fn house_step(g: &mut Script, s: &State) -> TableInput {
+    let round = house_round(g, s);
+    let (stake, most) = s
+        .house_rounds
+        .get(&round)
+        .map_or((0, 0), |r| (r.stake, r.max_profit));
+    TableInput::HouseStep {
+        round,
+        cost: match g.below(5) {
+            0 => stake.saturating_add(most),
+            1 => stake / (1 + g.below(4) as Amount),
+            _ => amount(g, stake.saturating_add(most).max(MINE)),
+        },
+        cost_frac: if g.below(15) == 0 {
+            crate::house::SCALE + g.word() as u128 % crate::house::SCALE
+        } else {
+            g.word() as u128 % (crate::house::SCALE / 100)
+        },
+    }
+}
+
+/// An undecided book goes back whole.
+fn house_return(g: &mut Script, s: &State) -> TableInput {
+    TableInput::HouseReturn {
+        round: house_round(g, s),
+    }
+}
+
+/// A game's jackpot pool takes its terms, once.
+fn house_pool(g: &mut Script, s: &State) -> TableInput {
+    let game = GameId(crate::house::CASINO_FIRST as u32 + g.below(12) as u32);
+    if let Some(pool) = s.house_pools.get(&game) {
+        if g.below(3) != 0 {
+            return TableInput::HousePool {
+                game,
+                terms: pool.terms,
+            };
+        }
+    }
+    let ceiling = MINE * (100 + g.below(9_000) as Amount);
+    TableInput::HousePool {
+        game,
+        terms: crate::state::PoolTerms {
+            feed_bps: 10 + g.below(900) as u16,
+            reserve_bps: g.below(9_000) as u16,
+            ceiling,
+            start: ceiling / (2 + g.below(8) as Amount),
+            end: if g.below(2) == 0 {
+                crate::state::PoolEnd::Draw
+            } else {
+                crate::state::PoolEnd::Roll(GameId(
+                    crate::house::CASINO_FIRST as u32 + g.below(12) as u32,
+                ))
+            },
+        },
+    }
+}
+
+/// A game that ended pays its pool out.
+fn house_pool_end(g: &mut Script, s: &State) -> TableInput {
+    let games: Vec<GameId> = s.house_pools.keys().copied().collect();
+    if games.is_empty() {
+        return TableInput::HousePoolEnd {
+            game: GameId(crate::house::CASINO_FIRST as u32 + g.below(12) as u32),
+            pick: g.word() as Amount,
+        };
+    }
+    let game = games[g.below(games.len())];
+    let weight = s.house_pools.get(&game).map_or(0, crate::jackpot::end_weight);
+    TableInput::HousePoolEnd {
+        game,
+        pick: if weight == 0 {
+            g.word() as Amount
+        } else {
+            g.word() as Amount % weight
+        },
     }
 }
 
@@ -797,7 +1113,7 @@ fn check(g: &mut Script, s: &State) -> HourCheck {
 }
 
 fn chain(g: &mut Script, s: &State) -> ChainInput {
-    match g.below(7) {
+    match g.below(8) {
         0 => ChainInput::AnnounceBigBang {
             epoch: s.epoch + (s.params.window_days * s.params.day_epochs) + g.below(48) as u64
                 - if g.below(4) == 0 { 30 } else { 0 },
@@ -840,6 +1156,10 @@ fn chain(g: &mut Script, s: &State) -> ChainInput {
                 epoch: s.epoch + days * p.day_epochs + g.below(3) as u64 - g.below(2) as u64,
             }
         }
+        5 => ChainInput::HouseGame {
+            game: GameId(crate::house::CASINO_FIRST as u32 + g.below(12) as u32),
+            on: g.below(3) != 0,
+        },
         _ => ChainInput::GameReleased {
             game: GameId(g.below(3) as u32),
         },
@@ -961,6 +1281,30 @@ pub struct Reached {
     pub fwd_settled: u64,
     /// Accounts paid what the forward owed them by a claim.
     pub fwd_paid: u64,
+    /// House books settled by the house layer.
+    pub house_settled: u64,
+    /// House books returned whole.
+    pub house_returned: u64,
+    /// Steps drawn in open house rounds.
+    pub house_stepped: u64,
+    /// Raises of open house rounds.
+    pub house_raised: u64,
+    /// Books whose feed moved a jackpot pool.
+    pub jackpots: u64,
+    /// Jackpot pools that ended.
+    pub jackpot_ends: u64,
+    /// Gifts to the Hearth.
+    pub hearth_given: u64,
+    /// Takes from the Hearth.
+    pub hearth_taken: u64,
+    /// Claims of accrued MINE.
+    pub house_claimed: u64,
+    /// Queue entries paid.
+    pub house_queue_paid: u64,
+    /// Daily closes of the house.
+    pub house_closed: u64,
+    /// House asks (books, hearth, claims) a block carried out, not refused.
+    pub house_txs: u64,
 }
 
 /// A script failed an invariant.
@@ -1020,6 +1364,21 @@ pub fn play(
                         reached.session_txs += 1;
                     }
                 }
+                let house_ask = match item {
+                    Item::Tx(tx) | Item::Session { tx, .. } | Item::Owner { tx, .. } => {
+                        matches!(
+                            tx.body,
+                            TxBody::HouseBet { .. }
+                                | TxBody::HearthGive { .. }
+                                | TxBody::HearthTake
+                                | TxBody::HouseClaim
+                        )
+                    }
+                    _ => false,
+                };
+                if house_ask && !refused {
+                    reached.house_txs += 1;
+                }
             }
         }
         for effect in &effects {
@@ -1051,6 +1410,17 @@ pub fn play(
                 Effect::FwdStepped { .. } => reached.fwd_steps += 1,
                 Effect::FwdSettled { .. } => reached.fwd_settled += 1,
                 Effect::FwdPaid { .. } => reached.fwd_paid += 1,
+                Effect::HouseSettled { .. } => reached.house_settled += 1,
+                Effect::HouseReturned { .. } => reached.house_returned += 1,
+                Effect::HouseStepped { .. } => reached.house_stepped += 1,
+                Effect::HouseRaised { .. } => reached.house_raised += 1,
+                Effect::Jackpot { fed, .. } if *fed > 0 => reached.jackpots += 1,
+                Effect::JackpotEnded { .. } => reached.jackpot_ends += 1,
+                Effect::HearthGiven { .. } => reached.hearth_given += 1,
+                Effect::HearthTaken { .. } => reached.hearth_taken += 1,
+                Effect::HouseClaimed { .. } => reached.house_claimed += 1,
+                Effect::HouseQueuePaid { .. } => reached.house_queue_paid += 1,
+                Effect::HouseClosed { .. } => reached.house_closed += 1,
                 _ => {}
             }
         }
