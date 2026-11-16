@@ -256,7 +256,11 @@ fn every_bets_c_is_its_par_sheet_edge_exactly() {
         ),
         (43, 415)
     );
-    assert_eq!(games::catalogue(ROULETTE).len(), 159);
+    assert_eq!(
+        games::catalogue(ROULETTE).len(),
+        159 + 38,
+        "the 159 classic bets and the 38 KINDLED windows"
+    );
     // The engine's four, and Mist's three depth bets (LOW, FOOT, SUMMIT).
     assert_eq!(games::catalogue(DRAGON_TIGER).len(), 4 + 3);
 }
