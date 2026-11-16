@@ -31,7 +31,7 @@ use mine_gateway::{
 };
 use mine_kernel::{rules::rake_of, AccountId, Asset, GameId, Lobby, TxBody};
 use mine_node::{
-    exec::account_key,
+    exec::{account_key, keys_key},
     kcodec,
     types::{dec, key_of, Block, Call, Key, Tx, TX_NAMESPACE},
 };
@@ -54,8 +54,16 @@ pub const SECRET_NAMESPACE: &[u8] = b"DRAUPNIR_SEAT_SECRET";
 /// the same after a reload, and nobody without the key can make it or test a guess against a seal.
 pub const SEAL_NAMESPACE: &[u8] = b"DRAUPNIR_SEAL_SALT";
 
-/// A browser transaction may land for at most this many blocks after the verified top.
+/// A browser transaction may land for at most this many blocks after the verified top: what an
+/// owner signs (an authorisation, a revocation, a transfer, a stake) and a miner's claims.
 pub const TX_LIFE_BLOCKS: u64 = 100;
+
+/// What the key that signs play signs may land for at most this many blocks after the verified
+/// top: a bet, an act, a buy-in, a trade, a tip. A play transaction that never lands holds the
+/// table until its last height is proven passed, so its life is short (6 to 12 s at 0.2 to 0.4 s
+/// a block). The chain takes any last height at or above the block's (`Tx::live_at`): this is
+/// the session's choice, not a rule of the chain.
+pub const PLAY_LIFE_BLOCKS: u64 = 30;
 
 /// What this account has sealed in one sealed phase, until the phase is revealed or lost.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -435,6 +443,9 @@ pub struct Checked {
     /// The market and the account's stake as proven under this block's root, when the message
     /// proved them (`island`).
     pub island: Option<Json>,
+    /// The account's owners and session keys as proven under this block's root, when the
+    /// session watches its ring and the message proved it ([`ring_json`]).
+    pub ring: Option<Json>,
 }
 
 impl Checked {
@@ -509,6 +520,7 @@ impl Checked {
                 Json::Arr(self.faults.iter().map(|f| Json::from(f.as_str())).collect()),
             ),
             ("island", self.island.clone().unwrap_or(Json::Null)),
+            ("ring", self.ring.clone().unwrap_or(Json::Null)),
         ])
     }
 }
@@ -590,6 +602,35 @@ pub struct Session {
     /// What one tap of a passkey may grant a session key a day, in lowest buy-ins: its spend and
     /// its tips (`promptLimitBuyIns`, `promptTipsBuyIns`), from the rules this session checked.
     pub prompt_buy_ins: Option<(u128, u128)>,
+    /// Whether every block's message is to prove the account's ring ([`Session::watch_ring`]).
+    ring_watched: bool,
+}
+
+/// An account's ring, from its leaf as proven (`None`: proven absent), as JSON: `exists`,
+/// `keys` (each session key with its terms, nonce and what it has spent today) and `owners`
+/// (as a gateway's `account` answer gives them). `None` if the leaf is not a ring.
+pub fn ring_json(leaf: Option<&[u8]>) -> Option<Json> {
+    let ring = match leaf {
+        None => None,
+        Some(bytes) => Some(kcodec::read_keys(bytes)?),
+    };
+    let keys = ring.iter().flat_map(|ring| &ring.keys).map(|k| {
+        Json::obj([
+            ("key", Json::from(hex(&k.key.0))),
+            ("scope", Json::Int(i64::from(k.scope))),
+            ("limit", Json::from(k.limit.to_string())),
+            ("tips", Json::from(k.tips.to_string())),
+            ("expires", Json::Int(k.expires as i64)),
+            ("nonce", Json::Int(k.nonce as i64)),
+            ("spent", Json::from(k.spent.to_string())),
+            ("tipped", Json::from(k.tipped.to_string())),
+        ])
+    });
+    Some(Json::obj([
+        ("exists", Json::Bool(ring.is_some())),
+        ("keys", Json::Arr(keys.collect())),
+        ("owners", mine_node::wallet::owners_json(ring.as_ref())),
+    ]))
 }
 
 /// The genesis time, the house's limits, the hour's length (`epochMs`) and the day's length
@@ -755,6 +796,7 @@ impl Session {
             island: island::Island::default(),
             casino_rules: None,
             prompt_buy_ins: None,
+            ring_watched: false,
         }
     }
 
@@ -892,11 +934,20 @@ impl Session {
         &self.light
     }
 
-    /// The last height for a transaction signed at the current verified top.
+    /// The last height for an owner's transaction signed at the current verified top.
     pub fn valid_until(&self) -> Option<u64> {
+        self.until_after(TX_LIFE_BLOCKS)
+    }
+
+    /// The last height for a play transaction signed at the current verified top.
+    pub fn play_until(&self) -> Option<u64> {
+        self.until_after(PLAY_LIFE_BLOCKS)
+    }
+
+    fn until_after(&self, life: u64) -> Option<u64> {
         self.light
             .height()
-            .map(|height| height.saturating_add(TX_LIFE_BLOCKS))
+            .map(|height| height.saturating_add(life))
     }
 
     /// The account as last proven, with the height it was proven at.
@@ -909,10 +960,20 @@ impl Session {
         self.table.as_ref().map(|t| t.id)
     }
 
-    /// The leaves a subscription should have proven with every block: the account's, and the
-    /// hold of a buy-in that is waiting for a seat.
+    /// Have every block's message prove the account's ring too, so that what a session key
+    /// may sign, and at which nonce, is known at the top without a read (`Checked::ring`).
+    /// Resubscribe after changing it.
+    pub fn watch_ring(&mut self, on: bool) {
+        self.ring_watched = on;
+    }
+
+    /// The leaves a subscription should have proven with every block: the account's, its ring's
+    /// if watched, and the hold of a buy-in that is waiting for a seat.
     pub fn watch(&self) -> Vec<Vec<u8>> {
         let mut keys = vec![account_key(&self.address)];
+        if self.ring_watched {
+            keys.push(keys_key(&self.address));
+        }
         if let Some(e) = &self.entering {
             keys.push(hold_key(&e.lobby, &self.address));
             keys.push(TABLE_COUNTERS.to_vec());
@@ -966,8 +1027,24 @@ impl Session {
         self.light.handoff(bytes).map_err(Error::Light)
     }
 
-    /// Sign with the key that signs play: the session key if there is one.
+    /// Sign with the key that signs play: the session key if there is one. It may land for
+    /// [`PLAY_LIFE_BLOCKS`].
     fn sign(&self, nonce: u64, call: Call, kind: &'static str, number: u64) -> Signed {
+        self.sign_with_until(
+            &self.key,
+            self.session,
+            TxValidity {
+                nonce,
+                until: self.play_until(),
+            },
+            call,
+            kind,
+            number,
+        )
+    }
+
+    /// Sign with the key that signs play, to land for [`TX_LIFE_BLOCKS`]: a miner's claims.
+    fn sign_long(&self, nonce: u64, call: Call, kind: &'static str, number: u64) -> Signed {
         self.sign_with(&self.key, self.session, nonce, call, kind, number)
     }
 
@@ -1633,6 +1710,18 @@ impl Session {
             }
             Some(Err(())) => out.faults.push("the account's proof does not hold".into()),
             None => {}
+        }
+
+        // The ring, proven: what each session key may sign, and its nonce, at this block.
+        if self.ring_watched {
+            match self.watched(height, &keys_key(&self.address), message) {
+                Some(Ok(leaf)) => match ring_json(leaf.as_deref()) {
+                    Some(ring) => out.ring = Some(ring),
+                    None => out.faults.push("the ring's leaf does not read".into()),
+                },
+                Some(Err(())) => out.faults.push("the ring's proof does not hold".into()),
+                None => {}
+            }
         }
 
         // The market and the stake, proven; and both as the block before proved them.

@@ -67,7 +67,7 @@ impl Session {
     /// The claim that this account did minute `minute`'s piece, whose result hashes to
     /// `commitment`. Claims are not counted: nonce zero.
     pub fn claim(&mut self, minute: u64, commitment: Hash) -> Signed {
-        self.sign(0, Call::Claim { minute, commitment }, "claim", minute)
+        self.sign_long(0, Call::Claim { minute, commitment }, "claim", minute)
     }
 
     /// This account's answer to its lot for `hour`: each picked minute, in the lot's order, with
@@ -78,7 +78,7 @@ impl Session {
             account: self.address,
             proven,
         };
-        self.sign(0, call, "answer", hour)
+        self.sign_long(0, call, "answer", hour)
     }
 
     /// This account's first check (decision 138): the first minute it claimed, the piece's
@@ -90,7 +90,7 @@ impl Session {
             output: Box::new(output),
             proof: Box::new(proof),
         };
-        self.sign(0, call, "first", minute)
+        self.sign_long(0, call, "first", minute)
     }
 
     /// A leaf a gateway's `read` gave at `height`, held against the root verified there, and

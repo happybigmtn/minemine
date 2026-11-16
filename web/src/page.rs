@@ -62,6 +62,11 @@ impl Page {
         hex(&self.0.light().chain_id())
     }
 
+    /// Have every block's message prove the account's ring too (`ring` in each checked block).
+    pub fn watch_ring(&mut self, on: bool) {
+        self.0.watch_ring(on);
+    }
+
     /// The leaves a subscription should watch, as a JSON array of hex keys.
     pub fn watch(&self) -> String {
         Json::Arr(self.0.watch().iter().map(|k| Json::from(hex(k))).collect()).canonical()
@@ -579,31 +584,15 @@ impl Page {
                     &reply.proof,
                 ) {
                     Read::Proven { leaf, height } => {
-                        let ring = match &leaf {
-                            None => None,
-                            Some(bytes) => Some(
-                                mine_node::kcodec::read_keys(bytes)
-                                    .ok_or_else(|| "the leaf is not a ring".to_string())?,
-                            ),
-                        };
-                        let keys = ring.iter().flat_map(|ring| &ring.keys).map(|k| {
-                            Json::obj([
-                                ("key", Json::from(hex(&k.key.0))),
-                                ("scope", Json::Int(i64::from(k.scope))),
-                                ("limit", Json::from(k.limit.to_string())),
-                                ("tips", Json::from(k.tips.to_string())),
-                                ("expires", Json::Int(k.expires as i64)),
-                                ("nonce", Json::Int(k.nonce as i64)),
-                                ("spent", Json::from(k.spent.to_string())),
-                                ("tipped", Json::from(k.tipped.to_string())),
-                            ])
-                        });
+                        let ring = crate::session::ring_json(leaf.as_deref())
+                            .ok_or_else(|| "the leaf is not a ring".to_string())?;
+                        let field = |k: &str| ring.get(k).cloned().unwrap_or(Json::Null);
                         Json::obj([
                             status("proven"),
                             ("height", Json::Int(height as i64)),
-                            ("exists", Json::Bool(ring.is_some())),
-                            ("keys", Json::Arr(keys.collect())),
-                            ("owners", mine_node::wallet::owners_json(ring.as_ref())),
+                            ("exists", field("exists")),
+                            ("keys", field("keys")),
+                            ("owners", field("owners")),
                         ])
                     }
                     Read::Later => Json::obj([status("later")]),
