@@ -1,9 +1,8 @@
 //! Evermore, the Adit's Crash (game 103), through the node: a shared ladder. Books join one round
 //! in its window, as one exposure the kernel works out from what each returns at every end of the
-//! stair; then one tread a block, each drawn from the seed of the view after the block before. A
-//! book leaves at its own tread, at the top, or by a step-off that counts at the tread it stands
-//! on when it lands and settles in that block; the rest fall with the stair. Every book's EDGE is
-//! 3% of its stake, credited at acceptance, however it left.
+//! stair and at intermediate exits. The ladder climbs one tread a block, from the previous view's
+//! seed. Manual, automatic and fall stakes resolve independently, and the kernel settles a book
+//! once every stake in it is decided.
 
 use commonware_cryptography::{ed25519, Signer as _};
 use mine_house::games::evermore::{self, STEP_OFF, TOP};

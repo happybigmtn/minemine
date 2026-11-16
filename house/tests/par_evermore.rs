@@ -1,9 +1,8 @@
 //! Evermore's par sheet (`docs/build/par/evermore.md`) against the chain: every tread's multiple
 //! is 1.03^n to the hundredth, worked out again from 103^n in exact decimal; the chance the stair
 //! reaches it telescopes to 0.97 / m_n exactly; every way of stepping off returns 0.97 of the
-//! stake in expectation, so its EDGE (3%, credited at acceptance) is its exact expected cost; the
-//! chain's draw gives each tread its exact chance; and the exposure the kernel works out is every
-//! book's best together.
+//! stake in expectation, so its EDGE (3%, fixed at acceptance) is its exact expected cost. Every
+//! integer draw and every fall outcome is enumerated, and shared exposure covers early exits.
 
 use mine_house::draw::Draws;
 use mine_house::games::evermore::{self, Evermore, ENTRY, HUNDREDTHS, TOP};

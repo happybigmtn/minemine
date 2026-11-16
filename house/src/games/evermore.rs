@@ -1,17 +1,16 @@
 //! Crash, the Adit's Evermore (`docs/design/CASINO-GAMES.md`, entry 19; `docs/build/par/evermore.md`):
 //! a shared ladder (`Sharing::Ladder`, CASINO-SPEC Revision 3). One stair, any number of books,
-//! one tread a block; each tread's survival is drawn from the seed that reveals it; a book leaves
-//! at the tread its book names, or by a step-off (`houseAct` 0) that counts at the tread it
-//! stands on when it lands, before the next tread's seed exists. Every book of a round is one
-//! exposure.
+//! one tread a block; each tread's survival is drawn from the seed that reveals it. Manual and
+//! automatic stakes leave independently, and fall bets resolve when the stair ends. Every book
+//! of a round is one exposure.
 //!
 //! - **The law.** Tread `n` (1 to [`TOP`]) is worth `m_n`: 1.03^n to the hundredth, rounded half
 //!   up, exactly ([`HUNDREDTHS`]). Write `A_0 = 0.97` and `A_n = m_n`. Tread `n` holds, once tread
 //!   `n - 1` has, with chance `A_{n-1} / A_n`: drawn as `Draws::int(100 A_n) < 100 A_{n-1}`. So the
 //!   stair reaches tread `n` with chance `0.97 / m_n` exactly (the product telescopes), and a
 //!   stake that leaves at tread `n` returns `m_n` times itself with that chance: `0.97` of the
-//!   stake in expectation, whatever `n`. Every way to play is a choice of tread made before that
-//!   tread's seed (the only thing seen is how far the stair has come), so the expected cost is
+//!   stake in expectation, whatever `n`. Each manual or automatic exit is a choice of tread made
+//!   before that tread's seed, so the expected cost is
 //!   `C = 3%` of the manual or automatic stake however the player steps off, fixed at acceptance.
 //! - **The top**: tread [`TOP`] (×979.66) is the last whose return is within 1,000 times the stake;
 //!   a book still on the stair there steps off there.
