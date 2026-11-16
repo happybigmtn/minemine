@@ -106,9 +106,7 @@ fn credited(list: &[Bet], shown: &[u8]) -> (u128, u128) {
 /// its open rounds waiting for a choice with a bet up. `None` once no round of it is open.
 fn settle_down(sim: &mut Sim, hand: u64) -> Option<mine_house::Hand> {
     for _ in 0..40 {
-        let Some(h) = sim.chain.houses.hand(hand).cloned() else {
-            return None;
-        };
+        let h = sim.chain.houses.hand(hand).cloned()?;
         if h.rounds.is_empty() {
             return None;
         }
@@ -645,7 +643,7 @@ fn a_hand_whose_books_all_settled_before_a_seven_out_takes_a_join_for_a_while() 
         // the hand stays open, with no round, for HAND_IDLE_MS.
         assert_eq!(send(&mut sim, &player, book(&[(k::YES + 2, MINE)])), "");
         let hid = sim.chain.kernel.house.next_round - 1;
-        while let Some(_) = settle_down(&mut sim, hid) {
+        while settle_down(&mut sim, hid).is_some() {
             let r = sim.chain.houses.round(hid).unwrap().clone();
             assert_eq!(send(&mut sim, &player, act(hid, r.step, ROLL)), "");
         }
@@ -704,7 +702,7 @@ fn a_snapshot_keeps_a_hand_its_joined_round_a_roll_in_flight_and_the_last_hand()
     // A finished hand first: a YES 6 alone, left until its hand is the account's last.
     assert_eq!(send(&mut sim, &player, book(&[(k::YES + 2, MINE)])), "");
     let first = sim.chain.kernel.house.next_round - 1;
-    while let Some(_) = settle_down(&mut sim, first) {
+    while settle_down(&mut sim, first).is_some() {
         let r = sim.chain.houses.round(first).unwrap().clone();
         assert_eq!(send(&mut sim, &player, act(first, r.step, ROLL)), "");
     }

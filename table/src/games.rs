@@ -1572,8 +1572,8 @@ pub mod testgame {
         match spot {
             "low" => n <= 18,
             "high" => n >= 19,
-            "even" => n % 2 == 0,
-            "odd" => n % 2 == 1,
+            "even" => n.is_multiple_of(2),
+            "odd" => !n.is_multiple_of(2),
             "dozen-1" => n <= 12,
             "dozen-2" => (13..=24).contains(&n),
             "dozen-3" => n >= 25,

@@ -968,9 +968,9 @@ fn craps_rolls_go_on_until_a_seven_or_the_limit() {
     }
     assert_eq!(craps::end_of(&[5, 4, 5]), None);
     assert_eq!(craps::end_of(&[7]), Some(craps::End::Seven));
-    assert_eq!(craps::end_of(&vec![6; craps::LIMIT - 1]), None);
+    assert_eq!(craps::end_of(&[6; craps::LIMIT - 1]), None);
     assert_eq!(
-        craps::end_of(&vec![6; craps::LIMIT]),
+        craps::end_of(&[6; craps::LIMIT]),
         Some(craps::End::Limit)
     );
     // Pass is decided on the way: a natural, craps, its point again, or a 7 first.
@@ -992,7 +992,7 @@ fn craps_rolls_go_on_until_a_seven_or_the_limit() {
     );
     // At the limit, undecided stands off.
     assert_eq!(
-        craps::fate_of(y4, &vec![6; craps::LIMIT]),
+        craps::fate_of(y4, &[6; craps::LIMIT]),
         Some(craps::Outcome3::Off)
     );
     assert_eq!(craps::LIMIT, 24);

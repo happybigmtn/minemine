@@ -151,6 +151,7 @@ fn book_forced(
     let call = Call::HouseBet(HouseBet {
         game: EQUINOX,
         bets: list.to_vec(),
+        hand: None,
     });
     assert_eq!(send(sim, key, call), "");
     assert_eq!(sim.chain.kernel.house.next_round, id + 1);
@@ -486,6 +487,7 @@ fn struck_flips_play_whole_rounds_through_the_node_with_every_rare_outcome_force
     let call = Call::HouseBet(HouseBet {
         game: EQUINOX,
         bets: refused.to_vec(),
+        hand: None,
     });
     assert_eq!(send(&mut sim, &player, call), "house/stake");
 }

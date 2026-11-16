@@ -654,6 +654,7 @@ fn roll_cues(d: [i64; 2], phase_ms: i64, roll_ms: i64) -> Vec<Cue> {
 }
 
 /// `Math.round` for the non-negative times here: a half rounds up.
+#[allow(clippy::float_arithmetic)]
 fn js_round(x: f64) -> i64 {
     (x + 0.5).floor() as i64
 }
@@ -661,6 +662,7 @@ fn js_round(x: f64) -> i64 {
 /// The pay on the pour's timeline: the verdict for the first second; the seats that stood off get
 /// their light back first; each winner's light lands on the gauge. The times are for a 4.2 s pay
 /// and shrink with a shorter one.
+#[allow(clippy::float_arithmetic)]
 fn pay_cues(out: &Outcome, phase_ms: i64) -> Vec<Cue> {
     let k = (phase_ms as f64 / 4200.0).min(1.0);
     let at = |ms: f64| js_round(ms * k);
