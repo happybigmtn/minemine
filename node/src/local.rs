@@ -92,6 +92,10 @@ pub struct Tuning {
     pub fwd_life_days: Option<u64>,
     /// How often the forward's bank trades, in blocks.
     pub fwd_bank_blocks: Option<u64>,
+    /// The casino house's genesis allocation in whole MINE, in place of the settled 100,000,000,
+    /// with its tiers, floor and least capacity scaled with it: so a local network's limits
+    /// (A1 to A4) are small enough for a page's check to reach with the MINE it holds.
+    pub house_mine: Option<u64>,
 }
 
 impl Tuning {
@@ -117,6 +121,7 @@ impl Tuning {
                 "fwd_day_ms" => t.fwd_day_ms = Some(n.max(1)),
                 "fwd_life_days" => t.fwd_life_days = Some(n.max(1)),
                 "fwd_bank_blocks" => t.fwd_bank_blocks = Some(n.max(1)),
+                "house_mine" => t.house_mine = Some(n.max(1_000)),
                 _ => return Err(format!("{name} is not a figure of mining")),
             }
         }
@@ -242,6 +247,16 @@ impl Local {
             p.epoch_ms = t.hour_ms.unwrap_or(p.epoch_ms);
             p.genesis_ms = self.start_ms - 5 * p.epoch_ms;
             p.minutes = t.minutes.unwrap_or(p.minutes);
+            if let Some(n) = t.house_mine {
+                // The settled house scaled: tier 2 from a third, tier 3 from the allocation, the
+                // floor a twentieth, the least capacity 1.75% (1,750,000 of 100,000,000).
+                let a = u128::from(n) * MINE;
+                p.house.allocation = a;
+                p.house.tier2_from = a / 3 + MINE;
+                p.house.tier3_from = a;
+                p.house.floor = a / 20;
+                p.house.k_min = a * 7 / 400;
+            }
         }
         if let Some(wait) = OWNER_WAIT.get() {
             p.owner_wait_blocks = *wait;
