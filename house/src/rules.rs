@@ -311,6 +311,13 @@ pub trait Game: Sync {
         Err("house/not-now")
     }
 
+    /// Whether a choice puts more of the player's winnings at risk without adding to the stake
+    /// (Ridge's PRESS): like a raise, it is taken only from the session key that sent the book or
+    /// the account's own key.
+    fn presses(&self, _choice: u8) -> bool {
+        false
+    }
+
     /// A later step: the choice applied to what is shown, with that step's draws.
     fn act(
         &self,

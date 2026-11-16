@@ -1452,7 +1452,7 @@ impl Houses {
         // book (its `most_stake`): no other session key may make one, or a key limited to a
         // little could put its owner's MINE at risk behind a book its owner opened (the money
         // path review, finding 5). The account's own signature always may.
-        if amount > 0 && session.is_some() && session != r.key {
+        if (amount > 0 || g.presses(call.action)) && session.is_some() && session != r.key {
             return Err("house/not-your-key");
         }
         r.choice = Some(call.action);

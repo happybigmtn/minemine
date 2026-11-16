@@ -1348,6 +1348,11 @@ impl Game for Craps {
         replay(bets, events)?.returns()
     }
 
+    /// PRESS puts a win back at risk.
+    fn presses(&self, choice: u8) -> bool {
+        (PRESS..PRESS_END).contains(&choice)
+    }
+
     /// A round is a shooter's hand: a later book of the same account may join it.
     fn hands(&self) -> bool {
         true

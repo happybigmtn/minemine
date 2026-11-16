@@ -38,7 +38,7 @@ fn house() -> Chain {
 
 /// A book: a stake, its maximum profit and its C in whole units of MINE / 10^6 for brevity.
 fn bet(round: u64, game: GameId, stake: Amount, max_profit: Amount, cost: Amount) -> TxBody {
-    TxBody::HouseBet {
+    TxBody::HouseBet { hand: None,
         round,
         game,
         stake,
@@ -105,7 +105,7 @@ fn a_book_locks_its_stake_and_a_loss_is_house_cash() {
     assert_eq!(c.mine_of(u(1)), 240 * MINE);
     assert_eq!(
         c.s.house_rounds[&0],
-        HouseRound {
+        HouseRound { hand: None,
             account: u(1),
             game: ROULETTE,
             stake: 10 * MINE,
@@ -809,7 +809,7 @@ fn a_book_open_past_its_limit_is_returned_whole_and_earns_nothing() {
 
 /// A book of a round that may stay open: its stake may grow to `most`, its worst case reserved.
 fn open_bet(round: u64, stake: Amount, most: Amount, max_profit: Amount, cost: Amount) -> TxBody {
-    TxBody::HouseBet {
+    TxBody::HouseBet { hand: None,
         round,
         game: ROULETTE,
         stake,
@@ -942,7 +942,7 @@ fn no_bet_returns_more_than_a_thousand_times_and_a_long_shot_is_held_to_half_a_p
     c.run(u(1), bet(0, ROULETTE, MINE, 999 * MINE, 0));
     // K is 1,750,000 (K_min): A1 is 35,000, and 8,750 for a book with a bet above 100 times.
     assert_eq!(house::capacity(&c.s), 1_750_000 * MINE);
-    let long = |round, max_profit| TxBody::HouseBet {
+    let long = |round, max_profit| TxBody::HouseBet { hand: None,
         round,
         game: ROULETTE,
         stake: 20 * MINE,
@@ -971,7 +971,7 @@ fn no_bet_returns_more_than_a_thousand_times_and_a_long_shot_is_held_to_half_a_p
 fn a2_is_also_summed_across_the_whole_casino() {
     // K 1,750,000: each table's hour and the casino's hour are 175,000 each.
     let mut c = house();
-    let at = |round, game, max_profit| TxBody::HouseBet {
+    let at = |round, game, max_profit| TxBody::HouseBet { hand: None,
         round,
         game,
         stake: 100 * MINE,
@@ -1019,7 +1019,7 @@ fn a2_is_also_summed_across_the_whole_casino() {
 /// A book of shared round 0 in a draw of three outcomes (a pocket, red, black): its stake, its
 /// maximum profit, and what it returns on each outcome.
 fn join(round: u64, stake: Amount, max_profit: Amount, returns: [Amount; 3]) -> TxBody {
-    TxBody::HouseBet {
+    TxBody::HouseBet { hand: None,
         round,
         game: ROULETTE,
         stake,
@@ -1318,4 +1318,72 @@ mod economy {
             prop_assert_eq!(owed + c.s.house.carry, c.s.house.committed * SCALE);
         }
     }
+}
+
+/// A book that joins a hand (Ridge: a shooter's hand). The hand's books watch the same rolls, so
+/// A1 judges a joining book with every open book of its hand, and at 0.5% while any of them holds
+/// a long shot; A2 to A4 count each book's own maximum profit, as for any book. A hand is one
+/// account's at one game.
+#[test]
+fn a1_and_its_long_shot_rule_judge_a_hand_as_one_exposure() {
+    // K = 1,000,000 MINE: A1 20,000 a book, 5,000 a book holding a long shot.
+    let mut p = settled();
+    p.house.allocation = 1_000_000 * MINE;
+    p.house.k_min = 250_000 * MINE;
+    let mut c = house_with(p);
+    // A stake its maximum profit is within 1,000 times of.
+    let stake = |max_profit: Amount| (max_profit / (999 * MINE) + 1) * MINE;
+    let joins = |round: u64, hand: u64, max_profit: Amount| TxBody::HouseBet {
+        round,
+        game: CRAPS,
+        stake: stake(max_profit),
+        most_stake: stake(max_profit),
+        max_profit,
+        cost: 0,
+        cost_frac: 0,
+        long: false,
+        shared: None,
+        returns: Vec::new(),
+        feed: 0,
+        hand: Some(hand),
+    };
+    // The hand's first book, then a book joining it: together at A1.
+    let items = c.txs(&[(u(1), bet(0, CRAPS, stake(12_000 * MINE), 12_000 * MINE, 0))]);
+    c.ok(items);
+    let items = c.txs(&[(u(1), joins(1, 0, 8_000 * MINE))]);
+    c.ok(items);
+    assert_eq!(c.s.house_rounds[&1].hand, Some(0));
+    assert_eq!(c.s.house_rounds[&0].hand, None);
+    // One more unit over A1 for the hand: refused, though alone it is a small book.
+    c.refuse_tx(u(1), joins(2, 0, 1), Refusal::HouseLimit);
+    // The same book alone, as a round of its own, is admitted: A1 is per exposure.
+    let items = c.txs(&[(u(1), bet(2, CRAPS, MINE, 1, 0))]);
+    c.ok(items);
+    // Once the hand's first book settles, the hand holds only the joined book.
+    c.ok(vec![settle(0, 0)]);
+    let items = c.txs(&[(u(1), joins(3, 0, 12_000 * MINE))]);
+    c.ok(items);
+    // A hand is one account's: another account cannot join it.
+    c.refuse_tx(u(2), joins(4, 0, MINE), Refusal::HouseRound);
+    // A hand whose book holds a long shot holds every book joining it to 0.5%.
+    let mut long = bet(10, CRAPS, stake(4_000 * MINE), 4_000 * MINE, 0);
+    if let TxBody::HouseBet { long: l, .. } = &mut long {
+        *l = true;
+    }
+    let items = c.txs(&[(u(3), long)]);
+    c.ok(items);
+    // The house won the first book's stake: K, and A1 with it, moved a little.
+    let room = house::capacity(&c.s) * 50 / 10_000 - 4_000 * MINE;
+    assert_eq!(house::admission(&c.s, CRAPS, 4_000 * MINE + room, room, true), None);
+    c.refuse_tx(u(3), joins(11, 10, room + 1), Refusal::HouseLimit);
+    let items = c.txs(&[(u(3), joins(11, 10, room))]);
+    c.ok(items);
+    // A2 to A4 count each book's own maximum profit.
+    let open: Amount = c
+        .s
+        .house_rounds
+        .values()
+        .map(|r| r.max_profit)
+        .sum();
+    assert_eq!(c.s.house.open_profit, open);
 }
