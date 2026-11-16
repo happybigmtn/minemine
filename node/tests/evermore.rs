@@ -538,6 +538,7 @@ fn a_manual_step_off_does_not_cancel_an_automatic_stake() {
     let txs = sim.sign(vec![(
         &key,
         Call::HouseBet(HouseBet {
+            hand: None,
             game: EVERMORE,
             bets: vec![
                 Bet {
@@ -610,6 +611,7 @@ fn an_automatic_stake_can_finish_before_the_manual_stake() {
     let txs = sim.sign(vec![(
         &key,
         Call::HouseBet(HouseBet {
+            hand: None,
             game: EVERMORE,
             bets: vec![
                 Bet {
@@ -646,6 +648,52 @@ fn an_automatic_stake_can_finish_before_the_manual_stake() {
     assert_eq!(
         sim.chain.kernel.accounts[&who].mine,
         before - 3 * MINE + record.returns.iter().sum::<u128>()
+    );
+}
+
+#[test]
+fn a_far_future_step_cannot_spend_the_whole_step_sequence() {
+    let mut sim = sim();
+    let key = sim.local.player_key(0);
+    let txs = sim.sign(vec![(
+        &key,
+        Call::HouseBet(HouseBet {
+            hand: None,
+            game: EVERMORE,
+            bets: vec![Bet {
+                kind: u64::from(evermore::MANUAL),
+                amount: MINE,
+            }],
+        }),
+    )]);
+    assert!(sim.block(200, txs).receipts[0].ok);
+    let id = sim.chain.kernel.house.next_round - 1;
+    for _ in 0..100 {
+        sim.block(200, vec![]);
+        if sim
+            .chain
+            .houses
+            .shared(id)
+            .is_some_and(|s| matches!(s.stage, Joining::Climb { .. }) && s.rung >= 1)
+        {
+            break;
+        }
+    }
+    let far = Call::HouseAct(HouseAct {
+        round: id,
+        step: u32::MAX,
+        action: STEP_OFF,
+    });
+    let txs = sim.sign(vec![(&key, far)]);
+    assert_eq!(
+        sim.block(200, txs).receipts[0].why,
+        "house/not-now",
+        "the absurd step is refused"
+    );
+    let txs = sim.sign(vec![(&key, step_off(id))]);
+    assert!(
+        sim.block(200, txs).receipts[0].ok,
+        "the manual stake can still step off"
     );
 }
 
@@ -773,6 +821,7 @@ fn a_complete_cycle_opens_at_the_end_and_an_empty_window_waits_for_a_book() {
                 (
                     &keys[i],
                     Call::HouseBet(HouseBet {
+                        hand: None,
                         game: EVERMORE,
                         bets: bets[i].clone(),
                     }),
@@ -890,6 +939,7 @@ fn a_winner_can_settle_before_a_hedging_mixed_book_finishes() {
     let a = sim.local.player_key(0);
     let b = sim.local.player_key(1);
     let hedge = Call::HouseBet(HouseBet {
+        hand: None,
         game: EVERMORE,
         bets: vec![
             Bet {
@@ -1032,6 +1082,7 @@ fn a_whole_round_return_restores_the_growth_counted_in_the_current_hour() {
     let txs = sim.sign(vec![(
         &other,
         Call::HouseBet(HouseBet {
+            hand: None,
             game: VANE,
             bets: other_bets,
         }),

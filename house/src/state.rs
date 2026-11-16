@@ -250,8 +250,12 @@ pub struct Hand {
     pub until_ms: Option<u64>,
 }
 
+/// The last sequence a ladder book's step-offs can use; `act` spends it only for a step-off
+/// that can be recorded.
+const LAST_LADDER_STEP: u32 = u32::MAX - 1;
+
 fn spend_ladder_step(round: &mut Round, step: u32) -> Option<bool> {
-    if round.step == u32::MAX || step < round.step {
+    if round.step == u32::MAX || step >= LAST_LADDER_STEP || step < round.step {
         return None;
     }
     let current = step == round.step;
@@ -1537,9 +1541,28 @@ impl Houses {
             // own, which nobody knew while it was built. A book with unresolved stakes remains
             // open with its manual return fixed in `shown`.
             let sh = self.shared.get(&sid).ok_or("house/not-now")?;
+            if call.step == u32::MAX {
+                return Err("house/not-now");
+            }
             // Even a refused choice spends its sequence: a signed early or future step-off
-            // cannot become valid later. Replays of an older sequence change nothing.
-            let current = spend_ladder_step(r, call.step).ok_or("house/not-now")?;
+            // cannot become valid later. Replays of an older sequence change nothing. The last
+            // sequence is the exception: it is spent only by a step-off that can be recorded,
+            // or the manual stake would have no way left to cash out.
+            let current = if call.step == LAST_LADDER_STEP {
+                let ready = call.action == crate::games::evermore::STEP_OFF
+                    && r.stage == Stage::Joining
+                    && sh.rung != 0
+                    && matches!(sh.stage, Joining::Climb { .. })
+                    && g.can_step_off(&r.bets)
+                    && !rules::ladder_read(&r.shown).is_some_and(|(_, off)| off.is_some());
+                if !ready || r.step != call.step {
+                    return Err("house/not-now");
+                }
+                r.step = u32::MAX;
+                true
+            } else {
+                spend_ladder_step(r, call.step).ok_or("house/not-now")?
+            };
             self.dirty.insert(round_key(call.round));
             if !current
                 || call.action != crate::games::evermore::STEP_OFF
