@@ -137,7 +137,7 @@ pub fn insurance_cost(t: u128, n: u128) -> Frac {
 
 /// A card's value at a shoe position.
 pub fn value_at(pos: u16) -> u8 {
-    bj::value(card_at(pos).rank)
+    bj::value(card_at(u32::from(pos)).rank)
 }
 
 /// A hand at the table.
@@ -863,7 +863,7 @@ impl Game for Span {
 pub fn ranks_left(t: &Table) -> [u128; 13] {
     let mut r = [0u128; 13];
     for (p, _) in unseen(t) {
-        r[usize::from(card_at(p).rank - 1)] += 1;
+        r[usize::from(card_at(u32::from(p)).rank - 1)] += 1;
     }
     r
 }

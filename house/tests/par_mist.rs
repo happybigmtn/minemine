@@ -78,7 +78,7 @@ fn the_par_sheet_is_the_chains_catalogue_and_its_enumeration() {
         .collect();
     assert_eq!(cat.len(), 4);
     // Every ordered deal of two of the 416 positions of a fresh 8-deck shoe.
-    let cards: Vec<[u8; 2]> = (0..416u16)
+    let cards: Vec<[u8; 2]> = (0..416u32)
         .map(|x| {
             let c = mine_house::draw::card_at(x);
             [c.rank, c.suit]
@@ -254,7 +254,7 @@ mod depth {
 
     /// Every ordered deal of two of the 416 positions of a fresh 8-deck shoe, as outcome bytes.
     fn every_deal() -> Vec<[u8; 4]> {
-        let cards: Vec<[u8; 2]> = (0..416u16)
+        let cards: Vec<[u8; 2]> = (0..416u32)
             .map(|x| {
                 let c = mine_house::draw::card_at(x);
                 [c.rank, c.suit]
