@@ -1,15 +1,15 @@
 //! Mist's depth bets (game 101, kinds 5 to 7; `docs/build/par/mist.md`, "The depth bets") through
 //! the node, over whole rounds:
 //!
-//! - books holding DEEP, ABYSS and SUMMIT beside the engine's four are reserved their worst case,
+//! - books holding LOW, FOOT and SUMMIT beside the engine's four are reserved their worst case,
 //!   drawn from the seed of the view after their block, and settled by the rules module: every
 //!   record's two cards are what anyone draws again from that seed, every return is the rule's
 //!   on them, the balance moves by the net, and EDGE is the book's exact C;
 //! - the record is the same four bytes, with no strike: the page stages the depth bets from the
 //!   two ranks (`depth_of`);
 //! - the rare outcomes, forced by searching the seeds ahead (the stand-in seeds of the test
-//!   network are known before their block): ABYSS on a suited tie of low cards, the book's
-//!   reserved top paid in full; DEEP without ABYSS; SUMMIT on one king and on two; and a deal
+//!   network are known before their block): FOOT on a suited tie of low cards, the book's
+//!   reserved top paid in full; LOW without FOOT; SUMMIT on one king and on two; and a deal
 //!   that none of them takes.
 
 use commonware_codec::Encode as _;
@@ -21,12 +21,12 @@ use mine_house::games::{dt, DRAGON_TIGER};
 use mine_house::rules::{Game, Step};
 use mine_house::{Bet, HouseBet, Stage};
 use mine_kernel::{AccountId, MINE};
-use mine_table::SeedId;
 use mine_node::{
     local::{Local, Tuning},
     sim::Sim,
     types::{key_of, Call},
 };
+use mine_table::SeedId;
 
 fn sim() -> Sim {
     mine_node::local::tune(Tuning {
@@ -126,7 +126,11 @@ fn play(sim: &mut Sim, key: &ed25519::PrivateKey, bets: &[Bet]) -> mine_house::s
     assert_eq!(rec.returns, returns, "the rule's returns");
     assert_eq!(DragonTiger.settle(bets, &rec.outcome).unwrap(), rec.returns);
     assert!(rec.strike.is_empty(), "no lightning at Mist");
-    assert_eq!(rec.outcome.len(), 4, "the record is the two cards, as it always was");
+    assert_eq!(
+        rec.outcome.len(),
+        4,
+        "the record is the two cards, as it always was"
+    );
     let back: u128 = rec.returns.iter().sum();
     assert_eq!(
         sim.chain.kernel.accounts[&who].mine,
@@ -144,12 +148,11 @@ fn play(sim: &mut Sim, key: &ed25519::PrivateKey, bets: &[Bet]) -> mine_house::s
     rec
 }
 
-
 /// What a depth bet returns on a deal, by its words in the sheet.
 fn by_words(x: Depth, amount: u128, a: u8, b: u8) -> u128 {
     let won = match x {
-        Depth::Deep => a.max(b) <= 7,
-        Depth::Abyss => a.max(b) <= 3,
+        Depth::Low => a.max(b) <= 7,
+        Depth::Foot => a.max(b) <= 3,
         Depth::Summit => a == 13 || b == 13,
     };
     let (n, d) = x.ratio();
@@ -165,7 +168,7 @@ fn depth_books_play_whole_rounds_through_the_node() {
     let mut sim = sim();
     let keys: Vec<_> = (0..4).map(|i| sim.local.player_key(i)).collect();
     let tenth = MINE / 10;
-    // OFTEN (LEFT with DEEP), the depth bets together, and every kind at once.
+    // OFTEN (LEFT with LOW), the depth bets together, and every kind at once.
     let books: Vec<Vec<Bet>> = vec![
         vec![
             Bet {
@@ -173,17 +176,17 @@ fn depth_books_play_whole_rounds_through_the_node() {
                 amount: MINE,
             },
             Bet {
-                kind: dt::DEEP,
+                kind: dt::LOW,
                 amount: MINE,
             },
         ],
         vec![
             Bet {
-                kind: dt::DEEP,
+                kind: dt::LOW,
                 amount: tenth,
             },
             Bet {
-                kind: dt::ABYSS,
+                kind: dt::FOOT,
                 amount: tenth,
             },
             Bet {
@@ -227,9 +230,12 @@ fn depth_books_play_whole_rounds_through_the_node() {
         }
     }
     for a in 0..4 {
-        assert_eq!(edge[a], exact[a].0, "account {a}: EDGE is its books' exact C, rounded down");
+        assert_eq!(
+            edge[a], exact[a].0,
+            "account {a}: EDGE is its books' exact C, rounded down"
+        );
     }
-    // DEEP comes on 29% of rounds and SUMMIT on 15%: sixty rounds see both.
+    // LOW comes on 29% of rounds and SUMMIT on 15%: sixty rounds see both.
     assert!(seen[0] > 0 && seen[2] > 0, "{seen:?}");
 }
 
@@ -238,7 +244,7 @@ fn the_rare_outcomes_forced_by_seed_search() {
     let mut sim = sim();
     let player = sim.local.player_key(0);
     let tenth = MINE / 10;
-    // The top book: ABYSS, TIE and SUITED TIE, with DEEP and LEFT riding along.
+    // The top book: FOOT, TIE and SUITED TIE, with LOW and LEFT riding along.
     let bets = vec![
         Bet {
             kind: dt::DRAGON,
@@ -253,11 +259,11 @@ fn the_rare_outcomes_forced_by_seed_search() {
             amount: tenth,
         },
         Bet {
-            kind: dt::DEEP,
+            kind: dt::LOW,
             amount: tenth,
         },
         Bet {
-            kind: dt::ABYSS,
+            kind: dt::FOOT,
             amount: tenth,
         },
         Bet {
@@ -267,16 +273,16 @@ fn the_rare_outcomes_forced_by_seed_search() {
     ];
     #[derive(Debug, PartialEq, Clone, Copy)]
     enum Case {
-        AbyssSuitedTie,
-        DeepNotAbyss,
+        FootSuitedTie,
+        LowNotFoot,
         OneKing,
         TwoKings,
         NoneOfThem,
     }
     let mut found = Vec::new();
     for want in [
-        Case::AbyssSuitedTie,
-        Case::DeepNotAbyss,
+        Case::FootSuitedTie,
+        Case::LowNotFoot,
         Case::OneKing,
         Case::TwoKings,
         Case::NoneOfThem,
@@ -287,8 +293,8 @@ fn the_rare_outcomes_forced_by_seed_search() {
             let d = deal_of(&o).unwrap();
             let (a, b) = (d.dragon.rank, d.tiger.rank);
             let hit = match want {
-                Case::AbyssSuitedTie => a == b && a <= 3 && d.dragon.suit == d.tiger.suit,
-                Case::DeepNotAbyss => a.max(b) <= 7 && a.max(b) > 3,
+                Case::FootSuitedTie => a == b && a <= 3 && d.dragon.suit == d.tiger.suit,
+                Case::LowNotFoot => a.max(b) <= 7 && a.max(b) > 3,
                 Case::OneKing => (a == 13) != (b == 13),
                 Case::TwoKings => a == 13 && b == 13,
                 Case::NoneOfThem => a.max(b) > 7 && a.max(b) < 13,
@@ -307,15 +313,18 @@ fn the_rare_outcomes_forced_by_seed_search() {
         let won = depth_of(&rec.outcome).unwrap();
         let t = tenth;
         match want {
-            Case::AbyssSuitedTie => {
+            Case::FootSuitedTie => {
                 assert_eq!(won, [true, true, false]);
-                // LEFT half back, TIE ×12, SUITED TIE ×51, DEEP ×3.3, ABYSS ×18, SUMMIT lost.
-                assert_eq!(rec.returns, vec![t / 2, 12 * t, 51 * t, 33 * t / 10, 18 * t, 0]);
+                // LEFT half back, TIE ×12, SUITED TIE ×51, LOW ×3.3, FOOT ×18, SUMMIT lost.
+                assert_eq!(
+                    rec.returns,
+                    vec![t / 2, 12 * t, 51 * t, 33 * t / 10, 18 * t, 0]
+                );
                 // The reserved worst case, paid in full.
                 let back: u128 = rec.returns.iter().sum();
                 assert_eq!(back, quote.stake + quote.max_profit);
             }
-            Case::DeepNotAbyss => {
+            Case::LowNotFoot => {
                 assert_eq!(won, [true, false, false]);
                 assert_eq!(rec.returns[3], 33 * t / 10);
                 assert_eq!(rec.returns[4..], [0, 0]);

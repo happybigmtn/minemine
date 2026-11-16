@@ -1,7 +1,7 @@
 //! Mist's par sheet (`docs/build/par/mist.md`) against the chain: every row's payout and exact
 //! expected cost equal the catalogue of game 101, each is proved by enumerating all 416 × 415
 //! ordered deals through the rules module itself, and the seed's deals have the sheet's chances.
-//! Mist's depth bets (DEEP, ABYSS, SUMMIT; MECHANICS 3.2) are held to the sheet's own table the
+//! Mist's depth bets (LOW, FOOT, SUMMIT; MECHANICS 3.2) are held to the sheet's own table the
 //! same way, every book of the seven kinds is reserved its true worst over every deal, and every
 //! stake the house takes settles them exactly.
 
@@ -280,7 +280,7 @@ mod depth {
     #[test]
     fn the_depth_table_is_the_chains_catalogue_and_its_enumeration() {
         let rows = sheet();
-        assert_eq!(rows.len(), 3, "DEEP, ABYSS, SUMMIT");
+        assert_eq!(rows.len(), 3, "LOW, FOOT, SUMMIT");
         let game = games::game(DRAGON_TIGER).unwrap();
         let cat = game.catalogue();
         // The whole catalogue: the engine's four, then the three depth bets, in id order.
@@ -299,6 +299,7 @@ mod depth {
             let (n, d) = row.pays;
             assert_eq!(e.ratio, (d != 1).then_some((n, d)));
             assert_eq!(e.pays, n.div_ceil(d));
+            assert!(e.pays < mine_kernel::house::TOP_RETURN, "the 1,000x cap");
             assert!(!e.half_on_tie && !e.removable);
             assert_eq!((e.edge.num, e.edge.den), reduced(row.c.0, row.c.1));
             assert_eq!(gcd(row.c.0, row.c.1), 1, "the sheet's C is in lowest terms");
@@ -356,10 +357,7 @@ mod depth {
                 "{}: the law's chance",
                 row.label
             );
-            assert_eq!(
-                (lose.0.num, lose.0.den),
-                reduced(cases - wins, cases)
-            );
+            assert_eq!((lose.0.num, lose.0.den), reduced(cases - wins, cases));
         }
     }
 
@@ -369,13 +367,29 @@ mod depth {
         let old: Vec<_> = cat.iter().take(4).collect();
         assert_eq!(
             old.iter()
-                .map(|e| (e.kind, e.wager, e.pays, e.ratio, e.half_on_tie, e.edge.num, e.edge.den))
+                .map(|e| (
+                    e.kind,
+                    e.wager,
+                    e.pays,
+                    e.ratio,
+                    e.half_on_tie,
+                    e.edge.num,
+                    e.edge.den
+                ))
                 .collect::<Vec<_>>(),
             [
                 (dt::DRAGON, "dragon-tiger.main", 1, None, true, 31, 830),
                 (dt::TIGER, "dragon-tiger.main", 1, None, true, 31, 830),
                 (dt::TIE, "dragon-tiger.tie", 11, None, false, 43, 415),
-                (dt::SUITED_TIE, "dragon-tiger.suited_tie", 50, None, false, 58, 415),
+                (
+                    dt::SUITED_TIE,
+                    "dragon-tiger.suited_tie",
+                    50,
+                    None,
+                    false,
+                    58,
+                    415
+                ),
             ]
         );
     }
@@ -429,18 +443,18 @@ mod depth {
             long += u32::from(q.long);
         }
         assert_eq!(long, 0, "no book of Mist is a long shot");
-        // Examples the sheet states: ABYSS, TIE and SUITED TIE at a suited tie of low cards;
+        // Examples the sheet states: FOOT, TIE and SUITED TIE at a suited tie of low cards;
         // SUMMIT alone at a king (it was not among the mains' four classes).
         let one = |kind| Bet { kind, amount: MINE };
         let q = round::quote(
             DRAGON_TIGER,
-            &[one(dt::ABYSS), one(dt::TIE), one(dt::SUITED_TIE)],
+            &[one(dt::FOOT), one(dt::TIE), one(dt::SUITED_TIE)],
         )
         .unwrap();
         assert_eq!(q.max_profit, (17 + 11 + 50) * MINE);
         let q = round::quote(DRAGON_TIGER, &[one(dt::SUMMIT)]).unwrap();
         assert_eq!(q.max_profit, 109 * MINE / 20);
-        let q = round::quote(DRAGON_TIGER, &[one(dt::DEEP), one(dt::SUMMIT)]).unwrap();
+        let q = round::quote(DRAGON_TIGER, &[one(dt::LOW), one(dt::SUMMIT)]).unwrap();
         assert_eq!(q.max_profit, 109 * MINE / 20 - MINE);
     }
 
@@ -451,18 +465,28 @@ mod depth {
         let aces = [1, 0, 1, 1];
         for q in (10u128..2_000).chain([10u128.pow(11), 10u128.pow(11) + 7]) {
             let amount = q * QUANTUM;
-            for (x, o) in [(Depth::Deep, aces), (Depth::Abyss, aces), (Depth::Summit, king)] {
+            for (x, o) in [
+                (Depth::Low, aces),
+                (Depth::Foot, aces),
+                (Depth::Summit, king),
+            ] {
                 let (n, d) = x.ratio();
                 assert_eq!(amount * (n + d) % d, 0);
                 let r = games::game(DRAGON_TIGER)
                     .unwrap()
-                    .settle(&[Bet { kind: x.kind(), amount }], &o)
+                    .settle(
+                        &[Bet {
+                            kind: x.kind(),
+                            amount,
+                        }],
+                        &o,
+                    )
                     .unwrap()[0];
                 assert_eq!(r * d, amount * (n + d));
             }
         }
         // A product past u128 is refused, never wrapped.
-        assert_eq!(Depth::Deep.gross(u128::MAX), None);
+        assert_eq!(Depth::Low.gross(u128::MAX), None);
         assert!(games::game(DRAGON_TIGER)
             .unwrap()
             .settle(
@@ -477,18 +501,18 @@ mod depth {
 
     #[test]
     fn a_depth_book_earns_its_c_and_often_returns_on_two_rounds_in_three() {
-        // LEFT 5, DEEP 2, ABYSS 1, SUMMIT 1: C exact in 10^-18 MINE, rounded down once.
+        // LEFT 5, LOW 2, FOOT 1, SUMMIT 1: C exact in 10^-18 MINE, rounded down once.
         let book = [
             Bet {
                 kind: dt::DRAGON,
                 amount: 5 * MINE,
             },
             Bet {
-                kind: dt::DEEP,
+                kind: dt::LOW,
                 amount: 2 * MINE,
             },
             Bet {
-                kind: dt::ABYSS,
+                kind: dt::FOOT,
                 amount: MINE,
             },
             Bet {
@@ -499,10 +523,12 @@ mod depth {
         let q = round::quote(DRAGON_TIGER, &book).unwrap();
         // Over the common denominator 830 × 53950 × 1079 × 107900.
         let den = 830u128 * 53950 * 1079 * 107900;
-        let num = 5 * 31 * (den / 830) + 2 * 2437 * (den / 53950) + 53 * (den / 1079)
+        let num = 5 * 31 * (den / 830)
+            + 2 * 2437 * (den / 53950)
+            + 53 * (den / 1079)
             + 4829 * (den / 107900);
         assert_eq!(q.cost, MINE * num / den);
-        // OFTEN: LEFT with DEEP in halves returns something on 3571 deals in 5395 (MECHANICS 5's
+        // OFTEN: LEFT with LOW in halves returns something on 3571 deals in 5395 (MECHANICS 5's
         // 66%), at C 1113/26975.
         let game = games::game(DRAGON_TIGER).unwrap();
         let often = [
@@ -511,7 +537,7 @@ mod depth {
                 amount: 10,
             },
             Bet {
-                kind: dt::DEEP,
+                kind: dt::LOW,
                 amount: 10,
             },
         ];
@@ -529,7 +555,7 @@ mod depth {
 
 #[test]
 fn deals_from_the_seed_have_the_depth_bets_chances() {
-    // ABYSS 285, DEEP but not ABYSS 1276, SUMMIT 799, none 3035, in 5395.
+    // FOOT 285, LOW but not FOOT 1276, SUMMIT 799, none 3035, in 5395.
     let n = 107_900u64;
     let mut classes = [0u64; 4];
     for i in 0..n {
@@ -537,8 +563,8 @@ fn deals_from_the_seed_have_the_depth_bets_chances() {
         let drawn = games::game(DRAGON_TIGER)
             .unwrap()
             .draw(&mut Draws::new(s, i, 0));
-        let [deep, abyss, summit] = games::dragon_tiger::depth_of(&drawn).unwrap();
-        classes[match (deep, abyss, summit) {
+        let [low, foot, summit] = games::dragon_tiger::depth_of(&drawn).unwrap();
+        classes[match (low, foot, summit) {
             (_, true, _) => 0,
             (true, false, _) => 1,
             (_, _, true) => 2,

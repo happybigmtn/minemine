@@ -3,8 +3,8 @@
 //! card game in `docs/build/HOUSE-API.md`.
 //!
 //! Beside the engine's four bets, Mist's own depth bets (`docs/design/MECHANICS.md` 3.2), settled
-//! on the same two cards and priced in `docs/build/par/mist.md`, "The depth bets": DEEP (neither
-//! card above 7, returns ×3.3), ABYSS (neither above 3, ×18) and SUMMIT (a king shows, ×6.45).
+//! on the same two cards and priced in `docs/build/par/mist.md`, "The depth bets": LOW (neither
+//! card above 7, returns ×3.3), FOOT (neither above 3, ×18) and SUMMIT (a king shows, ×6.45).
 //! The round's outcome is the same four bytes; a depth bet's result is a function of the two ranks
 //! in it, so the page stages it from the settled record alone ([`depth_of`]).
 
@@ -27,34 +27,34 @@ pub mod dt {
     pub const TIE: u64 = 3;
     /// Equal ranks and suits, 50:1.
     pub const SUITED_TIE: u64 = 4;
-    /// DEEP: neither card above 7, 23:10 (returns ×3.3).
-    pub const DEEP: u64 = 5;
-    /// ABYSS: neither card above 3, 17:1 (returns ×18).
-    pub const ABYSS: u64 = 6;
+    /// LOW: neither card above 7, 23:10 (returns ×3.3).
+    pub const LOW: u64 = 5;
+    /// FOOT: neither card above 3, 17:1 (returns ×18).
+    pub const FOOT: u64 = 6;
     /// SUMMIT: a king shows, 109:20 (returns ×6.45).
     pub const SUMMIT: u64 = 7;
 }
 
-/// A depth bet (MECHANICS 3.2): a second question on the same two cards, how deep the deal lies.
+/// A depth bet (MECHANICS 3.2): a second question on the same two cards, how high the deal climbs (the higher of its two ranks).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Depth {
     /// Neither card's rank is above 7.
-    Deep,
+    Low,
     /// Neither card's rank is above 3.
-    Abyss,
+    Foot,
     /// At least one card is a king.
     Summit,
 }
 
 impl Depth {
     /// Every depth bet, in id order.
-    pub const ALL: [Self; 3] = [Self::Deep, Self::Abyss, Self::Summit];
+    pub const ALL: [Self; 3] = [Self::Low, Self::Foot, Self::Summit];
 
     /// The depth bet a bet id names, if any.
     pub fn of(kind: u64) -> Option<Self> {
         match kind {
-            dt::DEEP => Some(Self::Deep),
-            dt::ABYSS => Some(Self::Abyss),
+            dt::LOW => Some(Self::Low),
+            dt::FOOT => Some(Self::Foot),
             dt::SUMMIT => Some(Self::Summit),
             _ => None,
         }
@@ -63,8 +63,8 @@ impl Depth {
     /// Its bet id.
     pub fn kind(self) -> u64 {
         match self {
-            Self::Deep => dt::DEEP,
-            Self::Abyss => dt::ABYSS,
+            Self::Low => dt::LOW,
+            Self::Foot => dt::FOOT,
             Self::Summit => dt::SUMMIT,
         }
     }
@@ -72,8 +72,8 @@ impl Depth {
     /// Its label and short name.
     pub fn names(self) -> (&'static str, &'static str) {
         match self {
-            Self::Deep => ("Deep", "dp"),
-            Self::Abyss => ("Abyss", "ab"),
+            Self::Low => ("Low", "lo"),
+            Self::Foot => ("Foot", "ft"),
             Self::Summit => ("Summit", "su"),
         }
     }
@@ -81,8 +81,8 @@ impl Depth {
     /// Whether it wins on two ranks, ace 1 to king 13.
     pub fn wins(self, a: u8, b: u8) -> bool {
         match self {
-            Self::Deep => a <= 7 && b <= 7,
-            Self::Abyss => a <= 3 && b <= 3,
+            Self::Low => a <= 7 && b <= 7,
+            Self::Foot => a <= 3 && b <= 3,
             Self::Summit => a == 13 || b == 13,
         }
     }
@@ -90,8 +90,8 @@ impl Depth {
     /// What it pays, `(n, d)` for `n:d`: what one staked returns on a win is `(n + d) / d`.
     pub fn ratio(self) -> (u128, u128) {
         match self {
-            Self::Deep => (23, 10),
-            Self::Abyss => (17, 1),
+            Self::Low => (23, 10),
+            Self::Foot => (17, 1),
             Self::Summit => (109, 20),
         }
     }
@@ -106,8 +106,8 @@ impl Depth {
     /// Its law (`docs/build/par/mist.md`, "The depth bets").
     pub fn law(self) -> &'static Law {
         match self {
-            Self::Deep => &DEEP_LAW,
-            Self::Abyss => &ABYSS_LAW,
+            Self::Low => &LOW_LAW,
+            Self::Foot => &FOOT_LAW,
             Self::Summit => &SUMMIT_LAW,
         }
     }
@@ -121,18 +121,18 @@ const fn n(num: i128, den: u128) -> Net {
     Net { num, den }
 }
 
-/// DEEP's law: both cards from the 224 of ranks 1 to 7, 224 × 223 of 416 × 415 ordered deals.
+/// LOW's law: both cards from the 224 of ranks 1 to 7, 224 × 223 of 416 × 415 ordered deals.
 /// `max_profit` is the best net per unit rounded up (2.3 is held as 3), as `Entry::pays` is.
-pub static DEEP_LAW: Law = Law {
-    wager: "mist.deep",
+pub static LOW_LAW: Law = Law {
+    wager: "mist.low",
     edge: f(2437, 53950),
     max_profit: 3,
     outcomes: &[(f(3834, 5395), n(-1, 1)), (f(1561, 5395), n(23, 10))],
 };
 
-/// ABYSS's law: both cards from the 96 of ranks 1 to 3, 96 × 95 of 416 × 415.
-pub static ABYSS_LAW: Law = Law {
-    wager: "mist.abyss",
+/// FOOT's law: both cards from the 96 of ranks 1 to 3, 96 × 95 of 416 × 415.
+pub static FOOT_LAW: Law = Law {
+    wager: "mist.foot",
     edge: f(53, 1079),
     max_profit: 17,
     outcomes: &[(f(1022, 1079), n(-1, 1)), (f(57, 1079), n(17, 1))],
@@ -155,7 +155,7 @@ pub fn law(wager: &str) -> Option<&'static Law> {
         .find(|l| l.wager == wager)
 }
 
-/// Which depth bets a settled outcome wins, in id order (DEEP, ABYSS, SUMMIT): what the page
+/// Which depth bets a settled outcome wins, in id order (LOW, FOOT, SUMMIT): what the page
 /// stages from the record's four bytes. `None` for bytes that are not a deal.
 pub fn depth_of(outcome: &[u8]) -> Option<[bool; 3]> {
     let d = deal_of(outcome)?;
@@ -209,7 +209,7 @@ impl Game for DragonTiger {
                 label: label.to_string(),
                 mnemonic: mnemonic.to_string(),
                 wager: l.wager,
-                // The most a unit wins, rounded up: DEEP's 23:10 is held as 3, SUMMIT's 109:20 as 6.
+                // The most a unit wins, rounded up: LOW's 23:10 is held as 3, SUMMIT's 109:20 as 6.
                 pays: n.div_ceil(d),
                 ratio: (d != 1).then_some((n, d)),
                 half_on_tie: false,
