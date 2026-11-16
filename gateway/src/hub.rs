@@ -17,7 +17,7 @@ use mine_node::{
 use mine_registry::{registry::Event as RegEvent, Stage};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -107,6 +107,11 @@ pub const PASSKEY_SUBMIT_READS: u32 = 10;
 
 /// The most leaves one subscription may watch.
 pub const MAX_WATCH: usize = 6;
+
+/// The most bytes of one request line on the TCP front, as [`ws::MAX_MESSAGE`] bounds a
+/// WebSocket message: a request is a few hundred bytes, and a line past this ends the
+/// connection rather than being held in memory.
+pub const MAX_LINE: usize = 64 * 1024;
 
 /// What the gateway has counted, for the measurements.
 #[derive(Default)]
@@ -470,17 +475,22 @@ impl Hub {
         let kind = request.get("t").and_then(Json::as_str)?;
         if kind == "submit" {
             let bytes = request.get("tx").and_then(Json::as_str).and_then(parse_hex);
-            // A passkey's signature is counted against the connection before it is checked.
+            // Every submit is counted against the connection's reads before anything is
+            // verified: anyone can send bytes, and a signature check costs whether or not it
+            // passes. A passkey's is counted at its weight; any other at one read.
             let costly = bytes
                 .as_deref()
                 .and_then(Tx::decode)
                 .is_some_and(|tx| tx.passkey_checks() > 0);
-            if costly {
-                let limit = self.chain().config.node.reads_per_ten_seconds;
-                if !reads.take_many(PASSKEY_SUBMIT_READS, limit, now) {
-                    self.counters.throttled.fetch_add(1, Ordering::Relaxed);
-                    return refused("gateway/quota");
-                }
+            let limit = self.chain().config.node.reads_per_ten_seconds;
+            let admitted = if costly {
+                reads.take_many(PASSKEY_SUBMIT_READS, limit, now)
+            } else {
+                reads.take(limit, now)
+            };
+            if !admitted {
+                self.counters.throttled.fetch_add(1, Ordering::Relaxed);
+                return refused("gateway/quota");
             }
             return match bytes
                 .ok_or("gateway/bad-transaction")
@@ -562,7 +572,9 @@ impl Hub {
                         Json::from(
                             account
                                 .map_or(0, |a| {
-                                    mine_node::kcodec::spendable(a.mine, a.fresh, a.in_play, a.checked)
+                                    mine_node::kcodec::spendable(
+                                        a.mine, a.fresh, a.in_play, a.checked,
+                                    )
                                 })
                                 .to_string(),
                         ),
@@ -809,8 +821,20 @@ impl Hub {
                 });
         }
         let mut reads = Allowance::new(Instant::now());
-        for line in BufReader::new(read).lines() {
-            let Ok(line) = line else { break };
+        let mut reader = BufReader::new(read);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let Ok(n) = reader
+                .by_ref()
+                .take(MAX_LINE as u64 + 1)
+                .read_line(&mut line)
+            else {
+                break;
+            };
+            if n == 0 || line.len() > MAX_LINE {
+                break;
+            }
             let Ok(request) = Json::parse(&line) else {
                 continue;
             };

@@ -1047,14 +1047,13 @@ fn an_owners_proof_is_answered_with_its_reason_and_counted_by_the_owner() {
         let (checked, after) = codes.split_at(most as usize);
         assert!(checked.iter().all(|c| c == "gateway/not-an-owner"));
         assert!(after.iter().all(|c| c == "gateway/quota"));
-        // An ordinary transaction costs the connection nothing of its reads.
+        // An ordinary transaction costs the connection one read, like any other request:
+        // a signature is checked whether or not it passes, so it is counted before it is.
+        let mut reads = Allowance::new(now);
         let plain = Tx::sign(&chain_id, &payer, 99, call()).encode();
         let ask = Json::obj([("t", Json::from("submit")), ("tx", Json::from(hex(&plain)))]);
         let reply = hub.answer(&ask, &connection, &mut reads, now).unwrap();
-        assert_ne!(
-            reply.get("code").and_then(Json::as_str),
-            Some("gateway/quota")
-        );
+        assert_eq!(reply.get("t").and_then(Json::as_str), Some("submitted"));
     }
     // What a page asks about the account's owners.
     let mut reads = Allowance::new(now);
@@ -1555,6 +1554,52 @@ fn the_house_and_an_accounts_edge_are_served_with_the_keys_that_prove_them() {
             .and_then(Json::as_arr)
             .map(|r| r.len()),
         Some(1)
+    );
+}
+
+/// Every `submit` is counted against the connection's reads, passkey-signed or not: a request
+/// whose signature fails still costs the gateway a verification, so it must cost the connection
+/// something (`hub.rs`, the reads allowance; `docs/build/reviews/gateway-limits.md`).
+#[test]
+fn submits_are_counted_against_the_connections_reads() {
+    let local = local(4);
+    let chain = Sim::new(local.clone()).chain.clone();
+    let hub = Hub::new(chain.clone());
+    let key = local.player_key(0);
+    let mut tx = Tx::sign(
+        &chain.config.chain_id,
+        &key,
+        0,
+        Call::Kernel(TxBody::CancelWaiting),
+    );
+    tx.signature[0] ^= 0xFF;
+    let tx = hex(&tx.encode());
+    let sub = subscription();
+    let mut reads = Allowance::new(Instant::now());
+    let mut ask = |hub: &Hub| {
+        hub.answer(
+            &Json::obj([("t", Json::from("submit")), ("tx", Json::from(tx.clone()))]),
+            &sub,
+            &mut reads,
+            Instant::now(),
+        )
+        .unwrap()
+    };
+    for _ in 0..chain.config.node.reads_per_ten_seconds {
+        assert_eq!(
+            ask(&hub).get("code").and_then(Json::as_str),
+            Some("gateway/bad-transaction")
+        );
+    }
+    assert_eq!(
+        ask(&hub).get("code").and_then(Json::as_str),
+        Some("gateway/quota")
+    );
+    assert_eq!(
+        hub.counters
+            .throttled
+            .load(std::sync::atomic::Ordering::Relaxed),
+        1
     );
 }
 
