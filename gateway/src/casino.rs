@@ -42,6 +42,15 @@ pub fn presence_events(p: &Published) -> Vec<Json> {
         }
         Json::obj(pairs)
     };
+    // The Hearth's own acts are kindness, not a table's: they carry no game, so a game's read
+    // never shows them and the all-games read does (`docs/build/SOCIAL-LAYER.md`).
+    let hearth = |is: &str, account: &AccountId| {
+        Json::obj([
+            ("height", num(height)),
+            ("is", Json::from(is)),
+            ("account", Json::from(hex(&account.0))),
+        ])
+    };
     let mut out = Vec::new();
     for e in &p.chain.houses.events {
         match e {
@@ -63,6 +72,17 @@ pub fn presence_events(p: &Published) -> Vec<Json> {
             if *won > 0 {
                 out.push(event(*game, "jackpot", account, None));
             }
+        }
+        // The Hearth: a gift given or taken, light left for the close, light shared at it.
+        let kind = match n {
+            Note::Kernel(Effect::HearthGiven { account, .. }) => Some(("given", account)),
+            Note::Kernel(Effect::HearthTaken { account, .. }) => Some(("taken", account)),
+            Note::Kernel(Effect::HearthLeft { account, .. }) => Some(("left", account)),
+            Note::Kernel(Effect::HearthShared { account, .. }) => Some(("shared", account)),
+            _ => None,
+        };
+        if let Some((is, account)) = kind {
+            out.push(hearth(is, account));
         }
     }
     // A tip at a casino game: a transfer of MINE that landed with the game's tag.
@@ -136,31 +156,39 @@ impl Casino {
 
     /// The `presence` read: who is present at a casino game now (an account with a book accepted
     /// or settled there in the last `PRESENT_MS`, by the casino layer's leaf, with its key) and
-    /// the game's latest presence events, newest first. No amount.
-    pub fn presence(&self, chain: &Chain, game: GameId) -> Json {
+    /// the game's latest presence events, newest first. `game` None asks every game at once —
+    /// the social layer's feed — and the Hearth's acts, which name no game. No amount.
+    pub fn presence(&self, chain: &Chain, game: Option<GameId>) -> Json {
         let now = chain.kernel.time_ms;
-        let here = chain
-            .houses
-            .present_at(game, now)
-            .into_iter()
-            .map(|(a, p)| {
-                Json::obj([
-                    ("account", Json::from(hex(&a.0))),
-                    ("acceptedHeight", num(p.accepted_height)),
-                    ("settledHeight", num(p.settled_height)),
-                    ("seenMs", Json::from(p.seen_ms.to_string())),
-                    (
-                        "key",
-                        Json::from(hex(&exec::house_key(&mine_house::state::presence_key(&a)))),
-                    ),
-                ])
-            });
+        let here = game.map_or_else(Vec::new, |game| {
+            chain
+                .houses
+                .present_at(game, now)
+                .into_iter()
+                .map(|(a, p)| {
+                    Json::obj([
+                        ("account", Json::from(hex(&a.0))),
+                        ("acceptedHeight", num(p.accepted_height)),
+                        ("settledHeight", num(p.settled_height)),
+                        ("seenMs", Json::from(p.seen_ms.to_string())),
+                        (
+                            "key",
+                            Json::from(hex(&exec::house_key(&mine_house::state::presence_key(&a)))),
+                        ),
+                    ])
+                })
+                .collect()
+        });
         let recent = self
             .presence
             .lock()
             .unwrap()
             .iter()
-            .filter(|e| e.get("game").and_then(Json::as_int) == Some(i64::from(game.0)))
+            .filter(|e| {
+                game.map_or(true, |g| {
+                    e.get("game").and_then(Json::as_int) == Some(i64::from(g.0))
+                })
+            })
             .take(64)
             .cloned()
             .collect();
@@ -168,9 +196,12 @@ impl Casino {
             ("t", Json::from("presence")),
             ("height", num(chain.kernel.height)),
             ("timeMs", Json::from(now.to_string())),
-            ("game", num(game.0)),
+            (
+                "game",
+                game.map_or(Json::Null, |g| num(g.0)),
+            ),
             ("presentMs", Json::from(mine_house::state::PRESENT_MS.to_string())),
-            ("present", Json::Arr(here.collect())),
+            ("present", Json::Arr(here)),
             ("recent", Json::Arr(recent)),
             ("source", Json::from("present: the casino layer's leaves; recent: the gateway's count of the blocks it saw")),
         ])
