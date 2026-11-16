@@ -465,7 +465,7 @@ fn a_session_key_pays_for_the_books_it_joins_and_presses_only_its_own() {
         grant: KeyGrant {
             key: skey,
             scope: PLAY,
-            limit: 30 * MINE,
+            limit: 100 * MINE,
             tips: 0,
             expires: height + 5_000,
         },
@@ -493,8 +493,7 @@ fn a_session_key_pays_for_the_books_it_joins_and_presses_only_its_own() {
     };
     let mut pressed_own = false;
     for _ in 0..30 {
-        // The owner opens a hand; the key joins it with a Come (its day counts the Come's stake
-        // and odds) and a YES PRESSING.
+        // The owner opens a hand; the key joins it with a Come and a YES PRESSING.
         assert_eq!(
             send(
                 &mut sim,
@@ -508,19 +507,20 @@ fn a_session_key_pays_for_the_books_it_joins_and_presses_only_its_own() {
             continue;
         };
         let before = spent(&sim);
+        // The book counts its stake and feed now; the Come's odds count if the key raises them.
         let joined = [(k::COME, 2 * MINE), (k::PRESSING + 2, MINE)];
         let (ok, why) = by_key(&mut sim, join(hid, &joined), true);
         assert!(ok, "{why}");
         let id = sim.chain.kernel.house.next_round - 1;
         assert_eq!(
             spent(&sim),
-            before + 5 * MINE,
-            "stake and the Come's odds, counted at once"
+            before + 3 * MINE,
+            "the books' stake, counted at once; odds count at the raise"
         );
         // Past the key's limit, a join is refused by the kernel.
-        let (ok, why) = by_key(&mut sim, join(hid, &[(k::FIELD, 26 * MINE)]), true);
+        let (ok, why) = by_key(&mut sim, join(hid, &[(k::FIELD, 150 * MINE)]), true);
         assert!(!ok, "a join counts against the key's limit");
-        assert_eq!(why, "kernel/AllowanceSpent");
+        assert_eq!(why, "kernel/OverLimit");
         // A PRESS on the owner's book by the key is refused; on its own book it may.
         let mut seen_own = false;
         while let Some(h) = settle_down(&mut sim, hid) {
