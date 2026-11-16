@@ -899,6 +899,60 @@ fn a_whole_round_return_restores_the_growth_counted_in_the_current_hour() {
 }
 
 #[test]
+fn returning_remaining_books_keeps_a_settled_rounds_hour_charge() {
+    let mut sim = sim();
+    let a = sim.local.player_key(0);
+    let b = sim.local.player_key(1);
+    let txs = sim.sign(vec![(&a, book(1, MINE)), (&b, book(2, MINE))]);
+    assert!(sim.block(200, txs).receipts.iter().all(|r| r.ok));
+    let first = sim.chain.kernel.house.next_round - 2;
+    let before = &sim.chain.kernel;
+    let charged = before.house.hour_profit;
+
+    let inputs = mine_kernel::BlockInputs {
+        height: before.height + 1,
+        time_ms: before.time_ms + 200,
+        beacon: None,
+        seed: [0; 32],
+        items: vec![mine_kernel::Item::Table(
+            mine_kernel::TableInput::HouseSettle {
+                round: first,
+                returned: 0,
+                jackpot: None,
+            },
+        )],
+    };
+    let (settled, effects) = mine_kernel::apply(before, &inputs);
+    mine_kernel::invariants::check_block(before, &settled, &effects)
+        .expect("the settlement preserves kernel invariants");
+    assert!(effects.iter().any(|effect| matches!(
+        effect,
+        mine_kernel::Effect::HouseSettled { round, .. } if *round == first
+    )));
+    assert_eq!(settled.house_shared[&first].settled, 1);
+
+    let inputs = mine_kernel::BlockInputs {
+        height: settled.height + 1,
+        time_ms: settled.time_ms + 200,
+        beacon: None,
+        seed: [0; 32],
+        items: vec![mine_kernel::Item::Table(
+            mine_kernel::TableInput::HouseReturn { round: first + 1 },
+        )],
+    };
+    let (returned, effects) = mine_kernel::apply(&settled, &inputs);
+    mine_kernel::invariants::check_block(&settled, &returned, &effects)
+        .expect("returning the remaining books preserves kernel invariants");
+    assert!(effects.iter().any(|effect| matches!(
+        effect,
+        mine_kernel::Effect::HouseReturned { round, .. } if *round == first + 1
+    )));
+    assert!(!returned.house_shared.contains_key(&first));
+    assert_eq!(returned.house.hour_profit, charged);
+    assert_eq!(returned.house_tables[&EVERMORE].hour_profit, charged);
+}
+
+#[test]
 fn replacing_the_game_registry_removes_the_old_cycle_leaf_from_the_root() {
     static WITHOUT_LADDER: mine_house::games::Registry = mine_house::games::Registry(&[
         &mine_house::games::roulette::Roulette,
