@@ -513,6 +513,51 @@ fn the_next_window_is_measured_from_the_end_of_the_previous_stair() {
 }
 
 #[test]
+fn a_book_can_join_the_next_window_in_the_block_the_stair_ends() {
+    let mut sim = sim();
+    let first_key = sim.local.player_key(0);
+    let next_key = sim.local.player_key(1);
+    let txs = sim.sign(vec![(&first_key, book(1, MINE))]);
+    assert!(sim.block(200, txs).receipts[0].ok);
+    let first = sim.chain.kernel.house.next_round - 1;
+    while !matches!(
+        sim.chain.houses.cycle(EVERMORE),
+        Some(LadderCycle::Climb { .. })
+    ) {
+        sim.block(200, vec![]);
+    }
+    let mut refused_after_settlement = false;
+    for _ in 0..=TOP {
+        let first_settled = sim.chain.houses.round(first).is_none();
+        let txs = sim.sign(vec![(&next_key, book(1, MINE))]);
+        let out = sim.block(200, txs);
+        if out.receipts[0].ok {
+            let next = sim.chain.kernel.house.next_round - 1;
+            assert_ne!(next, first);
+            assert!(matches!(
+                sim.chain.houses.shared(first).unwrap().stage,
+                Joining::Ended { .. }
+            ));
+            assert_eq!(
+                sim.chain.houses.cycle(EVERMORE),
+                Some(&LadderCycle::Open {
+                    until_ms: sim.time_ms + 15_000,
+                    shared: Some(next),
+                })
+            );
+            assert!(
+                refused_after_settlement,
+                "a book settled while the previous stair was still climbing"
+            );
+            return;
+        }
+        assert_eq!(out.receipts[0].why, "house/not-now");
+        refused_after_settlement |= first_settled;
+    }
+    panic!("stair {first} did not open the next window by its top tread");
+}
+
+#[test]
 fn a_complete_cycle_opens_at_the_end_and_an_empty_window_waits_for_a_book() {
     let mut sim = sim();
     let keys: Vec<_> = (0..4).map(|i| sim.local.player_key(i)).collect();
