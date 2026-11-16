@@ -123,6 +123,7 @@ fn a_table_kept_waiting_by_house_seats_sits_only_beside_a_grants_bound_mine() {
             game: mine_table::games::SKILL_ROULETTE,
             lobby,
             seats,
+            refundable: true,
         })
     };
     let inputs = |item| BlockInputs {

@@ -320,6 +320,10 @@ pub enum TableInput {
         lobby: Lobby,
         /// The keys seated, each with a buy-in held in that lobby.
         seats: Vec<AccountId>,
+        /// Whether the table's buy-ins may go back in full: a sweep, a gap or a fault with no
+        /// completed round returns them. A game whose state can hold private information (poker)
+        /// opens non-refundable: its only terminal input is `SettlePot` (POKER-HEADSUP §6).
+        refundable: bool,
     },
     /// Release a held buy-in in full: three ticks passed without a seat.
     Release {
@@ -334,6 +338,21 @@ pub enum TableInput {
         table: TableId,
         /// One amount for each seat. They must add up to the pool less the rake, less at most the allowed dust.
         split: Vec<Amount>,
+    },
+    /// A poker hand ended (POKER-HEADSUP §6): the pool is divided as the game says, but the rake
+    /// is charged on `pot` — the chips that changed hands — not on the whole pool. `pot: 0` is
+    /// the full-return case (`rake_of(0)` is nothing).
+    SettlePot {
+        /// The table.
+        table: TableId,
+        /// The raked base: the committed chips of both seats after unmatched bets returned.
+        pot: Amount,
+        /// One amount for each seat: its uncommitted stack plus its share of the pot after rake.
+        /// They must add up to the pool less `rake_of(pot)`, less at most the allowed dust.
+        split: Vec<Amount>,
+        /// The attributable-rake ledger: `rake_by_seat[i]` is the rake charged against seat `i`'s
+        /// record, contribution-weighted within the pot. Must sum exactly to the charged rake.
+        rake_by_seat: Vec<Amount>,
     },
     /// The game faulted. With standings, the pool is divided by them, as at the last completed
     /// round; with none, every buy-in is returned in full. Either way the game is suspended.

@@ -15,7 +15,7 @@
 //! a list would compute another root at some later block and stop following; it cannot be made
 //! to accept a state the validators did not sign.
 use crate::entropy::{Commit, Links};
-use crate::games::game;
+use crate::games::{game, BindCtx};
 use crate::rules::Rules;
 use crate::state::{
     Entrant, LobbyState, PendingTick, Seal, SeatState, SeedId, Stage, Stats, Table, Tables,
@@ -438,7 +438,15 @@ fn read_table(r: &mut R<'_>, rules: &Rules) -> Option<Table> {
     // The engine, built as `Tables::open` built it and fed what it was fed.
     let play = game(game_id)?;
     let timing = rules.tiers.get(lobby.tier as usize)?.timing;
-    let mut heat = play.heat(id, n, pool / n as u128, timing, init).ok()?;
+    let bind = BindCtx {
+        chain_id: rules.chain_id,
+        table: id,
+        hand: id,
+        roster: seats.iter().map(|s| s.key.0).collect(),
+    };
+    let mut heat = play
+        .heat(id, n, pool / n as u128, timing, init, &bind)
+        .ok()?;
     let names: Vec<String> = seats.iter().map(|s| hex(&s.key.0[..6])).collect();
     let house: Vec<bool> = seats.iter().map(|s| s.house).collect();
     heat.start(id, &names, &house, started_at).ok()?;

@@ -856,6 +856,7 @@ fn table_input(g: &mut Script, s: &State) -> TableInput {
                 game: GameId(g.below(3) as u32),
                 lobby,
                 seats,
+                refundable: g.below(4) != 0,
             }
         }
         3..=5 => {
@@ -873,8 +874,16 @@ fn table_input(g: &mut Script, s: &State) -> TableInput {
                     table: *id,
                     standings: if g.below(2) == 0 { None } else { Some(split) },
                 }
-            } else {
+            } else if table.refundable || g.below(2) == 0 {
                 TableInput::Settle { table: *id, split }
+            } else {
+                let pot = table.pool.min(split.iter().sum::<Amount>());
+                TableInput::SettlePot {
+                    table: *id,
+                    pot,
+                    split,
+                    rake_by_seat: vec![0; table.seats.len()],
+                }
             }
         }
         6 | 7 => {

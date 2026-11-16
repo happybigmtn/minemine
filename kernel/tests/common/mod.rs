@@ -162,6 +162,7 @@ pub fn open(table: u64, game: u32, lobby: Lobby, seats: &[AccountId]) -> Item {
         game: GameId(game),
         lobby,
         seats: seats.to_vec(),
+        refundable: true,
     })
 }
 

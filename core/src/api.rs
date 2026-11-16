@@ -524,6 +524,27 @@ pub struct SeatRange {
     pub default: usize,
 }
 
+/// A game's own settlement at a table that pays a pot, not places (POKER-HEADSUP §6). When a
+/// heat's terminal state carries one, the table layer emits `TableInput::SettlePot` with it —
+/// the pool is divided as the game says, the rake charged on `pot`, the chips that changed
+/// hands. None for a game that settles by place, and the `Settle` input stays as it was.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CashOut {
+    /// The raked base: the chips that changed hands (committed chips of both seats after
+    /// unmatched bets returned). 0 returns every buy-in in full.
+    pub pot: u128,
+    /// Each seat's payout before the rake lands: its uncommitted stack plus its share of the
+    /// pot. Sums to the pool.
+    pub gross: Vec<u128>,
+    /// Each seat's share of `pot`: the weights the table layer denominates the rake's cost to
+    /// payouts in — the rake is charged out of the pot, against the seats that take it. Sums
+    /// to `pot`.
+    pub pot_shares: Vec<u128>,
+    /// Each seat's contribution into `pot`: the weights `rake_by_seat` is denominated in — the
+    /// seat's own record of the rake its committed chips funded. Sums to `pot`.
+    pub weights: Vec<u128>,
+}
+
 /// A game. Pure and deterministic: the same config, actions and randomness give the same state on
 /// every machine. Strategy presets are not part of it: a table's house strategy is the chain's own
 /// (`chain/skill/src/house.rs`).
@@ -570,4 +591,9 @@ pub trait GameModule {
     }
     /// The whole state as JSON, for conformance checks and state hashes.
     fn state_json(&self, state: &Self::State) -> Json;
+    /// The game's own settlement once the heat is over, where it pays a pot rather than places
+    /// (POKER-HEADSUP §6). None for a game that settles by place.
+    fn cash_out(&self, _state: &Self::State) -> Option<CashOut> {
+        None
+    }
 }

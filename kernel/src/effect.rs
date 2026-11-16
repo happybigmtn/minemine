@@ -281,6 +281,27 @@ pub enum Effect {
         /// Whether this was a fault paid by the last standings.
         fault: bool,
     },
+    /// A poker table's pool paid: `paid + burned + places + stakers` is the pool, and the rake
+    /// (`burned + places + stakers`, dust aside) is charged on `pot`, the chips that changed
+    /// hands. `rake_by_seat` is the per-seat attribution the settlement carried.
+    PotPaid {
+        /// The table.
+        table: TableId,
+        /// The pool it held.
+        pool: Amount,
+        /// The raked base: the chips that changed hands.
+        pot: Amount,
+        /// What the seats were paid in all.
+        paid: Amount,
+        /// What was burned: the rake's burn part and the dust.
+        burned: Amount,
+        /// What went to validators' places.
+        places: Amount,
+        /// What went to stakers.
+        stakers: Amount,
+        /// `rake_by_seat[i]` is the rake charged against seat `i`'s record.
+        rake_by_seat: Vec<Amount>,
+    },
     /// A table's buy-ins went back in full.
     TableReturned {
         /// The table.

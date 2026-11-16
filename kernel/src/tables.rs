@@ -5,7 +5,7 @@
 use crate::effect::{Effect, Refusal, Returned};
 use crate::instruct;
 use crate::num::{add, part, Amount};
-use crate::rules::{divide_pool, Division};
+use crate::rules::{divide, divide_pool, rake_of, Division};
 use crate::state::{Hold, Seat, Session, State, Table};
 use crate::types::{AccountId, GameId, Lobby, Payee, RuleAccount, TableId, TableKind};
 
@@ -187,12 +187,14 @@ pub(crate) fn release(s: &mut State, lobby: Lobby, key: AccountId) -> Result<(),
 }
 
 /// The table layer seats held buy-ins at a new table. Every seat is seated or nothing changes.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn open(
     s: &mut State,
     table: TableId,
     game: GameId,
     lobby: Lobby,
     seats: &[AccountId],
+    refundable: bool,
 ) -> Result<(), Refusal> {
     if table.0 < s.next_table || table.0 == u64::MAX {
         return Err(Refusal::NoSuchTable);
@@ -247,14 +249,19 @@ pub(crate) fn open(
             seats: seated,
             pool,
             opened_ms: s.time_ms,
+            refundable,
         },
     );
     s.next_table = table.0 + 1;
     Ok(())
 }
 
-/// Returns every buy-in of a table in full and removes it.
+/// Returns every buy-in of a table in full and removes it. A non-refundable table (poker) is
+/// never returned: its only way out is `SettlePot`, emitted from the game's own resolution.
 pub(crate) fn return_table(s: &mut State, id: TableId, why: Returned, effects: &mut Vec<Effect>) {
+    if s.tables.get(&id).is_some_and(|t| !t.refundable) {
+        return;
+    }
     if let Some(table) = s.tables.remove(&id) {
         for seat in &table.seats {
             give_back(s, seat.payee, table.buy_in, seat.bound);
@@ -432,6 +439,120 @@ pub(crate) fn settle(
     Ok(())
 }
 
+/// A poker hand's terminal settlement (POKER-HEADSUP §6): the pool is divided as the game says,
+/// the rake charged on `pot` — the chips that changed hands — not on the whole pool.
+///
+/// The kernel checks the same one thing as at any table: the division, with the rake on `pot`,
+/// is exactly the pool (`divide`); `pot` never exceeds the pool; `rake_by_seat` names seats by
+/// position and sums exactly to the charged rake — the seat's own record of rake paid
+/// (`account.rake_paid`). A second settlement finds `NoSuchTable`, as `Settle` does.
+pub(crate) fn settle_pot(
+    s: &mut State,
+    id: TableId,
+    pot: Amount,
+    split: &[Amount],
+    rake_by_seat: &[Amount],
+    effects: &mut Vec<Effect>,
+) -> Result<(), Refusal> {
+    let table = s.tables.get(&id).ok_or(Refusal::NoSuchTable)?;
+    if split.len() != table.seats.len()
+        || rake_by_seat.len() != table.seats.len()
+        || pot > table.pool
+    {
+        return Err(Refusal::SplitDoesNotAddUp);
+    }
+    let pool = table.pool;
+    let p = &s.params;
+    let rake = rake_of(pot, p.rake_burn_bps, p.rake_places_bps, p.rake_stakers_bps);
+    let Division {
+        paid,
+        burned,
+        dust,
+        places,
+        stakers,
+    } = divide(pool, rake, split, p.dust_per_seat)?;
+    let taken = add(add(burned, places), stakers);
+    if rake_by_seat.iter().try_fold(0u128, |s, r| s.checked_add(*r)) != Some(taken) {
+        return Err(Refusal::SplitDoesNotAddUp);
+    }
+    let table = match s.tables.remove(&id) {
+        Some(table) => table,
+        None => return Err(Refusal::NoSuchTable),
+    };
+    let (week, today) = (s.day / 7, s.day + 1);
+    let enough = s.params.newcomer_week_heats.max(1);
+    // As at `settle`: what the bot pool itself won or lost, and the attribution ledger a kept
+    // newcomer reads, written the same way so a poker table counts like any other.
+    let (mut house_in, mut house_out, mut lost, mut won) = (0, 0, 0, 0);
+    for (seat, paid) in table.seats.iter().zip(split) {
+        if seat.payee == Payee::Bots {
+            house_in = add(house_in, table.buy_in);
+            house_out = add(house_out, *paid);
+        } else {
+            lost = add(lost, table.buy_in.saturating_sub(*paid));
+            won = add(won, paid.saturating_sub(table.buy_in));
+        }
+    }
+    let (pool_won, pool_lost) = (
+        house_out.saturating_sub(house_in).min(lost),
+        house_in.saturating_sub(house_out).min(won),
+    );
+    for ((seat, paid), rake_paid) in table.seats.iter().zip(split).zip(rake_by_seat) {
+        let Some(who) = earner(s, seat.payee) else {
+            continue;
+        };
+        if table.kind != TableKind::Room {
+            let played = s.revenue.played_today.get(&who).copied().unwrap_or(0);
+            s.revenue
+                .played_today
+                .insert(who, add(played, table.buy_in));
+            let to_pool =
+                crate::rules::share_of(pool_won, table.buy_in.saturating_sub(*paid), lost);
+            let from_pool =
+                crate::rules::share_of(pool_lost, paid.saturating_sub(table.buy_in), won);
+            if to_pool > 0 || from_pool > 0 {
+                let account = s.account(who);
+                account.lost_to_pool = add(account.lost_to_pool, to_pool);
+                account.won_from_pool = add(account.won_from_pool, from_pool);
+            }
+        }
+        let account = s.account(who);
+        if table.kind != TableKind::Room && account.active_day == 0 {
+            account.active_day = today;
+        }
+        // The seat's own record of rake actually paid: the attributed amount, at any table kind
+        // — `rake_by_seat` is the hand's own ledger, not a place-split estimate.
+        account.rake_paid = add(account.rake_paid, *rake_paid);
+        if table.kind == TableKind::Batched {
+            account.credits = add(account.credits, table.buy_in);
+            let weeks = crate::rules::weeks_played(account.play_weeks, account.play_week, week);
+            if account.play_week != week {
+                account.week_heats = 0;
+            }
+            account.week_heats = account.week_heats.saturating_add(1);
+            account.play_week = week;
+            account.play_weeks = weeks | (account.week_heats >= enough) as u8;
+        }
+    }
+    for (seat, amount) in table.seats.iter().zip(split) {
+        pay(s, seat.payee, *amount, effects);
+    }
+    s.burn(add(burned, dust));
+    s.rule_add(RuleAccount::Places, places);
+    s.revenue.mine_today = add(s.revenue.mine_today, stakers);
+    effects.push(Effect::PotPaid {
+        table: id,
+        pool,
+        pot,
+        paid,
+        burned: add(burned, dust),
+        places,
+        stakers,
+        rake_by_seat: rake_by_seat.to_vec(),
+    });
+    Ok(())
+}
+
 /// A game faulted: pay by the last standings, or return everything if no round was completed, and
 /// suspend the game until a release (invariant 8).
 pub(crate) fn fault(
@@ -440,10 +561,23 @@ pub(crate) fn fault(
     standings: Option<&[Amount]>,
     effects: &mut Vec<Effect>,
 ) -> Result<(), Refusal> {
-    let game = s.tables.get(&id).ok_or(Refusal::NoSuchTable)?.game;
+    let table = s.tables.get(&id).ok_or(Refusal::NoSuchTable)?;
+    let (game, refundable) = (table.game, table.refundable);
     match standings {
-        Some(split) => settle(s, id, split, true, effects)?,
-        None => return_table(s, id, Returned::Fault, effects),
+        Some(split) => {
+            if !refundable {
+                // A non-refundable table resolves only through `SettlePot`; a fault split by
+                // place can never name it.
+                return Err(Refusal::NotAllowed);
+            }
+            settle(s, id, split, true, effects)?
+        }
+        None => {
+            if !refundable {
+                return Err(Refusal::NotAllowed);
+            }
+            return_table(s, id, Returned::Fault, effects)
+        }
     }
     s.suspended.insert(game);
     Ok(())
@@ -459,10 +593,14 @@ pub(crate) fn sweep(s: &mut State, gap: bool, effects: &mut Vec<Effect>) {
         }
         return;
     }
-    // Table numbers rise with time, so the oldest tables come first and the walk stops at the
-    // first one young enough.
+    // Table numbers rise with time, so the oldest refundable tables come first and the walk
+    // stops at the first one young enough. A non-refundable table's only way out is `SettlePot`.
     loop {
-        let oldest = s.tables.iter().next().map(|(id, t)| (*id, t.opened_ms));
+        let oldest = s
+            .tables
+            .iter()
+            .find(|(_, t)| t.refundable)
+            .map(|(id, t)| (*id, t.opened_ms));
         match oldest {
             Some((id, opened_ms))
                 if s.time_ms - opened_ms.min(s.time_ms) > s.params.table_max_ms =>

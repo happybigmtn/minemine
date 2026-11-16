@@ -1031,7 +1031,8 @@ fn table(
             game,
             lobby,
             seats,
-        } => tables::open(s, *table, *game, *lobby, seats),
+            refundable,
+        } => tables::open(s, *table, *game, *lobby, seats, *refundable),
         TableInput::Release { lobby, key } => tables::release(s, *lobby, *key),
         TableInput::HouseSettle {
             round,
@@ -1050,6 +1051,12 @@ fn table(
             crate::house::give_back(s, *round, crate::effect::Returned::House, fx)
         }
         TableInput::Settle { table, split } => tables::settle(s, *table, split, false, fx),
+        TableInput::SettlePot {
+            table,
+            pot,
+            split,
+            rake_by_seat,
+        } => tables::settle_pot(s, *table, *pot, split, rake_by_seat, fx),
         TableInput::Fault { table, standings } => {
             tables::fault(s, *table, standings.as_deref(), fx)
         }

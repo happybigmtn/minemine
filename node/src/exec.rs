@@ -818,7 +818,11 @@ impl Genesis {
             node: self.node,
             wallet: self.wallet.clone(),
         };
-        let mut tables = Tables::new(self.table_rules.clone());
+        // The chain's identity binds every poker hand's transcript (POKER-HEADSUP §4.4); it is
+        // set here, not in `table_rules`, because it derives from the genesis the rules feed.
+        let mut table_rules = self.table_rules.clone();
+        table_rules.chain_id = chain_id;
+        let mut tables = Tables::new(table_rules);
         tables.take_dirty();
         let mining = Mining::genesis(&chain_id, &Clock::of(&self.params), head.time_ms);
         let mut chain = Chain {

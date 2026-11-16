@@ -997,6 +997,42 @@ pub fn check_block(before: &State, after: &State, effects: &[Effect]) -> Result<
                 }
                 burned = add(burned, *b);
             }
+            Effect::PotPaid {
+                table,
+                pool,
+                pot,
+                paid,
+                burned: b,
+                places,
+                stakers,
+                rake_by_seat,
+            } => {
+                // 7, for a pot-paid table: exactly the pool, the rake charged on the pot (the
+                // chips that changed hands — POKER-HEADSUP §6), and the per-seat ledger
+                // accounting for all of it.
+                let exact = add(add(*paid, *b), add(*places, *stakers)) == *pool;
+                let rake = *places == part(*pot, p.rake_places_bps)
+                    && *stakers == part(*pot, p.rake_stakers_bps)
+                    && *b >= part(*pot, p.rake_burn_bps);
+                let dust = *b - part(*pot, p.rake_burn_bps).min(*b);
+                let seats = before
+                    .tables
+                    .get(table)
+                    .map_or(p.max_seats as usize, |t| t.seats.len());
+                let ledger = rake_by_seat.len() == seats
+                    && rake_by_seat.iter().try_fold(0u128, |s, r| s.checked_add(*r))
+                        == Some(add(add(*b, *places), *stakers));
+                if *pot > *pool
+                    || !exact
+                    || !rake
+                    || !ledger
+                    || dust > p.dust_per_seat * seats as Amount
+                    || after.tables.contains_key(table)
+                {
+                    return Err(Breach::TablePayment(*table));
+                }
+                burned = add(burned, *b);
+            }
             Effect::TableReturned { table, .. } => {
                 if after.tables.contains_key(table) {
                     return Err(Breach::Wall(*table));
@@ -1348,7 +1384,7 @@ pub fn check_block(before: &State, after: &State, effects: &[Effect]) -> Result<
             Some(same) if same == table => {}
             Some(_) => return Err(Breach::Wall(*id)),
             None => {
-                let accounted = effects.iter().any(|e| matches!(e, Effect::TablePaid { table, .. } | Effect::TableReturned { table, .. } if table == id));
+                let accounted = effects.iter().any(|e| matches!(e, Effect::TablePaid { table, .. } | Effect::TableReturned { table, .. } | Effect::PotPaid { table, .. } if table == id));
                 if !accounted {
                     return Err(Breach::Wall(*id));
                 }

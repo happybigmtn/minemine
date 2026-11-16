@@ -1189,6 +1189,7 @@ pub fn table(t: &Table) -> Vec<u8> {
         game,
         lobby: from,
         kind,
+        refundable,
         buy_in,
         seats,
         pool,
@@ -1202,6 +1203,7 @@ pub fn table(t: &Table) -> Vec<u8> {
         TableKind::Batched => 1,
         TableKind::Room => 2,
     });
+    w.u8(*refundable as u8);
     w.u128(*buy_in);
     w.count(seats.len());
     for seat in seats {
@@ -1602,6 +1604,11 @@ pub fn read_table(leaf: &[u8]) -> Option<Table> {
         2 => TableKind::Room,
         _ => return None,
     };
+    let refundable = match r.u8()? {
+        0 => false,
+        1 => true,
+        _ => return None,
+    };
     let buy_in = r.u128()?;
     let mut seats = Vec::new();
     for _ in 0..r.count_of(32 + 1 + 16)? {
@@ -1615,6 +1622,7 @@ pub fn read_table(leaf: &[u8]) -> Option<Table> {
         game,
         lobby,
         kind,
+        refundable,
         buy_in,
         seats,
         pool: r.u128()?,
