@@ -922,7 +922,7 @@ pub fn span(list: &[Bet], shown: &[u8]) -> Option<Json> {
     };
     let t = s::replay(list, shown)?;
     let card = |p: u16| {
-        let c = card_at(p);
+        let c = card_at(u32::from(p));
         Json::obj([
             ("pos", Json::Int(i64::from(p))),
             ("rank", Json::Int(i64::from(c.rank))),

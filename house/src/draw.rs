@@ -71,7 +71,7 @@ fn int_in(domain: &[u8], seed: &Hash, round: u64, step: u32, i: u32, n: u128) ->
 }
 
 /// The card at position `x` of an ordered shoe: rank `x mod 13 + 1`, suit `(x div 13) mod 4`.
-pub fn card_at(x: u16) -> Card {
+pub fn card_at(x: u32) -> Card {
     Card {
         rank: (x % 13) as u8 + 1,
         suit: ((x / 13) % 4) as u8,
@@ -177,10 +177,12 @@ impl Draws {
     /// The next card of a fresh shoe of `decks` decks, dealt after the positions in `shown`
     /// (the cards the round has already shown, from earlier steps or this one): uniform over the
     /// positions not yet dealt. The new position is added to `shown`, and its card returned.
-    pub fn card(&mut self, decks: u16, shown: &mut Vec<u16>) -> Card {
+    /// Positions are u32: a shoe of `52 * decks` cards always fits (`decks` is u16).
+    pub fn card(&mut self, decks: u16, shown: &mut Vec<u32>) -> Card {
         let size = 52 * u128::from(decks);
         assert!(shown.len() < size as usize, "the shoe is not empty");
-        let mut x = self.int(size - shown.len() as u128) as u16;
+        // Below `size`, which is at most 52 * u16::MAX: the cast cannot wrap.
+        let mut x = self.int(size - shown.len() as u128) as u32;
         // The x-th free position: step over every dealt one at or below it, smallest first.
         let mut dealt = shown.clone();
         dealt.sort_unstable();
