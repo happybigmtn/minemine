@@ -417,7 +417,9 @@ impl Agent {
     }
 
     /// Send a kernel transaction and wait until a finalized block carries it. Returns whether
-    /// it was carried out.
+    /// it was carried out. A submit the gateway refuses outright, a connection that drops, or a
+    /// transaction no block ever carries — refused past admission or stuck behind a nonce gap —
+    /// ends the wait instead of holding it forever.
     pub fn kernel(&mut self, body: TxBody) -> bool {
         self.sync_nonce();
         self.conn.send(Json::obj([("t", Json::from("sub"))]));
@@ -427,16 +429,26 @@ impl Agent {
             ("t", Json::from("submit")),
             ("tx", Json::from(hex(&tx.encode()))),
         ]));
+        let until = Instant::now() + Duration::from_secs(600);
         loop {
-            let Some(message) = self.conn.until("block") else {
+            if Instant::now() > until {
+                return false;
+            }
+            let Some(message) = self.conn.recv() else {
                 return false;
             };
-            for tx in message.get("txs").and_then(Json::as_arr).unwrap_or(&[]) {
-                if let Some((got, ok, _)) = receipt(tx) {
-                    if got == id {
-                        return ok;
+            match message.get("t").and_then(Json::as_str) {
+                Some("refused") => return false,
+                Some("block") => {
+                    for tx in message.get("txs").and_then(Json::as_arr).unwrap_or(&[]) {
+                        if let Some((got, ok, _)) = receipt(tx) {
+                            if got == id {
+                                return ok;
+                            }
+                        }
                     }
                 }
+                _ => {}
             }
         }
     }
