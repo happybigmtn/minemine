@@ -1222,9 +1222,15 @@ impl Game for Craps {
                 let b = bet_of(kind).expect("every id names a bet");
                 let (label, mnemonic) = names(b);
                 let (n, d) = b.best_ratio();
-                // The most a unit can win, odds included, rounded up: the largest stake of a bet is
-                // the headroom over it.
-                let unit = 1_000_000u128;
+                // The most a unit can win, odds and presses included, rounded up: the largest stake
+                // of a bet is the headroom over it. A YES PRESSING is priced at a stake that every
+                // pressed amount divides (9 MINE): its presses go up in whole 0.01 MINE, and at any
+                // stake they win no more per unit than there.
+                let unit = if matches!(b, Ridge::Press(_)) {
+                    900 * crate::games::QUANTUM
+                } else {
+                    1_000_000u128
+                };
                 let pays = best_win(b, unit).expect("small").div_ceil(unit);
                 Entry {
                     kind,

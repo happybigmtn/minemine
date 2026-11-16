@@ -452,9 +452,6 @@ pub fn hand(h: &Hand) -> Json {
             "untilMs",
             h.until_ms.map_or(Json::Null, |t| Json::Str(t.to_string())),
         ),
-        // A bonus bet is open only to a new hand, before its first roll: never to a book that
-        // joins this one.
-        ("bonusOpen", Json::Bool(false)),
         ("story", story.unwrap_or(Json::Null)),
     ])
 }

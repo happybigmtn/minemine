@@ -518,8 +518,9 @@ fn a_session_key_pays_for_the_books_it_joins_and_presses_only_its_own() {
             "stake and the Come's odds, counted at once"
         );
         // Past the key's limit, a join is refused by the kernel.
-        let (ok, _) = by_key(&mut sim, join(hid, &[(k::FIELD, 26 * MINE)]), true);
+        let (ok, why) = by_key(&mut sim, join(hid, &[(k::FIELD, 26 * MINE)]), true);
         assert!(!ok, "a join counts against the key's limit");
+        assert_eq!(why, "kernel/AllowanceSpent");
         // A PRESS on the owner's book by the key is refused; on its own book it may.
         let mut seen_own = false;
         while let Some(h) = settle_down(&mut sim, hid) {
@@ -693,4 +694,76 @@ fn a_hand_whose_books_all_settled_before_a_seven_out_takes_a_join_for_a_while() 
         return;
     }
     panic!("every hand sevened out");
+}
+
+#[test]
+fn a_snapshot_keeps_a_hand_its_joined_round_a_roll_in_flight_and_the_last_hand() {
+    let mut sim = sim();
+    let player = sim.local.player_key(2);
+    let who = account(&player);
+    // A finished hand first: a YES 6 alone, left until its hand is the account's last.
+    assert_eq!(send(&mut sim, &player, book(&[(k::YES + 2, MINE)])), "");
+    let first = sim.chain.kernel.house.next_round - 1;
+    while let Some(_) = settle_down(&mut sim, first) {
+        let r = sim.chain.houses.round(first).unwrap().clone();
+        assert_eq!(send(&mut sim, &player, act(first, r.step, ROLL)), "");
+    }
+    for _ in 0..4 {
+        sim.block(200, vec![]);
+    }
+    sim.block(HAND_IDLE_MS + 1, vec![]);
+    sim.block(200, vec![]);
+    assert_eq!(sim.chain.houses.last_hand(&who).map(|h| h.id), Some(first));
+    // Then a hand with a joined round and a roll waiting for its seed.
+    for _ in 0..20 {
+        assert_eq!(
+            send(
+                &mut sim,
+                &player,
+                book(&[(k::DONT_PASS, MINE), (k::BEACONS, MINE)])
+            ),
+            ""
+        );
+        let hid = sim.chain.kernel.house.next_round - 1;
+        if settle_down(&mut sim, hid).is_none() {
+            continue;
+        }
+        assert_eq!(
+            send(
+                &mut sim,
+                &player,
+                join(hid, &[(k::COME, MINE), (k::PRESSING, MINE)])
+            ),
+            ""
+        );
+        let id = sim.chain.kernel.house.next_round - 1;
+        settle_down(&mut sim, hid).expect("the hand waits");
+        let r = sim.chain.houses.round(id).unwrap().clone();
+        assert_eq!(send(&mut sim, &player, act(id, r.step, ROLL)), "");
+        let h = sim.chain.houses.hand(hid).unwrap().clone();
+        assert!(h.pending.is_some(), "a roll in flight");
+        let back = sim
+            .chain
+            .restore(&sim.chain.state_bytes())
+            .expect("restores");
+        assert_eq!(back.root(), sim.chain.root());
+        assert_eq!(back.houses.hand(hid), Some(&h));
+        assert_eq!(back.houses.round(id), sim.chain.houses.round(id));
+        assert_eq!(back.houses.round(hid), sim.chain.houses.round(hid));
+        assert_eq!(
+            back.houses.last_hand(&who),
+            sim.chain.houses.last_hand(&who)
+        );
+        assert_eq!(back.kernel.house_rounds[&id].hand, Some(hid));
+        // Every leaf of the hand decodes to what it encodes.
+        let leaf = mine_house::state::encode_hand(&h);
+        assert_eq!(mine_house::state::decode_hand(&leaf), Some(h));
+        let r = sim.chain.houses.round(id).unwrap().clone();
+        assert_eq!(
+            mine_house::state::decode_round(&mine_house::state::encode_round(&r)),
+            Some(r)
+        );
+        return;
+    }
+    panic!("no hand reached a second roll");
 }

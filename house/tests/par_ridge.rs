@@ -1740,3 +1740,44 @@ fn the_sheets_press_reservations_are_the_chains() {
         }
     }
 }
+
+#[test]
+fn a_yes_pressings_catalogue_pays_covers_its_presses_at_every_stake() {
+    // `pays` is what a unit can win at most, rounded up: the largest stake is the headroom over
+    // it, so no legal stake may reserve more per unit.
+    let cat = game().catalogue();
+    for (kind, t) in pressing() {
+        let e = cat.iter().find(|e| e.kind == kind).unwrap();
+        let exact = craps::press_chain(t, P).unwrap();
+        assert_eq!(e.pays, exact.div_ceil(P), "{kind}: its chain, rounded up");
+        let mut stake = games::LEAST_BET;
+        while stake <= 1_000 * mine_kernel::MINE {
+            let w = game()
+                .worst(&[Bet {
+                    kind,
+                    amount: stake,
+                }])
+                .unwrap();
+            assert!(
+                w.max_profit <= e.pays * stake,
+                "{kind} at {stake}: {} over {} per unit",
+                w.max_profit,
+                e.pays
+            );
+            stake = stake * 7 / 3 / games::QUANTUM * games::QUANTUM + games::QUANTUM;
+        }
+    }
+    // Every other bet's `pays` is what it was: its best win and odds, rounded up.
+    for e in cat
+        .iter()
+        .filter(|e| !matches!(craps::bet_of(e.kind), Some(Ridge::Press(_))))
+    {
+        let b = craps::bet_of(e.kind).unwrap();
+        assert_eq!(
+            e.pays,
+            craps::best_win(b, 1_000_000).unwrap().div_ceil(1_000_000),
+            "{}",
+            e.kind
+        );
+    }
+}
