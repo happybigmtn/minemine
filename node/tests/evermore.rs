@@ -550,7 +550,6 @@ fn a_manual_step_off_does_not_cancel_an_automatic_stake() {
                     amount: 2 * MINE,
                 },
             ],
-            hand: None,
         }),
     )]);
     assert!(sim.block(200, txs).receipts[0].ok);
@@ -624,7 +623,6 @@ fn an_automatic_stake_can_finish_before_the_manual_stake() {
                     amount: MINE,
                 },
             ],
-            hand: None,
         }),
     )]);
     assert!(sim.block(200, txs).receipts[0].ok);
@@ -826,7 +824,6 @@ fn a_complete_cycle_opens_at_the_end_and_an_empty_window_waits_for_a_book() {
                         hand: None,
                         game: EVERMORE,
                         bets: bets[i].clone(),
-                        hand: None,
                     }),
                 )
             })
@@ -954,7 +951,6 @@ fn a_winner_can_settle_before_a_hedging_mixed_book_finishes() {
                 amount: MINE,
             },
         ],
-        hand: None,
     });
     let txs = sim.sign(vec![(&a, book(2, MINE)), (&b, hedge)]);
     let out = sim.block(200, txs);
@@ -1089,7 +1085,6 @@ fn a_whole_round_return_restores_the_growth_counted_in_the_current_hour() {
             hand: None,
             game: VANE,
             bets: other_bets,
-            hand: None,
         }),
     )]);
     assert!(sim.block(elapsed, txs).receipts[0].ok);
