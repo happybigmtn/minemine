@@ -45,6 +45,7 @@ mod staking;
 pub mod state;
 pub mod store;
 mod tables;
+pub mod underlier;
 #[cfg(feature = "testkit")]
 pub mod testkit;
 pub mod types;
