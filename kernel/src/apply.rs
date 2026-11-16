@@ -3,7 +3,7 @@
 
 use crate::effect::{Effect, Refusal};
 use crate::input::{BlockInputs, ChainInput, Change, Item, Signed, TableInput, Tx, TxBody};
-use crate::keys::{self, Counted};
+use crate::keys::{self, Cost, Counted};
 use crate::num::{add, Amount};
 use crate::state::{Instructions, Notice, State};
 use crate::types::{AccountId, Asset, Lobby, Owner, PlaceHolder, RuleAccount, TableId};
@@ -544,10 +544,11 @@ fn transact_for(
         }
         account.lane.general += 1;
     }
-    let (limit, tips, scope) = (live.limit, live.tips, live.scope);
-    // The key's nonce, its own count of what it sent this epoch and its day move here, in the
-    // one place a session key's record changes outside `keys::authorise` and `keys::revoke`.
-    let (spent, tipped) = {
+    let scope = live.scope;
+    // The key's nonce, its own count of what it sent this epoch and its day move here; what it
+    // spends and tips is counted by `count_key`, the one other place a session key's record
+    // changes outside `keys::authorise` and `keys::revoke`.
+    {
         let live = session_key(s, who, key)?;
         live.nonce += 1;
         if play {
@@ -565,15 +566,34 @@ fn transact_for(
             live.spent = 0;
             live.tipped = 0;
         }
-        (live.spent, live.tipped)
-    };
+    }
     let (needs, cost) = keys::price(s, &tx.body)?;
     if scope & needs != needs {
         return Err(Refusal::OutOfScope);
     }
+    check_key(s, who, key, cost)?;
+    carry_out(s, tx, Signed::Session(key), fx)?;
+    // Counted only once the transaction's own rule has carried it out: a refusal moved nothing.
+    count_key(s, who, key, cost)
+}
+
+/// Whether what `cost` counts fits the session key's day as it stands now: its own limit or tip
+/// allowance, and, for a key a passkey granted at once, the account's count of every such key
+/// against what one prompt may grant (`keys::Prompted`). A day that has turned counts from
+/// nothing.
+fn check_key(s: &State, who: AccountId, key: AccountId, cost: Cost) -> Result<(), Refusal> {
+    let day = s.key_day();
+    let live = s
+        .keys
+        .get(&who)
+        .and_then(|ring| ring.get(&key))
+        .ok_or(Refusal::NoSuchKey)?;
+    let (spent, tipped) = if live.day == day {
+        (live.spent, live.tipped)
+    } else {
+        (0, 0)
+    };
     let amount = cost.amount;
-    // A key a passkey granted at once is also held, with every other such key of the account,
-    // to what one prompt may grant: the account's count for the day (`keys::Prompted`).
     let (all_spent, all_tipped) = match s.keys.get(&who).map(|ring| ring.prompted) {
         Some(all) if all.day == day => (all.spent, all.tipped),
         _ => (0, 0),
@@ -586,7 +606,7 @@ fn transact_for(
     match cost.kind {
         Counted::Free => {}
         Counted::Spend => {
-            if spent.checked_add(amount).is_none_or(|all| all > limit)
+            if spent.checked_add(amount).is_none_or(|all| all > live.limit)
                 || all_spent
                     .checked_add(amount)
                     .is_none_or(|all| all > most_spent)
@@ -595,7 +615,7 @@ fn transact_for(
             }
         }
         Counted::Tip => {
-            if tipped.checked_add(amount).is_none_or(|all| all > tips)
+            if tipped.checked_add(amount).is_none_or(|all| all > live.tips)
                 || all_tipped
                     .checked_add(amount)
                     .is_none_or(|all| all > most_tipped)
@@ -604,15 +624,26 @@ fn transact_for(
             }
         }
     }
-    carry_out(s, tx, Signed::Session(key), fx)?;
-    // Counted only once the transaction's own rule has carried it out: a refusal moved nothing.
-    let prompted = live.prompted;
+    Ok(())
+}
+
+/// Counts `cost` in the session key's day, and in the account's count of keys a passkey
+/// granted at once, after [`check_key`] passed and the spend was carried out.
+fn count_key(s: &mut State, who: AccountId, key: AccountId, cost: Cost) -> Result<(), Refusal> {
+    let day = s.key_day();
+    let amount = cost.amount;
     let live = session_key(s, who, key)?;
+    if live.day != day {
+        live.day = day;
+        live.spent = 0;
+        live.tipped = 0;
+    }
     match cost.kind {
         Counted::Free => {}
         Counted::Spend => live.spent = add(live.spent, amount),
         Counted::Tip => live.tipped = add(live.tipped, amount),
     }
+    let prompted = live.prompted;
     if prompted && cost.kind != Counted::Free {
         if let Some(ring) = s.keys.get_mut(&who) {
             let all = &mut ring.prompted;
@@ -631,6 +662,32 @@ fn transact_for(
         }
     }
     Ok(())
+}
+
+/// A raise of an open house round (a double, an ODDS), locked from the round's own account. One
+/// a session key sent is new risk the account takes on now, so it counts against that key's day
+/// and terms as they stand at the raise, as a book's stake did at acceptance (the chain digest's
+/// finding 1): a book opened on an earlier day, or under terms since lowered, carries no room
+/// forward. The account's own signature counts against no key.
+fn raise(
+    s: &mut State,
+    round: u64,
+    amount: Amount,
+    key: Option<AccountId>,
+    fx: &mut Vec<Effect>,
+) -> Result<(), Refusal> {
+    let Some(key) = key else {
+        return crate::house::raise(s, round, amount, fx);
+    };
+    let who = s
+        .house_rounds
+        .get(&round)
+        .ok_or(Refusal::HouseRound)?
+        .account;
+    let cost = Cost::spend(amount);
+    check_key(s, who, key, cost)?;
+    crate::house::raise(s, round, amount, fx)?;
+    count_key(s, who, key, cost)
 }
 
 /// The record of a session key that is known to be in its account's ring.
@@ -868,7 +925,7 @@ fn table(s: &mut State, input: &TableInput, fx: &mut Vec<Effect>) -> Result<(), 
         } => crate::house::settle(s, *round, *returned, *jackpot, fx),
         TableInput::HousePool { game, terms } => crate::jackpot::open(s, *game, *terms),
         TableInput::HousePoolEnd { game, pick } => crate::jackpot::end(s, *game, *pick, fx),
-        TableInput::HouseRaise { round, amount } => crate::house::raise(s, *round, *amount, fx),
+        TableInput::HouseRaise { round, amount, key } => raise(s, *round, *amount, *key, fx),
         TableInput::HouseStep {
             round,
             cost,

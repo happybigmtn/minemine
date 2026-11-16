@@ -1372,10 +1372,11 @@ impl Houses {
             return Err("house/not-now");
         }
         let amount = g.raise(&r.bets, r.stake, &r.shown, call.action)?;
-        // A choice that adds to the stake is counted against the day of the key that sent the
-        // book (its `most_stake`): no other session key may make one, or a key limited to a
-        // little could put its owner's MINE at risk behind a book its owner opened (the money
-        // path review, finding 5). The account's own signature always may.
+        // A choice that adds to the stake is counted, when the kernel locks it, against the day
+        // and terms of the key that sends it (the chain digest's finding 1). Only the key that
+        // sent the book may make one: no other session key may, or a key limited to a little
+        // could put its owner's MINE at risk behind a book its owner opened (the money path
+        // review, finding 5). The account's own signature always may.
         if amount > 0 && session.is_some() && session != r.key {
             return Err("house/not-your-key");
         }
@@ -1394,6 +1395,7 @@ impl Houses {
         Ok(Some(TableInput::HouseRaise {
             round: call.round,
             amount,
+            key: session,
         }))
     }
 

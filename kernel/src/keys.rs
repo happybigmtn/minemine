@@ -167,7 +167,7 @@ impl Cost {
         amount: 0,
     };
 
-    fn spend(amount: Amount) -> Cost {
+    pub(crate) fn spend(amount: Amount) -> Cost {
         Cost {
             kind: Counted::Spend,
             amount,
@@ -204,14 +204,14 @@ pub(crate) fn price(s: &State, body: &TxBody) -> Result<(u8, Cost), Refusal> {
         // A tier that does not exist costs nothing here and is refused by its own rule.
         TxBody::Enter { lobby } => (PLAY, Cost::spend(s.buy_in(lobby.tier).unwrap_or(0))),
         TxBody::Leave { .. } => (PLAY, Cost::FREE),
-        // A house book counts against the key's day all it may ever take from the account: its
-        // stake and every raise its later choices may make (GDD decision 143), and the jackpot
-        // feed paid on top of the stake (CASINO-GRILL, the feed and session keys). The feed is
-        // the one the book states; the book is refused unless it is the pool's exact fraction
-        // (`jackpot::check_feed`). A sum past every amount is past every limit.
-        TxBody::HouseBet {
-            most_stake, feed, ..
-        } => (PLAY, Cost::spend(most_stake.saturating_add(*feed))),
+        // A house book counts against the key's day what it takes from the account now: its
+        // stake and the jackpot feed paid on top of it (CASINO-GRILL, the feed and session
+        // keys). The feed is the one the book states; the book is refused unless it is the
+        // pool's exact fraction (`jackpot::check_feed`). Each later raise (a double, an ODDS)
+        // counts when it is made, against the day and terms of the key that sends it
+        // (`apply::raise`; the chain digest's finding 1). A sum past every amount is past every
+        // limit.
+        TxBody::HouseBet { stake, feed, .. } => (PLAY, Cost::spend(stake.saturating_add(*feed))),
         // A claim only brings the account's own accrued MINE into its balance.
         TxBody::HouseClaim => (PLAY, Cost::FREE),
         // A gift to the Hearth is MINE given away, as a tip is; a take only brings in what the

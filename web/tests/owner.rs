@@ -9,7 +9,7 @@ use mine_node::{
     wallet::{self, soft::Passkey, WalletRules},
 };
 use mine_web::{
-    page::{owner, Page},
+    page::{owner, Page, PasskeyAssertion},
     phrase,
     session::public_of,
 };
@@ -203,6 +203,35 @@ fn a_session_with_no_key_of_the_account_has_owners_sign_outside_it() {
         Ok(())
     );
     assert_eq!(tx.signer, account);
+
+    // The passkey signs the last height as part of the challenge, not just the call and nonce.
+    let until = 123;
+    let message = Json::parse(&page.owner_message_until(&call, 0, Some(until)).unwrap()).unwrap();
+    let challenge: [u8; 32] = parse_hex(message.get("challenge").unwrap().as_str().unwrap())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let assertion = passkey.assert("prrp.fun", "https://prrp.fun", &challenge);
+    let signed = page
+        .owner_tx_passkey_until(
+            &call,
+            0,
+            &hex(&pk),
+            PasskeyAssertion {
+                auth_data: &hex(&assertion.auth_data),
+                client_data: &hex(&assertion.client_data),
+                signature: &hex(&der_of(&assertion.signature, false)),
+            },
+            Some(until),
+        )
+        .unwrap();
+    let signed = Json::parse(&signed).unwrap();
+    let mut bounded =
+        Tx::decode(&parse_hex(signed.get("tx").unwrap().as_str().unwrap()).unwrap()).unwrap();
+    assert_eq!(bounded.until, Some(until));
+    assert!(bounded.verify(&chain.config.chain_id, &WalletRules::settled()));
+    bounded.until = Some(until + 1);
+    assert!(!bounded.verify(&chain.config.chain_id, &WalletRules::settled()));
 
     // A secret phrase's key signs as an owner of the same account, under the owner's namespace.
     let words = phrase::words(&[5; 16]);

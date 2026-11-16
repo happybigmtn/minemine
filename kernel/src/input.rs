@@ -339,13 +339,15 @@ pub enum TableInput {
     },
     /// A player's signed choice in an open house round adds to its stake (a double, a split):
     /// the amount is locked from that round's own account, ordinary MINE, up to the book's frozen
-    /// `most_stake`, whose whole a session key's day counted when the book was accepted. It
-    /// names a round, never an account.
+    /// `most_stake`. It names a round, never an account.
     HouseRaise {
         /// The round.
         round: u64,
         /// What it adds.
         amount: Amount,
+        /// The session key that signed the choice, whose day and terms the raise counts
+        /// against now; none for the account's own signature.
+        key: Option<AccountId>,
     },
     /// A step of an open house round was drawn: an outcome of it now exists, so it is never
     /// returned whole, and the expected cost of what is at risk at the next step is credited.

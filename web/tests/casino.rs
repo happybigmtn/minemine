@@ -40,6 +40,35 @@ fn reply(world: &World, key: &str) -> String {
 }
 
 #[test]
+fn page_signatures_expire_soon_after_the_verified_top() {
+    let mut world = World::new(local());
+    let key = world.sim.local.player_key(3);
+    let mut page = Page::new(&world.anchor(), &key_hex(&key)).unwrap();
+    page.describe(&world.description().canonical()).unwrap();
+    let sub = Subscription {
+        on: true,
+        full: true,
+        watch: page.0.watch(),
+        ..Subscription::default()
+    };
+    let message = block_message(&world.step(Vec::new(), true), &sub);
+    page.block(&message.canonical());
+    let height = world.sim.chain.head.height;
+    let signed = page
+        .house_bet(100, r#"[{"kind":153,"amount":"1000000000000000000"}]"#, 0)
+        .unwrap();
+    let tx = tx_of(&signed);
+    let until = tx.until.expect("the signed transaction has a last height");
+    assert!(until > height && until <= height + 100);
+    assert!(tx.live_at(until));
+    assert!(!tx.live_at(until + 1));
+    assert!(tx.verify(
+        &world.sim.chain.config.chain_id,
+        &world.sim.chain.config.wallet
+    ));
+}
+
+#[test]
 fn a_page_bets_reads_the_house_and_settles_its_edge_from_proven_leaves() {
     let mut world = World::new(local());
     let key = world.sim.local.player_key(3);
@@ -719,16 +748,27 @@ fn the_page_reads_the_passkey_ceiling_from_proven_leaves() {
     }
     let bad = page.prompt_ceilings(&forged.canonical());
     assert_ne!(field(&bad, &["status"]).as_str(), Some("proven"), "{bad}");
-    // The ladder as the globals leaf carries it, read back, at any number of moves.
-    let mut k = world.sim.chain.kernel.clone();
+    // Each moved ladder is committed under a certified root before the page reads it.
     for moves in 0..4u8 {
-        k.ladder.moves = moves;
-        let leaf = mine_node::kcodec::globals(&k);
-        assert_eq!(mine_node::kcodec::read_ladder(&leaf), Some(k.ladder));
-        let (limit, _) = k.prompt_ceilings();
+        world.sim.chain.kernel.ladder.moves = moves;
+        let message = block_message(&world.step(Vec::new(), true), &sub);
+        page.block(&message.canonical());
+        let read = page.prompt_ceilings(&reply(&world, &globals));
+        let kernel = &world.sim.chain.kernel;
+        let (limit, tips) = kernel.prompt_ceilings();
+        assert_eq!(field(&read, &["status"]).as_str(), Some("proven"), "{read}");
+        assert_eq!(field(&read, &["moves"]).as_int(), Some(i64::from(moves)));
         assert_eq!(
-            limit,
-            k.buy_in(0).unwrap() * u128::from(k.params.prompt_limit_buy_ins)
+            field(&read, &["limit"]).as_str(),
+            Some(limit.to_string().as_str())
+        );
+        assert_eq!(
+            field(&read, &["tips"]).as_str(),
+            Some(tips.to_string().as_str())
+        );
+        assert_eq!(
+            field(&read, &["lowestBuyIn"]).as_str(),
+            Some(kernel.buy_in(0).unwrap().to_string().as_str())
         );
     }
 }
