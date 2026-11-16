@@ -93,6 +93,30 @@ pub enum Key {
     HouseDay(AccountId),
     /// The Hearth, `State::hearth`.
     Hearth,
+    /// A business pool's ledger and manifest, in `State::biz_pools`.
+    BizPool(crate::types::BusinessId),
+    /// An open obligation, in `State::biz_obligations`.
+    BizObligation(crate::types::BusinessId, u64),
+    /// An unfunded claim, in `State::biz_queue`.
+    BizQueue(crate::types::BusinessId, u64),
+    /// A funded claim, in `State::biz_claims`.
+    BizClaim(crate::types::BusinessId, u64),
+    /// An account's holding in a pool, in `State::biz_accounts`.
+    BizAccount(crate::types::BusinessId, AccountId),
+    /// Units pending eligibility, in `State::biz_pending`.
+    BizPending(crate::types::BusinessId, u64),
+    /// The index after a close, in `State::biz_closes`.
+    BizClose(crate::types::BusinessId, u64),
+    /// A product's entry, in `State::biz_products`.
+    BizProduct(crate::types::BusinessId, crate::types::ProductId),
+    /// A product's open worst case, in `State::biz_exposure`.
+    BizExposure(crate::types::BusinessId, crate::types::ProductId),
+    /// A payee's unpaid fees, in `State::biz_payables`.
+    BizPayable(crate::types::BusinessId, crate::biz::PayeeRef),
+    /// A receipt, in `State::biz_receipts`.
+    BizReceipt(crate::biz::ReceiptKey),
+    /// A product's window bucket, in `State::biz_windows`.
+    BizWindow(crate::types::BusinessId, crate::types::ProductId, u64),
     /// Everything else: the clock, the supply, the rule-bound accounts, the parameters, the
     /// latches, the pool, the bank, the day's sums, the ladder, the notices and the sets. The
     /// height is among them, so every block that is not refused whole changes this leaf.
@@ -128,6 +152,18 @@ pub fn apply_tracked(s: &mut State, inputs: &BlockInputs) -> (Vec<Effect>, Vec<K
     s.house_closes.record();
     s.house_pools.record();
     s.house_days.record();
+    s.biz_pools.record();
+    s.biz_obligations.record();
+    s.biz_queue.record();
+    s.biz_claims.record();
+    s.biz_accounts.record();
+    s.biz_pending.record();
+    s.biz_closes.record();
+    s.biz_products.record();
+    s.biz_exposure.record();
+    s.biz_payables.record();
+    s.biz_receipts.record();
+    s.biz_windows.record();
     let house_was = s.house;
     let hearth_was = s.hearth;
     let forward_was = (s.forward.clone(), s.rewards);
@@ -182,6 +218,68 @@ pub fn apply_tracked(s: &mut State, inputs: &BlockInputs) -> (Vec<Effect>, Vec<K
     changed.extend(s.house_closes.changed().into_iter().map(Key::HouseClose));
     changed.extend(s.house_pools.changed().into_iter().map(Key::HousePool));
     changed.extend(s.house_days.changed().into_iter().map(Key::HouseDay));
+    changed.extend(s.biz_pools.changed().into_iter().map(Key::BizPool));
+    changed.extend(
+        s.biz_obligations
+            .changed()
+            .into_iter()
+            .map(|(b, n)| Key::BizObligation(b, n)),
+    );
+    changed.extend(
+        s.biz_queue
+            .changed()
+            .into_iter()
+            .map(|(b, n)| Key::BizQueue(b, n)),
+    );
+    changed.extend(
+        s.biz_claims
+            .changed()
+            .into_iter()
+            .map(|(b, n)| Key::BizClaim(b, n)),
+    );
+    changed.extend(
+        s.biz_accounts
+            .changed()
+            .into_iter()
+            .map(|(b, id)| Key::BizAccount(b, id)),
+    );
+    changed.extend(
+        s.biz_pending
+            .changed()
+            .into_iter()
+            .map(|(b, p)| Key::BizPending(b, p)),
+    );
+    changed.extend(
+        s.biz_closes
+            .changed()
+            .into_iter()
+            .map(|(b, p)| Key::BizClose(b, p)),
+    );
+    changed.extend(
+        s.biz_products
+            .changed()
+            .into_iter()
+            .map(|(b, p)| Key::BizProduct(b, p)),
+    );
+    changed.extend(
+        s.biz_exposure
+            .changed()
+            .into_iter()
+            .map(|(b, p)| Key::BizExposure(b, p)),
+    );
+    changed.extend(
+        s.biz_payables
+            .changed()
+            .into_iter()
+            .map(|(b, y)| Key::BizPayable(b, y)),
+    );
+    changed.extend(s.biz_receipts.changed().into_iter().map(Key::BizReceipt));
+    changed.extend(
+        s.biz_windows
+            .changed()
+            .into_iter()
+            .map(|(b, p, w)| Key::BizWindow(b, p, w)),
+    );
     if hearth_was != s.hearth {
         changed.push(Key::Hearth);
     }
@@ -236,6 +334,9 @@ pub(crate) fn step(s: &mut State, inputs: &BlockInputs) -> Vec<Effect> {
     }
     // Announced changes whose epoch has come hold from this block on (GDD 10.6).
     changes_due(s, &mut fx);
+    // The business pools: what time made due lands (amendments, wind-downs), and each pool's
+    // closes run on its own cadence (`biz::closes`; docs/build/BUSINESS-POOL.md).
+    crate::biz::closes(s, &mut fx);
     // 2. Tables that may not stay open: all of them across a gap, and any past its limit.
     tables::sweep(s, elapsed > s.params.gap_ms, &mut fx);
     // The forward's days that closed, and in a staged launch the bank's trade.
@@ -260,7 +361,7 @@ pub(crate) fn step(s: &mut State, inputs: &BlockInputs) -> Vec<Effect> {
             Item::Owner { by, home, tx } => {
                 transact(s, tx, Signed::Owner(*by), *home, &mut lanes, &mut fx)
             }
-            Item::Table(input) => table(s, input, &mut fx),
+            Item::Table(input) => table(s, input, i as u32, &mut fx),
             Item::Mining(close) => {
                 if lanes.mining >= s.params.mining_lane {
                     Err(Refusal::LaneFull)
@@ -288,7 +389,7 @@ pub(crate) fn step(s: &mut State, inputs: &BlockInputs) -> Vec<Effect> {
             // A first check is bounded by the node's lane of answers, which carries the
             // proof it comes from, and touches one account's few open hours.
             Item::FirstCheck(first) => mining::first_check(s, first, &mut fx),
-            Item::Chain(input) => chain(s, input),
+            Item::Chain(input) => chain(s, input, i as u32, &mut fx),
         };
         if let Err(why) = done {
             fx.push(Effect::Refused {
@@ -792,6 +893,13 @@ fn carry_out(s: &mut State, tx: &Tx, signed: Signed, fx: &mut Vec<Effect>) -> Re
         TxBody::RemoveOwner { owner } => owners::remove(s, who, owner_of(who, signed)?, *owner),
         TxBody::CancelOwnerChange => owners::cancel(s, who, owner_of(who, signed)?),
         TxBody::AuthoriseLater { grant } => owners::later(s, who, owner_of(who, signed)?, grant),
+        TxBody::PoolClaim { business } => crate::biz::claim(s, *business, who, fx),
+        TxBody::PoolCollect { business, claim } => {
+            crate::biz::collect(s, *business, who, *claim, fx)
+        }
+        TxBody::PoolFund { business, amount } => {
+            crate::biz::fund(s, *business, who, *amount, fx)
+        }
     }
 }
 
@@ -911,7 +1019,12 @@ fn grant(s: &mut State, signer: AccountId, to: AccountId, daily: bool) -> Result
 }
 
 /// One decision of the table layer.
-fn table(s: &mut State, input: &TableInput, fx: &mut Vec<Effect>) -> Result<(), Refusal> {
+fn table(
+    s: &mut State,
+    input: &TableInput,
+    item: u32,
+    fx: &mut Vec<Effect>,
+) -> Result<(), Refusal> {
     match input {
         TableInput::Open {
             table,
@@ -940,11 +1053,19 @@ fn table(s: &mut State, input: &TableInput, fx: &mut Vec<Effect>) -> Result<(), 
         TableInput::Fault { table, standings } => {
             tables::fault(s, *table, standings.as_deref(), fx)
         }
+        TableInput::Pool { business, call } => {
+            crate::biz::call(s, *business, item, call.clone(), fx)
+        }
     }
 }
 
 /// One decision of the chain's own rules.
-fn chain(s: &mut State, input: &ChainInput) -> Result<(), Refusal> {
+fn chain(
+    s: &mut State,
+    input: &ChainInput,
+    item: u32,
+    fx: &mut Vec<Effect>,
+) -> Result<(), Refusal> {
     match input {
         ChainInput::AnnounceBigBang { epoch } => {
             let notice = s.params.window_days * s.params.day_epochs;
@@ -997,6 +1118,9 @@ fn chain(s: &mut State, input: &ChainInput) -> Result<(), Refusal> {
         }
         ChainInput::HouseGame { game, on } => crate::house::switch(s, *game, *on)?,
         ChainInput::Notice { change, epoch } => announce(s, *change, *epoch)?,
+        ChainInput::PoolAdmin { business, call } => {
+            crate::biz::admin(s, *business, item, call.as_ref().clone(), fx)?
+        }
     }
     Ok(())
 }

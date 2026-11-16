@@ -149,6 +149,82 @@ impl KernelBytes for State {
             w.bytes(&kcodec::day_tally(t));
         }
         w.bytes(&kcodec::hearth(&self.hearth));
+        // The business pools (`docs/build/BUSINESS-POOL.md`): each keyed collection in the
+        // order `State` declares it.
+        w.count(self.biz_pools.len());
+        for (b, p) in &self.biz_pools {
+            w.u32(b.0);
+            w.bytes(&kcodec::biz_pool(p));
+        }
+        w.count(self.biz_obligations.len());
+        for ((b, n), o) in &self.biz_obligations {
+            w.u32(b.0);
+            w.u64(*n);
+            w.bytes(&kcodec::biz_obligation(o));
+        }
+        w.count(self.biz_queue.len());
+        for ((b, n), q) in &self.biz_queue {
+            w.u32(b.0);
+            w.u64(*n);
+            w.bytes(&kcodec::biz_queued(q));
+        }
+        w.count(self.biz_claims.len());
+        for ((b, n), c) in &self.biz_claims {
+            w.u32(b.0);
+            w.u64(*n);
+            w.bytes(&kcodec::biz_funded(c));
+        }
+        w.count(self.biz_accounts.len());
+        for ((b, id), a) in &self.biz_accounts {
+            w.u32(b.0);
+            w.fixed(&id.0);
+            w.bytes(&kcodec::biz_holder(a));
+        }
+        w.count(self.biz_pending.len());
+        for ((b, p), v) in &self.biz_pending {
+            w.u32(b.0);
+            w.u64(*p);
+            w.u128(*v);
+        }
+        w.count(self.biz_closes.len());
+        for ((b, p), v) in &self.biz_closes {
+            w.u32(b.0);
+            w.u64(*p);
+            w.u128(*v);
+        }
+        w.count(self.biz_products.len());
+        for ((b, p), e) in &self.biz_products {
+            w.u32(b.0);
+            w.u32(p.0);
+            w.bytes(&kcodec::biz_product(e));
+        }
+        w.count(self.biz_exposure.len());
+        for ((b, p), v) in &self.biz_exposure {
+            w.u32(b.0);
+            w.u32(p.0);
+            w.u128(*v);
+        }
+        w.count(self.biz_payables.len());
+        for ((b, y), v) in &self.biz_payables {
+            w.u32(b.0);
+            w.u8(y.kind);
+            w.fixed(&y.id);
+            w.u128(*v);
+        }
+        w.count(self.biz_receipts.len());
+        for (key, x) in &self.biz_receipts {
+            w.u32(key.business.0);
+            w.u32(key.product.0);
+            w.u64(key.activity);
+            w.bytes(&kcodec::biz_receipt(x));
+        }
+        w.count(self.biz_windows.len());
+        for ((b, p, n), v) in &self.biz_windows {
+            w.u32(b.0);
+            w.u32(p.0);
+            w.u64(*n);
+            w.u128(*v);
+        }
         w.0
     }
 
@@ -264,6 +340,93 @@ impl KernelBytes for State {
                 .insert(AccountId(r.arr()?), kcodec::read_day_tally(r.bytes()?)?);
         }
         s.hearth = kcodec::read_hearth(r.bytes()?)?;
+        for _ in 0..r.count_of(8)? {
+            s.biz_pools.insert(
+                mine_kernel::BusinessId(r.u32()?),
+                kcodec::read_biz_pool(r.bytes()?)?,
+            );
+        }
+        for _ in 0..r.count_of(16)? {
+            s.biz_obligations.insert(
+                (mine_kernel::BusinessId(r.u32()?), r.u64()?),
+                kcodec::read_biz_obligation(r.bytes()?)?,
+            );
+        }
+        for _ in 0..r.count_of(16)? {
+            s.biz_queue.insert(
+                (mine_kernel::BusinessId(r.u32()?), r.u64()?),
+                kcodec::read_biz_queued(r.bytes()?)?,
+            );
+        }
+        for _ in 0..r.count_of(16)? {
+            s.biz_claims.insert(
+                (mine_kernel::BusinessId(r.u32()?), r.u64()?),
+                kcodec::read_biz_funded(r.bytes()?)?,
+            );
+        }
+        for _ in 0..r.count_of(40)? {
+            s.biz_accounts.insert(
+                (mine_kernel::BusinessId(r.u32()?), AccountId(r.arr()?)),
+                kcodec::read_biz_holder(r.bytes()?)?,
+            );
+        }
+        for _ in 0..r.count_of(28)? {
+            s.biz_pending
+                .insert((mine_kernel::BusinessId(r.u32()?), r.u64()?), r.u128()?);
+        }
+        for _ in 0..r.count_of(28)? {
+            s.biz_closes
+                .insert((mine_kernel::BusinessId(r.u32()?), r.u64()?), r.u128()?);
+        }
+        for _ in 0..r.count_of(12)? {
+            s.biz_products.insert(
+                (
+                    mine_kernel::BusinessId(r.u32()?),
+                    mine_kernel::ProductId(r.u32()?),
+                ),
+                kcodec::read_biz_product(r.bytes()?)?,
+            );
+        }
+        for _ in 0..r.count_of(24)? {
+            s.biz_exposure.insert(
+                (
+                    mine_kernel::BusinessId(r.u32()?),
+                    mine_kernel::ProductId(r.u32()?),
+                ),
+                r.u128()?,
+            );
+        }
+        for _ in 0..r.count_of(56)? {
+            s.biz_payables.insert(
+                (
+                    mine_kernel::BusinessId(r.u32()?),
+                    mine_kernel::biz::PayeeRef {
+                        kind: r.u8()?,
+                        id: r.arr()?,
+                    },
+                ),
+                r.u128()?,
+            );
+        }
+        for _ in 0..r.count_of(20)? {
+            let key = mine_kernel::biz::ReceiptKey {
+                business: mine_kernel::BusinessId(r.u32()?),
+                product: mine_kernel::ProductId(r.u32()?),
+                activity: r.u64()?,
+            };
+            s.biz_receipts
+                .insert(key, kcodec::read_biz_receipt(r.bytes()?)?);
+        }
+        for _ in 0..r.count_of(32)? {
+            s.biz_windows.insert(
+                (
+                    mine_kernel::BusinessId(r.u32()?),
+                    mine_kernel::ProductId(r.u32()?),
+                    r.u64()?,
+                ),
+                r.u128()?,
+            );
+        }
         r.done().then_some(s)
     }
 }

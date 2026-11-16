@@ -25,6 +25,7 @@ fn covered_by(why: Refusal) -> (&'static str, &'static str) {
     const FORWARD: &str = "rules_forward.rs";
     const HOUSE: &str = "rules_house.rs";
     const JACKPOT: &str = "rules_jackpot.rs";
+    const BIZ: &str = "rules_biz.rs";
     match why {
         Refusal::WrongHeight => (ACCOUNTS, "a_block_with_the_wrong_height_is_refused_whole"),
         Refusal::TimeWentBack => (ACCOUNTS, "a_block_whose_time_went_back_is_refused_whole"),
@@ -244,12 +245,21 @@ fn covered_by(why: Refusal) -> (&'static str, &'static str) {
             JACKPOT,
             "a_feed_that_is_not_the_pools_exact_fraction_refuses_the_whole_book",
         ),
+        Refusal::BadParam => (BIZ, "admission_gates_hold"),
+        Refusal::NoSuchPool => (BIZ, "receipt_binds_product_rules"),
+        Refusal::NoSuchProduct => (BIZ, "receipt_binds_product_rules"),
+        Refusal::PoolNotActive => (BIZ, "pause_stops_only_admissions"),
+        Refusal::PoolAdmission => (BIZ, "admission_gates_hold"),
+        Refusal::PoolNotFunded => (BIZ, "admission_gates_hold"),
+        Refusal::ObligationSettled => (BIZ, "settle_is_terminal"),
+        Refusal::ConflictingReceipt => (BIZ, "two_indexers_one_fill"),
+        Refusal::StalePolicy => (BIZ, "stale_policy_receipt_refused"),
     }
 }
 
 /// Every refusal. `covered_by` keeps this honest: a variant missing here is still a compile error
 /// there, and the count below is checked against the kernel's own source.
-const ALL: [Refusal; 71] = [
+const ALL: [Refusal; 80] = [
     Refusal::WrongHeight,
     Refusal::TimeWentBack,
     Refusal::NoAccount,
@@ -321,6 +331,15 @@ const ALL: [Refusal; 71] = [
     Refusal::HouseLimit,
     Refusal::HouseShut,
     Refusal::HousePool,
+    Refusal::BadParam,
+    Refusal::NoSuchPool,
+    Refusal::NoSuchProduct,
+    Refusal::PoolNotActive,
+    Refusal::PoolAdmission,
+    Refusal::PoolNotFunded,
+    Refusal::ObligationSettled,
+    Refusal::ConflictingReceipt,
+    Refusal::StalePolicy,
 ];
 
 /// The text of one test function in a test file: from its `fn` line to the next line that is a

@@ -74,6 +74,15 @@ pub struct TableId(pub u64);
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct GameId(pub u32);
 
+/// A business pool's number (`docs/build/BUSINESS-POOL.md`). `kl<business>` prefixes every leaf
+/// of its state, as `ko<game>` does the casino's.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct BusinessId(pub u32);
+
+/// A product's number inside a business pool's registry (spec §1.8).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ProductId(pub u32);
+
 /// Where a buy-in waits before it is seated: a tier's public lobby (`room` is zero) or a private
 /// room at that tier.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]

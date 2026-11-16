@@ -496,6 +496,20 @@ pub fn tx_body(w: &mut Writer, body: &TxBody) {
             w.u8(24);
             w.fixed(&account.0);
         }
+        TxBody::PoolClaim { business } => {
+            w.u8(30);
+            w.u32(business.0);
+        }
+        TxBody::PoolCollect { business, claim } => {
+            w.u8(31);
+            w.u32(business.0);
+            w.u64(*claim);
+        }
+        TxBody::PoolFund { business, amount } => {
+            w.u8(32);
+            w.u32(business.0);
+            w.u128(*amount);
+        }
     }
 }
 
@@ -816,6 +830,17 @@ pub fn read_tx_body(r: &mut Reader<'_>) -> Option<TxBody> {
         23 => TxBody::FwdClaim,
         24 => TxBody::FwdPayOut {
             account: AccountId(r.arr()?),
+        },
+        30 => TxBody::PoolClaim {
+            business: mine_kernel::BusinessId(r.u32()?),
+        },
+        31 => TxBody::PoolCollect {
+            business: mine_kernel::BusinessId(r.u32()?),
+            claim: r.u64()?,
+        },
+        32 => TxBody::PoolFund {
+            business: mine_kernel::BusinessId(r.u32()?),
+            amount: r.u128()?,
         },
         _ => return None,
     })
@@ -1335,6 +1360,19 @@ pub fn globals(s: &State) -> Vec<u8> {
         house_pools: _,
         house_days: _,
         hearth: _,
+        // Every `biz_*` collection is a leaf of its own (`biz_pool`, `biz_obligation`, ...).
+        biz_pools: _,
+        biz_obligations: _,
+        biz_queue: _,
+        biz_claims: _,
+        biz_accounts: _,
+        biz_pending: _,
+        biz_closes: _,
+        biz_products: _,
+        biz_exposure: _,
+        biz_payables: _,
+        biz_receipts: _,
+        biz_windows: _,
     } = s;
     let mut w = Writer::default();
     w.u64(*height);
@@ -2114,4 +2152,923 @@ pub fn read_hearth(bytes: &[u8]) -> Option<mine_kernel::Hearth> {
         left_paid: r.u128()?,
     };
     r.done().then_some(h)
+}
+
+// ---- The business pools (docs/build/BUSINESS-POOL.md; `mine_kernel::biz`) ----
+
+use mine_kernel::biz::{
+    Cadence, ClaimStyle, CompartmentId, CustodyEntry, CustodyMap, DistributionRule,
+    EligibilityRule, EmergencyRights, FeeLeg, FundedClaim, GatesEvidence, HolderAccount,
+    IssuanceBasis, IssuanceCurve, IssuanceRule, IssuanceTiming, Lifecycle, Obligation,
+    OwnershipAsset, PayeeRef, PoolAdmin, PoolAuthority, PoolCall, PoolLedger, PoolManifest,
+    PoolQueued, PoolState, ProductEntry, ProductRegistry, Rate, Receipt, ReceiptKey,
+    RegistryRule, RevenueSource, RiskPolicy, ShareRule, TierEdge,
+};
+use mine_kernel::{BusinessId, ProductId};
+
+fn rate(w: &mut Writer, x: &Rate) {
+    w.u128(x.num);
+    w.u128(x.den);
+}
+
+fn read_rate(r: &mut Reader<'_>) -> Option<Rate> {
+    Some(Rate {
+        num: r.u128()?,
+        den: r.u128()?,
+    })
+}
+
+fn compartment(w: &mut Writer, c: CompartmentId) {
+    w.u8(match c {
+        CompartmentId::Vault => 0,
+        CompartmentId::Payable => 1,
+        CompartmentId::Claims => 2,
+        CompartmentId::Distribution => 3,
+        CompartmentId::Escrow => 4,
+    });
+}
+
+fn read_compartment(r: &mut Reader<'_>) -> Option<CompartmentId> {
+    Some(match r.u8()? {
+        0 => CompartmentId::Vault,
+        1 => CompartmentId::Payable,
+        2 => CompartmentId::Claims,
+        3 => CompartmentId::Distribution,
+        4 => CompartmentId::Escrow,
+        _ => return None,
+    })
+}
+
+fn custody_entry(w: &mut Writer, e: &CustodyEntry) {
+    compartment(w, e.compartment);
+    asset(w, e.asset);
+    match e.owner {
+        None => w.u8(0),
+        Some(id) => {
+            w.u8(1);
+            w.fixed(&id.0);
+        }
+    }
+}
+
+fn read_custody_entry(r: &mut Reader<'_>) -> Option<CustodyEntry> {
+    Some(CustodyEntry {
+        compartment: read_compartment(r)?,
+        asset: read_asset(r)?,
+        owner: match r.u8()? {
+            0 => None,
+            1 => Some(AccountId(r.arr()?)),
+            _ => return None,
+        },
+    })
+}
+
+fn custody_map(w: &mut Writer, m: &CustodyMap) {
+    w.count(m.entries.len());
+    for e in &m.entries {
+        custody_entry(w, e);
+    }
+}
+
+fn read_custody_map(r: &mut Reader<'_>) -> Option<CustodyMap> {
+    let mut entries = Vec::new();
+    for _ in 0..r.count_of(4)? {
+        entries.push(read_custody_entry(r)?);
+    }
+    Some(CustodyMap { entries })
+}
+
+fn revenue_source(w: &mut Writer, s: &RevenueSource) {
+    match s {
+        RevenueSource::ObligationFees { product } => {
+            w.u8(0);
+            w.u32(product.0);
+        }
+        RevenueSource::ObligationNet { product } => {
+            w.u8(1);
+            w.u32(product.0);
+        }
+        RevenueSource::TableRake { game } => {
+            w.u8(2);
+            w.u32(game.0);
+        }
+        RevenueSource::VenueFee { venue } => {
+            w.u8(3);
+            w.u32(*venue);
+        }
+        RevenueSource::Grant => w.u8(4),
+    }
+}
+
+fn read_revenue_source(r: &mut Reader<'_>) -> Option<RevenueSource> {
+    Some(match r.u8()? {
+        0 => RevenueSource::ObligationFees {
+            product: ProductId(r.u32()?),
+        },
+        1 => RevenueSource::ObligationNet {
+            product: ProductId(r.u32()?),
+        },
+        2 => RevenueSource::TableRake {
+            game: GameId(r.u32()?),
+        },
+        3 => RevenueSource::VenueFee { venue: r.u32()? },
+        4 => RevenueSource::Grant,
+        _ => return None,
+    })
+}
+
+fn ownership_asset(w: &mut Writer, a: OwnershipAsset) {
+    w.u8(match a {
+        OwnershipAsset::Voting => 0,
+        OwnershipAsset::EconomicOnly => 1,
+        OwnershipAsset::RevenueRights => 2,
+    });
+}
+
+fn read_ownership_asset(r: &mut Reader<'_>) -> Option<OwnershipAsset> {
+    Some(match r.u8()? {
+        0 => OwnershipAsset::Voting,
+        1 => OwnershipAsset::EconomicOnly,
+        2 => OwnershipAsset::RevenueRights,
+        _ => return None,
+    })
+}
+
+fn issuance_rule(w: &mut Writer, rule: &IssuanceRule) {
+    w.u8(match rule.timing {
+        IssuanceTiming::AtAccept => 0,
+        IssuanceTiming::AtSettle => 1,
+        IssuanceTiming::AtPeriodClose => 2,
+    });
+    w.u8(match rule.basis {
+        IssuanceBasis::ExpectedCost => 0,
+        IssuanceBasis::SettledLoss => 1,
+        IssuanceBasis::AttributedRevenue => 2,
+        IssuanceBasis::CumulativeCurve => 3,
+    });
+    rate(w, &rule.rate);
+    match &rule.curve {
+        None => w.u8(0),
+        Some(c) => {
+            w.u8(1);
+            w.u128(c.r);
+            w.u128(c.f);
+            w.u128(c.s);
+        }
+    }
+}
+
+fn read_issuance_rule(r: &mut Reader<'_>) -> Option<IssuanceRule> {
+    Some(IssuanceRule {
+        timing: match r.u8()? {
+            0 => IssuanceTiming::AtAccept,
+            1 => IssuanceTiming::AtSettle,
+            2 => IssuanceTiming::AtPeriodClose,
+            _ => return None,
+        },
+        basis: match r.u8()? {
+            0 => IssuanceBasis::ExpectedCost,
+            1 => IssuanceBasis::SettledLoss,
+            2 => IssuanceBasis::AttributedRevenue,
+            3 => IssuanceBasis::CumulativeCurve,
+            _ => return None,
+        },
+        rate: read_rate(r)?,
+        curve: match r.u8()? {
+            0 => None,
+            1 => Some(IssuanceCurve {
+                r: r.u128()?,
+                f: r.u128()?,
+                s: r.u128()?,
+            }),
+            _ => return None,
+        },
+    })
+}
+
+fn share_rule(w: &mut Writer, rule: &ShareRule) {
+    match rule {
+        ShareRule::Flat(x) => {
+            w.u8(0);
+            rate(w, x);
+        }
+        ShareRule::Tiered(edges) => {
+            w.u8(1);
+            w.count(edges.len());
+            for e in edges {
+                w.u128(e.from);
+                rate(w, &e.rate);
+            }
+        }
+    }
+}
+
+fn read_share_rule(r: &mut Reader<'_>) -> Option<ShareRule> {
+    Some(match r.u8()? {
+        0 => ShareRule::Flat(read_rate(r)?),
+        1 => {
+            let mut edges = Vec::new();
+            for _ in 0..r.count_of(48)? {
+                edges.push(TierEdge {
+                    from: r.u128()?,
+                    rate: read_rate(r)?,
+                });
+            }
+            ShareRule::Tiered(edges)
+        }
+        _ => return None,
+    })
+}
+
+fn distribution_rule(w: &mut Writer, rule: &DistributionRule) {
+    w.u128(rule.floor);
+    share_rule(w, &rule.share);
+    match rule.cadence {
+        Cadence::Daily => w.u8(0),
+        Cadence::Epochs(n) => {
+            w.u8(1);
+            w.u64(n);
+        }
+        Cadence::Manual => w.u8(2),
+    }
+    w.u128(rule.min_sharing);
+}
+
+fn read_distribution_rule(r: &mut Reader<'_>) -> Option<DistributionRule> {
+    Some(DistributionRule {
+        floor: r.u128()?,
+        share: read_share_rule(r)?,
+        cadence: match r.u8()? {
+            0 => Cadence::Daily,
+            1 => Cadence::Epochs(r.u64()?),
+            2 => Cadence::Manual,
+            _ => return None,
+        },
+        min_sharing: r.u128()?,
+    })
+}
+
+fn risk_policy(w: &mut Writer, p: &RiskPolicy) {
+    w.u32(p.obligation_bps);
+    w.u32(p.long_obligation_bps);
+    w.u32(p.window_bps);
+    w.u32(p.open_bps);
+    w.u64(p.window_ms);
+    w.u128(p.min_capacity);
+}
+
+fn read_risk_policy(r: &mut Reader<'_>) -> Option<RiskPolicy> {
+    Some(RiskPolicy {
+        obligation_bps: r.u32()?,
+        long_obligation_bps: r.u32()?,
+        window_bps: r.u32()?,
+        open_bps: r.u32()?,
+        window_ms: r.u64()?,
+        min_capacity: r.u128()?,
+    })
+}
+
+fn claim_style(w: &mut Writer, c: ClaimStyle) {
+    w.u8(match c {
+        ClaimStyle::AtSettle => 0,
+        ClaimStyle::DeferredFunded => 1,
+    });
+}
+
+fn read_claim_style(r: &mut Reader<'_>) -> Option<ClaimStyle> {
+    Some(match r.u8()? {
+        0 => ClaimStyle::AtSettle,
+        1 => ClaimStyle::DeferredFunded,
+        _ => return None,
+    })
+}
+
+fn product_entry(w: &mut Writer, e: &ProductEntry) {
+    w.u32(e.product.0);
+    claim_style(w, e.claim_style);
+    w.bool(e.open);
+    w.fixed(&e.rules_hash);
+}
+
+fn read_product_entry(r: &mut Reader<'_>) -> Option<ProductEntry> {
+    Some(ProductEntry {
+        product: ProductId(r.u32()?),
+        claim_style: read_claim_style(r)?,
+        open: r.bool()?,
+        rules_hash: r.arr()?,
+    })
+}
+
+fn product_registry(w: &mut Writer, reg: &ProductRegistry) {
+    match &reg.rule {
+        RegistryRule::AuthorityOnly => w.u8(0),
+        RegistryRule::Allowlist(listed) => {
+            w.u8(1);
+            w.count(listed.len());
+            for p in listed {
+                w.u32(p.0);
+            }
+        }
+    }
+    w.count(reg.products.len());
+    for p in &reg.products {
+        w.u32(p.0);
+    }
+}
+
+fn read_product_registry(r: &mut Reader<'_>) -> Option<ProductRegistry> {
+    let rule = match r.u8()? {
+        0 => RegistryRule::AuthorityOnly,
+        1 => {
+            let mut listed = Vec::new();
+            for _ in 0..r.count_of(4)? {
+                listed.push(ProductId(r.u32()?));
+            }
+            RegistryRule::Allowlist(listed)
+        }
+        _ => return None,
+    };
+    let mut products = Vec::new();
+    for _ in 0..r.count_of(4)? {
+        products.push(ProductId(r.u32()?));
+    }
+    Some(ProductRegistry { rule, products })
+}
+
+fn pool_state(w: &mut Writer, s: PoolState) {
+    w.u8(match s {
+        PoolState::Proposed => 0,
+        PoolState::Qualified => 1,
+        PoolState::Active => 2,
+        PoolState::AdmissionPaused => 3,
+        PoolState::WindingDown => 4,
+        PoolState::Retired => 5,
+    });
+}
+
+fn read_pool_state(r: &mut Reader<'_>) -> Option<PoolState> {
+    Some(match r.u8()? {
+        0 => PoolState::Proposed,
+        1 => PoolState::Qualified,
+        2 => PoolState::Active,
+        3 => PoolState::AdmissionPaused,
+        4 => PoolState::WindingDown,
+        5 => PoolState::Retired,
+        _ => return None,
+    })
+}
+
+fn gates_evidence(w: &mut Writer, g: &GatesEvidence) {
+    w.fixed(&g.solvency);
+    w.fixed(&g.product_risk);
+    w.fixed(&g.authority);
+}
+
+fn read_gates_evidence(r: &mut Reader<'_>) -> Option<GatesEvidence> {
+    Some(GatesEvidence {
+        solvency: r.arr()?,
+        product_risk: r.arr()?,
+        authority: r.arr()?,
+    })
+}
+
+fn biz_manifest(w: &mut Writer, m: &PoolManifest) {
+    w.u32(m.business_id.0);
+    w.u32(m.policy_version);
+    w.u32(m.keep_versions);
+    w.count(m.revenue_sources.len());
+    for s in &m.revenue_sources {
+        revenue_source(w, s);
+    }
+    custody_map(w, &m.custody_accounts);
+    ownership_asset(w, m.ownership_asset);
+    issuance_rule(w, &m.issuance_rule);
+    w.u64(m.eligibility_rule.delay_closes);
+    distribution_rule(w, &m.distribution_rule);
+    risk_policy(w, &m.risk_policy);
+    product_registry(w, &m.product_registry);
+    pool_state(w, m.lifecycle.state);
+    w.u64(m.lifecycle.proposed_ms);
+    w.u64(m.lifecycle.qualified_ms);
+    w.u64(m.lifecycle.activated_ms);
+    authority(w, &m.authority.admin);
+    w.fixed(&m.authority.funder.0);
+    w.u64(m.authority.notice_epochs);
+    w.bool(m.authority.emergency.may_pause_obligations);
+    w.bool(m.authority.emergency.may_wind_down);
+}
+
+fn read_biz_manifest(r: &mut Reader<'_>) -> Option<PoolManifest> {
+    Some(PoolManifest {
+        business_id: BusinessId(r.u32()?),
+        policy_version: r.u32()?,
+        keep_versions: r.u32()?,
+        revenue_sources: {
+            let mut v = Vec::new();
+            for _ in 0..r.count_of(9)? {
+                v.push(read_revenue_source(r)?);
+            }
+            v
+        },
+        custody_accounts: read_custody_map(r)?,
+        ownership_asset: read_ownership_asset(r)?,
+        issuance_rule: read_issuance_rule(r)?,
+        eligibility_rule: EligibilityRule {
+            delay_closes: r.u64()?,
+        },
+        distribution_rule: read_distribution_rule(r)?,
+        risk_policy: read_risk_policy(r)?,
+        product_registry: read_product_registry(r)?,
+        lifecycle: Lifecycle {
+            state: read_pool_state(r)?,
+            proposed_ms: r.u64()?,
+            qualified_ms: r.u64()?,
+            activated_ms: r.u64()?,
+        },
+        authority: PoolAuthority {
+            admin: read_authority(r)?,
+            funder: AccountId(r.arr()?),
+            notice_epochs: r.u64()?,
+            emergency: EmergencyRights {
+                may_pause_obligations: r.bool()?,
+                may_wind_down: r.bool()?,
+            },
+        },
+    })
+}
+
+/// A pool's leaf: the manifest and the ledger (`State::biz_pools`).
+pub fn biz_pool(p: &PoolLedger) -> Vec<u8> {
+    let mut w = Writer::default();
+    w.bytes(&{
+        let mut m = Writer::default();
+        biz_manifest(&mut m, &p.manifest);
+        m.0
+    });
+    w.u128(p.escrow_open);
+    w.u128(p.backing);
+    w.u128(p.claims_unpaid);
+    w.u128(p.committed);
+    w.u128(p.claimed);
+    w.u128(p.payables_unpaid);
+    w.u128(p.allocation);
+    w.u128(p.won);
+    w.u128(p.paid);
+    w.u128(p.payables_in);
+    w.u128(p.issued);
+    w.u128(p.supply);
+    w.u128(p.index);
+    w.u128(p.carry);
+    w.u128(p.queue_debt);
+    w.u64(p.queue_head);
+    w.u64(p.queue_tail);
+    w.u64(p.next_obligation);
+    w.u64(p.next_claim);
+    w.u128(p.exposure_open);
+    w.u64(p.window);
+    w.u128(p.window_used);
+    w.u64(p.closed);
+    w.u128(p.period_won);
+    w.u128(p.period_lost);
+    match &p.gates {
+        None => w.u8(0),
+        Some(g) => {
+            w.u8(1);
+            gates_evidence(&mut w, g);
+        }
+    }
+    match &p.pending_amend {
+        None => w.u8(0),
+        Some((epoch, m)) => {
+            w.u8(1);
+            w.u64(*epoch);
+            biz_manifest(&mut w, m);
+        }
+    }
+    match p.wind_down_epoch {
+        None => w.u8(0),
+        Some(e) => {
+            w.u8(1);
+            w.u64(e);
+        }
+    }
+    w.0
+}
+
+/// The pool its leaf holds.
+pub fn read_biz_pool(bytes: &[u8]) -> Option<PoolLedger> {
+    let mut r = Reader::new(bytes);
+    let mut mr = Reader::new(r.bytes()?);
+    let manifest = read_biz_manifest(&mut mr)?;
+    if !mr.done() {
+        return None;
+    }
+    let p = PoolLedger {
+        manifest,
+        escrow_open: r.u128()?,
+        backing: r.u128()?,
+        claims_unpaid: r.u128()?,
+        committed: r.u128()?,
+        claimed: r.u128()?,
+        payables_unpaid: r.u128()?,
+        allocation: r.u128()?,
+        won: r.u128()?,
+        paid: r.u128()?,
+        payables_in: r.u128()?,
+        issued: r.u128()?,
+        supply: r.u128()?,
+        index: r.u128()?,
+        carry: r.u128()?,
+        queue_debt: r.u128()?,
+        queue_head: r.u64()?,
+        queue_tail: r.u64()?,
+        next_obligation: r.u64()?,
+        next_claim: r.u64()?,
+        exposure_open: r.u128()?,
+        window: r.u64()?,
+        window_used: r.u128()?,
+        closed: r.u64()?,
+        period_won: r.u128()?,
+        period_lost: r.u128()?,
+        gates: match r.u8()? {
+            0 => None,
+            1 => Some(read_gates_evidence(&mut r)?),
+            _ => return None,
+        },
+        pending_amend: match r.u8()? {
+            0 => None,
+            1 => Some((r.u64()?, read_biz_manifest(&mut r)?)),
+            _ => return None,
+        },
+        wind_down_epoch: match r.u8()? {
+            0 => None,
+            1 => Some(r.u64()?),
+            _ => return None,
+        },
+    };
+    r.done().then_some(p)
+}
+
+/// An obligation's leaf (`State::biz_obligations`).
+pub fn biz_obligation(o: &Obligation) -> Vec<u8> {
+    let mut w = Writer::default();
+    w.fixed(&o.account.0);
+    w.u32(o.product.0);
+    w.u32(o.policy_version);
+    w.u128(o.locked);
+    w.u128(o.worst);
+    w.u128(o.basis);
+    w.u128(o.basis_frac);
+    w.u64(o.window);
+    w.u64(o.activity);
+    w.0
+}
+
+/// The obligation its leaf holds.
+pub fn read_biz_obligation(bytes: &[u8]) -> Option<Obligation> {
+    let mut r = Reader::new(bytes);
+    let o = Obligation {
+        account: AccountId(r.arr()?),
+        product: ProductId(r.u32()?),
+        policy_version: r.u32()?,
+        locked: r.u128()?,
+        worst: r.u128()?,
+        basis: r.u128()?,
+        basis_frac: r.u128()?,
+        window: r.u64()?,
+        activity: r.u64()?,
+    };
+    r.done().then_some(o)
+}
+
+/// A queued unfunded claim's leaf (`State::biz_queue`).
+pub fn biz_queued(q: &PoolQueued) -> Vec<u8> {
+    let mut w = Writer::default();
+    w.fixed(&q.account.0);
+    w.u128(q.owed);
+    w.u64(q.obligation);
+    w.0
+}
+
+/// The queue entry its leaf holds.
+pub fn read_biz_queued(bytes: &[u8]) -> Option<PoolQueued> {
+    let mut r = Reader::new(bytes);
+    let q = PoolQueued {
+        account: AccountId(r.arr()?),
+        owed: r.u128()?,
+        obligation: r.u64()?,
+    };
+    r.done().then_some(q)
+}
+
+/// A funded claim's leaf (`State::biz_claims`).
+pub fn biz_funded(c: &FundedClaim) -> Vec<u8> {
+    let mut w = Writer::default();
+    w.fixed(&c.account.0);
+    w.u128(c.owed);
+    w.u64(c.obligation);
+    w.0
+}
+
+/// The funded claim its leaf holds.
+pub fn read_biz_funded(bytes: &[u8]) -> Option<FundedClaim> {
+    let mut r = Reader::new(bytes);
+    let c = FundedClaim {
+        account: AccountId(r.arr()?),
+        owed: r.u128()?,
+        obligation: r.u64()?,
+    };
+    r.done().then_some(c)
+}
+
+/// A holder's leaf (`State::biz_accounts`).
+pub fn biz_holder(a: &HolderAccount) -> Vec<u8> {
+    let mut w = Writer::default();
+    w.count(a.pending.len());
+    for (period, units) in &a.pending {
+        w.u64(*period);
+        w.u128(*units);
+    }
+    w.u128(a.eligible);
+    w.u128(a.frac);
+    w.u128(a.checkpoint);
+    w.u128(a.accrued);
+    w.u128(a.accrued_frac);
+    w.u128(a.claimed);
+    w.u128(a.cum_basis);
+    w.0
+}
+
+/// The holder its leaf holds.
+pub fn read_biz_holder(bytes: &[u8]) -> Option<HolderAccount> {
+    let mut r = Reader::new(bytes);
+    let mut pending = Vec::new();
+    for _ in 0..r.count_of(24)? {
+        pending.push((r.u64()?, r.u128()?));
+    }
+    let a = HolderAccount {
+        pending,
+        eligible: r.u128()?,
+        frac: r.u128()?,
+        checkpoint: r.u128()?,
+        accrued: r.u128()?,
+        accrued_frac: r.u128()?,
+        claimed: r.u128()?,
+        cum_basis: r.u128()?,
+    };
+    r.done().then_some(a)
+}
+
+/// A product entry's leaf (`State::biz_products`).
+pub fn biz_product(e: &ProductEntry) -> Vec<u8> {
+    let mut w = Writer::default();
+    product_entry(&mut w, e);
+    w.0
+}
+
+/// The product entry its leaf holds.
+pub fn read_biz_product(bytes: &[u8]) -> Option<ProductEntry> {
+    let mut r = Reader::new(bytes);
+    let e = read_product_entry(&mut r)?;
+    r.done().then_some(e)
+}
+
+fn payee_ref(w: &mut Writer, y: &PayeeRef) {
+    w.u8(y.kind);
+    w.fixed(&y.id);
+}
+
+fn read_payee_ref(r: &mut Reader<'_>) -> Option<PayeeRef> {
+    Some(PayeeRef {
+        kind: r.u8()?,
+        id: r.arr()?,
+    })
+}
+
+fn fee_leg(w: &mut Writer, l: &FeeLeg) {
+    match &l.payee {
+        None => w.u8(0),
+        Some(y) => {
+            w.u8(1);
+            payee_ref(w, y);
+        }
+    }
+    w.u128(l.amount);
+}
+
+fn read_fee_leg(r: &mut Reader<'_>) -> Option<FeeLeg> {
+    Some(FeeLeg {
+        payee: match r.u8()? {
+            0 => None,
+            1 => Some(read_payee_ref(r)?),
+            _ => return None,
+        },
+        amount: r.u128()?,
+    })
+}
+
+fn receipt_key(w: &mut Writer, k: &ReceiptKey) {
+    w.u32(k.business.0);
+    w.u32(k.product.0);
+    w.u64(k.activity);
+}
+
+fn read_receipt_key(r: &mut Reader<'_>) -> Option<ReceiptKey> {
+    Some(ReceiptKey {
+        business: BusinessId(r.u32()?),
+        product: ProductId(r.u32()?),
+        activity: r.u64()?,
+    })
+}
+
+/// A receipt's leaf (`State::biz_receipts`).
+pub fn biz_receipt(x: &Receipt) -> Vec<u8> {
+    let mut w = Writer::default();
+    receipt_key(&mut w, &x.key);
+    w.u32(x.policy_version);
+    match x.account {
+        None => w.u8(0),
+        Some(id) => {
+            w.u8(1);
+            w.fixed(&id.0);
+        }
+    }
+    w.u64(x.height);
+    w.u32(x.item);
+    w.u128(x.amount);
+    asset(&mut w, x.asset);
+    revenue_source(&mut w, &x.kind);
+    w.0
+}
+
+/// The receipt its leaf holds.
+pub fn read_biz_receipt(bytes: &[u8]) -> Option<Receipt> {
+    let mut r = Reader::new(bytes);
+    let x = Receipt {
+        key: read_receipt_key(&mut r)?,
+        policy_version: r.u32()?,
+        account: match r.u8()? {
+            0 => None,
+            1 => Some(AccountId(r.arr()?)),
+            _ => return None,
+        },
+        height: r.u64()?,
+        item: r.u32()?,
+        amount: r.u128()?,
+        asset: read_asset(&mut r)?,
+        kind: read_revenue_source(&mut r)?,
+    };
+    r.done().then_some(x)
+}
+
+/// A `TableInput::Pool` call's bytes (`biz::PoolCall`).
+pub fn pool_call(w: &mut Writer, call: &PoolCall) {
+    match call {
+        PoolCall::Accept {
+            account,
+            product,
+            terms,
+        } => {
+            w.u8(0);
+            w.fixed(&account.0);
+            w.u32(product.0);
+            w.u128(terms.locked);
+            w.u128(terms.worst);
+            w.u128(terms.basis);
+            w.u128(terms.basis_frac);
+            w.bool(terms.long);
+        }
+        PoolCall::SettleActivity {
+            obligation,
+            returned,
+            fees,
+        } => {
+            w.u8(1);
+            w.u64(*obligation);
+            w.u128(*returned);
+            w.count(fees.len());
+            for l in fees {
+                fee_leg(w, l);
+            }
+        }
+        PoolCall::RecordRevenue { receipt } => {
+            w.u8(2);
+            w.bytes(&biz_receipt(receipt));
+        }
+        PoolCall::RefundObligation { obligation } => {
+            w.u8(3);
+            w.u64(*obligation);
+        }
+    }
+}
+
+/// The `PoolCall` its bytes hold.
+pub fn read_pool_call(r: &mut Reader<'_>) -> Option<PoolCall> {
+    Some(match r.u8()? {
+        0 => PoolCall::Accept {
+            account: AccountId(r.arr()?),
+            product: ProductId(r.u32()?),
+            terms: mine_kernel::biz::AcceptTerms {
+                locked: r.u128()?,
+                worst: r.u128()?,
+                basis: r.u128()?,
+                basis_frac: r.u128()?,
+                long: r.bool()?,
+            },
+        },
+        1 => PoolCall::SettleActivity {
+            obligation: r.u64()?,
+            returned: r.u128()?,
+            fees: {
+                let mut v = Vec::new();
+                for _ in 0..r.count_of(17)? {
+                    v.push(read_fee_leg(r)?);
+                }
+                v
+            },
+        },
+        2 => PoolCall::RecordRevenue {
+            receipt: read_biz_receipt(r.bytes()?)?,
+        },
+        3 => PoolCall::RefundObligation {
+            obligation: r.u64()?,
+        },
+        _ => return None,
+    })
+}
+
+/// A `ChainInput::PoolAdmin` call's bytes (`biz::PoolAdmin`).
+pub fn pool_admin(w: &mut Writer, call: &PoolAdmin) {
+    match call {
+        PoolAdmin::Propose { manifest } => {
+            w.u8(0);
+            biz_manifest(w, manifest);
+        }
+        PoolAdmin::Qualify { gates } => {
+            w.u8(1);
+            gates_evidence(w, gates);
+        }
+        PoolAdmin::Activate => w.u8(2),
+        PoolAdmin::Amend { manifest, epoch } => {
+            w.u8(3);
+            w.u64(*epoch);
+            biz_manifest(w, manifest);
+        }
+        PoolAdmin::AdmitProduct { entry } => {
+            w.u8(4);
+            product_entry(w, entry);
+        }
+        PoolAdmin::RetireProduct { product } => {
+            w.u8(5);
+            w.u32(product.0);
+        }
+        PoolAdmin::SetAdmission { open } => {
+            w.u8(6);
+            w.bool(*open);
+        }
+        PoolAdmin::EmergencyPause => w.u8(7),
+        PoolAdmin::WindDown { epoch } => {
+            w.u8(8);
+            w.u64(*epoch);
+        }
+        PoolAdmin::Close { period } => {
+            w.u8(9);
+            w.u64(*period);
+        }
+        PoolAdmin::Grant { amount } => {
+            w.u8(10);
+            w.u128(*amount);
+        }
+        PoolAdmin::Retire => w.u8(11),
+    }
+}
+
+/// The `PoolAdmin` its bytes hold.
+pub fn read_pool_admin(r: &mut Reader<'_>) -> Option<PoolAdmin> {
+    Some(match r.u8()? {
+        0 => PoolAdmin::Propose {
+            manifest: read_biz_manifest(r)?,
+        },
+        1 => PoolAdmin::Qualify {
+            gates: read_gates_evidence(r)?,
+        },
+        2 => PoolAdmin::Activate,
+        3 => PoolAdmin::Amend {
+            epoch: r.u64()?,
+            manifest: read_biz_manifest(r)?,
+        },
+        4 => PoolAdmin::AdmitProduct {
+            entry: read_product_entry(r)?,
+        },
+        5 => PoolAdmin::RetireProduct {
+            product: ProductId(r.u32()?),
+        },
+        6 => PoolAdmin::SetAdmission { open: r.bool()? },
+        7 => PoolAdmin::EmergencyPause,
+        8 => PoolAdmin::WindDown { epoch: r.u64()? },
+        9 => PoolAdmin::Close { period: r.u64()? },
+        10 => PoolAdmin::Grant { amount: r.u128()? },
+        11 => PoolAdmin::Retire,
+        _ => return None,
+    })
 }

@@ -11,14 +11,22 @@
 //! here with every field named and no `..`, so a field the kernel gains does not compile until
 //! it is given a change below, or is named as not a leaf with the reason.
 use mine_kernel::{
+    biz::{
+        Cadence, ClaimStyle, CompartmentId, CustodyEntry, CustodyMap, DistributionRule,
+        EligibilityRule, EmergencyRights, FundedClaim, GatesEvidence, HolderAccount,
+        IssuanceBasis, IssuanceCurve, IssuanceRule, IssuanceTiming, Lifecycle, Obligation,
+        OwnershipAsset, PayeeRef, PoolAuthority, PoolLedger, PoolManifest, PoolQueued, PoolState,
+        ProductEntry, ProductRegistry, Rate, Receipt, ReceiptKey, RegistryRule, RevenueSource,
+        RiskPolicy, ShareRule, TierEdge,
+    },
     state::{
         Bank, DayBudgets, Ending, Hold, Ladder, LaneUse, Mining, Notice, Opened, Pool, Revenue,
         Seat, Session, Share, Supply, Table, Waiting,
     },
-    Account, AccountId, Asset, Authoriser, Change, DayTally, EdgeAccount, EmberRule, Exposure,
-    Forward, FwdBank, GameId, Hearth, HouseBank, HouseRound, Instructions, JackpotPool, KeyRing,
-    Lobby, Payee, PlaceHolder, PoolEnd, PoolTerms, Position, Queued, RuleAccount, SessionKey,
-    Settled, SharedRound, Stake, State, TableId, TableKind, MINE,
+    Account, AccountId, Asset, Authoriser, BusinessId, Change, DayTally, EdgeAccount, EmberRule,
+    Exposure, Forward, FwdBank, GameId, Hearth, HouseBank, HouseRound, Instructions, JackpotPool,
+    KeyRing, Lobby, Payee, PlaceHolder, PoolEnd, PoolTerms, Position, ProductId, Queued,
+    RuleAccount, SessionKey, Settled, SharedRound, Stake, State, TableId, TableKind, MINE,
 };
 use mine_node::{exec::Chain, kstate::KernelBytes, local::Local};
 
@@ -46,6 +54,10 @@ fn a(n: u8) -> AccountId {
 }
 
 const LOBBY: Lobby = Lobby { tier: 1, room: 0 };
+const BIZ: BusinessId = BusinessId(7);
+const PROD: ProductId = ProductId(3);
+const PAYEE: PayeeRef = PayeeRef { kind: 1, id: [9; 32] };
+const RKEY: ReceiptKey = ReceiptKey { business: BIZ, product: PROD, activity: 5 };
 
 fn account(s: &mut State) -> &mut Account {
     s.accounts.get_mut(&a(1)).unwrap()
@@ -345,7 +357,183 @@ fn populated() -> Chain {
         },
     );
     s.forward.prices.push(1_000_000_000);
+    s.biz_pools.insert(
+        BIZ,
+        PoolLedger {
+            manifest: biz_manifest(),
+            backing: 8 * MINE,
+            escrow_open: MINE,
+            gates: Some(GatesEvidence {
+                solvency: [1; 32],
+                product_risk: [2; 32],
+                authority: [3; 32],
+            }),
+            ..PoolLedger::default()
+        },
+    );
+    s.biz_obligations.insert(
+        (BIZ, 5),
+        Obligation {
+            account: a(1),
+            product: PROD,
+            policy_version: 1,
+            locked: MINE,
+            worst: 2 * MINE,
+            basis: 3,
+            basis_frac: 4,
+            window: 0,
+            activity: 5,
+        },
+    );
+    s.biz_queue.insert(
+        (BIZ, 0),
+        PoolQueued { account: a(2), owed: 3, obligation: 5 },
+    );
+    s.biz_claims.insert(
+        (BIZ, 0),
+        FundedClaim { account: a(3), owed: 4, obligation: 6 },
+    );
+    s.biz_accounts.insert(
+        (BIZ, a(1)),
+        HolderAccount {
+            pending: vec![(0, 2)],
+            eligible: 3,
+            frac: 4,
+            checkpoint: 5,
+            accrued: 6,
+            accrued_frac: 7,
+            claimed: 8,
+            cum_basis: 9,
+        },
+    );
+    s.biz_pending.insert((BIZ, 0), 3);
+    s.biz_closes.insert((BIZ, 0), 4);
+    s.biz_products.insert(
+        (BIZ, PROD),
+        ProductEntry {
+            product: PROD,
+            claim_style: ClaimStyle::AtSettle,
+            open: true,
+            rules_hash: [7; 32],
+        },
+    );
+    s.biz_exposure.insert((BIZ, PROD), 8);
+    s.biz_payables.insert((BIZ, PAYEE), 9);
+    s.biz_receipts.insert(
+        RKEY,
+        Receipt {
+            key: RKEY,
+            policy_version: 1,
+            account: Some(a(1)),
+            height: 2,
+            item: 3,
+            amount: 4,
+            asset: Asset::Mine,
+            kind: RevenueSource::ObligationNet { product: PROD },
+        },
+    );
+    s.biz_windows.insert((BIZ, PROD, 0), 10);
     chain
+}
+
+/// The manifest the populated pool's ledger carries.
+fn biz_manifest() -> PoolManifest {
+    PoolManifest {
+        business_id: BIZ,
+        policy_version: 1,
+        keep_versions: 2,
+        revenue_sources: vec![
+            RevenueSource::ObligationNet { product: PROD },
+            RevenueSource::ObligationFees { product: PROD },
+            RevenueSource::TableRake { game: GameId(1) },
+        ],
+        custody_accounts: CustodyMap {
+            entries: vec![
+                CustodyEntry {
+                    compartment: CompartmentId::Vault,
+                    asset: Asset::Mine,
+                    owner: None,
+                },
+                CustodyEntry {
+                    compartment: CompartmentId::Payable,
+                    asset: Asset::Mine,
+                    owner: Some(a(9)),
+                },
+            ],
+        },
+        ownership_asset: OwnershipAsset::EconomicOnly,
+        issuance_rule: IssuanceRule {
+            timing: IssuanceTiming::AtSettle,
+            basis: IssuanceBasis::CumulativeCurve,
+            rate: Rate { num: 1, den: 1 },
+            curve: Some(IssuanceCurve { r: 1, f: 2, s: 3 }),
+        },
+        eligibility_rule: EligibilityRule { delay_closes: 1 },
+        distribution_rule: DistributionRule {
+            floor: MINE,
+            share: ShareRule::Tiered(vec![
+                TierEdge { from: 0, rate: Rate { num: 1, den: 4 } },
+                TierEdge { from: 10 * MINE, rate: Rate { num: 1, den: 2 } },
+            ]),
+            cadence: Cadence::Manual,
+            min_sharing: 1,
+        },
+        risk_policy: RiskPolicy {
+            obligation_bps: 10_000,
+            long_obligation_bps: 10_000,
+            window_bps: 10_000,
+            open_bps: 10_000,
+            window_ms: 60_000,
+            min_capacity: MINE,
+        },
+        product_registry: ProductRegistry {
+            rule: RegistryRule::Allowlist(vec![PROD]),
+            products: vec![PROD],
+        },
+        lifecycle: Lifecycle {
+            state: PoolState::Active,
+            proposed_ms: 1,
+            qualified_ms: 2,
+            activated_ms: 3,
+        },
+        authority: PoolAuthority {
+            admin: mine_kernel::Authority::AccountKey,
+            funder: a(9),
+            notice_epochs: 0,
+            emergency: EmergencyRights {
+                may_pause_obligations: true,
+                may_wind_down: true,
+            },
+        },
+    }
+}
+
+fn biz_ledger(s: &mut State) -> &mut PoolLedger {
+    s.biz_pools.get_mut(&BIZ).unwrap()
+}
+
+fn biz_ob(s: &mut State) -> &mut Obligation {
+    s.biz_obligations.get_mut(&(BIZ, 5)).unwrap()
+}
+
+fn biz_queued(s: &mut State) -> &mut PoolQueued {
+    s.biz_queue.get_mut(&(BIZ, 0)).unwrap()
+}
+
+fn biz_claim(s: &mut State) -> &mut FundedClaim {
+    s.biz_claims.get_mut(&(BIZ, 0)).unwrap()
+}
+
+fn biz_holder(s: &mut State) -> &mut HolderAccount {
+    s.biz_accounts.get_mut(&(BIZ, a(1))).unwrap()
+}
+
+fn biz_receipt(s: &mut State) -> &mut Receipt {
+    s.biz_receipts.get_mut(&RKEY).unwrap()
+}
+
+fn biz_product(s: &mut State) -> &mut ProductEntry {
+    s.biz_products.get_mut(&(BIZ, PROD)).unwrap()
 }
 
 fn mutations() -> Vec<Mutation> {
@@ -442,7 +630,220 @@ fn mutations() -> Vec<Mutation> {
             day(s);
         },
         hearth => |s| s.hearth.gifts += 1,
+        biz_pools => |s| {
+            s.biz_pools.insert(BusinessId(9), PoolLedger::default());
+        },
+        biz_obligations => |s| {
+            let ob = *biz_ob(s);
+            s.biz_obligations.insert((BIZ, 6), ob);
+        },
+        biz_queue => |s| {
+            let q = *biz_queued(s);
+            s.biz_queue.insert((BIZ, 1), q);
+        },
+        biz_claims => |s| {
+            let c = *biz_claim(s);
+            s.biz_claims.insert((BIZ, 1), c);
+        },
+        biz_accounts => |s| {
+            let h = biz_holder(s).clone();
+            s.biz_accounts.insert((BIZ, a(9)), h);
+        },
+        biz_pending => |s| {
+            s.biz_pending.insert((BIZ, 1), 9);
+        },
+        biz_closes => |s| {
+            s.biz_closes.insert((BIZ, 1), 9);
+        },
+        biz_products => |s| {
+            let e = *biz_product(s);
+            s.biz_products.insert((BIZ, ProductId(9)), e);
+        },
+        biz_exposure => |s| {
+            s.biz_exposure.insert((BIZ, ProductId(9)), 9);
+        },
+        biz_payables => |s| {
+            s.biz_payables.insert((BIZ, PayeeRef { kind: 2, id: [8; 32] }), 9);
+        },
+        biz_receipts => |s| {
+            let r = *biz_receipt(s);
+            s.biz_receipts.insert(ReceiptKey { activity: 6, ..r.key }, r);
+        },
+        biz_windows => |s| {
+            s.biz_windows.insert((BIZ, PROD, 1), 9);
+        },
     } not leaves: waiting_sell_embers, waiting_sell_mine, born, batch));
+    all.extend(fields!(PoolLedger {
+        manifest => |s| biz_ledger(s).manifest.keep_versions += 1,
+        escrow_open => |s| biz_ledger(s).escrow_open += 1,
+        backing => |s| biz_ledger(s).backing += 1,
+        claims_unpaid => |s| biz_ledger(s).claims_unpaid += 1,
+        committed => |s| biz_ledger(s).committed += 1,
+        claimed => |s| biz_ledger(s).claimed += 1,
+        payables_unpaid => |s| biz_ledger(s).payables_unpaid += 1,
+        allocation => |s| biz_ledger(s).allocation += 1,
+        won => |s| biz_ledger(s).won += 1,
+        paid => |s| biz_ledger(s).paid += 1,
+        payables_in => |s| biz_ledger(s).payables_in += 1,
+        issued => |s| biz_ledger(s).issued += 1,
+        supply => |s| biz_ledger(s).supply += 1,
+        index => |s| biz_ledger(s).index += 1,
+        carry => |s| biz_ledger(s).carry += 1,
+        queue_debt => |s| biz_ledger(s).queue_debt += 1,
+        queue_head => |s| biz_ledger(s).queue_head += 1,
+        queue_tail => |s| biz_ledger(s).queue_tail += 1,
+        next_obligation => |s| biz_ledger(s).next_obligation += 1,
+        next_claim => |s| biz_ledger(s).next_claim += 1,
+        exposure_open => |s| biz_ledger(s).exposure_open += 1,
+        window => |s| biz_ledger(s).window += 1,
+        window_used => |s| biz_ledger(s).window_used += 1,
+        closed => |s| biz_ledger(s).closed += 1,
+        period_won => |s| biz_ledger(s).period_won += 1,
+        period_lost => |s| biz_ledger(s).period_lost += 1,
+        gates => |s| biz_ledger(s).gates = None,
+        pending_amend => |s| biz_ledger(s).pending_amend = Some((9, biz_manifest())),
+        wind_down_epoch => |s| biz_ledger(s).wind_down_epoch = Some(9),
+    }));
+    all.extend(fields!(PoolManifest {
+        business_id => |s| biz_ledger(s).manifest.business_id = BusinessId(9),
+        policy_version => |s| biz_ledger(s).manifest.policy_version += 1,
+        keep_versions => |s| biz_ledger(s).manifest.keep_versions += 1,
+        revenue_sources => |s| biz_ledger(s).manifest.revenue_sources.push(RevenueSource::Grant),
+        custody_accounts => |s| {
+            biz_ledger(s).manifest.custody_accounts.entries.pop();
+        },
+        ownership_asset => |s| biz_ledger(s).manifest.ownership_asset = OwnershipAsset::Voting,
+        issuance_rule => |s| biz_ledger(s).manifest.issuance_rule.rate.num += 1,
+        eligibility_rule => |s| biz_ledger(s).manifest.eligibility_rule.delay_closes += 1,
+        distribution_rule => |s| biz_ledger(s).manifest.distribution_rule.floor += 1,
+        risk_policy => |s| biz_ledger(s).manifest.risk_policy.min_capacity += 1,
+        product_registry => |s| biz_ledger(s).manifest.product_registry.products.push(ProductId(9)),
+        lifecycle => |s| biz_ledger(s).manifest.lifecycle.state = PoolState::Retired,
+        authority => |s| biz_ledger(s).manifest.authority.notice_epochs += 1,
+    }));
+    all.extend(fields!(CustodyMap {
+        entries => |s| {
+            biz_ledger(s).manifest.custody_accounts.entries.swap_remove(0);
+        },
+    }));
+    all.extend(fields!(CustodyEntry {
+        compartment => |s| biz_ledger(s).manifest.custody_accounts.entries[0].compartment = CompartmentId::Claims,
+        asset => |s| biz_ledger(s).manifest.custody_accounts.entries[0].asset = Asset::Ember,
+        owner => |s| biz_ledger(s).manifest.custody_accounts.entries[0].owner = Some(a(20)),
+    }));
+    all.extend(fields!(IssuanceRule {
+        timing => |s| biz_ledger(s).manifest.issuance_rule.timing = IssuanceTiming::AtAccept,
+        basis => |s| biz_ledger(s).manifest.issuance_rule.basis = IssuanceBasis::SettledLoss,
+        rate => |s| biz_ledger(s).manifest.issuance_rule.rate.den += 1,
+        curve => |s| biz_ledger(s).manifest.issuance_rule.curve.as_mut().unwrap().r += 1,
+    }));
+    all.extend(fields!(IssuanceCurve {
+        r => |s| biz_ledger(s).manifest.issuance_rule.curve.as_mut().unwrap().r += 1,
+        f => |s| biz_ledger(s).manifest.issuance_rule.curve.as_mut().unwrap().f += 1,
+        s => |s| biz_ledger(s).manifest.issuance_rule.curve.as_mut().unwrap().s += 1,
+    }));
+    all.extend(fields!(EligibilityRule {
+        delay_closes => |s| biz_ledger(s).manifest.eligibility_rule.delay_closes += 1,
+    }));
+    all.extend(fields!(TierEdge {
+        from => |s| biz_ledger(s).manifest.distribution_rule.share = ShareRule::Tiered(vec![TierEdge { from: 1, rate: Rate { num: 1, den: 2 } }]),
+        rate => |s| biz_ledger(s).manifest.distribution_rule.share = ShareRule::Tiered(vec![TierEdge { from: 0, rate: Rate { num: 1, den: 3 } }]),
+    }));
+    all.extend(fields!(DistributionRule {
+        floor => |s| biz_ledger(s).manifest.distribution_rule.floor += 1,
+        share => |s| biz_ledger(s).manifest.distribution_rule.share = ShareRule::Flat(Rate { num: 1, den: 3 }),
+        cadence => |s| biz_ledger(s).manifest.distribution_rule.cadence = Cadence::Epochs(3),
+        min_sharing => |s| biz_ledger(s).manifest.distribution_rule.min_sharing += 1,
+    }));
+    all.extend(fields!(RiskPolicy {
+        obligation_bps => |s| biz_ledger(s).manifest.risk_policy.obligation_bps += 1,
+        long_obligation_bps => |s| biz_ledger(s).manifest.risk_policy.long_obligation_bps += 1,
+        window_bps => |s| biz_ledger(s).manifest.risk_policy.window_bps += 1,
+        open_bps => |s| biz_ledger(s).manifest.risk_policy.open_bps += 1,
+        window_ms => |s| biz_ledger(s).manifest.risk_policy.window_ms += 1,
+        min_capacity => |s| biz_ledger(s).manifest.risk_policy.min_capacity += 1,
+    }));
+    all.extend(fields!(ProductRegistry {
+        rule => |s| biz_ledger(s).manifest.product_registry.rule = RegistryRule::AuthorityOnly,
+        products => |s| biz_ledger(s).manifest.product_registry.products.push(ProductId(9)),
+    }));
+    all.extend(fields!(Lifecycle {
+        state => |s| biz_ledger(s).manifest.lifecycle.state = PoolState::Retired,
+        proposed_ms => |s| biz_ledger(s).manifest.lifecycle.proposed_ms += 1,
+        qualified_ms => |s| biz_ledger(s).manifest.lifecycle.qualified_ms += 1,
+        activated_ms => |s| biz_ledger(s).manifest.lifecycle.activated_ms += 1,
+    }));
+    all.extend(fields!(PoolAuthority {
+        funder => |s| biz_ledger(s).manifest.authority.funder = a(21),
+        notice_epochs => |s| biz_ledger(s).manifest.authority.notice_epochs += 1,
+        emergency => |s| biz_ledger(s).manifest.authority.emergency.may_wind_down = false,
+    } not leaves: admin));
+    // `admin`: `Authority` has the one variant `AccountKey`; its byte is fixed by the type.
+    all.extend(fields!(EmergencyRights {
+        may_pause_obligations => |s| biz_ledger(s).manifest.authority.emergency.may_pause_obligations = false,
+        may_wind_down => |s| biz_ledger(s).manifest.authority.emergency.may_wind_down = false,
+    }));
+    all.extend(fields!(GatesEvidence {
+        solvency => |s| biz_ledger(s).gates.as_mut().unwrap().solvency[0] += 1,
+        product_risk => |s| biz_ledger(s).gates.as_mut().unwrap().product_risk[0] += 1,
+        authority => |s| biz_ledger(s).gates.as_mut().unwrap().authority[0] += 1,
+    }));
+    all.extend(fields!(Rate {
+        num => |s| biz_ledger(s).manifest.issuance_rule.rate.num += 1,
+        den => |s| biz_ledger(s).manifest.issuance_rule.rate.den += 1,
+    }));
+    all.extend(fields!(Obligation {
+        account => |s| biz_ob(s).account = a(30),
+        product => |s| biz_ob(s).product = ProductId(9),
+        policy_version => |s| biz_ob(s).policy_version += 1,
+        locked => |s| biz_ob(s).locked += 1,
+        worst => |s| biz_ob(s).worst += 1,
+        basis => |s| biz_ob(s).basis += 1,
+        basis_frac => |s| biz_ob(s).basis_frac += 1,
+        window => |s| biz_ob(s).window += 1,
+        activity => |s| biz_ob(s).activity += 1,
+    }));
+    all.extend(fields!(PoolQueued {
+        account => |s| biz_queued(s).account = a(31),
+        owed => |s| biz_queued(s).owed += 1,
+        obligation => |s| biz_queued(s).obligation += 1,
+    }));
+    all.extend(fields!(FundedClaim {
+        account => |s| biz_claim(s).account = a(32),
+        owed => |s| biz_claim(s).owed += 1,
+        obligation => |s| biz_claim(s).obligation += 1,
+    }));
+    all.extend(fields!(HolderAccount {
+        pending => |s| biz_holder(s).pending.push((4, 2)),
+        eligible => |s| biz_holder(s).eligible += 1,
+        frac => |s| biz_holder(s).frac += 1,
+        checkpoint => |s| biz_holder(s).checkpoint += 1,
+        accrued => |s| biz_holder(s).accrued += 1,
+        accrued_frac => |s| biz_holder(s).accrued_frac += 1,
+        claimed => |s| biz_holder(s).claimed += 1,
+        cum_basis => |s| biz_holder(s).cum_basis += 1,
+    }));
+    all.extend(fields!(Receipt {
+        key => |s| biz_receipt(s).key.activity += 1,
+        policy_version => |s| biz_receipt(s).policy_version += 1,
+        account => |s| biz_receipt(s).account = Some(a(33)),
+        height => |s| biz_receipt(s).height += 1,
+        item => |s| biz_receipt(s).item += 1,
+        amount => |s| biz_receipt(s).amount += 1,
+        asset => |s| biz_receipt(s).asset = Asset::Ember,
+        kind => |s| biz_receipt(s).kind = RevenueSource::Grant,
+    }));
+    all.extend(fields!(ReceiptKey {
+        business => |s| biz_receipt(s).key.business = BusinessId(9),
+        product => |s| biz_receipt(s).key.product = ProductId(9),
+        activity => |s| biz_receipt(s).key.activity += 1,
+    }));
+    all.extend(fields!(ProductEntry {
+        product => |s| biz_product(s).product = ProductId(9),
+        claim_style => |s| biz_product(s).claim_style = ClaimStyle::DeferredFunded,
+        open => |s| biz_product(s).open = false,
+        rules_hash => |s| biz_product(s).rules_hash[0] += 1,
+    }));
     all.extend(fields!(HouseBank {
         cash => |s| s.house.cash += 1,
         retained => |s| s.house.retained += 1,

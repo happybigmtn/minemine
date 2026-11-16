@@ -2,7 +2,7 @@
 //! checks; nothing in the kernel reads them back.
 
 use crate::num::Amount;
-use crate::types::{AccountId, Asset, GameId, Side, TableId};
+use crate::types::{AccountId, Asset, BusinessId, GameId, ProductId, Side, TableId};
 
 /// Why the kernel refused something. A refusal changes nothing but, for a transaction whose nonce
 /// was right, the signer's nonce and allowance.
@@ -163,6 +163,25 @@ pub enum Refusal {
     /// feed that is not the pool's exact fraction of the stake, a draw that is not for the pool as
     /// it stands, or an end of a pool whose game is on, has a book open, or has no one to pay.
     HousePool,
+    /// A manifest's static checks failed (`biz::PoolManifest::check`).
+    BadParam,
+    /// No such business pool.
+    NoSuchPool,
+    /// No such product in the pool's registry, or a receipt kind the manifest does not declare.
+    NoSuchProduct,
+    /// The pool's lifecycle state does not carry this item (spec §6.2).
+    PoolNotActive,
+    /// An admission gate refused the obligation (A1–A4 of the manifest's `RiskPolicy`), or a
+    /// proposal/amendment collided with what stands.
+    PoolAdmission,
+    /// The pool lacks what activation or funding asks of it.
+    PoolNotFunded,
+    /// The obligation is already settled or never was: the item's settlement is a no-op.
+    ObligationSettled,
+    /// A receipt already stands at this key with different data.
+    ConflictingReceipt,
+    /// The receipt's policy version is beyond `keep_versions` stale, or one never admitted.
+    StalePolicy,
 }
 
 /// Why a table's buy-ins went back in full.
@@ -621,5 +640,124 @@ pub enum Effect {
         embers_destroyed: Amount,
         /// MINE that became the protocol's liquidity.
         liquidity: Amount,
+    },
+    /// A business pool changed lifecycle state (`biz.rs`, spec §6).
+    PoolLifecycle {
+        /// The pool.
+        business: BusinessId,
+        /// The state it entered.
+        state: crate::biz::PoolState,
+    },
+    /// A business pool's amended manifest was announced or took effect.
+    PoolAmended {
+        /// The pool.
+        business: BusinessId,
+        /// The policy version it moved to.
+        policy_version: u32,
+    },
+    /// A product of a business pool opened or closed to new obligations.
+    PoolProduct {
+        /// The pool.
+        business: BusinessId,
+        /// The product.
+        product: ProductId,
+        /// Whether it is open.
+        open: bool,
+    },
+    /// MINE was funded into a business pool's backing.
+    PoolFunded {
+        /// The pool.
+        business: BusinessId,
+        /// The funder.
+        account: AccountId,
+        /// How much.
+        amount: Amount,
+    },
+    /// A business pool's obligation settled (spec §4.1).
+    PoolSettled {
+        /// The pool.
+        business: BusinessId,
+        /// The obligation.
+        obligation: u64,
+        /// The account it paid.
+        account: AccountId,
+        /// What it returned.
+        returned: Amount,
+        /// The fee legs' total.
+        fees: Amount,
+        /// The funded claim it made, if any.
+        claim: Option<u64>,
+        /// The queue entry it made, if any.
+        queued: Option<u64>,
+    },
+    /// A business pool's obligation went back whole.
+    PoolRefunded {
+        /// The pool.
+        business: BusinessId,
+        /// The obligation.
+        obligation: u64,
+        /// The account.
+        account: AccountId,
+        /// What was returned.
+        amount: Amount,
+    },
+    /// A revenue receipt landed in a business pool.
+    PoolRevenue {
+        /// The pool.
+        business: BusinessId,
+        /// The product the receipt names.
+        product: ProductId,
+        /// The activity it settled.
+        activity: u64,
+        /// What it credited.
+        amount: Amount,
+    },
+    /// An account claimed what a business pool's index accrued to it.
+    PoolClaimed {
+        /// The pool.
+        business: BusinessId,
+        /// The account.
+        account: AccountId,
+        /// What it was paid.
+        amount: Amount,
+    },
+    /// An account collected a business pool's funded claim.
+    PoolCollected {
+        /// The pool.
+        business: BusinessId,
+        /// The account.
+        account: AccountId,
+        /// The claim.
+        claim: u64,
+        /// What it was paid.
+        amount: Amount,
+    },
+    /// A business pool's queued claim was paid, in part or in full.
+    PoolQueuePaid {
+        /// The pool.
+        business: BusinessId,
+        /// The account.
+        account: AccountId,
+        /// What was paid.
+        amount: Amount,
+    },
+    /// A business pool's period closed.
+    PoolClosed {
+        /// The pool.
+        business: BusinessId,
+        /// The period closed.
+        period: u64,
+        /// The pool's equity at the close's start.
+        equity: Amount,
+        /// The period's earnings.
+        earnings: Amount,
+        /// What the holders' share was committed.
+        shared: Amount,
+        /// What the floor's gate released of it.
+        released: Amount,
+        /// The index's step.
+        step: u128,
+        /// Eligible units after the close's activation.
+        supply: Amount,
     },
 }
