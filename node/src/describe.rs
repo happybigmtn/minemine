@@ -74,7 +74,6 @@ pub fn forward(p: &Params) -> Json {
         ("minTrade", amount(f.min_trade)),
         ("depthBandBps", Json::from(f.depth_band_bps)),
         ("depthBlocks", Json::from(f.depth_blocks)),
-        ("keyBandBps", Json::from(f.key_band_bps)),
         ("openMs", n(f.open_ms)),
         ("dayMs", n(f.day_ms)),
         ("lifeDays", n(f.life_days)),

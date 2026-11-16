@@ -319,8 +319,7 @@ impl State {
 
     /// The price nobody can set in a block: the last closed day's, or before the contract's
     /// first day has closed the price it was listed at. The maker deepens its pool and the
-    /// floor steps only while the pool shows a price near it, and a session key trades only
-    /// near it.
+    /// floor steps only while the pool shows a price near it.
     pub fn forward_reference(&self) -> Amount {
         let f = &self.forward;
         f.prices.last().copied().unwrap_or(f.listed)
@@ -711,21 +710,6 @@ fn may_trade(s: &State, who: &AccountId) -> Res<()> {
     Ok(())
 }
 
-/// A session key trades only near the last closed day's price (decision 122): a trade whose
-/// own price is further from it than `key_band_bps` is refused. So a key cannot be made to hand
-/// its account's MINE to whoever moved the pool for a block. An owner's own key is not bound.
-fn key_band(s: &State, by_key: bool, price: Option<Amount>) -> Res<()> {
-    if !by_key {
-        return Ok(());
-    }
-    match price {
-        Some(price) if in_band(price, s.forward_reference(), s.params.forward.key_band_bps) => {
-            Ok(())
-        }
-        _ => Err(Refusal::FwdBand),
-    }
-}
-
 /// The account's position in the open contract, made empty if it has none.
 fn position(s: &mut State, who: AccountId) -> Res<&mut Position> {
     let (contract, set) = (s.forward.contract, s.forward.set);
@@ -764,7 +748,6 @@ pub(crate) fn trade(
     side: Side,
     mine: Amount,
     least: Amount,
-    by_key: bool,
     effects: &mut Vec<Effect>,
 ) -> Res<()> {
     guarded(s, Some(who), effects, |s, effects| {
@@ -788,11 +771,6 @@ pub(crate) fn trade(
         if opening.shares < least {
             return Err(Refusal::FwdUnmet);
         }
-        key_band(
-            s,
-            by_key,
-            fill_price(side, opening.shares, f.set, opening.cost),
-        )?;
         let taken = cadd(opening.cost, opening.fee)?;
         if s.accounts.get(&who).map_or(0, |a| a.mine) < taken {
             return Err(Refusal::Insufficient);
@@ -858,7 +836,6 @@ pub(crate) fn close_shares(
     side: Side,
     shares: Amount,
     least: Amount,
-    by_key: bool,
     effects: &mut Vec<Effect>,
 ) -> Res<()> {
     guarded(s, Some(who), effects, |s, effects| {
@@ -898,7 +875,6 @@ pub(crate) fn close_shares(
         if out < least {
             return Err(Refusal::FwdUnmet);
         }
-        key_band(s, by_key, fill_price(side, shares, f.set, closing.gross))?;
         pay_out(s, who, effects)?;
         let f = &mut s.forward;
         f.pot = csub(f.pot, closing.gross)?;

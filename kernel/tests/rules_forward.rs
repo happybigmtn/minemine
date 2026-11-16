@@ -1750,9 +1750,9 @@ fn super_pushed() -> (Chain, Amount) {
 }
 
 #[test]
-fn a_session_key_trades_only_near_the_last_days_price_and_an_owners_key_is_not_bound() {
-    // M2: someone pushes the price, a session key opens into it with a least of nothing, and
-    // the pusher closes: the account's MINE has moved to the pusher through the pool.
+fn a_session_key_trades_the_forward_at_a_price_far_from_the_last_days() {
+    // The key's daily limit and scope still bind; its price does not (the 2% band of decision
+    // 122 was removed by the owner on 2026-11-16).
     use mine_kernel::keys::TRADE;
     let mut c = chain(staged(), true);
     let alice = u(1);
@@ -1761,42 +1761,28 @@ fn a_session_key_trades_only_near_the_last_days_price_and_an_owners_key_is_not_b
     to_day(&mut c, day + 1);
     let reference = c.s.forward_reference();
     assert_eq!(reference, 1_000_000_000);
-    // Near the last day's price the key trades.
     assert_eq!(by_key(&mut c, alice, open(Side::Buy, 100 * MINE, 0)), None);
-    // Bob pushes the price 10%. The key's trade would be made about 10% from the last day's
-    // price: refused, on either side, and nothing moved.
+    // Bob pushes the price 10%. The key's trades would be made about 10% from the last day's
+    // price: they are taken, on either side, and a close of what it holds is taken too.
     c.run(u(2), open(Side::Buy, 100_000 * MINE, 0));
-    let held = (c.mine_of(alice), shares_of(&c, alice), c.s.forward.clone());
     for body in [
         open(Side::Buy, 1_000 * MINE, 0),
         open(Side::Sell, 1_000 * MINE, 0),
-        close(Side::Buy, held.1 .0, 0),
     ] {
-        assert_eq!(by_key(&mut c, alice, body), Some(Refusal::FwdBand));
+        assert_eq!(by_key(&mut c, alice, body), None);
     }
-    assert_eq!(
-        held,
-        (c.mine_of(alice), shares_of(&c, alice), c.s.forward.clone())
-    );
-    // A large trade from a fair price is bound the same way by its own price: 100,000 MINE
-    // would be made 5% from the reference.
+    let (buy, sell) = shares_of(&c, alice);
+    let (side, shares) = if buy > 0 { (Side::Buy, buy) } else { (Side::Sell, sell) };
+    assert!(shares > 0);
+    assert_eq!(by_key(&mut c, alice, close(side, shares, 0)), None);
+    // A large trade from a fair price is bound by its own price no more: 100,000 MINE, about
+    // 5% from the reference, is taken.
     let mut fair = chain(staged(), true);
     fair.run(alice, grant(TRADE, 1_000_000 * MINE, fair.s.height + 5_000));
     assert_eq!(
         by_key(&mut fair, alice, open(Side::Buy, 100_000 * MINE, 0)),
-        Some(Refusal::FwdBand)
-    );
-    assert_eq!(
-        by_key(&mut fair, alice, open(Side::Buy, 30_000 * MINE, 0)),
         None
     );
-    // The account's own key is not bound by it.
-    c.run(alice, open(Side::Sell, 1_000 * MINE, 0));
-    // Once a day has closed at the new price, it is the reference, and the key trades there.
-    let day = c.s.forward.day;
-    to_day(&mut c, day + 1);
-    to_day(&mut c, day + 2);
-    assert_eq!(by_key(&mut c, alice, open(Side::Buy, 100 * MINE, 0)), None);
 }
 
 #[test]
