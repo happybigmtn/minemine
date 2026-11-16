@@ -151,7 +151,15 @@ fn check(sim: &Sim, key: &ed25519::PrivateKey, bets: &[Bet], played: &Played) ->
         sim.chain.kernel.accounts[&who].mine,
         before - staked + returned
     );
-    assert_eq!(record.edge, round::quote(BACCARAT, bets).unwrap().cost);
+    // EDGE is the book's exact C rounded down, or one unit more where the account's carry of the
+    // remainders below 10^-18 crosses a unit (the house's `cost_of` and the kernel's carry).
+    let q = round::quote(BACCARAT, bets).unwrap();
+    assert!(
+        record.edge == q.cost || (q.cost_frac > 0 && record.edge == q.cost + 1),
+        "EDGE is the book's C: {} against {}",
+        record.edge,
+        q.cost
+    );
     h
 }
 

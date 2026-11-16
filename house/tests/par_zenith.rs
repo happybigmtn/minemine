@@ -337,8 +337,11 @@ fn hands_from_the_seed_have_the_sheets_chances_and_draw_only_what_the_rule_calls
     assert!(thirds > n / 2 && thirds < 2 * n);
 }
 
-/// The sky table's rows: kind, par row, pays, chance of a win, C.
-fn sky_sheet() -> Vec<(u64, String, String, (u128, u128), (u128, u128))> {
+/// A row of the sky table: kind, par row, pays, chance of a win, C.
+type SkyRow = (u64, String, String, (u128, u128), (u128, u128));
+
+/// The sky table's rows.
+fn sky_sheet() -> Vec<SkyRow> {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs/build/par/zenith.md");
     let text = std::fs::read_to_string(&path).expect("docs/build/par/zenith.md");
     let body = text
@@ -442,6 +445,7 @@ fn the_sky_bets_are_the_sheets_and_their_enumeration() {
         let (n, d) = e.ratio.expect("a sky bet's payout is a ratio");
         assert_eq!(&format!("{n}:{d}"), pays);
         assert_eq!(e.pays, n.div_ceil(d));
+        assert!(e.pays < mine_kernel::house::TOP_RETURN, "the 1,000x cap");
         assert!(!e.half_on_tie && !e.removable);
         assert_eq!((e.edge.num, e.edge.den), reduced(c.0, c.1), "{}", e.label);
         let law = zenith::law(wager).expect("its law");
