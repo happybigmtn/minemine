@@ -166,6 +166,13 @@ pub fn casino_equinox(bets: &str, shown: &str) -> String {
     Page::casino_equinox(bets, shown)
 }
 
+/// An Equinox round replayed with its strike (`[]` for none): a struck flip's worth and ride cost
+/// at the strike's multiple, as the chain pays them.
+#[wasm_bindgen(js_name = casinoEquinoxStruck)]
+pub fn casino_equinox_struck(bets: &str, shown: &str, strike: &str) -> String {
+    Page::casino_equinox_struck(bets, shown, strike)
+}
+
 /// A Ridge (Craps) round replayed by the rules from its book and what it has shown.
 #[wasm_bindgen(js_name = casinoCraps)]
 pub fn casino_craps(bets: &str, shown: &str) -> String {

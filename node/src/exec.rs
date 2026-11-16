@@ -1907,6 +1907,7 @@ impl Chain {
                         let used = plays.entry(tx.signer).or_default();
                         *used += 1;
                         if *used > rules.play_per_account_per_block {
+                            next.houses.refuse_ladder_act(&signer, act);
                             Err("node/play-quota".into())
                         } else {
                             let ctx = Ctx {

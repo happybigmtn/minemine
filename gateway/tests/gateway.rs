@@ -1523,7 +1523,8 @@ fn the_house_and_an_accounts_edge_are_served_with_the_keys_that_prove_them() {
             .and_then(Json::as_arr)
             .unwrap()
             .len(),
-        159
+        // Spire's 159 classic bets and its 38 KINDLED windows.
+        159 + 38
     );
     let fair = house.get("fairness").unwrap();
     assert_eq!(fair.get("books").and_then(Json::as_int), Some(2));

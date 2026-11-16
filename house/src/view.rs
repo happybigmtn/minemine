@@ -6,7 +6,9 @@
 use crate::games::{self, Bet, QUANTUM};
 use crate::round::{self, Quote};
 use crate::rules::Entry;
-use crate::state::{Gifts, Glow, Hand, Joining, Presence, Record, Round, Shared, Stage, Totals};
+use crate::state::{
+    Gifts, Glow, Hand, Joining, LadderCycle, Presence, Record, Round, Shared, Stage, Totals,
+};
 use mine_core::{hex, Json};
 use mine_kernel::{
     DayTally, EdgeAccount, GameId, Hearth, HouseBank, HouseParams, JackpotPool, PoolEnd, PoolTerms,
@@ -53,7 +55,7 @@ pub fn entry(e: &Entry) -> Json {
         ("halfBackOnTie", Json::Bool(e.half_on_tie)),
         ("edge", frac(e.edge.num, e.edge.den)),
         ("removable", Json::Bool(e.removable)),
-        ("law", law(e.wager)),
+        ("law", law(e)),
     ]);
     // A Ridge bonus bet's paytable: each rung, what it pays and its exact chance from a fresh hand.
     if let (Json::Obj(m), Some(rungs)) = (&mut j, crate::games::craps::ladder_of(e.wager)) {
@@ -78,12 +80,25 @@ pub fn entry(e: &Entry) -> Json {
 
 /// A bet's law from its par-sheet row, where the row is one of a round of one draw: each net per
 /// unit and its exact chance, so a screen shows the true chance of each outcome. Null otherwise.
-fn law(wager: &str) -> Json {
-    mine_edge_rules::law::law(wager)
-        .or_else(|| mine_edge_rules::baccarat::law(wager))
-        .or_else(|| crate::games::pour::law(wager))
-        .or_else(|| crate::games::dragon_tiger::law(wager))
-        .or_else(|| crate::games::zenith::law(wager))
+fn law(entry: &Entry) -> Json {
+    if entry.wager == "evermore-fall" {
+        if let Some(p) = crate::games::evermore::fall_chance(entry.kind) {
+            let (net, den) = entry.ratio.unwrap_or((entry.pays, 1));
+            return Json::Arr(vec![
+                Json::obj([
+                    ("p", frac(p.den - p.num, p.den)),
+                    ("net", Json::Str("-1/1".into())),
+                ]),
+                Json::obj([("p", frac(p.num, p.den)), ("net", frac(net, den))]),
+            ]);
+        }
+    }
+    mine_edge_rules::law::law(entry.wager)
+        .or_else(|| mine_edge_rules::baccarat::law(entry.wager))
+        .or_else(|| crate::games::pour::law(entry.wager))
+        .or_else(|| crate::games::dragon_tiger::law(entry.wager))
+        .or_else(|| crate::games::zenith::law(entry.wager))
+        .or_else(|| crate::games::roulette::law(entry.wager))
         .map_or(Json::Null, |l| {
             Json::Arr(
                 l.outcomes
@@ -456,6 +471,25 @@ pub fn hand(h: &Hand) -> Json {
         ),
         ("story", story.unwrap_or(Json::Null)),
     ])
+}
+
+/// A shared ladder's current window or climb.
+pub fn ladder_cycle(cycle: &LadderCycle) -> Json {
+    match cycle {
+        LadderCycle::Waiting => Json::obj([("is", Json::Str("waiting".into()))]),
+        LadderCycle::Open { until_ms, shared } => Json::obj([
+            ("is", Json::Str("open".into())),
+            ("untilMs", Json::Str(until_ms.to_string())),
+            (
+                "shared",
+                shared.map_or(Json::Null, |id| Json::Str(id.to_string())),
+            ),
+        ]),
+        LadderCycle::Climb { shared } => Json::obj([
+            ("is", Json::Str("climb".into())),
+            ("shared", Json::Str(shared.to_string())),
+        ]),
+    }
 }
 
 /// An open shared round.
@@ -1074,16 +1108,28 @@ pub fn span(list: &[Bet], shown: &[u8]) -> Option<Json> {
 /// (`live`, `lost`, `reached`, `taken`), what it is worth now and what it would be worth ridden one
 /// rung higher, the choices the round takes now, and the C credited so far (the bets' at
 /// acceptance and every ride's), exactly. `None` for a round Equinox could not have played.
+/// A round with no strike: [`equinox_struck`] with none.
 pub fn equinox(list: &[Bet], shown: &[u8]) -> Option<Json> {
+    equinox_struck(list, shown, &[])
+}
+
+/// [`equinox`] for a round with its strikes (the open round's or the record's `strike`): a struck
+/// flip's lamp (`struck`) climbs the struck ladder, and its `worth`, `next` and `back` are the
+/// strike's multiple times its ladder's, as the chain pays; its `rideEdge` and the round's `cost`
+/// are priced at the multiple too. `strike` is that multiple, 1 for none.
+pub fn equinox_struck(list: &[Bet], shown: &[u8], strikes: &[u32]) -> Option<Json> {
     use crate::games::equinox::{self as e, Fate};
     let shown = match shown.split_last() {
         Some((&e::END, rest)) => rest,
         _ => shown,
     };
-    let (d, charges) = e::replay_charged(list, shown)?;
+    let (d, charges) = e::replay_struck(list, shown, strikes)?;
     let (cost, cost_frac) = round::cost_of(&charges)?;
-    let worth = |stake: u128, k: u8| e::worth(k).map(|m| stake * m / 100);
+    let m = u128::from(d.multiple);
     let lamps = d.lamps.iter().zip(list).map(|(l, b)| {
+        // A struck lamp's every win is above its stake, so the strike multiplies it.
+        let by = if l.struck { m } else { 1 };
+        let worth = |stake: u128, k: u8| l.worth_at(k).map(|w| stake * w / 100 * by);
         let fate = match l.fate {
             Fate::Live => "live",
             Fate::Lost => "lost",
@@ -1098,7 +1144,11 @@ pub fn equinox(list: &[Bet], shown: &[u8]) -> Option<Json> {
             ("target", Json::Int(i64::from(l.target))),
             ("wins", Json::Int(i64::from(l.wins))),
             ("fate", Json::Str(fate.into())),
-            ("back", opt(l.back())),
+            ("struck", Json::Bool(l.struck)),
+            (
+                "back",
+                opt(l.back().map(|x| if x > l.stake { x * by } else { x })),
+            ),
             (
                 "worth",
                 opt(if l.fate == Fate::Lost {
@@ -1118,7 +1168,8 @@ pub fn equinox(list: &[Bet], shown: &[u8]) -> Option<Json> {
             (
                 "rideEdge",
                 if l.fate == Fate::Reached {
-                    e::ride_edge(l.wins).map_or(Json::Null, |f| frac(f.num, f.den))
+                    l.ride_edge_at(l.wins, d.multiple)
+                        .map_or(Json::Null, |f| frac(f.num, f.den))
                 } else {
                     Json::Null
                 },
@@ -1133,6 +1184,7 @@ pub fn equinox(list: &[Bet], shown: &[u8]) -> Option<Json> {
         ("waiting", Json::Bool(d.waiting())),
         ("rideDue", Json::Bool(d.ride_due)),
         ("done", Json::Bool(d.done())),
+        ("strike", Json::Int(i64::from(d.multiple))),
         (
             "choices",
             Json::Arr(
@@ -1145,7 +1197,15 @@ pub fn equinox(list: &[Bet], shown: &[u8]) -> Option<Json> {
         ("lamps", Json::Arr(lamps.collect())),
         (
             "returned",
-            d.returns().map_or(Json::Null, |r| amount(r.iter().sum())),
+            d.returns()
+                .and_then(|r| {
+                    round::strike_returns(
+                        list,
+                        &round::multiples(&e::Equinox, list, &[d.multiple]),
+                        r,
+                    )
+                })
+                .map_or(Json::Null, |r| amount(r.iter().sum())),
         ),
         ("cost", amount(cost)),
         ("costFrac", amount(cost_frac)),

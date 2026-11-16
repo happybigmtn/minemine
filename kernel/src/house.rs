@@ -281,6 +281,7 @@ pub(crate) fn bet(s: &mut State, who: AccountId, b: &Book) -> Result<(), Refusal
     }
     // A book alone is its own exposure; a book of a shared round grows the round's, worked out
     // here from the books this kernel accepted and this one (CASINO-GRILL finding 6).
+    let hour = hour_of(s);
     let (whole, added, long, joined) = match b.shared {
         // A book that joins a hand: A1 judges it with every open book of the hand, which watch
         // the same rolls, and at 0.5% if any of them holds a long shot; it adds its own maximum
@@ -335,7 +336,13 @@ pub(crate) fn bet(s: &mut State, who: AccountId, b: &Book) -> Result<(), Refusal
             sh.exposure = was.max(sh.worst());
             sh.long |= b.long;
             sh.books += 1;
-            (sh.exposure, sh.exposure - was, sh.long, Some(sh))
+            let added = sh.exposure - was;
+            if sh.hour != hour {
+                sh.hour = hour;
+                sh.hour_profit = 0;
+            }
+            sh.hour_profit = add(sh.hour_profit, added);
+            (sh.exposure, added, sh.long, Some(sh))
         }
     };
     crate::jackpot::check_feed(s, b.game, b.stake, b.feed)?;
@@ -343,7 +350,6 @@ pub(crate) fn bet(s: &mut State, who: AccountId, b: &Book) -> Result<(), Refusal
         return Err(Refusal::HouseLimit);
     }
     s.debit(who, add(b.stake, b.feed))?;
-    let hour = hour_of(s);
     let mut table = s.house_tables.get(&b.game).copied().unwrap_or_default();
     if table.hour != hour {
         table.hour = hour;
@@ -658,25 +664,21 @@ pub(crate) fn give_back(
     if books.iter().any(|n| s.house_rounds[n].decided) {
         return Err(Refusal::HouseRound);
     }
-    // What the books added to the hour's A2 counts comes back with them: a book alone its
-    // maximum profit, a whole shared round its exposure, if every book of it was accepted in the
-    // hour they count now (otherwise part of it counted in an hour that is over).
-    let (game, opened, added) = match round.shared {
-        None => (round.game, opened_hour(s, round), round.max_profit),
+    // A shared round refunds only the growth charged in its latest joining hour. Once a book
+    // settled, its round used that exposure, so returning its remaining books refunds no A2.
+    let refund = match round.shared {
+        None => Some((round.game, opened_hour(s, round), round.max_profit)),
         Some(sid) => {
-            let hours: Vec<u64> = books
-                .iter()
-                .map(|n| opened_hour(s, &s.house_rounds[n]))
-                .collect();
-            let exposure = s.house_shared.get(&sid).map_or(0, |sh| sh.exposure);
-            let one = hours.iter().all(|h| *h == hours[0]);
-            (round.game, if one { hours[0] } else { u64::MAX }, exposure)
+            let sh = s.house_shared.get(&sid).ok_or(Refusal::HouseRound)?;
+            (sh.settled == 0).then_some((round.game, sh.hour, sh.hour_profit))
         }
     };
     for n in books {
         return_one(s, n, why, fx);
     }
-    give_hour_back(s, game, opened, added);
+    if let Some((game, opened, added)) = refund {
+        give_hour_back(s, game, opened, added);
+    }
     Ok(())
 }
 

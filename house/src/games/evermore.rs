@@ -1,23 +1,22 @@
 //! Crash, the Adit's Evermore (`docs/design/CASINO-GAMES.md`, entry 19; `docs/build/par/evermore.md`):
 //! a shared ladder (`Sharing::Ladder`, CASINO-SPEC Revision 3). One stair, any number of books,
-//! one tread a block; each tread's survival is drawn from the seed that reveals it; a book leaves
-//! at the tread its book names, or by a step-off (`houseAct` 0) that counts at the tread it
-//! stands on when it lands, before the next tread's seed exists. Every book of a round is one
-//! exposure.
+//! one tread a block; each tread's survival is drawn from the seed that reveals it. Manual and
+//! automatic stakes leave independently, and fall bets resolve when the stair ends. Every book
+//! of a round is one exposure.
 //!
 //! - **The law.** Tread `n` (1 to [`TOP`]) is worth `m_n`: 1.03^n to the hundredth, rounded half
 //!   up, exactly ([`HUNDREDTHS`]). Write `A_0 = 0.97` and `A_n = m_n`. Tread `n` holds, once tread
 //!   `n - 1` has, with chance `A_{n-1} / A_n`: drawn as `Draws::int(100 A_n) < 100 A_{n-1}`. So the
 //!   stair reaches tread `n` with chance `0.97 / m_n` exactly (the product telescopes), and a
 //!   stake that leaves at tread `n` returns `m_n` times itself with that chance: `0.97` of the
-//!   stake in expectation, whatever `n`. Every way to play is a choice of tread made before that
-//!   tread's seed (the only thing seen is how far the stair has come), so the expected cost is
-//!   `C = 3%` of the stake however the player steps off, credited when the book is accepted.
+//!   stake in expectation, whatever `n`. Each manual or automatic exit is a choice of tread made
+//!   before that tread's seed, so the expected cost is
+//!   `C = 3%` of the manual or automatic stake however the player steps off, fixed at acceptance.
 //! - **The top**: tread [`TOP`] (×979.66) is the last whose return is within 1,000 times the stake;
 //!   a book still on the stair there steps off there.
-//! - **Bets**: bet id `n` (1 to [`TOP`]) is a stake that steps off by itself at tread `n`. A book
-//!   played by hand names the top. A step-off by hand leaves every bet of the book still on the
-//!   stair at the tread it stands on.
+//! - **Bets**: bet id `n` (1 to [`TOP`]) steps off automatically at tread `n`; [`MANUAL`] rides
+//!   until its own step-off or the end. Five other bets pay on the stair's fall. A manual
+//!   step-off leaves the automatic and fall stakes untouched.
 //! - **The outcome** a record keeps (`rules::ladder_outcome`): the tread the stair fell at (none
 //!   if it had not when the book left), then the tread the book stepped off at by hand (none).
 
@@ -54,11 +53,100 @@ pub const HUNDREDTHS: [u32; TOP as usize] = [
 /// What the stair is worth before its first tread, in hundredths: `1 - e`.
 pub const ENTRY: u32 = 97;
 
-/// The house's edge on every stake, exactly.
+/// The house's edge on a manual or automatic stake, exactly.
 pub const EDGE: Frac = Frac { num: 3, den: 100 };
 
-/// How long a round takes books before it climbs.
-pub const WINDOW_MS: u64 = 2_000;
+/// A stake that rides by hand independently of the automatic treads.
+pub const MANUAL: u64 = 239;
+/// The stair falls before ×1.5.
+pub const FALL_BEFORE_1_5: u64 = 234;
+/// The stair falls before ×2.
+pub const FALL_BEFORE_2: u64 = 235;
+/// The stair ends between ×2 and ×5.
+pub const FALL_2_TO_5: u64 = 236;
+/// The stair ends between ×5 and ×10.
+pub const FALL_5_TO_10: u64 = 237;
+/// The stair ends between ×10 and ×100.
+pub const FALL_10_TO_100: u64 = 238;
+
+#[derive(Clone, Copy)]
+struct Fall {
+    kind: u64,
+    label: &'static str,
+    mnemonic: &'static str,
+    lo: u32,
+    hi: u32,
+    back: u128,
+    edge: Frac,
+}
+
+const FALLS: [Fall; 5] = [
+    Fall {
+        kind: FALL_BEFORE_1_5,
+        label: "Falls before ×1.5",
+        mnemonic: "fall-1.5",
+        lo: 0,
+        hi: 14,
+        back: 271,
+        edge: Frac {
+            num: 233,
+            den: 7_550,
+        },
+    },
+    Fall {
+        kind: FALL_BEFORE_2,
+        label: "Falls before ×2",
+        mnemonic: "fall-2",
+        lo: 0,
+        hi: 24,
+        back: 185,
+        edge: Frac {
+            num: 69,
+            den: 2_030,
+        },
+    },
+    Fall {
+        kind: FALL_2_TO_5,
+        label: "Ends between ×2 and ×5",
+        mnemonic: "fall-2-5",
+        lo: 24,
+        hi: 55,
+        back: 338,
+        edge: Frac {
+            num: 31_267,
+            den: 1_031_240,
+        },
+    },
+    Fall {
+        kind: FALL_5_TO_10,
+        label: "Ends between ×5 and ×10",
+        mnemonic: "fall-5-10",
+        lo: 55,
+        hi: 78,
+        back: 1_029,
+        edge: Frac {
+            num: 308_993,
+            den: 10_190_480,
+        },
+    },
+    Fall {
+        kind: FALL_10_TO_100,
+        label: "Ends between ×10 and ×100",
+        mnemonic: "fall-10-100",
+        lo: 78,
+        hi: 156,
+        back: 1_114,
+        edge: Frac {
+            num: 15_168_347,
+            den: 504_509_000,
+        },
+    },
+];
+
+/// How long the next window lasts after a stair ends.
+pub const WINDOW_MS: u64 = 15_000;
+/// How long an empty window lasts after its first book.
+pub const IDLE_MS: u64 = 5_000;
 
 /// A choice: step off now.
 pub const STEP_OFF: u8 = 0;
@@ -72,12 +160,31 @@ pub fn worth(n: u32) -> Option<u32> {
     }
 }
 
+/// The exact chance that a fall bet wins.
+pub fn fall_chance(kind: u64) -> Option<Frac> {
+    let f = FALLS.iter().find(|f| f.kind == kind)?;
+    let hi = u128::from(worth(f.hi)?);
+    let (num, den) = if f.lo == 0 {
+        (hi - u128::from(ENTRY), hi)
+    } else {
+        let lo = u128::from(worth(f.lo)?);
+        (u128::from(ENTRY) * (hi - lo), lo * hi)
+    };
+    let (num, den) = reduce(num, den);
+    Some(Frac { num, den })
+}
+
+/// Whether tread `n` holds for one draw on its exact integer range.
+pub fn holds(n: u32, draw: u32) -> Option<bool> {
+    let (below, here) = (worth(n.checked_sub(1)?)?, worth(n)?);
+    (draw < here).then_some(draw < below)
+}
+
 /// The game.
 pub struct Evermore;
 
-/// What a bet returns, the stake included, leaving at `leave` with the stair fallen at `fell`.
-fn back(amount: u128, rung: u32, fell: Option<u32>, off: Option<u32>) -> Option<u128> {
-    let leave = off.map_or(rung, |o| o.min(rung));
+/// What a stake returns leaving at `leave` with the stair fallen at `fell`.
+fn back(amount: u128, leave: u32, fell: Option<u32>) -> Option<u128> {
     if leave == 0 || fell.is_some_and(|f| leave >= f) {
         return Some(0);
     }
@@ -96,7 +203,7 @@ impl Game for Evermore {
     }
 
     fn catalogue(&self) -> Vec<Entry> {
-        (1..=TOP)
+        let mut entries: Vec<Entry> = (1..=TOP)
             .map(|n| {
                 let h = u128::from(HUNDREDTHS[n as usize - 1]);
                 let (p, q) = reduce(h - 100, 100);
@@ -112,12 +219,37 @@ impl Game for Evermore {
                     removable: false,
                 }
             })
-            .collect()
+            .collect();
+        entries.extend(FALLS.iter().map(|f| Entry {
+            kind: f.kind,
+            label: f.label.into(),
+            mnemonic: f.mnemonic.into(),
+            wager: "evermore-fall",
+            pays: (f.back - 100).div_ceil(100),
+            ratio: Some(reduce(f.back - 100, 100)),
+            half_on_tie: false,
+            edge: f.edge,
+            removable: false,
+        }));
+        let top = u128::from(HUNDREDTHS[TOP as usize - 1]);
+        entries.push(Entry {
+            kind: MANUAL,
+            label: "Manual step off".into(),
+            mnemonic: "manual".into(),
+            wager: "evermore-manual",
+            pays: (top - 100).div_ceil(100),
+            ratio: Some(reduce(top - 100, 100)),
+            half_on_tie: false,
+            edge: EDGE,
+            removable: false,
+        });
+        entries
     }
 
     fn sharing(&self) -> Sharing {
         Sharing::Ladder {
             window_ms: WINDOW_MS,
+            idle_ms: IDLE_MS,
         }
     }
 
@@ -137,17 +269,29 @@ impl Game for Evermore {
         }
         bets.iter()
             .map(|b| {
-                let rung = u32::try_from(b.kind)
-                    .ok()
-                    .filter(|r| (1..=TOP).contains(r))?;
-                back(b.amount, rung, fell, off)
+                if b.kind == MANUAL {
+                    return match off {
+                        Some(n) => back(b.amount, n, fell),
+                        None if fell.is_none() => back(b.amount, TOP, None),
+                        None => Some(0),
+                    };
+                }
+                if let Ok(rung @ 1..=TOP) = u32::try_from(b.kind) {
+                    return back(b.amount, rung, fell);
+                }
+                let fall = FALLS.iter().find(|f| f.kind == b.kind)?;
+                if fell.is_some_and(|n| n > fall.lo && n <= fall.hi) {
+                    b.amount.checked_mul(fall.back).map(|x| x / 100)
+                } else {
+                    Some(0)
+                }
             })
             .collect()
     }
 
     fn rung(&self, n: u32, draws: &mut Draws) -> Option<bool> {
-        let (a, b) = (worth(n.checked_sub(1)?)?, worth(n)?);
-        Some(draws.int(u128::from(b)) < u128::from(a))
+        let here = worth(n)?;
+        holds(n, draws.int(u128::from(here)) as u32)
     }
 
     fn top(&self) -> u32 {
@@ -155,10 +299,52 @@ impl Game for Evermore {
     }
 
     fn leaves_at(&self, bets: &[Bet]) -> u32 {
+        self.leaves_after(bets, None)
+    }
+
+    fn can_step_off(&self, bets: &[Bet]) -> bool {
+        bets.iter().any(|b| b.kind == MANUAL)
+    }
+
+    fn leaves_after(&self, bets: &[Bet], off: Option<u32>) -> u32 {
         bets.iter()
-            .map(|b| u32::try_from(b.kind).unwrap_or(TOP).min(TOP))
+            .map(|b| match b.kind {
+                MANUAL => {
+                    if off.is_some() {
+                        0
+                    } else {
+                        TOP
+                    }
+                }
+                n if n <= u64::from(TOP) => n as u32,
+                n => FALLS.iter().find(|f| f.kind == n).map_or(TOP, |f| f.hi),
+            })
             .max()
             .unwrap_or(TOP)
+    }
+
+    fn shared_prefix_returns(&self, bets: &[Bet]) -> Option<Vec<u128>> {
+        let stake = bets
+            .iter()
+            .try_fold(0u128, |sum, b| sum.checked_add(b.amount))?;
+        let manual = self.can_step_off(bets);
+        (1..=TOP)
+            .map(|n| {
+                let off = manual.then_some(n);
+                if self.leaves_after(bets, off) > n {
+                    return Some(stake);
+                }
+                let gross = self
+                    .settle(bets, &ladder_outcome(None, off))?
+                    .into_iter()
+                    .try_fold(0u128, |sum, x| sum.checked_add(x))?;
+                Some(if manual && n < TOP {
+                    gross.max(stake)
+                } else {
+                    gross
+                })
+            })
+            .collect()
     }
 }
 
@@ -182,7 +368,7 @@ mod tests {
     }
 
     #[test]
-    fn a_bet_leaves_at_its_tread_or_at_a_step_off_and_loses_to_a_fall() {
+    fn an_automatic_bet_leaves_at_its_tread_and_loses_to_a_fall() {
         let one = 10u128.pow(18);
         let bets = [Bet {
             kind: 10,
@@ -203,7 +389,7 @@ mod tests {
         );
         assert_eq!(
             g.settle(&bets, &ladder_outcome(None, Some(3))),
-            Some(vec![one * 109 / 100])
+            Some(vec![one * 134 / 100])
         );
         assert_eq!(
             g.settle(&bets, &ladder_outcome(Some(1), Some(0))),
