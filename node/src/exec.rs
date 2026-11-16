@@ -1005,6 +1005,11 @@ impl Chain {
     pub fn carriable(&self, tx: &Tx) -> Result<(), &'static str> {
         const SPENT: &str = "kernel/AllowanceSpent";
         let (account, height) = (AccountId(tx.signer), self.head.height + 1);
+        // A transaction past the last height its signer gave it cannot be carried, whatever
+        // else is true of it: execution refuses it before its nonce counts (`live_at`).
+        if !tx.live_at(height) {
+            return Err("node/expired");
+        }
         let body = match &tx.call {
             Call::Kernel(TxBody::Enter { .. }) => return Err("node/bare-enter"),
             Call::Kernel(TxBody::HouseBet { .. }) => return Err("node/bare-house-bet"),

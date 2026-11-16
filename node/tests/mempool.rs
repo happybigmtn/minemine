@@ -376,6 +376,28 @@ fn under_a_flood_from_funded_accounts_every_account_has_its_turn_and_an_honest_r
 }
 
 #[test]
+fn a_counted_transaction_that_expires_in_the_mempool_is_not_put_in_a_block() {
+    let mut sim = sim();
+    let mut pool = Mempool::default();
+    let honest = sim.local.player_key(4);
+    let to = public(&sim.local.player_key(1));
+    let height = sim.chain.head.height;
+    // Live for exactly the next block and no later: taken in now, dead before a proposer that
+    // was away or had a full lane could carry it.
+    let call = transfer(to, 1);
+    let nonce = sim.chain.next_nonce(&public(&honest), None, &call);
+    let tx = Tx::sign_until(&sim.chain.config.chain_id, &honest, nonce, height + 1, call);
+    assert!(pool.admit(tx.clone(), &sim.chain, height));
+    // A block goes by without it: its last height has passed.
+    sim.block(200, vec![]);
+    assert!(sim.chain.head.height >= tx.until.unwrap());
+    assert_eq!(sim.chain.may_sign(&tx), Err("node/expired".into()));
+    // The uncounted path asks `may_sign` before a transaction is picked; the counted one must
+    // not offer it either, or every proposer carries a dead transaction that execution refuses.
+    assert!(pool.pick(&sim.chain).is_empty());
+}
+
+#[test]
 fn whose_turn_is_first_is_drawn_from_the_seed_and_not_from_the_keys() {
     let mut sim = crowd(40);
     let mut pool = Mempool::default();
