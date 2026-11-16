@@ -388,6 +388,15 @@ fn sheet() -> Vec<Row> {
         .collect()
 }
 
+fn beacons_catalogue_cost() -> Q {
+    let text = sheet_text();
+    let row = between(&text, "ridge-shown")
+        .lines()
+        .find(|line| line.starts_with("| Beacons |"))
+        .expect("the sheet records BEACONS' displayed catalogue fraction");
+    qs(row.split('|').nth(2).unwrap())
+}
+
 /// The ladder table: each bonus bet's rungs, what each pays and its exact chance.
 fn ladder_sheet() -> Vec<(String, u8, Q, Q)> {
     let text = sheet_text();
@@ -621,6 +630,7 @@ fn the_par_sheet_is_the_chains_catalogue() {
             assert_eq!(life(b), r.life, "{kind}: C over its life");
             if b == Ridge::Bonus(Bonus::Beacons) {
                 // The catalogue shows the nearest 63-bit fraction; every credit uses the exact.
+                assert_eq!(of(e.edge), beacons_catalogue_cost(), "BEACONS' displayed C");
                 let gap = of(e.edge) - &r.life;
                 let tiny = q(1, 10i128.pow(37));
                 assert!(gap < tiny && -gap < tiny, "BEACONS shown within 10^-37");
