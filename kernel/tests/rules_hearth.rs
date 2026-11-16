@@ -396,3 +396,33 @@ mod days {
         }
     }
 }
+
+#[test]
+fn a_take_in_the_block_that_settled_the_loss_is_within_its_due() {
+    // A book settles at a loss and the account takes from the Hearth in the same block, after
+    // it: the take's due is the tally as the settle left it, not as the block found it. Release
+    // validators run `check_block` on every block (`node/src/exec.rs`), so a check that read the
+    // tally from before the block would stop the chain on this ordinary pair of acts.
+    let mut c = house_for(3);
+    c.ok(vec![give(&c, u(3), 100 * MINE)]);
+    c.run(u(1), even(0, 38 * MINE));
+    c.ok(vec![settle(0, 0)]);
+    c.run(u(1), even(1, 38 * MINE));
+    let fx = c.ok(vec![settle(1, 0), c.tx(u(1), TxBody::HearthTake)]);
+    assert!(fx.iter().any(|e| matches!(e, Effect::HearthTaken { account, amount, .. } if *account == u(1) && *amount == 4 * MINE)));
+    // And a second take in the same block is refused by the rule, not let through by the check.
+    c.run(u(1), even(2, 38 * MINE));
+    let fx = c.block(vec![
+        settle(2, 0),
+        c.tx(u(1), TxBody::HearthTake),
+        c.tx(u(1), TxBody::HearthTake),
+    ]);
+    let taken: Amount = fx
+        .iter()
+        .filter_map(|e| match e {
+            Effect::HearthTaken { amount, .. } => Some(*amount),
+            _ => None,
+        })
+        .sum();
+    assert_eq!(taken, 2 * MINE);
+}

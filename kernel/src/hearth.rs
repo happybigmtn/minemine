@@ -68,13 +68,25 @@ pub(crate) fn count(
     cost: Amount,
     cost_frac: u128,
 ) {
-    let mut t = today(s, &who);
+    let t = counted(today(s, &who), stake, returned, cost, cost_frac);
+    s.house_days.insert(who, t);
+}
+
+/// A tally with one more settled book counted in it (`count`, and `check_block`'s replay of a
+/// block's settles in order).
+pub fn counted(
+    mut t: DayTally,
+    stake: Amount,
+    returned: Amount,
+    cost: Amount,
+    cost_frac: u128,
+) -> DayTally {
     t.staked = add(t.staked, stake);
     t.returned = add(t.returned, returned);
     let frac = t.cost_frac + cost_frac;
     t.cost = add(add(t.cost, cost), frac / crate::house::SCALE);
     t.cost_frac = frac % crate::house::SCALE;
-    s.house_days.insert(who, t);
+    t
 }
 
 fn may_use(s: &State, who: &AccountId) -> Result<(), Refusal> {

@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 
 use crate::effect::{Effect, Refusal};
 use crate::num::{add, cmp_products, part, Amount};
-use crate::state::State;
+use crate::state::{DayTally, State};
 use crate::types::{AccountId, Asset, Payee, TableId, TableKind};
 
 /// An invariant that does not hold.
@@ -779,6 +779,10 @@ pub fn check_block(before: &State, after: &State, effects: &[Effect]) -> Result<
     // What each open round's stake grew by within this block: a raise and the settlement it
     // raised toward may share a block, and the settlement's stake is the raised one.
     let mut raised: BTreeMap<u64, Amount> = BTreeMap::new();
+    // Each account's casino day as the block's effects so far leave it, for the Hearth's checks:
+    // `None` once a book of the account settled whose C this check cannot know (opened or
+    // raised in this block).
+    let mut days: BTreeMap<AccountId, Option<DayTally>> = BTreeMap::new();
     for effect in effects {
         match effect {
             Effect::Mined {
@@ -834,6 +838,7 @@ pub fn check_block(before: &State, after: &State, effects: &[Effect]) -> Result<
             }
             Effect::HouseSettled {
                 round,
+                account,
                 stake,
                 max_profit,
                 returned,
@@ -841,6 +846,23 @@ pub fn check_block(before: &State, after: &State, effects: &[Effect]) -> Result<
                 queued,
                 ..
             } => {
+                let known = before
+                    .house_rounds
+                    .get(round)
+                    .filter(|_| !raised.contains_key(round));
+                let day = days.entry(*account).or_insert_with(|| {
+                    Some(crate::hearth::tally_on(before.house_days.get(account), after.day))
+                });
+                *day = match (day.take(), known) {
+                    (Some(t), Some(r)) => Some(crate::hearth::counted(
+                        t,
+                        *stake,
+                        *returned,
+                        r.cost,
+                        r.cost_frac,
+                    )),
+                    _ => None,
+                };
                 // 15. A book returns at most its stake and frozen maximum profit, and its whole
                 // profit is paid or queued. Its stake is the one before the block plus what its
                 // raises in the block added; its maximum profit never moves once the book opens.
@@ -879,13 +901,21 @@ pub fn check_block(before: &State, after: &State, effects: &[Effect]) -> Result<
                 if edge > amount {
                     return Err(Breach::House("a take from the Hearth cancelled more EDGE than it took"));
                 }
-                // A take is at most what the account's day allowed before it: down on the day,
-                // and at most min(C, loss - C) less what it had taken.
-                let was = crate::hearth::tally_on(before.house_days.get(account), after.day);
-                if *amount > crate::hearth::due(&was) {
-                    return Err(Breach::House(
-                        "a take from the Hearth passed the account's due",
-                    ));
+                // A take is at most what the account's day allowed at the take: down on the day,
+                // and at most min(C, loss - C) less what it had taken, with every book the block
+                // settled before it counted (`days`, replayed in order). A book opened or raised
+                // in this very block leaves no record to count its C from: the rule itself bounds
+                // that take, and the check is skipped.
+                let day = days.entry(*account).or_insert_with(|| {
+                    Some(crate::hearth::tally_on(before.house_days.get(account), after.day))
+                });
+                if let Some(t) = day {
+                    if *amount > crate::hearth::due(t) {
+                        return Err(Breach::House(
+                            "a take from the Hearth passed the account's due",
+                        ));
+                    }
+                    t.taken = add(t.taken, *amount);
                 }
             }
             Effect::HouseRaised { round, amount, .. } => {
