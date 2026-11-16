@@ -467,6 +467,44 @@ fn a_step_off_refused_in_the_window_cannot_be_replayed_during_the_climb() {
 }
 
 #[test]
+fn a_quota_refused_step_off_cannot_be_replayed_during_the_climb() {
+    let mut sim = sim();
+    let key = sim.local.player_key(0);
+    let txs = sim.sign(vec![(&key, book(evermore::MANUAL as u32, MINE))]);
+    assert!(sim.block(200, txs).receipts[0].ok);
+    let id = sim.chain.kernel.house.next_round - 1;
+
+    let limit = sim.chain.config.node.play_per_account_per_block;
+    let mut calls: Vec<_> = (0..limit)
+        .map(|i| (&key, step_off(id + u64::from(i) + 100)))
+        .collect();
+    calls.push((&key, step_off(id)));
+    let txs = sim.sign(calls);
+    let rejected = txs.last().unwrap().clone();
+    let out = sim.block(200, txs);
+    assert!(out.receipts[..limit as usize]
+        .iter()
+        .all(|receipt| receipt.why == "house/no-such-round"));
+    assert_eq!(out.receipts[limit as usize].why, "node/play-quota");
+
+    while !matches!(
+        sim.chain.houses.cycle(EVERMORE),
+        Some(LadderCycle::Climb { .. })
+    ) {
+        sim.block(200, vec![]);
+    }
+    sim.block(200, vec![]);
+    assert!(sim
+        .chain
+        .houses
+        .shared(id)
+        .is_some_and(|round| round.rung > 0 && matches!(round.stage, Joining::Climb { .. })));
+    let out = sim.block(200, vec![rejected]);
+    assert_eq!(out.receipts[0].why, "house/not-now");
+    assert!(sim.chain.houses.round(id).is_some());
+}
+
+#[test]
 fn a_manual_step_off_does_not_cancel_an_automatic_stake() {
     let mut sim = sim();
     let key = sim.local.player_key(0);
