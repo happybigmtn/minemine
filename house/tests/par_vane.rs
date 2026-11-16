@@ -14,15 +14,15 @@ mod lightning;
 
 use lightning::q;
 use mine_core::keccak256;
-use mine_house::rules::{self, Lightning};
-use mine_house::games::vane::{Temper, SPREAD, TEMPERS};
-use num_rational::BigRational;
-use num_traits::{One, Zero};
 use mine_house::draw::Draws;
 use mine_house::games::vane::{self, Side, OVER};
+use mine_house::games::vane::{Temper, SPREAD, TEMPERS};
 use mine_house::games::{self, Bet, VANE};
 use mine_house::round;
+use mine_house::rules::{self, Lightning};
 use mine_kernel::MINE;
+use num_rational::BigRational;
+use num_traits::{One, Zero};
 use std::path::PathBuf;
 
 fn frac(s: &str) -> (u128, u128) {
@@ -369,8 +369,8 @@ fn the_tempers_are_the_two_tables_of_the_sheet() {
     }
     // The ids that are not bets: past each temper's sides, and the gaps between them.
     for kind in [
-        0, 98, 99, 100, 101, 199, 200, 286, 299, 300, 313, 399, 400, 404, 482, 499, 500, 517,
-        595, 600, 601, 700,
+        0, 98, 99, 100, 101, 199, 200, 286, 299, 300, 313, 399, 400, 404, 482, 499, 500, 517, 595,
+        600, 601, 700,
     ] {
         assert!(cat.iter().all(|e| e.kind != kind), "{kind}");
         assert_eq!(vane::bet_of(kind), None, "{kind}");
@@ -383,7 +383,14 @@ fn every_struck_and_storm_row_is_the_catalogue_and_its_enumeration_through_every
     let game = games::game(VANE).unwrap();
     let cat = game.catalogue();
     for (temper, name, lo, hi, e_mean, word) in [
-        (Temper::Struck, "struck", 1u128, 85u128, (57u128, 50u128), "STRUCK"),
+        (
+            Temper::Struck,
+            "struck",
+            1u128,
+            85u128,
+            (57u128, 50u128),
+            "STRUCK",
+        ),
         (Temper::Storm, "storm", 5, 81, (119, 100), "STORM"),
     ] {
         let t = temper.table().unwrap();
@@ -399,7 +406,11 @@ fn every_struck_and_storm_row_is_the_catalogue_and_its_enumeration_through_every
         for row in &rows {
             let n = row.marks;
             // The pay: the calm pay over E, to the hundredth, rounded down.
-            assert_eq!(row.hundredths, 9_800 * e_mean.1 / (n * e_mean.0), "{word} {n}");
+            assert_eq!(
+                row.hundredths,
+                9_800 * e_mean.1 / (n * e_mean.0),
+                "{word} {n}"
+            );
             assert_eq!(row.hundredths, vane::pay(temper, n));
             assert!(row.hundredths > 100, "a win returns more than the stake");
             assert_eq!(row.chance, (n, 100));
@@ -423,19 +434,16 @@ fn every_struck_and_storm_row_is_the_catalogue_and_its_enumeration_through_every
                 let e = cat.iter().find(|e| e.kind == kind).expect("the row's bet");
                 assert_eq!(game.temper(kind), Some(t));
                 assert_eq!(e.wager, "vane");
-                assert_eq!((e.edge.num, e.edge.den), reduced(row.c.0, row.c.1), "{}", e.label);
+                assert_eq!(
+                    (e.edge.num, e.edge.den),
+                    reduced(row.c.0, row.c.1),
+                    "{}",
+                    e.label
+                );
                 assert_eq!(e.ratio, Some(reduced(row.hundredths - 100, 100)));
                 assert_eq!(e.pays, (row.hundredths - 100).div_ceil(100));
-                assert!(e.label.contains(&format!("{}", word.to_lowercase())), "{}", e.label);
-                bets.push((
-                    Bet {
-                        kind,
-                        amount: MINE,
-                    },
-                    side,
-                    row.hundredths,
-                    big(row.c),
-                ));
+                assert!(e.label.contains(&word.to_lowercase()), "{}", e.label);
+                bets.push((Bet { kind, amount: MINE }, side, row.hundredths, big(row.c)));
             }
         }
         // Every mark under every strike of the bet's table, through the function the chain pays
@@ -480,9 +488,17 @@ fn every_struck_and_storm_row_is_the_catalogue_and_its_enumeration_through_every
     let most = |v: Vec<(u128, u128)>| v.into_iter().map(|(n, d)| q(n, d)).max().unwrap();
     let least = |v: Vec<(u128, u128)>| v.into_iter().map(|(n, d)| q(n, d)).min().unwrap();
     assert_eq!(most(tempered_c(0)), q(869, 31_250), "2.7808% at 82 marks");
-    assert_eq!(least(tempered_c(0)), q(2_507, 125_000), "2.0056% at 1, 2 and 4 marks");
+    assert_eq!(
+        least(tempered_c(0)),
+        q(2_507, 125_000),
+        "2.0056% at 1, 2 and 4 marks"
+    );
     assert_eq!(most(tempered_c(1)), q(181, 6_250), "2.8960% at 80 marks");
-    assert_eq!(least(tempered_c(1)), q(4_007, 200_000), "2.0035% at 5 marks");
+    assert_eq!(
+        least(tempered_c(1)),
+        q(4_007, 200_000),
+        "2.0035% at 5 marks"
+    );
 }
 
 #[test]
@@ -511,7 +527,9 @@ fn the_cap_and_the_long_shots_hold_after_the_largest_multiple() {
         .unwrap();
         assert_eq!(quote.long, long, "{}", e.label);
         // The struck worst case: the win at the table's largest multiple.
-        let largest = temper.table().map_or(1, |t| u128::from(TEMPERS[t].largest()));
+        let largest = temper
+            .table()
+            .map_or(1, |t| u128::from(TEMPERS[t].largest()));
         assert_eq!(
             quote.max_profit,
             MINE * vane::pay(temper, n) / 100 * largest - MINE,
@@ -536,7 +554,10 @@ fn the_cap_and_the_long_shots_hold_after_the_largest_multiple() {
     assert!(top.long);
     // A side of 4 marks would pay ×20.58: ×1,029 at ×50, past the cap, so STORM has none.
     assert_eq!(9_800 * 100 / (4 * 119), 2_058);
-    assert_eq!(rules::top_struck((2_058u128 - 100).div_ceil(100), &TEMPERS[1]), 1_050);
+    assert_eq!(
+        rules::top_struck((2_058u128 - 100).div_ceil(100), &TEMPERS[1]),
+        1_050
+    );
     assert_eq!(
         round::quote(
             VANE,
@@ -584,17 +605,26 @@ fn a_book_of_three_tempers_costs_its_bets_c_through_every_strike_of_both_tables(
     assert_eq!(book[2].kind, 450);
     let c = q(1, 50) + q(253, 10_000) + q(121, 5_000);
     // 100 marks x 5 x 5 strikes, through `round::settle_struck`; and the closed form.
-    assert_eq!(lightning::expected_cost(game, &book, &marks()), c.clone() * q(MINE, 1));
+    assert_eq!(
+        lightning::expected_cost(game, &book, &marks()),
+        c.clone() * q(MINE, 1)
+    );
     assert_eq!(
         lightning::expected_cost_closed(game, &book, &marks()),
         c * q(MINE, 1)
     );
     let quote = round::quote(VANE, &book).unwrap();
-    assert_eq!(quote.cost, MINE / 50 + MINE * 253 / 10_000 + MINE * 121 / 5_000);
+    assert_eq!(
+        quote.cost,
+        MINE / 50 + MINE * 253 / 10_000 + MINE * 121 / 5_000
+    );
     assert_eq!(quote.cost_frac, 0);
     assert!(!quote.long);
     // Marks 0 to 49: ×1.96 and ×1.64 x 50, less the three staked.
-    assert_eq!(quote.max_profit, MINE * 196 / 100 + MINE * 164 / 100 * 50 - 3 * MINE);
+    assert_eq!(
+        quote.max_profit,
+        MINE * 196 / 100 + MINE * 164 / 100 * 50 - 3 * MINE
+    );
     // No outcome under any strike returns more than that.
     for r in 0..100u8 {
         for (strike, _) in lightning::strikes(game) {
@@ -632,7 +662,10 @@ fn the_spread_is_three_calm_rings_at_a_third_of_the_stake_each() {
         book.iter().map(|b| (b.kind, b.amount)).collect::<Vec<_>>(),
         SPREAD.iter().map(|k| (*k, MINE)).collect::<Vec<_>>()
     );
-    assert!(book.iter().all(|b| game.temper(b.kind).is_none()), "all CALM");
+    assert!(
+        book.iter().all(|b| game.temper(b.kind).is_none()),
+        "all CALM"
+    );
     // A third must be a whole number of 0.01 MINE from 0.1 MINE.
     assert!(vane::spread(3 * MINE / 10).is_some());
     for stake in [MINE, 27 * MINE / 100, 31 * MINE / 100, 0] {
@@ -704,6 +737,9 @@ fn the_spread_per_round_at_the_fifty_line_is_the_tuning_tables() {
         // sd - 0.005 <= sigma < sd + 0.005
         let lo = q(2 * sd - 1, 200);
         let hi = q(2 * sd + 1, 200);
-        assert!(lo.clone() * lo <= var && var < hi.clone() * hi, "{temper:?}");
+        assert!(
+            lo.clone() * lo <= var && var < hi.clone() * hi,
+            "{temper:?}"
+        );
     }
 }

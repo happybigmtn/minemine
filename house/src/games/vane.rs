@@ -207,7 +207,10 @@ pub fn kind_of(temper: Temper, side: Side) -> u64 {
 pub fn bet_of(kind: u64) -> Option<(Temper, Side)> {
     let temper = *Temper::ALL.get(usize::try_from(kind / TEMPER_IDS).ok()?)?;
     let side = Side::of(kind % TEMPER_IDS)?;
-    temper.sides().contains(&side.marks()).then_some((temper, side))
+    temper
+        .sides()
+        .contains(&side.marks())
+        .then_some((temper, side))
 }
 
 /// The spread's three rings, as CALM bets: OVER 24, OVER 49 and OVER 74.
@@ -218,7 +221,7 @@ pub const SPREAD: [u64; 3] = [OVER + 24, OVER + 49, OVER + 74];
 /// 0.03 MINE from 0.30 MINE.
 pub fn spread(stake: u128) -> Option<[Bet; 3]> {
     let third = stake / 3;
-    (stake % (3 * QUANTUM) == 0 && third >= LEAST_BET).then_some(SPREAD.map(|kind| Bet {
+    (stake.is_multiple_of(3 * QUANTUM) && third >= LEAST_BET).then_some(SPREAD.map(|kind| Bet {
         kind,
         amount: third,
     }))
@@ -274,7 +277,9 @@ impl Game for Vane {
                 }
                 // Every stake is a whole number of 0.01 MINE, so this divides exactly. A strike
                 // is the house layer's to apply (`round::settle_struck`).
-                b.amount.checked_mul(pay(temper, s.marks())).map(|x| x / 100)
+                b.amount
+                    .checked_mul(pay(temper, s.marks()))
+                    .map(|x| x / 100)
             })
             .collect()
     }

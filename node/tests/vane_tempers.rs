@@ -100,7 +100,10 @@ fn play(
     };
     // The struck worst case is what the kernel reserves.
     let quote = round::quote(VANE, bets).unwrap();
-    assert_eq!(sim.chain.kernel.house_rounds[&id].max_profit, quote.max_profit);
+    assert_eq!(
+        sim.chain.kernel.house_rounds[&id].max_profit,
+        quote.max_profit
+    );
     for _ in 0..4 {
         if sim.chain.houses.round(id).is_none() {
             break;
@@ -116,7 +119,12 @@ fn play(
 
 /// Every check a settled record must pass: its strike from the seed, its returns by the rule, the
 /// balance by the net, EDGE the book's C.
-fn check(sim: &Sim, key: &ed25519::PrivateKey, bets: &[Bet], played: &(mine_house::Record, Hash, u128, u64)) {
+fn check(
+    sim: &Sim,
+    key: &ed25519::PrivateKey,
+    bets: &[Bet],
+    played: &(mine_house::Record, Hash, u128, u64),
+) {
     let (record, seed, before, id) = played;
     let who = account(key);
     assert_eq!(record.game, VANE);
@@ -124,13 +132,18 @@ fn check(sim: &Sim, key: &ed25519::PrivateKey, bets: &[Bet], played: &(mine_hous
         panic!("one mark");
     };
     assert!(r < 100);
-    let tempered = bets.iter().any(|b| vane::bet_of(b.kind).unwrap().0 != Temper::Calm);
+    let tempered = bets
+        .iter()
+        .any(|b| vane::bet_of(b.kind).unwrap().0 != Temper::Calm);
     let strikes = if tempered {
         mine_house::draw::strikes(seed, *id, &TEMPERS)
     } else {
         Vec::new()
     };
-    assert_eq!(record.strike, strikes, "the strike anyone works out from the seed");
+    assert_eq!(
+        record.strike, strikes,
+        "the strike anyone works out from the seed"
+    );
     let game = mine_house::games::game(VANE).unwrap();
     let settled = round::settle_struck(game, bets, &record.outcome, &strikes).unwrap();
     assert_eq!(record.returns, settled.returns);
@@ -147,7 +160,10 @@ fn check(sim: &Sim, key: &ed25519::PrivateKey, bets: &[Bet], played: &(mine_hous
     }
     let staked: u128 = bets.iter().map(|b| b.amount).sum();
     let returned: u128 = record.returns.iter().sum();
-    assert_eq!(sim.chain.kernel.accounts[&who].mine, before - staked + returned);
+    assert_eq!(
+        sim.chain.kernel.accounts[&who].mine,
+        before - staked + returned
+    );
     let quote = round::quote(VANE, bets).unwrap();
     assert_eq!(record.edge, quote.cost);
 }
@@ -170,7 +186,10 @@ fn books_of_the_three_tempers_and_the_spread_play_whole_rounds_by_the_rule() {
         MINE / 50 + MINE * 253 / 10_000 + MINE * 121 / 5_000 + MINE * 849 / 40_000
     );
     // Marks 75 to 99: ×1.71 x 5, and ×3.29 x 50; marks 0 to 49 return less (×1.96, ×1.64 x 50).
-    assert_eq!(q.max_profit, MINE * 171 / 100 * 5 + MINE * 329 / 100 * 50 - 4 * MINE);
+    assert_eq!(
+        q.max_profit,
+        MINE * 171 / 100 * 5 + MINE * 329 / 100 * 50 - 4 * MINE
+    );
     let spread = vane::spread(3 * MINE).unwrap();
     let (mut marks, mut struck, mut spread_runs) = (
         std::collections::BTreeSet::new(),
@@ -184,13 +203,19 @@ fn books_of_the_three_tempers_and_the_spread_play_whole_rounds_by_the_rule() {
         struck += usize::from(played.0.strike.iter().any(|m| *m > 1));
         let played = play(&mut sim, &spreader, &spread, 1);
         check(&sim, &spreader, &spread, &played);
-        assert!(played.0.strike.is_empty(), "a book of CALM rings draws no strike");
+        assert!(
+            played.0.strike.is_empty(),
+            "a book of CALM rings draws no strike"
+        );
         let back: u128 = played.0.returns.iter().sum();
         spread_runs.insert(back);
         assert_eq!(played.0.edge, 3 * MINE * 13 / 600);
     }
     assert!(marks.len() > 10, "the vane rests on many marks: {marks:?}");
-    assert!(spread_runs.len() >= 3, "the spread returns by run: {spread_runs:?}");
+    assert!(
+        spread_runs.len() >= 3,
+        "the spread returns by run: {spread_runs:?}"
+    );
     let _ = struck;
     assert_eq!(SPREAD, [124, 149, 174]);
 }
@@ -218,7 +243,8 @@ fn search(sim: &mut Sim, bets: &[Bet], want: impl Fn(u8, &[u32]) -> bool) -> u64
                 }
             }
         }
-        sim.try_block(200, HOP, vec![]).expect("an empty block, views on");
+        sim.try_block(200, HOP, vec![])
+            .expect("an empty block, views on");
     }
     panic!("no view gave the outcome");
 }
@@ -264,5 +290,9 @@ fn the_rare_outcomes_forced_by_seed_search_pay_their_multiples() {
     let played = play(&mut sim, &key, &list, views);
     check(&sim, &key, &list, &played);
     assert_eq!(played.0.returns, vec![MINE / 10 * 82_350 / 100]);
-    assert_eq!(played.0.returns[0], q.stake + q.max_profit, "the whole reserve, paid");
+    assert_eq!(
+        played.0.returns[0],
+        q.stake + q.max_profit,
+        "the whole reserve, paid"
+    );
 }

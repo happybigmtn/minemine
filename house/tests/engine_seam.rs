@@ -10,7 +10,6 @@ use mine_edge_rules::dragon_tiger::Round as Deal;
 use mine_house::draw::Draws;
 use mine_house::games::{self, dt, roulette, Bet, DRAGON_TIGER, ROULETTE};
 use mine_house::round::{self, SCALE};
-use mine_house::rules::Game;
 use mine_kernel::MINE;
 use serde_json::Value;
 use std::path::PathBuf;
