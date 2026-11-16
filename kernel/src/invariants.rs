@@ -295,8 +295,9 @@ fn check_pools(s: &State) -> Result<(), Breach> {
     Ok(())
 }
 
-/// The Hearth (`hearth.rs`): it holds what was given less what was taken, and no account's day
-/// has taken more than the expected cost it paid that day.
+/// The Hearth (`hearth.rs`): it holds what was given less what was taken, the light left what
+/// was left less what the closes paid, and no account's day has taken and shared more than the
+/// expected cost it paid that day.
 fn check_hearth(s: &State) -> Result<(), Breach> {
     let h = &s.hearth;
     if add(h.balance, h.taken) != h.given {
@@ -309,11 +310,12 @@ fn check_hearth(s: &State) -> Result<(), Breach> {
             "the light left holds other than what was left less what the closes paid",
         ));
     }
+    // A day's `taken` counts what the Hearth paid it, by take or by share of the light left.
     let taken = s
         .house_days
         .values()
         .fold(0, |a: Amount, t| add(a, t.taken));
-    if taken > h.taken || s.house_days.values().any(|t| t.taken > t.cost) {
+    if taken > add(h.taken, h.left_paid) || s.house_days.values().any(|t| t.taken > t.cost) {
         return Err(Breach::House(
             "an account took from the Hearth more than the expected cost it paid",
         ));
@@ -883,7 +885,18 @@ pub fn check_block(before: &State, after: &State, effects: &[Effect]) -> Result<
                     ));
                 }
             }
-            Effect::HearthShared { day, account, amount } => {
+            Effect::HearthShared {
+                day,
+                account,
+                amount,
+                edge,
+            } => {
+                // It cancels no more EDGE than it pays, the take's rule at the close.
+                if edge > amount {
+                    return Err(Breach::House(
+                        "a share of the light left cancelled more EDGE than it paid",
+                    ));
+                }
                 // A share of the light left is at most what the account's tally of that day
                 // could take: its bad-luck loss less what the Hearth already paid it.
                 let was = crate::hearth::tally_on(before.house_days.get(account), *day);

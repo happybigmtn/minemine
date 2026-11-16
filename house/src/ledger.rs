@@ -55,12 +55,14 @@ impl EdgeDays {
         }
     }
 
-    /// A take from the Hearth cancelled `edge` of what `day` earned.
+    /// A take from the Hearth or a close's share of the light left cancelled `edge` of what
+    /// `day` earned. A take's day is the last kept; a share's can be an earlier kept day or one
+    /// already rolled into `before` (catch-up closes).
     fn cancel(&mut self, day: u64, edge: u128) {
-        if let Some((d, e)) = self.days.last_mut() {
-            if *d == day {
-                *e = e.saturating_sub(edge);
-            }
+        if let Some((_, e)) = self.days.iter_mut().find(|(d, _)| *d == day) {
+            *e = e.saturating_sub(edge);
+        } else {
+            self.before = self.before.saturating_sub(edge);
         }
     }
 
@@ -262,13 +264,29 @@ impl Ledger {
         // What each account's books in this block moved its day by.
         let mut moved: BTreeMap<mine_kernel::AccountId, (u128, u128)> = BTreeMap::new();
         for e in effects {
-            // A take from the Hearth cancels the day's EDGE it hands back (the kernel's
-            // `house::cancel_today`): the account's days follow it, so a share worked out from
-            // them is the kernel's. A game's counts keep the EDGE its books issued.
+            // A take from the Hearth cancels the day's EDGE it hands back, and a close's share
+            // of the light left cancels the EDGE of the day it closes (the kernel's
+            // `house::cancel_today`/`cancel_day`): the account's days follow, so a share worked
+            // out from them is the kernel's. A game's counts keep the EDGE its books issued.
             if let Effect::HearthTaken { account, edge, .. } = e {
                 if *edge > 0 {
                     if let Some(d) = self.edge.get_mut(account) {
                         d.cancel(day, *edge);
+                        dirty.insert(edge_key(account));
+                    }
+                }
+                continue;
+            }
+            if let Effect::HearthShared {
+                day: shared,
+                account,
+                edge,
+                ..
+            } = e
+            {
+                if *edge > 0 {
+                    if let Some(d) = self.edge.get_mut(account) {
+                        d.cancel(*shared, *edge);
                         dirty.insert(edge_key(account));
                     }
                 }

@@ -35,8 +35,12 @@
 //!   share of the pool is weighted by the EDGE it earned that day (its pending units for the day);
 //!   the pool is shared by water-filling: every qualifier gets `min(due, lambda x weight)` for the
 //!   largest lambda the pool covers, smallest `due / weight` first, so a large weight with a small
-//!   due never strands the rest; what no due can take rolls to the next close. Because no account's
-//!   total recovery ever passes its `due`, the farming argument of the take holds word for word:
+//!   due never strands the rest; what no due can take rolls to the next close. A share pays as a
+//!   take pays: it counts against the day's `taken`, so `due` stays one bound across takes and
+//!   shares, and it cancels as much of the day's EDGE as it pays (`house::cancel_day`, before the
+//!   close's own split) — the MINE came back, so the EDGE its expected cost earned does not also
+//!   stand, and the top-tier close's return to holders never stands on top of the light. Because
+//!   no account's total recovery ever passes its `due`, the farming argument of the take holds:
 //!   every account's expected result with every take and every share stays below zero, and a
 //!   group's is the sum of its accounts' (`docs/build/SOCIAL-LAYER.md`).
 
@@ -174,8 +178,9 @@ pub(crate) fn leave(
 }
 
 /// The close of `day` shares the light left over the accounts whose tally of `day` was truly
-/// against the house (`house::close` calls it for every day it closes, before its early return:
-/// a day the house earned nothing on still shares). A qualifier's weight is the EDGE it earned
+/// against the house (`house::close` calls it for every day it closes, before the close's
+/// split: what a share cancels of the day's EDGE never shares what that close pays; and a day
+/// the house earned nothing on still shares). A qualifier's weight is the EDGE it earned
 /// that day — its pending units for `day`, which a take from the Hearth already cut — and its cap
 /// is [`light_cap`]. What no cap can take stays in `hearth.left` for the next close.
 pub(crate) fn share(s: &mut State, day: u64, fx: &mut Vec<Effect>) {
@@ -244,10 +249,20 @@ pub(crate) fn share(s: &mut State, day: u64, fx: &mut Vec<Effect>) {
         s.credit(*a, p);
         s.hearth.left = s.hearth.left.saturating_sub(p);
         s.hearth.left_paid = add(s.hearth.left_paid, p);
+        // A share is the take's hand-back made by the close: it counts against the day's `due`,
+        // one bound over takes and shares, and it cancels as much of the day's EDGE — the MINE
+        // came back, so the EDGE its expected cost earned does not also stand (`house::cancel_day`,
+        // the money path review, finding 3).
+        if let Some(mut t) = s.house_days.get(a).copied() {
+            t.taken = add(t.taken, p);
+            s.house_days.insert(*a, t);
+        }
+        let edge = crate::house::cancel_day(s, *a, day, p);
         fx.push(Effect::HearthShared {
             day,
             account: *a,
             amount: p,
+            edge,
         });
     }
 }

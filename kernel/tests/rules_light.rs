@@ -24,6 +24,22 @@ fn house_for(players: u8) -> Chain {
     c
 }
 
+/// A house in the top tier from the start: the equity is never under a tier edge and the floor
+/// is zero, so a close's whole staker share is the holders' — every MINE the house earns on a
+/// group comes back to the group through EDGE while its units stand.
+fn top_tier(funds: &[(u8, u32)]) -> Chain {
+    let mut p: Params = settled();
+    p.house.allocation = 10_000_000 * MINE;
+    p.house.tier2_from = 0;
+    p.house.tier3_from = 0;
+    p.house.floor = 0;
+    let mut c = Chain::new(p);
+    c.open_tables();
+    let list: Vec<(AccountId, u32)> = funds.iter().map(|&(n, m)| (u(n), m)).collect();
+    c.fund(&list);
+    c
+}
+
 /// A book of `stake` on an even chance of the American wheel: C is 1/19 of the stake.
 fn even(round: u64, stake: Amount) -> TxBody {
     let whole = stake / 19;
@@ -96,7 +112,8 @@ fn the_close_shares_the_light_over_the_days_real_losses_capped_at_the_due() {
     assert!(fx.contains(&Effect::HearthShared {
         day: c.s.day - 1,
         account: u(1),
-        amount: 2 * MINE
+        amount: 2 * MINE,
+        edge: 2 * MINE
     }));
     assert_eq!(c.mine_of(u(1)), before1 - 38 * MINE + 2 * MINE);
     assert_eq!(c.s.hearth.left, 98 * MINE);
@@ -106,7 +123,8 @@ fn the_close_shares_the_light_over_the_days_real_losses_capped_at_the_due() {
     assert!(fx.contains(&Effect::HearthShared {
         day: c.s.day - 1,
         account: u(2),
-        amount: MINE
+        amount: MINE,
+        edge: MINE
     }));
     assert_eq!(c.mine_of(u(2)), before2 - 19 * MINE + MINE);
     assert_eq!(c.s.hearth.left_paid, 3 * MINE);
@@ -259,4 +277,62 @@ fn farming_the_light_with_hedged_pairs_loses_exactly_as_the_hearth_does() {
         c.s.hearth.left + c.s.hearth.left_paid,
         c.s.hearth.left_given
     );
+}
+
+#[test]
+fn a_sybil_pairs_light_costs_the_days_edge_it_hands_back() {
+    // The money path review's leave-light finding: two accounts, the only EDGE holders of a
+    // top-tier house, bet opposite sides of an even book every day and the draw keeps landing on
+    // the house's pockets — the pair loses its whole 76 daily, each account's due is its C of 2.
+    // Uncancelled, the day's EDGE would bring the take back to them as the only holders, so the
+    // light they collected stood on top of a full refund and the pair ended ahead. A share now
+    // cancels the day's EDGE it hands back, the take's own rule: with no day's units left to
+    // activate, every close finds less than `MIN_SHARING` eligible and keeps the staker share as
+    // retained capital — the pair ends strictly below where it began, with light in the pool or
+    // without.
+    for light in [0, 400] {
+        // Sixty minutes a sybil (about 1,500 MINE) covers 25 days of a 38-MINE book a day; two
+        // for the giver's 400 of light.
+        let mut c = top_tier(&[(1, 6), (2, 6), (3, 2)]);
+        if light > 0 {
+            c.ok(vec![leave(&c, u(3), light * MINE)]);
+        }
+        let pair = |c: &Chain| c.mine_of(u(1)) + c.mine_of(u(2));
+        let start = pair(&c);
+        let mut shared = Vec::new();
+        for _ in 0..25 {
+            let r1 = c.s.house.next_round;
+            let r2 = r1 + 1;
+            c.ok(c.txs(&[(u(1), even(r1, 38 * MINE)), (u(2), even(r2, 38 * MINE))]));
+            c.ok(vec![settle(r1, 0), settle(r2, 0)]);
+            let fx = c.goto(c.s.day + 1, 0, vec![]);
+            shared.extend(fx.iter().filter_map(|e| match e {
+                Effect::HearthShared { .. } => Some(e.clone()),
+                _ => None,
+            }));
+        }
+        for who in [u(1), u(2)] {
+            c.block(vec![c.tx(who, TxBody::HouseClaim)]);
+        }
+        let end = pair(&c);
+        assert!(
+            end < start,
+            "light {light}: the pair ended at {end} from {start}"
+        );
+        if light > 0 {
+            // Each close shared each account its due of 2 MINE — and cancelled the whole day's
+            // EDGE with it, so no close ever had the least eligible to pay: the earnings the
+            // pair could not take back stayed in the house as retained capital.
+            assert_eq!(shared.len(), 50);
+            for e in &shared {
+                let Effect::HearthShared { amount, edge, .. } = e else {
+                    unreachable!()
+                };
+                assert_eq!((*amount, *edge), (2 * MINE, 2 * MINE));
+            }
+            assert_eq!(c.s.hearth.left_paid, 100 * MINE);
+            assert!(c.s.house_edge[&u(1)].pending.is_empty());
+            assert!(c.s.house.supply < mine_kernel::house::MIN_SHARING);
+        }
+    }
 }

@@ -457,9 +457,9 @@ pub struct JackpotPool {
 }
 
 /// An account's casino day: its result against the house and the expected cost it paid since
-/// the last daily close, and what it took from the Hearth (`docs/build/HOUSE-API.md`, "The
-/// social layer"). A tally whose `day` is not the chain's day counts as all zero: every tally
-/// clears at each close, with nothing written.
+/// the last daily close, and what the Hearth paid it for the day, by take or by share of the
+/// light left (`docs/build/HOUSE-API.md`, "The social layer"). A tally whose `day` is not the
+/// chain's day counts as all zero: every tally clears at each close, with nothing written.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct DayTally {
     /// The day it counts in.
@@ -472,7 +472,8 @@ pub struct DayTally {
     pub cost: Amount,
     /// The rest of it, in 10^-18 of a unit.
     pub cost_frac: u128,
-    /// What it took from the Hearth that day.
+    /// What the Hearth paid it for that day: its takes, and its shares of the light left at the
+    /// day's close — `due` is the one bound over both.
     pub taken: Amount,
 }
 
