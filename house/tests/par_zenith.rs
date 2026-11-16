@@ -11,8 +11,10 @@ use mine_edge_rules::baccarat::{self, Card};
 use mine_house::draw::Draws;
 use mine_house::games::{self, bc, zenith, Bet, BACCARAT};
 use mine_house::round;
-use mine_kernel::MINE;
 use mine_house::view;
+use mine_kernel::MINE;
+use num_bigint::BigInt;
+use num_rational::BigRational;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
@@ -399,7 +401,9 @@ fn the_sky_bets_are_the_sheets_and_their_enumeration() {
     let (mut often_hit, mut often_glow) = (0u128, 0u128);
     let mut classes = BTreeSet::new();
     let total = each_run(|outcome, w| {
-        let r = game.settle(&book, outcome).expect("every dealt hand settles");
+        let r = game
+            .settle(&book, outcome)
+            .expect("every dealt hand settles");
         let h = zenith::hand_of(outcome).unwrap();
         let sky = zenith::sky(&h);
         // The sky the page reads is the module's settlement, and worked out apart.
@@ -442,7 +446,12 @@ fn the_sky_bets_are_the_sheets_and_their_enumeration() {
         assert_eq!((e.edge.num, e.edge.den), reduced(c.0, c.1), "{}", e.label);
         let law = zenith::law(wager).expect("its law");
         assert_eq!(law.edge, e.edge);
-        assert_eq!(reduced(win[j], total), reduced(p.0, p.1), "{}: wins", e.label);
+        assert_eq!(
+            reduced(win[j], total),
+            reduced(p.0, p.1),
+            "{}: wins",
+            e.label
+        );
         // Its law: a win at n/d with the row's chance, a loss otherwise.
         assert_eq!(law.outcomes.len(), 2);
         let (lose, won) = (law.outcomes[0], law.outcomes[1]);
@@ -458,10 +467,7 @@ fn the_sky_bets_are_the_sheets_and_their_enumeration() {
             e.label
         );
         // And in closed form: 1 - (1 + n/d) x P(win).
-        assert_eq!(
-            reduced((d * p.1 - (n + d) * p.0) * 1, d * p.1),
-            reduced(c.0, c.1)
-        );
+        assert_eq!(reduced(d * p.1 - (n + d) * p.0, d * p.1), reduced(c.0, c.1));
         assert!(c.0 * 20 < c.1, "under 5% of its stake");
     }
     assert_eq!(reduced(third_only, total), (2225190224, 33376056861));
@@ -566,13 +572,14 @@ fn a_book_with_sky_bets_reserves_its_worst_and_earns_its_c() {
         let q = round::quote(BACCARAT, &book).unwrap();
         assert_eq!(q.max_profit, most.saturating_sub(stake), "{mask:b}");
         // Its C is each bet's C at its catalogue edge, summed exactly.
-        let exact: (u128, u128) = book.iter().fold((0, 1), |(n, d), b| {
-            let f = e(b.kind).edge;
-            let (n2, d2) = (b.amount * f.num, f.den);
-            let l = d / gcd(d, d2) * d2;
-            (n * (l / d) + n2 * (l / d2), l)
-        });
-        assert_eq!(q.cost, exact.0 / exact.1, "{mask:b}");
+        let exact: BigRational = book
+            .iter()
+            .map(|b| {
+                let f = e(b.kind).edge;
+                BigRational::new(BigInt::from(b.amount * f.num), BigInt::from(f.den))
+            })
+            .sum();
+        assert_eq!(BigInt::from(q.cost), exact.floor().to_integer(), "{mask:b}");
     }
     // A sky win on a 0.01 MINE quantum is whole: 0.13 MINE over the top returns 0.2392.
     let over = game
@@ -581,13 +588,21 @@ fn a_book_with_sky_bets_reserves_its_worst_and_earns_its_c() {
                 kind: bc::OVER_THE_TOP,
                 amount: 13 * MINE / 100,
             }],
-            // Player 5, 6 passes on its second card; Banker 2, 3.
-            &[5, 0, 6, 0, 0, 0, 2, 1, 3, 1, 0, 0],
+            // Player 7, 9 (6) passes on its second card and stands; Banker 2, 4 (6) stands.
+            &[7, 0, 9, 0, 0, 0, 2, 1, 4, 1, 0, 0],
         )
         .unwrap();
     assert_eq!(over, vec![2392 * MINE / 10_000]);
     // Unknown kinds are still refused.
-    assert!(game.settle(&[Bet { kind: 8, amount: MINE }], &game.outcomes()[0]).is_none());
+    assert!(game
+        .settle(
+            &[Bet {
+                kind: 8,
+                amount: MINE
+            }],
+            &game.outcomes()[0]
+        )
+        .is_none());
 }
 
 #[test]
@@ -602,7 +617,15 @@ fn the_catalogue_carries_the_sky_bets_with_their_laws() {
             .unwrap()
     };
     for (kind, label, mnemonic, pays, ppu, p, net) in [
-        (6, "Over the Top", "ot", "21 to 25", 1, "98268706885/185952316797", "21/25"),
+        (
+            6,
+            "Over the Top",
+            "ot",
+            "21 to 25",
+            1,
+            "98268706885/185952316797",
+            "21/25",
+        ),
         (7, "Zenith", "z", "23 to 5", 5, "15853568/92244789", "23/5"),
     ] {
         let r = row(kind);
@@ -616,7 +639,13 @@ fn the_catalogue_carries_the_sky_bets_with_their_laws() {
         assert_eq!(law[1].get("net").and_then(|x| x.as_str()), Some(net));
     }
     // The five keep their rows.
-    for (kind, pays) in [(1, "1 to 1"), (2, "19 to 20"), (3, "8 to 1"), (4, "11 to 1"), (5, "11 to 1")] {
+    for (kind, pays) in [
+        (1, "1 to 1"),
+        (2, "19 to 20"),
+        (3, "8 to 1"),
+        (4, "11 to 1"),
+        (5, "11 to 1"),
+    ] {
         assert_eq!(row(kind).get("pays").and_then(|x| x.as_str()), Some(pays));
     }
 }
