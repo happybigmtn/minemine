@@ -6,8 +6,9 @@
 //! a trade or a stake out is decided from what those leaves show moved, not from a gateway's
 //! receipt. A quote is the kernel's own arithmetic on the pool as last proven.
 //!
-//! The market's leaves are watched only while the page asks for them ([`Session::market`]) and
-//! no buy-in waits for a seat.
+//! The market's leaves are watched only while the page asks for them ([`Session::market`]).
+//! A buy-in waiting for a seat does not blind them: the market is proven at every block either
+//! way, and the gateway's cap on watched leaves leaves room for both.
 use super::{AccountHead, Checked, Session, Signed};
 use mine_core::Json;
 use mine_kernel::{forward, Asset, Forward, Position, Side, Stake, TxBody};
@@ -178,7 +179,7 @@ impl Session {
 
     /// The leaves of the market to watch now.
     pub(super) fn island_keys(&self) -> Vec<Vec<u8>> {
-        if self.island.on && self.entering.is_none() {
+        if self.island.on {
             vec![
                 globals_key(),
                 stake_key(&self.address),
