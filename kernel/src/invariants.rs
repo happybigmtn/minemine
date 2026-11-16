@@ -773,6 +773,9 @@ pub fn check_block(before: &State, after: &State, effects: &[Effect]) -> Result<
     // 1, 2, 12, 15. Nothing but the rules makes or destroys MINE or Embers: every change in what
     // exists is accounted for by an effect of the rule that made it.
     let (mut mined, mut scheduled, mut burned, mut destroyed, mut bank_trades) = (0, 0, 0, 0, 0u32);
+    // What each open round's stake grew by within this block: a raise and the settlement it
+    // raised toward may share a block, and the settlement's stake is the raised one.
+    let mut raised: BTreeMap<u64, Amount> = BTreeMap::new();
     for effect in effects {
         match effect {
             Effect::Mined {
@@ -836,9 +839,13 @@ pub fn check_block(before: &State, after: &State, effects: &[Effect]) -> Result<
                 ..
             } => {
                 // 15. A book returns at most its stake and frozen maximum profit, and its whole
-                // profit is paid or queued.
+                // profit is paid or queued. Its stake is the one before the block plus what its
+                // raises in the block added; its maximum profit never moves once the book opens.
                 let was = before.house_rounds.get(round);
-                let frozen = was.is_none_or(|r| r.stake == *stake && r.max_profit == *max_profit);
+                let frozen = was.is_none_or(|r| {
+                    r.max_profit == *max_profit
+                        && add(r.stake, raised.get(round).copied().unwrap_or(0)) == *stake
+                });
                 if *returned > add(*stake, *max_profit)
                     || add(*paid, *queued) != returned.saturating_sub(*stake)
                     || after.house_rounds.contains_key(round)
@@ -877,6 +884,10 @@ pub fn check_block(before: &State, after: &State, effects: &[Effect]) -> Result<
                         "a take from the Hearth passed the account's due",
                     ));
                 }
+            }
+            Effect::HouseRaised { round, amount, .. } => {
+                let grown = raised.entry(*round).or_insert(0);
+                *grown = add(*grown, *amount);
             }
             Effect::Jackpot { game, .. } => {
                 // A pool's feed and win happen only at a game that has one; what it holds after

@@ -883,6 +883,28 @@ fn a_round_stays_open_across_steps_with_its_worst_case_reserved_at_acceptance() 
 }
 
 #[test]
+fn a_raise_and_a_settlement_in_one_block_hold_the_invariants() {
+    // A raise grows the book's stake, and the same block may settle it: the settlement's stake
+    // is the raised one, and the block check must read the raise before it judges the settle.
+    let mut c = house();
+    c.run(u(1), open_bet(0, 10 * MINE, 80 * MINE, 80 * MINE, MINE / 10));
+    let effects = c.ok(vec![
+        Item::Table(TableInput::HouseRaise {
+            round: 0,
+            amount: 10 * MINE,
+            key: None,
+        }),
+        settle(0, 40 * MINE),
+    ]);
+    assert!(matches!(
+        effects[..],
+        [Effect::HouseRaised { .. }, Effect::HouseSettled { stake, paid, .. }]
+            if stake == 20 * MINE && paid == 20 * MINE
+    ));
+    assert_eq!(c.mine_of(u(1)), 270 * MINE);
+}
+
+#[test]
 fn the_hour_sweep_and_a_gap_never_refund_a_round_after_any_outcome_exists() {
     let mut c = house();
     c.run(u(1), open_bet(0, MINE, 2 * MINE, 2 * MINE, 0));

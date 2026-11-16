@@ -81,6 +81,12 @@ fn leaves_that_differ(before: &State, after: &State) -> BTreeSet<Key> {
         &mut keys,
     );
     differing(
+        &before.house_shared,
+        &after.house_shared,
+        Key::HouseShared,
+        &mut keys,
+    );
+    differing(
         &before.house_queue,
         &after.house_queue,
         Key::HouseQueue,
@@ -142,6 +148,7 @@ fn leaves_that_differ(before: &State, after: &State) -> BTreeSet<Key> {
     rest.rewards = before.rewards;
     rest.house = before.house;
     rest.house_rounds = before.house_rounds.clone();
+    rest.house_shared = before.house_shared.clone();
     rest.house_queue = before.house_queue.clone();
     rest.house_tables = before.house_tables.clone();
     rest.house_edge = before.house_edge.clone();
