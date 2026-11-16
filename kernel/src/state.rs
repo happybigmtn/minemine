@@ -8,7 +8,8 @@ use crate::store::{Map, Set};
 use crate::num::Amount;
 use crate::params::Params;
 use crate::types::{
-    AccountId, Asset, GameId, Lobby, Payee, PlaceHolder, RuleAccount, TableId, TableKind,
+    AccountId, Asset, BusinessId, GameId, Lobby, Payee, PlaceHolder, ProductId, RuleAccount,
+    TableId, TableKind,
 };
 
 /// What an account does with Embers when they are paid to it (GDD 9.12).
@@ -970,6 +971,30 @@ pub struct State {
     pub house_days: Map<AccountId, DayTally>,
     /// The Hearth.
     pub hearth: Hearth,
+    /// The business pools (`biz.rs`): each pool's ledger and manifest, by `BusinessId`.
+    pub biz_pools: Map<BusinessId, crate::biz::PoolLedger>,
+    /// Open obligations, by pool and obligation number.
+    pub biz_obligations: Map<(BusinessId, u64), crate::biz::Obligation>,
+    /// Unfunded claims, by pool and queue entry.
+    pub biz_queue: Map<(BusinessId, u64), crate::biz::PoolQueued>,
+    /// Funded unpaid claims, by pool and claim number.
+    pub biz_claims: Map<(BusinessId, u64), crate::biz::FundedClaim>,
+    /// Per-account ownership ledgers, by pool and account.
+    pub biz_accounts: Map<(BusinessId, AccountId), crate::biz::HolderAccount>,
+    /// Units pending eligibility, by pool and the period they were issued in.
+    pub biz_pending: Map<(BusinessId, u64), u128>,
+    /// The reward index after each close, by pool and period.
+    pub biz_closes: Map<(BusinessId, u64), u128>,
+    /// Product registry entries, by pool and product.
+    pub biz_products: Map<(BusinessId, ProductId), crate::biz::ProductEntry>,
+    /// Per-product open worst case, by pool and product.
+    pub biz_exposure: Map<(BusinessId, ProductId), Amount>,
+    /// Approved unpaid fees, by pool and payee.
+    pub biz_payables: Map<(BusinessId, crate::biz::PayeeRef), Amount>,
+    /// Recorded receipts, by `(business, product, activity)`.
+    pub biz_receipts: Map<crate::biz::ReceiptKey, crate::biz::Receipt>,
+    /// Worst case admitted per product per window, by pool, product and window.
+    pub biz_windows: Map<(BusinessId, ProductId, u64), Amount>,
 }
 
 impl State {
@@ -1070,6 +1095,18 @@ impl State {
             house_pools: Map::new(),
             house_days: Map::new(),
             hearth: Hearth::default(),
+            biz_pools: Map::new(),
+            biz_obligations: Map::new(),
+            biz_queue: Map::new(),
+            biz_claims: Map::new(),
+            biz_accounts: Map::new(),
+            biz_pending: Map::new(),
+            biz_closes: Map::new(),
+            biz_products: Map::new(),
+            biz_exposure: Map::new(),
+            biz_payables: Map::new(),
+            biz_receipts: Map::new(),
+            biz_windows: Map::new(),
             params,
         };
         crate::forward::genesis(&mut state);

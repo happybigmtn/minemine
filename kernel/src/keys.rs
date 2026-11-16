@@ -236,6 +236,10 @@ pub(crate) fn price(s: &State, body: &TxBody) -> Result<(u8, Cost), Refusal> {
             (TRADE, Cost::spend(s.forward_worth(*side, *shares)))
         }
         TxBody::FwdClaim | TxBody::FwdPayOut { .. } => (TRADE, Cost::FREE),
+        // A business pool's claim or collect only brings the account's own accrued MINE into
+        // its balance, as a house claim does; a fund pays the account's MINE into the pool.
+        TxBody::PoolClaim { .. } | TxBody::PoolCollect { .. } => (PLAY, Cost::FREE),
+        TxBody::PoolFund { amount, .. } => (TRADE, Cost::spend(*amount)),
         TxBody::Transfer {
             asset: Asset::Mine,
             amount,

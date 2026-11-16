@@ -82,6 +82,8 @@ pub enum Breach {
     Forward(&'static str),
     /// House mode (GDD decision 143; `house.rs`): which of its rules does not hold.
     House(&'static str),
+    /// A business pool (docs/build/BUSINESS-POOL.md; `biz.rs`): which of C1–C10 does not hold.
+    Biz(&'static str),
 }
 
 /// All MINE the state holds, wherever it is.
@@ -139,6 +141,18 @@ pub fn total_mine(s: &State) -> Amount {
         total = add(total, add(pool.balance, pool.reserve));
     }
     total = add(total, add(s.hearth.balance, s.hearth.left));
+    // Every business pool's compartments, and the escrows that live in the obligation leaves
+    // (docs/build/BUSINESS-POOL.md section 2.3). The queue's debt is a liability, not cash, and
+    // stays out, as the house queue's does.
+    for p in s.biz_pools.values() {
+        total = add(total, p.backing);
+        total = add(total, p.claims_unpaid);
+        total = add(total, p.committed - p.claimed.min(p.committed));
+        total = add(total, p.payables_unpaid);
+    }
+    for o in s.biz_obligations.values() {
+        total = add(total, o.locked);
+    }
     add(
         add(total, add(s.pool.mine, s.bank.mine)),
         add(s.revenue.mine_today, s.revenue.mine_closed),
@@ -264,6 +278,150 @@ fn check_house(s: &State) -> Result<(), Breach> {
     }
     check_pools(s)?;
     check_hearth(s)
+}
+
+/// The business pools' own invariants (docs/build/BUSINESS-POOL.md section 2.3; `biz.rs`):
+/// the conservation identity C1–C10, checked for every pool of the state.
+///
+/// - C1: `backing + claims_unpaid + committed + payables_unpaid + paid` is exactly
+///   `allocation + won + payables_in` — the ledger identity.
+/// - C2: `escrow_open` is what the pool's open obligation leaves lock.
+/// - C3: `claims_unpaid` is what its funded-claim leaves owe.
+/// - C4: `payables_unpaid` is what its payable leaves owe.
+/// - C5: `queue_debt` is its queue leaves' owed; every entry is in `[head, tail)` and owed
+///   something.
+/// - C6: while any is owed, `backing` is zero — free cash pays debt first.
+/// - C7: `exposure_open` is the open obligations' worst case, in all and product by product.
+/// - C8: `claimed` never passes `committed`.
+/// - C9: `issued` is the eligible supply plus every pending bucket; each pending bucket is its
+///   accounts' pending units of that period.
+/// - C10: what holders may still take — every account's accrued, with the sub-scale fractions
+///   and the carry — is exactly `committed − claimed`.
+fn check_biz(s: &State) -> Result<(), Breach> {
+    for (b, p) in &s.biz_pools {
+        let bad = |what: &'static str| Err(Breach::Biz(what));
+        // C1.
+        if add(
+            add(
+                add(p.backing, p.claims_unpaid),
+                add(p.committed, p.payables_unpaid),
+            ),
+            p.paid,
+        ) != add(add(p.allocation, p.won), p.payables_in)
+        {
+            return bad("a pool's compartments are not its ledger identity");
+        }
+        // C2 and the obligations' half of C7.
+        let (mut escrow, mut worst) = (0 as Amount, 0 as Amount);
+        for ((bb, _), o) in &s.biz_obligations {
+            if bb == b {
+                escrow = add(escrow, o.locked);
+                worst = add(worst, o.worst);
+            }
+        }
+        if escrow != p.escrow_open {
+            return bad("the escrow is not its obligation leaves'");
+        }
+        // C3.
+        let mut unpaid: Amount = 0;
+        for ((bb, _), c) in &s.biz_claims {
+            if bb == b {
+                unpaid = add(unpaid, c.owed);
+            }
+        }
+        if unpaid != p.claims_unpaid {
+            return bad("the funded claims do not agree with the ledger");
+        }
+        // C4.
+        let mut payables: Amount = 0;
+        for ((bb, _), due) in &s.biz_payables {
+            if bb == b {
+                payables = add(payables, *due);
+            }
+        }
+        if payables != p.payables_unpaid {
+            return bad("the payables do not agree with the ledger");
+        }
+        // C5 and C6.
+        let mut debt: Amount = 0;
+        for ((bb, entry), q) in &s.biz_queue {
+            if bb != b {
+                continue;
+            }
+            if *entry < p.queue_head || *entry >= p.queue_tail || q.owed == 0 {
+                return bad("a queue entry is out of its order or owed nothing");
+            }
+            debt = add(debt, q.owed);
+        }
+        if debt != p.queue_debt || (debt > 0 && p.backing > 0) {
+            return bad("the queue's debt is not its entries', or backing waits beside it");
+        }
+        // C7.
+        let mut exposure: Amount = 0;
+        for ((bb, _), x) in &s.biz_exposure {
+            if bb == b {
+                exposure = add(exposure, *x);
+            }
+        }
+        if p.exposure_open != worst || exposure != worst {
+            return bad("open exposure is not the open obligations'");
+        }
+        // C8.
+        if p.claimed > p.committed {
+            return bad("holders claimed more than was committed");
+        }
+        // C9 and C10 read every account as if it had just settled (`biz::settled`): a holding
+        // books its accruals lazily, but its entitlement is already the state's.
+        let delay = p.manifest.eligibility_rule.delay_closes;
+        let mut pending: BTreeMap<u64, u128> = BTreeMap::new();
+        let mut eligible = 0u128;
+        let mut accrued: Amount = 0;
+        let mut fracs = 0u128;
+        for ((bb, _), held) in &s.biz_accounts {
+            if bb != b {
+                continue;
+            }
+            let a = crate::biz::settled(held, p.index, delay, &s.biz_closes, *b);
+            eligible = add(eligible, a.eligible);
+            accrued = add(accrued, a.accrued);
+            fracs = fracs.saturating_add(a.accrued_frac);
+            for (period, units) in &a.pending {
+                let bucket = pending.entry(*period).or_insert(0);
+                *bucket = add(*bucket, *units);
+            }
+        }
+        // C9: units conserve — issued is eligible plus pending, and each pending bucket is
+        // its accounts' pending units of that period.
+        let mut buckets = 0u128;
+        for ((bb, period), units) in &s.biz_pending {
+            if bb != b {
+                continue;
+            }
+            if pending.remove(period) != Some(*units) {
+                return bad("a pending bucket is not its accounts'");
+            }
+            buckets = add(buckets, *units);
+        }
+        if !pending.is_empty() || add(eligible, buckets) != p.issued || eligible != p.supply {
+            return bad("units issued are not the eligible supply and what is pending");
+        }
+        // C10: `(committed − claimed)·SCALE == Σ accrued·SCALE + Σ accrued_frac + carry`.
+        // The unclaimed part of what was committed is owed, to the unit, either to an
+        // account's accrued or to the fractions still below scale; nothing else may take it.
+        let Some(rest) = (p.committed - p.claimed).checked_sub(accrued) else {
+            return bad("accruals exceed what was committed and unclaimed");
+        };
+        if rest.saturating_mul(crate::biz::SCALE) != fracs.saturating_add(p.carry) {
+            return bad("the index's accruals and carry are not what was committed");
+        }
+    }
+    // A receipt is bound to the pool it names, which must exist.
+    for key in s.biz_receipts.keys() {
+        if !s.biz_pools.contains_key(&key.business) {
+            return Err(Breach::Biz("a receipt names a pool that is not there"));
+        }
+    }
+    Ok(())
 }
 
 /// Jackpot pools (`jackpot.rs`): each holds exactly what it took in less what it paid
@@ -486,6 +644,7 @@ pub fn check_state(s: &State) -> Result<(), Breach> {
         return Err(Breach::Supply { held, issued });
     }
     check_house(s)?;
+    check_biz(s)?;
     // 1. Never more than all MINE: `all_mine` beside the house's allocation is one billion
     // (GDD 9.1, decision 143).
     if issued > p.all_mine + p.house.allocation
@@ -1235,6 +1394,52 @@ pub fn check_block(before: &State, after: &State, effects: &[Effect]) -> Result<
         return Err(Breach::House(
             "retained capital, the index or the queue went back",
         ));
+    }
+
+    // Business pools. A ledger's monotone counters never go back; an obligation leaves only by
+    // its settle or refund effect; a receipt once written is immutable; Retired is terminal.
+    for (b, was) in &before.biz_pools {
+        let Some(now) = after.biz_pools.get(b) else {
+            return Err(Breach::Biz("a pool vanished"));
+        };
+        if now.index < was.index
+            || now.committed < was.committed
+            || now.claimed < was.claimed
+            || now.issued < was.issued
+            || now.queue_head < was.queue_head
+            || now.queue_tail < was.queue_tail
+            || now.next_obligation < was.next_obligation
+            || now.next_claim < was.next_claim
+            || now.closed < was.closed
+            || now.allocation != was.allocation
+                && !effects
+                    .iter()
+                    .any(|e| matches!(e, Effect::PoolFunded { business, .. } if business == b))
+        {
+            return Err(Breach::Biz("a pool's counters went back"));
+        }
+        if matches!(was.manifest.lifecycle.state, crate::biz::PoolState::Retired)
+            && !matches!(now.manifest.lifecycle.state, crate::biz::PoolState::Retired)
+        {
+            return Err(Breach::Biz("a retired pool came back"));
+        }
+    }
+    for ((b, n), was) in &before.biz_obligations {
+        if !after.biz_obligations.contains_key(&(*b, *n)) {
+            let accounted = effects.iter().any(|e| {
+                matches!(e, Effect::PoolSettled { business, obligation, .. } | Effect::PoolRefunded { business, obligation, .. } if business == b && obligation == n)
+            });
+            if !accounted {
+                return Err(Breach::Biz("an obligation vanished unsettled"));
+            }
+        } else if after.biz_obligations[&(*b, *n)] != *was {
+            return Err(Breach::Biz("an open obligation's frozen terms changed"));
+        }
+    }
+    for (key, was) in &before.biz_receipts {
+        if after.biz_receipts.get(key) != Some(was) {
+            return Err(Breach::Biz("a receipt was rewritten"));
+        }
     }
 
     // 11. A lock cannot be shortened; a stake leaves only after its notice or at the end of its lock.

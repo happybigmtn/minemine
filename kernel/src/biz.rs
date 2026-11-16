@@ -1,0 +1,2080 @@
+//! The business pools (`docs/build/BUSINESS-POOL.md`): the generalisation of the EDGE house to
+//! real-world business revenue. A pool declares its whole economics in a [`PoolManifest`] and
+//! keeps its MINE in five custodied compartments — user escrow, obligations' backing, claims
+//! unpaid, the funded distribution vault (`committed − claimed`), and unpaid payables — none of
+//! which an authority can rewrite. EDGE units are a lazy reward index exactly as `house.rs`
+//! keeps them; products attach through obligations and receipts without touching the deployed
+//! EDGE economy.
+//!
+//! The invariants C1–C10 of the spec's section 2.3 are executable in `invariants::check_biz_pool`.
+//!
+//! Where this module takes a decision the spec left open, or where the spec's two texts differ,
+//! the choice is marked `NOTE:` and listed in the lane's commit.
+
+use crate::{
+    input::Authority,
+    num::{add, checked_mul_div, div_rem_wide, mul_wide, sub},
+    state::State,
+    store::Map,
+    types::{AccountId, Asset, BusinessId, GameId, ProductId},
+    Amount, Effect, Refusal,
+};
+
+/// The index's scale, as `house.rs`'s.
+pub use crate::house::SCALE;
+
+// ---- The manifest (spec §1) ----
+
+/// A rate `num / den` — the one way a share is stated (`HouseParams`' basis points generalised:
+/// `den` is any denominator, so `book_bps` = `{num: book_bps, den: 10_000}`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rate {
+    /// Numerator.
+    pub num: u128,
+    /// Denominator; nonzero.
+    pub den: u128,
+}
+
+impl Rate {
+    /// `x * num / den` rounded down, saturating at `Amount::MAX`.
+    pub fn of(&self, x: Amount) -> Amount {
+        checked_mul_div(x, self.num, self.den).unwrap_or(Amount::MAX)
+    }
+}
+
+/// A compartment of the custody map. The leaf id is a number: products and payees are
+/// identified by it, so a custody map entry says which compartment of which other pool (or the
+/// pool's own) an identifier belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum CompartmentId {
+    /// The pool's own vault (`won` + `backing`): revenue kept for holders.
+    Vault,
+    /// A payable ledger entry owed to the payee `PayeeRef` this id maps to (`payables`).
+    Payable,
+    /// The claims compartment: settlement wins owed to the users who won them.
+    Claims,
+    /// The distribution vault: committed unclaimed holder income.
+    Distribution,
+    /// The escrow compartment: locked obligation principal.
+    Escrow,
+}
+
+/// One named compartment of the pool's custody map (`manifest.custody_accounts` §1.2): the leaf
+/// `id` is what a `FeeLeg`'s `PayeeRef`, a `RevenueSource`'s product, or a `PoolFund` names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CustodyEntry {
+    /// The compartment.
+    pub compartment: CompartmentId,
+    /// The asset it custodies: only `Mine` exists so far.
+    pub asset: Asset,
+    /// Who may draw against it: the account that signs `PoolFund`/receives `Collect` flows,
+    /// or none for compartments only the pool's own rules draw on.
+    pub owner: Option<AccountId>,
+}
+
+/// The custody map: `id → entry`. A `PayeeRef`'s `kind` selects among this map's `Payable`
+/// entries by ordinal; product ids are declared by the registry instead.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CustodyMap {
+    /// The entries, in declared order.
+    pub entries: Vec<CustodyEntry>,
+}
+
+/// How a leg of a settlement's revenue may be routed (spec §1.2). This is the *kind* a receipt
+/// names, not the leg itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RevenueSource {
+    /// A settled obligation's fee legs (`settle_activity` carries them).
+    ObligationFees {
+        /// The product the fees belong to.
+        product: ProductId,
+    },
+    /// The counterparty's loss is the pool's revenue (the house's `won` generalised).
+    ObligationNet {
+        /// The product the net belongs to.
+        product: ProductId,
+    },
+    /// Rake credited from a live `GameId`'s rake pipeline.
+    TableRake {
+        /// The game.
+        game: GameId,
+    },
+    /// A venue fee credited by the business.
+    VenueFee {
+        /// The venue id.
+        venue: u32,
+    },
+    /// A direct grant into backing: funding, not revenue (spec §1.2).
+    Grant,
+}
+
+/// What the ownership asset represents (spec §1.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OwnershipAsset {
+    /// Units entitle to distributions and may vote in governance.
+    Voting,
+    /// Units entitle to distributions only.
+    EconomicOnly,
+    /// Units represent claims on specific revenue streams.
+    RevenueRights,
+}
+
+/// The basis participation is issued on (spec §1.5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IssuanceBasis {
+    /// The expected cost of a user's activity, frozen when it is recorded — `house.rs`'s `cost`.
+    ExpectedCost,
+    /// The account's realised loss at settlement.
+    SettledLoss,
+    /// Attributed rake or fee the account's activity produced.
+    AttributedRevenue,
+    /// A cumulative policy curve: `issued(C) = r·min(C, f) + r·s·p/(s + p)` on the account's
+    /// cumulative basis `C`, with `p = C − min(C, f)`; the curve is in `IssuanceRule::curve`.
+    CumulativeCurve,
+}
+
+/// When participation is issued (spec §1.5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IssuanceTiming {
+    /// At the obligation's acceptance, on its frozen basis.
+    AtAccept,
+    /// At its settlement or a revenue receipt.
+    AtSettle,
+    /// Booked to the next period's pending bucket: units mint as the period closes.
+    AtPeriodClose,
+}
+
+/// The cumulative policy curve `r·min(C,f) + r·s·p/(s+p)` (spec §1.5); all of `r`, `f`, `s` are
+/// manifest parameters. `r` is in index `SCALE` units per basis unit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IssuanceCurve {
+    /// The rate multiplier at `SCALE` scale.
+    pub r: u128,
+    /// The floor of the cumulative scale `f`.
+    pub f: u128,
+    /// The curve's saturation parameter `s`.
+    pub s: u128,
+}
+
+impl IssuanceCurve {
+    /// `issued(C) = r·min(C, f)/SCALE + (r·s·p/(s + p))/SCALE` with `p = max(0, C − f)`.
+    /// Saturating: a curve that asks for more than `Amount::MAX` issues `Amount::MAX`.
+    pub fn issued(&self, cum: Amount) -> Amount {
+        let flat = mul_wide(self.r, cum.min(self.f));
+        let flat = div_rem_wide(flat.0, flat.1, SCALE)
+            .map(|(q, _)| q)
+            .unwrap_or(Amount::MAX);
+        let p = cum.saturating_sub(self.f.min(cum));
+        let (hi, lo) = mul_wide(self.r, self.s);
+        let curved = match div_rem_wide(hi, lo, add(self.s, p)) {
+            Some((q, _)) => mul_wide(q, p),
+            None => (Amount::MAX, 0),
+        };
+        let curved = div_rem_wide(curved.0, curved.1, SCALE)
+            .map(|(q, _)| q)
+            .unwrap_or(Amount::MAX);
+        flat.saturating_add(curved)
+    }
+}
+
+/// The issuance rule (spec §1.5): timing, basis, rate, curve.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IssuanceRule {
+    /// When units mint.
+    pub timing: IssuanceTiming,
+    /// What they mint on.
+    pub basis: IssuanceBasis,
+    /// Units per basis unit (`{num, den}`): `house.rs`'s `kappa` generalised.
+    pub rate: Rate,
+    /// The cumulative curve, present iff `basis == CumulativeCurve`.
+    pub curve: Option<IssuanceCurve>,
+}
+
+/// The eligibility rule (spec §1.3): units issued in period `p` join the supply at the close of
+/// `p + delay_closes`, so they never share the close they were minted under.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EligibilityRule {
+    /// Closes a unit waits before it joins the supply: `house.rs`'s one-day delay generalised.
+    /// At least 1 (`manifest.check` gate 9).
+    pub delay_closes: u64,
+}
+
+/// One edge of a tiered share: for the equity band starting at `from` and ending at the next
+/// edge's `from` (or unbounded), `rate` of the period's earnings goes to holders.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TierEdge {
+    /// The equity this band begins at.
+    pub from: Amount,
+    /// The holders' share of earnings taken while equity is in this band.
+    pub rate: Rate,
+}
+
+/// How the holders' share is computed (spec §1.7).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ShareRule {
+    /// One rate of the period's earnings.
+    Flat(Rate),
+    /// Piecewise over equity, as `house.rs`'s three tiers: bands in rising `from` order.
+    Tiered(Vec<TierEdge>),
+}
+
+/// When the pool's closes run (spec §1.7).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cadence {
+    /// Every chain day, with the day's roll (`house.rs`'s cadence).
+    Daily,
+    /// Every `n` epochs: the period is the epoch bucket.
+    Epochs(u64),
+    /// Only by `PoolAdmin::Close`.
+    Manual,
+}
+
+/// The distribution rule (spec §1.7): the protected floor, the share, the cadence, and the
+/// least eligible supply that may share (`house::MIN_SHARING` made a manifest parameter).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DistributionRule {
+    /// No holder share is released that would leave the pool below this equity.
+    pub floor: Amount,
+    /// The share of the period's earnings the holders take.
+    pub share: ShareRule,
+    /// When closes run.
+    pub cadence: Cadence,
+    /// With less than this eligible, the holders' part stays in backing (the index and carry
+    /// are untouched), as `house.rs`'s `MIN_SHARING` gate.
+    pub min_sharing: u128,
+}
+
+/// The admission policy (spec §1.6): A1–A4 of `CASINO-SPEC.md` generalised.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RiskPolicy {
+    /// Per-obligation worst case as a share of capacity `K` (A1, `book_bps`).
+    pub obligation_bps: u32,
+    /// The same for a product declared long-odds (A1′, `long_book_bps`).
+    pub long_obligation_bps: u32,
+    /// Σ new worst case per window ≤ this share of `K` (A2). One window kind is declared per
+    /// product; the pool charges both the product's bucket (`biz_windows`) and the pool-wide
+    /// `window_used` against it.
+    pub window_bps: u32,
+    /// Σ open worst case ≤ this share of `K` (A3/A4, `open_bps`).
+    pub open_bps: u32,
+    /// The window's length in ms.
+    pub window_ms: u64,
+    /// The minimum capacity `K` the pool needs to activate or admit (spec's `min_backing`).
+    pub min_capacity: Amount,
+}
+
+/// How a settlement's win is paid (spec §2.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClaimStyle {
+    /// Paid at settlement, like `house.rs`'s books: funded if the pool covers it, else queued.
+    AtSettle,
+    /// Owed as a `FundedClaim`, claimed later by `PoolCollect`: created only fully backed and
+    /// never while `queue_debt > 0`.
+    DeferredFunded,
+}
+
+/// A product the pool admits (spec §1.8): its id, its claim style, whether it is open, and the
+/// rules hash the settlement module presents under.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProductEntry {
+    /// The product's id.
+    pub product: ProductId,
+    /// How its settlements are paid.
+    pub claim_style: ClaimStyle,
+    /// Whether new obligations may open on it.
+    pub open: bool,
+    /// The rules hash the product's settlement module was qualified under.
+    pub rules_hash: [u8; 32],
+}
+
+/// How a product joins the registry (spec §1.8).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum RegistryRule {
+    /// Any product the authority admits.
+    #[default]
+    AuthorityOnly,
+    /// Only products named here may be admitted.
+    Allowlist(Vec<ProductId>),
+}
+
+/// The product registry (spec §1.8): a rule and the product ids declared open for business.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProductRegistry {
+    /// How products join.
+    pub rule: RegistryRule,
+    /// The products declared in the manifest.
+    pub products: Vec<ProductId>,
+}
+
+/// The pool's lifecycle state (spec §6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PoolState {
+    /// Manifest recorded, no custody.
+    Proposed,
+    /// Gates evidence recorded; backing may be funded, no obligations.
+    Qualified,
+    /// Obligations admit and settle.
+    Active,
+    /// Admissions paused; settlements, closes, claims still run.
+    AdmissionPaused,
+    /// No new obligations; wind-down in progress.
+    WindingDown,
+    /// Terminal: claimable liabilities remain payable.
+    Retired,
+}
+
+/// The lifecycle record inside the manifest (spec §1.9).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Lifecycle {
+    /// The current state.
+    pub state: PoolState,
+    /// The block ms of each transition (0 until reached).
+    pub proposed_ms: u64,
+    /// When it qualified.
+    pub qualified_ms: u64,
+    /// When it activated.
+    pub activated_ms: u64,
+}
+
+/// What the emergency rights may do at once, without the full notice (spec §6.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EmergencyRights {
+    /// May set `AdmissionPaused` immediately and close products.
+    pub may_pause_obligations: bool,
+    /// May force an early wind-down (claims and closes keep running).
+    pub may_wind_down: bool,
+}
+
+/// The pool's authority (spec §6.3). `admin` is the `input.rs` authority the manifest declares:
+/// the kernel stores it for provenance and cannot check who raised a chain item (the same wall
+/// `ChainInput::HouseGame` sits behind) — the node orders what lands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PoolAuthority {
+    /// The declared admin authority.
+    pub admin: Authority,
+    /// The funding account: `PoolFund`'s signer.
+    pub funder: AccountId,
+    /// Epochs of notice an amendment or a wind-down must give.
+    pub notice_epochs: u64,
+    /// The emergency rights.
+    pub emergency: EmergencyRights,
+}
+
+/// The gates evidence `Qualify` records (spec §7): three hashes. Nothing else verifies them at
+/// the kernel; storing them in the ledger makes the evidence a proven leaf.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GatesEvidence {
+    /// The solvency-attestation hash.
+    pub solvency: [u8; 32],
+    /// The product risk-assessment hash.
+    pub product_risk: [u8; 32],
+    /// The authority sign-off hash.
+    pub authority: [u8; 32],
+}
+
+/// The whole economics of a business pool (spec §1). Every economic value lives here; the
+/// kernel chooses none of them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PoolManifest {
+    /// The pool's id: `kl<business_id>` prefixes every leaf of its state.
+    pub business_id: BusinessId,
+    /// The version of the policy this manifest carries; 1 at proposal, +1 each amendment.
+    pub policy_version: u32,
+    /// Closes a policy version stays acceptable for after it is replaced (`keep_versions`).
+    pub keep_versions: u32,
+    /// The revenue-source kinds receipts may name.
+    pub revenue_sources: Vec<RevenueSource>,
+    /// The custody map.
+    pub custody_accounts: CustodyMap,
+    /// What the ownership asset represents.
+    pub ownership_asset: OwnershipAsset,
+    /// How participation units issue.
+    pub issuance_rule: IssuanceRule,
+    /// How issued units become eligible.
+    pub eligibility_rule: EligibilityRule,
+    /// How the period's earnings distribute.
+    pub distribution_rule: DistributionRule,
+    /// The admission gates.
+    pub risk_policy: RiskPolicy,
+    /// The product registry.
+    pub product_registry: ProductRegistry,
+    /// The lifecycle record.
+    pub lifecycle: Lifecycle,
+    /// The authority.
+    pub authority: PoolAuthority,
+}
+
+impl PoolManifest {
+    /// The static checks of spec §1 — refuse `BadParam` on any of them. Only what the kernel can
+    /// check is checked; a wrong-but-well-formed manifest is the authority's own.
+    pub fn check(&self, params: &crate::Params) -> Result<(), Refusal> {
+        // 1: the version counts from 1.
+        if self.policy_version == 0 {
+            return Err(Refusal::BadParam);
+        }
+        // 2: every rate has a nonzero denominator.
+        let rates = [
+            Some(self.issuance_rule.rate),
+            match self.distribution_rule.share {
+                ShareRule::Flat(r) => Some(r),
+                ShareRule::Tiered(_) => None,
+            },
+        ];
+        if rates.iter().flatten().any(|r| r.den == 0)
+            || match &self.distribution_rule.share {
+                ShareRule::Tiered(edges) => {
+                    edges.iter().any(|e| e.rate.den == 0 || e.rate.num > e.rate.den)
+                        || edges
+                            .windows(2)
+                            .any(|w| w[0].from >= w[1].from)
+                }
+                ShareRule::Flat(r) => r.num > r.den,
+            }
+        {
+            return Err(Refusal::BadParam);
+        }
+        // 3: the tiered share's bands rise.
+        // (checked inside the same arm above)
+        // 4: the curve is present iff the basis is cumulative.
+        if (self.issuance_rule.basis == IssuanceBasis::CumulativeCurve)
+            != self.issuance_rule.curve.is_some()
+        {
+            return Err(Refusal::BadParam);
+        }
+        // 5: the registry's declared products hold no duplicates; an allowlist names only
+        // declared products? No — the allowlist names what may be admitted, and the declared
+        // products are admitted at proposal. Both are sets of ids; duplicates in either are
+        // malformed.
+        let mut ids: Vec<ProductId> = self.product_registry.products.clone();
+        if let RegistryRule::Allowlist(listed) = &self.product_registry.rule {
+            ids.extend(listed.iter().copied());
+        }
+        let mut sorted = ids.clone();
+        sorted.sort();
+        if sorted.windows(2).any(|w| w[0] == w[1]) || ids.is_empty() && self.is_obliging() {
+            return Err(Refusal::BadParam);
+        }
+        // 6: `delay_closes ≥ 1` (spec gate 9), bounded by the chain's day bound (`day` is u64;
+        // any delay fits — the bound that matters is the manifest's own honesty).
+        if self.eligibility_rule.delay_closes == 0 {
+            return Err(Refusal::BadParam);
+        }
+        // 7: the cadence is well-formed.
+        if let Cadence::Epochs(n) = self.distribution_rule.cadence {
+            if n == 0 || n > params.day_epochs {
+                return Err(Refusal::BadParam);
+            }
+        }
+        // 8: the window is nonzero.
+        if self.risk_policy.window_ms == 0 {
+            return Err(Refusal::BadParam);
+        }
+        // 9: `notice_epochs` within the params' bound: the chain's own notices wait
+        // `notice_epochs`; a pool's may not ask for more than a day of epochs.
+        if self.authority.notice_epochs > params.day_epochs {
+            return Err(Refusal::BadParam);
+        }
+        Ok(())
+    }
+
+    /// Whether the manifest's registry admits obligations at all (any declared product or an
+    /// authority-rule registry). Used only by the empty-registry static check above.
+    fn is_obliging(&self) -> bool {
+        false
+    }
+}
+
+// ---- The ledger and the leaves (spec §2) ----
+
+/// One pool's whole ledger (spec §2.1): the manifest plus the five custodied compartments and
+/// the counters the invariants read.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PoolLedger {
+    /// The pool's manifest (spec §1).
+    pub manifest: PoolManifest,
+    /// MINE currently in escrow, inside obligation leaves only (C2).
+    pub escrow_open: Amount,
+    /// Counterparty backing held for wins (C1).
+    pub backing: Amount,
+    /// `FundedClaim`ed wins unpaid (C3).
+    pub claims_unpaid: Amount,
+    /// The distribution vault: committed for holders (C8/C10).
+    pub committed: Amount,
+    /// Of `committed`, already paid out by `PoolClaim`.
+    pub claimed: Amount,
+    /// Approved unpaid fee legs (C4).
+    pub payables_unpaid: Amount,
+    /// Cumulative counters (spec §2.1).
+    pub allocation: Amount,
+    /// Revenue ever into `backing` (C1).
+    pub won: Amount,
+    /// Every unit released to users and payees (C1).
+    pub paid: Amount,
+    /// Revenue ever routed to payees (C1).
+    pub payables_in: Amount,
+    /// The issue counters.
+    pub issued: u128,
+    /// The eligible supply S.
+    pub supply: u128,
+    /// The reward index (at `SCALE`).
+    pub index: u128,
+    /// The exact remainder carried between closes.
+    pub carry: u128,
+    /// Unfunded claims outstanding (C5).
+    pub queue_debt: Amount,
+    /// The queue's first live entry number.
+    pub queue_head: u64,
+    /// One past the queue's last entry.
+    pub queue_tail: u64,
+    /// The obligation/activity id counter.
+    pub next_obligation: u64,
+    /// The funded-claim id counter.
+    pub next_claim: u64,
+    /// Σ open worst case across products (A4/C7).
+    pub exposure_open: Amount,
+    /// The current admission window bucket (`house.hour`).
+    pub window: u64,
+    /// Worst case admitted this window, pool-wide (`house.hour_profit`).
+    pub window_used: Amount,
+    /// The next period to close.
+    pub closed: u64,
+    /// The period's tallies the close reads.
+    pub period_won: Amount,
+    /// The period's losses.
+    pub period_lost: Amount,
+    /// The qualification evidence, once qualified.
+    pub gates: Option<GatesEvidence>,
+    /// An amendment announced for `epoch`, applied when it arrives.
+    pub pending_amend: Option<(u64, PoolManifest)>,
+    /// The epoch a noticed wind-down takes effect, if announced.
+    pub wind_down_epoch: Option<u64>,
+}
+
+impl Default for PoolManifest {
+    fn default() -> Self {
+        PoolManifest {
+            business_id: BusinessId(0),
+            policy_version: 0,
+            keep_versions: 0,
+            revenue_sources: Vec::new(),
+            custody_accounts: CustodyMap::default(),
+            ownership_asset: OwnershipAsset::EconomicOnly,
+            issuance_rule: IssuanceRule {
+                timing: IssuanceTiming::AtSettle,
+                basis: IssuanceBasis::ExpectedCost,
+                rate: Rate { num: 0, den: 1 },
+                curve: None,
+            },
+            eligibility_rule: EligibilityRule { delay_closes: 1 },
+            distribution_rule: DistributionRule {
+                floor: 0,
+                share: ShareRule::Flat(Rate { num: 0, den: 1 }),
+                cadence: Cadence::Manual,
+                min_sharing: 0,
+            },
+            risk_policy: RiskPolicy {
+                obligation_bps: 0,
+                long_obligation_bps: 0,
+                window_bps: 0,
+                open_bps: 0,
+                window_ms: 1,
+                min_capacity: 0,
+            },
+            product_registry: ProductRegistry::default(),
+            lifecycle: Lifecycle {
+                state: PoolState::Proposed,
+                proposed_ms: 0,
+                qualified_ms: 0,
+                activated_ms: 0,
+            },
+            authority: PoolAuthority {
+                admin: Authority::AccountKey,
+                funder: AccountId([0; 32]),
+                notice_epochs: 0,
+                emergency: EmergencyRights {
+                    may_pause_obligations: false,
+                    may_wind_down: false,
+                },
+            },
+        }
+    }
+}
+
+/// An open obligation (spec §2.2): the settlement terms frozen at accept.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Obligation {
+    /// The account its escrow belongs to and its win pays.
+    pub account: AccountId,
+    /// The product it is on.
+    pub product: ProductId,
+    /// The policy version frozen at accept (receipts pin to it).
+    pub policy_version: u32,
+    /// Principal locked in escrow.
+    pub locked: Amount,
+    /// Maximum additional payout the pool may owe (`house.stake`'s most-stake generalised).
+    pub worst: Amount,
+    /// The issuance basis frozen at accept (`house.cost`).
+    pub basis: Amount,
+    /// The sub-unit part of the basis, at `SCALE` (`house.cost_frac`).
+    pub basis_frac: u128,
+    /// The admission window it was charged to.
+    pub window: u64,
+    /// The activity id the settlement layer chose (== its key in `biz_obligations`).
+    pub activity: u64,
+}
+
+/// An unfunded claim queued against backing (spec §2.2, `house_queue`'s analogue).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PoolQueued {
+    /// Who is owed.
+    pub account: AccountId,
+    /// How much.
+    pub owed: Amount,
+    /// The obligation it came from.
+    pub obligation: u64,
+}
+
+/// A funded claim: owed and collateralised, collected by `PoolCollect` (spec §2.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FundedClaim {
+    /// Who is owed.
+    pub account: AccountId,
+    /// How much.
+    pub owed: Amount,
+    /// The obligation it came from.
+    pub obligation: u64,
+}
+
+/// A payee of a fee leg (spec §2.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PayeeRef {
+    /// The compartment kind: selects among `custody_accounts`' `Payable` entries by ordinal.
+    pub kind: u8,
+    /// The payee id (32 bytes, product-chosen; often an `AccountId`).
+    pub id: [u8; 32],
+}
+
+/// One fee leg of a settlement (spec §4.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FeeLeg {
+    /// The payee; `None` routes to the pool's vault.
+    pub payee: Option<PayeeRef>,
+    /// The amount.
+    pub amount: Amount,
+}
+
+/// An account's holding in a pool: `state.rs`'s `EdgeAccount` generalised with the cumulative
+/// basis a `CumulativeCurve` needs (spec §2.1's `biz_accounts`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HolderAccount {
+    /// Units issued not yet eligible, `(period, units)` in rising period order.
+    pub pending: Vec<(u64, u128)>,
+    /// Eligible units.
+    pub eligible: u128,
+    /// Sub-unit basis carried from issue to issue, at `SCALE`.
+    pub frac: u128,
+    /// The index the account was last settled at.
+    pub checkpoint: u128,
+    /// MINE accrued not yet claimed.
+    pub accrued: Amount,
+    /// Sub-`SCALE` part of the accrual.
+    pub accrued_frac: u128,
+    /// MINE ever claimed.
+    pub claimed: Amount,
+    /// The account's cumulative issuance basis, for `CumulativeCurve`.
+    pub cum_basis: Amount,
+}
+
+/// What a receipt is keyed by (spec §3.1): `(business, product, activity)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ReceiptKey {
+    /// The pool.
+    pub business: BusinessId,
+    /// The product the fill belongs to.
+    pub product: ProductId,
+    /// The terminal-activity id.
+    pub activity: u64,
+}
+
+/// A recorded settlement or revenue receipt (spec §3.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Receipt {
+    /// What it is keyed by.
+    pub key: ReceiptKey,
+    /// The product's policy version under which the fill settled.
+    pub policy_version: u32,
+    /// The account it credits, where one is named.
+    pub account: Option<AccountId>,
+    /// The block height it was recorded at.
+    pub height: u64,
+    /// The item's index in that block.
+    pub item: u32,
+    /// The amount the activity produced.
+    pub amount: Amount,
+    /// The asset: `Mine` only so far.
+    pub asset: Asset,
+    /// The revenue-source kind.
+    pub kind: RevenueSource,
+}
+
+// ---- The items' payloads (spec §6) ----
+
+/// The terms an obligation opens under: escrowed, gates charged, frozen at accept (spec §4.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AcceptTerms {
+    /// Principal locked.
+    pub locked: Amount,
+    /// Maximum additional payout.
+    pub worst: Amount,
+    /// The issuance basis frozen at accept.
+    pub basis: Amount,
+    /// Its sub-unit part at `SCALE`.
+    pub basis_frac: u128,
+    /// Long-odds obligation (charges `long_obligation_bps`).
+    pub long: bool,
+}
+
+/// What `TableInput::Pool` carries: the settlement-module capabilities (`PoolCall`, spec §4/§6).
+/// `Accept` is how a product module's handler opens an obligation (`biz::accept`, spec §4.1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PoolCall {
+    /// Open an obligation: debit `account`'s `locked` into escrow, charge the gates, freeze the
+    /// terms. The product's transaction handler raises it, as `houseBet`'s calls `house::bet`.
+    Accept {
+        /// The account escrowing.
+        account: AccountId,
+        /// The product.
+        product: ProductId,
+        /// The terms it opens under.
+        terms: AcceptTerms,
+    },
+    /// Settle an open obligation exactly once (spec §4.1).
+    SettleActivity {
+        /// The obligation number.
+        obligation: u64,
+        /// The gross return to the account, stake-first (`house.owed`).
+        returned: Amount,
+        /// The fee legs.
+        fees: Vec<FeeLeg>,
+    },
+    /// Record a revenue receipt (spec §4.1); identical re-presentation is idempotent.
+    RecordRevenue {
+        /// The receipt.
+        receipt: Receipt,
+    },
+    /// Return an obligation's whole stake (`house::give_back`).
+    RefundObligation {
+        /// The obligation number.
+        obligation: u64,
+    },
+}
+
+/// What `ChainInput::PoolAdmin` carries (spec §6.1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PoolAdmin {
+    /// Record a manifest for a new pool.
+    Propose {
+        /// The manifest; `lifecycle.state` must be `Proposed`, `policy_version` 1.
+        manifest: PoolManifest,
+    },
+    /// Record the qualification evidence: `Proposed → Qualified`.
+    Qualify {
+        /// The gates evidence.
+        gates: GatesEvidence,
+    },
+    /// `Qualified → Active`: needs `backing ≥ min_capacity` and one open product.
+    Activate,
+    /// Announce an amended manifest effective at `epoch ≥ now + notice_epochs`.
+    Amend {
+        /// The amended manifest; `policy_version` is the live one + 1.
+        manifest: PoolManifest,
+        /// The epoch it takes effect.
+        epoch: u64,
+    },
+    /// Admit a product entry.
+    AdmitProduct {
+        /// The entry.
+        entry: ProductEntry,
+    },
+    /// Close a product to new obligations; open ones still settle.
+    RetireProduct {
+        /// The product.
+        product: ProductId,
+    },
+    /// Pause or resume admissions (`Active ↔ AdmissionPaused`).
+    SetAdmission {
+        /// Whether new obligations admit.
+        open: bool,
+    },
+    /// The one instant power: `AdmissionPaused` now, no notice (needs `may_pause_obligations`).
+    EmergencyPause,
+    /// Announce wind-down at `epoch ≥ now + notice_epochs` (`may_wind_down` may go early).
+    WindDown {
+        /// The epoch it takes effect.
+        epoch: u64,
+    },
+    /// An off-cadence close, for `Cadence::Manual` pools only.
+    Close {
+        /// The period to close: must be `closed`, the next one.
+        period: u64,
+    },
+    /// A grant into backing out of the funder's account (`RevenueSource::Grant`).
+    Grant {
+        /// The amount.
+        amount: Amount,
+    },
+    /// `WindingDown → Retired` once no obligation is open and the queue is empty.
+    Retire,
+}
+
+// ---- Internal helpers ----
+
+/// The capacity `K` the gates judge against: `backing` (spec §1.6).
+fn capacity(p: &PoolLedger) -> Amount {
+    p.backing
+}
+
+/// `part` of `x` in basis points.
+fn part(x: Amount, bps: u32) -> Amount {
+    x / 10_000 * bps as Amount + (x % 10_000 * bps as Amount) / 10_000
+}
+
+/// The current window bucket at `time_ms`.
+fn window_at(p: &PoolLedger, time_ms: u64) -> u64 {
+    time_ms / p.manifest.risk_policy.window_ms
+}
+
+/// Applies what time made due: a pending amendment whose epoch arrived, and a pending
+/// wind-down. Called at the top of every pool path so the state a refusal tests is the state
+/// the block's time implies.
+fn due(s: &mut State, b: BusinessId, fx: &mut Vec<Effect>) {
+    let Some(pool) = s.biz_pools.get_mut(&b) else {
+        return;
+    };
+    if let Some((epoch, manifest)) = pool.pending_amend.take() {
+        if epoch <= s.epoch {
+            let mut manifest = manifest;
+            manifest.lifecycle = pool.manifest.lifecycle;
+            pool.manifest = manifest;
+            fx.push(Effect::PoolAmended {
+                business: b,
+                policy_version: pool.manifest.policy_version,
+            });
+        } else {
+            pool.pending_amend = Some((epoch, manifest));
+        }
+    }
+    if let Some(epoch) = pool.wind_down_epoch {
+        if epoch <= s.epoch && matches!(pool.manifest.lifecycle.state, PoolState::Active | PoolState::AdmissionPaused) {
+            pool.wind_down_epoch = None;
+            pool.manifest.lifecycle.state = PoolState::WindingDown;
+            fx.push(Effect::PoolLifecycle {
+                business: b,
+                state: PoolState::WindingDown,
+            });
+        }
+    }
+}
+
+/// Whether the pool's state admits new obligations (spec §6.2).
+fn may_admit(state: PoolState) -> bool {
+    matches!(state, PoolState::Active)
+}
+
+/// Whether the pool's state accepts settlements (obligation-bound) (spec §6.2).
+fn may_settle(state: PoolState) -> bool {
+    matches!(
+        state,
+        PoolState::Active | PoolState::AdmissionPaused | PoolState::WindingDown
+    )
+}
+
+/// The period units issued now are booked to: the one now open (`closed` is the next to close).
+fn issue_period(p: &PoolLedger) -> u64 {
+    p.closed
+}
+
+/// `units x delta / SCALE` as `(whole, remainder)`, `house.rs`'s `accrue`.
+fn accrue(units: u128, delta: u128) -> (Amount, u128) {
+    let (hi, lo) = mul_wide(units, delta);
+    div_rem_wide(hi, lo, SCALE).unwrap_or((Amount::MAX, 0))
+}
+
+/// An account's holding brought up to date with every close since its last touch — `house.rs`'s
+/// `settled` generalised over `delay_closes`: pending units of period `f` join the eligible
+/// units when the close of `f + delay` exists, each collecting the index from the close of
+/// `f + delay − 1`, and everything eligible collects the index since the checkpoint.
+///
+/// A pure function of the account's record, the index and the closes it names.
+pub(crate) fn settled(
+    a: &HolderAccount,
+    index: u128,
+    delay: u64,
+    closes: &Map<(BusinessId, u64), u128>,
+    b: BusinessId,
+) -> HolderAccount {
+    let mut a = a.clone();
+    let add_accrual = |a: &mut HolderAccount, (q, r): (Amount, u128)| {
+        a.accrued = a.accrued.saturating_add(q);
+        a.accrued_frac += r;
+        if a.accrued_frac >= SCALE {
+            a.accrued_frac -= SCALE;
+            a.accrued = a.accrued.saturating_add(1);
+        }
+    };
+    let since = accrue(a.eligible, index - a.checkpoint);
+    add_accrual(&mut a, since);
+    a.checkpoint = index;
+    let mut still = Vec::new();
+    for (period, units) in std::mem::take(&mut a.pending) {
+        let at_close = period.saturating_add(delay);
+        match (
+            closes.get(&(b, at_close)),
+            closes.get(&(b, at_close - 1)),
+        ) {
+            (Some(_), Some(at)) => {
+                let since = accrue(units, index - at);
+                add_accrual(&mut a, since);
+                a.eligible = add(a.eligible, units);
+            }
+            _ => still.push((period, units)),
+        }
+    }
+    a.pending = still;
+    a
+}
+
+/// An account's holding in pool `b` as the index stands now, with every close applied: what a
+/// read shows (`house::edge_of`).
+pub fn account_of(s: &State, b: BusinessId, who: AccountId) -> HolderAccount {
+    let Some(p) = s.biz_pools.get(&b) else {
+        return HolderAccount::default();
+    };
+    let a = s.biz_accounts.get(&(b, who)).cloned().unwrap_or_default();
+    settled(
+        &a,
+        p.index,
+        p.manifest.eligibility_rule.delay_closes,
+        &s.biz_closes,
+        b,
+    )
+}
+
+/// Writes an account's settled holding back, if it has any (`house.settle_account`).
+fn settle_account(s: &mut State, b: BusinessId, who: AccountId) {
+    if let Some(a) = s.biz_accounts.get(&(b, who)) {
+        let (index, delay) = {
+            let Some(p) = s.biz_pools.get(&b) else {
+                return;
+            };
+            (p.index, p.manifest.eligibility_rule.delay_closes)
+        };
+        let a = settled(a, index, delay, &s.biz_closes, b);
+        s.biz_accounts.insert((b, who), a);
+    }
+}
+
+/// Issues `rate x basis` units to an account (spec §4.1's `issue_participation`; `house.issue`),
+/// booked into the pending bucket of the period `skew` past the open one (`AtPeriodClose`
+/// passes 1, every other timing 0). For `CumulativeCurve` the units are the curve's increment
+/// over the account's cumulative basis. Returns the whole units issued.
+fn issue(s: &mut State, b: BusinessId, who: AccountId, basis: Amount, frac: u128, skew: u64) -> Amount {
+    if basis == 0 && frac == 0 {
+        return 0;
+    }
+    settle_account(s, b, who);
+    let (period, index, units) = {
+        let Some(p) = s.biz_pools.get(&b) else {
+            return 0;
+        };
+        let m = &p.manifest.issuance_rule;
+        let units = match (m.basis, m.curve) {
+            (IssuanceBasis::CumulativeCurve, Some(curve)) => {
+                let a = s.biz_accounts.get(&(b, who)).cloned().unwrap_or_default();
+                let (old_cum, new_cum) = (
+                    a.cum_basis,
+                    a.cum_basis.saturating_add(basis),
+                );
+                let issued = curve.issued(new_cum).saturating_sub(curve.issued(old_cum));
+                // The cumulative basis is recorded where the account is written back below.
+                let mut a = a;
+                a.cum_basis = new_cum;
+                s.biz_accounts.insert((b, who), a);
+                issued
+            }
+            _ => m.rate.of(basis),
+        };
+        (issue_period(p).saturating_add(skew), p.index, units)
+    };
+    let mut a = s.biz_accounts.get(&(b, who)).cloned().unwrap_or(HolderAccount {
+        checkpoint: index,
+        ..HolderAccount::default()
+    });
+    a.frac += frac;
+    let units = add(units, a.frac / SCALE);
+    a.frac %= SCALE;
+    if units > 0 {
+        match a.pending.last_mut() {
+            Some((p, u)) if *p == period => *u = add(*u, units),
+            _ => a.pending.push((period, units)),
+        }
+        let pending = s.biz_pending.get(&(b, period)).copied().unwrap_or(0);
+        s.biz_pending.insert((b, period), add(pending, units));
+        let p = s.biz_pools.get_mut(&b).unwrap();
+        p.issued = add(p.issued, units);
+    }
+    s.biz_accounts.insert((b, who), a);
+    units
+}
+
+/// The admission gates (spec §1.6, A1–A4): which one refuses, as `house::admission` returns.
+/// Reads `p` and the product bucket as they are; charges nothing.
+fn admission(
+    s: &State,
+    p: &PoolLedger,
+    product: ProductId,
+    now: u64,
+    whole: Amount,
+    added: Amount,
+    long: bool,
+) -> Option<u8> {
+    let m = &p.manifest.risk_policy;
+    let k = capacity(p);
+    if k < m.min_capacity {
+        return Some(0);
+    }
+    let limit = part(k, if long { m.long_obligation_bps } else { m.obligation_bps });
+    if whole > limit {
+        return Some(1);
+    }
+    let charged = if p.window == now {
+        p.window_used
+    } else {
+        0
+    };
+    if add(charged, added) > part(k, m.window_bps) {
+        return Some(2);
+    }
+    let product_open = s
+        .biz_exposure
+        .get(&(p.manifest.business_id, product))
+        .copied()
+        .unwrap_or(0);
+    if add(product_open, added) > part(k, m.open_bps) {
+        return Some(3);
+    }
+    if add(p.exposure_open, added) > part(k, m.open_bps) {
+        return Some(4);
+    }
+    None
+}
+
+/// `biz::accept` (spec §4.1): escrow in, gates, frozen terms. Returns the obligation's id.
+/// Refuse-before-mutate everywhere.
+pub fn accept(
+    s: &mut State,
+    b: BusinessId,
+    who: AccountId,
+    product: ProductId,
+    terms: AcceptTerms,
+) -> Result<u64, Refusal> {
+    let AcceptTerms {
+        locked,
+        worst,
+        basis,
+        basis_frac,
+        long,
+    } = terms;
+    let Some(p) = s.biz_pools.get(&b) else {
+        return Err(Refusal::NoSuchPool);
+    };
+    if !may_admit(p.manifest.lifecycle.state) {
+        return Err(Refusal::PoolNotActive);
+    }
+    let Some(entry) = s.biz_products.get(&(b, product)) else {
+        return Err(Refusal::NoSuchProduct);
+    };
+    if !entry.open {
+        return Err(Refusal::NoSuchProduct);
+    }
+    if locked == 0 && worst == 0 {
+        return Err(Refusal::ZeroAmount);
+    }
+    let window = window_at(p, s.time_ms);
+    if let Some(_rule) = admission(s, p, product, window, add(locked, worst), worst, long) {
+        return Err(Refusal::PoolAdmission);
+    }
+    s.debit(who, locked)?;
+    let (id, policy_version) = {
+        let p = s.biz_pools.get_mut(&b).unwrap();
+        let id = p.next_obligation;
+        p.next_obligation += 1;
+        p.escrow_open = add(p.escrow_open, locked);
+        p.exposure_open = add(p.exposure_open, worst);
+        if p.window != window {
+            p.window = window;
+            p.window_used = 0;
+        }
+        p.window_used = add(p.window_used, worst);
+        (id, p.manifest.policy_version)
+    };
+    let exposure = s.biz_exposure.get(&(b, product)).copied().unwrap_or(0);
+    s.biz_exposure.insert((b, product), add(exposure, worst));
+    let wb = s.biz_windows.get(&(b, product, window)).copied().unwrap_or(0);
+    s.biz_windows
+        .insert((b, product, window), add(wb, worst));
+    s.biz_obligations.insert(
+        (b, id),
+        Obligation {
+            account: who,
+            product,
+            policy_version,
+            locked,
+            worst,
+            basis,
+            basis_frac,
+            window,
+            activity: id,
+        },
+    );
+    let m_timing = s.biz_pools.get(&b).unwrap().manifest.issuance_rule.timing;
+    if m_timing == IssuanceTiming::AtAccept {
+        issue(s, b, who, basis, basis_frac, 0);
+    }
+    Ok(id)
+}
+
+/// The queue's drain (spec §4.2, `house::harvest`): pays the oldest entries first while backing
+/// stands; a partial head payment is allowed. `queue_debt > 0` never stands with `backing > 0`.
+fn harvest(s: &mut State, b: BusinessId, fx: &mut Vec<Effect>) {
+    loop {
+        let (mut backing, mut debt, head) = {
+            let Some(p) = s.biz_pools.get(&b) else {
+                return;
+            };
+            if p.queue_debt == 0 || p.backing == 0 || p.queue_head == p.queue_tail {
+                return;
+            }
+            (p.backing, p.queue_debt, p.queue_head)
+        };
+        let _ = (&mut backing, &mut debt);
+        let Some(q) = s.biz_queue.get(&(b, head)).copied() else {
+            return;
+        };
+        let pay = q.owed.min(backing);
+        let p = s.biz_pools.get_mut(&b).unwrap();
+        p.backing = sub(p.backing, pay);
+        p.paid = add(p.paid, pay);
+        p.queue_debt = sub(p.queue_debt, pay);
+        let owed = q.owed - pay;
+        if owed == 0 {
+            s.biz_queue.remove(&(b, head));
+            p.queue_head = head + 1;
+        } else {
+            s.biz_queue.get_mut(&(b, head)).unwrap().owed = owed;
+        }
+        s.credit_winnings(q.account, pay);
+        fx.push(Effect::PoolQueuePaid {
+            business: b,
+            account: q.account,
+            amount: pay,
+        });
+    }
+}
+
+/// `settle_activity` (spec §4.1): the obligation is removed, escrow released stake-first, fees
+/// routed, the win paid/funded/queued, the receipt written in the same transition.
+fn settle(
+    s: &mut State,
+    b: BusinessId,
+    item: u32,
+    obligation: u64,
+    returned: Amount,
+    fees: &[FeeLeg],
+    fx: &mut Vec<Effect>,
+) -> Result<(), Refusal> {
+    let Some(p) = s.biz_pools.get(&b) else {
+        return Err(Refusal::NoSuchPool);
+    };
+    if !may_settle(p.manifest.lifecycle.state) {
+        return Err(Refusal::PoolNotActive);
+    }
+    let Some(ob) = s.biz_obligations.get(&(b, obligation)).copied() else {
+        return Err(Refusal::ObligationSettled);
+    };
+    let claim_style = s
+        .biz_products
+        .get(&(b, ob.product))
+        .map(|entry| entry.claim_style)
+        .ok_or(Refusal::NoSuchProduct)?;
+    let fees_total: Amount = fees
+        .iter()
+        .try_fold(0u128, |a, l| a.checked_add(l.amount))
+        .ok_or(Refusal::SplitDoesNotAddUp)?;
+    if add(returned, fees_total) > add(ob.locked, ob.worst) {
+        return Err(Refusal::SplitDoesNotAddUp);
+    }
+    if !fees.is_empty()
+        && !s.biz_pools
+            .get(&b)
+            .unwrap()
+            .manifest
+            .revenue_sources
+            .iter()
+            .any(|r| matches!(r, RevenueSource::ObligationFees { product } if *product == ob.product))
+    {
+        return Err(Refusal::NotAllowed);
+    }
+    // The envelope: `returned` takes escrow stake-first; fees draw what the margin leaves, then
+    // the pool's `worst`; what remains of the margin is the pool's revenue.
+    let stake_back = returned.min(ob.locked);
+    let uprofit = returned - stake_back;
+    let margin = ob.locked - stake_back;
+    // Obligation leaf out first: any later failure would have to roll the escrow back.
+    s.biz_obligations.remove(&(b, obligation));
+    let p = s.biz_pools.get_mut(&b).unwrap();
+    p.escrow_open = sub(p.escrow_open, ob.locked);
+    p.exposure_open = sub(p.exposure_open, ob.worst);
+    let exposure = s.biz_exposure.get(&(b, ob.product)).copied().unwrap_or(0);
+    s.biz_exposure.insert((b, ob.product), exposure - ob.worst.min(exposure));
+    // Give the window its charge back only while the same window stands (`house.hour_profit`).
+    let charged_window = ob.window;
+    let now_window = window_at(p, s.time_ms);
+    if charged_window == now_window {
+        p.window_used = p.window_used.saturating_sub(ob.worst);
+        let wb = s.biz_windows.get(&(b, ob.product, charged_window)).copied().unwrap_or(0);
+        s.biz_windows
+            .insert((b, ob.product, charged_window), wb.saturating_sub(ob.worst));
+    }
+    s.credit_winnings(ob.account, stake_back);
+    // Fees, escrow margin first, then pool money.
+    let mut escrow_left = margin;
+    let mut revenue = 0u128;
+    let mut pool_fee_cost = 0u128;
+    for leg in fees {
+        let from_escrow = leg.amount.min(escrow_left);
+        escrow_left -= from_escrow;
+        let from_pool = leg.amount - from_escrow;
+        match leg.payee {
+            None => {
+                // Vault: escrow margin booked is revenue; a vault leg funded by the pool's own
+                // `worst` is money the pool pays itself — no booking.
+                revenue = add(revenue, from_escrow);
+            }
+            Some(payee) => {
+                let p = s.biz_pools.get_mut(&b).unwrap();
+                p.payables_in = add(p.payables_in, from_escrow);
+                p.payables_unpaid = add(p.payables_unpaid, leg.amount);
+                p.backing = p.backing.saturating_sub(from_pool);
+                pool_fee_cost = add(pool_fee_cost, from_pool);
+                let owed = s.biz_payables.get(&(b, payee)).copied().unwrap_or(0);
+                s.biz_payables.insert((b, payee), add(owed, leg.amount));
+            }
+        }
+    }
+    let p = s.biz_pools.get_mut(&b).unwrap();
+    // The margin left after escrow-funded fees is forfeited principal: the pool's revenue.
+    revenue = add(revenue, escrow_left);
+    p.won = add(p.won, revenue);
+    p.backing = add(p.backing, revenue);
+    p.period_won = add(p.period_won, revenue);
+    p.period_lost = add(p.period_lost, uprofit);
+    p.period_lost = add(p.period_lost, pool_fee_cost);
+    // The win: funded, paid, or queued, stake's profit part only (`house::settle`).
+    let mut claim_no = None;
+    let mut queued_no = None;
+    let mut paid_now = 0;
+    if uprofit > 0 {
+        let p = s.biz_pools.get_mut(&b).unwrap();
+        if claim_style == ClaimStyle::DeferredFunded && p.queue_debt == 0 && p.backing >= uprofit {
+            let n = p.next_claim;
+            p.next_claim += 1;
+            p.backing = sub(p.backing, uprofit);
+            p.claims_unpaid = add(p.claims_unpaid, uprofit);
+            s.biz_claims.insert(
+                (b, n),
+                FundedClaim {
+                    account: ob.account,
+                    owed: uprofit,
+                    obligation,
+                },
+            );
+            claim_no = Some(n);
+        } else {
+            let mut to_pay = uprofit;
+            if p.queue_debt == 0 {
+                paid_now = to_pay.min(p.backing);
+                p.backing = sub(p.backing, paid_now);
+                p.paid = add(p.paid, paid_now);
+                to_pay -= paid_now;
+            }
+            if to_pay > 0 {
+                let n = p.queue_tail;
+                p.queue_tail += 1;
+                p.queue_debt = add(p.queue_debt, to_pay);
+                s.biz_queue.insert(
+                    (b, n),
+                    PoolQueued {
+                        account: ob.account,
+                        owed: to_pay,
+                        obligation,
+                    },
+                );
+                queued_no = Some(n);
+            }
+        }
+    }
+    if paid_now > 0 {
+        s.credit_winnings(ob.account, paid_now);
+    }
+    // Participation, per the manifest's timing (spec §4.1).
+    let (timing, basis_kind) = {
+        let p = s.biz_pools.get(&b).unwrap();
+        (p.manifest.issuance_rule.timing, p.manifest.issuance_rule.basis)
+    };
+    if timing == IssuanceTiming::AtSettle || timing == IssuanceTiming::AtPeriodClose {
+        let (basis, frac) = match basis_kind {
+            IssuanceBasis::ExpectedCost | IssuanceBasis::CumulativeCurve => {
+                (ob.basis, ob.basis_frac)
+            }
+            IssuanceBasis::SettledLoss => (margin, 0),
+            IssuanceBasis::AttributedRevenue => (revenue, 0),
+        };
+        // `AtPeriodClose` books the units into the period that is still open when the settle
+        // runs plus one — they mint as it closes (spec §1.5).
+        let skew = u64::from(timing == IssuanceTiming::AtPeriodClose);
+        issue(s, b, ob.account, basis, frac, skew);
+    }
+    // The receipt is written in the same state transition (spec §3.2.1).
+    s.biz_receipts.insert(
+        ReceiptKey {
+            business: b,
+            product: ob.product,
+            activity: ob.activity,
+        },
+        Receipt {
+            key: ReceiptKey {
+                business: b,
+                product: ob.product,
+                activity: ob.activity,
+            },
+            policy_version: ob.policy_version,
+            account: Some(ob.account),
+            height: s.height,
+            item,
+            amount: returned,
+            asset: Asset::Mine,
+            kind: RevenueSource::ObligationNet {
+                product: ob.product,
+            },
+        },
+    );
+    fx.push(Effect::PoolSettled {
+        business: b,
+        obligation,
+        account: ob.account,
+        returned,
+        fees: fees_total,
+        claim: claim_no,
+        queued: queued_no,
+    });
+    Ok(())
+}
+
+/// `give_back` (spec §4.1, `house::give_back`): the obligation's whole stake back, its exposure
+/// and window charge released, no receipt (the fill is void, nothing settled).
+fn give_back(s: &mut State, b: BusinessId, obligation: u64, fx: &mut Vec<Effect>) -> Result<(), Refusal> {
+    let Some(p) = s.biz_pools.get(&b) else {
+        return Err(Refusal::NoSuchPool);
+    };
+    if !may_settle(p.manifest.lifecycle.state) {
+        return Err(Refusal::PoolNotActive);
+    }
+    let Some(ob) = s.biz_obligations.get(&(b, obligation)).copied() else {
+        return Err(Refusal::ObligationSettled);
+    };
+    s.biz_obligations.remove(&(b, obligation));
+    let p = s.biz_pools.get_mut(&b).unwrap();
+    p.escrow_open = sub(p.escrow_open, ob.locked);
+    p.exposure_open = sub(p.exposure_open, ob.worst);
+    if ob.window == window_at(p, s.time_ms) {
+        p.window_used = p.window_used.saturating_sub(ob.worst);
+        let wb = s.biz_windows.get(&(b, ob.product, ob.window)).copied().unwrap_or(0);
+        s.biz_windows.insert((b, ob.product, ob.window), wb.saturating_sub(ob.worst));
+    }
+    let exposure = s.biz_exposure.get(&(b, ob.product)).copied().unwrap_or(0);
+    s.biz_exposure.insert((b, ob.product), exposure - ob.worst.min(exposure));
+    s.credit_winnings(ob.account, ob.locked);
+    fx.push(Effect::PoolRefunded {
+        business: b,
+        obligation,
+        account: ob.account,
+        amount: ob.locked,
+    });
+    Ok(())
+}
+
+/// `record_revenue` (spec §4.1): the idempotent ledger write. The five checks run before any
+/// mutation; an identical re-presentation returns the stored receipt and changes nothing.
+fn record_revenue(s: &mut State, b: BusinessId, item: u32, receipt: Receipt, fx: &mut Vec<Effect>) -> Result<(), Refusal> {
+    let Some(p) = s.biz_pools.get(&b) else {
+        return Err(Refusal::NoSuchPool);
+    };
+    if receipt.key.business != b {
+        return Err(Refusal::NoSuchPool);
+    }
+    // Obligation-bound revenue is accepted wherever settlement is; standalone receipts in the
+    // active state only (spec §6.2).
+    // A receipt exists only for a settled activity (spec §3.2.1): while its obligation leaf
+    // stands the activity is not terminal; its settlement writes the receipt itself.
+    if s.biz_obligations.contains_key(&(b, receipt.key.activity)) {
+        return Err(Refusal::NotAllowed);
+    }
+    if p.manifest.lifecycle.state != PoolState::Active {
+        return Err(Refusal::PoolNotActive);
+    }
+    if receipt.kind == RevenueSource::Grant {
+        // A grant receipt alone moves no MINE (spec §1.2's "still receipted" reads on the
+        // `PoolAdmin::Grant` path, which debits the funder and writes the receipt there).
+        return Err(Refusal::NotAllowed);
+    }
+    if !p.manifest.revenue_sources.contains(&receipt.kind) {
+        return Err(Refusal::NoSuchProduct);
+    }
+    let product = match receipt.kind {
+        RevenueSource::ObligationFees { product } | RevenueSource::ObligationNet { product } => Some(product),
+        _ => None,
+    };
+    if let Some(product) = product {
+        if product != receipt.key.product || !s.biz_products.contains_key(&(b, product)) {
+            return Err(Refusal::NoSuchProduct);
+        }
+    }
+    if receipt.asset != Asset::Mine {
+        return Err(Refusal::NotAllowed);
+    }
+    let live = p.manifest.policy_version;
+    let keep = p.manifest.keep_versions;
+    if receipt.policy_version > live || live.saturating_sub(receipt.policy_version) > keep {
+        return Err(Refusal::StalePolicy);
+    }
+    // The kernel assigns `height`/`item` at recording, so an identical re-presentation carries
+    // them as stored: compare everything but those two.
+    if let Some(stored) = s.biz_receipts.get(&receipt.key) {
+        let same = Receipt {
+            height: stored.height,
+            item: stored.item,
+            ..receipt
+        };
+        if *stored == same {
+            return Ok(());
+        }
+        return Err(Refusal::ConflictingReceipt);
+    }
+    // The MINE the receipt books has to come from somewhere real — `won`/`backing` may never
+    // be minted (spec §4.1). It is the account's: the loser for `ObligationNet`, the rake or
+    // fee payer for the rest — the settlement module presents the receipt under that account's
+    // activity. A receipt naming no account credits nothing and is refused.
+    let account = receipt.account.ok_or(Refusal::NotAllowed)?;
+    s.debit(account, receipt.amount)?;
+    let p = s.biz_pools.get_mut(&b).unwrap();
+    p.won = add(p.won, receipt.amount);
+    p.backing = add(p.backing, receipt.amount);
+    p.period_won = add(p.period_won, receipt.amount);
+    let mut stored = receipt;
+    stored.height = s.height;
+    stored.item = item;
+    s.biz_receipts.insert(receipt.key, stored);
+    harvest(s, b, fx);
+    let (timing, basis_kind) = {
+        let p = s.biz_pools.get(&b).unwrap();
+        (p.manifest.issuance_rule.timing, p.manifest.issuance_rule.basis)
+    };
+    if timing != IssuanceTiming::AtAccept && basis_kind == IssuanceBasis::AttributedRevenue {
+        if let Some(account) = receipt.account {
+            let skew = u64::from(timing == IssuanceTiming::AtPeriodClose);
+            issue(s, b, account, receipt.amount, 0, skew);
+        }
+    }
+    fx.push(Effect::PoolRevenue {
+        business: b,
+        product: receipt.key.product,
+        activity: receipt.key.activity,
+        amount: receipt.amount,
+    });
+    Ok(())
+}
+
+/// The period's closes due by the block's day/epoch (spec §4.3). Called at every block; each
+/// cadence decides its own due periods.
+pub(crate) fn closes(s: &mut State, fx: &mut Vec<Effect>) {
+    let pools: Vec<BusinessId> = s.biz_pools.keys().copied().collect();
+    for b in pools {
+        // What time made due lands here, at block level — never inside a refusable item, so a
+        // refusal always leaves the `biz_*` leaves byte-identical.
+        due(s, b, fx);
+        let (closed, cadence, state) = {
+            let Some(p) = s.biz_pools.get(&b) else {
+                continue;
+            };
+            (
+                p.closed,
+                p.manifest.distribution_rule.cadence,
+                p.manifest.lifecycle.state,
+            )
+        };
+        if matches!(state, PoolState::Proposed | PoolState::Qualified | PoolState::Retired) {
+            continue;
+        }
+        let due_to = match cadence {
+            Cadence::Daily => s.day,
+            Cadence::Epochs(n) => s.epoch / n,
+            Cadence::Manual => continue,
+        };
+        for period in closed..due_to {
+            close(s, b, period, fx);
+        }
+    }
+}
+
+/// One close of a pool (spec §4.2, `house::close`): harvest, activate the pending units whose
+/// delay elapsed, share the period's earnings into the index with the exact carry, record the
+/// close, retire if the wind-down is done.
+fn close(s: &mut State, b: BusinessId, period: u64, fx: &mut Vec<Effect>) {
+    harvest(s, b, fx);
+    let delay = {
+        let Some(p) = s.biz_pools.get(&b) else {
+            return;
+        };
+        p.manifest.eligibility_rule.delay_closes
+    };
+    let mut activated = false;
+    if period >= delay {
+        if let Some(units) = s.biz_pending.remove(&(b, period - delay)) {
+            let p = s.biz_pools.get_mut(&b).unwrap();
+            p.supply = add(p.supply, units);
+            activated = true;
+        }
+    }
+    let p = s.biz_pools.get_mut(&b).unwrap();
+    let equity = p.backing.saturating_sub(p.queue_debt);
+    let earnings = p.period_won.saturating_sub(p.period_lost);
+    p.period_won = 0;
+    p.period_lost = 0;
+    let (mut holders, mut released, mut step) = (0, 0, 0);
+    if p.queue_debt == 0 && earnings > 0 {
+        // The share fills from the equity the period began with, as `house::close` splits from
+        // equity less earnings.
+        holders = share(&p.manifest.distribution_rule.share, equity.saturating_sub(earnings), earnings);
+        let floor = p.manifest.distribution_rule.floor;
+        released = holders.min(equity.saturating_sub(floor));
+        let supply = p.supply;
+        holders = if supply < p.manifest.distribution_rule.min_sharing {
+            0
+        } else {
+            released
+        };
+        if holders > 0 {
+            let (hi, lo) = mul_wide(holders, SCALE);
+            let (lo, carried) = lo.overflowing_add(p.carry);
+            let hi = hi + u128::from(carried);
+            match div_rem_wide(hi, lo, supply) {
+                Some((q, r)) if p.index.checked_add(q).is_some() => {
+                    step = q;
+                    p.index += q;
+                    p.carry = r;
+                    p.backing = sub(p.backing, holders);
+                    p.committed = add(p.committed, holders);
+                }
+                _ => holders = 0,
+            }
+        }
+    }
+    s.biz_closes.insert((b, period), p.index);
+    p.closed = period + 1;
+    // Automatic retire: a winding-down pool with no obligations and no queue debt is done.
+    if p.manifest.lifecycle.state == PoolState::WindingDown
+        && p.queue_debt == 0
+        && !s.biz_obligations.keys().any(|(bb, _)| *bb == b)
+    {
+        p.manifest.lifecycle.state = PoolState::Retired;
+        fx.push(Effect::PoolLifecycle {
+            business: b,
+            state: PoolState::Retired,
+        });
+    }
+    if earnings == 0 && !activated {
+        return;
+    }
+    fx.push(Effect::PoolClosed {
+        business: b,
+        period,
+        equity,
+        earnings,
+        shared: holders,
+        released,
+        step,
+        supply: p.supply,
+    });
+}
+
+/// The holders' part of `earnings` at `equity` under a share rule: `Flat` is the one rate;
+/// `Tiered` fills the equity bands in order at each band's rate (`house::split` generalised).
+fn share(rule: &ShareRule, equity: Amount, earnings: Amount) -> Amount {
+    match rule {
+        ShareRule::Flat(rate) => rate.of(earnings),
+        ShareRule::Tiered(edges) => {
+            // `house::split` generalised: the earnings that fill a band to its upper edge are
+            // what the retained part (1 - holder rate) of them buys; the holder part of each
+            // band's take is the share. `e` climbs only by what is retained.
+            let (mut e, mut x, mut out) = (equity, earnings, 0u128);
+            for (i, edge) in edges.iter().enumerate() {
+                if x == 0 {
+                    break;
+                }
+                let hi = edges.get(i + 1).map_or(Amount::MAX, |n| n.from);
+                if e >= hi {
+                    continue;
+                }
+                let rate = edge.rate;
+                if rate.num >= rate.den {
+                    out = add(out, x);
+                    break;
+                }
+                let room = hi - e;
+                let keep = rate.den - rate.num;
+                let need = crate::num::checked_mul_div(room, rate.den, keep)
+                    .map(|q| q + u128::from(q * keep < room * rate.den))
+                    .unwrap_or(Amount::MAX);
+                let take = x.min(need);
+                let kept = room.min(crate::num::mul_div(take, keep, rate.den));
+                out = add(out, take - kept);
+                e = add(e, kept);
+                x -= take;
+            }
+            out
+        }
+    }
+}
+
+/// `PoolFund` (spec §6.1): the funder grants backing — ordinary MINE moves in and `allocation`
+/// grows. The signer is checked by `apply` reaching `transact` first; `who` is the signer.
+pub fn fund(s: &mut State, b: BusinessId, who: AccountId, amount: Amount, fx: &mut Vec<Effect>) -> Result<(), Refusal> {
+    let Some(p) = s.biz_pools.get(&b) else {
+        return Err(Refusal::NoSuchPool);
+    };
+    if p.manifest.authority.funder != who {
+        return Err(Refusal::NotAllowed);
+    }
+    if matches!(p.manifest.lifecycle.state, PoolState::Proposed | PoolState::Retired) {
+        return Err(Refusal::PoolNotActive);
+    }
+    if amount == 0 {
+        return Err(Refusal::ZeroAmount);
+    }
+    s.debit(who, amount)?;
+    let p = s.biz_pools.get_mut(&b).unwrap();
+    p.allocation = add(p.allocation, amount);
+    p.backing = add(p.backing, amount);
+    harvest(s, b, fx);
+    fx.push(Effect::PoolFunded {
+        business: b,
+        account: who,
+        amount,
+    });
+    Ok(())
+}
+
+/// `PoolClaim` (spec §5): the account takes what the index accrued to its units, into ordinary
+/// MINE — `house::claim` verbatim in shape.
+pub fn claim(s: &mut State, b: BusinessId, who: AccountId, fx: &mut Vec<Effect>) -> Result<(), Refusal> {
+    let Some(p) = s.biz_pools.get(&b) else {
+        return Err(Refusal::NoSuchPool);
+    };
+    if p.manifest.lifecycle.state == PoolState::Proposed {
+        return Err(Refusal::PoolNotActive);
+    }
+    let Some(a) = s.biz_accounts.get(&(b, who)) else {
+        return Err(Refusal::ZeroAmount);
+    };
+    let a = settled(a, p.index, p.manifest.eligibility_rule.delay_closes, &s.biz_closes, b);
+    let amount = a.accrued.min(p.committed - p.claimed);
+    if amount == 0 {
+        return Err(Refusal::ZeroAmount);
+    }
+    let mut a = a;
+    a.accrued = 0;
+    a.claimed = add(a.claimed, amount);
+    s.biz_accounts.insert((b, who), a);
+    let p = s.biz_pools.get_mut(&b).unwrap();
+    p.claimed = add(p.claimed, amount);
+    s.credit(who, amount);
+    fx.push(Effect::PoolClaimed {
+        business: b,
+        account: who,
+        amount,
+    });
+    Ok(())
+}
+
+/// `PoolCollect` (spec §2.2/§6): a funded claim's owner takes it.
+pub fn collect(s: &mut State, b: BusinessId, who: AccountId, claim: u64, fx: &mut Vec<Effect>) -> Result<(), Refusal> {
+    if !s.biz_pools.contains_key(&b) {
+        return Err(Refusal::NoSuchPool);
+    }
+    let Some(c) = s.biz_claims.get(&(b, claim)).copied() else {
+        return Err(Refusal::ObligationSettled);
+    };
+    if c.account != who {
+        return Err(Refusal::NotAllowed);
+    }
+    s.biz_claims.remove(&(b, claim));
+    let p = s.biz_pools.get_mut(&b).unwrap();
+    p.claims_unpaid = sub(p.claims_unpaid, c.owed);
+    p.paid = add(p.paid, c.owed);
+    s.credit_winnings(who, c.owed);
+    fx.push(Effect::PoolCollected {
+        business: b,
+        account: who,
+        claim,
+        amount: c.owed,
+    });
+    Ok(())
+}
+
+/// `TableInput::Pool`'s dispatch (spec §4.1/§6): the settlement-module capabilities.
+pub fn call(s: &mut State, b: BusinessId, item: u32, call: PoolCall, fx: &mut Vec<Effect>) -> Result<(), Refusal> {
+    match call {
+        PoolCall::Accept {
+            account,
+            product,
+            terms,
+        } => accept(s, b, account, product, terms).map(|_| ()),
+        PoolCall::SettleActivity {
+            obligation,
+            returned,
+            fees,
+        } => settle(s, b, item, obligation, returned, &fees, fx),
+        PoolCall::RecordRevenue { receipt } => record_revenue(s, b, item, receipt, fx),
+        PoolCall::RefundObligation { obligation } => give_back(s, b, obligation, fx),
+    }
+}
+
+/// `ChainInput::PoolAdmin`'s dispatch (spec §6.1): every admin transition guards before it
+/// mutates, and none of them may touch the accrued/checkpoint/claimed/issued/supply fields, a
+/// frozen obligation, the queue's owed values, a receipt, or another pool's id.
+pub fn admin(s: &mut State, b: BusinessId, item: u32, call: PoolAdmin, fx: &mut Vec<Effect>) -> Result<(), Refusal> {
+    match call {
+        PoolAdmin::Propose { manifest } => {
+            if s.biz_pools.contains_key(&b) {
+                return Err(Refusal::PoolAdmission);
+            }
+            manifest.check(&s.params)?;
+            if manifest.business_id != b
+                || manifest.policy_version != 1
+                || manifest.lifecycle.state != PoolState::Proposed
+            {
+                return Err(Refusal::PoolAdmission);
+            }
+            let mut manifest = manifest;
+            manifest.lifecycle.proposed_ms = s.time_ms;
+            s.biz_pools.insert(
+                b,
+                PoolLedger {
+                    manifest,
+                    ..PoolLedger::default()
+                },
+            );
+            // The manifest's declared products are admitted at proposal, open.
+            let products = s
+                .biz_pools
+                .get(&b)
+                .unwrap()
+                .manifest
+                .product_registry
+                .products
+                .clone();
+            for product in products {
+                s.biz_products.insert(
+                    (b, product),
+                    ProductEntry {
+                        product,
+                        claim_style: ClaimStyle::AtSettle,
+                        open: true,
+                        rules_hash: [0; 32],
+                    },
+                );
+            }
+            fx.push(Effect::PoolLifecycle {
+                business: b,
+                state: PoolState::Proposed,
+            });
+            Ok(())
+        }
+        PoolAdmin::Qualify { gates } => {
+            let Some(p) = s.biz_pools.get_mut(&b) else {
+                return Err(Refusal::NoSuchPool);
+            };
+            if p.manifest.lifecycle.state != PoolState::Proposed {
+                return Err(Refusal::PoolNotActive);
+            }
+            p.manifest.lifecycle.state = PoolState::Qualified;
+            p.manifest.lifecycle.qualified_ms = s.time_ms;
+            p.gates = Some(gates);
+            fx.push(Effect::PoolLifecycle {
+                business: b,
+                state: PoolState::Qualified,
+            });
+            Ok(())
+        }
+        PoolAdmin::Activate => {
+            let open_product = s
+                .biz_products
+                .iter()
+                .any(|((bb, _), e)| *bb == b && e.open);
+            let Some(p) = s.biz_pools.get_mut(&b) else {
+                return Err(Refusal::NoSuchPool);
+            };
+            if p.manifest.lifecycle.state != PoolState::Qualified {
+                return Err(Refusal::PoolNotActive);
+            }
+            if p.backing < p.manifest.risk_policy.min_capacity || !open_product {
+                return Err(Refusal::PoolNotFunded);
+            }
+            p.manifest.lifecycle.state = PoolState::Active;
+            p.manifest.lifecycle.activated_ms = s.time_ms;
+            fx.push(Effect::PoolLifecycle {
+                business: b,
+                state: PoolState::Active,
+            });
+            Ok(())
+        }
+        PoolAdmin::Amend { manifest, epoch } => {
+            manifest.check(&s.params)?;
+            let Some(p) = s.biz_pools.get(&b) else {
+                return Err(Refusal::NoSuchPool);
+            };
+            if !matches!(
+                p.manifest.lifecycle.state,
+                PoolState::Qualified
+                    | PoolState::Active
+                    | PoolState::AdmissionPaused
+                    | PoolState::WindingDown
+            ) {
+                return Err(Refusal::PoolNotActive);
+            }
+            if manifest.business_id != b
+                || manifest.policy_version != p.manifest.policy_version + 1
+            {
+                return Err(Refusal::PoolAdmission);
+            }
+            if epoch < s.epoch + p.manifest.authority.notice_epochs {
+                return Err(Refusal::BadAnnouncement);
+            }
+            if p.pending_amend.is_some() {
+                return Err(Refusal::PoolAdmission);
+            }
+            let policy_version = manifest.policy_version;
+            let p = s.biz_pools.get_mut(&b).unwrap();
+            p.pending_amend = Some((epoch, manifest));
+            fx.push(Effect::PoolAmended {
+                business: b,
+                policy_version,
+            });
+            Ok(())
+        }
+        PoolAdmin::AdmitProduct { entry } => {
+            let Some(p) = s.biz_pools.get(&b) else {
+                return Err(Refusal::NoSuchPool);
+            };
+            if !matches!(
+                p.manifest.lifecycle.state,
+                PoolState::Qualified | PoolState::Active | PoolState::AdmissionPaused
+            ) {
+                return Err(Refusal::PoolNotActive);
+            }
+            match &p.manifest.product_registry.rule {
+                RegistryRule::AuthorityOnly => {}
+                RegistryRule::Allowlist(listed) => {
+                    if !listed.contains(&entry.product) {
+                        return Err(Refusal::NoSuchProduct);
+                    }
+                }
+            }
+            if s.biz_products.contains_key(&(b, entry.product)) {
+                return Err(Refusal::PoolAdmission);
+            }
+            s.biz_products.insert((b, entry.product), entry);
+            fx.push(Effect::PoolProduct {
+                business: b,
+                product: entry.product,
+                open: entry.open,
+            });
+            Ok(())
+        }
+        PoolAdmin::RetireProduct { product } => {
+            let Some(p) = s.biz_pools.get(&b) else {
+                return Err(Refusal::NoSuchPool);
+            };
+            if matches!(p.manifest.lifecycle.state, PoolState::Proposed | PoolState::Retired) {
+                return Err(Refusal::PoolNotActive);
+            }
+            let Some(entry) = s.biz_products.get_mut(&(b, product)) else {
+                return Err(Refusal::NoSuchProduct);
+            };
+            entry.open = false;
+            fx.push(Effect::PoolProduct {
+                business: b,
+                product,
+                open: false,
+            });
+            Ok(())
+        }
+        PoolAdmin::SetAdmission { open } => {
+            let Some(p) = s.biz_pools.get_mut(&b) else {
+                return Err(Refusal::NoSuchPool);
+            };
+            let state = p.manifest.lifecycle.state;
+            match (open, state) {
+                (false, PoolState::Active) => p.manifest.lifecycle.state = PoolState::AdmissionPaused,
+                (true, PoolState::AdmissionPaused) => p.manifest.lifecycle.state = PoolState::Active,
+                _ => return Err(Refusal::PoolNotActive),
+            }
+            fx.push(Effect::PoolLifecycle {
+                business: b,
+                state: p.manifest.lifecycle.state,
+            });
+            Ok(())
+        }
+        PoolAdmin::EmergencyPause => {
+            let Some(p) = s.biz_pools.get_mut(&b) else {
+                return Err(Refusal::NoSuchPool);
+            };
+            if !p.manifest.authority.emergency.may_pause_obligations {
+                return Err(Refusal::NotAllowed);
+            }
+            if !matches!(
+                p.manifest.lifecycle.state,
+                PoolState::Active | PoolState::AdmissionPaused
+            ) {
+                return Err(Refusal::PoolNotActive);
+            }
+            p.manifest.lifecycle.state = PoolState::AdmissionPaused;
+            fx.push(Effect::PoolLifecycle {
+                business: b,
+                state: PoolState::AdmissionPaused,
+            });
+            Ok(())
+        }
+        PoolAdmin::WindDown { epoch } => {
+            let Some(p) = s.biz_pools.get(&b) else {
+                return Err(Refusal::NoSuchPool);
+            };
+            if !matches!(
+                p.manifest.lifecycle.state,
+                PoolState::Active | PoolState::AdmissionPaused
+            ) {
+                return Err(Refusal::PoolNotActive);
+            }
+            let notice = p.manifest.authority.notice_epochs;
+            let early = p.manifest.authority.emergency.may_wind_down;
+            if epoch < s.epoch + notice && !(early && epoch >= s.epoch) {
+                return Err(Refusal::BadAnnouncement);
+            }
+            let p = s.biz_pools.get_mut(&b).unwrap();
+            if epoch <= s.epoch {
+                p.manifest.lifecycle.state = PoolState::WindingDown;
+                fx.push(Effect::PoolLifecycle {
+                    business: b,
+                    state: PoolState::WindingDown,
+                });
+            } else {
+                p.wind_down_epoch = Some(epoch);
+            }
+            Ok(())
+        }
+        PoolAdmin::Close { period } => {
+            let Some(p) = s.biz_pools.get(&b) else {
+                return Err(Refusal::NoSuchPool);
+            };
+            if p.manifest.distribution_rule.cadence != Cadence::Manual {
+                return Err(Refusal::NotAllowed);
+            }
+            if !may_settle(p.manifest.lifecycle.state) {
+                return Err(Refusal::PoolNotActive);
+            }
+            if period != p.closed {
+                return Err(Refusal::PoolNotActive);
+            }
+            close(s, b, period, fx);
+            Ok(())
+        }
+        PoolAdmin::Grant { amount } => {
+            let Some(p) = s.biz_pools.get(&b) else {
+                return Err(Refusal::NoSuchPool);
+            };
+            if matches!(
+                p.manifest.lifecycle.state,
+                PoolState::Proposed | PoolState::Retired
+            ) {
+                return Err(Refusal::PoolNotActive);
+            }
+            if amount == 0 {
+                return Err(Refusal::ZeroAmount);
+            }
+            let funder = p.manifest.authority.funder;
+            s.debit(funder, amount)?;
+            let activity = {
+                let p = s.biz_pools.get_mut(&b).unwrap();
+                p.allocation = add(p.allocation, amount);
+                p.backing = add(p.backing, amount);
+                let activity = p.next_obligation;
+                p.next_obligation += 1;
+                activity
+            };
+            let key = ReceiptKey {
+                business: b,
+                product: ProductId(u32::MAX),
+                activity,
+            };
+            s.biz_receipts.insert(
+                key,
+                Receipt {
+                    key,
+                    policy_version: s.biz_pools.get(&b).unwrap().manifest.policy_version,
+                    account: Some(funder),
+                    height: s.height,
+                    item,
+                    amount,
+                    asset: Asset::Mine,
+                    kind: RevenueSource::Grant,
+                },
+            );
+            harvest(s, b, fx);
+            fx.push(Effect::PoolFunded {
+                business: b,
+                account: funder,
+                amount,
+            });
+            Ok(())
+        }
+        PoolAdmin::Retire => {
+            let Some(p) = s.biz_pools.get(&b) else {
+                return Err(Refusal::NoSuchPool);
+            };
+            if p.manifest.lifecycle.state != PoolState::WindingDown
+                || p.queue_debt > 0
+                || s.biz_obligations.keys().any(|(bb, _)| *bb == b)
+            {
+                return Err(Refusal::PoolNotActive);
+            }
+            let p = s.biz_pools.get_mut(&b).unwrap();
+            p.manifest.lifecycle.state = PoolState::Retired;
+            fx.push(Effect::PoolLifecycle {
+                business: b,
+                state: PoolState::Retired,
+            });
+            Ok(())
+        }
+    }
+}

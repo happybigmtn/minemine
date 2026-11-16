@@ -3,7 +3,9 @@
 
 use crate::num::Amount;
 use crate::state::Instructions;
-use crate::types::{AccountId, Asset, GameId, Lobby, Owner, PlaceHolder, Side, TableId};
+use crate::types::{
+    AccountId, Asset, BusinessId, GameId, Lobby, Owner, PlaceHolder, Side, TableId,
+};
 
 /// Which key the node found a transaction signed by. The kernel checks no signature: the node
 /// verifies it over bytes that name the chain, the account and, for a session key, the key, and
@@ -279,6 +281,28 @@ pub enum TxBody {
         /// The key and its terms. Its expiry counts from the height it is authorised at.
         grant: KeyGrant,
     },
+    /// Take the MINE a business pool's reward index accrued to the account's units
+    /// (`docs/build/BUSINESS-POOL.md` §5; `HouseClaim` generalised). General lane.
+    PoolClaim {
+        /// The pool.
+        business: BusinessId,
+    },
+    /// Take a business pool's funded claim (spec §2.2): MINE the pool owes the account and has
+    /// already set aside in `claims_unpaid`.
+    PoolCollect {
+        /// The pool.
+        business: BusinessId,
+        /// The claim's number.
+        claim: u64,
+    },
+    /// Grant MINE into a business pool's backing: only the manifest's `authority.funder` may
+    /// (spec §6.1). `allocation` and `backing` grow by `amount`.
+    PoolFund {
+        /// The pool.
+        business: BusinessId,
+        /// How much.
+        amount: Amount,
+    },
 }
 
 /// What the table layer asks of the kernel. It can name a lobby, a seat key and a table, and it can
@@ -374,6 +398,15 @@ pub enum TableInput {
     HouseReturn {
         /// The round.
         round: u64,
+    },
+    /// A business pool's settlement layer acts (`docs/build/BUSINESS-POOL.md` §4): a product's
+    /// handler opens an obligation, settles one, records revenue, or gives a stake back. The
+    /// call names a pool and what it asks; the pool's gates and frozen terms do the refusing.
+    Pool {
+        /// The pool.
+        business: BusinessId,
+        /// What it asks.
+        call: crate::biz::PoolCall,
     },
 }
 
@@ -485,6 +518,16 @@ pub enum ChainInput {
         change: Change,
         /// The epoch from which it holds, at least the change's notice ahead.
         epoch: u64,
+    },
+    /// A business pool's declared authority acts (`docs/build/BUSINESS-POOL.md` §6): propose,
+    /// qualify, activate, amend, run its lifecycle and its products, grant backing, close
+    /// periods, retire. The kernel checks only what the manifest declares — the authority
+    /// record itself is not kernel-checkable, as `HouseGame`'s raiser is not.
+    PoolAdmin {
+        /// The pool.
+        business: BusinessId,
+        /// What it asks.
+        call: Box<crate::biz::PoolAdmin>,
     },
 }
 

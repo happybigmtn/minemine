@@ -372,8 +372,42 @@ fn kernel_key(key: &KernelKey) -> Vec<u8> {
         KernelKey::HousePool(game) => jackpot_key(*game),
         KernelKey::HouseDay(id) => day_key(id),
         KernelKey::Hearth => hearth_key(),
+        KernelKey::BizPool(b) => biz_key(*b, b'l', &[]),
+        KernelKey::BizObligation(b, n) => biz_key(*b, b'o', &n.to_be_bytes()),
+        KernelKey::BizQueue(b, n) => biz_key(*b, b'q', &n.to_be_bytes()),
+        KernelKey::BizClaim(b, n) => biz_key(*b, b'c', &n.to_be_bytes()),
+        KernelKey::BizAccount(b, id) => biz_key(*b, b'a', &id.0),
+        KernelKey::BizPending(b, p) => biz_key(*b, b'n', &p.to_be_bytes()),
+        KernelKey::BizClose(b, p) => biz_key(*b, b'd', &p.to_be_bytes()),
+        KernelKey::BizProduct(b, p) => biz_key(*b, b'p', &p.0.to_be_bytes()),
+        KernelKey::BizExposure(b, p) => biz_key(*b, b'x', &p.0.to_be_bytes()),
+        KernelKey::BizPayable(b, y) => {
+            let mut rest = vec![y.kind];
+            rest.extend_from_slice(&y.id);
+            biz_key(*b, b'y', &rest)
+        }
+        KernelKey::BizReceipt(k) => {
+            let mut rest = k.product.0.to_be_bytes().to_vec();
+            rest.extend_from_slice(&k.activity.to_be_bytes());
+            biz_key(k.business, b'r', &rest)
+        }
+        KernelKey::BizWindow(b, p, w) => {
+            let mut rest = p.0.to_be_bytes().to_vec();
+            rest.extend_from_slice(&w.to_be_bytes());
+            biz_key(*b, b'w', &rest)
+        }
         KernelKey::Globals => b"kg".to_vec(),
     }
+}
+
+/// The key of a business pool's leaf: `kl`, the pool's id, a kind byte, and the leaf's own key
+/// (`docs/build/BUSINESS-POOL.md`; `mine_kernel::biz`).
+pub fn biz_key(business: mine_kernel::BusinessId, kind: u8, rest: &[u8]) -> Vec<u8> {
+    let mut k = b"kl".to_vec();
+    k.extend_from_slice(&business.0.to_be_bytes());
+    k.push(kind);
+    k.extend_from_slice(rest);
+    k
 }
 
 /// The bytes of one of the kernel's leaves, or none if the kernel holds nothing there.
@@ -411,6 +445,36 @@ fn kernel_leaf(k: &Kernel, key: &KernelKey) -> Option<Vec<u8>> {
         KernelKey::HousePool(game) => k.house_pools.get(game).map(kcodec::jackpot_pool),
         KernelKey::HouseDay(id) => k.house_days.get(id).map(kcodec::day_tally),
         KernelKey::Hearth => Some(kcodec::hearth(&k.hearth)),
+        KernelKey::BizPool(b) => k.biz_pools.get(b).map(kcodec::biz_pool),
+        KernelKey::BizObligation(b, n) => {
+            k.biz_obligations.get(&(*b, *n)).map(kcodec::biz_obligation)
+        }
+        KernelKey::BizQueue(b, n) => k.biz_queue.get(&(*b, *n)).map(kcodec::biz_queued),
+        KernelKey::BizClaim(b, n) => k.biz_claims.get(&(*b, *n)).map(kcodec::biz_funded),
+        KernelKey::BizAccount(b, id) => {
+            k.biz_accounts.get(&(*b, *id)).map(kcodec::biz_holder)
+        }
+        KernelKey::BizPending(b, p) => {
+            k.biz_pending.get(&(*b, *p)).map(|v| kcodec::amount_leaf(*v))
+        }
+        KernelKey::BizClose(b, p) => {
+            k.biz_closes.get(&(*b, *p)).map(|v| kcodec::amount_leaf(*v))
+        }
+        KernelKey::BizProduct(b, p) => {
+            k.biz_products.get(&(*b, *p)).map(kcodec::biz_product)
+        }
+        KernelKey::BizExposure(b, p) => {
+            k.biz_exposure.get(&(*b, *p)).map(|v| kcodec::amount_leaf(*v))
+        }
+        KernelKey::BizPayable(b, y) => k
+            .biz_payables
+            .get(&(*b, *y))
+            .map(|v| kcodec::amount_leaf(*v)),
+        KernelKey::BizReceipt(key) => k.biz_receipts.get(key).map(kcodec::biz_receipt),
+        KernelKey::BizWindow(b, p, w) => k
+            .biz_windows
+            .get(&(*b, *p, *w))
+            .map(|v| kcodec::amount_leaf(*v)),
         KernelKey::Globals => Some(kcodec::globals(k)),
     }
 }
@@ -607,6 +671,11 @@ fn chain_input(w: &mut Writer, input: &ChainInput) {
             w.u32(game.0);
             w.u8(u8::from(*on));
         }
+        ChainInput::PoolAdmin { business, call } => {
+            w.u8(6);
+            w.u32(business.0);
+            kcodec::pool_admin(w, call);
+        }
     }
 }
 
@@ -639,6 +708,10 @@ fn read_chain_input(r: &mut Reader<'_>) -> Option<ChainInput> {
                 1 => true,
                 _ => return None,
             },
+        },
+        6 => ChainInput::PoolAdmin {
+            business: mine_kernel::BusinessId(r.u32()?),
+            call: Box::new(kcodec::read_pool_admin(r)?),
         },
         _ => return None,
     })
@@ -1287,6 +1360,66 @@ impl Chain {
                 .map(|(a, t)| (day_key(a), kcodec::day_tally(t))),
         );
         out.push((hearth_key(), kcodec::hearth(&k.hearth)));
+        out.extend(
+            k.biz_pools
+                .iter()
+                .map(|(b, p)| (biz_key(*b, b'l', &[]), kcodec::biz_pool(p))),
+        );
+        out.extend(
+            k.biz_obligations
+                .iter()
+                .map(|((b, n), o)| (biz_key(*b, b'o', &n.to_be_bytes()), kcodec::biz_obligation(o))),
+        );
+        out.extend(
+            k.biz_queue
+                .iter()
+                .map(|((b, n), q)| (biz_key(*b, b'q', &n.to_be_bytes()), kcodec::biz_queued(q))),
+        );
+        out.extend(
+            k.biz_claims
+                .iter()
+                .map(|((b, n), c)| (biz_key(*b, b'c', &n.to_be_bytes()), kcodec::biz_funded(c))),
+        );
+        out.extend(
+            k.biz_accounts
+                .iter()
+                .map(|((b, id), a)| (biz_key(*b, b'a', &id.0), kcodec::biz_holder(a))),
+        );
+        out.extend(
+            k.biz_pending
+                .iter()
+                .map(|((b, p), v)| (biz_key(*b, b'n', &p.to_be_bytes()), kcodec::amount_leaf(*v))),
+        );
+        out.extend(
+            k.biz_closes
+                .iter()
+                .map(|((b, p), v)| (biz_key(*b, b'd', &p.to_be_bytes()), kcodec::amount_leaf(*v))),
+        );
+        out.extend(
+            k.biz_products
+                .iter()
+                .map(|((b, p), e)| (biz_key(*b, b'p', &p.0.to_be_bytes()), kcodec::biz_product(e))),
+        );
+        out.extend(
+            k.biz_exposure
+                .iter()
+                .map(|((b, p), v)| (biz_key(*b, b'x', &p.0.to_be_bytes()), kcodec::amount_leaf(*v))),
+        );
+        out.extend(k.biz_payables.iter().map(|((b, y), v)| {
+            let mut rest = vec![y.kind];
+            rest.extend_from_slice(&y.id);
+            (biz_key(*b, b'y', &rest), kcodec::amount_leaf(*v))
+        }));
+        out.extend(k.biz_receipts.iter().map(|(key, x)| {
+            let mut rest = key.product.0.to_be_bytes().to_vec();
+            rest.extend_from_slice(&key.activity.to_be_bytes());
+            (biz_key(key.business, b'r', &rest), kcodec::biz_receipt(x))
+        }));
+        out.extend(k.biz_windows.iter().map(|((b, p, w), v)| {
+            let mut rest = p.0.to_be_bytes().to_vec();
+            rest.extend_from_slice(&w.to_be_bytes());
+            (biz_key(*b, b'w', &rest), kcodec::amount_leaf(*v))
+        }));
         for key in self.houses.leaf_keys() {
             if let Some(value) = self.houses.leaf(&key) {
                 out.push((house_key(&key), value));
@@ -1420,6 +1553,77 @@ impl Chain {
                 .map(kcodec::jackpot_pool),
             [b'k', b'v', rest @ ..] => k.house_days.get(&account(rest)?).map(kcodec::day_tally),
             [b'k', b'i'] => Some(kcodec::hearth(&k.hearth)),
+            [b'k', b'l', rest @ ..] if rest.len() >= 5 => {
+                let b = mine_kernel::BusinessId(u32::from_be_bytes(rest[..4].try_into().ok()?));
+                let tail = &rest[5..];
+                match rest[4] {
+                    b'l' if tail.is_empty() => k.biz_pools.get(&b).map(kcodec::biz_pool),
+                    b'o' if tail.len() == 8 => k
+                        .biz_obligations
+                        .get(&(b, u64::from_be_bytes(tail.try_into().ok()?)))
+                        .map(kcodec::biz_obligation),
+                    b'q' if tail.len() == 8 => k
+                        .biz_queue
+                        .get(&(b, u64::from_be_bytes(tail.try_into().ok()?)))
+                        .map(kcodec::biz_queued),
+                    b'c' if tail.len() == 8 => k
+                        .biz_claims
+                        .get(&(b, u64::from_be_bytes(tail.try_into().ok()?)))
+                        .map(kcodec::biz_funded),
+                    b'a' if tail.len() == 32 => k
+                        .biz_accounts
+                        .get(&(b, account(tail)?))
+                        .map(kcodec::biz_holder),
+                    b'n' if tail.len() == 8 => k
+                        .biz_pending
+                        .get(&(b, u64::from_be_bytes(tail.try_into().ok()?)))
+                        .map(|v| kcodec::amount_leaf(*v)),
+                    b'd' if tail.len() == 8 => k
+                        .biz_closes
+                        .get(&(b, u64::from_be_bytes(tail.try_into().ok()?)))
+                        .map(|v| kcodec::amount_leaf(*v)),
+                    b'p' if tail.len() == 4 => k
+                        .biz_products
+                        .get(&(b, mine_kernel::ProductId(u32::from_be_bytes(
+                            tail.try_into().ok()?,
+                        ))))
+                        .map(kcodec::biz_product),
+                    b'x' if tail.len() == 4 => k
+                        .biz_exposure
+                        .get(&(b, mine_kernel::ProductId(u32::from_be_bytes(
+                            tail.try_into().ok()?,
+                        ))))
+                        .map(|v| kcodec::amount_leaf(*v)),
+                    b'y' if tail.len() == 33 => k
+                        .biz_payables
+                        .get(&(b, mine_kernel::biz::PayeeRef {
+                            kind: tail[0],
+                            id: tail[1..].try_into().ok()?,
+                        }))
+                        .map(|v| kcodec::amount_leaf(*v)),
+                    b'r' if tail.len() == 12 => k
+                        .biz_receipts
+                        .get(&mine_kernel::biz::ReceiptKey {
+                            business: b,
+                            product: mine_kernel::ProductId(u32::from_be_bytes(
+                                tail[..4].try_into().ok()?,
+                            )),
+                            activity: u64::from_be_bytes(tail[4..].try_into().ok()?),
+                        })
+                        .map(kcodec::biz_receipt),
+                    b'w' if tail.len() == 12 => k
+                        .biz_windows
+                        .get(&(
+                            b,
+                            mine_kernel::ProductId(u32::from_be_bytes(
+                                tail[..4].try_into().ok()?,
+                            )),
+                            u64::from_be_bytes(tail[4..].try_into().ok()?),
+                        ))
+                        .map(|v| kcodec::amount_leaf(*v)),
+                    _ => None,
+                }
+            }
             [b'B', rest @ ..] => self.houses.leaf(rest),
             [b'T', rest @ ..] => self.tables.leaf(rest),
             [b'R'] => Some(self.registry.encode()),
