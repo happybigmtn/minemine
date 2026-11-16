@@ -413,3 +413,114 @@ fn a_session_keys_claim_and_answer_are_the_bytes_the_android_miner_is_held_to() 
     assert_eq!(mine_core::hex(&claim.encode()), vectors["claim"]);
     assert_eq!(mine_core::hex(&answer.encode()), vectors["answer"]);
 }
+
+/// `Chain::next_nonce` names the nonce a counted call of the signer must carry next. A session
+/// key whose grant has landed but is not written into the ring yet is written there — at the
+/// ring's floor — by its first counted transaction (`owners::settle`, `keys::grant`): for such
+/// a key `next_nonce` must say the floor, not zero, or the transaction it is asked to number
+/// is refused `kernel/BadNonce` (`docs/build/reviews/session-key.md`).
+#[test]
+fn next_nonce_names_the_floor_of_a_grant_that_has_landed_but_is_not_written() {
+    use mine_kernel::{
+        Authoriser, KeyGrant, KeyRing, Owner, OwnerChange, OwnerSet, Pending, Prompted,
+        SessionKey,
+    };
+    let mut chain = Local {
+        validators: 4,
+        players: 8,
+        base_port: 0,
+        start_ms: 1_800_000_000_000,
+        tick_ms: 60_000,
+        delay_steps: 300,
+        ceremony_blocks: 30,
+        takeover_blocks: 10,
+        hosts: Vec::new(),
+        house_min: false,
+        window_ms: None,
+    }
+    .chain();
+    let account = public(&key(9));
+    let session = public(&key(10));
+    let live = public(&key(11));
+    let stranger = public(&key(12));
+    let height = chain.head.height + 1;
+    let grant = |key: Key, expires: u64| KeyGrant {
+        key: AccountId(key),
+        scope: EVERY_SCOPE,
+        limit: 10 * MINE,
+        tips: MINE,
+        expires,
+    };
+    let ring = |pending: Option<Pending>, keys: Vec<SessionKey>| KeyRing {
+        authoriser: Authoriser::Owners(OwnerSet {
+            owners: vec![Owner::Key(account)],
+            pending,
+        }),
+        floor: 7,
+        keys,
+        prompted: Prompted::default(),
+        spare_epoch: 0,
+        spare: 0,
+    };
+    let pending = |key: Key| Pending {
+        change: OwnerChange::Grant(grant(key, height + 1_000)),
+        lands: height,
+        by: Owner::Key(account),
+    };
+    let session_key = |key: Key, nonce: u64| SessionKey {
+        key: AccountId(key),
+        scope: EVERY_SCOPE,
+        limit: 10 * MINE,
+        tips: MINE,
+        expires: height + 1_000,
+        nonce,
+        day: 0,
+        spent: 0,
+        tipped: 0,
+        general_epoch: 0,
+        general: 0,
+        prompted: false,
+    };
+    let call = tip(public(&key(20)), MINE);
+    assert!(call.counted());
+    // A landed grant for a key the ring does not hold: it will be written at the floor.
+    chain
+        .kernel
+        .keys
+        .insert(AccountId(account), ring(Some(pending(session)), vec![]));
+    assert_eq!(chain.next_nonce(&account, Some(&session), &call), 7);
+    // A key no grant waits for and the ring does not hold: nothing to sign at, as before.
+    assert_eq!(chain.next_nonce(&account, Some(&stranger), &call), 0);
+    // A key the ring holds: its own nonce, whether or not a grant for another waits.
+    chain.kernel.keys.insert(
+        AccountId(account),
+        ring(
+            Some(pending(session)),
+            vec![session_key(live, 9)],
+        ),
+    );
+    assert_eq!(chain.next_nonce(&account, Some(&live), &call), 9);
+    assert_eq!(chain.next_nonce(&account, Some(&session), &call), 7);
+    // A grant that finds the ring full when it lands is dropped and must not sign: the ring
+    // answers for it as for a stranger's.
+    let full = (21..=24)
+        .map(|n| session_key(public(&key(n)), 0))
+        .collect();
+    chain
+        .kernel
+        .keys
+        .insert(AccountId(account), ring(Some(pending(session)), full));
+    assert_eq!(chain.next_nonce(&account, Some(&session), &call), 0);
+    // And a grant whose height has not come: the same.
+    chain.kernel.keys.insert(
+        AccountId(account),
+        ring(
+            Some(Pending {
+                lands: height + 100,
+                ..pending(session)
+            }),
+            vec![],
+        ),
+    );
+    assert_eq!(chain.next_nonce(&account, Some(&session), &call), 0);
+}
