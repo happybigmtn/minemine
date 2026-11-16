@@ -19,12 +19,12 @@ use mine_house::games::ROULETTE;
 use mine_house::rules::{Game, Step};
 use mine_house::{Bet, HouseBet, Stage};
 use mine_kernel::{AccountId, MINE};
-use mine_table::SeedId;
 use mine_node::{
     local::{Local, Tuning},
     sim::Sim,
     types::{key_of, Call},
 };
+use mine_table::SeedId;
 
 fn sim() -> Sim {
     mine_node::local::tune(Tuning {
@@ -227,7 +227,10 @@ fn kindled_books_play_whole_rounds_through_the_node() {
     }
     assert_eq!(rounds, 80);
     for a in 0..4 {
-        assert_eq!(edge[a], exact[a].0, "account {a}: EDGE is its books' exact C, rounded down");
+        assert_eq!(
+            edge[a], exact[a].0,
+            "account {a}: EDGE is its books' exact C, rounded down"
+        );
     }
     assert!(kindled_one > 0, "no held window kindled in 40 rounds");
 }

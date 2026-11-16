@@ -154,10 +154,13 @@ pub fn outcome_of(pocket: u8, kindling: &[(u8, u16); KINDLINGS]) -> Vec<u8> {
     o
 }
 
+/// A round's kindled windows, each with its multiple, in the order drawn.
+pub type Kindling = [(u8, u16); KINDLINGS];
+
 /// An outcome read back: the pocket and, for a round that kindled, its windows with their
 /// multiples in the order drawn. `None` for bytes no Spire round draws: a pocket or window past
 /// 00, two windows alike, a multiple not in the table, or a length other than 1 or 10.
-pub fn kindled(outcome: &[u8]) -> Option<(u8, Option<[(u8, u16); KINDLINGS]>)> {
+pub fn kindled(outcome: &[u8]) -> Option<(u8, Option<Kindling>)> {
     let (&pocket, rest) = outcome.split_first()?;
     if pocket >= 38 {
         return None;

@@ -277,9 +277,9 @@ mod kindled {
         assert_eq!((KINDLED_EDGE.num, KINDLED_EDGE.den), (153, 2888));
         assert_eq!(r.wins, 1);
         // Above 5% of its stake, as the sheet lists it.
-        assert!(KINDLED_EDGE.num * 20 > KINDLED_EDGE.den);
+        const { assert!(KINDLED_EDGE.num * 20 > KINDLED_EDGE.den) };
         // The top return is under the cap, and a long shot.
-        assert!(r.top + 1 <= mine_kernel::house::TOP_RETURN);
+        assert!(r.top < mine_kernel::house::TOP_RETURN);
         assert!(r.top + 1 > mine_kernel::house::LONG_RETURN);
     }
 
@@ -446,16 +446,17 @@ mod kindled {
         }];
         let good = outcome_of(0, &[(0, 500), (1, 50), (37, 100)]);
         assert_eq!(Roulette.settle(&b, &good), Some(vec![500 * MINE]));
-        let mut bad = vec![];
-        bad.push(vec![]);
-        bad.push(vec![38]);
-        bad.push(good[..9].to_vec());
-        bad.push([good.clone(), vec![0]].concat());
-        bad.push(outcome_of(38, &[(0, 500), (1, 50), (37, 100)]));
-        bad.push(outcome_of(0, &[(0, 500), (0, 50), (37, 100)]));
-        bad.push(outcome_of(0, &[(0, 500), (38, 50), (37, 100)]));
-        bad.push(outcome_of(0, &[(0, 499), (1, 50), (37, 100)]));
-        bad.push(outcome_of(0, &[(0, 1), (1, 50), (37, 100)]));
+        let bad: Vec<Vec<u8>> = vec![
+            vec![],
+            vec![38],
+            good[..9].to_vec(),
+            [good.clone(), vec![0]].concat(),
+            outcome_of(38, &[(0, 500), (1, 50), (37, 100)]),
+            outcome_of(0, &[(0, 500), (0, 50), (37, 100)]),
+            outcome_of(0, &[(0, 500), (38, 50), (37, 100)]),
+            outcome_of(0, &[(0, 499), (1, 50), (37, 100)]),
+            outcome_of(0, &[(0, 1), (1, 50), (37, 100)]),
+        ];
         for o in bad {
             assert_eq!(Roulette.settle(&b, &o), None, "{o:?}");
             assert_eq!(kindled(&o), None, "{o:?}");
@@ -537,6 +538,7 @@ mod kindled {
         });
         // The whole space: 38 pockets x 50,616 triples x 8,000 weight.
         let space = 38u128 * 50_616 * 8000;
+        #[allow(clippy::needless_range_loop)]
         for i in 0..n {
             let sum: u128 = per.iter().map(|x| x.0[i]).sum();
             let sq: u128 = per.iter().map(|x| x.1[i]).sum();
