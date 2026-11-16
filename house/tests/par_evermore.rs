@@ -88,6 +88,7 @@ fn sheet(start: &str, end: &str) -> Vec<Vec<String>> {
                 && !l.starts_with("| ---")
                 && !l.contains("Tread (bet")
                 && !l.contains("| Mark")
+                && !l.contains("| ID |")
         })
         .map(|l| {
             l.trim_matches('|')
@@ -115,8 +116,11 @@ fn every_tread_is_103_to_the_n_to_the_hundredth_and_within_the_top_return() {
     );
     assert!(HUNDREDTHS.windows(2).all(|w| w[1] > w[0]));
     let cat = Evermore.catalogue();
-    assert_eq!(cat.len(), TOP as usize);
-    for e in &cat {
+    assert_eq!(cat.len(), TOP as usize + 6);
+    assert!(cat
+        .iter()
+        .all(|entry| entry.pays < mine_kernel::house::TOP_RETURN));
+    for e in cat.iter().take(TOP as usize) {
         let h = u128::from(HUNDREDTHS[e.kind as usize - 1]);
         assert_eq!(e.edge.num * 100, 3 * e.edge.den, "C is 3% on every tread");
         let (p, q) = e.ratio.unwrap();
@@ -187,36 +191,31 @@ fn sub(a: Q, b: Q) -> Q {
     Q::new(a.0 * (b.1 / g) - b.0 * (a.1 / g), a.1 / g * b.1)
 }
 
-/// The exact expected return of a book, in 10^-18 MINE, under a way of stepping off: `rule(seen)`
-/// is whether to step off by hand standing on tread `seen`, all it can know. Each end of the
-/// stair (it falls at a tread, or reaches the top, or the book leaves by hand) is settled by the
-/// rules module itself; ends with the same return are summed first, so the chances telescope.
+/// Expected return under a manual step-off policy, including automatic bets that continue after it.
 fn expected(bets: &[Bet], rule: &dyn Fn(u32) -> bool) -> Q {
     let g = &Evermore;
     let ret = |o: Vec<u8>| -> u128 { g.settle(bets, &o).unwrap().iter().sum() };
     let mut total = Q::new(0, 1);
     // Falls at k in (from, n]: chance reach(from) − reach(n), all returning `r`.
     let (mut from, mut r) = (0u32, ret(ladder_outcome(Some(1), None)));
+    let mut off = None;
     let close = |from: u32, to: u32, r: u128, total: &mut Q| {
         if r > 0 && to > from {
             *total = add(*total, Q::new(r, 1).mul(sub(reach(from), reach(to))));
         }
     };
     for n in 1..=TOP {
-        // Standing on n - 1, the hand may step off: it leaves there.
-        if n > 1 && rule(n - 1) {
-            close(from, n - 1, r, &mut total);
-            let back = ret(ladder_outcome(None, Some(n - 1)));
-            return add(total, Q::new(back, 1).mul(reach(n - 1)));
+        if off.is_none() && n > 1 && rule(n - 1) {
+            off = Some(n - 1);
         }
-        let here = ret(ladder_outcome(Some(n), None));
+        let here = ret(ladder_outcome(Some(n), off));
         if here != r {
             close(from, n - 1, r, &mut total);
             (from, r) = (n - 1, here);
         }
     }
     close(from, TOP, r, &mut total);
-    let top = ret(ladder_outcome(None, None));
+    let top = ret(ladder_outcome(None, off));
     add(total, Q::new(top, 1).mul(reach(TOP)))
 }
 
@@ -238,7 +237,7 @@ fn every_way_of_stepping_off_returns_ninety_seven_hundredths_of_the_stake() {
     // By hand, at a tread decided from what is seen: always a tread, so the same.
     for at in [1u32, 2, 7, 24, 78, 156, 232] {
         let bets = [Bet {
-            kind: u64::from(TOP),
+            kind: evermore::MANUAL,
             amount: 3 * s,
         }];
         assert_eq!(
@@ -247,8 +246,7 @@ fn every_way_of_stepping_off_returns_ninety_seven_hundredths_of_the_stake() {
             "by hand at {at}"
         );
     }
-    // A book of several treads, then stepping off by hand: each bet leaves at its own or at the
-    // hand's, whichever comes first.
+    // Automatic stakes continue to their own treads after the manual stake steps off.
     let bets = [
         Bet { kind: 3, amount: s },
         Bet {
@@ -256,7 +254,7 @@ fn every_way_of_stepping_off_returns_ninety_seven_hundredths_of_the_stake() {
             amount: 2 * s,
         },
         Bet {
-            kind: TOP as u64,
+            kind: evermore::MANUAL,
             amount: 5 * s,
         },
     ];
@@ -274,28 +272,20 @@ fn every_way_of_stepping_off_returns_ninety_seven_hundredths_of_the_stake() {
 }
 
 #[test]
-fn the_chains_draw_gives_each_tread_its_exact_chance() {
+fn every_possible_integer_draw_gives_each_tread_its_exact_chance() {
     let g = &Evermore;
-    // Treads 1, 2, 24 and 156 from 40,000 seeds each: the share that holds against A_(n-1)/A_n,
-    // within five standard deviations, and the draw is a function of the seed alone.
-    for n in [1u32, 2, 24, 156] {
-        let p = f64::from(evermore::worth(n - 1).unwrap()) / f64::from(evermore::worth(n).unwrap());
-        let trials = 40_000u32;
-        let mut held = 0u32;
-        for i in 0..trials {
-            let mut seed = [0u8; 32];
-            seed[..4].copy_from_slice(&i.to_be_bytes());
-            seed[4..8].copy_from_slice(&n.to_be_bytes());
-            let seed = mine_core::Hash::from(seed);
-            let a = g.rung(n, &mut Draws::new(seed, 7, n)).unwrap();
-            assert_eq!(a, g.rung(n, &mut Draws::new(seed, 7, n)).unwrap());
-            held += u32::from(a);
-        }
-        let mean = f64::from(trials) * p;
-        let sd = (f64::from(trials) * p * (1.0 - p)).sqrt();
-        assert!(
-            (f64::from(held) - mean).abs() < 5.0 * sd,
-            "tread {n}: {held} held of {trials}, expected {mean:.0}"
+    for n in 1..=TOP {
+        let here = evermore::worth(n).unwrap();
+        let held = (0..here)
+            .filter(|draw| evermore::holds(n, *draw) == Some(true))
+            .count();
+        assert_eq!(held, evermore::worth(n - 1).unwrap() as usize, "tread {n}");
+        assert_eq!(evermore::holds(n, here), None);
+        let seed = mine_core::Hash::from([n as u8; 32]);
+        let draw = Draws::new(seed, 7, n).int(u128::from(here)) as u32;
+        assert_eq!(
+            g.rung(n, &mut Draws::new(seed, 7, n)),
+            evermore::holds(n, draw)
         );
     }
     assert_eq!(
@@ -337,10 +327,10 @@ fn the_exposure_is_every_books_best_together_and_each_end_is_within_it() {
     // A book's best at each end climbs with the end: the top is every book's best.
     for b in &books {
         let r = round::returns_on(g, b).unwrap();
-        assert_eq!(r.len(), TOP as usize + 1);
-        assert!(r.windows(2).all(|w| w[1] >= w[0]));
+        assert_eq!(r.len(), TOP as usize * 2 + 1);
+        assert!(r[..=TOP as usize].windows(2).all(|w| w[1] >= w[0]));
         assert_eq!(
-            *r.last().unwrap(),
+            r[TOP as usize],
             round::quote_by(g, b).unwrap().max_profit + b.iter().map(|x| x.amount).sum::<u128>()
         );
     }
@@ -353,7 +343,16 @@ fn the_exposure_is_every_books_best_together_and_each_end_is_within_it() {
 #[test]
 fn manual_and_automatic_stakes_are_independent_in_one_book() {
     let s = 10u128.pow(18);
-    let book = [Bet { kind: 0, amount: s }, Bet { kind: 14, amount: s }];
+    let book = [
+        Bet {
+            kind: 239,
+            amount: s,
+        },
+        Bet {
+            kind: 14,
+            amount: s,
+        },
+    ];
     assert_eq!(
         Evermore.settle(&book, &ladder_outcome(Some(10), Some(5))),
         Some(vec![116 * s / 100, 0]),
@@ -372,6 +371,44 @@ fn manual_and_automatic_stakes_are_independent_in_one_book() {
 }
 
 #[test]
+fn every_return_in_a_mixed_book_belongs_to_its_own_stake() {
+    let s = 10u128.pow(18);
+    let book = [
+        Bet {
+            kind: 14,
+            amount: 2 * s,
+        },
+        Bet {
+            kind: evermore::MANUAL,
+            amount: s,
+        },
+        Bet {
+            kind: evermore::FALL_2_TO_5,
+            amount: 3 * s,
+        },
+    ];
+    assert!(!Evermore.can_step_off(&book[..1]));
+    assert!(!Evermore.can_step_off(&book[2..]));
+    for fell in 1..=TOP {
+        for off in std::iter::once(None).chain((0..fell).map(Some)) {
+            let returns = Evermore
+                .settle(&book, &ladder_outcome(Some(fell), off))
+                .unwrap();
+            let auto = if fell > 14 { 2 * s * 151 / 100 } else { 0 };
+            let manual = off
+                .filter(|n| *n > 0)
+                .map_or(0, |n| s * u128::from(evermore::worth(n).unwrap()) / 100);
+            let fall = if (25..=55).contains(&fell) {
+                3 * s * 338 / 100
+            } else {
+                0
+            };
+            assert_eq!(returns, [auto, manual, fall], "fall {fell}, manual {off:?}");
+        }
+    }
+}
+
+#[test]
 fn the_fall_bets_prices_are_proved_by_every_end_of_the_stair() {
     let s = 10u128.pow(18);
     let cat = Evermore.catalogue();
@@ -383,6 +420,11 @@ fn the_fall_bets_prices_are_proved_by_every_end_of_the_stair() {
         (237, 55, 78, 1_029, 308_993, 10_190_480),
         (238, 78, 156, 1_114, 15_168_347, 504_509_000),
     ];
+    let rows = sheet(
+        "<!-- par:evermore:fall:start -->",
+        "<!-- par:evermore:fall:end -->",
+    );
+    assert_eq!(rows.len(), cases.len());
     let chance = |n: u32| {
         if n == 0 {
             BigRational::from_integer(BigInt::from(1))
@@ -390,10 +432,27 @@ fn the_fall_bets_prices_are_proved_by_every_end_of_the_stair() {
             BigRational::new(BigInt::from(97), BigInt::from(evermore::worth(n).unwrap()))
         }
     };
-    for (kind, lo, hi, back, cost_num, cost_den) in cases {
+    for ((kind, lo, hi, back, cost_num, cost_den), row) in cases.into_iter().zip(rows) {
         let bet = [Bet { kind, amount: s }];
         let entry = cat.iter().find(|entry| entry.kind == kind).unwrap();
-        assert_eq!(Q::new(entry.edge.num, entry.edge.den), Q::new(cost_num, cost_den));
+        assert_eq!(
+            Q::new(entry.edge.num, entry.edge.den),
+            Q::new(cost_num, cost_den)
+        );
+        assert_eq!(row[0].parse::<u64>().unwrap(), kind);
+        assert_eq!(frac(&row[3]), sub(reach(lo), reach(hi)));
+        assert_eq!(frac(&row[4]), Q::new(back, 100));
+        assert_eq!(frac(&row[5]), Q::new(cost_num, cost_den));
+        assert_eq!(entry.ratio, Some(reduce_for_test(back - 100, 100)));
+        let json = mine_house::view::entry(entry);
+        let law = json
+            .get("law")
+            .and_then(mine_core::Json::as_arr)
+            .expect("the client sees the fall's exact law");
+        assert_eq!(
+            law[1].get("p").and_then(mine_core::Json::as_str),
+            Some(row[3].as_str())
+        );
         let mut expected = BigRational::zero();
         for fell in 1..=TOP {
             let returned = Evermore
@@ -401,7 +460,11 @@ fn the_fall_bets_prices_are_proved_by_every_end_of_the_stair() {
                 .unwrap()[0];
             assert_eq!(
                 returned,
-                if fell > lo && fell <= hi { s * back / 100 } else { 0 },
+                if fell > lo && fell <= hi {
+                    s * back / 100
+                } else {
+                    0
+                },
                 "bet {kind}, fall {fell}"
             );
             expected += (chance(fell - 1) - chance(fell)) * BigInt::from(returned);
@@ -413,5 +476,149 @@ fn the_fall_bets_prices_are_proved_by_every_end_of_the_stair() {
             BigRational::new(BigInt::from(s * cost_num), BigInt::from(cost_den)),
             "bet {kind}: the catalogue C is the exact cost"
         );
+        let quote = round::quote_by(&Evermore, &bet).unwrap();
+        let scale = BigInt::from(round::SCALE);
+        assert_eq!(
+            BigInt::from(quote.cost) * &scale + BigInt::from(quote.cost_frac),
+            BigInt::from(s) * BigInt::from(cost_num) * scale / BigInt::from(cost_den),
+            "bet {kind}: the quote credits the exact fraction to the available precision"
+        );
+    }
+}
+
+fn reduce_for_test(n: u128, d: u128) -> (u128, u128) {
+    let g = gcd(n, d);
+    (n / g, d / g)
+}
+
+#[test]
+fn a_mixed_books_edge_is_the_sum_of_its_exact_bet_costs() {
+    let s = 10u128.pow(18);
+    let bets: Vec<_> = [14, 239, 234, 235, 236, 237, 238]
+        .into_iter()
+        .enumerate()
+        .map(|(i, kind)| Bet {
+            kind,
+            amount: (i as u128 + 1) * s,
+        })
+        .collect();
+    let cat = Evermore.catalogue();
+    let cost = bets.iter().fold(BigRational::zero(), |total, bet| {
+        let edge = cat
+            .iter()
+            .find(|entry| entry.kind == bet.kind)
+            .unwrap()
+            .edge;
+        total + BigRational::new(BigInt::from(bet.amount * edge.num), BigInt::from(edge.den))
+    });
+    let quote = round::quote_by(&Evermore, &bets).unwrap();
+    let scale = BigInt::from(round::SCALE);
+    assert_eq!(
+        BigInt::from(quote.cost) * &scale + BigInt::from(quote.cost_frac),
+        cost.numer() * scale / cost.denom()
+    );
+}
+
+#[test]
+fn exposure_covers_an_early_win_before_an_unsettled_hedge_loses() {
+    let s = 10u128.pow(18);
+    let a = [Bet {
+        kind: 14,
+        amount: s,
+    }];
+    let b = [
+        Bet {
+            kind: 234,
+            amount: 36 * s / 100,
+        },
+        Bet {
+            kind: 15,
+            amount: s / 10,
+        },
+    ];
+    assert_eq!(
+        round::exposure(&Evermore, &[&a, &b]),
+        Some(51 * s / 100),
+        "the first book can win at tread 14 while the other book is still open"
+    );
+}
+
+#[test]
+fn shared_exposure_covers_each_fall_and_each_manual_step_off() {
+    let s = 10u128.pow(18);
+    let books = [
+        vec![Bet {
+            kind: 14,
+            amount: s,
+        }],
+        vec![
+            Bet {
+                kind: evermore::FALL_BEFORE_1_5,
+                amount: 36 * s / 100,
+            },
+            Bet {
+                kind: 15,
+                amount: s / 10,
+            },
+        ],
+        vec![
+            Bet {
+                kind: evermore::MANUAL,
+                amount: s / 10,
+            },
+            Bet {
+                kind: 3,
+                amount: s / 10,
+            },
+            Bet {
+                kind: evermore::FALL_2_TO_5,
+                amount: s / 10,
+            },
+        ],
+    ];
+    let refs: Vec<_> = books.iter().map(Vec::as_slice).collect();
+    let exposure = round::exposure(&Evermore, &refs).unwrap() as i128;
+    for fell in 1..=TOP {
+        for off in std::iter::once(None).chain((0..fell).map(Some)) {
+            let net: i128 = books
+                .iter()
+                .map(|book| {
+                    let gross = Evermore
+                        .settle(book, &ladder_outcome(Some(fell), off))
+                        .unwrap()
+                        .into_iter()
+                        .sum::<u128>();
+                    gross as i128 - book.iter().map(|b| b.amount).sum::<u128>() as i128
+                })
+                .sum();
+            assert!(
+                net <= exposure,
+                "fall {fell}, step-off {off:?}: {net} > {exposure}"
+            );
+        }
+    }
+    for rung in 1..=TOP {
+        for off in std::iter::once(None).chain((1..=rung).map(Some)) {
+            let net: i128 = books
+                .iter()
+                .map(|book| {
+                    let manual = Evermore.can_step_off(book);
+                    let choice = if manual { off } else { None };
+                    if (manual && choice.is_none()) || Evermore.leaves_after(book, choice) > rung {
+                        return 0;
+                    }
+                    let gross = Evermore
+                        .settle(book, &ladder_outcome(None, choice))
+                        .unwrap()
+                        .into_iter()
+                        .sum::<u128>();
+                    gross as i128 - book.iter().map(|b| b.amount).sum::<u128>() as i128
+                })
+                .sum();
+            assert!(
+                net <= exposure,
+                "rung {rung}, step-off {off:?}: {net} > {exposure}"
+            );
+        }
     }
 }

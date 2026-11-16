@@ -23,8 +23,8 @@
 //! - **A shared ladder** (`Sharing::Ladder`, Crash): books join one round in a window, then it
 //!   climbs one rung a block ([`Game::rung`], [`Game::top`]); each book leaves at its automatic
 //!   rung ([`Game::leaves_at`]) or by a step-off, and settles on [`ladder_outcome`] by
-//!   [`Game::settle`]. [`Game::outcomes`] are the ladder's ends, each with every book leaving at
-//!   the last rung before it, so the kernel's exposure is every book's best together.
+//!   [`Game::settle`]. [`Game::outcomes`] are the ladder's ends; the game also supplies its
+//!   intermediate shared-exposure cases when books can settle before the end.
 //! - **A jackpot pool** ([`Game::jackpot`]): the game declares its pool's terms (the feed on top
 //!   of each stake, the reserve's share, the must-hit ceiling, the most a new pool starts at, the
 //!   end rule) and, if it has one, which outcomes light it ([`Game::lights`]). The kernel holds the
@@ -129,15 +129,18 @@ pub enum Sharing {
         /// How long a shared round takes books.
         window_ms: u64,
     },
-    /// A shared ladder (CASINO-SPEC Revision 3, Crash): books join one round for `window_ms`
-    /// from its first; then one rung a block, each rung's survival drawn from the seed of the
-    /// view after the block before ([`Game::rung`]). A book leaves at its own automatic rung
-    /// ([`Game::leaves_at`]), at the top ([`Game::top`]), or by a step-off (`houseAct` 0) that
-    /// counts at the rung it stands on when it lands, which is before the next rung's seed
-    /// exists. Every book of the round is one exposure, as for `Shared`.
+    /// A shared ladder: its next window opens when the preceding ladder ends. It closes after
+    /// `window_ms` if it has a book, or `idle_ms` after the first book if it was empty then.
+    /// At genesis it waits for the first book. The ladder climbs one rung a block, each drawn
+    /// from the seed of the view after the block before ([`Game::rung`]). A book settles when its
+    /// stakes are decided, by [`Game::leaves_after`], or when the ladder falls. A step-off
+    /// (`houseAct` 0) counts at the rung it stands on when it lands. Every book of the round is
+    /// one exposure, as for `Shared`.
     Ladder {
         /// How long a ladder takes books before it climbs.
         window_ms: u64,
+        /// How long an empty window takes books after its first book.
+        idle_ms: u64,
     },
 }
 
@@ -362,6 +365,26 @@ pub trait Game: Sync {
     /// The rung at which a ladder book has left by itself: its highest automatic step-off.
     fn leaves_at(&self, _bets: &[Bet]) -> u32 {
         0
+    }
+
+    /// Whether a ladder book has a stake that can be stepped off by hand.
+    fn can_step_off(&self, _bets: &[Bet]) -> bool {
+        true
+    }
+
+    /// The rung at which the whole book can settle after its optional manual step-off.
+    fn leaves_after(&self, bets: &[Bet], off: Option<u32>) -> u32 {
+        if off.is_some() {
+            0
+        } else {
+            self.leaves_at(bets)
+        }
+    }
+
+    /// Additional shared-exposure cases for payments made before the final outcome. The entries
+    /// are ordered consistently across books, and each includes the book's unresolved stake.
+    fn shared_prefix_returns(&self, _bets: &[Bet]) -> Option<Vec<u128>> {
+        Some(Vec::new())
     }
 
     /// Whether a decided outcome lights the game's pool by its rules: the book that shows it wins

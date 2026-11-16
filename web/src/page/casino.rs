@@ -100,7 +100,8 @@ impl Page {
     /// hex, or empty for this one), `close` and `pending` (by day), `queue` (by entry),
     /// `exposure` (by game), `totals` (an account's at a game), `recent` (an account's last
     /// rounds), `round` (an open round of the casino layer), `shared` (an open shared round or
-    /// ladder, by its number), `book` (an open book's money),
+    /// ladder, by its number), `cycle` (a shared ladder's current window or climb, by game),
+    /// `book` (an open book's money),
     /// `pool` (a game's jackpot pool), `day` (an account's casino day), `hearth`, `presence` (an
     /// account's), `glow` (an account's inbox of glow), `gifts` (`account` is the giver's hex
     /// then the receiver's), or the house's ledger for its owners: `ledger` (a game's, by game),
@@ -142,6 +143,7 @@ impl Page {
             "recent" => exec::house_key(&mine_house::state::recent_key(&who)),
             "round" => exec::house_key(&mine_house::state::round_key(number)),
             "shared" => exec::house_key(&mine_house::state::shared_key(number)),
+            "cycle" => exec::house_key(&mine_house::state::cycle_key(GameId(number as u32))),
             "book" => exec::house_round_key(number),
             "pool" => exec::jackpot_key(GameId(number as u32)),
             "day" => exec::day_key(&who),
@@ -198,6 +200,7 @@ impl Page {
             ),
             "round" => view::round(&mine_house::state::decode_round(bytes).ok_or_else(no)?),
             "shared" => view::shared(&mine_house::state::decode_shared(bytes).ok_or_else(no)?),
+            "cycle" => view::ladder_cycle(&mine_house::state::decode_cycle(bytes).ok_or_else(no)?),
             "book" => {
                 let b = kcodec::read_house_round(bytes).ok_or_else(no)?;
                 Json::obj([
@@ -294,7 +297,10 @@ impl Page {
                 .0
                 .prompt_buy_ins
                 .ok_or("the chain's rules are not checked yet")?;
-            let opening = self.0.buy_in(0).ok_or("the chain's rules are not checked yet")?;
+            let opening = self
+                .0
+                .buy_in(0)
+                .ok_or("the chain's rules are not checked yet")?;
             let lowest = opening / mine_kernel::state::ladder_divisor(ladder.moves);
             Ok(Json::obj([
                 status("proven"),

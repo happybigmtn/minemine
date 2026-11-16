@@ -9,7 +9,7 @@ use commonware_cryptography::{ed25519, Signer as _};
 use mine_house::games::evermore::{self, STEP_OFF, TOP};
 use mine_house::games::EVERMORE;
 use mine_house::rules::ladder_read;
-use mine_house::{Bet, HouseAct, HouseBet, Joining};
+use mine_house::{Bet, Game, HouseAct, HouseBet, Joining, LadderCycle};
 use mine_kernel::{AccountId, MINE};
 use mine_node::{
     local::{Local, Tuning},
@@ -66,6 +66,21 @@ fn at(amount: u128, tread: u32) -> u128 {
     amount * u128::from(evermore::worth(tread).unwrap()) / 100
 }
 
+fn finish_stair(sim: &mut Sim, id: u64) -> u64 {
+    for _ in 0..(TOP + 100) {
+        sim.block(200, vec![]);
+        if sim
+            .chain
+            .houses
+            .shared(id)
+            .is_some_and(|s| matches!(s.stage, Joining::Ended { .. }))
+        {
+            return sim.time_ms;
+        }
+    }
+    panic!("stair {id} did not end within its window and top tread");
+}
+
 struct Seat {
     key: ed25519::PrivateKey,
     who: AccountId,
@@ -108,7 +123,19 @@ fn a_ladder_round_climbs_a_tread_a_block_and_every_book_leaves_by_its_rule() {
         let txs = sim.sign(
             seats
                 .iter()
-                .map(|s| (&s.key, book(s.tread, s.stake)))
+                .map(|s| {
+                    (
+                        &s.key,
+                        book(
+                            if s.tread == TOP {
+                                evermore::MANUAL as u32
+                            } else {
+                                s.tread
+                            },
+                            s.stake,
+                        ),
+                    )
+                })
                 .collect(),
         );
         let out = sim.block(200, txs);
@@ -126,7 +153,7 @@ fn a_ladder_round_climbs_a_tread_a_block_and_every_book_leaves_by_its_rule() {
         let sh = sim.chain.kernel.house_shared[&first].clone();
         let best: u128 = seats.iter().map(|s| at(s.stake, s.tread) - s.stake).sum();
         assert_eq!(sh.exposure, best);
-        assert_eq!(sh.returns.len(), TOP as usize + 1);
+        assert_eq!(sh.returns.len(), TOP as usize * 2 + 1);
         // A step-off before the climb counts for nothing.
         let early = sim.sign(vec![(&seats[1].key, step_off(seats[1].id))]);
         assert_eq!(sim.block(200, early).receipts[0].why, "house/not-now");
@@ -297,6 +324,13 @@ fn a_refused_first_book_does_not_keep_the_rest_of_its_block_out_of_the_round() {
     assert_eq!(rounds[1].shared, Some(sid));
     assert_eq!(sim.chain.kernel.house_shared.get(&sid).unwrap().books, 2);
     assert_eq!(sim.chain.houses.shared(sid).unwrap().books.len(), 2);
+    assert_eq!(
+        sim.chain.houses.cycle(EVERMORE),
+        Some(&LadderCycle::Open {
+            until_ms: sim.time_ms + 5_000,
+            shared: Some(sid),
+        })
+    );
     // The round climbs and settles both books as any round does.
     for _ in 0..(TOP + 40) {
         if sim.chain.kernel.house_rounds.is_empty() {
@@ -314,22 +348,148 @@ fn a_refused_first_book_does_not_keep_the_rest_of_its_block_out_of_the_round() {
 fn an_automatic_only_book_cannot_step_off_by_hand() {
     let mut sim = sim();
     let key = sim.local.player_key(0);
+    let who = account(&key);
+    let before = sim.chain.kernel.accounts[&who].mine;
     let txs = sim.sign(vec![(&key, book(14, MINE))]);
     assert!(sim.block(200, txs).receipts[0].ok);
     let id = sim.chain.kernel.house.next_round - 1;
     for _ in 0..100 {
         sim.block(200, vec![]);
-        if sim.chain.houses.shared(id).is_some_and(|s| {
-            matches!(s.stage, Joining::Climb { .. }) && (1..14).contains(&s.rung)
-        }) {
+        if sim
+            .chain
+            .houses
+            .shared(id)
+            .is_some_and(|s| matches!(s.stage, Joining::Climb { .. }) && (1..14).contains(&s.rung))
+        {
             let txs = sim.sign(vec![(&key, step_off(id))]);
             let out = sim.block(200, txs);
             assert_eq!(out.receipts[0].why, "house/not-now");
             assert!(sim.chain.houses.round(id).is_some());
+            assert_eq!(sim.chain.kernel.accounts[&who].mine, before - MINE);
             return;
         }
     }
     panic!("the test stair never reached a tread before the automatic target");
+}
+
+#[test]
+fn a_manual_step_off_does_not_cancel_an_automatic_stake() {
+    let mut sim = sim();
+    let key = sim.local.player_key(0);
+    let who = account(&key);
+    let before = sim.chain.kernel.accounts[&who].mine;
+    let txs = sim.sign(vec![(
+        &key,
+        Call::HouseBet(HouseBet {
+            game: EVERMORE,
+            bets: vec![
+                Bet {
+                    kind: evermore::MANUAL,
+                    amount: MINE,
+                },
+                Bet {
+                    kind: 14,
+                    amount: 2 * MINE,
+                },
+            ],
+        }),
+    )]);
+    assert!(sim.block(200, txs).receipts[0].ok);
+    let id = sim.chain.kernel.house.next_round - 1;
+    for _ in 0..100 {
+        sim.block(200, vec![]);
+        if sim
+            .chain
+            .houses
+            .shared(id)
+            .is_some_and(|s| matches!(s.stage, Joining::Climb { .. }) && (1..13).contains(&s.rung))
+        {
+            break;
+        }
+    }
+    let txs = sim.sign(vec![(&key, step_off(id))]);
+    assert!(sim.block(200, txs).receipts[0].ok);
+    let off = sim.chain.houses.shared(id).unwrap().rung;
+    let round = sim
+        .chain
+        .houses
+        .round(id)
+        .expect("the automatic stake still rides");
+    assert_eq!(ladder_read(&round.shown), Some((None, Some(off))));
+    assert_eq!(sim.chain.kernel.accounts[&who].mine, before - 3 * MINE);
+    let replay = sim.sign(vec![(&key, step_off(id))]);
+    assert_eq!(sim.block(200, replay).receipts[0].why, "house/not-now");
+    for _ in 0..(TOP + 2) {
+        if sim.chain.houses.round(id).is_none() {
+            break;
+        }
+        sim.block(200, vec![]);
+    }
+    let record = &sim.chain.houses.recent(&who)[0];
+    assert_eq!(record.id, id);
+    let (fell, recorded_off) = ladder_read(&record.outcome).unwrap();
+    assert_eq!(recorded_off, Some(off));
+    assert_eq!(record.returns[0], at(MINE, off));
+    assert_eq!(
+        record.returns[1],
+        if fell.is_some_and(|f| f <= 14) {
+            0
+        } else {
+            at(2 * MINE, 14)
+        }
+    );
+    assert_eq!(
+        sim.chain.kernel.accounts[&who].mine,
+        before - 3 * MINE + record.returns.iter().sum::<u128>()
+    );
+}
+
+#[test]
+fn an_automatic_stake_can_finish_before_the_manual_stake() {
+    let mut sim = sim();
+    let key = sim.local.player_key(0);
+    let who = account(&key);
+    let before = sim.chain.kernel.accounts[&who].mine;
+    let txs = sim.sign(vec![(
+        &key,
+        Call::HouseBet(HouseBet {
+            game: EVERMORE,
+            bets: vec![
+                Bet {
+                    kind: 1,
+                    amount: 2 * MINE,
+                },
+                Bet {
+                    kind: evermore::MANUAL,
+                    amount: MINE,
+                },
+            ],
+        }),
+    )]);
+    assert!(sim.block(200, txs).receipts[0].ok);
+    let id = sim.chain.kernel.house.next_round - 1;
+    for _ in 0..100 {
+        sim.block(200, vec![]);
+        if sim.chain.houses.shared(id).is_some_and(|s| s.rung >= 1) {
+            break;
+        }
+    }
+    assert!(
+        sim.chain.houses.round(id).is_some(),
+        "the manual stake still rides"
+    );
+    let txs = sim.sign(vec![(&key, step_off(id))]);
+    assert!(sim.block(200, txs).receipts[0].ok);
+    let record = &sim.chain.houses.recent(&who)[0];
+    let (_, off) = ladder_read(&record.outcome).unwrap();
+    assert_eq!(
+        record.returns,
+        vec![at(2 * MINE, 1), at(MINE, off.unwrap())]
+    );
+    assert_eq!(
+        sim.chain.kernel.accounts[&who].mine,
+        before - 3 * MINE + record.returns.iter().sum::<u128>()
+    );
 }
 
 #[test]
@@ -339,18 +499,293 @@ fn the_next_window_is_measured_from_the_end_of_the_previous_stair() {
     let txs = sim.sign(vec![(&key, book(1, MINE))]);
     assert!(sim.block(200, txs).receipts[0].ok);
     let first = sim.chain.kernel.house.next_round - 1;
-    let ended = loop {
-        sim.block(200, vec![]);
-        if sim.chain.houses.shared(first).is_some_and(|s| matches!(s.stage, Joining::Ended { .. })) {
-            break sim.chain.kernel.time_ms;
-        }
-    };
+    let ended = finish_stair(&mut sim, first);
     let txs = sim.sign(vec![(&key, book(1, MINE))]);
     assert!(sim.block(2_000, txs).receipts[0].ok);
     let second = sim.chain.kernel.house.next_round - 1;
     assert_eq!(
         sim.chain.houses.shared(second).unwrap().stage,
-        Joining::Open { until_ms: ended + 15_000 },
+        Joining::Open {
+            until_ms: ended + 15_000
+        },
         "the next window began when the preceding stair ended"
+    );
+}
+
+#[test]
+fn a_complete_cycle_opens_at_the_end_and_an_empty_window_waits_for_a_book() {
+    let mut sim = sim();
+    let keys: Vec<_> = (0..4).map(|i| sim.local.player_key(i)).collect();
+    assert_eq!(
+        sim.chain.houses.cycle(EVERMORE),
+        Some(&LadderCycle::Waiting)
+    );
+    let txs = sim.sign(vec![(&keys[0], book(1, MINE))]);
+    assert!(sim.block(200, txs).receipts[0].ok);
+    let first = sim.chain.kernel.house.next_round - 1;
+    assert_eq!(
+        sim.chain.houses.cycle(EVERMORE),
+        Some(&LadderCycle::Open {
+            until_ms: sim.time_ms + 5_000,
+            shared: Some(first)
+        })
+    );
+    let ended = finish_stair(&mut sim, first);
+    let deadline = ended + 15_000;
+    assert_eq!(
+        sim.chain.houses.cycle(EVERMORE),
+        Some(&LadderCycle::Open {
+            until_ms: deadline,
+            shared: None
+        })
+    );
+    let restored = mine_house::Houses::decode(&sim.chain.houses.encode()).unwrap();
+    assert_eq!(restored.cycle(EVERMORE), sim.chain.houses.cycle(EVERMORE));
+    let bets = [
+        vec![Bet {
+            kind: evermore::MANUAL,
+            amount: MINE,
+        }],
+        vec![Bet {
+            kind: 14,
+            amount: MINE,
+        }],
+        vec![
+            Bet {
+                kind: evermore::MANUAL,
+                amount: MINE,
+            },
+            Bet {
+                kind: 14,
+                amount: 2 * MINE,
+            },
+        ],
+    ];
+    let balances: Vec<_> = keys[..3]
+        .iter()
+        .map(|key| sim.chain.kernel.accounts[&account(key)].mine)
+        .collect();
+    let txs = sim.sign(
+        (0..3)
+            .map(|i| {
+                (
+                    &keys[i],
+                    Call::HouseBet(HouseBet {
+                        game: EVERMORE,
+                        bets: bets[i].clone(),
+                    }),
+                )
+            })
+            .collect(),
+    );
+    let out = sim.block(200, txs);
+    assert!(
+        out.receipts.iter().all(|receipt| receipt.ok),
+        "{:?}",
+        out.receipts
+    );
+    let shared = sim.chain.kernel.house.next_round - 3;
+    let ids = [shared, shared + 1, shared + 2];
+    assert_eq!(
+        sim.chain.houses.shared(shared).unwrap().stage,
+        Joining::Open { until_ms: deadline }
+    );
+    assert_eq!(sim.chain.kernel.house_shared[&shared].books, 3);
+    for id in ids {
+        assert_eq!(sim.chain.houses.round(id).unwrap().shared, Some(shared));
+    }
+    while sim.time_ms + 200 < deadline {
+        sim.block(200, vec![]);
+        assert!(matches!(
+            sim.chain.houses.shared(shared).unwrap().stage,
+            Joining::Open { .. }
+        ));
+    }
+    let txs = sim.sign(vec![(&keys[3], book(1, MINE))]);
+    let close = sim.block(200, txs);
+    assert_eq!(sim.time_ms, deadline);
+    assert_eq!(close.receipts[0].why, "house/not-now");
+    assert_eq!(
+        sim.chain.houses.cycle(EVERMORE),
+        Some(&LadderCycle::Climb { shared })
+    );
+    assert_eq!(sim.chain.houses.shared(shared).unwrap().rung, 0);
+    let next_end = finish_stair(&mut sim, shared);
+    for i in 0..3 {
+        let who = account(&keys[i]);
+        let record = sim
+            .chain
+            .houses
+            .recent(&who)
+            .iter()
+            .find(|r| r.id == ids[i])
+            .unwrap();
+        assert_eq!(record.bets, bets[i]);
+        assert_eq!(
+            Some(record.returns.clone()),
+            evermore::Evermore.settle(&bets[i], &record.outcome)
+        );
+        assert_eq!(
+            sim.chain.kernel.accounts[&who].mine,
+            balances[i] - bets[i].iter().map(|b| b.amount).sum::<u128>()
+                + record.returns.iter().sum::<u128>()
+        );
+    }
+    while sim.time_ms < next_end + 15_000 {
+        sim.block(200, vec![]);
+    }
+    assert_eq!(
+        sim.chain.houses.cycle(EVERMORE),
+        Some(&LadderCycle::Waiting)
+    );
+    sim.block(2_000, vec![]);
+    assert_eq!(
+        sim.chain.houses.cycle(EVERMORE),
+        Some(&LadderCycle::Waiting)
+    );
+    let held = sim.chain.kernel.accounts[&account(&keys[3])].mine;
+    let txs = sim.sign(vec![(&keys[3], book(1, held + MINE))]);
+    assert!(!sim.block(200, txs).receipts[0].ok);
+    assert_eq!(
+        sim.chain.houses.cycle(EVERMORE),
+        Some(&LadderCycle::Waiting)
+    );
+    let txs = sim.sign(vec![(&keys[3], book(1, MINE))]);
+    assert!(sim.block(200, txs).receipts[0].ok);
+    let new_round = sim.chain.kernel.house.next_round - 1;
+    assert_eq!(
+        sim.chain.houses.cycle(EVERMORE),
+        Some(&LadderCycle::Open {
+            until_ms: sim.time_ms + 5_000,
+            shared: Some(new_round)
+        })
+    );
+    assert_eq!(
+        sim.chain.houses.shared(new_round).unwrap().stage,
+        Joining::Open {
+            until_ms: sim.time_ms + 5_000
+        }
+    );
+    let idle_deadline = sim.time_ms + 5_000;
+    while sim.time_ms + 200 < idle_deadline {
+        sim.block(200, vec![]);
+        assert!(matches!(
+            sim.chain.houses.shared(new_round).unwrap().stage,
+            Joining::Open { .. }
+        ));
+    }
+    sim.block(200, vec![]);
+    assert_eq!(sim.time_ms, idle_deadline);
+    assert_eq!(
+        sim.chain.houses.cycle(EVERMORE),
+        Some(&LadderCycle::Climb { shared: new_round })
+    );
+}
+
+#[test]
+fn a_winner_can_settle_before_a_hedging_mixed_book_finishes() {
+    let mut sim = sim();
+    let a = sim.local.player_key(0);
+    let b = sim.local.player_key(1);
+    let hedge = Call::HouseBet(HouseBet {
+        game: EVERMORE,
+        bets: vec![
+            Bet {
+                kind: evermore::FALL_BEFORE_1_5,
+                amount: 57 * MINE / 100,
+            },
+            Bet {
+                kind: 15,
+                amount: MINE,
+            },
+        ],
+    });
+    let txs = sim.sign(vec![(&a, book(2, MINE)), (&b, hedge)]);
+    let out = sim.block(200, txs);
+    assert!(out.receipts.iter().all(|r| r.ok), "{:?}", out.receipts);
+    let shared = sim.chain.kernel.house.next_round - 2;
+    assert_eq!(
+        sim.chain.kernel.house_shared[&shared].exposure,
+        6 * MINE / 100
+    );
+    for _ in 0..100 {
+        sim.block(200, vec![]);
+        if sim.chain.houses.round(shared).is_none() {
+            break;
+        }
+    }
+    let record = sim
+        .chain
+        .houses
+        .recent(&account(&a))
+        .iter()
+        .find(|r| r.id == shared)
+        .unwrap();
+    assert_eq!(record.returns, vec![106 * MINE / 100]);
+    assert!(
+        sim.chain.houses.round(shared + 1).is_some(),
+        "the mixed book still holds its fall bet"
+    );
+    let c = sim.local.player_key(2);
+    let txs = sim.sign(vec![(&c, book(1, MINE))]);
+    assert_eq!(sim.block(200, txs).receipts[0].why, "house/not-now");
+}
+
+#[test]
+fn a_gap_returns_the_open_ladder_whole_and_the_cycle_accepts_a_fresh_book() {
+    let mut sim = sim();
+    let a = sim.local.player_key(0);
+    let b = sim.local.player_key(1);
+    let before_a = sim.chain.kernel.accounts[&account(&a)].mine;
+    let before_b = sim.chain.kernel.accounts[&account(&b)].mine;
+    let txs = sim.sign(vec![(&a, book(14, MINE)), (&b, book(24, 2 * MINE))]);
+    assert!(sim.block(200, txs).receipts.iter().all(|r| r.ok));
+    let id = sim.chain.kernel.house.next_round - 2;
+    assert_eq!(sim.chain.kernel.house_shared[&id].books, 2);
+    let gap = sim.chain.kernel.params.gap_ms;
+    sim.block(gap + 1, vec![]);
+    assert!(!sim.chain.kernel.house_shared.contains_key(&id));
+    assert_eq!(sim.chain.kernel.accounts[&account(&a)].mine, before_a);
+    assert_eq!(sim.chain.kernel.accounts[&account(&b)].mine, before_b);
+    sim.block(200, vec![]);
+    assert!(sim.chain.houses.shared(id).is_none());
+    assert_eq!(
+        sim.chain.houses.cycle(EVERMORE),
+        Some(&LadderCycle::Waiting)
+    );
+    let txs = sim.sign(vec![(&a, book(1, MINE))]);
+    assert!(sim.block(200, txs).receipts[0].ok);
+    let fresh = sim.chain.kernel.house.next_round - 1;
+    assert_eq!(
+        sim.chain.houses.cycle(EVERMORE),
+        Some(&LadderCycle::Open {
+            until_ms: sim.time_ms + 5_000,
+            shared: Some(fresh),
+        })
+    );
+}
+
+#[test]
+fn a_window_across_the_a2_hour_keeps_open_exposure_and_counts_new_growth() {
+    let mut sim = sim();
+    let a = sim.local.player_key(0);
+    let b = sim.local.player_key(1);
+    let hour_end = sim.chain.kernel.params.genesis_ms + 3_600_000;
+    sim.block(hour_end - sim.time_ms - 1_000, vec![]);
+    let txs = sim.sign(vec![(&a, book(1, MINE))]);
+    assert!(sim.block(200, txs).receipts[0].ok);
+    let id = sim.chain.kernel.house.next_round - 1;
+    let first = sim.chain.kernel.house_shared[&id].exposure;
+    assert_eq!(first, 3 * MINE / 100);
+    let txs = sim.sign(vec![(&b, book(2, MINE))]);
+    assert!(sim.block(1_000, txs).receipts[0].ok);
+    let shared = &sim.chain.kernel.house_shared[&id];
+    assert_eq!(shared.books, 2);
+    assert_eq!(shared.exposure, 9 * MINE / 100);
+    assert_eq!(sim.chain.kernel.house.open_profit, shared.exposure);
+    assert_eq!(sim.chain.kernel.house.hour_profit, shared.exposure - first);
+    assert_eq!(
+        sim.chain.kernel.house_tables[&EVERMORE].hour_profit,
+        shared.exposure - first
     );
 }

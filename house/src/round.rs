@@ -162,8 +162,7 @@ pub fn quote_by(g: &dyn Game, bets: &[Bet]) -> Result<Quote, &'static str> {
     let Worst {
         most_stake,
         max_profit,
-    } = struck_worst(g, bets, stake, g.worst(bets).ok_or("house/stake")?)
-        .ok_or("house/stake")?;
+    } = struck_worst(g, bets, stake, g.worst(bets).ok_or("house/stake")?).ok_or("house/stake")?;
     if most_stake < stake
         || most_stake > MOST_STAKE
         || most_stake
@@ -286,7 +285,12 @@ pub fn has_lightning(g: &dyn Game, bets: &[Bet]) -> bool {
 /// A book settled on a drawn outcome with its round's strikes (`draw::strikes`), by its game's
 /// rule: what the chain pays a book with lightning, and what the page and anyone holding the seed
 /// work out again.
-pub fn settle_struck(g: &dyn Game, bets: &[Bet], outcome: &[u8], strikes: &[u32]) -> Option<Settled> {
+pub fn settle_struck(
+    g: &dyn Game,
+    bets: &[Bet],
+    outcome: &[u8],
+    strikes: &[u32],
+) -> Option<Settled> {
     let s = settle_by(g, bets, outcome)?;
     Some(Settled {
         returns: strike_returns(bets, &multiples(g, bets, strikes), s.returns)?,
@@ -299,10 +303,8 @@ pub fn quote(game: GameId, bets: &[Bet]) -> Result<Quote, &'static str> {
     quote_by(games::game(game).ok_or("house/no-such-game")?, bets)
 }
 
-/// What a book of a shared round returns on each outcome of its game's one draw, its stake
-/// included, in the order of [`Game::outcomes`]: what the kernel sums over the books it accepts
-/// to work out the round's exposure (`TxBody::HouseBet::returns`). `None` for a game of more
-/// than one draw, or a book that does not check.
+/// What a shared book can return on each final outcome and each declared intermediate case, its
+/// stake included. The kernel sums these in order over accepted books to reserve the exposure.
 pub fn returns_on(g: &dyn Game, bets: &[Bet]) -> Option<Vec<u128>> {
     check(g, bets).ok()?;
     let outcomes = g.outcomes();
@@ -312,14 +314,16 @@ pub fn returns_on(g: &dyn Game, bets: &[Bet]) -> Option<Vec<u128>> {
     // With every table struck at its largest multiple: the books of a shared round share one
     // strike, so the sum of these is what they can win together at worst.
     let most = largest(g, bets);
-    outcomes
+    let mut returns: Vec<u128> = outcomes
         .iter()
         .map(|o| {
             strike_returns(bets, &most, g.settle(bets, o)?)?
                 .iter()
                 .try_fold(0u128, |a, r| a.checked_add(*r))
         })
-        .collect()
+        .collect::<Option<_>>()?;
+    returns.extend(g.shared_prefix_returns(bets)?);
+    Some(returns)
 }
 
 /// The exposure of books that watch one outcome together, as the kernel holds it when they
@@ -382,7 +386,12 @@ pub fn play(game: GameId, round: u64, bets: &[Bet], seed: &Hash) -> Option<Settl
 /// A whole round of one draw by a game's rules, as the chain plays it: its strikes drawn from the
 /// seed if any bet has lightning, its draw, and the book settled on it with the strikes applied.
 /// With the strikes it drew.
-pub fn play_struck(g: &dyn Game, round: u64, bets: &[Bet], seed: &Hash) -> Option<(Settled, Vec<u32>)> {
+pub fn play_struck(
+    g: &dyn Game,
+    round: u64,
+    bets: &[Bet],
+    seed: &Hash,
+) -> Option<(Settled, Vec<u32>)> {
     let strikes = if has_lightning(g, bets) {
         crate::draw::strikes(seed, round, g.tempers())
     } else {
