@@ -126,3 +126,45 @@ fn a_head_sent_a_byte_at_a_time_is_cut_off_at_one_deadline() {
     }
     assert!(began.elapsed() < Duration::from_secs(13));
 }
+
+fn tcp_gateway() -> u16 {
+    let local = Local {
+        validators: 4,
+        players: 4,
+        base_port: 0,
+        hosts: Vec::new(),
+        house_min: false,
+        window_ms: None,
+        start_ms: 1_800_000_000_000,
+        tick_ms: 60_000,
+        delay_steps: 300,
+        ceremony_blocks: 30,
+        takeover_blocks: 10,
+    };
+    let hub = Hub::new(Sim::new(local).chain.clone());
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    hub.serve(listener);
+    port
+}
+
+/// The TCP front's request lines are bounded (`hub::MAX_LINE`): a line past it ends the
+/// connection, so one connection cannot make the gateway hold an unbounded line in memory.
+#[test]
+fn a_tcp_request_line_is_bounded() {
+    let port = tcp_gateway();
+    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+    // Whitespace alone parses to nothing; a line far past any bound is closed unread.
+    let mut oversize = vec![b' '; 1024 * 1024];
+    oversize.push(b'\n');
+    stream.write_all(&oversize).unwrap();
+    stream.write_all(b"{\"t\":\"describe\"}\n").unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut buf = [0u8; 4096];
+    match stream.read(&mut buf) {
+        Ok(0) | Err(_) => {}
+        Ok(n) => panic!("the gateway answered a line past MAX_LINE: {:?}", &buf[..n]),
+    }
+}
