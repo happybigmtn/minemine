@@ -22,3 +22,4 @@ rand.workspace = true
 
 [dev-dependencies]
 commonware-utils.workspace = true
+proptest.workspace = true

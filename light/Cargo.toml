@@ -14,3 +14,8 @@ commonware-consensus.workspace = true
 commonware-cryptography.workspace = true
 commonware-parallel.workspace = true
 rand.workspace = true
+
+[dev-dependencies]
+commonware-codec.workspace = true
+commonware-utils.workspace = true
+proptest.workspace = true

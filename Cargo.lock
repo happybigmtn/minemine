@@ -1903,6 +1903,7 @@ dependencies = [
  "mine-node",
  "mine-registry",
  "mine-table",
+ "proptest",
  "rand 0.10.3",
 ]
 
@@ -1929,12 +1930,15 @@ version = "0.1.0"
 name = "mine-light"
 version = "0.1.0"
 dependencies = [
+ "commonware-codec",
  "commonware-consensus",
  "commonware-cryptography",
  "commonware-parallel",
+ "commonware-utils",
  "mine-core",
  "mine-node",
  "mine-registry",
+ "proptest",
  "rand 0.10.3",
 ]
 
