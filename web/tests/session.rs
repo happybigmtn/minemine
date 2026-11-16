@@ -250,6 +250,45 @@ fn until_opening(s: &mut Seated) -> Json {
 }
 
 #[test]
+fn a_certificate_replayed_for_an_older_block_is_not_reported_again() {
+    let mut world = World::new(local());
+    let player = world.sim.local.player_key(0);
+    let mut page = Page::new(&world.anchor(), &key_hex(&player)).unwrap();
+    page.describe(&world.description().canonical()).unwrap();
+    let sub = Subscription {
+        on: true,
+        full: true,
+        watch: page.0.watch(),
+        ..Subscription::default()
+    };
+    let older_block = world.step(Vec::new(), true);
+    let older = block_message(&older_block, &sub);
+    let nonce = world.sim.chain.kernel.accounts
+        [&mine_kernel::AccountId(key_of(&player.public_key()))]
+        .nonce;
+    let enter = Json::parse(&page.enter(0, nonce)).unwrap();
+    let enter = Tx::decode(&parse_hex(field(&enter, &["tx"]).as_str().unwrap()).unwrap()).unwrap();
+    let newer_block = world.step(vec![enter], true);
+    let newer = block_message(&newer_block, &sub);
+
+    let taken = blocks(&page.block(&newer.canonical()));
+    assert_eq!(taken.len(), 1);
+    assert_eq!(
+        field(&taken[0], &["height"]).as_int(),
+        Some(older_block.block.height as i64 + 1)
+    );
+    let again = Json::parse(&page.block(&older.canonical())).unwrap();
+    assert_eq!(field(&again, &["status"]).as_str(), Some("final"));
+    assert!(
+        field(&again, &["blocks"]).as_arr().unwrap().is_empty(),
+        "an older certificate is not a new final block: {again:?}"
+    );
+    let (height, account) = page.0.account().unwrap();
+    assert_eq!(height, newer_block.block.height);
+    assert_eq!(account.nonce, nonce + 1);
+}
+
+#[test]
 fn a_seat_opens_only_the_round_its_proven_leaf_shows_open() {
     let mut s = seated();
     // While betting is open, a gateway says round 0 is opening, and then round 3: in the

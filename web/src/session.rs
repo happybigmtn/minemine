@@ -565,6 +565,9 @@ pub struct Session {
     table: Option<Following>,
     /// The account as last proven, with the height.
     account: Option<(u64, AccountHead)>,
+    /// The newest height a checked block was made for: a certificate for an older one was
+    /// already reported, or can only be a replay of one.
+    reported: u64,
     held: BTreeMap<String, (Block, Json)>,
     seq: u64,
     /// What this seat has sealed in the sealed phase in play.
@@ -738,6 +741,7 @@ impl Session {
             entering: None,
             table: None,
             account: None,
+            reported: 0,
             held: BTreeMap::new(),
             seq: 0,
             sealing: None,
@@ -1481,12 +1485,20 @@ impl Session {
         let newest = chain.first().map_or(0, |(b, _)| b.height);
         self.held.retain(|_, (b, _)| b.height > newest);
         chain.reverse();
-        Ok(Taken::Final(
-            chain
-                .into_iter()
-                .map(|(block, message)| self.check(&block, &message))
-                .collect(),
-        ))
+        let chain: Vec<_> = chain
+            .into_iter()
+            .filter(|(block, _)| block.height > self.reported)
+            .collect();
+        let blocks: Vec<_> = chain
+            .into_iter()
+            .map(|(block, message)| self.check(&block, &message))
+            .collect();
+        self.reported = blocks
+            .iter()
+            .map(|block| block.height)
+            .max()
+            .unwrap_or(self.reported);
+        Ok(Taken::Final(blocks))
     }
 
     /// A leaf the message says it proves under this block's root, by the key the session
