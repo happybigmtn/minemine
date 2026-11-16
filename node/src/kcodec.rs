@@ -1086,7 +1086,7 @@ fn market_from(r: &mut Reader<'_>) -> Option<Market> {
 }
 
 /// How many rule-bound accounts the globals leaf carries a balance for (`State::rule`).
-const RULE_ACCOUNTS: usize = 9;
+const RULE_ACCOUNTS: usize = 11;
 
 /// A stake's leaf.
 pub fn stake(s: &Stake) -> Vec<u8> {

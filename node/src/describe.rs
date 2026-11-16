@@ -79,7 +79,9 @@ pub fn forward(p: &Params) -> Json {
         ("dayMs", n(f.day_ms)),
         ("lifeDays", n(f.life_days)),
         ("bankBlocks", n(f.bank_blocks)),
-        ("allMine", amount(p.all_mine)),
+        // The whole supply a price is quoted against (GDD 9.1, decision 143): `all_mine` beside
+        // the house's genesis allocation.
+        ("allMine", amount(p.all_mine + p.house.allocation)),
     ])
 }
 
@@ -95,6 +97,8 @@ pub fn params(p: &Params) -> Json {
         ("genesisMs", Json::from(p.genesis_ms.to_string())),
         ("epochMs", Json::from(p.epoch_ms.to_string())),
         ("dayEpochs", Json::from(p.day_epochs.to_string())),
+        ("investorsMine", amount(p.investors_mine)),
+        ("teamMine", amount(p.team_mine)),
         ("forward", forward(p)),
         (
             "house",
