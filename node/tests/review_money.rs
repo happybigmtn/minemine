@@ -479,6 +479,19 @@ fn the_kernels_invariants_are_checked_in_release() {
     sim.block(200, vec![]);
 }
 
+/// The same breach stops the block inside `Chain::execute` itself, not only through `Sim`'s
+/// after-the-fact `check_state`: the simulation's own check is off here, so only the check
+/// `execute` runs on every block can catch it. The kernel's own check runs only in debug builds,
+/// so this is the release validators' only guard.
+#[test]
+#[should_panic(expected = "kernel invariant broken")]
+fn execute_checks_the_kernel_invariants_in_release() {
+    let mut sim = sim(false);
+    sim.check_kernel = false;
+    sim.chain.kernel.house.open_profit += 1;
+    sim.block(200, vec![]);
+}
+
 static BOLTS: Registry = Registry(&[&Roulette, &DragonTiger, &bolt::Bolt]);
 
 /// Lightning through the node: books of the fixture `Bolt` in blocks of four, every round's
