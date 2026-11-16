@@ -128,6 +128,63 @@ fn a_page_bets_reads_the_house_and_settles_its_edge_from_proven_leaves() {
         over.get("cost").and_then(Json::as_str),
         Some("100000000000000000")
     );
+    // The page's replay with the strike (the chain digest's finding 4): DAY STRUCK 5 and DAY 1 at
+    // 1 MINE each, struck x5, ridden on DAY and won, then taken. The struck bet is worth 5 x 1.71
+    // after the first flip and rides at 5 x 7/200 a unit; the round's C is the acceptance's and both
+    // rides', the struck one's at x5; it returns 5 x 3.35 and 3.84.
+    let pair = r#"[{"kind":101,"amount":"5000000000000000000"},{"kind":1,"amount":"1000000000000000000"}]"#;
+    let first = Json::parse(&Page::casino_equinox_struck(pair, "0x00", "[5]")).unwrap();
+    assert_eq!(first.get("strike"), Some(&Json::Int(5)));
+    let lamps = first.get("lamps").unwrap().as_arr().unwrap();
+    assert_eq!(lamps[0].get("struck"), Some(&Json::Bool(true)));
+    assert_eq!(
+        lamps[0].get("worth").and_then(Json::as_str),
+        Some(
+            (5u128 * 5 * 10u128.pow(18) * 171 / 100)
+                .to_string()
+                .as_str()
+        )
+    );
+    assert_eq!(
+        lamps[0].get("rideEdge").and_then(Json::as_str),
+        Some("7/40")
+    );
+    // Without the strike the same round reads unstruck, which is what the page reported before.
+    let plain = Json::parse(&Page::casino_equinox(pair, "0x00")).unwrap();
+    assert_eq!(
+        plain.get("lamps").unwrap().as_arr().unwrap()[0]
+            .get("worth")
+            .and_then(Json::as_str),
+        Some((5u128 * 10u128.pow(18) * 171 / 100).to_string().as_str())
+    );
+    assert_eq!(
+        Page::casino_equinox_struck(pair, "0x00", "[]"),
+        Page::casino_equinox(pair, "0x00")
+    );
+    let taken = Json::parse(&Page::casino_equinox_struck(pair, "0x00110010ff", "[5]")).unwrap();
+    let mine = 10u128.pow(18);
+    let want_c = 5 * mine * 253 / 10_000 + mine / 50 + 5 * mine * 7 / 40 + mine / 25;
+    assert_eq!(taken.get("done"), Some(&Json::Bool(true)));
+    assert_eq!(
+        taken.get("cost").and_then(Json::as_str),
+        Some(want_c.to_string().as_str())
+    );
+    assert_eq!(
+        taken.get("returned").and_then(Json::as_str),
+        Some(
+            (5 * 5 * mine * 335 / 100 + mine * 384 / 100)
+                .to_string()
+                .as_str()
+        )
+    );
+    // A strike that is not a list of multiples, or more of them than the game has tables, is an
+    // error, not a round.
+    for bad in ["5", "[-1]", "[2,3]", "x"] {
+        assert!(Json::parse(&Page::casino_equinox_struck(pair, "0x00", bad))
+            .unwrap()
+            .get("error")
+            .is_some());
+    }
     assert!(Json::parse(&Page::casino_equinox("[]", "0x00"))
         .unwrap()
         .get("error")

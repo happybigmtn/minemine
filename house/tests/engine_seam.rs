@@ -204,7 +204,8 @@ fn every_bets_c_is_its_par_sheet_edge_exactly() {
                 assert_eq!(q.stake, stake);
                 // The best win: `pays` to 1, or exactly its ratio where it is not a whole one
                 // (Evermore's treads).
-                // Equinox's bets may all be ridden by hand to the top rung, ×836.68.
+                // Equinox's bets may all be ridden by hand to the top rung, ×836.68; its struck
+                // flips to the struck ladder's top, ×189.57, reserved at its largest strike, ×5.
                 // A bet with lightning: its best win struck at its table's largest multiple
                 // (Vane's STRUCK and STORM sides, `docs/build/par/vane.md`).
                 let g = games::game(game).unwrap();
@@ -213,10 +214,13 @@ fn every_bets_c_is_its_par_sheet_edge_exactly() {
                     .and_then(|t| g.tempers().get(t))
                     .map(|l| u128::from(l.largest()));
                 let best = match e.ratio {
+                    _ if game == games::EQUINOX && e.wager == "equinox-struck" => {
+                        5 * (stake * 18_957 / 100) - stake
+                    }
+                    _ if game == games::EQUINOX => stake * 83_668 / 100 - stake,
                     Some((n, d)) if largest.is_some() => {
                         (stake + stake * n / d) * largest.unwrap() - stake
                     }
-                    _ if game == games::EQUINOX => stake * 83_668 / 100 - stake,
                     Some((n, d)) => stake * n / d,
                     None => stake * e.pays,
                 };
