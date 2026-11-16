@@ -390,6 +390,43 @@ fn the_gateways_standing_names_no_account_counts_only_players_and_is_worked_out_
 }
 
 #[test]
+fn a_buy_in_waiting_for_a_seat_or_refused_still_leaves_the_market_proven() {
+    let mut t = Trader::new();
+    // A buy-in the chain refuses: signed at a nonce that is not the account's. The hold's
+    // leaf is proven absent in the block that carried it, so nothing waits for a seat.
+    let signed = t.page.enter(0, t.nonce() + 1);
+    let block = t.next(vec![Trader::tx(&signed)], |_| {});
+    let verdict = &field(&block, &["mine"]).as_arr().unwrap()[0];
+    assert_eq!(field(verdict, &["kind"]).as_str(), Some("enter"));
+    assert_eq!(field(verdict, &["ok"]).as_bool(), Some(false));
+    assert_eq!(field(verdict, &["proven"]).as_bool(), Some(true));
+    // The market was proven in that same block, and the buy-in is done waiting.
+    assert!(
+        field(&block, &["island", "forward", "price"]).as_str().is_some(),
+        "{block:?}"
+    );
+    assert_eq!(t.page.0.watch().len(), 5);
+
+    // A buy-in that waits for a seat: alone in its lobby it holds until released. While it
+    // waits the market's leaves are still watched and proven, so the Trade page is not blind.
+    let signed = t.page.enter(0, t.nonce());
+    let block = t.next(vec![Trader::tx(&signed)], |_| {});
+    let verdict = &field(&block, &["mine"]).as_arr().unwrap()[0];
+    assert_eq!(field(verdict, &["ok"]).as_bool(), Some(true));
+    assert_eq!(field(verdict, &["proven"]).as_bool(), Some(true));
+    let watch = t.page.0.watch();
+    assert_eq!(watch.len(), 7, "account, hold, counters, and the market's four");
+    assert!(watch.contains(&forward_key()) && watch.contains(&globals_key()));
+    for _ in 0..3 {
+        let block = t.next(Vec::new(), |_| {});
+        assert!(
+            field(&block, &["island", "forward", "price"]).as_str().is_some(),
+            "{block:?}"
+        );
+    }
+}
+
+#[test]
 fn the_gateways_market_read_keeps_the_forwards_path_and_the_banks_trades_as_blocks_arrive() {
     let mut t = Trader::new();
     let before = ask(&t.world, "market", std::time::Instant::now());

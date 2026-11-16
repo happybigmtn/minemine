@@ -105,8 +105,10 @@ pub struct Subscription {
 /// each Renew, Revoke or change of owners.
 pub const PASSKEY_SUBMIT_READS: u32 = 10;
 
-/// The most leaves one subscription may watch.
-pub const MAX_WATCH: usize = 6;
+/// The most leaves one subscription may watch. A session that waits on a buy-in and watches
+/// the market names seven: its account, the hold and the table counters, and the market's
+/// four.
+pub const MAX_WATCH: usize = 8;
 
 /// The most bytes of one request line on the TCP front, as [`ws::MAX_MESSAGE`] bounds a
 /// WebSocket message: a request is a few hundred bytes, and a line past this ends the

@@ -367,6 +367,11 @@ struct Rake {
 struct Entering {
     lobby: Lobby,
     secret: Hash,
+    /// The nonce the buy-in was signed with: the heat's number, so a refused transaction can
+    /// be told from a newer buy-in's.
+    nonce: u64,
+    /// The last height it may land at, if its signer set one.
+    until: Option<u64>,
     /// The last block that proved the buy-in held, and the table layer's count of tables
     /// seated so far as that block proved it.
     held_at: Option<(u64, u64)>,
@@ -1185,11 +1190,6 @@ impl Session {
     pub fn enter_game(&mut self, tier: u8, nonce: u64, game: Option<GameId>) -> Signed {
         let secret = self.secret(nonce);
         let lobby = Lobby { tier, room: 0 };
-        self.entering = Some(Entering {
-            lobby,
-            secret,
-            held_at: None,
-        });
         self.table = None;
         self.seq = 0;
         let commit = Commit {
@@ -1202,7 +1202,15 @@ impl Session {
             pinned: self.light.rules_hash(),
             game,
         };
-        self.sign(nonce, call, "enter", nonce)
+        let signed = self.sign(nonce, call, "enter", nonce);
+        self.entering = Some(Entering {
+            lobby,
+            secret,
+            nonce,
+            until: signed.until,
+            held_at: None,
+        });
+        signed
     }
 
     /// Take up a heat this account bought into with nonce `heat` before the page was loaded.
@@ -1210,6 +1218,8 @@ impl Session {
         self.entering = Some(Entering {
             lobby: Lobby { tier, room: 0 },
             secret: self.secret(heat),
+            nonce: heat,
+            until: None,
             held_at: None,
         });
     }
@@ -1690,6 +1700,15 @@ impl Session {
                 e.held_at = None;
             }
         }
+        // A buy-in that can never land now: its last height has passed and this block proves
+        // no hold for it. Nothing waits for a seat, so nothing keeps watching for one.
+        if hold == Some(false)
+            && self
+                .entering
+                .is_some_and(|e| e.until.is_some_and(|u| height > u))
+        {
+            self.entering = None;
+        }
 
         // This account's transactions in the block, each with how it fared.
         let acts_proven = self.acts_proven(block, &receipts, previous.as_ref(), &out, height);
@@ -1746,6 +1765,15 @@ impl Session {
                 Call::First { .. } => ("first", said.as_ref().map(|s| s.0), false),
                 _ => ("transfer", said.as_ref().map(|s| s.0), false),
             };
+            // A buy-in this block refused is no longer waiting for a seat: the hold's leaf is
+            // proven absent in the block that carried it.
+            if kind == "enter"
+                && ok == Some(false)
+                && proven
+                && self.entering.is_some_and(|e| e.nonce == tx.nonce)
+            {
+                self.entering = None;
+            }
             out.mine.push(Verdict {
                 id: ids[index].clone(),
                 kind,
