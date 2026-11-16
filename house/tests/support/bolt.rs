@@ -16,10 +16,10 @@
 //! `Overcast` breaks the cap: a bet of x31 under STORM would return x1,550 struck.
 #![allow(dead_code)]
 
+use mine_edge_rules::law::Frac;
 use mine_house::draw::Draws;
 use mine_house::games::Bet;
 use mine_house::rules::{Entry, Game, Lightning};
-use mine_edge_rules::law::Frac;
 use mine_kernel::GameId;
 
 /// The fixture's number: flag bit 24.
@@ -54,8 +54,20 @@ type Row = (u64, &'static str, u128, &'static [u8], (u128, u128));
 /// Each bet.
 const BETS: [Row; 4] = [
     (LOW_CALM, "Low", 196, &[0, 1, 2, 3, 4], (1, 50)),
-    (LOW_STRUCK, "Low struck", 171, &[0, 1, 2, 3, 4], (253, 10_000)),
-    (HIGH_STORM, "High storm", 164, &[5, 6, 7, 8, 9], (121, 5_000)),
+    (
+        LOW_STRUCK,
+        "Low struck",
+        171,
+        &[0, 1, 2, 3, 4],
+        (253, 10_000),
+    ),
+    (
+        HIGH_STORM,
+        "High storm",
+        164,
+        &[5, 6, 7, 8, 9],
+        (121, 5_000),
+    ),
     (NINE_STORM, "Nine storm", 800, &[9], (6, 125)),
 ];
 

@@ -82,6 +82,7 @@ fn law(wager: &str) -> Json {
     mine_edge_rules::law::law(wager)
         .or_else(|| mine_edge_rules::baccarat::law(wager))
         .or_else(|| crate::games::pour::law(wager))
+        .or_else(|| crate::games::roulette::law(wager))
         .map_or(Json::Null, |l| {
             Json::Arr(
                 l.outcomes
