@@ -2167,7 +2167,7 @@ pub fn read_hearth(bytes: &[u8]) -> Option<mine_kernel::Hearth> {
 use mine_kernel::biz::{
     Cadence, ClaimStyle, CompartmentId, CustodyEntry, CustodyMap, DistributionRule,
     EligibilityRule, EmergencyRights, FeeLeg, FundedClaim, GatesEvidence, HolderAccount,
-    IssuanceBasis, IssuanceCurve, IssuanceRule, IssuanceTiming, Lifecycle, Obligation,
+    IssuanceBasis, IssuanceCurve, IssuanceRule, IssuanceTiming, IssueRem, Lifecycle, Obligation,
     OwnershipAsset, PayeeRef, PoolAdmin, PoolAuthority, PoolCall, PoolLedger, PoolManifest,
     PoolQueued, PoolState, ProductEntry, ProductRegistry, Rate, Receipt, ReceiptKey,
     RegistryRule, RevenueSource, RiskPolicy, ShareRule, TierEdge,
@@ -2727,6 +2727,8 @@ pub fn biz_obligation(o: &Obligation) -> Vec<u8> {
     w.u128(o.worst);
     w.u128(o.basis);
     w.u128(o.basis_frac);
+    issuance_rule(&mut w, &o.issuance_rule);
+    w.u64(o.delay_closes);
     w.u64(o.window);
     w.u64(o.activity);
     w.0
@@ -2743,6 +2745,8 @@ pub fn read_biz_obligation(bytes: &[u8]) -> Option<Obligation> {
         worst: r.u128()?,
         basis: r.u128()?,
         basis_frac: r.u128()?,
+        issuance_rule: read_issuance_rule(&mut r)?,
+        delay_closes: r.u64()?,
         window: r.u64()?,
         activity: r.u64()?,
     };
@@ -2804,6 +2808,13 @@ pub fn biz_holder(a: &HolderAccount) -> Vec<u8> {
     w.u128(a.accrued_frac);
     w.u128(a.claimed);
     w.u128(a.cum_basis);
+    w.count(a.issue_rem.len());
+    for e in &a.issue_rem {
+        w.u128(e.num);
+        w.u128(e.den);
+        w.u128(e.q);
+        w.u128(e.r);
+    }
     w.0
 }
 
@@ -2814,15 +2825,32 @@ pub fn read_biz_holder(bytes: &[u8]) -> Option<HolderAccount> {
     for _ in 0..r.count_of(24)? {
         pending.push((r.u64()?, r.u128()?));
     }
+    let a_eligible = r.u128()?;
+    let a_frac = r.u128()?;
+    let a_checkpoint = r.u128()?;
+    let a_accrued = r.u128()?;
+    let a_accrued_frac = r.u128()?;
+    let a_claimed = r.u128()?;
+    let a_cum_basis = r.u128()?;
+    let mut issue_rem = Vec::new();
+    for _ in 0..r.count_of(24)? {
+        issue_rem.push(IssueRem {
+            num: r.u128()?,
+            den: r.u128()?,
+            q: r.u128()?,
+            r: r.u128()?,
+        });
+    }
     let a = HolderAccount {
         pending,
-        eligible: r.u128()?,
-        frac: r.u128()?,
-        checkpoint: r.u128()?,
-        accrued: r.u128()?,
-        accrued_frac: r.u128()?,
-        claimed: r.u128()?,
-        cum_basis: r.u128()?,
+        eligible: a_eligible,
+        frac: a_frac,
+        checkpoint: a_checkpoint,
+        accrued: a_accrued,
+        accrued_frac: a_accrued_frac,
+        claimed: a_claimed,
+        cum_basis: a_cum_basis,
+        issue_rem,
     };
     r.done().then_some(a)
 }

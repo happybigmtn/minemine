@@ -14,7 +14,7 @@ use mine_kernel::{
     biz::{
         Cadence, ClaimStyle, CompartmentId, CustodyEntry, CustodyMap, DistributionRule,
         EligibilityRule, EmergencyRights, FundedClaim, GatesEvidence, HolderAccount,
-        IssuanceBasis, IssuanceCurve, IssuanceRule, IssuanceTiming, Lifecycle, Obligation,
+        IssuanceBasis, IssuanceCurve, IssuanceRule, IssuanceTiming, IssueRem, Lifecycle, Obligation,
         OwnershipAsset, PayeeRef, PoolAuthority, PoolLedger, PoolManifest, PoolQueued, PoolState,
         ProductEntry, ProductRegistry, Rate, Receipt, ReceiptKey, RegistryRule, RevenueSource,
         RiskPolicy, ShareRule, TierEdge,
@@ -372,6 +372,7 @@ fn populated() -> Chain {
             ..PoolLedger::default()
         },
     );
+    let issuance_rule = biz_ledger(s).manifest.issuance_rule;
     s.biz_obligations.insert(
         (BIZ, 5),
         Obligation {
@@ -382,6 +383,8 @@ fn populated() -> Chain {
             worst: 2 * MINE,
             basis: 3,
             basis_frac: 4,
+            issuance_rule,
+            delay_closes: 1,
             window: 0,
             activity: 5,
         },
@@ -405,6 +408,12 @@ fn populated() -> Chain {
             accrued_frac: 7,
             claimed: 8,
             cum_basis: 9,
+            issue_rem: vec![IssueRem {
+                num: 1,
+                den: 2,
+                q: 3,
+                r: 4,
+            }],
         },
     );
     s.biz_pending.insert((BIZ, 0), 3);
@@ -801,6 +810,8 @@ fn mutations() -> Vec<Mutation> {
         worst => |s| biz_ob(s).worst += 1,
         basis => |s| biz_ob(s).basis += 1,
         basis_frac => |s| biz_ob(s).basis_frac += 1,
+        issuance_rule => |s| biz_ob(s).issuance_rule.rate.num += 1,
+        delay_closes => |s| biz_ob(s).delay_closes += 1,
         window => |s| biz_ob(s).window += 1,
         activity => |s| biz_ob(s).activity += 1,
     }));
@@ -823,6 +834,12 @@ fn mutations() -> Vec<Mutation> {
         accrued_frac => |s| biz_holder(s).accrued_frac += 1,
         claimed => |s| biz_holder(s).claimed += 1,
         cum_basis => |s| biz_holder(s).cum_basis += 1,
+        issue_rem => |s| biz_holder(s).issue_rem.push(IssueRem {
+            num: 1,
+            den: 2,
+            q: 3,
+            r: 4,
+        }),
     }));
     all.extend(fields!(Receipt {
         key => |s| biz_receipt(s).key.activity += 1,
