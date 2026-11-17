@@ -134,7 +134,13 @@ fn a_come_alone_comes_down_by_itself_and_gives_its_exposure_and_hour_back() {
 /// An old book returns no A2 to a later hour: the new hour keeps its own book's reservation.
 #[test]
 fn an_old_hours_come_refund_does_not_release_a_new_books_risk() {
-    let mut sim = sim(true);
+    let local = local();
+    let mut genesis = local.genesis();
+    genesis.params.epoch_ms = 10_000;
+    genesis.params.genesis_ms = local.start_ms - 5 * genesis.params.epoch_ms;
+    let chain = genesis.build().expect("the shorter-hour genesis builds");
+    let mut sim = Sim::on(local, chain);
+    sim.check_root = true;
     let old_player = sim.local.player_key(0);
     let new_player = sim.local.player_key(1);
     let old_who = account(&old_player);
