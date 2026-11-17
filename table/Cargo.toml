@@ -10,6 +10,8 @@ build = "build.rs"
 [features]
 # A game that faults on demand, for the tests of invariant 8. Never in a validator's binary.
 testgames = []
+# The poker harness's toy shuffle backend, for tests only — never in a release binary.
+toy = ["mine-poker/toy"]
 
 [dependencies]
 mine-core.workspace = true
@@ -22,7 +24,7 @@ sha3.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
-mine-table = { path = ".", features = ["testgames"] }
+mine-table = { path = ".", features = ["testgames", "toy"] }
 # The poker harness drives hands through real calls: it proves with the crate's prover paths
 # and the toy shuffle backend, which the gates keep out of every release path.
 mine-poker-crypto = { workspace = true, features = ["toy", "prover"] }

@@ -7,12 +7,16 @@
 //! what the validators run.
 use mine_core::heat::over_phase;
 use mine_core::{
-    hex, keccak256, paid_places, payout_for, rank_by, Action, CashOut, GameModule, Hash, Heat,
+    keccak256, paid_places, payout_for, rank_by, Action, CashOut, GameModule, Hash, Heat,
     HeatConfig, HeatEvent, HeatStatus, Json, Refusal as GameRefusal, Rng, Seat, SeatInit,
     SeedSource,
 };
+#[cfg(all(feature = "toy", debug_assertions))]
+use mine_core::hex;
 use mine_kernel::GameId;
-use mine_poker::{PokerHu, ID as POKER_HU_ID};
+use mine_poker::PokerHu;
+#[cfg(all(feature = "toy", debug_assertions))]
+use mine_poker::ID as POKER_HU_ID;
 use mine_skill::HoldTheLine as SkillHoldTheLine;
 use mine_skill::{
     Blackjack as SkillBlackjack, Craps as SkillCraps, DragonTiger as SkillDragonTiger,
@@ -1162,6 +1166,10 @@ fn skill_hold_the_line_options(t: Timing) -> Json {
     Json::obj([("pickMs", Json::Int(t.act_ms.clamp(100, 60_000)))])
 }
 
+// Poker is catalogued only where its shuffle backend is compiled in: the toy verifier exists
+// solely in test/dev builds (`toy` + debug assertions), so a release binary never advertises a
+// private-money product it cannot settle (F6).
+#[cfg(all(feature = "toy", debug_assertions))]
 fn poker_hu_options(t: Timing) -> Json {
     mine_poker::options(t.act_ms)
 }
@@ -1169,6 +1177,7 @@ fn poker_hu_options(t: Timing) -> Json {
 /// Binds a poker hand to its chain, rules, table, hand and roster: the `h0` of POKER-HEADSUP
 /// §4.4, written into the options before `configure` runs. The rules hash covers the poker
 /// crate's and the crypto crate's source plus the rules text.
+#[cfg(all(feature = "toy", debug_assertions))]
 fn poker_hu_bind(game: &Game, ctx: &BindCtx, options: &mut Json) {
     let rules_hash = keccak256(
         format!(
@@ -1225,9 +1234,11 @@ const SKILL_HOLD_THE_LINE_RULES: &str = "Hold the Line. Six seats, six rides in 
 
 /// Heads-up Hold'em on shared-shuffle private cards, its number in the catalogue
 /// (docs/build/POKER-HEADSUP.md). Two seats, one hand; the table leaves the kernel only through
-/// `SettlePot`.
+/// `SettlePot`. The id is stable in every build; the catalogue entry exists only where the
+/// shuffle backend does.
 pub const POKER_HU: GameId = GameId(13);
 
+#[cfg(all(feature = "toy", debug_assertions))]
 const POKER_HU_RULES: &str = "Heads-up Hold'em. Two seats, one hand, the buy-in as chips, the big blind a hundredth of it and the small blind half that. Each seat posts a key share; each shuffles and rerandomises the deck in turn; each posts the decryption tokens for the other's two hole cards. Preflop the button acts first, then every street the other seat; each may fold, check or call, or raise by at least the last raise's size — a raise that does not cover the last full raise does not reopen the betting. A street ends when bets match, or at once on a fold. The flop is three cards, the turn and the river one each, each revealed when both seats post its tokens; a seat that withholds a token it owes when its phase closes concedes the hand. At showdown each seat posts the tokens for its own holes or mucks face-down, then the best five-card hand takes the pot; level hands split it and the odd chip goes to the seat after the button. An unmatched bet comes back; a hand that never forms returns every buy-in. The rake, if the chain charges one, comes out of the pot.";
 
 const SKILL_ROULETTE_RULES: &str = "Roulette with lanterns. Eight spins in three parts, 3, 3 and 2. Every seat holds eight lanterns worth 1 to 8 and plays each once. Each spin every seat puts 100 points in the pot, 300 in the last two spins, and seals one lantern on one of nine spots: day, night, even, odd, 1-18 and 19-36 are halves, the three dozens are thirds. The wheel has 36 pockets and no zero, and is spun after the seals open. Every seat on a winning spot takes a part of the pot in proportion to its lantern's worth times its spot's number, 2 on a half and 3 on a third, rounded down; what rounding leaves, and a pot nobody won, rolls into the next spin. From the second spin one spark lands on every seat each spin, two in the last two, to at most three held; a spark sealed on a lantern counts the lantern again and is spent won or lost. A seat that places nothing keeps its lanterns and takes nothing; a seat that seals and does not reveal has its largest lantern played on a drawn spot and scores nothing that spin. Scores level for a paid place are played off in one more spin with a spare lantern worth 1. The best three scores share the pool.";
@@ -1419,6 +1430,7 @@ static CATALOGUE: &[Game] = &[
         cues_hold: cues_hold::<SkillHoldTheLine>,
         make: make::<SkillHoldTheLine>,
     },
+    #[cfg(all(feature = "toy", debug_assertions))]
     Game {
         id: POKER_HU,
         name: POKER_HU_ID,

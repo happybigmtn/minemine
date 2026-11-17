@@ -3,6 +3,10 @@
 //! (marked `toy`: the real backend is §3's open gate), DLEQ decryption tokens and bets — until
 //! the hand's terminal `CashOut` leaves the table through `TableInput::SettlePot`, exactly
 //! once. The §8 disconnect rows run here too, with no network at all.
+//!
+//! Compiled only where the catalogue carries poker: the `toy` shuffle backend exists solely in
+//! test/dev builds (`toy` + debug assertions), so a release-profile test run skips this file.
+#![cfg(all(feature = "toy", debug_assertions))]
 mod common;
 use common::*;
 use mine_core::{hex, parse_hex, Action, Json};

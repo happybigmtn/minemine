@@ -1,10 +1,11 @@
 //! The permutation-plus-rerandomisation shuffle proof (POKER-HEADSUP §4.2).
 //!
 //! The real proof backend is behind the spec's §3 qualification gates and is not landed: in a
-//! build without `toy` every proof is refused, so a release binary holds no symbol that accepts
-//! one (`TOY == false`, `verify_shuffle` fails closed). Under `toy` — test builds and the
-//! `toy` feature only, never release paths — the verifier checks the disclosed-witness
-//! relation: the proof carries the permutation `π` and the rerandomisers `s_j` in the open, and
+//! build without the toy backend every proof is refused, so a release binary holds no symbol
+//! that accepts one (`TOY == false`, `verify_shuffle` fails closed). The toy backend compiles
+//! only under `toy` with debug assertions — tests and dev builds, never a release profile even
+//! with the feature — where the verifier checks the disclosed-witness relation: the proof
+//! carries the permutation `π` and the rerandomisers `s_j` in the open, and
 //! `out[j] = in[π(j)] + (s_j·G, s_j·Y)` is checked exactly. That is a real soundness check — a
 //! malformed, duplicated or replayed deck fails — but it proves nothing about secrecy of the
 //! permutation, and is so marked.
@@ -13,21 +14,23 @@ use crate::deck::{self, Cipher, CARDS};
 use crate::group;
 use commonware_cryptography::bls12381::primitives::group::G1;
 
-/// Whether the toy backend is compiled in. A release build is `false` — the symbol is the
-/// release-absence check's anchor.
-pub const TOY: bool = cfg!(feature = "toy");
+/// Whether the toy backend is compiled in: the `toy` feature in a build with debug assertions
+/// — tests and dev builds only. A release build is `false` even with the feature, so no
+/// release profile compiles an accepting shuffle path; the symbol is the release-absence
+/// check's anchor.
+pub const TOY: bool = cfg!(all(feature = "toy", debug_assertions));
 
 /// A toy proof's canonical bytes: `h_k ‖ π(52 bytes) ‖ s_0..s_51`.
 pub const TOY_PROOF_BYTES: usize = 32 + CARDS + CARDS * group::SCALAR_BYTES;
 
-#[cfg(any(test, feature = "toy"))]
+#[cfg(all(feature = "toy", debug_assertions))]
 struct ToyProof {
     h: Hash,
     perm: [u8; CARDS],
     masks: Vec<commonware_cryptography::bls12381::primitives::group::Scalar>,
 }
 
-#[cfg(any(test, feature = "toy"))]
+#[cfg(all(feature = "toy", debug_assertions))]
 fn toy_parse(bytes: &[u8]) -> Result<ToyProof, String> {
     if bytes.len() != TOY_PROOF_BYTES {
         return Err(format!(
@@ -68,7 +71,7 @@ pub fn verify_shuffle(
     verify_impl(h_k, inn, out, proof, joint)
 }
 
-#[cfg(any(test, feature = "toy"))]
+#[cfg(all(feature = "toy", debug_assertions))]
 fn verify_impl(
     h_k: &Hash,
     inn: &[Cipher; CARDS],
@@ -92,7 +95,7 @@ fn verify_impl(
     Ok(())
 }
 
-#[cfg(not(any(test, feature = "toy")))]
+#[cfg(not(all(feature = "toy", debug_assertions)))]
 fn verify_impl(
     _h_k: &Hash,
     _inn: &[Cipher; CARDS],
@@ -117,7 +120,7 @@ pub fn prove_shuffle(
     prove_impl(h_k, inn, perm, masks, joint)
 }
 
-#[cfg(all(feature = "prover", any(test, feature = "toy")))]
+#[cfg(all(feature = "prover", feature = "toy", debug_assertions))]
 fn prove_impl(
     h_k: &Hash,
     inn: &[Cipher; CARDS],
@@ -146,7 +149,7 @@ fn prove_impl(
     Ok((out, proof))
 }
 
-#[cfg(all(feature = "prover", not(any(test, feature = "toy"))))]
+#[cfg(all(feature = "prover", not(all(feature = "toy", debug_assertions))))]
 fn prove_impl(
     _h_k: &Hash,
     _inn: &[Cipher; CARDS],
@@ -159,7 +162,7 @@ fn prove_impl(
 
 /// Masks for a toy shuffle, derived deterministically from the deck and context. A test's
 /// shuffle is reproducible.
-#[cfg(all(feature = "prover", any(test, feature = "toy")))]
+#[cfg(all(feature = "prover", feature = "toy", debug_assertions))]
 pub fn toy_masks(
     h_k: &Hash,
     seat: u8,
@@ -176,7 +179,7 @@ pub fn toy_masks(
 
 /// A toy permutation, derived deterministically: `perm[j] = (j + offset) mod 52` with the offset
 /// from the context hash — reproducible and, being a cyclic rotation, a real permutation.
-#[cfg(all(feature = "prover", any(test, feature = "toy")))]
+#[cfg(all(feature = "prover", feature = "toy", debug_assertions))]
 pub fn toy_perm(h_k: &Hash, seat: u8) -> [u8; CARDS] {
     let off = (crate::ctx::keccak(&[h_k, b"perm", &[seat]])[0] as usize) % CARDS;
     let mut perm = [0u8; CARDS];

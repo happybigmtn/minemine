@@ -11,6 +11,11 @@ mine-core.workspace = true
 mine-poker-crypto.workspace = true
 sha3.workspace = true
 
+[features]
+# The toy shuffle backend, forwarded for tests only — the crypto crate's own gate keeps it out
+# of every release build.
+toy = ["mine-poker-crypto/toy"]
+
 [dev-dependencies]
 mine-poker-crypto = { workspace = true, features = ["toy", "prover"] }
 proptest.workspace = true

@@ -2,6 +2,10 @@
 //! `state_json`, the served `view`, or the transcript — may carry a card secret `x_i`, a
 //! permutation, a shuffle witness, or an unrevealed card. This test walks every public
 //! serialization at several points in a hand and asserts the deny-list.
+//!
+//! The driver proves shuffles with the toy backend, which exists only in debug-assertion
+//! builds — a release-profile test run skips this file.
+#![cfg(debug_assertions)]
 mod common;
 use common::{test_ctx, Driver};
 use mine_core::GameModule;

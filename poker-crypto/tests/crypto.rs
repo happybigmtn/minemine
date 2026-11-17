@@ -4,6 +4,7 @@
 //! refusing tampered decks, proofs and bound hashes. Everything runs against the public API;
 //! the prover paths used here exist only under this crate's dev features.
 use mine_poker_crypto::ctx::Hash;
+#[cfg(all(feature = "toy", debug_assertions))]
 use mine_poker_crypto::deck::Cipher;
 use mine_poker_crypto::group::Scalar;
 use mine_poker_crypto::{ctx, deck, group, key, reveal, shuffle};
@@ -178,6 +179,7 @@ fn dleq_tokens_verify_and_reject() {
     assert!(reveal::verify_dleq(&phase, 0, pos, &y0, &u, &t_bad, &p_bad).is_err());
 }
 
+#[cfg(all(feature = "toy", debug_assertions))]
 #[test]
 fn toy_shuffle_verifies_and_rejects() {
     let h0 = h0();
@@ -259,11 +261,11 @@ fn a_proof_bound_to_one_hand_verifies_on_no_other() {
     assert!(reveal::verify_dleq(&hk_b, 0, 0, &y, &d[0].u, &t, &p).is_err());
 }
 
-/// The release-absence test of POKER-HEADSUP §4.2: compiled only where the toy backend is
-/// absent — the crate's dev-dependency turns `toy` on for these tests, so this body runs when
-/// the crate is checked or tested in a configuration without it (`cargo check
-/// -p mine-poker-crypto`, any downstream build, every release path).
-#[cfg(not(feature = "toy"))]
+/// The release-absence test of POKER-HEADSUP §4.2 and the F6 build matrix: compiled wherever
+/// the toy backend is absent — no `toy` feature, or a release profile where debug assertions
+/// are off even with it. The crate's dev-dependency turns `toy` on for these tests, so this
+/// body runs under `cargo test --release` and in every non-test build.
+#[cfg(not(all(feature = "toy", debug_assertions)))]
 #[test]
 fn the_toy_backend_is_absent() {
     assert!(!shuffle::TOY);
