@@ -80,6 +80,33 @@ pub fn div_rem_wide(hi: u128, lo: u128, d: u128) -> Option<(u128, u128)> {
     Some((q, rem))
 }
 
+/// Divides a 256-bit numerator by an at-most-129-bit denominator, returning the
+/// quotient and wide remainder. `None` for zero, a wider denominator, or a
+/// quotient that does not fit in 128 bits.
+pub(crate) fn div_rem_wide_129(n: (u128, u128), d: (u128, u128)) -> Option<(u128, (u128, u128))> {
+    if d.0 > 1 {
+        return None;
+    }
+    if d.0 == 0 {
+        return div_rem_wide(n.0, n.1, d.1).map(|(q, rem)| (q, (0, rem)));
+    }
+    // d >= 2^128, so the high half is already a valid remainder and the quotient
+    // fits. Each shift stays below 2*d (at most 130 bits).
+    let mut rem = (0, n.0);
+    let mut q = 0;
+    for i in (0..128).rev() {
+        rem = (
+            (rem.0 << 1) | (rem.1 >> 127),
+            (rem.1 << 1) | ((n.1 >> i) & 1),
+        );
+        if cmp_wide(rem, d) != Ordering::Less {
+            rem = sub_wide(rem, d);
+            q |= 1 << i;
+        }
+    }
+    Some((q, rem))
+}
+
 /// `a + b` on 256-bit `(hi, lo)` pairs, stopping the kernel on carry-out like `add`.
 pub fn add_wide(a: (u128, u128), b: (u128, u128)) -> (u128, u128) {
     let (lo, c1) = a.1.overflowing_add(b.1);
@@ -138,6 +165,23 @@ pub fn cmp_products(a: u128, b: u128, c: u128, d: u128) -> Ordering {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn division_with_a_129_bit_denominator_is_exact_and_checked() {
+        assert_eq!(div_rem_wide_129((0, 55), (0, 4)), Some((13, (0, 3))));
+        assert_eq!(
+            div_rem_wide_129((u128::MAX, u128::MAX), (1, 0)),
+            Some((u128::MAX, (0, u128::MAX)))
+        );
+        assert_eq!(
+            div_rem_wide_129((u128::MAX, u128::MAX), (1, u128::MAX)),
+            Some((1 << 127, (0, (1 << 127) - 1)))
+        );
+        assert_eq!(div_rem_wide_129((1, 0), (1, 1)), Some((0, (1, 0))));
+        assert_eq!(div_rem_wide_129((0, 1), (0, 0)), None);
+        assert_eq!(div_rem_wide_129((0, 1), (2, 0)), None);
+        assert_eq!(div_rem_wide_129((u128::MAX, 0), (0, u128::MAX)), None);
+    }
 
     #[test]
     fn wide_product_matches_the_narrow_one_where_both_fit() {

@@ -13,7 +13,10 @@
 
 use crate::{
     input::Authority,
-    num::{add, add_wide, checked_mul_div, cmp_wide, div_rem_wide, mul_wide, sub, sub_wide},
+    num::{
+        add, add_wide, checked_mul_div, cmp_wide, div_rem_wide, div_rem_wide_129, mul_wide, sub,
+        sub_wide,
+    },
     state::State,
     store::Map,
     types::{AccountId, Asset, BusinessId, GameId, ProductId},
@@ -165,11 +168,28 @@ impl IssuanceCurve {
             .map(|(q, _)| q)
             .unwrap_or(Amount::MAX);
         let p = cum.saturating_sub(self.f.min(cum));
-        let (hi, lo) = mul_wide(self.r, self.s);
-        let curved = match div_rem_wide(hi, lo, add(self.s, p)) {
-            Some((q, _)) => mul_wide(q, p),
-            None => (Amount::MAX, 0),
+        if self.r == 0 || self.s == 0 || p == 0 {
+            return flat;
+        }
+        let (lo, carry) = self.s.overflowing_add(p);
+        let denominator = (u128::from(carry), lo);
+        let divide = |n| {
+            div_rem_wide_129(n, denominator)
+                .expect("curve denominator is nonzero and its quotient fits")
         };
+        // sp = q(s+p) + rem. Keep the remainder when multiplying by r.
+        let (q, rem) = divide(mul_wide(self.s, p));
+        let correction = if rem.0 == 0 {
+            divide(mul_wide(self.r, rem.1)).0
+        } else {
+            // rem may be 129 bits; its complement fits in 128 bits.
+            // Both high halves are 1 and rem < d, so rem.1 < denominator.1.
+            // floor(r*rem/d) = r - ceil(r*(d-rem)/d).
+            let gap = denominator.1 - rem.1;
+            let (q, rem) = divide(mul_wide(self.r, gap));
+            self.r - q - u128::from(rem != (0, 0))
+        };
+        let curved = add_wide(mul_wide(self.r, q), (0, correction));
         let curved = div_rem_wide(curved.0, curved.1, SCALE)
             .map(|(q, _)| q)
             .unwrap_or(Amount::MAX);
