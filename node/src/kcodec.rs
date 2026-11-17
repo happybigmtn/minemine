@@ -2833,7 +2833,7 @@ pub fn read_biz_holder(bytes: &[u8]) -> Option<HolderAccount> {
     let a_claimed = r.u128()?;
     let a_cum_basis = r.u128()?;
     let mut issue_rem = Vec::new();
-    for _ in 0..r.count_of(24)? {
+    for _ in 0..r.count_of(64)? {
         issue_rem.push(IssueRem {
             num: r.u128()?,
             den: r.u128()?,
