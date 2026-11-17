@@ -372,7 +372,6 @@ fn check_biz(s: &State) -> Result<(), Breach> {
         }
         // C9 and C10 read every account as if it had just settled (`biz::settled`): a holding
         // books its accruals lazily, but its entitlement is already the state's.
-        let delay = p.manifest.eligibility_rule.delay_closes;
         let mut pending: BTreeMap<u64, u128> = BTreeMap::new();
         let mut eligible = 0u128;
         let mut accrued: Amount = 0;
@@ -381,7 +380,7 @@ fn check_biz(s: &State) -> Result<(), Breach> {
             if bb != b {
                 continue;
             }
-            let a = crate::biz::settled(held, p.index, delay, &s.biz_closes, *b);
+            let a = crate::biz::settled(held, p.index, &s.biz_closes, *b);
             eligible = add(eligible, a.eligible);
             accrued = add(accrued, a.accrued);
             fracs = fracs.saturating_add(a.accrued_frac);
@@ -1019,9 +1018,14 @@ pub fn check_block(before: &State, after: &State, effects: &[Effect]) -> Result<
                     .tables
                     .get(table)
                     .map_or(p.max_seats as usize, |t| t.seats.len());
+                // The per-seat ledger accounts for the rake on the pot; `dust` is division
+                // remainder, not seat rake, and `settle_pot` checks it out of the ledger.
                 let ledger = rake_by_seat.len() == seats
                     && rake_by_seat.iter().try_fold(0u128, |s, r| s.checked_add(*r))
-                        == Some(add(add(*b, *places), *stakers));
+                        == Some(add(
+                            add(part(*pot, p.rake_burn_bps), *places),
+                            *stakers,
+                        ));
                 if *pot > *pool
                     || !exact
                     || !rake

@@ -874,15 +874,32 @@ fn table_input(g: &mut Script, s: &State) -> TableInput {
                     table: *id,
                     standings: if g.below(2) == 0 { None } else { Some(split) },
                 }
-            } else if table.refundable || g.below(2) == 0 {
+            } else if table.refundable {
+                TableInput::Settle { table: *id, split }
+            } else if g.below(2) == 0 {
+                // Half the time an ordinary settle on a non-refundable table: it must refuse —
+                // the table's only way out is `SettlePot`.
                 TableInput::Settle { table: *id, split }
             } else {
-                let pot = table.pool.min(split.iter().sum::<Amount>());
+                // `SettlePot` pays the pool less the rake on `pot`; the per-seat ledger must
+                // sum to that rake exactly (the attribution is the game's — the kernel checks
+                // the sum), so the whole rake sits on the first seat here.
+                let pot = table.pool;
+                let rake = crate::rules::rake_of(
+                    pot,
+                    s.params.rake_burn_bps,
+                    s.params.rake_places_bps,
+                    s.params.rake_stakers_bps,
+                );
+                let mut rake_by_seat = vec![0; table.seats.len()];
+                if let Some(first) = rake_by_seat.first_mut() {
+                    *first = rake.burned + rake.places + rake.stakers;
+                }
                 TableInput::SettlePot {
                     table: *id,
                     pot,
                     split,
-                    rake_by_seat: vec![0; table.seats.len()],
+                    rake_by_seat,
                 }
             }
         }

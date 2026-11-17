@@ -12,7 +12,7 @@
 //! The statement, per block: `total_mine(after) = issued_mine(after)`; MINE in existence never
 //! passes `all_mine + house.allocation`; `supply.mined` rises only by the `miners` of `Mined`
 //! effects, `supply.treasury_credit` with it, `supply.burned` only by the `burned` of
-//! `TablePaid` effects, `supply.embers_destroyed` only by `LastBatch`, and `genesis` and
+//! `TablePaid` and `PotPaid` effects, `supply.embers_destroyed` only by `LastBatch`, and `genesis` and
 //! `embers` never move. Everything else the block did moved MINE between places, which the
 //! equality of the two totals already covers.
 
@@ -34,7 +34,9 @@ fn ruled(effects: &[Effect]) -> (Amount, Amount, Amount) {
     for effect in effects {
         match effect {
             Effect::Mined { miners, .. } => mined += miners,
-            Effect::TablePaid { burned: b, .. } => burned += b,
+            Effect::TablePaid { burned: b, .. } | Effect::PotPaid { burned: b, .. } => {
+                burned += b
+            }
             Effect::LastBatch {
                 embers_destroyed,
                 ..

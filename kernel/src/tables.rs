@@ -333,6 +333,12 @@ pub(crate) fn settle(
     effects: &mut Vec<Effect>,
 ) -> Result<(), Refusal> {
     let table = s.tables.get(&id).ok_or(Refusal::NoSuchTable)?;
+    if !table.refundable {
+        // A non-refundable table resolves only through `SettlePot` — an ordinary heat-end or
+        // standings division can never pay it (the `fault` path checks this before it calls
+        // here; `return_table` and `sweep` already skip it).
+        return Err(Refusal::NotAllowed);
+    }
     if split.len() != table.seats.len() {
         return Err(Refusal::SplitDoesNotAddUp);
     }

@@ -80,6 +80,33 @@ pub fn div_rem_wide(hi: u128, lo: u128, d: u128) -> Option<(u128, u128)> {
     Some((q, rem))
 }
 
+/// `a + b` on 256-bit `(hi, lo)` pairs, stopping the kernel on carry-out like `add`.
+pub fn add_wide(a: (u128, u128), b: (u128, u128)) -> (u128, u128) {
+    let (lo, c1) = a.1.overflowing_add(b.1);
+    let (hi, c2) = a.0.overflowing_add(b.0);
+    let (hi, c3) = hi.overflowing_add(u128::from(c1));
+    if c2 || c3 {
+        panic!("kernel arithmetic: a wide sum passed 2^256");
+    }
+    (hi, lo)
+}
+
+/// `a - b` on 256-bit `(hi, lo)` pairs, stopping the kernel if `b` is larger.
+pub fn sub_wide(a: (u128, u128), b: (u128, u128)) -> (u128, u128) {
+    let (lo, c1) = a.1.overflowing_sub(b.1);
+    let (hi, c2) = a.0.overflowing_sub(b.0);
+    let (hi, c3) = hi.overflowing_sub(u128::from(c1));
+    if c2 || c3 {
+        panic!("kernel arithmetic: a wide difference fell below zero");
+    }
+    (hi, lo)
+}
+
+/// The order of two 256-bit `(hi, lo)` numbers.
+pub fn cmp_wide(a: (u128, u128), b: (u128, u128)) -> Ordering {
+    a.cmp(&b)
+}
+
 /// `a * b / d`, rounded down, or `None` when `d` is zero or the result does not fit.
 pub fn checked_mul_div(a: Amount, b: Amount, d: Amount) -> Option<Amount> {
     if let Some(p) = a.checked_mul(b) {

@@ -13,7 +13,7 @@
 
 use crate::{
     input::Authority,
-    num::{add, checked_mul_div, div_rem_wide, mul_wide, sub},
+    num::{add, add_wide, checked_mul_div, cmp_wide, div_rem_wide, mul_wide, sub, sub_wide},
     state::State,
     store::Map,
     types::{AccountId, Asset, BusinessId, GameId, ProductId},
@@ -617,6 +617,12 @@ pub struct Obligation {
     pub basis: Amount,
     /// The sub-unit part of the basis, at `SCALE` (`house.cost_frac`).
     pub basis_frac: u128,
+    /// The issuance terms frozen at accept (spec §1.5's pinned contract): a
+    /// manifest amendment never moves an accepted obligation's timing, basis,
+    /// rate, curve or eligibility delay.
+    pub issuance_rule: IssuanceRule,
+    /// The eligibility delay frozen at accept, in period closes.
+    pub delay_closes: u64,
     /// The admission window it was charged to.
     pub window: u64,
     /// The activity id the settlement layer chose (== its key in `biz_obligations`).
@@ -683,6 +689,26 @@ pub struct HolderAccount {
     pub claimed: Amount,
     /// The account's cumulative issuance basis, for `CumulativeCurve`.
     pub cum_basis: Amount,
+    /// The exact remainders carried for each reduced issuance rate this account
+    /// has accrued under — one stream per `(num, den)`, as a pool's amendment
+    /// history may change the rate's spelling.
+    pub issue_rem: Vec<IssueRem>,
+}
+
+/// The exact remainder one reduced issuance rate `num/den` carries on a holder
+/// account: the numerator below `den·SCALE` not yet turned into units, stored
+/// split at SCALE so every step stays inside `u128` while `den·SCALE` can pass
+/// 2^128.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct IssueRem {
+    /// The rate's reduced numerator.
+    pub num: u128,
+    /// The rate's reduced denominator.
+    pub den: u128,
+    /// `rem / SCALE`, below `den`.
+    pub q: u128,
+    /// `rem % SCALE`.
+    pub r: u128,
 }
 
 /// What a receipt is keyed by (spec §3.1): `(business, product, activity)`.
@@ -901,15 +927,14 @@ fn accrue(units: u128, delta: u128) -> (Amount, u128) {
 }
 
 /// An account's holding brought up to date with every close since its last touch — `house.rs`'s
-/// `settled` generalised over `delay_closes`: pending units of period `f` join the eligible
-/// units when the close of `f + delay` exists, each collecting the index from the close of
-/// `f + delay − 1`, and everything eligible collects the index since the checkpoint.
+/// `settled` generalised: a pending entry's key is the close its units join the supply at (the
+/// issue period plus skew plus the delay frozen at accept), so each collecting the index from
+/// the close before it, and everything eligible collecting the index since the checkpoint.
 ///
 /// A pure function of the account's record, the index and the closes it names.
 pub(crate) fn settled(
     a: &HolderAccount,
     index: u128,
-    delay: u64,
     closes: &Map<(BusinessId, u64), u128>,
     b: BusinessId,
 ) -> HolderAccount {
@@ -926,18 +951,17 @@ pub(crate) fn settled(
     add_accrual(&mut a, since);
     a.checkpoint = index;
     let mut still = Vec::new();
-    for (period, units) in std::mem::take(&mut a.pending) {
-        let at_close = period.saturating_add(delay);
+    for (at_close, units) in std::mem::take(&mut a.pending) {
         match (
             closes.get(&(b, at_close)),
-            closes.get(&(b, at_close - 1)),
+            at_close.checked_sub(1).and_then(|c| closes.get(&(b, c))),
         ) {
             (Some(_), Some(at)) => {
                 let since = accrue(units, index - at);
                 add_accrual(&mut a, since);
                 a.eligible = add(a.eligible, units);
             }
-            _ => still.push((period, units)),
+            _ => still.push((at_close, units)),
         }
     }
     a.pending = still;
@@ -951,72 +975,152 @@ pub fn account_of(s: &State, b: BusinessId, who: AccountId) -> HolderAccount {
         return HolderAccount::default();
     };
     let a = s.biz_accounts.get(&(b, who)).cloned().unwrap_or_default();
-    settled(
-        &a,
-        p.index,
-        p.manifest.eligibility_rule.delay_closes,
-        &s.biz_closes,
-        b,
-    )
+    settled(&a, p.index, &s.biz_closes, b)
 }
 
 /// Writes an account's settled holding back, if it has any (`house.settle_account`).
 fn settle_account(s: &mut State, b: BusinessId, who: AccountId) {
     if let Some(a) = s.biz_accounts.get(&(b, who)) {
-        let (index, delay) = {
-            let Some(p) = s.biz_pools.get(&b) else {
-                return;
-            };
-            (p.index, p.manifest.eligibility_rule.delay_closes)
+        let Some(index) = s.biz_pools.get(&b).map(|p| p.index) else {
+            return;
         };
-        let a = settled(a, index, delay, &s.biz_closes, b);
+        let a = settled(a, index, &s.biz_closes, b);
         s.biz_accounts.insert((b, who), a);
     }
 }
 
+/// `gcd` of two `u128`s (Euclid); `den` is nonzero on every checked manifest.
+fn gcd(mut a: u128, mut b: u128) -> u128 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a.max(1)
+}
+
+/// `floor(num x basis / den)` accumulated exactly on the account's `num/den` stream: each
+/// event's whole basis divides first, then its `SCALE`-scaled fraction and the stream's
+/// carried remainder divide by `den·SCALE` — all in 256-bit intermediates — so partitioned
+/// and combined activity over the same account issue identically for every denominator
+/// (the F2 repair; spec §1.5's "remainder kept on the holder account"). The remainder is one
+/// `IssueRem` per reduced rate, since a pool's amendment history may change the spelling.
+fn rate_issue(a: &mut HolderAccount, num: u128, den: u128, basis: Amount, frac: u128) -> Amount {
+    if num == 0 || den == 0 {
+        return 0;
+    }
+    let g = gcd(num, den);
+    let (n, d) = (num / g, den / g);
+    // `n·basis = q1·d + r1`: the whole-basis part and the remainder it leaves.
+    let (q1, r1) = {
+        let (hi, lo) = mul_wide(n, basis);
+        match div_rem_wide(hi, lo, d) {
+            Some(v) => v,
+            None => (Amount::MAX, 0),
+        }
+    };
+    // `n·frac = w·SCALE + z`.
+    let (w, z) = {
+        let (hi, lo) = mul_wide(n, frac);
+        match div_rem_wide(hi, lo, SCALE) {
+            Some(v) => v,
+            None => (Amount::MAX, 0),
+        }
+    };
+    // The stream's carried remainder `rem = q·SCALE + r < d·SCALE`.
+    let idx = a.issue_rem.iter().position(|e| e.num == n && e.den == d);
+    let (q_old, r_old) = idx.map_or((0, 0), |i| (a.issue_rem[i].q, a.issue_rem[i].r));
+    // This event's numerator over `d·SCALE` is `N = C·SCALE + D`,
+    // `C = r1 + w + q_old`, `D = z + r_old < 2·SCALE`. With `C = qc·d + rc`,
+    // `N = qc·(d·SCALE) + E`, `E = rc·SCALE + D < 2·(d·SCALE)` — so the quotient's
+    // remainder part is `qc` plus at most one more unit, and what is left is the new
+    // carried remainder.
+    let (c_lo, c1) = r1.overflowing_add(w);
+    let (c_lo, c2) = c_lo.overflowing_add(q_old);
+    let c = (u128::from(c1) + u128::from(c2), c_lo);
+    let (qc, rc) = match div_rem_wide(c.0, c.1, d) {
+        Some(v) => v,
+        None => (Amount::MAX, 0),
+    };
+    let modulus = mul_wide(d, SCALE);
+    let mut e = add_wide(mul_wide(rc, SCALE), (0, z + r_old));
+    let mut extra = 0u128;
+    if cmp_wide(e, modulus) != core::cmp::Ordering::Less {
+        e = sub_wide(e, modulus);
+        extra = 1;
+    }
+    // `e < d·SCALE`, so `e / SCALE < d` fits and the remainder splits cleanly.
+    let (q_new, r_new) = div_rem_wide(e.0, e.1, SCALE).unwrap_or((0, 0));
+    let entry = IssueRem {
+        num: n,
+        den: d,
+        q: q_new,
+        r: r_new,
+    };
+    match idx {
+        Some(i) => a.issue_rem[i] = entry,
+        None => {
+            let at = a.issue_rem.partition_point(|x| (x.num, x.den) < (n, d));
+            a.issue_rem.insert(at, entry);
+        }
+    }
+    q1.saturating_add(qc).saturating_add(extra)
+}
+
 /// Issues `rate x basis` units to an account (spec §4.1's `issue_participation`; `house.issue`),
-/// booked into the pending bucket of the period `skew` past the open one (`AtPeriodClose`
-/// passes 1, every other timing 0). For `CumulativeCurve` the units are the curve's increment
-/// over the account's cumulative basis. Returns the whole units issued.
-fn issue(s: &mut State, b: BusinessId, who: AccountId, basis: Amount, frac: u128, skew: u64) -> Amount {
+/// booked into the pending bucket of the close `delay` past the period `skew` past the open
+/// one (`AtPeriodClose` passes 1, every other timing 0) — the key is the close the units join
+/// the supply at, so the delay frozen at accept, not the live manifest's, decides it. For
+/// `CumulativeCurve` the units are the curve's increment over the account's cumulative basis.
+/// `rule`/`delay` are the terms the obligation (or revenue receipt's policy) pinned.
+/// Returns the whole units issued.
+fn issue(
+    s: &mut State,
+    b: BusinessId,
+    who: AccountId,
+    basis: Amount,
+    frac: u128,
+    skew: u64,
+    rule: &IssuanceRule,
+    delay: u64,
+) -> Amount {
     if basis == 0 && frac == 0 {
         return 0;
     }
     settle_account(s, b, who);
-    let (period, index, units) = {
+    let (period, index) = {
         let Some(p) = s.biz_pools.get(&b) else {
             return 0;
         };
-        let m = &p.manifest.issuance_rule;
-        let units = match (m.basis, m.curve) {
-            (IssuanceBasis::CumulativeCurve, Some(curve)) => {
-                let a = s.biz_accounts.get(&(b, who)).cloned().unwrap_or_default();
-                let (old_cum, new_cum) = (
-                    a.cum_basis,
-                    a.cum_basis.saturating_add(basis),
-                );
-                let issued = curve.issued(new_cum).saturating_sub(curve.issued(old_cum));
-                // The cumulative basis is recorded where the account is written back below.
-                let mut a = a;
-                a.cum_basis = new_cum;
-                s.biz_accounts.insert((b, who), a);
-                issued
-            }
-            _ => m.rate.of(basis),
-        };
-        (issue_period(p).saturating_add(skew), p.index, units)
+        (
+            issue_period(p)
+                .saturating_add(skew)
+                .saturating_add(delay),
+            p.index,
+        )
     };
     let mut a = s.biz_accounts.get(&(b, who)).cloned().unwrap_or(HolderAccount {
         checkpoint: index,
         ..HolderAccount::default()
     });
-    a.frac += frac;
-    let units = add(units, a.frac / SCALE);
-    a.frac %= SCALE;
+    let units = match (rule.basis, rule.curve) {
+        (IssuanceBasis::CumulativeCurve, Some(curve)) => {
+            let old_cum = a.cum_basis;
+            a.cum_basis = a.cum_basis.saturating_add(basis);
+            let issued = curve
+                .issued(a.cum_basis)
+                .saturating_sub(curve.issued(old_cum));
+            a.frac += frac;
+            let issued = add(issued, a.frac / SCALE);
+            a.frac %= SCALE;
+            issued
+        }
+        _ => rate_issue(&mut a, rule.rate.num, rule.rate.den, basis, frac),
+    };
     if units > 0 {
-        match a.pending.last_mut() {
-            Some((p, u)) if *p == period => *u = add(*u, units),
-            _ => a.pending.push((period, units)),
+        match a.pending.binary_search_by_key(&period, |(p, _)| *p) {
+            Ok(i) => a.pending[i].1 = add(a.pending[i].1, units),
+            Err(i) => a.pending.insert(i, (period, units)),
         }
         let pending = s.biz_pending.get(&(b, period)).copied().unwrap_or(0);
         s.biz_pending.insert((b, period), add(pending, units));
@@ -1105,7 +1209,7 @@ pub fn accept(
         return Err(Refusal::PoolAdmission);
     }
     s.debit(who, locked)?;
-    let (id, policy_version) = {
+    let (id, policy_version, issuance_rule, delay_closes) = {
         let p = s.biz_pools.get_mut(&b).unwrap();
         let id = p.next_obligation;
         p.next_obligation += 1;
@@ -1116,7 +1220,12 @@ pub fn accept(
             p.window_used = 0;
         }
         p.window_used = add(p.window_used, worst);
-        (id, p.manifest.policy_version)
+        (
+            id,
+            p.manifest.policy_version,
+            p.manifest.issuance_rule,
+            p.manifest.eligibility_rule.delay_closes,
+        )
     };
     let exposure = s.biz_exposure.get(&(b, product)).copied().unwrap_or(0);
     s.biz_exposure.insert((b, product), add(exposure, worst));
@@ -1133,13 +1242,14 @@ pub fn accept(
             worst,
             basis,
             basis_frac,
+            issuance_rule,
+            delay_closes,
             window,
             activity: id,
         },
     );
-    let m_timing = s.biz_pools.get(&b).unwrap().manifest.issuance_rule.timing;
-    if m_timing == IssuanceTiming::AtAccept {
-        issue(s, b, who, basis, basis_frac, 0);
+    if issuance_rule.timing == IssuanceTiming::AtAccept {
+        issue(s, b, who, basis, basis_frac, 0, &issuance_rule, delay_closes);
     }
     Ok(id)
 }
@@ -1230,6 +1340,29 @@ fn settle(
     let stake_back = returned.min(ob.locked);
     let uprofit = returned - stake_back;
     let margin = ob.locked - stake_back;
+    // Fee coverage, decided before anything moves: a payable leg's pool-funded part must fit
+    // the backing this settle leaves — what the pool already holds plus the forfeited margin
+    // and vault fees it is about to book — or the whole settle refuses with no mutation (F4:
+    // a payable is never credited beyond money actually removed from backing).
+    let mut escrow_left = margin;
+    let mut vault_fees = 0u128;
+    let mut pool_funded = 0u128;
+    for leg in fees {
+        let from_escrow = leg.amount.min(escrow_left);
+        escrow_left -= from_escrow;
+        match leg.payee {
+            None => vault_fees = add(vault_fees, from_escrow),
+            Some(_) => pool_funded = add(pool_funded, leg.amount - from_escrow),
+        }
+    }
+    // The margin left after escrow-funded fees is forfeited principal: the pool's revenue.
+    let revenue = add(escrow_left, vault_fees);
+    {
+        let p = s.biz_pools.get(&b).unwrap();
+        if pool_funded > add(p.backing, revenue) {
+            return Err(Refusal::PoolNotFunded);
+        }
+    }
     // Obligation leaf out first: any later failure would have to roll the escrow back.
     s.biz_obligations.remove(&(b, obligation));
     let p = s.biz_pools.get_mut(&b).unwrap();
@@ -1247,39 +1380,38 @@ fn settle(
             .insert((b, ob.product, charged_window), wb.saturating_sub(ob.worst));
     }
     s.credit_winnings(ob.account, stake_back);
-    // Fees, escrow margin first, then pool money.
+    // The forfeited margin lands in backing before the fee legs draw on it, so a payable is
+    // only ever backed by money the pool actually holds; the draw is exact — coverage was
+    // proven above — never saturating.
+    {
+        let p = s.biz_pools.get_mut(&b).unwrap();
+        p.won = add(p.won, revenue);
+        p.backing = add(p.backing, revenue);
+        p.period_won = add(p.period_won, revenue);
+    }
     let mut escrow_left = margin;
-    let mut revenue = 0u128;
     let mut pool_fee_cost = 0u128;
     for leg in fees {
         let from_escrow = leg.amount.min(escrow_left);
         escrow_left -= from_escrow;
+        let Some(payee) = leg.payee else {
+            continue;
+        };
         let from_pool = leg.amount - from_escrow;
-        match leg.payee {
-            None => {
-                // Vault: escrow margin booked is revenue; a vault leg funded by the pool's own
-                // `worst` is money the pool pays itself — no booking.
-                revenue = add(revenue, from_escrow);
-            }
-            Some(payee) => {
-                let p = s.biz_pools.get_mut(&b).unwrap();
-                p.payables_in = add(p.payables_in, from_escrow);
-                p.payables_unpaid = add(p.payables_unpaid, leg.amount);
-                p.backing = p.backing.saturating_sub(from_pool);
-                pool_fee_cost = add(pool_fee_cost, from_pool);
-                let owed = s.biz_payables.get(&(b, payee)).copied().unwrap_or(0);
-                s.biz_payables.insert((b, payee), add(owed, leg.amount));
-            }
-        }
+        let p = s.biz_pools.get_mut(&b).unwrap();
+        p.payables_in = add(p.payables_in, from_escrow);
+        p.payables_unpaid = add(p.payables_unpaid, leg.amount);
+        p.backing = sub(p.backing, from_pool);
+        pool_fee_cost = add(pool_fee_cost, from_pool);
+        let owed = s.biz_payables.get(&(b, payee)).copied().unwrap_or(0);
+        s.biz_payables.insert((b, payee), add(owed, leg.amount));
     }
     let p = s.biz_pools.get_mut(&b).unwrap();
-    // The margin left after escrow-funded fees is forfeited principal: the pool's revenue.
-    revenue = add(revenue, escrow_left);
-    p.won = add(p.won, revenue);
-    p.backing = add(p.backing, revenue);
-    p.period_won = add(p.period_won, revenue);
     p.period_lost = add(p.period_lost, uprofit);
     p.period_lost = add(p.period_lost, pool_fee_cost);
+    // Forfeited escrow just landed in backing: drain it into the FIFO queue now, as every
+    // other revenue path does — `queue_debt > 0` never stands beside `backing > 0` (C6, F3).
+    harvest(s, b, fx);
     // The win: funded, paid, or queued, stake's profit part only (`house::settle`).
     let mut claim_no = None;
     let mut queued_no = None;
@@ -1327,13 +1459,11 @@ fn settle(
     if paid_now > 0 {
         s.credit_winnings(ob.account, paid_now);
     }
-    // Participation, per the manifest's timing (spec §4.1).
-    let (timing, basis_kind) = {
-        let p = s.biz_pools.get(&b).unwrap();
-        (p.manifest.issuance_rule.timing, p.manifest.issuance_rule.basis)
-    };
-    if timing == IssuanceTiming::AtSettle || timing == IssuanceTiming::AtPeriodClose {
-        let (basis, frac) = match basis_kind {
+    // Participation, per the terms frozen at accept — a manifest amendment never moves an
+    // accepted obligation's issuance (F1; spec §1.5's pinned contract).
+    let rule = ob.issuance_rule;
+    if rule.timing == IssuanceTiming::AtSettle || rule.timing == IssuanceTiming::AtPeriodClose {
+        let (basis, frac) = match rule.basis {
             IssuanceBasis::ExpectedCost | IssuanceBasis::CumulativeCurve => {
                 (ob.basis, ob.basis_frac)
             }
@@ -1342,8 +1472,8 @@ fn settle(
         };
         // `AtPeriodClose` books the units into the period that is still open when the settle
         // runs plus one — they mint as it closes (spec §1.5).
-        let skew = u64::from(timing == IssuanceTiming::AtPeriodClose);
-        issue(s, b, ob.account, basis, frac, skew);
+        let skew = u64::from(rule.timing == IssuanceTiming::AtPeriodClose);
+        issue(s, b, ob.account, basis, frac, skew, &rule, ob.delay_closes);
     }
     // The receipt is written in the same state transition (spec §3.2.1).
     s.biz_receipts.insert(
@@ -1486,14 +1616,19 @@ fn record_revenue(s: &mut State, b: BusinessId, item: u32, receipt: Receipt, fx:
     stored.item = item;
     s.biz_receipts.insert(receipt.key, stored);
     harvest(s, b, fx);
-    let (timing, basis_kind) = {
+    let (rule, delay) = {
         let p = s.biz_pools.get(&b).unwrap();
-        (p.manifest.issuance_rule.timing, p.manifest.issuance_rule.basis)
+        (
+            p.manifest.issuance_rule,
+            p.manifest.eligibility_rule.delay_closes,
+        )
     };
-    if timing != IssuanceTiming::AtAccept && basis_kind == IssuanceBasis::AttributedRevenue {
+    if rule.timing != IssuanceTiming::AtAccept
+        && rule.basis == IssuanceBasis::AttributedRevenue
+    {
         if let Some(account) = receipt.account {
-            let skew = u64::from(timing == IssuanceTiming::AtPeriodClose);
-            issue(s, b, account, receipt.amount, 0, skew);
+            let skew = u64::from(rule.timing == IssuanceTiming::AtPeriodClose);
+            issue(s, b, account, receipt.amount, 0, skew, &rule, delay);
         }
     }
     fx.push(Effect::PoolRevenue {
@@ -1542,19 +1677,13 @@ pub(crate) fn closes(s: &mut State, fx: &mut Vec<Effect>) {
 /// close, retire if the wind-down is done.
 fn close(s: &mut State, b: BusinessId, period: u64, fx: &mut Vec<Effect>) {
     harvest(s, b, fx);
-    let delay = {
-        let Some(p) = s.biz_pools.get(&b) else {
-            return;
-        };
-        p.manifest.eligibility_rule.delay_closes
-    };
+    // Pending entries are keyed by the close their units join the supply at — the delay each
+    // obligation froze at accept is already inside the key.
     let mut activated = false;
-    if period >= delay {
-        if let Some(units) = s.biz_pending.remove(&(b, period - delay)) {
-            let p = s.biz_pools.get_mut(&b).unwrap();
-            p.supply = add(p.supply, units);
-            activated = true;
-        }
+    if let Some(units) = s.biz_pending.remove(&(b, period)) {
+        let p = s.biz_pools.get_mut(&b).unwrap();
+        p.supply = add(p.supply, units);
+        activated = true;
     }
     let p = s.biz_pools.get_mut(&b).unwrap();
     let equity = p.backing.saturating_sub(p.queue_debt);
@@ -1697,7 +1826,7 @@ pub fn claim(s: &mut State, b: BusinessId, who: AccountId, fx: &mut Vec<Effect>)
     let Some(a) = s.biz_accounts.get(&(b, who)) else {
         return Err(Refusal::ZeroAmount);
     };
-    let a = settled(a, p.index, p.manifest.eligibility_rule.delay_closes, &s.biz_closes, b);
+    let a = settled(a, p.index, &s.biz_closes, b);
     let amount = a.accrued.min(p.committed - p.claimed);
     if amount == 0 {
         return Err(Refusal::ZeroAmount);
