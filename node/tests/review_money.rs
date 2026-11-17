@@ -73,7 +73,19 @@ fn act(round: u64, step: u32, action: u8) -> Call {
 /// 2), all within the minute, not "for as long as its player likes".
 #[test]
 fn a_come_alone_comes_down_by_itself_and_gives_its_exposure_and_hour_back() {
-    let mut sim = sim(true);
+    let local = local();
+    let mut genesis = local.genesis();
+    // Keep the timeout in its acceptance hour so this really checks the A2 refund.
+    genesis.params.epoch_ms = 60_000;
+    genesis.params.genesis_ms = local.start_ms - 5 * genesis.params.epoch_ms;
+    let chain = genesis.build().expect("the longer-hour genesis builds");
+    let mut sim = Sim::on(local, chain);
+    sim.check_root = true;
+    let opened_hour = mine_kernel::house::hour_at(
+        sim.chain.kernel.params.genesis_ms,
+        sim.chain.kernel.params.epoch_ms,
+        sim.time_ms,
+    );
     let player = sim.local.player_key(0);
     let who = account(&player);
     let stake = 600 * MINE;
@@ -106,9 +118,87 @@ fn a_come_alone_comes_down_by_itself_and_gives_its_exposure_and_hour_back() {
     assert!(sim.chain.kernel.house_edge.get(&who).is_none());
     let rec = &sim.chain.houses.recent(&who)[0];
     assert_eq!((rec.id, rec.returns.clone()), (id, vec![stake]));
-    // The hour count came back, unless the clock's hour turned meanwhile (then it is the new
-    // hour's, which never had it).
-    assert!(sim.chain.kernel.house.hour_profit <= hour_before);
+    let state = &sim.chain.kernel;
+    assert_eq!(
+        mine_kernel::house::hour_at(state.params.genesis_ms, state.params.epoch_ms, state.time_ms),
+        opened_hour,
+        "the fixture must exercise a same-hour refund",
+    );
+    assert_eq!(state.house.hour_profit, hour_before);
+    assert_eq!(
+        state.house_tables.get(&CRAPS).map_or(0, |table| table.hour_profit),
+        0,
+    );
+}
+
+/// An old book returns no A2 to a later hour: the new hour keeps its own book's reservation.
+#[test]
+fn an_old_hours_come_refund_does_not_release_a_new_books_risk() {
+    let mut sim = sim(true);
+    let old_player = sim.local.player_key(0);
+    let new_player = sim.local.player_key(1);
+    let old_who = account(&old_player);
+    let new_who = account(&new_player);
+    let stake = 600 * MINE;
+    let old_before = sim.chain.kernel.accounts[&old_who].mine;
+    let new_before = sim.chain.kernel.accounts[&new_who].mine;
+    let open_before = sim.chain.kernel.house.open_profit;
+    let txs = sim.sign(vec![(&old_player, book(CRAPS, &[(k::COME, stake)]))]);
+    let out = sim.block(200, txs);
+    assert!(out.receipts[0].ok, "{}", out.receipts[0].why);
+    let old_id = sim.chain.kernel.house.next_round - 1;
+    let old_hour = sim.chain.kernel.house.hour;
+    for _ in 0..4 {
+        sim.block(200, vec![]);
+    }
+    let old_round = sim.chain.houses.round(old_id).expect("old Come is open");
+    let Stage::Choose { deadline_ms } = old_round.stage else {
+        panic!("{:?}", old_round.stage)
+    };
+    assert!(
+        deadline_ms > sim.time_ms + 1 && deadline_ms <= sim.time_ms + IDLE_MS,
+        "old Come must have a future bounded deadline",
+    );
+    let before_deadline = deadline_ms - 1;
+    let txs = sim.sign(vec![(&new_player, book(CRAPS, &[(k::COME, stake)]))]);
+    let out = sim.block(before_deadline - sim.time_ms, txs);
+    assert!(out.receipts[0].ok, "{}", out.receipts[0].why);
+    let new_id = sim.chain.kernel.house.next_round - 1;
+    let state = &sim.chain.kernel;
+    let new_hour =
+        mine_kernel::house::hour_at(state.params.genesis_ms, state.params.epoch_ms, state.time_ms);
+    assert!(new_hour > old_hour, "the second book must be in a later hour");
+    assert_eq!(state.house.hour, new_hour);
+    assert_eq!(state.house.hour_profit, 3 * stake);
+    assert!(state.house_rounds.contains_key(&old_id));
+    assert!(state.house_rounds.contains_key(&new_id));
+    assert_eq!(state.house.open_profit, open_before + 6 * stake);
+    sim.block(1, vec![]);
+    for _ in 0..4 {
+        sim.block(200, vec![]);
+    }
+    let state = &sim.chain.kernel;
+    assert_eq!(
+        mine_kernel::house::hour_at(state.params.genesis_ms, state.params.epoch_ms, state.time_ms),
+        new_hour,
+        "the old refund must be observed in the new book's hour",
+    );
+    assert!(sim.chain.houses.round(old_id).is_none());
+    assert!(!state.house_rounds.contains_key(&old_id));
+    assert!(sim.chain.houses.round(new_id).is_some());
+    assert!(state.house_rounds.contains_key(&new_id));
+    assert_eq!(state.accounts[&old_who].mine, old_before);
+    assert_eq!(state.accounts[&new_who].mine, new_before - stake);
+    assert_eq!(state.house.open_profit, open_before + 3 * stake);
+    assert_eq!(state.house.hour, new_hour);
+    assert_eq!(state.house.hour_profit, 3 * stake);
+    let table = state.house_tables.get(&CRAPS).expect("the new book still reserves the table");
+    assert_eq!(table.hour, new_hour);
+    assert_eq!(table.hour_profit, 3 * stake);
+    assert_eq!(table.open, 3 * stake);
+    assert!(state.house_edge.get(&old_who).is_none());
+    let rec = &sim.chain.houses.recent(&old_who)[0];
+    assert_eq!((rec.id, rec.returns.clone()), (old_id, vec![stake]));
 }
 
 /// Finding 1, the block cost: a Ridge round that only waits for its player (its bets all working)
