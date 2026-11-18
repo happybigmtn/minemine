@@ -379,6 +379,7 @@ fn populated() -> Chain {
             account: a(1),
             product: PROD,
             policy_version: 1,
+            fee_permitted: Some(true),
             locked: MINE,
             worst: 2 * MINE,
             basis: 3,
@@ -461,7 +462,25 @@ fn legacy_obligation_leaf_round_trips_byte_for_byte() {
         curve: None,
     });
     assert_eq!((ob.delay_closes, ob.window, ob.activity), (10, 11, 12));
+    assert_eq!(ob.fee_permitted, None);
     assert_eq!(mine_node::kcodec::biz_obligation(&ob).as_slice(), bytes.as_slice());
+}
+
+#[test]
+fn obligation_fee_permission_has_distinct_canonical_bytes() {
+    let legacy = include_bytes!("data/ps06-legacy-obligation.bin");
+    for (tag, permission) in [(0, false), (1, true)] {
+        let mut bytes = legacy.to_vec();
+        bytes.push(tag);
+        let ob = mine_node::kcodec::read_biz_obligation(&bytes).expect("pinned obligation");
+        assert_eq!(ob.fee_permitted, Some(permission));
+        assert_eq!(mine_node::kcodec::biz_obligation(&ob), bytes);
+        bytes.push(0);
+        assert!(mine_node::kcodec::read_biz_obligation(&bytes).is_none());
+    }
+    let mut invalid = legacy.to_vec();
+    invalid.push(2);
+    assert!(mine_node::kcodec::read_biz_obligation(&invalid).is_none());
 }
 
 /// The manifest the populated pool's ledger carries.
@@ -824,6 +843,7 @@ fn mutations() -> Vec<Mutation> {
         account => |s| biz_ob(s).account = a(30),
         product => |s| biz_ob(s).product = ProductId(9),
         policy_version => |s| biz_ob(s).policy_version += 1,
+        fee_permitted => |s| biz_ob(s).fee_permitted = Some(false),
         locked => |s| biz_ob(s).locked += 1,
         worst => |s| biz_ob(s).worst += 1,
         basis => |s| biz_ob(s).basis += 1,

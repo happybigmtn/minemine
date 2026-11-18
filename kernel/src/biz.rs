@@ -629,6 +629,8 @@ pub struct Obligation {
     pub product: ProductId,
     /// The policy version frozen at accept (receipts pin to it).
     pub policy_version: u32,
+    /// Fee-source permission at acceptance. Legacy leaves had no such field.
+    pub fee_permitted: Option<bool>,
     /// Principal locked in escrow.
     pub locked: Amount,
     /// Maximum additional payout the pool may owe (`house.stake`'s most-stake generalised).
@@ -1228,6 +1230,10 @@ pub fn accept(
     if let Some(_rule) = admission(s, p, product, window, add(locked, worst), worst, long) {
         return Err(Refusal::PoolAdmission);
     }
+    let fee_permitted = p
+        .manifest
+        .revenue_sources
+        .contains(&RevenueSource::ObligationFees { product });
     s.debit(who, locked)?;
     let (id, policy_version, issuance_rule, delay_closes) = {
         let p = s.biz_pools.get_mut(&b).unwrap();
@@ -1258,6 +1264,7 @@ pub fn accept(
             account: who,
             product,
             policy_version,
+            fee_permitted: Some(fee_permitted),
             locked,
             worst,
             basis,
@@ -1345,13 +1352,12 @@ fn settle(
         return Err(Refusal::SplitDoesNotAddUp);
     }
     if !fees.is_empty()
-        && !s.biz_pools
-            .get(&b)
-            .unwrap()
-            .manifest
-            .revenue_sources
-            .iter()
-            .any(|r| matches!(r, RevenueSource::ObligationFees { product } if *product == ob.product))
+        && !ob.fee_permitted.unwrap_or_else(|| {
+            // Legacy obligations retain the settlement rule of their original encoding.
+            p.manifest
+                .revenue_sources
+                .contains(&RevenueSource::ObligationFees { product: ob.product })
+        })
     {
         return Err(Refusal::NotAllowed);
     }

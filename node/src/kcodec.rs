@@ -2731,6 +2731,9 @@ pub fn biz_obligation(o: &Obligation) -> Vec<u8> {
     w.u64(o.delay_closes);
     w.u64(o.window);
     w.u64(o.activity);
+    if let Some(permitted) = o.fee_permitted {
+        w.bool(permitted);
+    }
     w.0
 }
 
@@ -2749,6 +2752,7 @@ pub fn read_biz_obligation(bytes: &[u8]) -> Option<Obligation> {
         delay_closes: r.u64()?,
         window: r.u64()?,
         activity: r.u64()?,
+        fee_permitted: if r.done() { None } else { Some(r.bool()?) },
     };
     r.done().then_some(o)
 }
