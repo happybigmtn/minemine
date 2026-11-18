@@ -446,6 +446,24 @@ fn populated() -> Chain {
     chain
 }
 
+/// Synthetic legacy leaf, not a deployed snapshot. Keep its bytes stable for old committed roots.
+#[test]
+fn legacy_obligation_leaf_round_trips_byte_for_byte() {
+    let bytes = include_bytes!("data/ps06-legacy-obligation.bin");
+    let ob = mine_node::kcodec::read_biz_obligation(bytes).expect("legacy obligation");
+    assert_eq!(ob.account, a(1));
+    assert_eq!((ob.product, ob.policy_version), (ProductId(2), 3));
+    assert_eq!((ob.locked, ob.worst, ob.basis, ob.basis_frac), (4, 5, 6, 7));
+    assert_eq!(ob.issuance_rule, IssuanceRule {
+        timing: IssuanceTiming::AtSettle,
+        basis: IssuanceBasis::ExpectedCost,
+        rate: Rate { num: 8, den: 9 },
+        curve: None,
+    });
+    assert_eq!((ob.delay_closes, ob.window, ob.activity), (10, 11, 12));
+    assert_eq!(mine_node::kcodec::biz_obligation(&ob).as_slice(), bytes.as_slice());
+}
+
 /// The manifest the populated pool's ledger carries.
 fn biz_manifest() -> PoolManifest {
     PoolManifest {
