@@ -228,6 +228,33 @@ fn fee_permission_binds_when_the_obligation_is_accepted() {
 }
 
 #[test]
+fn adding_a_fee_source_does_not_authorize_older_obligations() {
+    let mut c = Chain::settled();
+    up(&mut c, B, u(9), 1_000 * MINE, rule(), 1);
+    let source = RevenueSource::ObligationFees { product: P };
+    let mut without_fees = ledger(&c, B).manifest.clone();
+    without_fees.policy_version += 1;
+    without_fees.revenue_sources.retain(|s| *s != source);
+    amend(&mut c, B, without_fees);
+    c.ok(vec![accept(B, u(1), MINE, 0, 0)]);
+
+    let mut with_fees = ledger(&c, B).manifest.clone();
+    with_fees.policy_version += 1;
+    with_fees.revenue_sources.push(source);
+    amend(&mut c, B, with_fees);
+    c.ok(vec![accept(B, u(2), MINE, 0, 0)]);
+    let payee = PayeeRef { kind: 0, id: u(5).0 };
+    let fees = vec![FeeLeg { payee: Some(payee), amount: MINE }];
+    c.refuse_item(settle_fees(B, 0, 0, fees.clone()), Refusal::NotAllowed);
+    assert!(c.s.biz_obligations.contains_key(&(B, 0)));
+    assert!(!c.s.biz_payables.contains_key(&(B, payee)));
+    c.ok(vec![settle_fees(B, 1, 0, fees)]);
+    assert_eq!(c.s.biz_payables.get(&(B, payee)), Some(&MINE));
+    assert!(!c.s.biz_obligations.contains_key(&(B, 1)));
+    assert!(c.s.biz_obligations.contains_key(&(B, 0)));
+}
+
+#[test]
 fn obligation_terms_bind_at_accept() {
     let mut c = Chain::settled();
     up(&mut c, B, u(9), 1_000 * MINE, rule(), 1);
