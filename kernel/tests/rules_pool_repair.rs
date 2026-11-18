@@ -207,6 +207,27 @@ fn amend(c: &mut Chain, b: BusinessId, m: PoolManifest) {
 // ---- F1: the obligation's terms bind at accept ----
 
 #[test]
+fn fee_permission_binds_when_the_obligation_is_accepted() {
+    let mut c = Chain::settled();
+    up(&mut c, B, u(9), 1_000 * MINE, rule(), 1);
+    c.ok(vec![accept(B, u(1), MINE, 0, 0)]);
+    let mut changed = ledger(&c, B).manifest.clone();
+    changed.policy_version += 1;
+    changed.revenue_sources.retain(|source| *source != RevenueSource::ObligationFees { product: P });
+    amend(&mut c, B, changed);
+    c.ok(vec![accept(B, u(2), MINE, 0, 0)]);
+    let payee = PayeeRef { kind: 0, id: u(5).0 };
+    let fees = vec![FeeLeg { payee: Some(payee), amount: MINE }];
+    c.refuse_item(settle_fees(B, 1, 0, fees.clone()), Refusal::NotAllowed);
+    assert!(c.s.biz_obligations.contains_key(&(B, 1)));
+    assert!(!c.s.biz_payables.contains_key(&(B, payee)));
+    c.ok(vec![settle_fees(B, 0, 0, fees)]);
+    assert_eq!(c.s.biz_payables.get(&(B, payee)), Some(&MINE));
+    assert!(c.s.biz_obligations.contains_key(&(B, 1)));
+    assert!(!c.s.biz_obligations.contains_key(&(B, 0)));
+}
+
+#[test]
 fn obligation_terms_bind_at_accept() {
     let mut c = Chain::settled();
     up(&mut c, B, u(9), 1_000 * MINE, rule(), 1);
