@@ -1126,14 +1126,14 @@ fn issue(
     let units = match (rule.basis, rule.curve) {
         (IssuanceBasis::CumulativeCurve, Some(curve)) => {
             let old_cum = a.cum_basis;
-            a.cum_basis = a.cum_basis.saturating_add(basis);
-            let issued = curve
-                .issued(a.cum_basis)
-                .saturating_sub(curve.issued(old_cum));
-            a.frac += frac;
-            let issued = add(issued, a.frac / SCALE);
-            a.frac %= SCALE;
-            issued
+            // Carry sub-unit basis into the curve's input, not into the units it issues.
+            let whole = (a.frac / SCALE).saturating_add(frac / SCALE);
+            let fraction = a.frac % SCALE + frac % SCALE;
+            a.frac = fraction % SCALE;
+            a.cum_basis = a.cum_basis.saturating_add(basis)
+                .saturating_add(whole)
+                .saturating_add(fraction / SCALE);
+            curve.issued(a.cum_basis).saturating_sub(curve.issued(old_cum))
         }
         _ => rate_issue(&mut a, rule.rate.num, rule.rate.den, basis, frac),
     };

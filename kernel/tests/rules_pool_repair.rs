@@ -276,6 +276,24 @@ fn obligation_terms_bind_for_at_accept_timing() {
     assert_eq!(ledger(&c, B).issued, 15);
 }
 
+#[test]
+fn curve_issuance_uses_accumulated_basis_before_pricing() {
+    let mut c = Chain::settled();
+    let curve = IssuanceCurve { r: 2 * SCALE, f: 1, s: 1 };
+    let terms = IssuanceRule { basis: IssuanceBasis::CumulativeCurve, curve: Some(curve), ..rule() };
+    up(&mut c, B, u(9), 1_000 * MINE, terms, 1);
+    up(&mut c, B2, u(8), 1_000 * MINE, terms, 1);
+    for id in 0..4 {
+        c.ok(vec![accept_frac(B, u(1), MINE, 0, 0, SCALE / 2), settle_ob(B, id, MINE)]);
+    }
+    c.ok(vec![accept(B2, u(1), MINE, 0, 2), settle_ob(B2, 0, MINE)]);
+    for pool in [B, B2] {
+        assert_eq!(ledger(&c, pool).issued, 3);
+        let a = holder(&c, pool, u(1));
+        assert_eq!((a.cum_basis, a.frac), (2, 0));
+    }
+}
+
 // ---- F2: exact cumulative issuance for arbitrary rational rates ----
 
 /// Two pools with the same honest shape but caller-chosen rates; `u(1)`'s obligations on each
