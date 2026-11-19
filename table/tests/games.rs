@@ -631,12 +631,16 @@ fn nobody_who_knows_everything_public_before_the_close_can_predict_the_house_bet
 }
 
 /// The F6 build matrix: poker is catalogued exactly where its shuffle backend compiles — the
-/// `toy` feature with debug assertions (tests and dev builds). A release profile, with or
-/// without the feature, lists no private-money product it cannot settle.
+/// `toy` feature, debug assertions and a dev-derived profile together (tests and dev builds).
+/// A release-derived profile, with or without the feature, lists no private-money product it
+/// cannot settle.
 #[test]
 fn poker_is_catalogued_exactly_where_the_toy_backend_is() {
     let listed = mine_table::games::catalogue()
         .iter()
         .any(|g| g.id == mine_table::games::POKER_HU);
-    assert_eq!(listed, cfg!(all(feature = "toy", debug_assertions)));
+    assert_eq!(
+        listed,
+        cfg!(feature = "toy") && mine_poker_crypto::shuffle::TOY
+    );
 }

@@ -1,5 +1,7 @@
 //! Hashes the source of each game crate and of the engine, so the catalogue can publish "the hash
 //! of its crate" (GDD 10.2): an agent that builds the same source gets the same hash.
+#[path = "../scripts/poker_profile.rs"]
+mod poker_profile;
 use sha3::{Digest, Keccak256};
 use std::{env, fs, path::Path};
 
@@ -29,6 +31,7 @@ fn hash_dir(dir: &Path) -> String {
 }
 
 fn main() {
+    poker_profile::configure();
     println!("cargo:rerun-if-changed=build.rs");
     let here = env::var("CARGO_MANIFEST_DIR").expect("cargo sets the manifest directory");
     let chain = Path::new(&here).parent().expect("the crate sits in chain/");

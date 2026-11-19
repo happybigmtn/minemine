@@ -4,8 +4,8 @@
 //! transcript, and the §5 privacy deny-list over `state_json` and the served view.
 //!
 //! The driver proves shuffles with the toy backend, which exists only in debug-assertion
-//! builds — a release-profile test run skips this file.
-#![cfg(debug_assertions)]
+//! builds under a dev-derived profile — a release-derived test run skips this file.
+#![cfg(all(debug_assertions, poker_dev_profile))]
 mod common;
 use common::{test_ctx, Driver, BUY_IN, ROUND_SEED};
 use mine_core::{Action, GameModule, Json};

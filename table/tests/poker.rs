@@ -5,8 +5,9 @@
 //! once. The §8 disconnect rows run here too, with no network at all.
 //!
 //! Compiled only where the catalogue carries poker: the `toy` shuffle backend exists solely in
-//! test/dev builds (`toy` + debug assertions), so a release-profile test run skips this file.
-#![cfg(all(feature = "toy", debug_assertions))]
+//! test/dev builds (`toy` + debug assertions + a dev-derived profile), so a release-derived test
+//! run skips this file.
+#![cfg(all(feature = "toy", debug_assertions, poker_dev_profile))]
 mod common;
 use common::*;
 use mine_core::{hex, parse_hex, Action, Json};
