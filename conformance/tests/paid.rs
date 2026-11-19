@@ -126,7 +126,7 @@ fn hold_the_line_pays_two_from_four_seats() {
 }
 
 #[test]
-fn every_game_in_the_catalogue_is_in_the_vectors() {
+fn every_catalogued_game_has_a_place_vector_or_a_pot_settlement_contract() {
     let vectors = vectors();
     let named: Vec<&str> = games::catalogue()
         .iter()
@@ -137,6 +137,12 @@ fn every_game_in_the_catalogue_is_in_the_vectors() {
         panic!("the paid vectors are not an object")
     };
     let mut have: Vec<&str> = fields.keys().map(String::as_str).collect();
+    // Poker settles chip stacks through SettlePot (table/tests/poker.rs), not a place split.
+    if let Some(poker) = games::game(games::POKER_HU) {
+        assert_eq!((poker.name, poker.seats), ("poker-hu", (2, 2)));
+        assert!(!fields.contains_key(poker.name));
+        have.push(poker.name);
+    }
     let mut want = named.clone();
     have.sort_unstable();
     want.sort_unstable();
