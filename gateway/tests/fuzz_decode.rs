@@ -5,7 +5,7 @@
 //! gateway's answers are fuzzed in `mine-light`'s own tests.
 use commonware_cryptography::Signer as _;
 use mine_core::Json;
-use mine_gateway::hub::{Allowance, Hub, Subscription};
+use mine_gateway::hub::{Hub, Quotas, Subscription};
 use mine_kernel::{AccountId, Asset, TxBody, MINE};
 use mine_light::light::Anchor;
 use mine_node::{
@@ -256,11 +256,11 @@ proptest! {
         let sim = Sim::new(local());
         let hub = Hub::new(sim.chain.clone());
         let now = Instant::now();
-        let mut reads = Allowance::new(now);
+        let mut quotas = Quotas::new(now);
         let _ = hub.answer(
             &request,
             &Mutex::new(Subscription::default()),
-            &mut reads,
+            &mut quotas,
             now,
         );
     }

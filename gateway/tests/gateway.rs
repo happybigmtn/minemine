@@ -12,7 +12,7 @@ use commonware_utils::{channel::mpsc, non_empty};
 use mine_core::{hex, parse_hex, Json};
 use mine_gateway::{
     agent::{proven_leaf, receipt, summarize, Agent, Conn, NotProven, OpenGate},
-    hub::{description, Allowance, Hub, Subscription, QUOTA_WINDOW},
+    hub::{description, Hub, Quotas, Subscription, QUOTA_WINDOW},
     light::{Light, LightError, Seen},
 };
 use mine_kernel::{Asset, TxBody, MINE};
@@ -214,9 +214,9 @@ fn a_read_comes_with_a_proof_the_client_checks_against_a_certified_root() {
         outcome: Arc::new(outcome),
     });
 
-    let mut reads = Allowance::new(Instant::now());
-    let ask = |request: Json, reads: &mut Allowance| {
-        hub.answer(&request, &subscription(), reads, Instant::now())
+    let mut quotas = Quotas::new(Instant::now());
+    let ask = |request: Json, quotas: &mut Quotas| {
+        hub.answer(&request, &subscription(), quotas, Instant::now())
             .unwrap()
     };
     let address = hex(&key_of(&payee.public_key()));
@@ -225,7 +225,7 @@ fn a_read_comes_with_a_proof_the_client_checks_against_a_certified_root() {
             ("t", Json::from("balance")),
             ("address", Json::from(address.as_str())),
         ]),
-        &mut reads,
+        &mut quotas,
     );
     let height = reply.get("height").unwrap().as_int().unwrap() as u64;
     let key = parse_hex(reply.get("key").unwrap().as_str().unwrap()).unwrap();
@@ -264,7 +264,7 @@ fn a_read_comes_with_a_proof_the_client_checks_against_a_certified_root() {
     // A key that holds nothing is proven to hold nothing.
     let reply = ask(
         Json::obj([("t", Json::from("read")), ("key", Json::from("0x6b61ff"))]),
-        &mut reads,
+        &mut quotas,
     );
     assert!(reply.get("leaf").unwrap().is_null());
     let proof = parse_hex(reply.get("proof").unwrap().as_str().unwrap()).unwrap();
@@ -452,13 +452,13 @@ fn what_an_account_and_a_connection_may_ask_is_a_rule() {
 
     // Reads are counted by connection.
     let reads_limit = w.sim.chain.config.node.reads_per_ten_seconds;
-    let mut reads = Allowance::new(now);
+    let mut quotas = Quotas::new(now);
     let ask = Json::obj([("t", Json::from("lobby")), ("tier", Json::Int(1))]);
     for _ in 0..reads_limit {
-        let reply = hub.answer(&ask, &subscription(), &mut reads, now).unwrap();
+        let reply = hub.answer(&ask, &subscription(), &mut quotas, now).unwrap();
         assert_eq!(reply.get("t").unwrap().as_str(), Some("lobby"));
     }
-    let reply = hub.answer(&ask, &subscription(), &mut reads, now).unwrap();
+    let reply = hub.answer(&ask, &subscription(), &mut quotas, now).unwrap();
     assert_eq!(reply.get("code").unwrap().as_str(), Some("gateway/quota"));
     assert_eq!(
         hub.counters
@@ -687,12 +687,12 @@ fn a_tables_state_is_taken_only_from_its_own_leaf_at_the_verified_height() {
     w.light.block(&block.encode(), Some(&certificate)).unwrap();
     let height = block.height;
 
-    let mut reads = Allowance::new(Instant::now());
+    let mut quotas = Quotas::new(Instant::now());
     let mut read = |key: &[u8]| {
         hub.answer(
             &Json::obj([("t", Json::from("read")), ("key", Json::from(hex(key)))]),
             &subscription(),
-            &mut reads,
+            &mut quotas,
             Instant::now(),
         )
         .unwrap()
@@ -824,7 +824,7 @@ fn a_heat_of(game: mine_kernel::GameId) -> Vec<mine_gateway::agent::HeatReport> 
     assert!(sim.chain.kernel.tables.is_empty() && sim.chain.kernel.holds.is_empty());
     // The gateway counted the heat for every seat (docs/build/SOCIAL.md): one heat each at its
     // game, what was paid in all is the pool less the rake, and the house is no account.
-    let mut reads = Allowance::new(Instant::now());
+    let mut quotas = Quotas::new(Instant::now());
     let (mut paid_in_all, mut paid_out) = (0u128, 0u128);
     for i in 0..n {
         let address = hex(&key_of(&local.player_key(i).public_key()));
@@ -835,7 +835,7 @@ fn a_heat_of(game: mine_kernel::GameId) -> Vec<mine_gateway::agent::HeatReport> 
                     ("address", Json::from(address.as_str())),
                 ]),
                 &subscription(),
-                &mut reads,
+                &mut quotas,
                 Instant::now(),
             )
             .unwrap();
@@ -1024,7 +1024,7 @@ fn an_owners_proof_is_answered_with_its_reason_and_counted_by_the_owner() {
         use mine_gateway::hub::PASSKEY_SUBMIT_READS;
         let most = w.sim.chain.config.node.reads_per_ten_seconds / PASSKEY_SUBMIT_READS;
         let connection = subscription();
-        let mut reads = Allowance::new(now);
+        let mut quotas = Quotas::new(now);
         let mut codes = Vec::new();
         for n in 0..most + 5 {
             let tx = signed(
@@ -1035,7 +1035,7 @@ fn an_owners_proof_is_answered_with_its_reason_and_counted_by_the_owner() {
                 "https://prrp.fun",
             );
             let ask = Json::obj([("t", Json::from("submit")), ("tx", Json::from(hex(&tx)))]);
-            let reply = hub.answer(&ask, &connection, &mut reads, now).unwrap();
+            let reply = hub.answer(&ask, &connection, &mut quotas, now).unwrap();
             codes.push(
                 reply
                     .get("code")
@@ -1049,19 +1049,19 @@ fn an_owners_proof_is_answered_with_its_reason_and_counted_by_the_owner() {
         assert!(after.iter().all(|c| c == "gateway/quota"));
         // An ordinary transaction costs the connection one read, like any other request:
         // a signature is checked whether or not it passes, so it is counted before it is.
-        let mut reads = Allowance::new(now);
+        let mut quotas = Quotas::new(now);
         let plain = Tx::sign(&chain_id, &payer, 99, call()).encode();
         let ask = Json::obj([("t", Json::from("submit")), ("tx", Json::from(hex(&plain)))]);
-        let reply = hub.answer(&ask, &connection, &mut reads, now).unwrap();
+        let reply = hub.answer(&ask, &connection, &mut quotas, now).unwrap();
         assert_eq!(reply.get("t").and_then(Json::as_str), Some("submitted"));
     }
     // What a page asks about the account's owners.
-    let mut reads = Allowance::new(now);
+    let mut quotas = Quotas::new(now);
     let mut ask = |request: &str| {
         hub.answer(
             &Json::parse(request).unwrap(),
             &subscription(),
-            &mut reads,
+            &mut quotas,
             now,
         )
         .unwrap()
@@ -1170,13 +1170,13 @@ fn which_accounts_an_owner_has_is_one_read_however_many_accounts_there_are() {
     let outcome = w.sim.block(200, txs);
     assert!(outcome.receipts.iter().all(|r| r.ok));
     let now = Instant::now();
-    let mut reads = Allowance::new(now);
+    let mut quotas = Quotas::new(now);
     let ask = Json::parse(&format!(
         r#"{{"t":"owned","owner":"{}"}}"#,
         hex(&phrase_key)
     ))
     .unwrap();
-    let before = hub.answer(&ask, &subscription(), &mut reads, now).unwrap();
+    let before = hub.answer(&ask, &subscription(), &mut quotas, now).unwrap();
     assert_eq!(
         before
             .get("accounts")
@@ -1192,7 +1192,7 @@ fn which_accounts_an_owner_has_is_one_read_however_many_accounts_there_are() {
         chain: Arc::new(w.sim.chain.clone()),
         outcome: Arc::new(outcome),
     });
-    let after = hub.answer(&ask, &subscription(), &mut reads, now).unwrap();
+    let after = hub.answer(&ask, &subscription(), &mut quotas, now).unwrap();
     assert_eq!(
         after.get("accounts").and_then(Json::as_arr),
         Some(&[Json::from(hex(&account))][..])
@@ -1201,7 +1201,7 @@ fn which_accounts_an_owner_has_is_one_read_however_many_accounts_there_are() {
     let limit = w.sim.chain.config.node.reads_per_ten_seconds;
     let mut refused = false;
     for _ in 0..=limit {
-        let reply = hub.answer(&ask, &subscription(), &mut reads, now).unwrap();
+        let reply = hub.answer(&ask, &subscription(), &mut quotas, now).unwrap();
         refused |= reply.get("code").and_then(Json::as_str) == Some("gateway/quota");
     }
     assert!(refused);
@@ -1372,7 +1372,7 @@ fn the_trades_read_counts_each_accounts_trades_as_its_balance_moved() {
         )],
     );
     let k = &w.sim.chain.kernel;
-    let mut reads = Allowance::new(Instant::now());
+    let mut quotas = Quotas::new(Instant::now());
     let reply = hub
         .answer(
             &Json::obj([
@@ -1380,7 +1380,7 @@ fn the_trades_read_counts_each_accounts_trades_as_its_balance_moved() {
                 ("address", Json::from(hex(&ida.0).as_str())),
             ]),
             &subscription(),
-            &mut reads,
+            &mut quotas,
             Instant::now(),
         )
         .unwrap();
@@ -1465,9 +1465,9 @@ fn the_house_and_an_accounts_edge_are_served_with_the_keys_that_prove_them() {
     for _ in 0..3 {
         publish(&mut w, Vec::new());
     }
-    let mut reads = Allowance::new(Instant::now());
+    let mut quotas = Quotas::new(Instant::now());
     let mut ask = |request: Json| {
-        hub.answer(&request, &subscription(), &mut reads, Instant::now())
+        hub.answer(&request, &subscription(), &mut quotas, Instant::now())
             .unwrap()
     };
     let house = ask(Json::obj([("t", Json::from("house"))]));
@@ -1557,11 +1557,12 @@ fn the_house_and_an_accounts_edge_are_served_with_the_keys_that_prove_them() {
     );
 }
 
-/// Every `submit` is counted against the connection's reads, passkey-signed or not: a request
-/// whose signature fails still costs the gateway a verification, so it must cost the connection
-/// something (`hub.rs`, the reads allowance; `docs/build/reviews/gateway-limits.md`).
+/// Every `submit` is counted against the connection's submit window, passkey-signed or not: a
+/// request whose signature fails still costs the gateway a verification, so it must cost the
+/// connection something (`hub.rs`, the quotas' submit allowance;
+/// `docs/build/reviews/gateway-limits.md`).
 #[test]
-fn submits_are_counted_against_the_connections_reads() {
+fn submits_are_counted_against_the_connections_submits() {
     let local = local(4);
     let chain = Sim::new(local.clone()).chain.clone();
     let hub = Hub::new(chain.clone());
@@ -1575,12 +1576,12 @@ fn submits_are_counted_against_the_connections_reads() {
     tx.signature[0] ^= 0xFF;
     let tx = hex(&tx.encode());
     let sub = subscription();
-    let mut reads = Allowance::new(Instant::now());
+    let mut quotas = Quotas::new(Instant::now());
     let mut ask = |hub: &Hub| {
         hub.answer(
             &Json::obj([("t", Json::from("submit")), ("tx", Json::from(tx.clone()))]),
             &sub,
-            &mut reads,
+            &mut quotas,
             Instant::now(),
         )
         .unwrap()
@@ -1780,9 +1781,9 @@ fn the_presence_stream_the_hearth_and_the_pools_are_served_without_amounts_in_th
             "{names:?}"
         );
     }
-    let mut reads = Allowance::new(Instant::now());
+    let mut quotas = Quotas::new(Instant::now());
     let mut ask = |request: Json| {
-        hub.answer(&request, &subscription(), &mut reads, Instant::now())
+        hub.answer(&request, &subscription(), &mut quotas, Instant::now())
             .unwrap()
     };
     let presence = ask(Json::obj([
