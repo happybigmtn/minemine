@@ -13,7 +13,10 @@
 
 use crate::{
     input::Authority,
-    num::{add, add_wide, checked_mul_div, cmp_wide, div_rem_wide, mul_wide, sub, sub_wide},
+    num::{
+        add, add_wide, checked_mul_div, cmp_wide, div_rem_wide, div_rem_wide_129, mul_wide, sub,
+        sub_wide,
+    },
     state::State,
     store::Map,
     types::{AccountId, Asset, BusinessId, GameId, ProductId},
@@ -165,11 +168,28 @@ impl IssuanceCurve {
             .map(|(q, _)| q)
             .unwrap_or(Amount::MAX);
         let p = cum.saturating_sub(self.f.min(cum));
-        let (hi, lo) = mul_wide(self.r, self.s);
-        let curved = match div_rem_wide(hi, lo, add(self.s, p)) {
-            Some((q, _)) => mul_wide(q, p),
-            None => (Amount::MAX, 0),
+        if self.r == 0 || self.s == 0 || p == 0 {
+            return flat;
+        }
+        let (lo, carry) = self.s.overflowing_add(p);
+        let denominator = (u128::from(carry), lo);
+        let divide = |n| {
+            div_rem_wide_129(n, denominator)
+                .expect("curve denominator is nonzero and its quotient fits")
         };
+        // sp = q(s+p) + rem. Keep the remainder when multiplying by r.
+        let (q, rem) = divide(mul_wide(self.s, p));
+        let correction = if rem.0 == 0 {
+            divide(mul_wide(self.r, rem.1)).0
+        } else {
+            // rem may be 129 bits; its complement fits in 128 bits.
+            // Both high halves are 1 and rem < d, so rem.1 < denominator.1.
+            // floor(r*rem/d) = r - ceil(r*(d-rem)/d).
+            let gap = denominator.1 - rem.1;
+            let (q, rem) = divide(mul_wide(self.r, gap));
+            self.r - q - u128::from(rem != (0, 0))
+        };
+        let curved = add_wide(mul_wide(self.r, q), (0, correction));
         let curved = div_rem_wide(curved.0, curved.1, SCALE)
             .map(|(q, _)| q)
             .unwrap_or(Amount::MAX);
@@ -609,6 +629,8 @@ pub struct Obligation {
     pub product: ProductId,
     /// The policy version frozen at accept (receipts pin to it).
     pub policy_version: u32,
+    /// Fee-source permission at acceptance. Legacy leaves had no such field.
+    pub fee_permitted: Option<bool>,
     /// Principal locked in escrow.
     pub locked: Amount,
     /// Maximum additional payout the pool may owe (`house.stake`'s most-stake generalised).
@@ -1106,14 +1128,14 @@ fn issue(
     let units = match (rule.basis, rule.curve) {
         (IssuanceBasis::CumulativeCurve, Some(curve)) => {
             let old_cum = a.cum_basis;
-            a.cum_basis = a.cum_basis.saturating_add(basis);
-            let issued = curve
-                .issued(a.cum_basis)
-                .saturating_sub(curve.issued(old_cum));
-            a.frac += frac;
-            let issued = add(issued, a.frac / SCALE);
-            a.frac %= SCALE;
-            issued
+            // Carry sub-unit basis into the curve's input, not into the units it issues.
+            let whole = (a.frac / SCALE).saturating_add(frac / SCALE);
+            let fraction = a.frac % SCALE + frac % SCALE;
+            a.frac = fraction % SCALE;
+            a.cum_basis = a.cum_basis.saturating_add(basis)
+                .saturating_add(whole)
+                .saturating_add(fraction / SCALE);
+            curve.issued(a.cum_basis).saturating_sub(curve.issued(old_cum))
         }
         _ => rate_issue(&mut a, rule.rate.num, rule.rate.den, basis, frac),
     };
@@ -1173,6 +1195,14 @@ fn admission(
     None
 }
 
+/// Whether amending from `old` to `new` alters a cumulative curve or transitions to/from one.
+/// Changing curve pricing while obligations remain open would make cumulative-curve issuance
+/// depend on settlement order; forbid straddling such an amendment.
+fn changes_curve(old: &IssuanceRule, new: &IssuanceRule) -> bool {
+    (old.basis == IssuanceBasis::CumulativeCurve || new.basis == IssuanceBasis::CumulativeCurve)
+        && (old.basis != new.basis || old.curve != new.curve)
+}
+
 /// `biz::accept` (spec §4.1): escrow in, gates, frozen terms. Returns the obligation's id.
 /// Refuse-before-mutate everywhere.
 pub fn accept(
@@ -1195,6 +1225,12 @@ pub fn accept(
     if !may_admit(p.manifest.lifecycle.state) {
         return Err(Refusal::PoolNotActive);
     }
+    if p.pending_amend
+        .as_ref()
+        .is_some_and(|(_, m)| changes_curve(&p.manifest.issuance_rule, &m.issuance_rule))
+    {
+        return Err(Refusal::PoolAdmission);
+    }
     let Some(entry) = s.biz_products.get(&(b, product)) else {
         return Err(Refusal::NoSuchProduct);
     };
@@ -1208,6 +1244,10 @@ pub fn accept(
     if let Some(_rule) = admission(s, p, product, window, add(locked, worst), worst, long) {
         return Err(Refusal::PoolAdmission);
     }
+    let fee_permitted = p
+        .manifest
+        .revenue_sources
+        .contains(&RevenueSource::ObligationFees { product });
     s.debit(who, locked)?;
     let (id, policy_version, issuance_rule, delay_closes) = {
         let p = s.biz_pools.get_mut(&b).unwrap();
@@ -1238,6 +1278,7 @@ pub fn accept(
             account: who,
             product,
             policy_version,
+            fee_permitted: Some(fee_permitted),
             locked,
             worst,
             basis,
@@ -1325,13 +1366,12 @@ fn settle(
         return Err(Refusal::SplitDoesNotAddUp);
     }
     if !fees.is_empty()
-        && !s.biz_pools
-            .get(&b)
-            .unwrap()
-            .manifest
-            .revenue_sources
-            .iter()
-            .any(|r| matches!(r, RevenueSource::ObligationFees { product } if *product == ob.product))
+        && !ob.fee_permitted.unwrap_or_else(|| {
+            // Legacy obligations retain the settlement rule of their original encoding.
+            p.manifest
+                .revenue_sources
+                .contains(&RevenueSource::ObligationFees { product: ob.product })
+        })
     {
         return Err(Refusal::NotAllowed);
     }
@@ -2001,6 +2041,11 @@ pub fn admin(s: &mut State, b: BusinessId, item: u32, call: PoolAdmin, fx: &mut 
                 return Err(Refusal::BadAnnouncement);
             }
             if p.pending_amend.is_some() {
+                return Err(Refusal::PoolAdmission);
+            }
+            if changes_curve(&p.manifest.issuance_rule, &manifest.issuance_rule)
+                && s.biz_obligations.keys().any(|(bb, _)| *bb == b)
+            {
                 return Err(Refusal::PoolAdmission);
             }
             let policy_version = manifest.policy_version;

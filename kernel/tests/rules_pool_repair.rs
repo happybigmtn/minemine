@@ -207,6 +207,54 @@ fn amend(c: &mut Chain, b: BusinessId, m: PoolManifest) {
 // ---- F1: the obligation's terms bind at accept ----
 
 #[test]
+fn fee_permission_binds_when_the_obligation_is_accepted() {
+    let mut c = Chain::settled();
+    up(&mut c, B, u(9), 1_000 * MINE, rule(), 1);
+    c.ok(vec![accept(B, u(1), MINE, 0, 0)]);
+    let mut changed = ledger(&c, B).manifest.clone();
+    changed.policy_version += 1;
+    changed.revenue_sources.retain(|source| *source != RevenueSource::ObligationFees { product: P });
+    amend(&mut c, B, changed);
+    c.ok(vec![accept(B, u(2), MINE, 0, 0)]);
+    let payee = PayeeRef { kind: 0, id: u(5).0 };
+    let fees = vec![FeeLeg { payee: Some(payee), amount: MINE }];
+    c.refuse_item(settle_fees(B, 1, 0, fees.clone()), Refusal::NotAllowed);
+    assert!(c.s.biz_obligations.contains_key(&(B, 1)));
+    assert!(!c.s.biz_payables.contains_key(&(B, payee)));
+    c.ok(vec![settle_fees(B, 0, 0, fees)]);
+    assert_eq!(c.s.biz_payables.get(&(B, payee)), Some(&MINE));
+    assert!(c.s.biz_obligations.contains_key(&(B, 1)));
+    assert!(!c.s.biz_obligations.contains_key(&(B, 0)));
+}
+
+#[test]
+fn adding_a_fee_source_does_not_authorize_older_obligations() {
+    let mut c = Chain::settled();
+    up(&mut c, B, u(9), 1_000 * MINE, rule(), 1);
+    let source = RevenueSource::ObligationFees { product: P };
+    let mut without_fees = ledger(&c, B).manifest.clone();
+    without_fees.policy_version += 1;
+    without_fees.revenue_sources.retain(|s| *s != source);
+    amend(&mut c, B, without_fees);
+    c.ok(vec![accept(B, u(1), MINE, 0, 0)]);
+
+    let mut with_fees = ledger(&c, B).manifest.clone();
+    with_fees.policy_version += 1;
+    with_fees.revenue_sources.push(source);
+    amend(&mut c, B, with_fees);
+    c.ok(vec![accept(B, u(2), MINE, 0, 0)]);
+    let payee = PayeeRef { kind: 0, id: u(5).0 };
+    let fees = vec![FeeLeg { payee: Some(payee), amount: MINE }];
+    c.refuse_item(settle_fees(B, 0, 0, fees.clone()), Refusal::NotAllowed);
+    assert!(c.s.biz_obligations.contains_key(&(B, 0)));
+    assert!(!c.s.biz_payables.contains_key(&(B, payee)));
+    c.ok(vec![settle_fees(B, 1, 0, fees)]);
+    assert_eq!(c.s.biz_payables.get(&(B, payee)), Some(&MINE));
+    assert!(!c.s.biz_obligations.contains_key(&(B, 1)));
+    assert!(c.s.biz_obligations.contains_key(&(B, 0)));
+}
+
+#[test]
 fn obligation_terms_bind_at_accept() {
     let mut c = Chain::settled();
     up(&mut c, B, u(9), 1_000 * MINE, rule(), 1);
@@ -276,7 +324,112 @@ fn obligation_terms_bind_for_at_accept_timing() {
     assert_eq!(ledger(&c, B).issued, 15);
 }
 
+#[test]
+fn curve_issuance_uses_accumulated_basis_before_pricing() {
+    let mut c = Chain::settled();
+    let curve = IssuanceCurve { r: 2 * SCALE, f: 1, s: 1 };
+    let terms = IssuanceRule { basis: IssuanceBasis::CumulativeCurve, curve: Some(curve), ..rule() };
+    up(&mut c, B, u(9), 1_000 * MINE, terms, 1);
+    up(&mut c, B2, u(8), 1_000 * MINE, terms, 1);
+    for id in 0..4 {
+        c.ok(vec![accept_frac(B, u(1), MINE, 0, 0, SCALE / 2), settle_ob(B, id, MINE)]);
+    }
+    c.ok(vec![accept(B2, u(1), MINE, 0, 2), settle_ob(B2, 0, MINE)]);
+    for pool in [B, B2] {
+        assert_eq!(ledger(&c, pool).issued, 3);
+        let a = holder(&c, pool, u(1));
+        assert_eq!((a.cum_basis, a.frac), (2, 0));
+    }
+}
+
 // ---- F2: exact cumulative issuance for arbitrary rational rates ----
+
+#[test]
+fn curve_partition_survives_a_close_and_a_delay_amendment() {
+    let mut c = Chain::settled();
+    let curve = IssuanceCurve { r: 2 * SCALE, f: 1, s: 1 };
+    let terms = IssuanceRule { basis: IssuanceBasis::CumulativeCurve, curve: Some(curve), ..rule() };
+    for (pool, funder) in [(B, u(9)), (B2, u(8))] {
+        up(&mut c, pool, funder, 1_000 * MINE, terms, 1);
+        c.ok(vec![accept_frac(pool, u(1), MINE, 0, 0, SCALE / 2)]);
+    }
+    // B's old obligation settles before the close; B2 holds it until after the new one.
+    c.ok(vec![settle_ob(B, 0, MINE)]);
+    assert_eq!(holder(&c, B, u(1)).frac, SCALE / 2);
+    for (pool, funder) in [(B, u(9)), (B2, u(8))] {
+        c.ok(vec![close(pool, 0)]);
+        let mut next = manifest(pool, funder, terms, 2);
+        next.policy_version = 2;
+        amend(&mut c, pool, next);
+    }
+    c.ok(vec![
+        accept_frac(B, u(1), MINE, 0, 0, SCALE / 2),
+        accept(B, u(1), MINE, 0, 1),
+        accept_frac(B2, u(1), MINE, 0, 1, SCALE / 2),
+    ]);
+    c.ok(vec![settle_ob(B, 1, MINE)]);
+    assert_eq!(ledger(&c, B).issued, 2, "two half inputs reach the knee");
+    c.ok(vec![settle_ob(B, 2, MINE), settle_ob(B2, 1, MINE), settle_ob(B2, 0, MINE)]);
+    for pool in [B, B2] {
+        assert_eq!(ledger(&c, pool).issued, 3, "same cumulative input above the knee");
+        let holder = holder(&c, pool, u(1));
+        assert_eq!((holder.cum_basis, holder.frac), (2, 0));
+    }
+}
+
+#[test]
+fn curve_price_amendment_cannot_straddle_open_obligations() {
+    let mut c = Chain::settled();
+    let terms = |r| IssuanceRule {
+        basis: IssuanceBasis::CumulativeCurve,
+        curve: Some(IssuanceCurve { r, f: 1, s: 1 }),
+        ..rule()
+    };
+    for (pool, funder) in [(B, u(9)), (B2, u(8))] {
+        up(&mut c, pool, funder, 1_000 * MINE, terms(2 * SCALE), 1);
+        c.ok(vec![accept_frac(pool, u(1), MINE, 0, 0, SCALE / 2)]);
+        // Amending curve pricing while an obligation is open is refused cleanly.
+        let mut next = manifest(pool, funder, terms(4 * SCALE), 1);
+        next.policy_version = 2;
+        c.refuse_item(
+            admin(pool, PoolAdmin::Amend { manifest: next.clone(), epoch: c.s.epoch }),
+            Refusal::PoolAdmission,
+        );
+        // Also refused when transitioning off CumulativeCurve with open obligations.
+        let mut off_curve = manifest(pool, funder, rule(), 1);
+        off_curve.policy_version = 2;
+        c.refuse_item(
+            admin(pool, PoolAdmin::Amend { manifest: off_curve, epoch: c.s.epoch }),
+            Refusal::PoolAdmission,
+        );
+        // Settle the open obligation first, then schedule the curve price change for a future epoch.
+        c.ok(vec![settle_ob(pool, 0, MINE)]);
+        let amend_epoch = c.s.epoch + 1;
+        c.ok(vec![admin(pool, PoolAdmin::Amend { manifest: next, epoch: amend_epoch })]);
+        // New obligations cannot straddle a pending curve change before its epoch arrives.
+        c.refuse_item(
+            accept_frac(pool, u(1), MINE, 0, 0, SCALE / 2),
+            Refusal::PoolAdmission,
+        );
+        // Advance into the amendment epoch so `due` activates the new curve.
+        c.after(c.s.params.epoch_ms, vec![]);
+        // Once the new curve is live, accept both fractional and whole obligations.
+        c.ok(vec![
+            accept_frac(pool, u(1), MINE, 0, 0, SCALE / 2),
+            accept(pool, u(1), MINE, 0, 1),
+        ]);
+    }
+    // Reversing settlement order after the curve change yields identical ownership.
+    for (pool, order) in [(B, [1, 2]), (B2, [2, 1])] {
+        for id in order {
+            c.ok(vec![settle_ob(pool, id, MINE)]);
+        }
+        let account = holder(&c, pool, u(1));
+        assert_eq!((account.cum_basis, account.frac), (2, 0));
+    }
+    assert_eq!(ledger(&c, B).issued, ledger(&c, B2).issued);
+    assert_eq!(ledger(&c, B).issued, 6);
+}
 
 /// Two pools with the same honest shape but caller-chosen rates; `u(1)`'s obligations on each
 /// must issue identically however the basis partitions.
