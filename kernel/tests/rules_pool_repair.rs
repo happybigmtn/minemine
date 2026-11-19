@@ -377,6 +377,60 @@ fn curve_partition_survives_a_close_and_a_delay_amendment() {
     }
 }
 
+#[test]
+fn curve_price_amendment_cannot_straddle_open_obligations() {
+    let mut c = Chain::settled();
+    let terms = |r| IssuanceRule {
+        basis: IssuanceBasis::CumulativeCurve,
+        curve: Some(IssuanceCurve { r, f: 1, s: 1 }),
+        ..rule()
+    };
+    for (pool, funder) in [(B, u(9)), (B2, u(8))] {
+        up(&mut c, pool, funder, 1_000 * MINE, terms(2 * SCALE), 1);
+        c.ok(vec![accept_frac(pool, u(1), MINE, 0, 0, SCALE / 2)]);
+        // Amending curve pricing while an obligation is open is refused cleanly.
+        let mut next = manifest(pool, funder, terms(4 * SCALE), 1);
+        next.policy_version = 2;
+        c.refuse_item(
+            admin(pool, PoolAdmin::Amend { manifest: next.clone(), epoch: c.s.epoch }),
+            Refusal::PoolAdmission,
+        );
+        // Also refused when transitioning off CumulativeCurve with open obligations.
+        let mut off_curve = manifest(pool, funder, rule(), 1);
+        off_curve.policy_version = 2;
+        c.refuse_item(
+            admin(pool, PoolAdmin::Amend { manifest: off_curve, epoch: c.s.epoch }),
+            Refusal::PoolAdmission,
+        );
+        // Settle the open obligation first, then schedule the curve price change for a future epoch.
+        c.ok(vec![settle_ob(pool, 0, MINE)]);
+        let amend_epoch = c.s.epoch + 1;
+        c.ok(vec![admin(pool, PoolAdmin::Amend { manifest: next, epoch: amend_epoch })]);
+        // New obligations cannot straddle a pending curve change before its epoch arrives.
+        c.refuse_item(
+            accept_frac(pool, u(1), MINE, 0, 0, SCALE / 2),
+            Refusal::PoolAdmission,
+        );
+        // Advance into the amendment epoch so `due` activates the new curve.
+        c.after(c.s.params.epoch_ms, vec![]);
+        // Once the new curve is live, accept both fractional and whole obligations.
+        c.ok(vec![
+            accept_frac(pool, u(1), MINE, 0, 0, SCALE / 2),
+            accept(pool, u(1), MINE, 0, 1),
+        ]);
+    }
+    // Reversing settlement order after the curve change yields identical ownership.
+    for (pool, order) in [(B, [1, 2]), (B2, [2, 1])] {
+        for id in order {
+            c.ok(vec![settle_ob(pool, id, MINE)]);
+        }
+        let account = holder(&c, pool, u(1));
+        assert_eq!((account.cum_basis, account.frac), (2, 0));
+    }
+    assert_eq!(ledger(&c, B).issued, ledger(&c, B2).issued);
+    assert_eq!(ledger(&c, B).issued, 6);
+}
+
 /// Two pools with the same honest shape but caller-chosen rates; `u(1)`'s obligations on each
 /// must issue identically however the basis partitions.
 fn two_rate_pools(c: &mut Chain, rate_a: Rate, rate_b: Rate) {

@@ -1195,6 +1195,14 @@ fn admission(
     None
 }
 
+/// Whether amending from `old` to `new` alters a cumulative curve or transitions to/from one.
+/// Changing curve pricing while obligations remain open would make cumulative-curve issuance
+/// depend on settlement order; forbid straddling such an amendment.
+fn changes_curve(old: &IssuanceRule, new: &IssuanceRule) -> bool {
+    (old.basis == IssuanceBasis::CumulativeCurve || new.basis == IssuanceBasis::CumulativeCurve)
+        && (old.basis != new.basis || old.curve != new.curve)
+}
+
 /// `biz::accept` (spec §4.1): escrow in, gates, frozen terms. Returns the obligation's id.
 /// Refuse-before-mutate everywhere.
 pub fn accept(
@@ -1216,6 +1224,12 @@ pub fn accept(
     };
     if !may_admit(p.manifest.lifecycle.state) {
         return Err(Refusal::PoolNotActive);
+    }
+    if p.pending_amend
+        .as_ref()
+        .is_some_and(|(_, m)| changes_curve(&p.manifest.issuance_rule, &m.issuance_rule))
+    {
+        return Err(Refusal::PoolAdmission);
     }
     let Some(entry) = s.biz_products.get(&(b, product)) else {
         return Err(Refusal::NoSuchProduct);
@@ -2027,6 +2041,11 @@ pub fn admin(s: &mut State, b: BusinessId, item: u32, call: PoolAdmin, fx: &mut 
                 return Err(Refusal::BadAnnouncement);
             }
             if p.pending_amend.is_some() {
+                return Err(Refusal::PoolAdmission);
+            }
+            if changes_curve(&p.manifest.issuance_rule, &manifest.issuance_rule)
+                && s.biz_obligations.keys().any(|(bb, _)| *bb == b)
+            {
                 return Err(Refusal::PoolAdmission);
             }
             let policy_version = manifest.policy_version;
