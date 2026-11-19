@@ -344,6 +344,39 @@ fn curve_issuance_uses_accumulated_basis_before_pricing() {
 
 // ---- F2: exact cumulative issuance for arbitrary rational rates ----
 
+#[test]
+fn curve_partition_survives_a_close_and_a_delay_amendment() {
+    let mut c = Chain::settled();
+    let curve = IssuanceCurve { r: 2 * SCALE, f: 1, s: 1 };
+    let terms = IssuanceRule { basis: IssuanceBasis::CumulativeCurve, curve: Some(curve), ..rule() };
+    for (pool, funder) in [(B, u(9)), (B2, u(8))] {
+        up(&mut c, pool, funder, 1_000 * MINE, terms, 1);
+        c.ok(vec![accept_frac(pool, u(1), MINE, 0, 0, SCALE / 2)]);
+    }
+    // B's old obligation settles before the close; B2 holds it until after the new one.
+    c.ok(vec![settle_ob(B, 0, MINE)]);
+    assert_eq!(holder(&c, B, u(1)).frac, SCALE / 2);
+    for (pool, funder) in [(B, u(9)), (B2, u(8))] {
+        c.ok(vec![close(pool, 0)]);
+        let mut next = manifest(pool, funder, terms, 2);
+        next.policy_version = 2;
+        amend(&mut c, pool, next);
+    }
+    c.ok(vec![
+        accept_frac(B, u(1), MINE, 0, 0, SCALE / 2),
+        accept(B, u(1), MINE, 0, 1),
+        accept_frac(B2, u(1), MINE, 0, 1, SCALE / 2),
+    ]);
+    c.ok(vec![settle_ob(B, 1, MINE)]);
+    assert_eq!(ledger(&c, B).issued, 2, "two half inputs reach the knee");
+    c.ok(vec![settle_ob(B, 2, MINE), settle_ob(B2, 1, MINE), settle_ob(B2, 0, MINE)]);
+    for pool in [B, B2] {
+        assert_eq!(ledger(&c, pool).issued, 3, "same cumulative input above the knee");
+        let holder = holder(&c, pool, u(1));
+        assert_eq!((holder.cum_basis, holder.frac), (2, 0));
+    }
+}
+
 /// Two pools with the same honest shape but caller-chosen rates; `u(1)`'s obligations on each
 /// must issue identically however the basis partitions.
 fn two_rate_pools(c: &mut Chain, rate_a: Rate, rate_b: Rate) {
