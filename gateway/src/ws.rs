@@ -18,10 +18,10 @@
 //!
 //! No TLS here: a public gateway sits behind a proxy that terminates it (`docs/build/CLIENT.md`).
 //! [`WebLimits`] is what such a gateway takes from the open internet (`docs/build/PHONE.md`).
-use crate::hub::{block_message, Allowance, Hub, Subscription};
+use crate::hub::{block_message, Allowance, Hub, Quotas, Subscription};
 use mine_core::Json;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     io::{BufRead, BufReader, Read, Write},
     net::{IpAddr, TcpListener, TcpStream},
     sync::{atomic::Ordering, Arc, Mutex},
@@ -360,6 +360,40 @@ fn read_frame(reader: &mut impl Read, partial: &mut Option<Vec<u8>>) -> Incoming
     }
 }
 
+/// The whole size of the frame at the front of `buf`, when `buf` already holds its header:
+/// `None` while the header is still arriving, `usize::MAX` for a frame `read_frame` would
+/// close on. Lets frames the socket already delivered be queued without blocking on a partial
+/// one.
+fn frame_len(buf: &[u8]) -> Option<usize> {
+    let (&b0, rest) = buf.split_first()?;
+    if b0 & 0x70 != 0 {
+        return Some(usize::MAX);
+    }
+    let (&b1, rest) = rest.split_first()?;
+    if b1 & 0x80 == 0 {
+        return Some(usize::MAX);
+    }
+    let mut len = u64::from(b1 & 0x7F);
+    let mut head = 2usize;
+    if len == 126 {
+        if rest.len() < 2 {
+            return None;
+        }
+        len = u64::from(u16::from_be_bytes([rest[0], rest[1]]));
+        head += 2;
+    } else if len == 127 {
+        if rest.len() < 8 {
+            return None;
+        }
+        len = u64::from_be_bytes(rest[..8].try_into().ok()?);
+        head += 8;
+    }
+    if len > MAX_MESSAGE as u64 {
+        return Some(usize::MAX);
+    }
+    Some(head + 4 + len as usize)
+}
+
 /// A request's head: its first line and its headers, names in lower case.
 struct Head {
     method: String,
@@ -536,7 +570,7 @@ impl Hub {
                     .answer(
                         &ask,
                         &Mutex::new(Subscription::default()),
-                        &mut Allowance::new(now),
+                        &mut Quotas::new(now),
                         now,
                     )
                     .unwrap_or_else(|| refused("gateway/bad-request"));
@@ -561,12 +595,11 @@ impl Hub {
                 };
                 // One request, one answer: a stream needs a socket that stays open.
                 let now = Instant::now();
-                let mut reads = Allowance::new(now);
                 let reply = self
                     .answer(
                         &request,
                         &Mutex::new(Subscription::default()),
-                        &mut reads,
+                        &mut Quotas::new(now),
                         now,
                     )
                     .unwrap_or_else(|| refused("gateway/bad-request"));
@@ -609,40 +642,105 @@ impl Hub {
                     }
                 });
         }
-        let mut reads = Allowance::new(Instant::now());
+        let mut quotas = Quotas::new(Instant::now());
         let mut partial = None;
-        loop {
-            let text = match read_frame(&mut reader, &mut partial) {
-                Incoming::Text(text) => text,
-                Incoming::Ping(payload) => {
-                    if !send(&out, &frame(10, &payload)) {
-                        break;
-                    }
-                    continue;
-                }
-                Incoming::Nothing => continue,
-                Incoming::Close => break,
-            };
-            let request = String::from_utf8(text)
-                .ok()
-                .and_then(|text| Json::parse(&text).ok());
-            let Some(request) = request else {
-                if !send(
-                    &out,
-                    &frame(1, refused("gateway/bad-request").canonical().as_bytes()),
-                ) {
+        // Requests the socket already delivered wait here so a submit is answered before the
+        // reads queued ahead of it: a burst of reads can never put a tap behind it.
+        let mut pending: VecDeque<(Option<Json>, Json)> = VecDeque::new();
+        'outer: loop {
+            // A blocking read can fill BufReader with several frames. Drain the complete ones
+            // before choosing an ask, even when an earlier frame is already pending.
+            loop {
+                let ready = {
+                    let buf = reader.buffer();
+                    frame_len(buf).filter(|&total| buf.len() >= total)
+                };
+                if ready.is_none() {
                     break;
+                }
+                match read_frame(&mut reader, &mut partial) {
+                    Incoming::Text(text) => {
+                        let request = String::from_utf8(text)
+                            .ok()
+                            .and_then(|text| Json::parse(&text).ok());
+                        match request {
+                            Some(request) => {
+                                pending.push_back((request.get("id").cloned(), request));
+                            }
+                            None => {
+                                if !send(
+                                    &out,
+                                    &frame(
+                                        1,
+                                        refused("gateway/bad-request").canonical().as_bytes(),
+                                    ),
+                                ) {
+                                    break 'outer;
+                                }
+                            }
+                        }
+                    }
+                    Incoming::Ping(payload) => {
+                        if !send(&out, &frame(10, &payload)) {
+                            break 'outer;
+                        }
+                    }
+                    Incoming::Nothing => {}
+                    Incoming::Close => break 'outer,
+                }
+            }
+            let index = pending
+                .iter()
+                .position(|(_, r)| r.get("t").and_then(Json::as_str) == Some("submit"))
+                .or_else(|| (!pending.is_empty()).then_some(0));
+            let Some(index) = index else {
+                // No complete frame was buffered, so wait for the next one.
+                match read_frame(&mut reader, &mut partial) {
+                    Incoming::Text(text) => {
+                        let request = String::from_utf8(text)
+                            .ok()
+                            .and_then(|text| Json::parse(&text).ok());
+                        match request {
+                            Some(request) => {
+                                pending.push_back((request.get("id").cloned(), request));
+                            }
+                            None => {
+                                if !send(
+                                    &out,
+                                    &frame(
+                                        1,
+                                        refused("gateway/bad-request").canonical().as_bytes(),
+                                    ),
+                                ) {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    Incoming::Ping(payload) => {
+                        if !send(&out, &frame(10, &payload)) {
+                            break;
+                        }
+                        continue;
+                    }
+                    Incoming::Nothing => continue,
+                    Incoming::Close => break,
                 }
                 continue;
             };
-            let id = request.get("id");
+            let Some((id, request)) = pending.remove(index) else {
+                continue;
+            };
             let subscribing = request.get("t").and_then(Json::as_str) == Some("sub");
-            let reply = match self.answer(&request, &subscription, &mut reads, Instant::now()) {
+            let reply = match self.answer(&request, &subscription, &mut quotas, Instant::now()) {
                 Some(reply) => reply,
                 None if subscribing => Json::obj([("t", Json::from("subscribed"))]),
                 None => refused("gateway/bad-request"),
             };
-            if !send(&out, &frame(1, with_id(reply, id).canonical().as_bytes())) {
+            if !send(
+                &out,
+                &frame(1, with_id(reply, id.as_ref()).canonical().as_bytes()),
+            ) {
                 break;
             }
         }

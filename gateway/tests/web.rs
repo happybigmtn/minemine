@@ -141,17 +141,9 @@ impl Socket {
     }
 
     fn send_raw(&mut self, fin: bool, opcode: u8, payload: &[u8]) {
-        let mask = [1u8, 2, 3, 4];
-        let mut bytes = vec![if fin { 0x80 } else { 0 } | opcode];
-        if payload.len() < 126 {
-            bytes.push(0x80 | payload.len() as u8);
-        } else {
-            bytes.push(0x80 | 126);
-            bytes.extend_from_slice(&(payload.len() as u16).to_be_bytes());
-        }
-        bytes.extend_from_slice(&mask);
-        bytes.extend(payload.iter().enumerate().map(|(i, b)| b ^ mask[i % 4]));
-        self.out.write_all(&bytes).unwrap();
+        self.out
+            .write_all(&masked_frame(fin, opcode, payload))
+            .unwrap();
     }
 
     fn send(&mut self, message: Json) {
@@ -188,6 +180,20 @@ impl Socket {
     }
 }
 
+fn masked_frame(fin: bool, opcode: u8, payload: &[u8]) -> Vec<u8> {
+    let mask = [1u8, 2, 3, 4];
+    let mut bytes = vec![if fin { 0x80 } else { 0 } | opcode];
+    if payload.len() < 126 {
+        bytes.push(0x80 | payload.len() as u8);
+    } else {
+        bytes.push(0x80 | 126);
+        bytes.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    }
+    bytes.extend_from_slice(&mask);
+    bytes.extend(payload.iter().enumerate().map(|(i, b)| b ^ mask[i % 4]));
+    bytes
+}
+
 fn str_of<'a>(json: &'a Json, key: &str) -> &'a str {
     json.get(key).and_then(Json::as_str).unwrap_or("")
 }
@@ -202,6 +208,44 @@ fn http(port: u16, request: &str) -> (String, String) {
     stream.read_to_string(&mut answer).unwrap();
     let (head, body) = answer.split_once("\r\n\r\n").unwrap();
     (head.to_string(), body.to_string())
+}
+
+#[test]
+fn a_buffered_submit_overtakes_a_read_on_the_raw_socket() {
+    let hub = Hub::new(Sim::new(local()).chain.clone());
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    hub.serve(listener);
+    let mut out = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+    out.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    let mut reader = BufReader::new(out.try_clone().unwrap());
+    out.write_all(b"{\"t\":\"describe\"}\n{\"t\":\"submit\",\"tx\":\"bad\"}\n")
+        .unwrap();
+    let mut first = String::new();
+    reader.read_line(&mut first).unwrap();
+    assert_eq!(str_of(&Json::parse(&first).unwrap(), "t"), "refused");
+    let mut second = String::new();
+    reader.read_line(&mut second).unwrap();
+    assert_eq!(str_of(&Json::parse(&second).unwrap(), "t"), "describe");
+}
+
+#[test]
+fn a_buffered_submit_overtakes_a_read_on_the_websocket() {
+    let w = world();
+    let mut socket = Socket::open(w.port);
+    let mut batch = masked_frame(true, 1, b"{\"t\":\"describe\",\"id\":1}");
+    batch.extend_from_slice(&masked_frame(
+        true,
+        1,
+        b"{\"t\":\"submit\",\"tx\":\"bad\",\"id\":2}",
+    ));
+    socket.out.write_all(&batch).unwrap();
+    let first = socket.recv();
+    assert_eq!(str_of(&first, "t"), "refused");
+    assert_eq!(first.get("id").and_then(Json::as_int), Some(2));
+    let second = socket.recv();
+    assert_eq!(str_of(&second, "t"), "describe");
+    assert_eq!(second.get("id").and_then(Json::as_int), Some(1));
 }
 
 #[test]

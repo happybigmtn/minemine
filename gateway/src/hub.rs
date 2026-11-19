@@ -16,7 +16,7 @@ use mine_node::{
 };
 use mine_registry::{registry::Event as RegEvent, Stage};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
     sync::{
@@ -73,6 +73,28 @@ impl Allowance {
         }
         self.used += 1;
         true
+    }
+}
+
+/// A connection's two windows: reads, and submits kept apart, so a burst of reads can never
+/// spend what a tap needs. A submit is still counted — a signature is checked whether or not
+/// it passes — but against its own allowance.
+#[derive(Debug)]
+pub struct Quotas {
+    /// Reads: `{"t":"read"}` and every other request that is not a submit.
+    pub reads: Allowance,
+    /// Submits: each transaction's signature costs `PASSKEY_SUBMIT_READS` reads worth of work
+    /// against the same per-connection limit a read faces.
+    pub submits: Allowance,
+}
+
+impl Quotas {
+    /// Both windows fresh at `now`.
+    pub fn new(now: Instant) -> Quotas {
+        Quotas {
+            reads: Allowance::new(now),
+            submits: Allowance::new(now),
+        }
     }
 }
 
@@ -460,12 +482,13 @@ impl Hub {
         Ok(id)
     }
 
-    /// Answer one request line. `reads` is the connection's allowance.
+    /// Answer one request. `quotas` is the connection's pair of windows: reads, and submits
+    /// kept apart so a burst of reads can never spend what a tap needs.
     pub fn answer(
         &self,
         request: &Json,
         subscription: &Mutex<Subscription>,
-        reads: &mut Allowance,
+        quotas: &mut Quotas,
         now: Instant,
     ) -> Option<Json> {
         let refused = |code: &str| {
@@ -477,18 +500,18 @@ impl Hub {
         let kind = request.get("t").and_then(Json::as_str)?;
         if kind == "submit" {
             let bytes = request.get("tx").and_then(Json::as_str).and_then(parse_hex);
-            // Every submit is counted against the connection's reads before anything is
-            // verified: anyone can send bytes, and a signature check costs whether or not it
-            // passes. A passkey's is counted at its weight; any other at one read.
+            // Every submit is counted against the connection's submit window before anything
+            // is verified: anyone can send bytes, and a signature check costs whether or not
+            // it passes. A passkey's is counted at its weight; any other at one submit.
             let costly = bytes
                 .as_deref()
                 .and_then(Tx::decode)
                 .is_some_and(|tx| tx.passkey_checks() > 0);
             let limit = self.chain().config.node.reads_per_ten_seconds;
             let admitted = if costly {
-                reads.take_many(PASSKEY_SUBMIT_READS, limit, now)
+                quotas.submits.take_many(PASSKEY_SUBMIT_READS, limit, now)
             } else {
-                reads.take(limit, now)
+                quotas.submits.take(limit, now)
             };
             if !admitted {
                 self.counters.throttled.fetch_add(1, Ordering::Relaxed);
@@ -506,7 +529,10 @@ impl Hub {
             };
         }
         let chain = self.chain();
-        if !reads.take(chain.config.node.reads_per_ten_seconds, now) {
+        if !quotas
+            .reads
+            .take(self.chain().config.node.reads_per_ten_seconds, now)
+        {
             self.counters.throttled.fetch_add(1, Ordering::Relaxed);
             return refused("gateway/quota");
         }
@@ -733,9 +759,7 @@ impl Hub {
                 // No game asks every game's events and the Hearth's kindness acts at once —
                 // the social layer's feed (`docs/build/SOCIAL-LAYER.md`).
                 let game = match request.get("game") {
-                    Some(v) => Some(mine_kernel::GameId(
-                        u32::try_from(v.as_int()?).ok()?,
-                    )),
+                    Some(v) => Some(mine_kernel::GameId(u32::try_from(v.as_int()?).ok()?)),
                     None => None,
                 };
                 Some(self.casino.presence(&chain, game))
@@ -846,25 +870,59 @@ impl Hub {
                     }
                 });
         }
-        let mut reads = Allowance::new(Instant::now());
+        let mut quotas = Quotas::new(Instant::now());
         let mut reader = BufReader::new(read);
-        let mut line = String::new();
-        loop {
-            line.clear();
-            let Ok(n) = reader
-                .by_ref()
-                .take(MAX_LINE as u64 + 1)
-                .read_line(&mut line)
-            else {
-                break;
-            };
-            if n == 0 || line.len() > MAX_LINE {
-                break;
+        // Requests the socket already delivered are held here so a submit is answered before
+        // the reads queued ahead of it: a burst of reads can never put a tap behind it.
+        let mut pending: VecDeque<Json> = VecDeque::new();
+        'outer: loop {
+            // A blocking read may have filled BufReader with more than one request. Drain its
+            // complete lines before choosing the next ask, even when one is already pending.
+            loop {
+                let next = {
+                    let buf = reader.buffer();
+                    buf.iter().position(|&b| b == b'\n').map(|end| {
+                        let text = std::str::from_utf8(&buf[..end]).unwrap_or("");
+                        (end + 1, Json::parse(text).ok())
+                    })
+                };
+                match next {
+                    Some((consumed, parsed)) => {
+                        reader.consume(consumed);
+                        if let Some(request) = parsed {
+                            pending.push_back(request);
+                        }
+                    }
+                    None => break,
+                }
             }
-            let Ok(request) = Json::parse(&line) else {
+            let index = pending
+                .iter()
+                .position(|r| r.get("t").and_then(Json::as_str) == Some("submit"))
+                .or_else(|| (!pending.is_empty()).then_some(0));
+            let Some(index) = index else {
+                // No complete request was buffered, so wait for the next line.
+                let mut line = String::new();
+                let Ok(n) = reader
+                    .by_ref()
+                    .take(MAX_LINE as u64 + 1)
+                    .read_line(&mut line)
+                else {
+                    break;
+                };
+                if n == 0 || line.len() > MAX_LINE {
+                    break;
+                }
+                match Json::parse(&line) {
+                    Ok(request) => pending.push_back(request),
+                    Err(_) => continue 'outer,
+                }
                 continue;
             };
-            if let Some(reply) = self.answer(&request, &subscription, &mut reads, Instant::now()) {
+            let Some(request) = pending.remove(index) else {
+                continue;
+            };
+            if let Some(reply) = self.answer(&request, &subscription, &mut quotas, Instant::now()) {
                 if !send_line(&out, reply.canonical()) {
                     break;
                 }
