@@ -4,7 +4,7 @@
 //! (`gen/skill.ts`); the catalogue's split and a heat the table layer makes must equal them.
 use mine_conformance::{field, int, list, read_json};
 use mine_core::{paid_places, Json};
-use mine_table::games::{self, Timing};
+use mine_table::games::{self, BindCtx, Timing};
 
 const TIMING: Timing = Timing {
     act_ms: 9_000,
@@ -53,7 +53,17 @@ fn check(name: &str) -> Vec<usize> {
             .collect();
         let split = (game.payout)(seats).expect("a split");
         assert_eq!(split, want, "{name} at {seats} seats");
-        let heat = game.heat(1, seats, 1_000, TIMING, [7; 32]).expect("a heat");
+        let bind = BindCtx {
+            chain_id: [0; 32],
+            table: 1,
+            hand: 1,
+            roster: (1..=seats)
+                .map(|seat| [u8::try_from(seat).expect("test seat count fits a byte"); 32])
+                .collect(),
+        };
+        let heat = game
+            .heat(1, seats, 1_000, TIMING, [7; 32], &bind)
+            .expect("a heat");
         assert_eq!(heat.payout_bps(), want, "{name}'s heat at {seats} seats");
         places.push(paid_places(&want));
     }
