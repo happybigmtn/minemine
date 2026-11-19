@@ -331,13 +331,13 @@ fn a_market_the_gateway_made_up_is_not_shown() {
 }
 
 fn ask(world: &World, kind: &str, now: std::time::Instant) -> Json {
-    use mine_gateway::hub::Allowance;
+    use mine_gateway::hub::Quotas;
     world
         .hub
         .answer(
             &Json::obj([("t", Json::from(kind))]),
             &std::sync::Mutex::new(Subscription::default()),
-            &mut Allowance::new(now),
+            &mut Quotas::new(now),
             now,
         )
         .expect("the gateway answers")
