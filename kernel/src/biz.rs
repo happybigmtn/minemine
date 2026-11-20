@@ -2601,7 +2601,10 @@ pub(crate) fn lock_units_to_spot(
     }
     a.eligible -= amount;
     s.biz_accounts.insert((b, who), a);
-    let p = s.biz_pools.get_mut(&b).unwrap();
+    let p = s
+        .biz_pools
+        .get_mut(&b)
+        .expect("biz pool verified present above");
     p.supply = sub(p.supply, amount);
     Ok(())
 }
@@ -2625,7 +2628,10 @@ pub(crate) fn unlock_units_from_spot(s: &mut State, b: BusinessId, who: AccountI
         });
     a.eligible = add(a.eligible, amount);
     s.biz_accounts.insert((b, who), a);
-    let p = s.biz_pools.get_mut(&b).unwrap();
+    let p = s
+        .biz_pools
+        .get_mut(&b)
+        .expect("biz pool verified present above");
     p.supply = add(p.supply, amount);
 }
 

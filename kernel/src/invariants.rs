@@ -293,7 +293,7 @@ fn check_house(s: &State) -> Result<(), Breach> {
     if add(add(bank.supply, pending), spot_edge) != bank.issued
         || s.house_pending.keys().any(|day| day + 1 < bank.closed)
     {
-        return bad("EDGE issued is not the eligible supply and what is pending");
+        return bad("EDGE issued is not the eligible supply, pending, and spot custody");
     }
     check_pools(s)?;
     check_hearth(s)
@@ -861,11 +861,27 @@ fn check_spot(s: &State) -> Result<(), Breach> {
         if pool.fee_bps > crate::spot::MAX_FEE_BPS || pool.holder_fee_bps > pool.fee_bps {
             return Err(Breach::Spot("spot pool fee schedule out of bounds"));
         }
+        if let crate::types::SpotAsset::Biz(b) = asset {
+            let Some(biz_pool) = s.biz_pools.get(b) else {
+                return Err(Breach::Spot("spot pool references missing business pool"));
+            };
+            if !biz_pool.manifest.ownership_asset.transferable {
+                return Err(Breach::Spot(
+                    "spot pool exists for non-transferable business pool",
+                ));
+            }
+        }
         if lp_sums.get(asset).copied().unwrap_or(0) != pool.lp_supply {
             return Err(Breach::Spot("spot LP supply does not match holder shares"));
         }
-        if (pool.lp_supply == 0) != (pool.mine_reserve == 0 && pool.token_reserve == 0) {
-            return Err(Breach::Spot("spot LP supply and reserves disagree on emptiness"));
+        // Two-asset custody invariant: either empty (both reserves 0 and lp_supply 0) or seeded
+        // with BOTH real MINE and real drop tokens (no MINE-only or token-only pool).
+        let both_zero = pool.mine_reserve == 0 && pool.token_reserve == 0;
+        let both_positive = pool.mine_reserve > 0 && pool.token_reserve > 0;
+        if (pool.lp_supply == 0 && !both_zero) || (pool.lp_supply > 0 && !both_positive) {
+            return Err(Breach::Spot(
+                "spot pool reserves must hold both assets when seeded or both zero when empty",
+            ));
         }
     }
     for ((asset, _), lim) in &s.spot_limits {

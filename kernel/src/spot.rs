@@ -5,11 +5,16 @@
 //! orders — the generalized, multi-pool evolution of `market.rs`.
 //!
 //! Key guarantees:
-//! - **Settled strictly in ordinary MINE:** bound faucet MINE is refused (`State::debit`), and
-//!   zero USDC exists on chain.
-//! - **0% studio cut:** swap fees are collected strictly in MINE and split only between the
+//! - **Physical two-asset delivery (not cash-settled):** buying a drop token debits ordinary MINE
+//!   (`State::debit`) and delivers eligible drop tokens into the buyer's token ledger
+//!   (`house_edge` or `biz_accounts`); selling debits eligible drop tokens and credits ordinary
+//!   MINE (`State::credit`). Pool reserves hold both real assets (`mine_reserve`, `token_reserve`).
+//!   Bound faucet MINE is refused, and zero USDC exists on chain; only the MINE/USDC forward
+//!   (`forward.rs`) is non-deliverable.
+//! - **0% studio cut, MINE-side fees to holders and LPs:** swap fees are taken on the MINE leg
+//!   (from MINE input on buys, from gross MINE output on sells) and split strictly between the
 //!   drop's holder pool (`holder_fee_bps`, routed to `house.rs` or `biz.rs`) and pool LPs
-//!   (`fee_bps - holder_fee_bps`, auto-compounding in `mine_reserve`). No studio fee field exists.
+//!   (`fee_bps - holder_fee_bps`, compounding in `mine_reserve`). No studio fee field exists.
 //! - **Dormant pool inventory:** eligible drop units entering a spot pool or resting limit order
 //!   settle their owner's reward-index checkpoint first and leave active eligible `supply` while
 //!   escrowed, re-joining at the current `index` upon exit. Pending units are never tradeable,
@@ -172,7 +177,12 @@ pub fn escrowed_tokens(s: &State, asset: SpotAsset) -> Amount {
 }
 
 /// Locks `amount` eligible units of `asset` from `who` into dormant spot custody.
-fn lock_token(s: &mut State, asset: SpotAsset, who: AccountId, amount: Amount) -> Result<(), Refusal> {
+fn lock_token(
+    s: &mut State,
+    asset: SpotAsset,
+    who: AccountId,
+    amount: Amount,
+) -> Result<(), Refusal> {
     match asset {
         SpotAsset::Edge => crate::house::lock_edge_to_spot(s, who, amount),
         SpotAsset::Biz(b) => crate::biz::lock_units_to_spot(s, b, who, amount),
@@ -201,6 +211,17 @@ fn credit_holder_fee(s: &mut State, asset: SpotAsset, fee: Amount, fx: &mut Vec<
     }
 }
 
+/// Splits a MINE-side swap fee into `(holder_fee, lp_fee)` with 0% studio cut so that
+/// `holder_fee + lp_fee == part(amount, fee_bps)` to the exact unit.
+///
+/// Precondition: `holder_fee_bps <= fee_bps <= MAX_FEE_BPS`.
+pub fn split_mine_fee(amount: Amount, fee_bps: u32, holder_fee_bps: u32) -> (Amount, Amount) {
+    let total = part(amount, fee_bps);
+    let holders = part(amount, holder_fee_bps);
+    let lp = sub(total, holders);
+    (holders, lp)
+}
+
 /// Admin-gated pool creation (`ChainInput::SpotCreatePool`).
 pub(crate) fn create_pool(
     s: &mut State,
@@ -215,10 +236,14 @@ pub(crate) fn create_pool(
     if fee_bps > MAX_FEE_BPS || holder_fee_bps > fee_bps {
         return Err(Refusal::BadParam);
     }
-    // For a business pool, verify the pool exists, is past Proposed, and explicitly allows transfers.
+    // For a business pool, verify the pool exists, is past Proposed (and not Retired), and
+    // explicitly allows unit transfers into spot custody.
     if let SpotAsset::Biz(b) = asset {
         let pool = s.biz_pools.get(&b).ok_or(Refusal::NoSuchPool)?;
-        if pool.manifest.lifecycle.state == crate::biz::PoolState::Proposed {
+        if matches!(
+            pool.manifest.lifecycle.state,
+            crate::biz::PoolState::Proposed | crate::biz::PoolState::Retired
+        ) {
             return Err(Refusal::PoolNotActive);
         }
         if !pool.manifest.ownership_asset.transferable {
@@ -262,7 +287,11 @@ pub(crate) fn add_liquidity(
     if mine_amount == 0 || token_amount == 0 {
         return Err(Refusal::ZeroAmount);
     }
-    let pool = s.spot_pools.get(&asset).copied().ok_or(Refusal::NoSuchPool)?;
+    let pool = s
+        .spot_pools
+        .get(&asset)
+        .copied()
+        .ok_or(Refusal::NoSuchPool)?;
     if !pool.active {
         return Err(Refusal::PoolNotActive);
     }
@@ -301,7 +330,10 @@ pub(crate) fn add_liquidity(
         return Err(err);
     }
 
-    let p = s.spot_pools.get_mut(&asset).unwrap();
+    let p = s
+        .spot_pools
+        .get_mut(&asset)
+        .expect("spot pool verified present above");
     p.mine_reserve = add(p.mine_reserve, used_mine);
     p.token_reserve = add(p.token_reserve, used_token);
     p.lp_supply = add(p.lp_supply, minted);
@@ -332,7 +364,11 @@ pub(crate) fn remove_liquidity(
     if lp_shares == 0 {
         return Err(Refusal::ZeroAmount);
     }
-    let pool = s.spot_pools.get(&asset).copied().ok_or(Refusal::NoSuchPool)?;
+    let pool = s
+        .spot_pools
+        .get(&asset)
+        .copied()
+        .ok_or(Refusal::NoSuchPool)?;
     let held = s.spot_lp.get(&(asset, who)).copied().unwrap_or(0);
     if lp_shares > held || pool.lp_supply == 0 {
         return Err(Refusal::Insufficient);
@@ -350,7 +386,10 @@ pub(crate) fn remove_liquidity(
         return Err(Refusal::SpotSlippage);
     }
 
-    let p = s.spot_pools.get_mut(&asset).unwrap();
+    let p = s
+        .spot_pools
+        .get_mut(&asset)
+        .expect("spot pool verified present above");
     p.mine_reserve = sub(p.mine_reserve, mine_out);
     p.token_reserve = sub(p.token_reserve, token_out);
     p.lp_supply = sub(p.lp_supply, lp_shares);
@@ -392,7 +431,11 @@ pub(crate) fn swap(
     if amount == 0 {
         return Err(Refusal::ZeroAmount);
     }
-    let pool = s.spot_pools.get(&asset).copied().ok_or(Refusal::NoSuchPool)?;
+    let pool = s
+        .spot_pools
+        .get(&asset)
+        .copied()
+        .ok_or(Refusal::NoSuchPool)?;
     if !pool.active || pool.mine_reserve == 0 || pool.token_reserve == 0 {
         return Err(Refusal::PoolNotActive);
     }
@@ -425,7 +468,11 @@ pub(crate) fn set_limit(
     if amount == 0 || min_out == 0 {
         return Err(Refusal::ZeroAmount);
     }
-    let pool = s.spot_pools.get(&asset).copied().ok_or(Refusal::NoSuchPool)?;
+    let pool = s
+        .spot_pools
+        .get(&asset)
+        .copied()
+        .ok_or(Refusal::NoSuchPool)?;
     if !pool.active {
         return Err(Refusal::PoolNotActive);
     }
@@ -552,15 +599,13 @@ pub(crate) fn clear(s: &mut State, fx: &mut Vec<Effect>) {
             continue;
         }
 
-        let lp_fee_bps = pool.fee_bps - pool.holder_fee_bps;
-        // Precompute input MINE fee deductions for SellMine orders.
+        // Precompute MINE-side input fee deductions for SellMine (buy token) orders.
         let mine_fees: Vec<(Amount, Amount, Amount)> = orders
             .iter()
             .map(|o| match o.side {
                 SpotSide::SellMine => {
-                    let h = part(o.amount, pool.holder_fee_bps);
-                    let l = part(o.amount, lp_fee_bps);
-                    (o.amount - h - l, h, l)
+                    let (h, l) = split_mine_fee(o.amount, pool.fee_bps, pool.holder_fee_bps);
+                    (sub(o.amount, add(h, l)), h, l)
                 }
                 SpotSide::SellToken => (0, 0, 0),
             })
@@ -593,9 +638,8 @@ pub(crate) fn clear(s: &mut State, fx: &mut Vec<Effect>) {
                     }
                     SpotSide::SellToken => {
                         let gross = checked_mul_div(o.amount, r_mine_1, r_tok_1).unwrap_or(0);
-                        let h = part(gross, pool.holder_fee_bps);
-                        let l = part(gross, lp_fee_bps);
-                        gross - h - l
+                        let (h, l) = split_mine_fee(gross, pool.fee_bps, pool.holder_fee_bps);
+                        sub(gross, add(h, l))
                     }
                 };
                 if net_out == 0 || net_out < o.min_out {
@@ -608,8 +652,19 @@ pub(crate) fn clear(s: &mut State, fx: &mut Vec<Effect>) {
             }
         }
 
-        let (mut mine_out_gross, mut token_out_total, mut holder_fees, mut lp_fees) =
-            (0 as Amount, 0 as Amount, 0 as Amount, 0 as Amount);
+        let (
+            mut mine_out_gross,
+            mut mine_out_net,
+            mut token_out_total,
+            mut holder_fees,
+            mut lp_fees,
+        ) = (
+            0 as Amount,
+            0 as Amount,
+            0 as Amount,
+            0 as Amount,
+            0 as Amount,
+        );
         let (mut cleared, mut unmet, mut still_waiting) = (0u32, 0u32, 0u32);
 
         for (i, o) in orders.iter().enumerate() {
@@ -645,19 +700,22 @@ pub(crate) fn clear(s: &mut State, fx: &mut Vec<Effect>) {
                 }
                 SpotSide::SellToken => {
                     let gross = checked_mul_div(o.amount, r_mine_1, r_tok_1).unwrap_or(0);
-                    let h = part(gross, pool.holder_fee_bps);
-                    let l = part(gross, lp_fee_bps);
-                    let net_out = gross - h - l;
+                    let (h, l) = split_mine_fee(gross, pool.fee_bps, pool.holder_fee_bps);
+                    let net_out = sub(gross, add(h, l));
                     holder_fees = add(holder_fees, h);
                     lp_fees = add(lp_fees, l);
                     mine_out_gross = add(mine_out_gross, gross);
+                    mine_out_net = add(mine_out_net, net_out);
                     s.credit(who, net_out);
                 }
             }
         }
 
         // Update reserves: LP fees stay in `mine_reserve` (growing `k`); holder fees route to holders.
-        let p = s.spot_pools.get_mut(&asset).unwrap();
+        let p = s
+            .spot_pools
+            .get_mut(&asset)
+            .expect("spot pool verified present above");
         p.mine_reserve = add(sub(r_mine_1, mine_out_gross), lp_fees);
         p.token_reserve = sub(r_tok_1, token_out_total);
         p.fees_to_holders = add(p.fees_to_holders, holder_fees);
@@ -668,17 +726,6 @@ pub(crate) fn clear(s: &mut State, fx: &mut Vec<Effect>) {
         if cleared == 0 && unmet == still_waiting {
             continue;
         }
-        let mine_out_net = sub(
-            mine_out_gross,
-            orders.iter().enumerate().fold(0 as Amount, |acc, (i, o)| {
-                if live[i] && o.side == SpotSide::SellToken {
-                    let gross = checked_mul_div(o.amount, r_mine_1, r_tok_1).unwrap_or(0);
-                    add(acc, add(part(gross, pool.holder_fee_bps), part(gross, lp_fee_bps)))
-                } else {
-                    acc
-                }
-            }),
-        );
         fx.push(Effect::SpotBatchCleared {
             asset,
             mine_in,
@@ -693,19 +740,25 @@ pub(crate) fn clear(s: &mut State, fx: &mut Vec<Effect>) {
     }
 }
 
-/// Pure quote helper: net output and MINE fees for a single immediate swap against `pool`.
-pub fn quote_swap(pool: &SpotPool, side: SpotSide, amount: Amount) -> Option<(Amount, Amount, Amount)> {
+/// Pure quote helper: returns `(net_out, holder_fee_mine, lp_fee_mine)` for a single immediate
+/// delivered swap against `pool`.
+pub fn quote_swap(
+    pool: &SpotPool,
+    side: SpotSide,
+    amount: Amount,
+) -> Option<(Amount, Amount, Amount)> {
     if !pool.active || amount == 0 || pool.mine_reserve == 0 || pool.token_reserve == 0 {
         return None;
     }
-    let lp_fee_bps = pool.fee_bps.checked_sub(pool.holder_fee_bps)?;
-    if pool.fee_bps > MAX_FEE_BPS || pool.fee_bps as u128 >= BPS {
+    if pool.holder_fee_bps > pool.fee_bps
+        || pool.fee_bps > MAX_FEE_BPS
+        || pool.fee_bps as u128 >= BPS
+    {
         return None;
     }
     match side {
         SpotSide::SellMine => {
-            let h = part(amount, pool.holder_fee_bps);
-            let l = part(amount, lp_fee_bps);
+            let (h, l) = split_mine_fee(amount, pool.fee_bps, pool.holder_fee_bps);
             let net_in = amount.checked_sub(add(h, l))?;
             let r_mine = pool.mine_reserve.checked_add(net_in)?;
             let out = checked_mul_div(net_in, pool.token_reserve, r_mine)?;
@@ -714,8 +767,7 @@ pub fn quote_swap(pool: &SpotPool, side: SpotSide, amount: Amount) -> Option<(Am
         SpotSide::SellToken => {
             let r_tok = pool.token_reserve.checked_add(amount)?;
             let gross = checked_mul_div(amount, pool.mine_reserve, r_tok)?;
-            let h = part(gross, pool.holder_fee_bps);
-            let l = part(gross, lp_fee_bps);
+            let (h, l) = split_mine_fee(gross, pool.fee_bps, pool.holder_fee_bps);
             let net_out = gross.checked_sub(add(h, l))?;
             Some((net_out, h, l))
         }

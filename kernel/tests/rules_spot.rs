@@ -11,10 +11,10 @@ use mine_kernel::biz::{
     RegistryRule, RevenueSource, RiskPolicy, ShareRule,
 };
 use mine_kernel::house::{edge_of, CASINO_FIRST};
-use mine_kernel::invariants::{check_state, total_mine};
+use mine_kernel::invariants::{check_state, total_mine, Breach};
 use mine_kernel::keys::{PLAY, TRADE};
-use mine_kernel::num::cmp_products;
-use mine_kernel::spot::{quote_swap, MAX_FEE_BPS};
+use mine_kernel::num::{cmp_products, part};
+use mine_kernel::spot::{escrowed_tokens, quote_swap, split_mine_fee, MAX_FEE_BPS};
 use mine_kernel::testkit::{id, keys};
 use mine_kernel::{
     apply_in_place, apply_tracked, Account, AccountId, Amount, Authority, BlockInputs, BusinessId,
@@ -1314,6 +1314,713 @@ fn spot_random_sequence_preserves_all_invariants() {
         }
         let _ = run(&mut s, now, items);
         assert_eq!(total_mine(&s), initial_mine);
+        let sum_edge_eligible: Amount = s
+            .house_edge
+            .keys()
+            .map(|who| edge_of(&s, who).eligible)
+            .sum();
+        assert_eq!(sum_edge_eligible, s.house.supply);
+        assert_eq!(
+            sum_edge_eligible + escrowed_tokens(&s, SpotAsset::Edge),
+            s.house.issued
+        );
         check_state(&s).unwrap();
     }
+}
+
+#[test]
+fn spot_delivers_actual_underlying_token_both_directions_with_exact_conservation() {
+    let lp = id(1);
+    let buyer = id(2);
+    let funder = id(3);
+    // Start above tier3_from so 100% of daily house earnings flow to eligible EDGE holders.
+    let mut params = Params::settled(keys(), common::GENESIS_MS);
+    params.house.allocation = params.house.tier3_from;
+    let mut s = with_funded_params(
+        params,
+        &[
+            (lp, 30_000 * MINE),
+            (buyer, 20_000 * MINE),
+            (funder, 40_000 * MINE),
+        ],
+    );
+    seed_eligible_edge(&mut s, lp, 200 * MINE);
+    let rake = BusinessId(2);
+    let myth = BusinessId(3);
+    setup_biz_pool(&mut s, rake, funder, true, Some((lp, 400 * MINE)));
+    setup_biz_pool(&mut s, myth, funder, true, Some((lp, 400 * MINE)));
+
+    let mine_total = total_mine(&s);
+    let edge_issued = s.house.issued;
+    let rake_issued = s.biz_pools.get(&rake).unwrap().issued;
+    let myth_issued = s.biz_pools.get(&myth).unwrap().issued;
+
+    let t = s.time_ms;
+    let lp_n = s.accounts.get(&lp).unwrap().nonce;
+    let _ = run(
+        &mut s,
+        t,
+        vec![
+            Item::Chain(ChainInput::SpotCreatePool {
+                asset: SpotAsset::Edge,
+                fee_bps: 30,
+                holder_fee_bps: 20,
+            }),
+            Item::Chain(ChainInput::SpotCreatePool {
+                asset: SpotAsset::Biz(rake),
+                fee_bps: 30,
+                holder_fee_bps: 20,
+            }),
+            Item::Chain(ChainInput::SpotCreatePool {
+                asset: SpotAsset::Biz(myth),
+                fee_bps: 30,
+                holder_fee_bps: 20,
+            }),
+            tx_n(
+                lp,
+                lp_n,
+                TxBody::SpotAddLiquidity {
+                    asset: SpotAsset::Edge,
+                    mine_amount: 1_000 * MINE,
+                    token_amount: 100 * MINE,
+                    min_lp: 1,
+                },
+            ),
+            tx_n(
+                lp,
+                lp_n + 1,
+                TxBody::SpotAddLiquidity {
+                    asset: SpotAsset::Biz(rake),
+                    mine_amount: 1_000 * MINE,
+                    token_amount: 200 * MINE,
+                    min_lp: 1,
+                },
+            ),
+            tx_n(
+                lp,
+                lp_n + 2,
+                TxBody::SpotAddLiquidity {
+                    asset: SpotAsset::Biz(myth),
+                    mine_amount: 1_000 * MINE,
+                    token_amount: 200 * MINE,
+                    min_lp: 1,
+                },
+            ),
+        ],
+    );
+    check_state(&s).unwrap();
+
+    // 1. BUY EDGE (SellMine): debits MINE from buyer, delivers real EDGE to buyer's house_edge.
+    let buy_mine = 250 * MINE;
+    let pool_before = *s.spot_pools.get(&SpotAsset::Edge).unwrap();
+    let (q_edge_out, q_h_fee, q_lp_fee) =
+        quote_swap(&pool_before, SpotSide::SellMine, buy_mine).unwrap();
+    let buyer_mine_before = s.accounts.get(&buyer).unwrap().mine;
+    let house_cash_before = s.house.cash;
+    assert_eq!(edge_of(&s, &buyer).eligible, 0);
+
+    let buy_edge_tx = tx(
+        &s,
+        buyer,
+        TxBody::SpotSwap {
+            asset: SpotAsset::Edge,
+            side: SpotSide::SellMine,
+            amount: buy_mine,
+            min_out: q_edge_out,
+        },
+    );
+    let _ = run(&mut s, t, vec![buy_edge_tx]);
+
+    // Exact two-asset accounting on Buy.
+    assert_eq!(
+        s.accounts.get(&buyer).unwrap().mine,
+        buyer_mine_before - buy_mine
+    );
+    assert_eq!(edge_of(&s, &buyer).eligible, q_edge_out);
+    let pool_after_buy = *s.spot_pools.get(&SpotAsset::Edge).unwrap();
+    assert_eq!(
+        pool_after_buy.mine_reserve,
+        pool_before.mine_reserve + (buy_mine - q_h_fee)
+    );
+    assert_eq!(
+        pool_after_buy.token_reserve,
+        pool_before.token_reserve - q_edge_out
+    );
+    assert_eq!(s.house.cash - house_cash_before, q_h_fee);
+    assert_eq!(q_h_fee + q_lp_fee, part(buy_mine, 30));
+    assert_eq!(
+        s.house.supply + escrowed_tokens(&s, SpotAsset::Edge),
+        edge_issued
+    );
+    assert_eq!(total_mine(&s), mine_total);
+
+    // Proof of genuine token delivery: buyer's delivered EDGE earns real house revenue on the next close.
+    let r = s.house.next_round;
+    let bet = tx(
+        &s,
+        funder,
+        TxBody::HouseBet {
+            round: r,
+            game: GameId(CASINO_FIRST),
+            stake: 300 * MINE,
+            most_stake: 300 * MINE,
+            max_profit: 300 * MINE,
+            cost: 0,
+            cost_frac: 0,
+            long: false,
+            shared: None,
+            returns: vec![],
+            feed: 0,
+            hand: None,
+        },
+    );
+    let _ = run(
+        &mut s,
+        t,
+        vec![
+            bet,
+            Item::Table(TableInput::HouseSettle {
+                round: r,
+                returned: 0,
+                jackpot: None,
+            }),
+        ],
+    );
+    let _ = run(&mut s, t + DAY_MS, vec![]);
+    let buyer_accrued = edge_of(&s, &buyer).accrued;
+    assert!(
+        buyer_accrued > 0,
+        "delivered EDGE must earn real distributions on subsequent closes"
+    );
+    let buyer_mine_pre_claim = s.accounts.get(&buyer).unwrap().mine;
+    let claim_tx = tx(&s, buyer, TxBody::HouseClaim);
+    let now = s.time_ms;
+    let _ = run(&mut s, now, vec![claim_tx]);
+    assert_eq!(
+        s.accounts.get(&buyer).unwrap().mine - buyer_mine_pre_claim,
+        buyer_accrued
+    );
+
+    // 2. SELL EDGE (SellToken): debits buyer's real EDGE, delivers ordinary MINE back.
+    let sell_edge_amt = edge_of(&s, &buyer).eligible;
+    let pool_pre_sell = *s.spot_pools.get(&SpotAsset::Edge).unwrap();
+    let (q_mine_out, q_sell_h, q_sell_lp) =
+        quote_swap(&pool_pre_sell, SpotSide::SellToken, sell_edge_amt).unwrap();
+    let buyer_mine_pre_sell = s.accounts.get(&buyer).unwrap().mine;
+    let house_cash_pre_sell = s.house.cash;
+
+    let sell_edge_tx = tx(
+        &s,
+        buyer,
+        TxBody::SpotSwap {
+            asset: SpotAsset::Edge,
+            side: SpotSide::SellToken,
+            amount: sell_edge_amt,
+            min_out: q_mine_out,
+        },
+    );
+    let now = s.time_ms;
+    let _ = run(&mut s, now, vec![sell_edge_tx]);
+
+    assert_eq!(edge_of(&s, &buyer).eligible, 0);
+    assert_eq!(
+        s.accounts.get(&buyer).unwrap().mine,
+        buyer_mine_pre_sell + q_mine_out
+    );
+    let pool_after_sell = *s.spot_pools.get(&SpotAsset::Edge).unwrap();
+    assert_eq!(
+        pool_after_sell.token_reserve,
+        pool_pre_sell.token_reserve + sell_edge_amt
+    );
+    assert_eq!(
+        pool_after_sell.mine_reserve,
+        pool_pre_sell.mine_reserve - (q_mine_out + q_sell_h)
+    );
+    assert_eq!(s.house.cash - house_cash_pre_sell, q_sell_h);
+    assert_eq!(
+        q_sell_h + q_sell_lp,
+        part(q_mine_out + q_sell_h + q_sell_lp, 30)
+    );
+
+    // After selling all EDGE, future closes accrue 0 to buyer.
+    let t_next = s.time_ms;
+    let r2 = s.house.next_round;
+    let bet2 = tx(
+        &s,
+        funder,
+        TxBody::HouseBet {
+            round: r2,
+            game: GameId(CASINO_FIRST),
+            stake: 100 * MINE,
+            most_stake: 100 * MINE,
+            max_profit: 100 * MINE,
+            cost: 0,
+            cost_frac: 0,
+            long: false,
+            shared: None,
+            returns: vec![],
+            feed: 0,
+            hand: None,
+        },
+    );
+    let _ = run(
+        &mut s,
+        t_next,
+        vec![
+            bet2,
+            Item::Table(TableInput::HouseSettle {
+                round: r2,
+                returned: 0,
+                jackpot: None,
+            }),
+        ],
+    );
+    let _ = run(&mut s, t_next + DAY_MS, vec![]);
+    assert_eq!(edge_of(&s, &buyer).accrued, 0);
+
+    // 3. BUY + SELL on RAKE and MYTH: exact token delivery and conservation of both assets.
+    for (biz, issued) in [(rake, rake_issued), (myth, myth_issued)] {
+        let asset = SpotAsset::Biz(biz);
+        let pool_b = *s.spot_pools.get(&asset).unwrap();
+        let buy_amt = 200 * MINE;
+        let (exp_tok, exp_h, _) = quote_swap(&pool_b, SpotSide::SellMine, buy_amt).unwrap();
+        let buy_tx = tx(
+            &s,
+            buyer,
+            TxBody::SpotSwap {
+                asset,
+                side: SpotSide::SellMine,
+                amount: buy_amt,
+                min_out: exp_tok,
+            },
+        );
+        let now = s.time_ms;
+        let _ = run(&mut s, now, vec![buy_tx]);
+        assert_eq!(s.biz_accounts.get(&(biz, buyer)).unwrap().eligible, exp_tok);
+        assert_eq!(
+            s.spot_pools.get(&asset).unwrap().token_reserve,
+            pool_b.token_reserve - exp_tok
+        );
+        assert_eq!(
+            s.spot_pools.get(&asset).unwrap().mine_reserve,
+            pool_b.mine_reserve + (buy_amt - exp_h)
+        );
+        assert_eq!(
+            s.biz_pools.get(&biz).unwrap().supply + escrowed_tokens(&s, asset),
+            issued
+        );
+
+        let pool_s = *s.spot_pools.get(&asset).unwrap();
+        let (exp_mine, exp_sh, _) = quote_swap(&pool_s, SpotSide::SellToken, exp_tok).unwrap();
+        let mine_pre = s.accounts.get(&buyer).unwrap().mine;
+        let sell_tx = tx(
+            &s,
+            buyer,
+            TxBody::SpotSwap {
+                asset,
+                side: SpotSide::SellToken,
+                amount: exp_tok,
+                min_out: exp_mine,
+            },
+        );
+        let now = s.time_ms;
+        let _ = run(&mut s, now, vec![sell_tx]);
+        assert_eq!(s.biz_accounts.get(&(biz, buyer)).unwrap().eligible, 0);
+        assert_eq!(s.accounts.get(&buyer).unwrap().mine, mine_pre + exp_mine);
+        assert_eq!(
+            s.spot_pools.get(&asset).unwrap().token_reserve,
+            pool_s.token_reserve + exp_tok
+        );
+        assert_eq!(
+            s.spot_pools.get(&asset).unwrap().mine_reserve,
+            pool_s.mine_reserve - (exp_mine + exp_sh)
+        );
+        assert_eq!(
+            s.biz_pools.get(&biz).unwrap().supply + escrowed_tokens(&s, asset),
+            issued
+        );
+    }
+
+    let sum_edge: Amount = s
+        .house_edge
+        .keys()
+        .map(|who| edge_of(&s, who).eligible)
+        .sum();
+    assert_eq!(sum_edge, s.house.supply);
+    assert_eq!(sum_edge + escrowed_tokens(&s, SpotAsset::Edge), edge_issued);
+    assert_eq!(total_mine(&s), mine_total);
+    check_state(&s).unwrap();
+}
+
+#[test]
+fn spot_rejects_mine_only_shortcuts_and_requires_two_asset_reserves() {
+    let lp = id(1);
+    let mine_rich_no_edge = id(2);
+    let mut s = with_funded(&[(lp, 20_000 * MINE), (mine_rich_no_edge, 50_000 * MINE)]);
+    seed_eligible_edge(&mut s, lp, 200 * MINE);
+    let t = s.time_ms;
+
+    let _ = run(
+        &mut s,
+        t,
+        vec![Item::Chain(ChainInput::SpotCreatePool {
+            asset: SpotAsset::Edge,
+            fee_bps: 30,
+            holder_fee_bps: 20,
+        })],
+    );
+
+    // Unseeded pool cannot accept swaps (no synthetic MINE-only quoting).
+    let swap_unseeded = tx(
+        &s,
+        mine_rich_no_edge,
+        TxBody::SpotSwap {
+            asset: SpotAsset::Edge,
+            side: SpotSide::SellMine,
+            amount: 100 * MINE,
+            min_out: 1,
+        },
+    );
+    let fx = run(&mut s, t, vec![swap_unseeded]);
+    assert!(fx.contains(&Effect::Refused {
+        item: 0,
+        why: Refusal::PoolNotActive
+    }));
+
+    // Single-sided MINE-only or token-only LP seeding is refused.
+    let n_lp = s.accounts.get(&lp).unwrap().nonce;
+    let fx = run(
+        &mut s,
+        t,
+        vec![
+            tx_n(
+                lp,
+                n_lp,
+                TxBody::SpotAddLiquidity {
+                    asset: SpotAsset::Edge,
+                    mine_amount: 1_000 * MINE,
+                    token_amount: 0,
+                    min_lp: 1,
+                },
+            ),
+            tx_n(
+                lp,
+                n_lp + 1,
+                TxBody::SpotAddLiquidity {
+                    asset: SpotAsset::Edge,
+                    mine_amount: 0,
+                    token_amount: 50 * MINE,
+                    min_lp: 1,
+                },
+            ),
+        ],
+    );
+    assert!(fx.contains(&Effect::Refused {
+        item: 0,
+        why: Refusal::ZeroAmount
+    }));
+    assert!(fx.contains(&Effect::Refused {
+        item: 1,
+        why: Refusal::ZeroAmount
+    }));
+
+    // Trying to seed without holding the underlying token fails atomically and preserves MINE.
+    let rich_mine_before = s.accounts.get(&mine_rich_no_edge).unwrap().mine;
+    let bad_seed = tx(
+        &s,
+        mine_rich_no_edge,
+        TxBody::SpotAddLiquidity {
+            asset: SpotAsset::Edge,
+            mine_amount: 1_000 * MINE,
+            token_amount: 10 * MINE,
+            min_lp: 1,
+        },
+    );
+    let fx = run(&mut s, t, vec![bad_seed]);
+    assert!(fx.contains(&Effect::Refused {
+        item: 0,
+        why: Refusal::Insufficient
+    }));
+    assert_eq!(
+        s.accounts.get(&mine_rich_no_edge).unwrap().mine,
+        rich_mine_before
+    );
+
+    // Seed legitimately with both assets.
+    let good_seed = tx(
+        &s,
+        lp,
+        TxBody::SpotAddLiquidity {
+            asset: SpotAsset::Edge,
+            mine_amount: 1_000 * MINE,
+            token_amount: 100 * MINE,
+            min_lp: 1,
+        },
+    );
+    let _ = run(&mut s, t, vec![good_seed]);
+
+    // A MINE-rich trader holding 0 EDGE cannot sell EDGE (no cash-settled short / MINE-only shortcut).
+    let n_rich = s.accounts.get(&mine_rich_no_edge).unwrap().nonce;
+    let fx = run(
+        &mut s,
+        t,
+        vec![
+            tx_n(
+                mine_rich_no_edge,
+                n_rich,
+                TxBody::SpotSwap {
+                    asset: SpotAsset::Edge,
+                    side: SpotSide::SellToken,
+                    amount: MINE,
+                    min_out: 1,
+                },
+            ),
+            tx_n(
+                mine_rich_no_edge,
+                n_rich + 1,
+                TxBody::SpotSetLimit {
+                    asset: SpotAsset::Edge,
+                    side: SpotSide::SellToken,
+                    amount: MINE,
+                    min_out: 1,
+                },
+            ),
+        ],
+    );
+    assert!(fx.contains(&Effect::Refused {
+        item: 0,
+        why: Refusal::Insufficient
+    }));
+    assert!(fx.contains(&Effect::Refused {
+        item: 1,
+        why: Refusal::Insufficient
+    }));
+    assert_eq!(
+        s.accounts.get(&mine_rich_no_edge).unwrap().mine,
+        rich_mine_before
+    );
+    check_state(&s).unwrap();
+
+    // Kernel invariant check_state rejects any corrupted MINE-only pool (token_reserve == 0 with lp_supply > 0).
+    let mut bad_state = s.clone();
+    bad_state
+        .spot_pools
+        .get_mut(&SpotAsset::Edge)
+        .unwrap()
+        .token_reserve = 0;
+    assert!(matches!(
+        check_state(&bad_state),
+        Err(Breach::House(_)) | Err(Breach::Spot(_))
+    ));
+    // Even if house.issued were adjusted, check_spot independently rejects single-asset reserves.
+    let removed = s.spot_pools.get(&SpotAsset::Edge).unwrap().token_reserve;
+    bad_state.house.issued -= removed;
+    assert!(matches!(check_state(&bad_state), Err(Breach::Spot(_))));
+}
+
+#[test]
+fn spot_fee_routing_exact_split_holders_lps_zero_studio() {
+    let lp = id(1);
+    let trader = id(2);
+    let funder = id(3);
+    let mut s = with_funded(&[
+        (lp, 40_000 * MINE),
+        (trader, 30_000 * MINE),
+        (funder, 40_000 * MINE),
+    ]);
+    seed_eligible_edge(&mut s, lp, 200 * MINE);
+    let rake = BusinessId(2);
+    let myth = BusinessId(3);
+    setup_biz_pool(&mut s, rake, funder, true, Some((lp, 400 * MINE)));
+    setup_biz_pool(&mut s, myth, funder, true, Some((lp, 400 * MINE)));
+
+    // Snapshot every rule/studio/treasury account before any spot fees accrue.
+    let rule_before = s.rule;
+    let t = s.time_ms;
+    let lp_n = s.accounts.get(&lp).unwrap().nonce;
+    let _ = run(
+        &mut s,
+        t,
+        vec![
+            // EDGE: 30 bps total -> 20 bps holders, 10 bps LPs, 0% studio.
+            Item::Chain(ChainInput::SpotCreatePool {
+                asset: SpotAsset::Edge,
+                fee_bps: 30,
+                holder_fee_bps: 20,
+            }),
+            // RAKE: 30 bps total -> 30 bps holders, 0 bps LPs, 0% studio.
+            Item::Chain(ChainInput::SpotCreatePool {
+                asset: SpotAsset::Biz(rake),
+                fee_bps: 30,
+                holder_fee_bps: 30,
+            }),
+            // MYTH: 30 bps total -> 0 bps holders, 30 bps LPs, 0% studio.
+            Item::Chain(ChainInput::SpotCreatePool {
+                asset: SpotAsset::Biz(myth),
+                fee_bps: 30,
+                holder_fee_bps: 0,
+            }),
+            tx_n(
+                lp,
+                lp_n,
+                TxBody::SpotAddLiquidity {
+                    asset: SpotAsset::Edge,
+                    mine_amount: 1_000 * MINE,
+                    token_amount: 100 * MINE,
+                    min_lp: 1,
+                },
+            ),
+            tx_n(
+                lp,
+                lp_n + 1,
+                TxBody::SpotAddLiquidity {
+                    asset: SpotAsset::Biz(rake),
+                    mine_amount: 1_000 * MINE,
+                    token_amount: 100 * MINE,
+                    min_lp: 1,
+                },
+            ),
+            tx_n(
+                lp,
+                lp_n + 2,
+                TxBody::SpotAddLiquidity {
+                    asset: SpotAsset::Biz(myth),
+                    mine_amount: 1_000 * MINE,
+                    token_amount: 100 * MINE,
+                    min_lp: 1,
+                },
+            ),
+        ],
+    );
+
+    // Verify split_mine_fee preserves exact total fee across odd wei amounts.
+    for amt in [1u128, 333, 9_999, 10_001, 123_456_789_012_345_678] {
+        let (h, l) = split_mine_fee(amt, 30, 20);
+        assert_eq!(h + l, part(amt, 30));
+    }
+
+    let house_cash_0 = s.house.cash;
+    let rake_back_0 = s.biz_pools.get(&rake).unwrap().backing;
+    let myth_back_0 = s.biz_pools.get(&myth).unwrap().backing;
+
+    // Odd amount to exercise exact wei splitting on both Buy and Sell.
+    let buy_amt = 123 * MINE + 777;
+    let tr_n = s.accounts.get(&trader).unwrap().nonce;
+    let fx_buy = run(
+        &mut s,
+        t,
+        vec![
+            tx_n(
+                trader,
+                tr_n,
+                TxBody::SpotSwap {
+                    asset: SpotAsset::Edge,
+                    side: SpotSide::SellMine,
+                    amount: buy_amt,
+                    min_out: 1,
+                },
+            ),
+            tx_n(
+                trader,
+                tr_n + 1,
+                TxBody::SpotSwap {
+                    asset: SpotAsset::Biz(rake),
+                    side: SpotSide::SellMine,
+                    amount: buy_amt,
+                    min_out: 1,
+                },
+            ),
+            tx_n(
+                trader,
+                tr_n + 2,
+                TxBody::SpotSwap {
+                    asset: SpotAsset::Biz(myth),
+                    side: SpotSide::SellMine,
+                    amount: buy_amt,
+                    min_out: 1,
+                },
+            ),
+        ],
+    );
+
+    let (exp_edge_h, exp_edge_l) = split_mine_fee(buy_amt, 30, 20);
+    let (exp_rake_h, exp_rake_l) = split_mine_fee(buy_amt, 30, 30);
+    let (exp_myth_h, exp_myth_l) = split_mine_fee(buy_amt, 30, 0);
+    assert_eq!(exp_rake_l, 0);
+    assert_eq!(exp_myth_h, 0);
+
+    for e in &fx_buy {
+        if let Effect::SpotBatchCleared {
+            asset,
+            fee_holders,
+            fee_lp,
+            ..
+        } = *e
+        {
+            match asset {
+                SpotAsset::Edge => {
+                    assert_eq!((fee_holders, fee_lp), (exp_edge_h, exp_edge_l));
+                }
+                SpotAsset::Biz(b) if b == rake => {
+                    assert_eq!((fee_holders, fee_lp), (exp_rake_h, exp_rake_l));
+                }
+                SpotAsset::Biz(b) if b == myth => {
+                    assert_eq!((fee_holders, fee_lp), (exp_myth_h, exp_myth_l));
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    // Holder fee destinations received 100% of holder fees; MYTH (0% holder fee) received 0.
+    assert_eq!(s.house.cash - house_cash_0, exp_edge_h);
+    assert_eq!(
+        s.biz_pools.get(&rake).unwrap().backing - rake_back_0,
+        exp_rake_h
+    );
+    assert_eq!(s.biz_pools.get(&myth).unwrap().backing - myth_back_0, 0);
+
+    // Trader sells every MYTH token back; LP on MYTH (100% LP fee) then withdraws and receives
+    // strictly MORE MINE than originally deposited (1,000 MINE + both legs' LP fees + rounding).
+    let trader_myth = s.biz_accounts.get(&(myth, trader)).unwrap().eligible;
+    let sell_myth = tx(
+        &s,
+        trader,
+        TxBody::SpotSwap {
+            asset: SpotAsset::Biz(myth),
+            side: SpotSide::SellToken,
+            amount: trader_myth,
+            min_out: 1,
+        },
+    );
+    let _ = run(&mut s, t, vec![sell_myth]);
+
+    let lp_myth_shares = *s.spot_lp.get(&(SpotAsset::Biz(myth), lp)).unwrap();
+    let lp_mine_before = s.accounts.get(&lp).unwrap().mine;
+    let lp_myth_before = s.biz_accounts.get(&(myth, lp)).unwrap().eligible;
+    let rem_tx = tx(
+        &s,
+        lp,
+        TxBody::SpotRemoveLiquidity {
+            asset: SpotAsset::Biz(myth),
+            lp_shares: lp_myth_shares,
+            min_mine: 1_000 * MINE,
+            min_token: 100 * MINE,
+        },
+    );
+    let _ = run(&mut s, t, vec![rem_tx]);
+
+    // LP got back original 100 MYTH AND strictly more than 1,000 MINE from compounding LP fees.
+    assert_eq!(
+        s.biz_accounts.get(&(myth, lp)).unwrap().eligible - lp_myth_before,
+        100 * MINE
+    );
+    assert!(
+        s.accounts.get(&lp).unwrap().mine - lp_mine_before > 1_000 * MINE,
+        "LP must realize accumulated MINE-side swap fees on withdrawal"
+    );
+
+    // Studio / team / rule accounts took exactly 0.
+    assert_eq!(s.rule, rule_before);
+    check_state(&s).unwrap();
 }

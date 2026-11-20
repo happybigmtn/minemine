@@ -41,7 +41,7 @@
 //!   account, and what got away is owed, never more than the key earned honestly before.
 
 use crate::effect::{Effect, Refusal, Returned};
-use crate::num::{add, div_rem_wide, mul_div, mul_wide, part, Amount};
+use crate::num::{add, div_rem_wide, mul_div, mul_wide, part, sub, Amount};
 use crate::params::HouseParams;
 use crate::state::{EdgeAccount, Exposure, HouseBank, HouseRound, Queued, SharedRound, State};
 use crate::types::{AccountId, GameId};
@@ -1049,7 +1049,7 @@ pub(crate) fn lock_edge_to_spot(
         return Err(Refusal::Insufficient);
     }
     a.eligible -= amount;
-    s.house.supply = s.house.supply.saturating_sub(amount);
+    s.house.supply = sub(s.house.supply, amount);
     s.house_edge.insert(who, a);
     Ok(())
 }

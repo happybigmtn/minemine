@@ -383,8 +383,9 @@ pub struct Exposure {
     pub hour_profit: Amount,
 }
 
-/// An account's EDGE (GDD decision 144; EDGE-1 sections 3.1, 3.2, 3.10). Not money, never
-/// transferable. Units finalized on day f join the eligible supply at the close of day f + 1.
+/// An account's EDGE (GDD decision 144; EDGE-1 sections 3.1, 3.2, 3.10). Units finalized on
+/// day f join the eligible supply at the close of day f + 1. Pending units are never transferable;
+/// eligible units may move into/out of dormant spot-pool custody (`spot.rs`).
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct EdgeAccount {
     /// Units issued and not yet eligible, by the day they were finalized.
