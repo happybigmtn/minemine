@@ -1,11 +1,13 @@
-//! Canonical BLS12-381 G1 and Fr codecs. Decoding enforces the spec's §4.4 checks: exactly the
-//! canonical byte length, on curve, prime-order subgroup, and never the point at infinity.
-//! `blst` does all four on read (`commonware-cryptography`'s `Read` for `G1` rejects a bad
-//! encoding, a point off the curve, a point outside the group and infinity).
+//! Canonical BLS12-381 G1 and Fr codecs and algebraic primitives. Decoding enforces the spec's
+//! §4.4 checks: exactly the canonical byte length, on curve, prime-order subgroup, and never the
+//! point at infinity. `blst` does all four on read (`commonware-cryptography`'s `Read` for `G1`
+//! rejects a bad encoding, a point off the curve, a point outside the prime-order subgroup, and
+//! infinity).
 use commonware_codec::{Copying, Decode, DecodeExt, Encode};
 use commonware_cryptography::bls12381::primitives::group::ScalarReadCfg;
 pub use commonware_cryptography::bls12381::primitives::group::{Scalar, G1};
-use commonware_math::algebra::{Additive, CryptoGroup};
+use commonware_math::algebra::{Additive, CryptoGroup, HashToGroup, Ring, Space};
+use commonware_parallel::Sequential;
 
 /// The compressed canonical size of a G1 point.
 pub const POINT_BYTES: usize = 48;
@@ -57,8 +59,24 @@ pub fn point_zero() -> G1 {
     G1::zero()
 }
 
+pub fn is_zero(p: &G1) -> bool {
+    *p == G1::zero()
+}
+
 pub fn scalar_zero() -> Scalar {
     Scalar::zero()
+}
+
+pub fn scalar_one() -> Scalar {
+    Scalar::one()
+}
+
+pub fn scalar_from_u64(v: u64) -> Scalar {
+    Scalar::from_u64(v)
+}
+
+pub fn scalar_neg(s: &Scalar) -> Scalar {
+    -s.clone()
 }
 
 pub fn add(a: &G1, b: &G1) -> G1 {
@@ -71,6 +89,28 @@ pub fn sub(a: &G1, b: &G1) -> G1 {
 
 pub fn mul(p: &G1, s: &Scalar) -> G1 {
     *p * s
+}
+
+/// Deterministic, consensus-safe multi-scalar multiplication over `blst`'s Pippenger routine
+/// using Commonware's [`Sequential`] execution strategy.
+///
+/// # Panics
+///
+/// Panics if `points.len() != scalars.len()`.
+pub fn msm(points: &[G1], scalars: &[Scalar]) -> G1 {
+    assert_eq!(
+        points.len(),
+        scalars.len(),
+        "msm length mismatch: {} points vs {} scalars",
+        points.len(),
+        scalars.len()
+    );
+    G1::msm(points, scalars, &Sequential)
+}
+
+/// RFC 9380 hash-to-curve into the BLS12-381 prime-order G1 subgroup (`blst_hash_to_g1`).
+pub fn hash_to_g1(dst: &[u8], msg: &[u8]) -> G1 {
+    G1::hash_to_group(dst, msg)
 }
 
 /// The scalar field's map for Fiat-Shamir challenges and derived scalars (RFC9380 over blst's

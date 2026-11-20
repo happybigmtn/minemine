@@ -125,23 +125,44 @@ impl Driver {
             .with_str("pop", &hex(&key::pop_encode(&pop)))
     }
 
-    /// The seat's shuffle post, proved for the phase's `h_k` and the deck as it stands.
+    /// The seat's shuffle post, proved with the real Bayer-Groth ZK backend for the phase's
+    /// `h_k` and the deck as it stands.
     pub fn shuffle_action(&self, seat: usize) -> Action {
         let s = &self.run.state;
         let inn = *s.deck.as_deref().expect("the deck is built");
         let joint = s.joint.expect("joint key");
         let h = s.h;
+        let perm_seed = mine_poker_crypto::ctx::keccak(&[&h, b"test-perm", &[seat as u8]]);
+        let mask_seed = mine_poker_crypto::ctx::keccak(&[&h, b"test-masks", &[seat as u8]]);
         let (out, proof) = shuffle::prove_shuffle(
             &h,
             &inn,
-            &shuffle::toy_perm(&h, seat as u8),
-            &shuffle::toy_masks(&h, seat as u8),
+            &shuffle::sample_perm(&perm_seed),
+            &shuffle::sample_masks(&mask_seed),
             &joint,
         )
-        .expect("the toy prover runs");
+        .expect("the real Bayer-Groth prover runs");
         Action::new("shuffle")
             .with_str("deck", &hex(&deck::deck_encode(&out)))
             .with_str("proof", &hex(&proof))
+    }
+
+    /// Locally decodes `seat`'s two hole cards using only `seat`'s private share `x` and the
+    /// opponent's posted `Holes` tokens from public state (POKER-HEADSUP §7).
+    pub fn local_hole_cards(&self, seat: usize) -> Option<[u8; 2]> {
+        let s = &self.run.state;
+        let deck_ = s.deck.as_deref()?;
+        let other = 1 - seat;
+        let positions = [seat as u8, (seat + 2) as u8];
+        let mut cards = [0u8; 2];
+        for (idx, &pos) in positions.iter().enumerate() {
+            let t_other = s.tokens.get(&(other, pos))?;
+            let c = &deck_[pos as usize];
+            let t_self = group::mul(&c.u, &self.clients[seat].x);
+            let m = group::sub(&c.v, &group::add(t_other, &t_self));
+            cards[idx] = deck::card_index(&m)?;
+        }
+        Some(cards)
     }
 
     /// The seat's token post for the phase's required positions.

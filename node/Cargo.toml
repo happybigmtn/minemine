@@ -33,4 +33,7 @@ rand_core.workspace = true
 tracing = "0.1"
 
 [dev-dependencies]
+mine-poker.workspace = true
+mine-poker-crypto = { workspace = true, features = ["prover"] }
+mine-table = { workspace = true, features = ["toy"] }
 proptest.workspace = true

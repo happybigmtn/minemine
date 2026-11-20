@@ -16,6 +16,7 @@
 pub mod harness;
 pub mod page;
 pub mod phrase;
+pub mod poker;
 pub mod session;
 #[cfg(target_arch = "wasm32")]
 mod wasm;

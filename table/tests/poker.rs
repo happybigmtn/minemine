@@ -145,11 +145,13 @@ fn post_for(p: &mut Player, table: u64, i: usize, view: &Json) -> Option<Send> {
         }
         "shuffle0" | "shuffle1" => {
             let inn = current_deck(view);
+            let perm_seed = mine_poker_crypto::ctx::keccak(&[&h, b"table-perm", &[i as u8]]);
+            let mask_seed = mine_poker_crypto::ctx::keccak(&[&h, b"table-masks", &[i as u8]]);
             let (out, proof) = shuffle::prove_shuffle(
                 &h,
                 &inn,
-                &shuffle::toy_perm(&h, i as u8),
-                &shuffle::toy_masks(&h, i as u8),
+                &shuffle::sample_perm(&perm_seed),
+                &shuffle::sample_masks(&mask_seed),
                 &joint_of(view),
             )
             .unwrap();

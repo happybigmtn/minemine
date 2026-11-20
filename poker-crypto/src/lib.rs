@@ -1,16 +1,17 @@
-//! The cryptographic surface of the heads-up Hold'em privacy harness (POKER-HEADSUP §4.0).
+//! The cryptographic surface of the heads-up Hold'em privacy backend (POKER-HEADSUP §4.0).
 //!
-//! What lands here is real BLS12-381 over `commonware-cryptography`'s audited primitives:
-//! canonical G1/Fr encodings with subgroup and infinity checks, key shares with a Schnorr proof
-//! of possession, the canonical deck, decryption tokens with a Chaum-Pedersen DLEQ, and the
-//! transcript binding `h0`/`h_k`. The one part that is not real is the shuffle proof: the
-//! permutation-plus-rerandomisation backend is behind the spec's §3 qualification gates, so
-//! `shuffle.rs` verifies a disclosed-witness relation under `toy` and refuses every proof in a
-//! build without it. `toy` exists only with the feature, debug assertions and a dev-derived
-//! profile together — a release-derived binary holds no symbol for it.
+//! Everything here is real BLS12-381 over `commonware-cryptography` 2026.10.0 (`blst` 0.3.17):
+//! canonical G1/Fr encodings with curve, prime-order subgroup and infinity checks, key shares
+//! with a Schnorr proof of possession, the canonical deck, decryption tokens with a
+//! Chaum-Pedersen DLEQ, transcript context binding `h0`/`h_k`, and a non-interactive
+//! Bayer-Groth (2012) zero-knowledge argument for permutation-plus-ElGamal-rerandomisation of
+//! the 52-card deck.
 //!
-//! Nothing here holds a card secret: every `verify_*` is deterministic, bounded and safe to run
-//! in consensus. Every `prove_*` is behind the `prover` feature — a validator never links one.
+//! Nothing here uses `unsafe`, floating-point arithmetic, I/O, or `Box::leak`. Every `verify_*`
+//! is deterministic, bounded, and consensus-safe. Every `prove_*` is gated behind the `prover`
+//! feature — a validator never links prover code. The legacy `toy` flag remains structurally
+//! `false` in release-derived profiles (`PS09` / `check-poker-release.sh`) and `verify_shuffle`
+//! never accepts disclosed-witness toy proofs.
 #![forbid(unsafe_code)]
 
 pub mod ctx;

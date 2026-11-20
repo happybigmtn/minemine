@@ -5,6 +5,7 @@ use wasm_bindgen::prelude::*;
 mod casino;
 mod island;
 mod mining;
+mod poker;
 
 #[wasm_bindgen]
 extern "C" {
