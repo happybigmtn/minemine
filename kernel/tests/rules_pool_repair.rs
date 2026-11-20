@@ -45,9 +45,9 @@ fn manifest(b: BusinessId, funder: mine_kernel::AccountId, rule: IssuanceRule, d
             RevenueSource::Grant,
         ],
         custody_accounts: CustodyMap::default(),
-        ownership_asset: OwnershipAsset::EconomicOnly,
+        ownership_asset: OwnershipAsset { kind: AssetKind::EconomicOnly, transferable: false },
         issuance_rule: rule,
-        eligibility_rule: EligibilityRule { delay_closes: delay },
+        eligibility_rule: EligibilityRule { delay_closes: delay, staking_required: false },
         distribution_rule: DistributionRule {
             floor: 0,
             share: ShareRule::Flat(Rate { num: 1, den: 2 }),
@@ -140,6 +140,7 @@ fn settle_ob(b: BusinessId, obligation: u64, returned: Amount) -> Item {
             obligation,
             returned,
             fees: vec![],
+            rake: None,
         },
     )
 }
@@ -151,6 +152,7 @@ fn settle_fees(b: BusinessId, obligation: u64, returned: Amount, fees: Vec<FeeLe
             obligation,
             returned,
             fees,
+            rake: None,
         },
     )
 }

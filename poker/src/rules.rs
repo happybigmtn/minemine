@@ -420,3 +420,41 @@ pub fn settle(
         gross,
     }
 }
+
+/// D-224 K5 poker rake schedule: 2% (`200 bps`) of the contested pot, capped at `5 × big_blind`
+/// per hand, with "no flop, no drop" (zero rake if the flop was never dealt).
+pub const RAKE_K5_BPS: u128 = 200;
+/// Maximum rake per hand in big blinds under D-224 K5.
+pub const RAKE_K5_CAP_BB: u128 = 5;
+
+/// Computes the K5 poker rake for a settled pot (`pot`), big blind (`big_blind`), and whether
+/// the flop was dealt (`flop_seen`). Exact integer arithmetic, zero overflow.
+pub fn rake_k5(pot: Chips, big_blind: Chips, flop_seen: bool) -> Chips {
+    if !flop_seen || pot == 0 {
+        return 0;
+    }
+    let raw = (pot / 10_000)
+        .saturating_mul(RAKE_K5_BPS)
+        .saturating_add((pot % 10_000) * RAKE_K5_BPS / 10_000);
+    let cap = big_blind.saturating_mul(RAKE_K5_CAP_BB);
+    raw.min(cap)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn k5_poker_rake_no_flop_no_drop_and_5bb_cap() {
+        let bb = 100;
+        // No flop, no drop — even for huge preflop pots.
+        assert_eq!(rake_k5(50_000, bb, false), 0);
+        // Post-flop small pot (< 250 BB): exact 2%.
+        assert_eq!(rake_k5(1_200, bb, true), 24);
+        assert_eq!(rake_k5(25_000, bb, true), 500);
+        // Post-flop deep pot (> 250 BB): capped at 5 BB = 500.
+        assert_eq!(rake_k5(100_000, bb, true), 500);
+        // Zero pot: 0.
+        assert_eq!(rake_k5(0, bb, true), 0);
+    }
+}

@@ -211,6 +211,15 @@ pub(crate) fn open(
             return Err(Refusal::BadSeats);
         }
     }
+    // Non-refundable pot-settled tables (poker, D-224 K5) never admit bound MINE: chip-dumping
+    // across a private-info pot game would launder non-transferable bound grants into liquid MINE.
+    if !refundable {
+        for key in seats {
+            if s.holds.get(&(lobby, *key)).is_some_and(|h| h.bound > 0) {
+                return Err(Refusal::BadSeats);
+            }
+        }
+    }
     // A table kept waiting, which fills more of its seats with house seats so that it can start,
     // sits only at the lowest tier and only beside buy-ins of a grant's bound MINE (invariant 6).
     let (mut house, mut granted) = (0usize, true);

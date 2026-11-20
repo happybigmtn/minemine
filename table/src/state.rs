@@ -252,7 +252,8 @@ pub fn settle_places(adjusted: &[i64], scores: &[i64], keys: Option<&[i64]>) -> 
 /// Shares `total` across `weights`, floors plus the leftover to the seats of the largest
 /// weights (ties to the lower seat): a whole-number split that sums exactly to `total`, in the
 /// weights it was denominated in. All zeros when there is nothing or no weight to share.
-fn apportion(total: u128, weights: &[u128]) -> Vec<u128> {
+/// This is the deterministic-sum rule RAKE attribution uses (`docs/build/RAKE.md` §2.2).
+pub fn apportion(total: u128, weights: &[u128]) -> Vec<u128> {
     let whole: u128 = weights.iter().sum();
     if total == 0 || whole == 0 {
         return vec![0; weights.len()];

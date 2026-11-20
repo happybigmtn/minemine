@@ -12,12 +12,13 @@
 //! it is given a change below, or is named as not a leaf with the reason.
 use mine_kernel::{
     biz::{
-        Cadence, ClaimStyle, CompartmentId, CustodyEntry, CustodyMap, DistributionRule,
-        EligibilityRule, EmergencyRights, FundedClaim, GatesEvidence, HolderAccount,
-        IssuanceBasis, IssuanceCurve, IssuanceRule, IssuanceTiming, IssueRem, Lifecycle, Obligation,
-        OwnershipAsset, PayeeRef, PoolAuthority, PoolLedger, PoolManifest, PoolQueued, PoolState,
-        ProductEntry, ProductRegistry, Rate, Receipt, ReceiptKey, RegistryRule, RevenueSource,
-        RiskPolicy, ShareRule, TierEdge,
+        AssetKind, AttributionFormat, Cadence, ClaimStyle, CompartmentId, CustodyEntry,
+        CustodyMap, DistributionRule, EligibilityRule, EmergencyRights, FundedClaim,
+        GatesEvidence, HolderAccount, IssuanceBasis, IssuanceCurve, IssuanceRule,
+        IssuanceTiming, IssueRem, Lifecycle, MatchRake, Obligation, OwnershipAsset, PayeeRef,
+        PoolAuthority, PoolLedger, PoolManifest, PoolQueued, PoolState, ProductEntry,
+        ProductRegistry, RakeAttribution, Rate, Receipt, ReceiptKey, RegistryRule,
+        RevenueSource, RiskPolicy, ShareRule, TierEdge,
     },
     state::{
         Bank, DayBudgets, Ending, Hold, Ladder, LaneUse, Mining, Notice, Opened, Pool, Revenue,
@@ -426,10 +427,31 @@ fn populated() -> Chain {
             claim_style: ClaimStyle::AtSettle,
             open: true,
             rules_hash: [7; 32],
+            attribution: AttributionFormat::PotWeighted,
         },
     );
     s.biz_exposure.insert((BIZ, PROD), 8);
     s.biz_payables.insert((BIZ, PAYEE), 9);
+    s.biz_matches.insert(
+        (BIZ, PROD, 7),
+        MatchRake {
+            charged: 9,
+            attributed: 4,
+            fees: 5,
+            records: vec![RakeAttribution {
+                business: BIZ,
+                product: PROD,
+                match_id: 7,
+                account: a(1),
+                format: AttributionFormat::PotWeighted,
+                attributed: 4,
+                charged: 9,
+                policy_version: 1,
+                height: 2,
+                item: 3,
+            }],
+        },
+    );
     s.biz_receipts.insert(
         RKEY,
         Receipt {
@@ -508,14 +530,20 @@ fn biz_manifest() -> PoolManifest {
                 },
             ],
         },
-        ownership_asset: OwnershipAsset::EconomicOnly,
+        ownership_asset: OwnershipAsset {
+            kind: AssetKind::EconomicOnly,
+            transferable: false,
+        },
         issuance_rule: IssuanceRule {
             timing: IssuanceTiming::AtSettle,
             basis: IssuanceBasis::CumulativeCurve,
             rate: Rate { num: 1, den: 1 },
             curve: Some(IssuanceCurve { r: 1, f: 2, s: 3 }),
         },
-        eligibility_rule: EligibilityRule { delay_closes: 1 },
+        eligibility_rule: EligibilityRule {
+            delay_closes: 1,
+            staking_required: false,
+        },
         distribution_rule: DistributionRule {
             floor: MINE,
             share: ShareRule::Tiered(vec![
@@ -581,6 +609,14 @@ fn biz_receipt(s: &mut State) -> &mut Receipt {
 
 fn biz_product(s: &mut State) -> &mut ProductEntry {
     s.biz_products.get_mut(&(BIZ, PROD)).unwrap()
+}
+
+fn biz_match(s: &mut State) -> &mut MatchRake {
+    s.biz_matches.get_mut(&(BIZ, PROD, 7)).unwrap()
+}
+
+fn biz_attribution(s: &mut State) -> &mut RakeAttribution {
+    &mut biz_match(s).records[0]
 }
 
 fn mutations() -> Vec<Mutation> {
@@ -719,6 +755,10 @@ fn mutations() -> Vec<Mutation> {
         biz_windows => |s| {
             s.biz_windows.insert((BIZ, PROD, 1), 9);
         },
+        biz_matches => |s| {
+            let m = biz_match(s).clone();
+            s.biz_matches.insert((BIZ, ProductId(9), 7), m);
+        },
     } not leaves: waiting_sell_embers, waiting_sell_mine, born, batch));
     all.extend(fields!(PoolLedger {
         manifest => |s| biz_ledger(s).manifest.keep_versions += 1,
@@ -759,7 +799,12 @@ fn mutations() -> Vec<Mutation> {
         custody_accounts => |s| {
             biz_ledger(s).manifest.custody_accounts.entries.pop();
         },
-        ownership_asset => |s| biz_ledger(s).manifest.ownership_asset = OwnershipAsset::Voting,
+        ownership_asset => |s| {
+            biz_ledger(s).manifest.ownership_asset = OwnershipAsset {
+                kind: AssetKind::Voting,
+                transferable: true,
+            }
+        },
         issuance_rule => |s| biz_ledger(s).manifest.issuance_rule.rate.num += 1,
         eligibility_rule => |s| biz_ledger(s).manifest.eligibility_rule.delay_closes += 1,
         distribution_rule => |s| biz_ledger(s).manifest.distribution_rule.floor += 1,
@@ -791,6 +836,11 @@ fn mutations() -> Vec<Mutation> {
     }));
     all.extend(fields!(EligibilityRule {
         delay_closes => |s| biz_ledger(s).manifest.eligibility_rule.delay_closes += 1,
+        staking_required => |s| biz_ledger(s).manifest.eligibility_rule.staking_required = true,
+    }));
+    all.extend(fields!(OwnershipAsset {
+        kind => |s| biz_ledger(s).manifest.ownership_asset.kind = AssetKind::RevenueRights,
+        transferable => |s| biz_ledger(s).manifest.ownership_asset.transferable = true,
     }));
     all.extend(fields!(TierEdge {
         from => |s| biz_ledger(s).manifest.distribution_rule.share = ShareRule::Tiered(vec![TierEdge { from: 1, rate: Rate { num: 1, den: 2 } }]),
@@ -899,6 +949,28 @@ fn mutations() -> Vec<Mutation> {
         claim_style => |s| biz_product(s).claim_style = ClaimStyle::DeferredFunded,
         open => |s| biz_product(s).open = false,
         rules_hash => |s| biz_product(s).rules_hash[0] += 1,
+        attribution => |s| biz_product(s).attribution = AttributionFormat::Entry,
+    }));
+    all.extend(fields!(MatchRake {
+        charged => |s| biz_match(s).charged += 1,
+        attributed => |s| biz_match(s).attributed += 1,
+        fees => |s| biz_match(s).fees += 1,
+        records => |s| {
+            let r = biz_attribution(s).clone();
+            biz_match(s).records.push(r);
+        },
+    }));
+    all.extend(fields!(RakeAttribution {
+        business => |s| biz_attribution(s).business = BusinessId(9),
+        product => |s| biz_attribution(s).product = ProductId(9),
+        match_id => |s| biz_attribution(s).match_id += 1,
+        account => |s| biz_attribution(s).account = a(20),
+        format => |s| biz_attribution(s).format = AttributionFormat::Settlement,
+        attributed => |s| biz_attribution(s).attributed += 1,
+        charged => |s| biz_attribution(s).charged += 1,
+        policy_version => |s| biz_attribution(s).policy_version += 1,
+        height => |s| biz_attribution(s).height += 1,
+        item => |s| biz_attribution(s).item += 1,
     }));
     all.extend(fields!(HouseBank {
         cash => |s| s.house.cash += 1,

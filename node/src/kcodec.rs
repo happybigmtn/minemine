@@ -510,6 +510,11 @@ pub fn tx_body(w: &mut Writer, body: &TxBody) {
             w.u32(business.0);
             w.u128(*amount);
         }
+        TxBody::PoolPayPayable { business, payee } => {
+            w.u8(34);
+            w.u32(business.0);
+            payee_ref(w, payee);
+        }
     }
 }
 
@@ -841,6 +846,10 @@ pub fn read_tx_body(r: &mut Reader<'_>) -> Option<TxBody> {
         32 => TxBody::PoolFund {
             business: mine_kernel::BusinessId(r.u32()?),
             amount: r.u128()?,
+        },
+        34 => TxBody::PoolPayPayable {
+            business: mine_kernel::BusinessId(r.u32()?),
+            payee: read_payee_ref(r)?,
         },
         _ => return None,
     })
@@ -1375,6 +1384,7 @@ pub fn globals(s: &State) -> Vec<u8> {
         biz_payables: _,
         biz_receipts: _,
         biz_windows: _,
+        biz_matches: _,
     } = s;
     let mut w = Writer::default();
     w.u64(*height);
@@ -2165,12 +2175,13 @@ pub fn read_hearth(bytes: &[u8]) -> Option<mine_kernel::Hearth> {
 // ---- The business pools (docs/build/BUSINESS-POOL.md; `mine_kernel::biz`) ----
 
 use mine_kernel::biz::{
-    Cadence, ClaimStyle, CompartmentId, CustodyEntry, CustodyMap, DistributionRule,
-    EligibilityRule, EmergencyRights, FeeLeg, FundedClaim, GatesEvidence, HolderAccount,
-    IssuanceBasis, IssuanceCurve, IssuanceRule, IssuanceTiming, IssueRem, Lifecycle, Obligation,
-    OwnershipAsset, PayeeRef, PoolAdmin, PoolAuthority, PoolCall, PoolLedger, PoolManifest,
-    PoolQueued, PoolState, ProductEntry, ProductRegistry, Rate, Receipt, ReceiptKey,
-    RegistryRule, RevenueSource, RiskPolicy, ShareRule, TierEdge,
+    AssetKind, AttributionFormat, Cadence, ClaimStyle, CompartmentId, CustodyEntry, CustodyMap,
+    DistributionRule, EligibilityRule, EmergencyRights, FeeLeg, FundedClaim, GatesEvidence,
+    HolderAccount, IssuanceBasis, IssuanceCurve, IssuanceRule, IssuanceTiming, IssueRem, Lifecycle,
+    MatchRake, Obligation, OwnershipAsset, PayeeRef, PoolAdmin, PoolAuthority, PoolCall,
+    PoolLedger, PoolManifest, PoolQueued, PoolState, ProductEntry, ProductRegistry, RakeAttribution,
+    RakeReport, Rate, Receipt, ReceiptKey, RegistryRule, RevenueSource, RiskPolicy, ShareRule,
+    TierEdge,
 };
 use mine_kernel::{BusinessId, ProductId};
 
@@ -2285,19 +2296,48 @@ fn read_revenue_source(r: &mut Reader<'_>) -> Option<RevenueSource> {
     })
 }
 
-fn ownership_asset(w: &mut Writer, a: OwnershipAsset) {
-    w.u8(match a {
-        OwnershipAsset::Voting => 0,
-        OwnershipAsset::EconomicOnly => 1,
-        OwnershipAsset::RevenueRights => 2,
+fn asset_kind(w: &mut Writer, k: AssetKind) {
+    w.u8(match k {
+        AssetKind::Voting => 0,
+        AssetKind::EconomicOnly => 1,
+        AssetKind::RevenueRights => 2,
     });
 }
 
-fn read_ownership_asset(r: &mut Reader<'_>) -> Option<OwnershipAsset> {
+fn read_asset_kind(r: &mut Reader<'_>) -> Option<AssetKind> {
     Some(match r.u8()? {
-        0 => OwnershipAsset::Voting,
-        1 => OwnershipAsset::EconomicOnly,
-        2 => OwnershipAsset::RevenueRights,
+        0 => AssetKind::Voting,
+        1 => AssetKind::EconomicOnly,
+        2 => AssetKind::RevenueRights,
+        _ => return None,
+    })
+}
+
+fn ownership_asset(w: &mut Writer, a: OwnershipAsset) {
+    asset_kind(w, a.kind);
+    w.bool(a.transferable);
+}
+
+fn read_ownership_asset(r: &mut Reader<'_>) -> Option<OwnershipAsset> {
+    Some(OwnershipAsset {
+        kind: read_asset_kind(r)?,
+        transferable: r.bool()?,
+    })
+}
+
+fn attribution_format(w: &mut Writer, f: AttributionFormat) {
+    w.u8(match f {
+        AttributionFormat::Entry => 0,
+        AttributionFormat::PotWeighted => 1,
+        AttributionFormat::Settlement => 2,
+    });
+}
+
+fn read_attribution_format(r: &mut Reader<'_>) -> Option<AttributionFormat> {
+    Some(match r.u8()? {
+        0 => AttributionFormat::Entry,
+        1 => AttributionFormat::PotWeighted,
+        2 => AttributionFormat::Settlement,
         _ => return None,
     })
 }
@@ -2456,6 +2496,7 @@ fn product_entry(w: &mut Writer, e: &ProductEntry) {
     claim_style(w, e.claim_style);
     w.bool(e.open);
     w.fixed(&e.rules_hash);
+    attribution_format(w, e.attribution);
 }
 
 fn read_product_entry(r: &mut Reader<'_>) -> Option<ProductEntry> {
@@ -2464,6 +2505,7 @@ fn read_product_entry(r: &mut Reader<'_>) -> Option<ProductEntry> {
         claim_style: read_claim_style(r)?,
         open: r.bool()?,
         rules_hash: r.arr()?,
+        attribution: read_attribution_format(r)?,
     })
 }
 
@@ -2552,6 +2594,7 @@ fn biz_manifest(w: &mut Writer, m: &PoolManifest) {
     ownership_asset(w, m.ownership_asset);
     issuance_rule(w, &m.issuance_rule);
     w.u64(m.eligibility_rule.delay_closes);
+    w.bool(m.eligibility_rule.staking_required);
     distribution_rule(w, &m.distribution_rule);
     risk_policy(w, &m.risk_policy);
     product_registry(w, &m.product_registry);
@@ -2583,6 +2626,7 @@ fn read_biz_manifest(r: &mut Reader<'_>) -> Option<PoolManifest> {
         issuance_rule: read_issuance_rule(r)?,
         eligibility_rule: EligibilityRule {
             delay_closes: r.u64()?,
+            staking_required: r.bool()?,
         },
         distribution_rule: read_distribution_rule(r)?,
         risk_policy: read_risk_policy(r)?,
@@ -2941,6 +2985,65 @@ pub fn biz_receipt(x: &Receipt) -> Vec<u8> {
     w.0
 }
 
+fn rake_attribution(w: &mut Writer, r: &RakeAttribution) {
+    w.u32(r.business.0);
+    w.u32(r.product.0);
+    w.u64(r.match_id);
+    w.fixed(&r.account.0);
+    attribution_format(w, r.format);
+    w.u128(r.attributed);
+    w.u128(r.charged);
+    w.u32(r.policy_version);
+    w.u64(r.height);
+    w.u32(r.item);
+}
+
+fn read_rake_attribution(r: &mut Reader<'_>) -> Option<RakeAttribution> {
+    Some(RakeAttribution {
+        business: BusinessId(r.u32()?),
+        product: ProductId(r.u32()?),
+        match_id: r.u64()?,
+        account: AccountId(r.arr()?),
+        format: read_attribution_format(r)?,
+        attributed: r.u128()?,
+        charged: r.u128()?,
+        policy_version: r.u32()?,
+        height: r.u64()?,
+        item: r.u32()?,
+    })
+}
+
+/// A match's leaf (`State::biz_matches`).
+pub fn biz_match(m: &MatchRake) -> Vec<u8> {
+    let mut w = Writer::default();
+    w.u128(m.charged);
+    w.u128(m.attributed);
+    w.u128(m.fees);
+    w.count(m.records.len());
+    for r in &m.records {
+        rake_attribution(&mut w, r);
+    }
+    w.0
+}
+
+/// The match its leaf holds.
+pub fn read_biz_match(bytes: &[u8]) -> Option<MatchRake> {
+    let mut r = Reader::new(bytes);
+    let mut records = Vec::new();
+    let m = MatchRake {
+        charged: r.u128()?,
+        attributed: r.u128()?,
+        fees: r.u128()?,
+        records: {
+            for _ in 0..r.count_of(96)? {
+                records.push(read_rake_attribution(&mut r)?);
+            }
+            records
+        },
+    };
+    r.done().then_some(m)
+}
+
 /// The receipt its leaf holds.
 pub fn read_biz_receipt(bytes: &[u8]) -> Option<Receipt> {
     let mut r = Reader::new(bytes);
@@ -2959,6 +3062,20 @@ pub fn read_biz_receipt(bytes: &[u8]) -> Option<Receipt> {
         kind: read_revenue_source(&mut r)?,
     };
     r.done().then_some(x)
+}
+
+fn rake_report(w: &mut Writer, r: &RakeReport) {
+    w.u64(r.match_id);
+    w.u128(r.attributed);
+    w.u128(r.charged);
+}
+
+fn read_rake_report(r: &mut Reader<'_>) -> Option<RakeReport> {
+    Some(RakeReport {
+        match_id: r.u64()?,
+        attributed: r.u128()?,
+        charged: r.u128()?,
+    })
 }
 
 /// A `TableInput::Pool` call's bytes (`biz::PoolCall`).
@@ -2982,6 +3099,7 @@ pub fn pool_call(w: &mut Writer, call: &PoolCall) {
             obligation,
             returned,
             fees,
+            rake,
         } => {
             w.u8(1);
             w.u64(*obligation);
@@ -2989,6 +3107,13 @@ pub fn pool_call(w: &mut Writer, call: &PoolCall) {
             w.count(fees.len());
             for l in fees {
                 fee_leg(w, l);
+            }
+            match rake {
+                None => w.u8(0),
+                Some(r) => {
+                    w.u8(1);
+                    rake_report(w, r);
+                }
             }
         }
         PoolCall::RecordRevenue { receipt } => {
@@ -2998,6 +3123,22 @@ pub fn pool_call(w: &mut Writer, call: &PoolCall) {
         PoolCall::RefundObligation { obligation } => {
             w.u8(3);
             w.u64(*obligation);
+        }
+        PoolCall::AcceptFromHold {
+            lobby: l,
+            key,
+            product,
+            terms,
+        } => {
+            w.u8(4);
+            lobby(w, l);
+            w.fixed(&key.0);
+            w.u32(product.0);
+            w.u128(terms.locked);
+            w.u128(terms.worst);
+            w.u128(terms.basis);
+            w.u128(terms.basis_frac);
+            w.bool(terms.long);
         }
     }
 }
@@ -3026,12 +3167,29 @@ pub fn read_pool_call(r: &mut Reader<'_>) -> Option<PoolCall> {
                 }
                 v
             },
+            rake: match r.u8()? {
+                0 => None,
+                1 => Some(read_rake_report(r)?),
+                _ => return None,
+            },
         },
         2 => PoolCall::RecordRevenue {
             receipt: read_biz_receipt(r.bytes()?)?,
         },
         3 => PoolCall::RefundObligation {
             obligation: r.u64()?,
+        },
+        4 => PoolCall::AcceptFromHold {
+            lobby: read_lobby(r)?,
+            key: AccountId(r.arr()?),
+            product: ProductId(r.u32()?),
+            terms: mine_kernel::biz::AcceptTerms {
+                locked: r.u128()?,
+                worst: r.u128()?,
+                basis: r.u128()?,
+                basis_frac: r.u128()?,
+                long: r.bool()?,
+            },
         },
         _ => return None,
     })
@@ -3080,6 +3238,10 @@ pub fn pool_admin(w: &mut Writer, call: &PoolAdmin) {
             w.u128(*amount);
         }
         PoolAdmin::Retire => w.u8(11),
+        PoolAdmin::PayPayable { payee } => {
+            w.u8(12);
+            payee_ref(w, payee);
+        }
     }
 }
 
@@ -3109,6 +3271,9 @@ pub fn read_pool_admin(r: &mut Reader<'_>) -> Option<PoolAdmin> {
         9 => PoolAdmin::Close { period: r.u64()? },
         10 => PoolAdmin::Grant { amount: r.u128()? },
         11 => PoolAdmin::Retire,
+        12 => PoolAdmin::PayPayable {
+            payee: read_payee_ref(r)?,
+        },
         _ => return None,
     })
 }

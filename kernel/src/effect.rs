@@ -762,6 +762,32 @@ pub enum Effect {
         /// What was paid.
         amount: Amount,
     },
+    /// A participant's rake attribution was recorded (RAKE §2.1/§5.3).
+    PoolAttributed {
+        /// The pool.
+        business: BusinessId,
+        /// The product the activity settled under.
+        product: ProductId,
+        /// The product's match the activity belongs to.
+        match_id: u64,
+        /// The participant the share attributes to.
+        account: AccountId,
+        /// The attributed share.
+        attributed: Amount,
+        /// The match's charged rake.
+        charged: Amount,
+    },
+    /// A business pool's payable was drained to its payee's owner (RAKE D4).
+    PoolPayable {
+        /// The pool.
+        business: BusinessId,
+        /// The payee the fee legs booked.
+        payee: crate::biz::PayeeRef,
+        /// The account the custody entry's owner resolved to.
+        account: AccountId,
+        /// What was paid.
+        amount: Amount,
+    },
     /// A business pool's period closed.
     PoolClosed {
         /// The pool.
