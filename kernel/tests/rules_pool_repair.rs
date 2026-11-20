@@ -18,8 +18,8 @@ use common::*;
 use mine_kernel::biz::{self, *};
 use mine_kernel::num::part;
 use mine_kernel::{
-    Amount, Authority, BusinessId, ChainInput, Effect, Item, MINE, ProductId, Refusal, TableId,
-    TableInput, TxBody,
+    Amount, Authority, BusinessId, ChainInput, Effect, Item, ProductId, Refusal, TableId,
+    TableInput, TxBody, MINE,
 };
 
 const B: BusinessId = BusinessId(7);
@@ -34,7 +34,12 @@ const GATES: GatesEvidence = GatesEvidence {
 
 /// A manifest whose issuance rule and eligibility delay the test chooses; the rest is the
 /// small honest shape `rules_biz` uses.
-fn manifest(b: BusinessId, funder: mine_kernel::AccountId, rule: IssuanceRule, delay: u64) -> PoolManifest {
+fn manifest(
+    b: BusinessId,
+    funder: mine_kernel::AccountId,
+    rule: IssuanceRule,
+    delay: u64,
+) -> PoolManifest {
     PoolManifest {
         business_id: b,
         policy_version: 1,
@@ -45,9 +50,15 @@ fn manifest(b: BusinessId, funder: mine_kernel::AccountId, rule: IssuanceRule, d
             RevenueSource::Grant,
         ],
         custody_accounts: CustodyMap::default(),
-        ownership_asset: OwnershipAsset { kind: AssetKind::EconomicOnly, transferable: false },
+        ownership_asset: OwnershipAsset {
+            kind: AssetKind::EconomicOnly,
+            transferable: false,
+        },
         issuance_rule: rule,
-        eligibility_rule: EligibilityRule { delay_closes: delay, staking_required: false },
+        eligibility_rule: EligibilityRule {
+            delay_closes: delay,
+            staking_required: false,
+        },
         distribution_rule: DistributionRule {
             floor: 0,
             share: ShareRule::Flat(Rate { num: 1, den: 2 }),
@@ -105,7 +116,13 @@ fn pool(b: BusinessId, call: PoolCall) -> Item {
     Item::Table(TableInput::Pool { business: b, call })
 }
 
-fn accept(b: BusinessId, account: mine_kernel::AccountId, locked: Amount, worst: Amount, basis: Amount) -> Item {
+fn accept(
+    b: BusinessId,
+    account: mine_kernel::AccountId,
+    locked: Amount,
+    worst: Amount,
+    basis: Amount,
+) -> Item {
     accept_frac(b, account, locked, worst, basis, 0)
 }
 
@@ -170,7 +187,14 @@ fn holder(c: &Chain, b: BusinessId, who: mine_kernel::AccountId) -> HolderAccoun
 }
 
 /// Proposes, qualifies, funds and activates `b` under `rule`/`delay`; the funder mines first.
-fn up(c: &mut Chain, b: BusinessId, funder: mine_kernel::AccountId, fund: Amount, rule: IssuanceRule, delay: u64) {
+fn up(
+    c: &mut Chain,
+    b: BusinessId,
+    funder: mine_kernel::AccountId,
+    fund: Amount,
+    rule: IssuanceRule,
+    delay: u64,
+) {
     let need: Vec<(mine_kernel::AccountId, u32)> = [u(1), u(2), u(3), u(4), u(5)]
         .into_iter()
         .filter(|w| c.mine_of(*w) == 0)
@@ -186,12 +210,21 @@ fn up(c: &mut Chain, b: BusinessId, funder: mine_kernel::AccountId, fund: Amount
             mined = c.mine_of(funder);
         }
     }
-    c.ok(vec![admin(b, PoolAdmin::Propose {
-        manifest: manifest(b, funder, rule, delay),
-    })]);
+    c.ok(vec![admin(
+        b,
+        PoolAdmin::Propose {
+            manifest: manifest(b, funder, rule, delay),
+        },
+    )]);
     c.ok(vec![admin(b, PoolAdmin::Qualify { gates: GATES })]);
     if fund > 0 {
-        c.run(funder, TxBody::PoolFund { business: b, amount: fund });
+        c.run(
+            funder,
+            TxBody::PoolFund {
+                business: b,
+                amount: fund,
+            },
+        );
     }
     c.ok(vec![admin(b, PoolAdmin::Activate)]);
     assert_eq!(ledger(c, b).manifest.lifecycle.state, PoolState::Active);
@@ -199,10 +232,13 @@ fn up(c: &mut Chain, b: BusinessId, funder: mine_kernel::AccountId, fund: Amount
 
 /// Lands a manifest amendment scheduled for the current epoch.
 fn amend(c: &mut Chain, b: BusinessId, m: PoolManifest) {
-    c.ok(vec![admin(b, PoolAdmin::Amend {
-        manifest: m,
-        epoch: c.s.epoch,
-    })]);
+    c.ok(vec![admin(
+        b,
+        PoolAdmin::Amend {
+            manifest: m,
+            epoch: c.s.epoch,
+        },
+    )]);
     c.block(vec![]);
 }
 
@@ -215,11 +251,19 @@ fn fee_permission_binds_when_the_obligation_is_accepted() {
     c.ok(vec![accept(B, u(1), MINE, 0, 0)]);
     let mut changed = ledger(&c, B).manifest.clone();
     changed.policy_version += 1;
-    changed.revenue_sources.retain(|source| *source != RevenueSource::ObligationFees { product: P });
+    changed
+        .revenue_sources
+        .retain(|source| *source != RevenueSource::ObligationFees { product: P });
     amend(&mut c, B, changed);
     c.ok(vec![accept(B, u(2), MINE, 0, 0)]);
-    let payee = PayeeRef { kind: 0, id: u(5).0 };
-    let fees = vec![FeeLeg { payee: Some(payee), amount: MINE }];
+    let payee = PayeeRef {
+        kind: 0,
+        id: u(5).0,
+    };
+    let fees = vec![FeeLeg {
+        payee: Some(payee),
+        amount: MINE,
+    }];
     c.refuse_item(settle_fees(B, 1, 0, fees.clone()), Refusal::NotAllowed);
     assert!(c.s.biz_obligations.contains_key(&(B, 1)));
     assert!(!c.s.biz_payables.contains_key(&(B, payee)));
@@ -245,8 +289,14 @@ fn adding_a_fee_source_does_not_authorize_older_obligations() {
     with_fees.revenue_sources.push(source);
     amend(&mut c, B, with_fees);
     c.ok(vec![accept(B, u(2), MINE, 0, 0)]);
-    let payee = PayeeRef { kind: 0, id: u(5).0 };
-    let fees = vec![FeeLeg { payee: Some(payee), amount: MINE }];
+    let payee = PayeeRef {
+        kind: 0,
+        id: u(5).0,
+    };
+    let fees = vec![FeeLeg {
+        payee: Some(payee),
+        amount: MINE,
+    }];
     c.refuse_item(settle_fees(B, 0, 0, fees.clone()), Refusal::NotAllowed);
     assert!(c.s.biz_obligations.contains_key(&(B, 0)));
     assert!(!c.s.biz_payables.contains_key(&(B, payee)));
@@ -263,28 +313,41 @@ fn obligation_terms_bind_at_accept() {
     c.ok(vec![accept(B, u(1), MINE, 0, 100)]);
     // Amend everything the settlement path used to read live: rate, timing, basis and the
     // eligibility delay — once before a close and once after it.
-    let mut m2 = manifest(B, u(9), IssuanceRule {
-        timing: IssuanceTiming::AtAccept,
-        basis: IssuanceBasis::SettledLoss,
-        rate: Rate { num: 1, den: 1000 },
-        curve: None,
-    }, 5);
+    let mut m2 = manifest(
+        B,
+        u(9),
+        IssuanceRule {
+            timing: IssuanceTiming::AtAccept,
+            basis: IssuanceBasis::SettledLoss,
+            rate: Rate { num: 1, den: 1000 },
+            curve: None,
+        },
+        5,
+    );
     m2.policy_version = 2;
     amend(&mut c, B, m2);
     assert_eq!(ledger(&c, B).manifest.issuance_rule.rate.den, 1000);
     c.ok(vec![close(B, 0)]);
-    let mut m3 = manifest(B, u(9), IssuanceRule {
-        timing: IssuanceTiming::AtPeriodClose,
-        basis: IssuanceBasis::AttributedRevenue,
-        rate: Rate { num: 1, den: 9999 },
-        curve: None,
-    }, 9);
+    let mut m3 = manifest(
+        B,
+        u(9),
+        IssuanceRule {
+            timing: IssuanceTiming::AtPeriodClose,
+            basis: IssuanceBasis::AttributedRevenue,
+            rate: Rate { num: 1, den: 9999 },
+            curve: None,
+        },
+        9,
+    );
     m3.policy_version = 3;
     amend(&mut c, B, m3);
     // The settle reads the frozen terms: rate 1/1 on the frozen basis 100, `AtSettle`, delay 1.
     c.ok(vec![settle_ob(B, 0, MINE)]);
     let p = ledger(&c, B);
-    assert_eq!(p.issued, 100, "the amended rate/basis/timing moved an accepted obligation");
+    assert_eq!(
+        p.issued, 100,
+        "the amended rate/basis/timing moved an accepted obligation"
+    );
     // Issued while period 1 was open under the frozen one-close delay: activation close is 2,
     // not the amended delay's.
     assert_eq!(c.s.biz_pending.get(&(B, 2)), Some(&100));
@@ -329,12 +392,23 @@ fn obligation_terms_bind_for_at_accept_timing() {
 #[test]
 fn curve_issuance_uses_accumulated_basis_before_pricing() {
     let mut c = Chain::settled();
-    let curve = IssuanceCurve { r: 2 * SCALE, f: 1, s: 1 };
-    let terms = IssuanceRule { basis: IssuanceBasis::CumulativeCurve, curve: Some(curve), ..rule() };
+    let curve = IssuanceCurve {
+        r: 2 * SCALE,
+        f: 1,
+        s: 1,
+    };
+    let terms = IssuanceRule {
+        basis: IssuanceBasis::CumulativeCurve,
+        curve: Some(curve),
+        ..rule()
+    };
     up(&mut c, B, u(9), 1_000 * MINE, terms, 1);
     up(&mut c, B2, u(8), 1_000 * MINE, terms, 1);
     for id in 0..4 {
-        c.ok(vec![accept_frac(B, u(1), MINE, 0, 0, SCALE / 2), settle_ob(B, id, MINE)]);
+        c.ok(vec![
+            accept_frac(B, u(1), MINE, 0, 0, SCALE / 2),
+            settle_ob(B, id, MINE),
+        ]);
     }
     c.ok(vec![accept(B2, u(1), MINE, 0, 2), settle_ob(B2, 0, MINE)]);
     for pool in [B, B2] {
@@ -349,8 +423,16 @@ fn curve_issuance_uses_accumulated_basis_before_pricing() {
 #[test]
 fn curve_partition_survives_a_close_and_a_delay_amendment() {
     let mut c = Chain::settled();
-    let curve = IssuanceCurve { r: 2 * SCALE, f: 1, s: 1 };
-    let terms = IssuanceRule { basis: IssuanceBasis::CumulativeCurve, curve: Some(curve), ..rule() };
+    let curve = IssuanceCurve {
+        r: 2 * SCALE,
+        f: 1,
+        s: 1,
+    };
+    let terms = IssuanceRule {
+        basis: IssuanceBasis::CumulativeCurve,
+        curve: Some(curve),
+        ..rule()
+    };
     for (pool, funder) in [(B, u(9)), (B2, u(8))] {
         up(&mut c, pool, funder, 1_000 * MINE, terms, 1);
         c.ok(vec![accept_frac(pool, u(1), MINE, 0, 0, SCALE / 2)]);
@@ -371,9 +453,17 @@ fn curve_partition_survives_a_close_and_a_delay_amendment() {
     ]);
     c.ok(vec![settle_ob(B, 1, MINE)]);
     assert_eq!(ledger(&c, B).issued, 2, "two half inputs reach the knee");
-    c.ok(vec![settle_ob(B, 2, MINE), settle_ob(B2, 1, MINE), settle_ob(B2, 0, MINE)]);
+    c.ok(vec![
+        settle_ob(B, 2, MINE),
+        settle_ob(B2, 1, MINE),
+        settle_ob(B2, 0, MINE),
+    ]);
     for pool in [B, B2] {
-        assert_eq!(ledger(&c, pool).issued, 3, "same cumulative input above the knee");
+        assert_eq!(
+            ledger(&c, pool).issued,
+            3,
+            "same cumulative input above the knee"
+        );
         let holder = holder(&c, pool, u(1));
         assert_eq!((holder.cum_basis, holder.frac), (2, 0));
     }
@@ -394,20 +484,38 @@ fn curve_price_amendment_cannot_straddle_open_obligations() {
         let mut next = manifest(pool, funder, terms(4 * SCALE), 1);
         next.policy_version = 2;
         c.refuse_item(
-            admin(pool, PoolAdmin::Amend { manifest: next.clone(), epoch: c.s.epoch }),
+            admin(
+                pool,
+                PoolAdmin::Amend {
+                    manifest: next.clone(),
+                    epoch: c.s.epoch,
+                },
+            ),
             Refusal::PoolAdmission,
         );
         // Also refused when transitioning off CumulativeCurve with open obligations.
         let mut off_curve = manifest(pool, funder, rule(), 1);
         off_curve.policy_version = 2;
         c.refuse_item(
-            admin(pool, PoolAdmin::Amend { manifest: off_curve, epoch: c.s.epoch }),
+            admin(
+                pool,
+                PoolAdmin::Amend {
+                    manifest: off_curve,
+                    epoch: c.s.epoch,
+                },
+            ),
             Refusal::PoolAdmission,
         );
         // Settle the open obligation first, then schedule the curve price change for a future epoch.
         c.ok(vec![settle_ob(pool, 0, MINE)]);
         let amend_epoch = c.s.epoch + 1;
-        c.ok(vec![admin(pool, PoolAdmin::Amend { manifest: next, epoch: amend_epoch })]);
+        c.ok(vec![admin(
+            pool,
+            PoolAdmin::Amend {
+                manifest: next,
+                epoch: amend_epoch,
+            },
+        )]);
         // New obligations cannot straddle a pending curve change before its epoch arrives.
         c.refuse_item(
             accept_frac(pool, u(1), MINE, 0, 0, SCALE / 2),
@@ -436,8 +544,28 @@ fn curve_price_amendment_cannot_straddle_open_obligations() {
 /// Two pools with the same honest shape but caller-chosen rates; `u(1)`'s obligations on each
 /// must issue identically however the basis partitions.
 fn two_rate_pools(c: &mut Chain, rate_a: Rate, rate_b: Rate) {
-    up(c, B, u(9), 1_000 * MINE, IssuanceRule { rate: rate_a, ..rule() }, 1);
-    up(c, B2, u(8), 1_000 * MINE, IssuanceRule { rate: rate_b, ..rule() }, 1);
+    up(
+        c,
+        B,
+        u(9),
+        1_000 * MINE,
+        IssuanceRule {
+            rate: rate_a,
+            ..rule()
+        },
+        1,
+    );
+    up(
+        c,
+        B2,
+        u(8),
+        1_000 * MINE,
+        IssuanceRule {
+            rate: rate_b,
+            ..rule()
+        },
+        1,
+    );
 }
 
 #[test]
@@ -485,7 +613,10 @@ fn non_decimal_denominators_issue_identically() {
     // floor(3/7) = 0 on both — but the remainder must be identical, so a fourth unit tips both.
     assert_eq!(ledger(&c, B).issued, 0);
     assert_eq!(ledger(&c, B2).issued, 0);
-    assert_eq!(holder(&c, B, u(1)).issue_rem, holder(&c, B2, u(1)).issue_rem);
+    assert_eq!(
+        holder(&c, B, u(1)).issue_rem,
+        holder(&c, B2, u(1)).issue_rem
+    );
     c.ok(vec![
         accept(B, u(1), MINE, 0, 4),
         accept(B2, u(1), MINE, 0, 4),
@@ -494,9 +625,15 @@ fn non_decimal_denominators_issue_identically() {
     // floor(7/7) = 1 on both.
     assert_eq!(ledger(&c, B).issued, 1);
     assert_eq!(ledger(&c, B2).issued, 1);
-    assert_eq!(holder(&c, B, u(1)).issue_rem, holder(&c, B2, u(1)).issue_rem);
+    assert_eq!(
+        holder(&c, B, u(1)).issue_rem,
+        holder(&c, B2, u(1)).issue_rem
+    );
     let pending_units = |h: &HolderAccount| h.pending.iter().map(|(_, u)| *u).sum::<u128>();
-    assert_eq!(pending_units(&holder(&c, B, u(1))), pending_units(&holder(&c, B2, u(1))));
+    assert_eq!(
+        pending_units(&holder(&c, B, u(1))),
+        pending_units(&holder(&c, B2, u(1)))
+    );
 }
 
 #[test]
@@ -505,8 +642,28 @@ fn fractional_basis_and_respelling_keep_one_stream() {
     // B issues two half-unit bases (basis_frac = SCALE/2 each) under rate 2/4 — then the
     // manifest respells the same rate 1/2 before a third half unit. B2 issues the combined
     // basis 1.5 at 1/2 directly: floor(1.5/2) = 0, remainder 0.75 on both.
-    up(&mut c, B, u(9), 1_000 * MINE, IssuanceRule { rate: Rate { num: 2, den: 4 }, ..rule() }, 1);
-    up(&mut c, B2, u(8), 1_000 * MINE, IssuanceRule { rate: Rate { num: 1, den: 2 }, ..rule() }, 1);
+    up(
+        &mut c,
+        B,
+        u(9),
+        1_000 * MINE,
+        IssuanceRule {
+            rate: Rate { num: 2, den: 4 },
+            ..rule()
+        },
+        1,
+    );
+    up(
+        &mut c,
+        B2,
+        u(8),
+        1_000 * MINE,
+        IssuanceRule {
+            rate: Rate { num: 1, den: 2 },
+            ..rule()
+        },
+        1,
+    );
     let half = biz::SCALE / 2;
     c.ok(vec![
         accept_frac(B, u(1), MINE, 0, 0, half),
@@ -514,7 +671,15 @@ fn fractional_basis_and_respelling_keep_one_stream() {
     ]);
     c.ok(vec![settle_ob(B, 0, MINE), settle_ob(B2, 0, MINE)]);
     // Amend B's rate spelling 2/4 -> 1/2 (the same reduced rate) before the second half lands.
-    let mut m2 = manifest(B, u(9), IssuanceRule { rate: Rate { num: 1, den: 2 }, ..rule() }, 1);
+    let mut m2 = manifest(
+        B,
+        u(9),
+        IssuanceRule {
+            rate: Rate { num: 1, den: 2 },
+            ..rule()
+        },
+        1,
+    );
     m2.policy_version = 2;
     amend(&mut c, B, m2);
     c.ok(vec![accept_frac(B, u(1), MINE, 0, 0, half)]);
@@ -572,7 +737,9 @@ fn losing_settle_pays_the_fifo_queue() {
     let paid: Vec<(mine_kernel::AccountId, Amount)> = effects
         .iter()
         .filter_map(|e| match e {
-            Effect::PoolQueuePaid { account, amount, .. } => Some((*account, *amount)),
+            Effect::PoolQueuePaid {
+                account, amount, ..
+            } => Some((*account, *amount)),
             _ => None,
         })
         .collect();
@@ -598,10 +765,19 @@ fn settle_queue_with_fees_and_multiple_settlements() {
     assert_eq!(ledger(&c, B).queue_debt, 40 * MINE);
     // A mixed-fee loss lands margin + vault fee in backing and drains what it can: margin 6
     // funds the legs' escrow part (1 + 3), leaving 2 revenue plus the vault's own 1 — 3 paid.
-    let payee = PayeeRef { kind: 0, id: u(5).0 };
+    let payee = PayeeRef {
+        kind: 0,
+        id: u(5).0,
+    };
     let fees = vec![
-        FeeLeg { payee: None, amount: MINE },
-        FeeLeg { payee: Some(payee), amount: 3 * MINE },
+        FeeLeg {
+            payee: None,
+            amount: MINE,
+        },
+        FeeLeg {
+            payee: Some(payee),
+            amount: 3 * MINE,
+        },
     ];
     let effects = c.ok(vec![settle_fees(B, 1, 4 * MINE, fees)]);
     let queue_paid: Amount = effects
@@ -619,10 +795,7 @@ fn settle_queue_with_fees_and_multiple_settlements() {
     assert_eq!(c.s.biz_payables.get(&(B, payee)), Some(&(3 * MINE)));
     // Two settlements in one block: the first queues a new debt head, the second's forfeited
     // escrow lands and the drain pays it FIFO in the same block.
-    let effects = c.ok(vec![
-        settle_ob(B, 2, 50 * MINE),
-        settle_ob(B, 3, 4 * MINE),
-    ]);
+    let effects = c.ok(vec![settle_ob(B, 2, 50 * MINE), settle_ob(B, 3, 4 * MINE)]);
     let p = ledger(&c, B);
     // Debt was 37; the win added 40 (u(3)); the loss's margin 6 drained 6 of it: 37 + 40 - 6.
     assert_eq!(p.queue_debt, 71 * MINE);
@@ -647,15 +820,30 @@ fn unfunded_fee_payable_refuses_atomically() {
     // is pool-funded — it must fit the backing the settle leaves.
     c.ok(vec![accept(B, u(1), 10 * MINE, 40 * MINE, 0)]);
     drain(&mut c, B, 100 * MINE);
-    let payee = PayeeRef { kind: 0, id: u(5).0 };
-    let fees = vec![FeeLeg { payee: Some(payee), amount: 40 * MINE }];
-    c.refuse_item(settle_fees(B, 0, 10 * MINE, fees.clone()), Refusal::PoolNotFunded);
+    let payee = PayeeRef {
+        kind: 0,
+        id: u(5).0,
+    };
+    let fees = vec![FeeLeg {
+        payee: Some(payee),
+        amount: 40 * MINE,
+    }];
+    c.refuse_item(
+        settle_fees(B, 0, 10 * MINE, fees.clone()),
+        Refusal::PoolNotFunded,
+    );
     // The refusal mutated nothing: the obligation and its escrow stand.
     assert!(c.s.biz_obligations.contains_key(&(B, 0)));
     assert_eq!(ledger(&c, B).escrow_open, 10 * MINE);
     // Exactly the fee's size of backing covers it: backing draws to zero, the payable stands,
     // and no win exists to draw further (`returned` was all stake).
-    c.run(u(9), TxBody::PoolFund { business: B, amount: 40 * MINE });
+    c.run(
+        u(9),
+        TxBody::PoolFund {
+            business: B,
+            amount: 40 * MINE,
+        },
+    );
     c.ok(vec![settle_fees(B, 0, 10 * MINE, fees)]);
     let p = ledger(&c, B);
     assert_eq!(p.backing, 0);
@@ -669,17 +857,27 @@ fn escrow_funded_fees_need_no_backing() {
     up(&mut c, B, u(9), 100 * MINE, rule(), 1);
     c.ok(vec![accept(B, u(1), 10 * MINE, 0, 0)]);
     drain(&mut c, B, 100 * MINE);
-    let payee = PayeeRef { kind: 0, id: u(5).0 };
+    let payee = PayeeRef {
+        kind: 0,
+        id: u(5).0,
+    };
     // Margin 6 funds the whole 4 leg from escrow: no backing required, and the forfeited
     // remainder still drains the (empty) queue harmlessly.
     c.ok(vec![settle_fees(
         B,
         0,
         4 * MINE,
-        vec![FeeLeg { payee: Some(payee), amount: 4 * MINE }],
+        vec![FeeLeg {
+            payee: Some(payee),
+            amount: 4 * MINE,
+        }],
     )]);
     let p = ledger(&c, B);
-    assert_eq!(p.backing, 2 * MINE, "only the unfee'd margin remainder is revenue");
+    assert_eq!(
+        p.backing,
+        2 * MINE,
+        "only the unfee'd margin remainder is revenue"
+    );
     assert_eq!(c.s.biz_payables.get(&(B, payee)), Some(&(4 * MINE)));
 }
 
@@ -731,10 +929,7 @@ fn ordinary_settle_refuses_a_nonrefundable_table() {
         - part(pool, c.s.params.rake_burn_bps)
         - part(pool, c.s.params.rake_places_bps)
         - part(pool, c.s.params.rake_stakers_bps);
-    c.refuse_item(
-        settle_table(0, vec![payable, 0]),
-        Refusal::NotAllowed,
-    );
+    c.refuse_item(settle_table(0, vec![payable, 0]), Refusal::NotAllowed);
     assert!(c.s.tables.contains_key(&TableId(0)));
     // `SettlePot` is the way out, and its dust agrees with `PotPaid`.
     let rake = mine_kernel::rules::rake_of(
@@ -752,13 +947,22 @@ fn ordinary_settle_refuses_a_nonrefundable_table() {
         vec![taken, 0],
     )]);
     let paid = the(&effects, |e| match e {
-        Effect::PotPaid { paid, burned, places, stakers, pot, .. } => {
-            Some((*paid, *burned, *places, *stakers, *pot))
-        }
+        Effect::PotPaid {
+            paid,
+            burned,
+            places,
+            stakers,
+            pot,
+            ..
+        } => Some((*paid, *burned, *places, *stakers, *pot)),
         _ => None,
     });
     assert_eq!(paid.4, pool);
-    assert_eq!(paid.0 + paid.1 + paid.2 + paid.3, pool, "the division conserves the pool");
+    assert_eq!(
+        paid.0 + paid.1 + paid.2 + paid.3,
+        pool,
+        "the division conserves the pool"
+    );
     assert_eq!(paid.1, rake.burned + 1, "the dust burns with the rake burn");
     assert!(!c.s.tables.contains_key(&TableId(0)));
 }
@@ -775,7 +979,8 @@ fn settle_pot_dust_and_ledger_agree_for_every_split() {
     let p = &c.s.params;
     // The rake is on the pot, which may be less than the pool: a short pot charges a short rake.
     let pot = pool / 2;
-    let rake = mine_kernel::rules::rake_of(pot, p.rake_burn_bps, p.rake_places_bps, p.rake_stakers_bps);
+    let rake =
+        mine_kernel::rules::rake_of(pot, p.rake_burn_bps, p.rake_places_bps, p.rake_stakers_bps);
     let taken = rake.burned + rake.places + rake.stakers;
     let payable = pool - taken;
     // Even split less a bounded dust: every unit of the pool is accounted for, the seat ledger
@@ -789,14 +994,22 @@ fn settle_pot_dust_and_ledger_agree_for_every_split() {
         vec![taken / 4, taken / 4, taken / 4, taken - 3 * (taken / 4)],
     )]);
     let paid = the(&effects, |e| match e {
-        Effect::PotPaid { paid, burned, places, stakers, rake_by_seat, .. } => {
-            Some((*paid, *burned, *places, *stakers, rake_by_seat.clone()))
-        }
+        Effect::PotPaid {
+            paid,
+            burned,
+            places,
+            stakers,
+            rake_by_seat,
+            ..
+        } => Some((*paid, *burned, *places, *stakers, rake_by_seat.clone())),
         _ => None,
     });
     assert_eq!(paid.0 + paid.1 + paid.2 + paid.3, pool);
     let ledger_sum: Amount = paid.4.iter().sum();
-    assert_eq!(ledger_sum, taken, "the seat ledger is the rake on the pot, dust excluded");
+    assert_eq!(
+        ledger_sum, taken,
+        "the seat ledger is the rake on the pot, dust excluded"
+    );
     // A ledger that does not sum to the rake — or a dust past the per-seat bound — refuses.
     for seat in 1..=4 {
         c.run(u(seat), enter(LOWEST));

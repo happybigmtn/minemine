@@ -130,7 +130,10 @@ fn after_its_first_check_a_share_lands_as_its_minute_closes_and_is_provisional()
     );
     // It is in the account at once, as ordinary MINE that is not yet checked (decisions 68 and
     // 150).
-    assert_eq!((c.mine_of(u(1)), c.unchecked_of(u(1))), (500 * MINE, 250 * MINE));
+    assert_eq!(
+        (c.mine_of(u(1)), c.unchecked_of(u(1))),
+        (500 * MINE, 250 * MINE)
+    );
     assert_eq!(c.s.accounts[&u(1)].open_shares, 1);
     // It exists, and the treasury is credited nothing for it until the hour is final.
     assert_eq!(c.s.supply.unchecked, 250 * MINE);
@@ -197,7 +200,10 @@ fn a_failed_check_takes_the_share_back_and_credits_nobody() {
     c.mine(&[(u(1), minutes(0, 1))]);
     let before = c.s.supply;
     let epoch = land(&mut c, u(1), 2);
-    assert_eq!((c.mine_of(u(1)), c.unchecked_of(u(1))), (750 * MINE, 500 * MINE));
+    assert_eq!(
+        (c.mine_of(u(1)), c.unchecked_of(u(1))),
+        (750 * MINE, 500 * MINE)
+    );
     to_check(&mut c, epoch);
     // Nobody passed: the hour is void.
     let effects = c.ok(vec![check(epoch, &[])]);
@@ -300,14 +306,20 @@ fn mined_mine_is_sent_invited_traded_delegated_played_in_a_room_and_staked_as_or
 fn what_is_won_with_unchecked_mine_is_ordinary_mine_at_once() {
     let mut c = proven();
     let epoch = land(&mut c, u(1), 1);
-    assert_eq!((c.mine_of(u(1)), c.unchecked_of(u(1))), (1_250 * MINE, 250 * MINE));
+    assert_eq!(
+        (c.mine_of(u(1)), c.unchecked_of(u(1))),
+        (1_250 * MINE, 250 * MINE)
+    );
     // Its checked MINE goes first; it then spends 100 unchecked MINE on a buy-in and wins.
     assert_eq!(c.run(u(1), transfer(u(3), 1_000 * MINE)), vec![]);
     c.seat(0, 1, batched(2), &[u(1), u(2)]);
     assert_eq!(c.s.accounts[&u(1)].in_play, 100 * MINE);
     c.settle(0, vec![196 * MINE, 0]);
     // The winnings are ordinary MINE at once (decision 150): nothing waits for the check.
-    assert_eq!((c.mine_of(u(1)), c.unchecked_of(u(1))), (346 * MINE, 150 * MINE));
+    assert_eq!(
+        (c.mine_of(u(1)), c.unchecked_of(u(1))),
+        (346 * MINE, 150 * MINE)
+    );
     assert_eq!(c.run(u(1), transfer(u(2), 196 * MINE)), vec![]);
     // The check passes: the rest of the share is checked.
     to_check(&mut c, epoch);
@@ -344,7 +356,10 @@ fn what_a_failed_check_cannot_take_back_is_owed_and_later_shares_pay_it() {
     assert_eq!(c.run(u(1), transfer(u(3), 1_000 * MINE)), vec![]);
     c.seat(0, 1, batched(2), &[u(1), u(2)]);
     c.settle(0, vec![0, 196 * MINE]);
-    assert_eq!((c.mine_of(u(1)), c.unchecked_of(u(1))), (150 * MINE, 150 * MINE));
+    assert_eq!(
+        (c.mine_of(u(1)), c.unchecked_of(u(1))),
+        (150 * MINE, 150 * MINE)
+    );
     to_check(&mut c, epoch);
     let supply = c.s.supply;
     let effects = c.ok(vec![check(epoch, &[])]);
@@ -362,7 +377,10 @@ fn what_a_failed_check_cannot_take_back_is_owed_and_later_shares_pay_it() {
     assert_eq!(c.s.supply.mined, supply.mined);
     // Its next share pays the debt before anything lands.
     let next = land(&mut c, u(1), 1);
-    assert_eq!((c.mine_of(u(1)), c.unchecked_of(u(1))), (150 * MINE, 150 * MINE));
+    assert_eq!(
+        (c.mine_of(u(1)), c.unchecked_of(u(1))),
+        (150 * MINE, 150 * MINE)
+    );
     assert_eq!(c.s.accounts[&u(1)].debt, 0);
     assert_eq!(c.s.shares[&(next, u(1))].withheld, 100 * MINE);
     to_check(&mut c, next);
@@ -401,7 +419,8 @@ fn voided(c: &mut Chain) {
 
 /// A book on Roulette: `stake`, able to pay `max_profit` over it, `cost` of EDGE at risk.
 fn book(round: u64, stake: Amount, max_profit: Amount, cost: Amount) -> TxBody {
-    TxBody::HouseBet { hand: None,
+    TxBody::HouseBet {
+        hand: None,
         round,
         game: GameId(100),
         stake,
@@ -463,10 +482,7 @@ fn a_session_keys_table_winnings_pay_its_owners_debt_for_a_voided_hour() {
         vec![]
     );
     // The key takes a seat at a batched table and its split is its owner's (invariant 9).
-    let mut items = c.txs(&[
-        (u(50), enter(batched(2))),
-        (u(2), enter(batched(2))),
-    ]);
+    let mut items = c.txs(&[(u(50), enter(batched(2))), (u(2), enter(batched(2)))]);
     items.push(open(1, 2, batched(2), &[u(50), u(2)]));
     c.ok(items);
     let purse = c.mine_of(u(1));
@@ -487,12 +503,18 @@ fn an_account_has_in_play_unchecked_no_more_than_it_has_had_checked() {
     let next = c.s.epoch + 1;
     c.goto(next / 24, next % 24, vec![]);
     land(&mut c, u(1), 1);
-    assert_eq!((c.mine_of(u(1)), c.unchecked_of(u(1))), (300 * MINE, 250 * MINE));
+    assert_eq!(
+        (c.mine_of(u(1)), c.unchecked_of(u(1))),
+        (300 * MINE, 250 * MINE)
+    );
     // A buy-in of 100: the 50 checked, and 50 unchecked, which is all it may have in play.
     c.run(u(1), enter(batched(2)));
     assert_eq!(c.s.accounts[&u(1)].in_play, 50 * MINE);
     // It holds 200 more unchecked MINE and cannot spend one of them, anywhere.
-    assert_eq!((c.mine_of(u(1)), c.unchecked_of(u(1))), (200 * MINE, 200 * MINE));
+    assert_eq!(
+        (c.mine_of(u(1)), c.unchecked_of(u(1))),
+        (200 * MINE, 200 * MINE)
+    );
     c.refuse_tx(u(1), enter(batched(1)), Refusal::Insufficient);
     c.refuse_tx(u(1), enter(LOWEST), Refusal::Insufficient);
     c.refuse_tx(u(1), transfer(u(2), 1), Refusal::Insufficient);
@@ -500,7 +522,10 @@ fn an_account_has_in_play_unchecked_no_more_than_it_has_had_checked() {
     // Leaving gives the buy-in back as ordinary MINE, and what went into it unchecked stays in
     // play until its hour is final: the return frees no more than the 100 that went in.
     c.run(u(1), TxBody::Leave { lobby: batched(2) });
-    assert_eq!((c.mine_of(u(1)), c.unchecked_of(u(1))), (300 * MINE, 200 * MINE));
+    assert_eq!(
+        (c.mine_of(u(1)), c.unchecked_of(u(1))),
+        (300 * MINE, 200 * MINE)
+    );
     assert_eq!(c.s.accounts[&u(1)].in_play, 50 * MINE);
     c.run(u(1), enter(batched(2)));
     c.refuse_tx(u(1), enter(LOWEST), Refusal::Insufficient);
@@ -552,7 +577,10 @@ fn a_first_check_lands_a_new_accounts_share_at_once_and_its_hour_counts_it_once(
         }]
     );
     // It is in the account at once, provisional, and counted as checked (decision 75).
-    assert_eq!((c.mine_of(u(1)), c.unchecked_of(u(1))), (250 * MINE, 250 * MINE));
+    assert_eq!(
+        (c.mine_of(u(1)), c.unchecked_of(u(1))),
+        (250 * MINE, 250 * MINE)
+    );
     let a = &c.s.accounts[&u(1)];
     assert_eq!((a.checked, a.open_shares), (250 * MINE, 1));
     assert_eq!(c.s.mining.pending, 0);
@@ -576,7 +604,10 @@ fn a_first_check_lands_a_new_accounts_share_at_once_and_its_hour_counts_it_once(
         vec![landing(0, 1, &[u(1)])],
     );
     assert_clean(&effects);
-    assert_eq!((c.mine_of(u(1)), c.unchecked_of(u(1))), (500 * MINE, 500 * MINE));
+    assert_eq!(
+        (c.mine_of(u(1)), c.unchecked_of(u(1))),
+        (500 * MINE, 500 * MINE)
+    );
     // The hour's check makes both final, and pays neither twice.
     to_check(&mut c, 0);
     let effects = c.ok(vec![check(0, &[u(1)])]);
@@ -602,7 +633,10 @@ fn a_first_check_lands_exactly_the_minutes_equal_share_and_the_others_keep_their
     c.after(MINUTE, vec![]);
     c.ok(vec![landing(0, 0, &[u(1), u(2), u(3), u(4)])]);
     c.ok(vec![first(u(2))]);
-    assert_eq!((c.mine_of(u(2)), c.unchecked_of(u(2))), (625 * MINE / 10, 625 * MINE / 10));
+    assert_eq!(
+        (c.mine_of(u(2)), c.unchecked_of(u(2))),
+        (625 * MINE / 10, 625 * MINE / 10)
+    );
     for n in [1, 3, 4] {
         assert_eq!(c.s.shares[&(0, u(n))].waiting, 625 * MINE / 10);
         assert!(!c.s.accounts.contains_key(&u(n)));
@@ -687,7 +721,10 @@ fn a_failed_hour_after_a_first_check_takes_its_share_back_and_creates_nothing() 
         None,
         vec![landing(0, 1, &[u(1)])],
     );
-    assert_eq!((c.mine_of(u(1)), c.unchecked_of(u(1))), (500 * MINE, 500 * MINE));
+    assert_eq!(
+        (c.mine_of(u(1)), c.unchecked_of(u(1))),
+        (500 * MINE, 500 * MINE)
+    );
     to_check(&mut c, 0);
     let effects = c.ok(vec![check(0, &[])]);
     assert_eq!(
@@ -714,7 +751,10 @@ fn a_failed_hour_after_a_first_check_takes_its_share_back_and_creates_nothing() 
     let hour = c.s.epoch;
     let start = c.time_of(hour / 24, hour % 24);
     c.at(start + MINUTE, None, vec![landing(hour, 0, &[u(1)])]);
-    assert_eq!((c.mine_of(u(1)), c.unchecked_of(u(1))), (250 * MINE, 250 * MINE));
+    assert_eq!(
+        (c.mine_of(u(1)), c.unchecked_of(u(1))),
+        (250 * MINE, 250 * MINE)
+    );
     to_check(&mut c, hour);
     c.ok(vec![check(hour, &[u(1)])]);
     assert_eq!((c.mine_of(u(1)), c.unchecked_of(u(1))), (250 * MINE, 0));
@@ -764,7 +804,10 @@ fn after_a_first_check_an_account_has_in_play_unchecked_no_more_than_that_check_
     c.at(start + MINUTE, None, vec![landing(epoch, 0, &five)]);
     c.ok(vec![first(u(1))]);
     c.at(start + 2 * MINUTE, None, vec![landing(epoch, 1, &[u(1)])]);
-    assert_eq!((c.mine_of(u(1)), c.unchecked_of(u(1))), (300 * MINE, 300 * MINE));
+    assert_eq!(
+        (c.mine_of(u(1)), c.unchecked_of(u(1))),
+        (300 * MINE, 300 * MINE)
+    );
     assert_eq!(c.s.accounts[&u(1)].checked, 50 * MINE);
     // It may spend 50 of its 300 unchecked MINE, and no more.
     c.refuse_tx(u(1), enter(batched(2)), Refusal::Insufficient);
@@ -798,7 +841,10 @@ fn a_first_check_over_two_unequal_minutes_counts_exactly_the_proven_minutes_shar
         1
     );
     // Both minutes landed, provisional.
-    assert_eq!((c.mine_of(u(1)), c.unchecked_of(u(1))), (300 * MINE, 300 * MINE));
+    assert_eq!(
+        (c.mine_of(u(1)), c.unchecked_of(u(1))),
+        (300 * MINE, 300 * MINE)
+    );
     // Exactly the proven minute's share counts as checked: 50, its own, and not the average
     // (150) with the unproven, larger second minute, nor both (300).
     let a = c.s.accounts[&u(1)].clone();
@@ -824,7 +870,10 @@ fn a_first_check_over_two_minutes_then_a_pass_counts_the_hour_once() {
     );
     c.ok(vec![first(u(1))]);
     assert_eq!(c.s.accounts[&u(1)].checked, 250 * MINE);
-    assert_eq!((c.mine_of(u(1)), c.unchecked_of(u(1))), (500 * MINE, 500 * MINE));
+    assert_eq!(
+        (c.mine_of(u(1)), c.unchecked_of(u(1))),
+        (500 * MINE, 500 * MINE)
+    );
     to_check(&mut c, 0);
     c.ok(vec![check(0, &[u(1)])]);
     assert_eq!(c.s.accounts[&u(1)].checked, 500 * MINE);
@@ -856,7 +905,10 @@ fn a_stake_takes_unchecked_mine_only_as_far_as_was_checked_and_a_void_owes_no_mo
             vec![landing(epoch, m, &[u(5), u(6)])],
         );
     }
-    assert_eq!((c.mine_of(u(5)), c.unchecked_of(u(5))), (375 * MINE, 375 * MINE));
+    assert_eq!(
+        (c.mine_of(u(5)), c.unchecked_of(u(5))),
+        (375 * MINE, 375 * MINE)
+    );
     assert_eq!(c.s.accounts[&u(5)].checked, 125 * MINE);
     // Account 5 has only unchecked MINE, and its first check counted 125: no more is staked.
     c.refuse_tx(
@@ -883,7 +935,10 @@ fn a_stake_takes_unchecked_mine_only_as_far_as_was_checked_and_a_void_owes_no_mo
             months: 0,
         },
     );
-    assert_eq!((c.mine_of(u(6)), c.unchecked_of(u(6))), (375 * MINE, 375 * MINE));
+    assert_eq!(
+        (c.mine_of(u(6)), c.unchecked_of(u(6))),
+        (375 * MINE, 375 * MINE)
+    );
     // The hour voids for both: what is in each account is taken back; what account 5 staked is
     // owed, and is no more than its check.
     to_check(&mut c, epoch);
@@ -963,12 +1018,18 @@ fn an_hour_that_passes_takes_none_of_a_later_open_hours_unchecked_mine() {
     c.goto(b / 24, b % 24, vec![]);
     let start = c.s.time_ms;
     c.at(start + MINUTE, None, vec![landing(b, 0, &[u(1)])]);
-    assert_eq!((c.mine_of(u(1)), c.unchecked_of(u(1))), (490 * MINE, 490 * MINE));
+    assert_eq!(
+        (c.mine_of(u(1)), c.unchecked_of(u(1))),
+        (490 * MINE, 490 * MINE)
+    );
     // A passes: what is checked is A's 250 less the 10 played, no more.
     to_check(&mut c, a);
     c.ok(vec![check(a, &[u(1)])]);
     assert_eq!(c.s.stakes[&u(1)].staked, 240 * MINE);
-    assert_eq!((c.mine_of(u(1)), c.unchecked_of(u(1))), (250 * MINE, 250 * MINE));
+    assert_eq!(
+        (c.mine_of(u(1)), c.unchecked_of(u(1))),
+        (250 * MINE, 250 * MINE)
+    );
     // B voids: all of B is still unchecked and is taken back; nothing is owed.
     to_check(&mut c, b);
     c.ok(vec![check(b, &[])]);

@@ -414,133 +414,137 @@ fn tx(g: &mut Script, s: &State) -> Tx {
         forward_body(g, s, signer, mine)
     } else {
         match pick {
-        0 | 1 => TxBody::Transfer {
-            to: anyone(g),
-            asset: Asset::Mine,
-            amount: amount(g, mine),
-            tag: g.byte() as u64,
-        },
-        2 => TxBody::Transfer {
-            to: anyone(g),
-            asset: Asset::Ember,
-            amount: amount(g, embers),
-            tag: 0,
-        },
-        3 => TxBody::Invite {
-            to: anyone(g),
-            amount: amount(g, mine),
-        },
-        4 => TxBody::FaucetGrant {
-            to: anyone(g),
-            daily: g.below(2) == 0,
-        },
-        5..=8 => TxBody::Enter { lobby: lobby(g, s) },
-        9 => TxBody::Leave { lobby: lobby(g, s) },
-        10 => TxBody::Delegate {
-            key: id(SESSION_KEYS[g.below(3)]),
-            budget: amount(g, mine),
-            expires_epoch: s.epoch + g.below(60) as u64,
-            agent_bps: if g.below(2) == 0 {
-                0
-            } else {
-                g.below(120) as u16 * 100
+            0 | 1 => TxBody::Transfer {
+                to: anyone(g),
+                asset: Asset::Mine,
+                amount: amount(g, mine),
+                tag: g.byte() as u64,
             },
-        },
-        11 => TxBody::Revoke {
-            key: id(SESSION_KEYS[g.below(3)]),
-        },
-        12 | 13 => TxBody::Stake {
-            amount: amount(g, mine),
-            months: if g.below(2) == 0 {
-                0
-            } else {
-                g.below(50) as u8
+            2 => TxBody::Transfer {
+                to: anyone(g),
+                asset: Asset::Ember,
+                amount: amount(g, embers),
+                tag: 0,
             },
-        },
-        14 => TxBody::Unstake {
-            amount: amount(g, s.stakes.get(&signer).map_or(0, |x| x.staked)),
-        },
-        15 => TxBody::ChooseTerm {
-            months: g.below(50) as u8,
-        },
-        16 => TxBody::ExtendLock {
-            months: g.below(50) as u8,
-        },
-        17 | 18 => {
-            let sell = if g.below(2) == 0 {
-                Asset::Mine
-            } else {
-                Asset::Ember
-            };
-            let give = amount(g, if sell == Asset::Mine { mine } else { embers });
-            // The least accepted: nothing, a little under the pool's price, or far over it.
-            let fair = match sell {
-                Asset::Mine => crate::num::checked_mul_div(give, s.pool.embers, s.pool.mine.max(1))
-                    .unwrap_or(0),
-                Asset::Ember => {
-                    crate::num::checked_mul_div(give, s.pool.mine, s.pool.embers.max(1))
-                        .unwrap_or(0)
-                }
-            };
-            let min_out = match g.below(4) {
-                0 => 0,
-                1 => fair / 100 * 98,
-                2 => fair,
-                _ => fair.saturating_mul(2),
-            };
-            TxBody::Swap {
-                sell,
-                amount: give,
-                min_out,
-            }
-        }
-        19 => {
-            let sell = if g.below(2) == 0 {
-                Asset::Mine
-            } else {
-                Asset::Ember
-            };
-            let give = amount(g, if sell == Asset::Mine { mine } else { embers });
-            let fair = match sell {
-                Asset::Mine => crate::num::checked_mul_div(give, s.pool.embers, s.pool.mine.max(1))
-                    .unwrap_or(0),
-                Asset::Ember => {
-                    crate::num::checked_mul_div(give, s.pool.mine, s.pool.embers.max(1))
-                        .unwrap_or(0)
-                }
-            };
-            TxBody::SetWaiting {
-                sell,
-                amount: give,
-                min_out: fair / 100 * (90 + g.below(20) as Amount),
-                then_stake: g.below(2) == 0,
-            }
-        }
-        20 => TxBody::CancelWaiting,
-        21..=24 => owner_body(g, s, signer),
-        _ => {
-            let bps = |g: &mut Script| g.below(6) as u16 * 2_500;
-            TxBody::Instruct(Instructions {
-                mining_stake_bps: bps(g),
-                mining_swap_bps: bps(g),
-                win_stake_bps: bps(g),
-                win_swap_bps: bps(g),
-                win_send_bps: bps(g),
-                win_send_to: if g.below(3) == 0 {
-                    None
+            3 => TxBody::Invite {
+                to: anyone(g),
+                amount: amount(g, mine),
+            },
+            4 => TxBody::FaucetGrant {
+                to: anyone(g),
+                daily: g.below(2) == 0,
+            },
+            5..=8 => TxBody::Enter { lobby: lobby(g, s) },
+            9 => TxBody::Leave { lobby: lobby(g, s) },
+            10 => TxBody::Delegate {
+                key: id(SESSION_KEYS[g.below(3)]),
+                budget: amount(g, mine),
+                expires_epoch: s.epoch + g.below(60) as u64,
+                agent_bps: if g.below(2) == 0 {
+                    0
                 } else {
-                    Some(anyone(g))
+                    g.below(120) as u16 * 100
                 },
-                embers: match g.below(3) {
-                    0 => EmberRule::Hold,
-                    1 => EmberRule::Swap,
-                    _ => EmberRule::SwapAt,
+            },
+            11 => TxBody::Revoke {
+                key: id(SESSION_KEYS[g.below(3)]),
+            },
+            12 | 13 => TxBody::Stake {
+                amount: amount(g, mine),
+                months: if g.below(2) == 0 {
+                    0
+                } else {
+                    g.below(50) as u8
                 },
-                embers_level: (500 + g.below(1_000) as Amount) * MINE,
-                embers_then_stake: g.below(2) == 0,
-                stake_months: g.below(50) as u8,
-            })
-        }
+            },
+            14 => TxBody::Unstake {
+                amount: amount(g, s.stakes.get(&signer).map_or(0, |x| x.staked)),
+            },
+            15 => TxBody::ChooseTerm {
+                months: g.below(50) as u8,
+            },
+            16 => TxBody::ExtendLock {
+                months: g.below(50) as u8,
+            },
+            17 | 18 => {
+                let sell = if g.below(2) == 0 {
+                    Asset::Mine
+                } else {
+                    Asset::Ember
+                };
+                let give = amount(g, if sell == Asset::Mine { mine } else { embers });
+                // The least accepted: nothing, a little under the pool's price, or far over it.
+                let fair = match sell {
+                    Asset::Mine => {
+                        crate::num::checked_mul_div(give, s.pool.embers, s.pool.mine.max(1))
+                            .unwrap_or(0)
+                    }
+                    Asset::Ember => {
+                        crate::num::checked_mul_div(give, s.pool.mine, s.pool.embers.max(1))
+                            .unwrap_or(0)
+                    }
+                };
+                let min_out = match g.below(4) {
+                    0 => 0,
+                    1 => fair / 100 * 98,
+                    2 => fair,
+                    _ => fair.saturating_mul(2),
+                };
+                TxBody::Swap {
+                    sell,
+                    amount: give,
+                    min_out,
+                }
+            }
+            19 => {
+                let sell = if g.below(2) == 0 {
+                    Asset::Mine
+                } else {
+                    Asset::Ember
+                };
+                let give = amount(g, if sell == Asset::Mine { mine } else { embers });
+                let fair = match sell {
+                    Asset::Mine => {
+                        crate::num::checked_mul_div(give, s.pool.embers, s.pool.mine.max(1))
+                            .unwrap_or(0)
+                    }
+                    Asset::Ember => {
+                        crate::num::checked_mul_div(give, s.pool.mine, s.pool.embers.max(1))
+                            .unwrap_or(0)
+                    }
+                };
+                TxBody::SetWaiting {
+                    sell,
+                    amount: give,
+                    min_out: fair / 100 * (90 + g.below(20) as Amount),
+                    then_stake: g.below(2) == 0,
+                }
+            }
+            20 => TxBody::CancelWaiting,
+            21..=24 => owner_body(g, s, signer),
+            _ => {
+                let bps = |g: &mut Script| g.below(6) as u16 * 2_500;
+                TxBody::Instruct(Instructions {
+                    mining_stake_bps: bps(g),
+                    mining_swap_bps: bps(g),
+                    win_stake_bps: bps(g),
+                    win_swap_bps: bps(g),
+                    win_send_bps: bps(g),
+                    win_send_to: if g.below(3) == 0 {
+                        None
+                    } else {
+                        Some(anyone(g))
+                    },
+                    embers: match g.below(3) {
+                        0 => EmberRule::Hold,
+                        1 => EmberRule::Swap,
+                        _ => EmberRule::SwapAt,
+                    },
+                    embers_level: (500 + g.below(1_000) as Amount) * MINE,
+                    embers_then_stake: g.below(2) == 0,
+                    stake_months: g.below(50) as u8,
+                })
+            }
         }
     };
     Tx {
@@ -570,9 +574,7 @@ fn house_body(g: &mut Script, s: &State, signer: AccountId, mine: Amount) -> TxB
 fn house_bet(g: &mut Script, s: &State, signer: AccountId, mine: Amount, wild: bool) -> TxBody {
     let p = &s.params.house;
     // A game that is on, or now and then one that is not or does not exist.
-    let on: Vec<u32> = (0..32)
-        .filter(|i| s.house.games & (1 << i) != 0)
-        .collect();
+    let on: Vec<u32> = (0..32).filter(|i| s.house.games & (1 << i) != 0).collect();
     let game = if !on.is_empty() && g.below(12) != 0 {
         GameId(crate::house::CASINO_FIRST + on[g.below(on.len())])
     } else {
@@ -974,9 +976,10 @@ fn house_settle(g: &mut Script, s: &State) -> TableInput {
 /// A player's choice adds to an open round's stake.
 fn house_raise(g: &mut Script, s: &State) -> TableInput {
     let round = house_round(g, s);
-    let room = s.house_rounds.get(&round).map_or(0, |r| {
-        r.most_stake.saturating_sub(r.stake)
-    });
+    let room = s
+        .house_rounds
+        .get(&round)
+        .map_or(0, |r| r.most_stake.saturating_sub(r.stake));
     let amount = match g.below(6) {
         0 => room,
         1 => room / 2,
@@ -1064,7 +1067,10 @@ fn house_pool_end(g: &mut Script, s: &State) -> TableInput {
         };
     }
     let game = games[g.below(games.len())];
-    let weight = s.house_pools.get(&game).map_or(0, crate::jackpot::end_weight);
+    let weight = s
+        .house_pools
+        .get(&game)
+        .map_or(0, crate::jackpot::end_weight);
     TableInput::HousePoolEnd {
         game,
         pick: if weight == 0 {

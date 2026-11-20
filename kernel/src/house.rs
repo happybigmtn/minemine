@@ -1005,7 +1005,9 @@ pub(crate) fn claim(s: &mut State, who: AccountId, fx: &mut Vec<Effect>) -> Resu
     // What the index committed, less what was claimed, is the most any account can be paid: an
     // accrual past it (`accrue` saturating at `u128::MAX`) is reachable only through an index no
     // honest close produces, and pays what is left rather than panicking on `claimed > committed`.
-    let amount = a.accrued.min(s.house.committed.saturating_sub(s.house.claimed));
+    let amount = a
+        .accrued
+        .min(s.house.committed.saturating_sub(s.house.claimed));
     // A refused claim changes nothing, not even the account's checkpoint.
     if amount == 0 {
         return Err(Refusal::ZeroAmount);

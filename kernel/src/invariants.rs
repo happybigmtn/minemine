@@ -427,11 +427,15 @@ fn check_biz(s: &State) -> Result<(), Breach> {
             return Err(Breach::Biz("a match names a pool that is not there"));
         }
         if m.attributed > m.fees || m.fees > m.charged {
-            return Err(Breach::Biz("a match's attribution exceeds funded fees or fees exceed charged rake"));
+            return Err(Breach::Biz(
+                "a match's attribution exceeds funded fees or fees exceed charged rake",
+            ));
         }
         let sum = m.records.iter().fold(0u128, |a, r| add(a, r.attributed));
         if sum != m.attributed {
-            return Err(Breach::Biz("a match's records do not sum to its attributed total"));
+            return Err(Breach::Biz(
+                "a match's records do not sum to its attributed total",
+            ));
         }
     }
     Ok(())
@@ -661,8 +665,7 @@ pub fn check_state(s: &State) -> Result<(), Breach> {
     // 1. Never more than all MINE: `all_mine` beside the house's allocation is one billion
     // (GDD 9.1, decision 143).
     if issued > p.all_mine + p.house.allocation
-        || s.supply.genesis
-            != p.pool_mine + p.house.allocation + p.investors_mine + p.team_mine
+        || s.supply.genesis != p.pool_mine + p.house.allocation + p.investors_mine + p.team_mine
     {
         return Err(Breach::Supply { held, issued });
     }
@@ -792,8 +795,7 @@ pub fn check_state(s: &State) -> Result<(), Breach> {
     }
     // 11. No empty stakes.
     for (id, stake) in &s.stakes {
-        if stake.staked == 0 && stake.leaving == 0
-        {
+        if stake.staked == 0 && stake.leaving == 0 {
             return Err(Breach::Stake(*id));
         }
     }
@@ -1035,11 +1037,10 @@ pub fn check_block(before: &State, after: &State, effects: &[Effect]) -> Result<
                 // The per-seat ledger accounts for the rake on the pot; `dust` is division
                 // remainder, not seat rake, and `settle_pot` checks it out of the ledger.
                 let ledger = rake_by_seat.len() == seats
-                    && rake_by_seat.iter().try_fold(0u128, |s, r| s.checked_add(*r))
-                        == Some(add(
-                            add(part(*pot, p.rake_burn_bps), *places),
-                            *stakers,
-                        ));
+                    && rake_by_seat
+                        .iter()
+                        .try_fold(0u128, |s, r| s.checked_add(*r))
+                        == Some(add(add(part(*pot, p.rake_burn_bps), *places), *stakers));
                 if *pot > *pool
                     || !exact
                     || !rake
@@ -1071,7 +1072,10 @@ pub fn check_block(before: &State, after: &State, effects: &[Effect]) -> Result<
                     .get(round)
                     .filter(|_| !raised.contains_key(round));
                 let day = days.entry(*account).or_insert_with(|| {
-                    Some(crate::hearth::tally_on(before.house_days.get(account), after.day))
+                    Some(crate::hearth::tally_on(
+                        before.house_days.get(account),
+                        after.day,
+                    ))
                 });
                 *day = match (day.take(), known) {
                     (Some(t), Some(r)) => Some(crate::hearth::counted(
@@ -1119,7 +1123,9 @@ pub fn check_block(before: &State, after: &State, effects: &[Effect]) -> Result<
             } => {
                 // It cancels no more EDGE than it hands back.
                 if edge > amount {
-                    return Err(Breach::House("a take from the Hearth cancelled more EDGE than it took"));
+                    return Err(Breach::House(
+                        "a take from the Hearth cancelled more EDGE than it took",
+                    ));
                 }
                 // A take is at most what the account's day allowed at the take: down on the day,
                 // and at most min(C, loss - C) less what it had taken, with every book the block
@@ -1127,7 +1133,10 @@ pub fn check_block(before: &State, after: &State, effects: &[Effect]) -> Result<
                 // in this very block leaves no record to count its C from: the rule itself bounds
                 // that take, and the check is skipped.
                 let day = days.entry(*account).or_insert_with(|| {
-                    Some(crate::hearth::tally_on(before.house_days.get(account), after.day))
+                    Some(crate::hearth::tally_on(
+                        before.house_days.get(account),
+                        after.day,
+                    ))
                 });
                 if let Some(t) = day {
                     if *amount > crate::hearth::due(t) {
@@ -1510,7 +1519,9 @@ pub fn check_block(before: &State, after: &State, effects: &[Effect]) -> Result<
                 .enumerate()
                 .any(|(i, r)| now.records.get(i) != Some(r))
         {
-            return Err(Breach::Biz("a match's sums went back or a record was rewritten"));
+            return Err(Breach::Biz(
+                "a match's sums went back or a record was rewritten",
+            ));
         }
     }
 

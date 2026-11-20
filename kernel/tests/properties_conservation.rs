@@ -34,12 +34,9 @@ fn ruled(effects: &[Effect]) -> (Amount, Amount, Amount) {
     for effect in effects {
         match effect {
             Effect::Mined { miners, .. } => mined += miners,
-            Effect::TablePaid { burned: b, .. } | Effect::PotPaid { burned: b, .. } => {
-                burned += b
-            }
+            Effect::TablePaid { burned: b, .. } | Effect::PotPaid { burned: b, .. } => burned += b,
             Effect::LastBatch {
-                embers_destroyed,
-                ..
+                embers_destroyed, ..
             } => destroyed += embers_destroyed,
             _ => {}
         }
@@ -71,7 +68,10 @@ fn conserved(before: &State, after: &State, effects: &[Effect]) -> Result<(), St
     let s0 = &before.supply;
     let s1 = &after.supply;
     if s1.genesis != s0.genesis || s1.embers != s0.embers {
-        return Err(format!("height {}: genesis or the Ember supply moved", after.height));
+        return Err(format!(
+            "height {}: genesis or the Ember supply moved",
+            after.height
+        ));
     }
     if s1.mined != s0.mined + mined || s1.treasury_credit != s0.treasury_credit + mined {
         return Err(format!(

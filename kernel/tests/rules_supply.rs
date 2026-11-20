@@ -139,11 +139,15 @@ fn the_genesis_state_holds_each_share_at_its_percentage_and_conserves() {
         sum += held;
         // Exactly the percentage of the whole: a tenth, a tenth, three tenths, three tenths,
         // a fifth.
-        assert_eq!(held * 100, whole * match name {
-            "LP" | "house" => 10,
-            "community" | "investors" => 30,
-            _ => 20,
-        });
+        assert_eq!(
+            held * 100,
+            whole
+                * match name {
+                    "LP" | "house" => 10,
+                    "community" | "investors" => 30,
+                    _ => 20,
+                }
+        );
     }
     assert_eq!(sum, whole);
     // Conservation at the first block: what is held is what was issued, and what was issued
