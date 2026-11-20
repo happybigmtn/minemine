@@ -216,7 +216,8 @@ fn post_for(dev: &mut SeatDevice, table: u64, seat: usize, view: &Json) -> Optio
                     &dev.y,
                     &deck_[pos as usize].u,
                     &dev.x,
-                );
+                )
+                .expect("token proves");
                 tokens.extend_from_slice(&group::point_encode(&t));
                 proofs.extend_from_slice(&reveal::dleq_encode(&pr));
             }

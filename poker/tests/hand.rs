@@ -366,3 +366,55 @@ fn malicious_calls_refuse() {
     // An action from a seat with no seat (run.apply guards seat < seats).
     assert!(d.run.apply(SEATS, &Action::new("key"), 10).is_some());
 }
+
+#[test]
+fn colluding_opposite_keys_reject_before_writing_infinity() {
+    let mut d = Driver::new(&ctx(), &secret_seed());
+    // Seat 0 posts its honest key share and PoP.
+    let a0 = d.key_action(0);
+    assert!(d.apply(0, a0).is_none());
+
+    // Seat 1 colludes with opposite secret x1 = -x0 (yielding valid PoP but joint = Y0 + Y1 = O).
+    let x1_neg = group::scalar_neg(&d.clients[0].x);
+    let y1_neg = group::mul(&group::generator(), &x1_neg);
+    assert!(
+        group::is_zero(&group::add(&d.clients[0].y, &y1_neg)),
+        "colluding shares sum to the point at infinity"
+    );
+    let pop1_neg = mine_poker_crypto::key::prove_pop(&d.h0, 1, &x1_neg);
+    assert!(
+        mine_poker_crypto::key::verify_pop(&d.h0, 1, &y1_neg, &pop1_neg).is_ok(),
+        "opposite key has a valid PoP on its own"
+    );
+    let bad_key = Action::new("key")
+        .with_str("pub", &mine_core::hex(&group::point_encode(&y1_neg)))
+        .with_str(
+            "pop",
+            &mine_core::hex(&mine_poker_crypto::key::pop_encode(&pop1_neg)),
+        );
+    assert!(
+        d.apply(1, bad_key).is_some(),
+        "apply_key must reject colluding opposite shares that sum to infinity"
+    );
+
+    // State was not mutated with infinity and state_json still round-trips cleanly.
+    assert!(d.run.state.pubs[1].is_none());
+    assert!(d.run.state.joint.is_none());
+    let leaf = PokerHu.state_json(&d.run.state);
+    assert!(
+        mine_poker::state_from_json(&leaf).is_some(),
+        "state_json must remain valid without infinity"
+    );
+
+    // An honest key from seat 1 still lands cleanly afterwards, and a duplicate shuffle is refused.
+    let a1 = d.key_action(1);
+    assert!(d.apply(1, a1).is_none());
+    d.advance();
+    assert_eq!(d.run.state.phase, Phase::Shuffle(0));
+    let sh0 = d.shuffle_action(0);
+    assert!(d.apply(0, sh0.clone()).is_none());
+    assert!(
+        d.apply(0, sh0).is_some(),
+        "a duplicate shuffle in the same phase must be refused"
+    );
+}

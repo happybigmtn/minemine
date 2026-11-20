@@ -190,8 +190,8 @@ fn dleq_tokens_verify_and_reject() {
     let d = deck::initial_deck(&h0, &joint);
     let pos = 3u8;
 
-    let (t0, p0) = reveal::prove_token(&phase, 0, pos, &y0, &d[pos as usize].u, &x0);
-    let (t1, p1) = reveal::prove_token(&phase, 1, pos, &y1, &d[pos as usize].u, &x1);
+    let (t0, p0) = reveal::prove_token(&phase, 0, pos, &y0, &d[pos as usize].u, &x0).unwrap();
+    let (t1, p1) = reveal::prove_token(&phase, 1, pos, &y1, &d[pos as usize].u, &x1).unwrap();
     assert!(reveal::verify_dleq(&phase, 0, pos, &y0, &d[pos as usize].u, &t0, &p0).is_ok());
     assert!(reveal::verify_dleq(&phase, 1, pos, &y1, &d[pos as usize].u, &t1, &p1).is_ok());
     // The two tokens decode the position's card publicly.
@@ -219,9 +219,144 @@ fn dleq_tokens_verify_and_reject() {
     let mut bad = enc;
     bad[0] = 0xff;
     assert!(reveal::dleq_decode(&bad).is_err());
-    // A token made for the wrong x verifies nowhere.
-    let (t_bad, p_bad) = reveal::prove_token(&phase, 0, pos, &y0, &u, &x1);
-    assert!(reveal::verify_dleq(&phase, 0, pos, &y0, &u, &t_bad, &p_bad).is_err());
+    // Proving with mismatched y != x·G fails closed, and a valid proof for x1 fails under y0.
+    assert!(reveal::prove_token(&phase, 0, pos, &y0, &u, &x1).is_err());
+    let (t_other, p_other) = reveal::prove_token(&phase, 0, pos, &y1, &u, &x1).unwrap();
+    assert!(reveal::verify_dleq(&phase, 0, pos, &y0, &u, &t_other, &p_other).is_err());
+}
+
+#[test]
+fn prove_token_binds_nonce_to_y_u_and_rejects_mismatched_key() {
+    let h0 = h0();
+    let phase = ctx::extend(&h0, "holes", &[]);
+    let (x0, y0) = seat(0);
+    let (x1, y1) = seat(1);
+    let joint = group::add(&y0, &y1);
+    let d = deck::initial_deck(&h0, &joint);
+    let pos = 3u8;
+    let u_a = d[pos as usize].u;
+    let u_b = d[(pos + 1) as usize].u;
+    assert!(!group::point_eq(&u_a, &u_b));
+
+    // Same (ctx, seat, pos, x, y) with distinct ciphertext components u_a != u_b MUST derive
+    // distinct DLEQ nonces k (proven by distinct R1 = k·G).
+    let (t_a, p_a) = reveal::prove_token(&phase, 0, pos, &y0, &u_a, &x0).unwrap();
+    let (t_b, p_b) = reveal::prove_token(&phase, 0, pos, &y0, &u_b, &x0).unwrap();
+    assert!(reveal::verify_dleq(&phase, 0, pos, &y0, &u_a, &t_a, &p_a).is_ok());
+    assert!(reveal::verify_dleq(&phase, 0, pos, &y0, &u_b, &t_b, &p_b).is_ok());
+    assert!(
+        !group::point_eq(&p_a.r1, &p_b.r1),
+        "distinct u must produce distinct DLEQ nonces k (R1 = k·G)"
+    );
+
+    // Distinct valid (x, y) pairs on the same (ctx, seat, pos, u) also yield distinct nonces k.
+    let (t_y1, p_y1) = reveal::prove_token(&phase, 0, pos, &y1, &u_a, &x1).unwrap();
+    assert!(reveal::verify_dleq(&phase, 0, pos, &y1, &u_a, &t_y1, &p_y1).is_ok());
+    assert!(
+        !group::point_eq(&p_a.r1, &p_y1.r1),
+        "distinct (x, y) must produce distinct DLEQ nonces k"
+    );
+
+    // Mismatched y != x·G, zero secret, or identity points fail closed.
+    assert!(reveal::prove_token(&phase, 0, pos, &y0, &u_a, &x1).is_err());
+    assert!(reveal::prove_token(&phase, 0, pos, &y1, &u_a, &x0).is_err());
+    assert!(reveal::prove_token(&phase, 0, pos, &y0, &u_a, &group::scalar_zero()).is_err());
+    assert!(reveal::prove_token(&phase, 0, pos, &group::point_zero(), &u_a, &x0).is_err());
+    assert!(reveal::prove_token(&phase, 0, pos, &y0, &group::point_zero(), &x0).is_err());
+}
+
+#[test]
+fn verify_pop_and_dleq_reject_identity_points() {
+    let h0 = h0();
+    let phase = ctx::extend(&h0, "holes", &[]);
+    let (x0, y0) = seat(0);
+    let (_, y1) = seat(1);
+    let joint = group::add(&y0, &y1);
+    let d = deck::initial_deck(&h0, &joint);
+    let pos = 0u8;
+    let u = d[pos as usize].u;
+    let zero_p = group::point_zero();
+    let zero_s = group::scalar_zero();
+
+    // P2: direct Rust calls to verify_pop with identity points (including z = 0) must fail.
+    let pop_valid = key::prove_pop(&h0, 0, &x0);
+    assert!(key::verify_pop(&h0, 0, &y0, &pop_valid).is_ok());
+    assert!(
+        key::verify_pop(
+            &h0,
+            0,
+            &zero_p,
+            &key::Pop {
+                r: zero_p,
+                z: zero_s.clone(),
+            }
+        )
+        .is_err(),
+        "verify_pop must reject identity pub and r with z = 0"
+    );
+    assert!(key::verify_pop(&h0, 0, &zero_p, &pop_valid).is_err());
+    assert!(key::verify_pop(
+        &h0,
+        0,
+        &y0,
+        &key::Pop {
+            r: zero_p,
+            z: pop_valid.z.clone(),
+        }
+    )
+    .is_err());
+
+    // P2: direct Rust calls to verify_dleq with identity points (including z = 0) must fail.
+    let (tok_valid, dleq_valid) = reveal::prove_token(&phase, 0, pos, &y0, &u, &x0).unwrap();
+    assert!(reveal::verify_dleq(&phase, 0, pos, &y0, &u, &tok_valid, &dleq_valid).is_ok());
+    assert!(
+        reveal::verify_dleq(
+            &phase,
+            0,
+            pos,
+            &zero_p,
+            &zero_p,
+            &zero_p,
+            &reveal::Dleq {
+                r1: zero_p,
+                r2: zero_p,
+                z: zero_s,
+            }
+        )
+        .is_err(),
+        "verify_dleq must reject all-identity points with z = 0"
+    );
+    assert!(reveal::verify_dleq(&phase, 0, pos, &zero_p, &u, &tok_valid, &dleq_valid).is_err());
+    assert!(reveal::verify_dleq(&phase, 0, pos, &y0, &zero_p, &tok_valid, &dleq_valid).is_err());
+    assert!(reveal::verify_dleq(&phase, 0, pos, &y0, &u, &zero_p, &dleq_valid).is_err());
+    assert!(reveal::verify_dleq(
+        &phase,
+        0,
+        pos,
+        &y0,
+        &u,
+        &tok_valid,
+        &reveal::Dleq {
+            r1: zero_p,
+            r2: dleq_valid.r2,
+            z: dleq_valid.z.clone(),
+        }
+    )
+    .is_err());
+    assert!(reveal::verify_dleq(
+        &phase,
+        0,
+        pos,
+        &y0,
+        &u,
+        &tok_valid,
+        &reveal::Dleq {
+            r1: dleq_valid.r1,
+            r2: zero_p,
+            z: dleq_valid.z,
+        }
+    )
+    .is_err());
 }
 
 #[test]
@@ -381,7 +516,7 @@ fn a_proof_bound_to_one_hand_verifies_on_no_other() {
     let hk = ctx::extend(&a, "key", &[]);
     let hk_b = ctx::extend(&b, "key", &[]);
 
-    let (t, p) = reveal::prove_token(&hk, 0, 0, &y, &d[0].u, &x);
+    let (t, p) = reveal::prove_token(&hk, 0, 0, &y, &d[0].u, &x).unwrap();
     assert!(reveal::verify_dleq(&hk_b, 0, 0, &y, &d[0].u, &t, &p).is_err());
 
     let perm = shuffle::sample_perm(&ctx::keccak(&[&hk, b"p"]));

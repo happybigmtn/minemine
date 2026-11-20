@@ -65,7 +65,8 @@ fn main() {
         shuffle_verify.push(t0.elapsed().as_secs_f64() * 1_000.0);
 
         let t0 = Instant::now();
-        let (tok, dleq) = reveal::prove_token(&hk, 0, 1, &y0, &out[1].u, &x0);
+        let (tok, dleq) =
+            reveal::prove_token(&hk, 0, 1, &y0, &out[1].u, &x0).expect("token proves");
         dleq_prove.push(t0.elapsed().as_secs_f64() * 1_000.0);
 
         let t0 = Instant::now();

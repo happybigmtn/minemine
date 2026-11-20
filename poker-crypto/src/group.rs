@@ -123,3 +123,18 @@ pub fn scalar_map(dst: &[u8], msg: &[u8]) -> Scalar {
 pub fn point_eq(a: &G1, b: &G1) -> bool {
     point_encode(a) == point_encode(b)
 }
+
+/// Best-effort zeroization guard for secret byte buffers without `unsafe` (respecting
+/// `#![forbid(unsafe_code)]`). Wipes the buffer on drop with a compiler fence and `black_box`
+/// barrier so dead-store elimination cannot elide the zeroing.
+#[cfg(feature = "prover")]
+pub(crate) struct ZeroizingBytes<T: AsMut<[u8]>>(pub(crate) T);
+
+#[cfg(feature = "prover")]
+impl<T: AsMut<[u8]>> Drop for ZeroizingBytes<T> {
+    fn drop(&mut self) {
+        self.0.as_mut().fill(0);
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+        std::hint::black_box(self.0.as_mut());
+    }
+}

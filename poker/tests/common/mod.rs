@@ -185,7 +185,8 @@ impl Driver {
         let mut proofs = Vec::new();
         for &pos in positions {
             let (t, p) =
-                reveal::prove_token(&s.h, seat as u8, pos, &c.y, &deck_[pos as usize].u, &c.x);
+                reveal::prove_token(&s.h, seat as u8, pos, &c.y, &deck_[pos as usize].u, &c.x)
+                    .expect("token proves");
             tokens.extend_from_slice(&group::point_encode(&t));
             proofs.extend_from_slice(&reveal::dleq_encode(&p));
         }

@@ -723,9 +723,13 @@ impl PokerHu {
         }
     }
 
-    /// §4.4 for `key`: canonical point and pop bytes, PoP under `h0`, one share per seat.
+    /// §4.4 for `key`: canonical point and pop bytes, PoP under `h0`, one share per seat, and a
+    /// non-infinity joint key when both shares are present.
     fn apply_key(&self, s: &mut HandState, seat: Seat, a: &Action) -> Result<(), Refusal> {
-        if s.pubs[seat].is_some() {
+        let Some(slot) = s.pubs.get(seat) else {
+            return Err(bad("invalid seat"));
+        };
+        if slot.is_some() {
             return Err(bad("the share is already posted"));
         }
         let pub_ = group::point_decode(
@@ -736,9 +740,19 @@ impl PokerHu {
             key::pop_decode(&unhex(a.str("pop").ok_or_else(|| bad("needs pop"))?).map_err(bad)?)
                 .map_err(bad)?;
         key::verify_pop(&s.ctx.h0(), seat as u8, &pub_, &pop).map_err(bad)?;
+        let joint = match seat {
+            0 => s.pubs[1].map(|y1| group::add(&pub_, &y1)),
+            1 => s.pubs[0].map(|y0| group::add(&y0, &pub_)),
+            _ => return Err(bad("invalid seat")),
+        };
+        if let Some(ref j) = joint {
+            if group::is_zero(j) {
+                return Err(bad("the joint key cannot be the point at infinity"));
+            }
+        }
         s.pubs[seat] = Some(pub_);
-        if let (Some(y0), Some(y1)) = (s.pubs[0], s.pubs[1]) {
-            s.joint = Some(group::add(&y0, &y1));
+        if joint.is_some() {
+            s.joint = joint;
         }
         Ok(())
     }
@@ -746,6 +760,14 @@ impl PokerHu {
     /// §4.4 for `shuffle`: the call comes from the designated seat, the deck is 52 canonical
     /// ciphertexts, and the proof verifies over the bound `h_k`.
     fn apply_shuffle(&self, s: &mut HandState, a: &Action) -> Result<(), Refusal> {
+        let Phase::Shuffle(i) = s.phase else {
+            return Err(bad("not in a shuffle phase"));
+        };
+        match s.shuffled.get(i) {
+            Some(true) => return Err(bad("the shuffle is already posted")),
+            Some(false) => {}
+            None => return Err(bad("shuffle seat out of bounds")),
+        }
         let bytes = unhex(a.str("deck").ok_or_else(|| bad("needs deck"))?).map_err(bad)?;
         let out = deck::deck_decode(&bytes).map_err(bad)?;
         let proof = unhex(a.str("proof").ok_or_else(|| bad("needs proof"))?).map_err(bad)?;
@@ -755,9 +777,10 @@ impl PokerHu {
             s.deck.as_deref().copied().ok_or_else(|| bad("no deck"))?,
         );
         shuffle::verify_shuffle(&h, &inn, &out, &proof, &joint).map_err(bad)?;
-        if let Phase::Shuffle(i) = s.phase {
-            s.shuffled[i] = true;
-        }
+        let Some(slot) = s.shuffled.get_mut(i) else {
+            return Err(bad("shuffle seat out of bounds"));
+        };
+        *slot = true;
         s.deck = Some(Box::new(out));
         Ok(())
     }

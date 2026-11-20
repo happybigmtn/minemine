@@ -18,7 +18,11 @@ fn hex_point(text: &str, name: &str) -> Result<group::G1, String> {
 
 fn hex_scalar(text: &str, name: &str) -> Result<group::Scalar, String> {
     let bytes = parse_hex(text).ok_or_else(|| format!("{name} must be 0x hex"))?;
-    group::scalar_decode(&bytes)
+    let s = group::scalar_decode(&bytes)?;
+    if s == group::scalar_zero() {
+        return Err(format!("{name} cannot be zero"));
+    }
+    Ok(s)
 }
 
 /// Derives a per-hand BLS12-381 key share `(secret, pub, pop)` from 32 bytes of device entropy,
@@ -143,7 +147,7 @@ pub fn prove_token(
     let deck_bytes = parse_hex(deck_hex).ok_or_else(|| "deck must be 0x hex".to_string())?;
     let d = deck::deck_decode(&deck_bytes)?;
     let x = hex_scalar(secret_hex, "secret")?;
-    let (tok, dleq) = reveal::prove_token(&h_k, seat, pos, &y, &d[pos as usize].u, &x);
+    let (tok, dleq) = reveal::prove_token(&h_k, seat, pos, &y, &d[pos as usize].u, &x)?;
     Ok(Json::obj([
         ("token", Json::from(hex(&group::point_encode(&tok)))),
         ("proof", Json::from(hex(&reveal::dleq_encode(&dleq)))),
@@ -211,5 +215,11 @@ mod tests {
         let t1_hex = tok1.get("token").unwrap().as_str().unwrap();
         let card0 = decode_card(deck2, 0, t1_hex, sec0).unwrap();
         assert!(card0 < 52);
+
+        // Zero secrets and mismatched (pub, secret) pairs fail closed.
+        let zero_sec = hex(&[0u8; group::SCALAR_BYTES]);
+        assert!(prove_token(&h_holes, 1, 0, pub1, deck2, &zero_sec).is_err());
+        assert!(prove_token(&h_holes, 1, 0, pub0, deck2, sec1).is_err());
+        assert!(decode_card(deck2, 0, t1_hex, &zero_sec).is_err());
     }
 }

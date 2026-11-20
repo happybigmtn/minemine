@@ -26,7 +26,7 @@
 //!      (soundness error `≤ 52 / r ≈ 2^-249`, perfectly HVZK).
 //!    - **Linear Multi-Exponentiation Sigma Protocol** proving `c_B` opens to `b` satisfying
 //!      `Σ_j b_j·U'_j - ρ*·G = Σ_k x^{k+1}·U_k` and `Σ_j b_j·V'_j - ρ*·Y = Σ_k x^{k+1}·V_k`
-//!      (soundness error `≤ 53 / r ≈ 2^-249` combined, perfectly HVZK).
+//!      (combined soundness error `≤ 155 / r < 2^-247`, perfectly HVZK).
 //!
 //! ## Security & Consensus Properties
 //!
@@ -276,13 +276,13 @@ fn nonzero_scalar_map(dst: &[u8], msg: &Hash) -> Scalar {
     unreachable!("the counter space is unbounded")
 }
 
-/// Strong Fiat-Shamir statement commitment binding domain, hand transcript `h_k`, joint key `Y`,
-/// input deck `inn`, and output deck `out`.
+/// Strong Fiat-Shamir statement commitment binding domain, commitment-key domain `DST_CK`,
+/// hand transcript `h_k`, joint key `Y`, input deck `inn`, and output deck `out`.
 fn statement_hash(h_k: &Hash, joint: &G1, inn: &[Cipher; CARDS], out: &[Cipher; CARDS]) -> Hash {
     let joint_b = group::point_encode(joint);
     let inn_b = deck::deck_encode(inn);
     let out_b = deck::deck_encode(out);
-    ctx::keccak(&[DST_STMT, h_k, &joint_b, &inn_b, &out_b])
+    ctx::keccak(&[DST_STMT, DST_CK, h_k, &joint_b, &inn_b, &out_b])
 }
 
 fn challenge_x(stmt: &Hash, c_a: &G1) -> Scalar {
@@ -536,11 +536,18 @@ pub fn prove_shuffle_with_seed(
     let stmt = statement_hash(h_k, joint, inn, &out);
 
     // Key the blinding PRF on caller entropy, statement hash, permutation, and all 52 secret masks.
-    let mut mask_bytes = Vec::with_capacity(CARDS * group::SCALAR_BYTES);
+    let mut mask_bytes = group::ZeroizingBytes(Vec::with_capacity(CARDS * group::SCALAR_BYTES));
     for m in masks {
-        mask_bytes.extend_from_slice(&group::scalar_encode(m));
+        mask_bytes.0.extend_from_slice(&group::scalar_encode(m));
     }
-    let prf_key = ctx::keccak(&[DST_PRF, aux_seed, &stmt, perm, &mask_bytes]);
+    let prf_key = group::ZeroizingBytes(ctx::keccak(&[
+        DST_PRF,
+        aux_seed,
+        &stmt,
+        perm,
+        &mask_bytes.0,
+    ]));
+    drop(mask_bytes);
 
     let a_vec: [Scalar; CARDS] = std::array::from_fn(|j| group::scalar_from_u64(perm[j] as u64));
 
@@ -556,7 +563,7 @@ pub fn prove_shuffle_with_seed(
         let blind = |tag: &[u8], idx: u32| -> Scalar {
             group::scalar_map(
                 DST_BLIND,
-                &ctx::keccak(&[&prf_key, &attempt_b, tag, &idx.to_be_bytes()]),
+                &ctx::keccak(&[&prf_key.0, &attempt_b, tag, &idx.to_be_bytes()]),
             )
         };
 

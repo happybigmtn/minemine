@@ -173,7 +173,8 @@ fn post_for(p: &mut Player, table: u64, i: usize, view: &Json) -> Option<Send> {
             let mut proofs = Vec::new();
             for &pos in &of {
                 let (t, pr) =
-                    reveal::prove_token(&h, i as u8, pos, &p.y, &deck_[pos as usize].u, &p.x);
+                    reveal::prove_token(&h, i as u8, pos, &p.y, &deck_[pos as usize].u, &p.x)
+                        .expect("token proves");
                 tokens.extend_from_slice(&group::point_encode(&t));
                 proofs.extend_from_slice(&reveal::dleq_encode(&pr));
             }
