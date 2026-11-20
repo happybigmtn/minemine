@@ -401,8 +401,31 @@ fn kernel_key(key: &KernelKey) -> Vec<u8> {
             rest.extend_from_slice(&m.to_be_bytes());
             biz_key(*b, b'm', &rest)
         }
+        KernelKey::SpotPool(a) => spot_key(*a, b'p', &[]),
+        KernelKey::SpotLp(a, id) => spot_key(*a, b'l', &id.0),
+        KernelKey::SpotLimit(a, id) => spot_key(*a, b'o', &id.0),
         KernelKey::Globals => b"kg".to_vec(),
     }
+}
+
+/// The key of a drop-token spot market leaf: `ku`, a 5-byte asset tag (`0` + four zero bytes for
+/// `Edge`, `1` + big-endian `BusinessId` for `Biz`), a kind byte (`p` pool, `l` LP shares, `o`
+/// resting limit order), and the leaf's own key.
+pub fn spot_key(asset: mine_kernel::SpotAsset, kind: u8, rest: &[u8]) -> Vec<u8> {
+    let mut k = b"ku".to_vec();
+    match asset {
+        mine_kernel::SpotAsset::Edge => {
+            k.push(0);
+            k.extend_from_slice(&[0u8; 4]);
+        }
+        mine_kernel::SpotAsset::Biz(b) => {
+            k.push(1);
+            k.extend_from_slice(&b.0.to_be_bytes());
+        }
+    }
+    k.push(kind);
+    k.extend_from_slice(rest);
+    k
 }
 
 /// The key of a business pool's leaf: `kl`, the pool's id, a kind byte, and the leaf's own key
@@ -483,6 +506,12 @@ fn kernel_leaf(k: &Kernel, key: &KernelKey) -> Option<Vec<u8>> {
         KernelKey::BizMatch(b, p, m) => {
             k.biz_matches.get(&(*b, *p, *m)).map(kcodec::biz_match)
         }
+        KernelKey::SpotPool(a) => k.spot_pools.get(a).map(kcodec::spot_pool),
+        KernelKey::SpotLp(a, id) => k
+            .spot_lp
+            .get(&(*a, *id))
+            .map(|v| kcodec::amount_leaf(*v)),
+        KernelKey::SpotLimit(a, id) => k.spot_limits.get(&(*a, *id)).map(kcodec::spot_limit),
         KernelKey::Globals => Some(kcodec::globals(k)),
     }
 }
@@ -684,6 +713,16 @@ fn chain_input(w: &mut Writer, input: &ChainInput) {
             w.u32(business.0);
             kcodec::pool_admin(w, call);
         }
+        ChainInput::SpotCreatePool {
+            asset,
+            fee_bps,
+            holder_fee_bps,
+        } => {
+            w.u8(7);
+            kcodec::spot_asset(w, *asset);
+            w.u32(*fee_bps);
+            w.u32(*holder_fee_bps);
+        }
     }
 }
 
@@ -720,6 +759,11 @@ fn read_chain_input(r: &mut Reader<'_>) -> Option<ChainInput> {
         6 => ChainInput::PoolAdmin {
             business: mine_kernel::BusinessId(r.u32()?),
             call: Box::new(kcodec::read_pool_admin(r)?),
+        },
+        7 => ChainInput::SpotCreatePool {
+            asset: kcodec::read_spot_asset(r)?,
+            fee_bps: r.u32()?,
+            holder_fee_bps: r.u32()?,
         },
         _ => return None,
     })
@@ -1437,6 +1481,21 @@ impl Chain {
             rest.extend_from_slice(&n.to_be_bytes());
             (biz_key(*b, b'm', &rest), kcodec::biz_match(m))
         }));
+        out.extend(
+            k.spot_pools
+                .iter()
+                .map(|(a, p)| (spot_key(*a, b'p', &[]), kcodec::spot_pool(p))),
+        );
+        out.extend(
+            k.spot_lp
+                .iter()
+                .map(|((a, id), v)| (spot_key(*a, b'l', &id.0), kcodec::amount_leaf(*v))),
+        );
+        out.extend(
+            k.spot_limits
+                .iter()
+                .map(|((a, id), l)| (spot_key(*a, b'o', &id.0), kcodec::spot_limit(l))),
+        );
         for key in self.houses.leaf_keys() {
             if let Some(value) = self.houses.leaf(&key) {
                 out.push((house_key(&key), value));
@@ -1648,6 +1707,28 @@ impl Chain {
                             u64::from_be_bytes(tail[4..].try_into().ok()?),
                         ))
                         .map(kcodec::biz_match),
+                    _ => None,
+                }
+            }
+            [b'k', b'u', rest @ ..] if rest.len() >= 6 => {
+                let asset = match rest[0] {
+                    0 if rest[1..5] == [0; 4] => mine_kernel::SpotAsset::Edge,
+                    1 => mine_kernel::SpotAsset::Biz(mine_kernel::BusinessId(u32::from_be_bytes(
+                        rest[1..5].try_into().ok()?,
+                    ))),
+                    _ => return None,
+                };
+                let tail = &rest[6..];
+                match rest[5] {
+                    b'p' if tail.is_empty() => k.spot_pools.get(&asset).map(kcodec::spot_pool),
+                    b'l' if tail.len() == 32 => k
+                        .spot_lp
+                        .get(&(asset, account(tail)?))
+                        .map(|v| kcodec::amount_leaf(*v)),
+                    b'o' if tail.len() == 32 => k
+                        .spot_limits
+                        .get(&(asset, account(tail)?))
+                        .map(kcodec::spot_limit),
                     _ => None,
                 }
             }
