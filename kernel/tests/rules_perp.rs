@@ -525,7 +525,7 @@ fn boundary_local(entry: Amount, side: FillSide, leverage: u32, buffer_bps: u32)
 /// Lets `expected` take the after-state's `last_mark` on every market — the one leaf the PERP
 /// clock rewrites every head even when it settles nothing. Everything else stays compared.
 fn allow_clock(expected: &mut State, after: &State) {
-    let keys: Vec<ProductId> = expected.perp_markets.iter().map(|(k, _)| *k).collect();
+    let keys: Vec<ProductId> = expected.perp_markets.keys().copied().collect();
     for k in keys {
         if let (Some(m), Some(am)) = (
             expected.perp_markets.get_mut(&k),
@@ -1955,11 +1955,11 @@ fn the_underlier_is_never_touched() {
             c.s.settled.clone(),
             c.s.rewards,
             c.s.stakes.clone(),
-            c.s.pool.clone(),
-            c.s.bank.clone(),
+            c.s.pool,
+            c.s.bank,
             c.s.incentives,
             c.s.revenue.clone(),
-            c.s.house.clone(),
+            c.s.house,
             c.s.house_rounds.clone(),
             c.s.house_shared.clone(),
             c.s.house_queue.clone(),
@@ -1969,7 +1969,7 @@ fn the_underlier_is_never_touched() {
             c.s.house_closes.clone(),
             c.s.house_pools.clone(),
             c.s.house_days.clone(),
-            c.s.hearth.clone(),
+            c.s.hearth,
         )
     };
     let before = snap(&c);
