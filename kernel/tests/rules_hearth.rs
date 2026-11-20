@@ -29,7 +29,8 @@ fn house_for(players: u8) -> Chain {
 /// whole units and the remainder, as the house layer quotes it.
 fn even(round: u64, stake: Amount) -> TxBody {
     let (cost, frac) = c_of(stake);
-    TxBody::HouseBet { hand: None,
+    TxBody::HouseBet {
+        hand: None,
         round,
         game: ROULETTE,
         stake,
@@ -204,7 +205,8 @@ fn a_day_that_covers_every_outcome_loses_exactly_its_c_and_takes_nothing() {
     // each may it take anything back: the loss is what the books were expected to cost.
     let mut c = house_for(3);
     c.ok(vec![give(&c, u(3), 100 * MINE)]);
-    let straight = |round: u64, stake: Amount, pockets: u128| TxBody::HouseBet { hand: None,
+    let straight = |round: u64, stake: Amount, pockets: u128| TxBody::HouseBet {
+        hand: None,
         round,
         game: ROULETTE,
         stake,

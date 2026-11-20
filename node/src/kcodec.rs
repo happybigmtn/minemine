@@ -2189,9 +2189,9 @@ use mine_kernel::biz::{
     DistributionRule, EligibilityRule, EmergencyRights, FeeLeg, FundedClaim, GatesEvidence,
     HolderAccount, IssuanceBasis, IssuanceCurve, IssuanceRule, IssuanceTiming, IssueRem, Lifecycle,
     MatchRake, Obligation, OwnershipAsset, PayeeRef, PoolAdmin, PoolAuthority, PoolCall,
-    PoolLedger, PoolManifest, PoolQueued, PoolState, ProductEntry, ProductRegistry, RakeAttribution,
-    RakeReport, Rate, Receipt, ReceiptKey, RegistryRule, RevenueSource, RiskPolicy, ShareRule,
-    TierEdge,
+    PoolLedger, PoolManifest, PoolQueued, PoolState, ProductEntry, ProductRegistry,
+    RakeAttribution, RakeReport, Rate, Receipt, ReceiptKey, RegistryRule, RevenueSource,
+    RiskPolicy, ShareRule, TierEdge,
 };
 use mine_kernel::{BusinessId, ProductId};
 

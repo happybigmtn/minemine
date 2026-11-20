@@ -123,7 +123,11 @@ fn one_draw_games_reserve_every_outcome_and_strike() {
         for bets in &books {
             let q = round::quote_by(g, bets)
                 .unwrap_or_else(|e| panic!("{}: book {:?} does not quote: {e}", g.name(), bets));
-            let name = format!("{} {:?}", g.name(), bets.iter().map(|b| b.kind).collect::<Vec<_>>());
+            let name = format!(
+                "{} {:?}",
+                g.name(),
+                bets.iter().map(|b| b.kind).collect::<Vec<_>>()
+            );
             for o in &outcomes {
                 // The largest strike of every table dominates every other strike vector.
                 assert_within(&q, q.stake, struck(g, bets, o, &top), &name);
@@ -173,11 +177,7 @@ fn playout(g: &dyn Game, bets: &[Bet], seed: &[u8; 32], greedy: bool) -> Option<
                 let returns = if strikes.is_empty() {
                     returns
                 } else {
-                    round::strike_returns(
-                        bets,
-                        &round::multiples(g, bets, &strikes),
-                        returns,
-                    )?
+                    round::strike_returns(bets, &round::multiples(g, bets, &strikes), returns)?
                 };
                 let back = returns.iter().fold(0u128, |a, r| a.saturating_add(*r));
                 assert!(
@@ -239,7 +239,9 @@ fn playout(g: &dyn Game, bets: &[Bet], seed: &[u8; 32], greedy: bool) -> Option<
 fn stepped_games_reserve_every_playout() {
     for id in GAMES {
         let g = games::game(id).expect("a game of the registry");
-        if !g.outcomes().is_empty() || matches!(g.sharing(), mine_house::rules::Sharing::Ladder { .. }) {
+        if !g.outcomes().is_empty()
+            || matches!(g.sharing(), mine_house::rules::Sharing::Ladder { .. })
+        {
             continue;
         }
         let mut books: Vec<Vec<Bet>> = g
@@ -300,7 +302,10 @@ fn stepped_games_reserve_every_playout() {
 #[test]
 fn shared_ladder_books_reserve_every_index() {
     let g = games::game(games::EVERMORE).expect("evermore");
-    assert!(matches!(g.sharing(), mine_house::rules::Sharing::Ladder { .. }));
+    assert!(matches!(
+        g.sharing(),
+        mine_house::rules::Sharing::Ladder { .. }
+    ));
     let mut books: Vec<Vec<Bet>> = g
         .catalogue()
         .iter()

@@ -934,9 +934,7 @@ fn carry_out(
             then_stake,
         } => market::set_waiting(s, who, *sell, *amount, *min_out, *then_stake),
         TxBody::CancelWaiting => market::cancel_waiting(s, who),
-        TxBody::FwdOpen { side, mine, least } => {
-            forward::trade(s, who, *side, *mine, *least, fx)
-        }
+        TxBody::FwdOpen { side, mine, least } => forward::trade(s, who, *side, *mine, *least, fx),
         TxBody::FwdClose {
             side,
             shares,
@@ -956,9 +954,7 @@ fn carry_out(
         TxBody::PoolCollect { business, claim } => {
             crate::biz::collect(s, *business, who, *claim, fx)
         }
-        TxBody::PoolFund { business, amount } => {
-            crate::biz::fund(s, *business, who, *amount, fx)
-        }
+        TxBody::PoolFund { business, amount } => crate::biz::fund(s, *business, who, *amount, fx),
         // The PERP product's user verbs (PERP-PRODUCT §4.2): the verb's own gates run before
         // any pool call, so a refusal leaves every leaf as it stood.
         TxBody::Perp { call } => crate::perp::tx(s, who, call, item, fx),

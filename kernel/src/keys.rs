@@ -238,9 +238,9 @@ pub(crate) fn price(s: &State, body: &TxBody) -> Result<(u8, Cost), Refusal> {
         TxBody::FwdClaim | TxBody::FwdPayOut { .. } => (TRADE, Cost::FREE),
         // A business pool's claim or collect only brings the account's own accrued MINE into
         // its balance, as a house claim does; a fund pays the account's MINE into the pool.
-        TxBody::PoolClaim { .. }
-        | TxBody::PoolCollect { .. }
-        | TxBody::PoolPayPayable { .. } => (PLAY, Cost::FREE),
+        TxBody::PoolClaim { .. } | TxBody::PoolCollect { .. } | TxBody::PoolPayPayable { .. } => {
+            (PLAY, Cost::FREE)
+        }
         TxBody::PoolFund { amount, .. } => (TRADE, Cost::spend(*amount)),
         // A PERP position verb (PERP-PRODUCT §4.2): an open or increase commits the account's
         // MINE as margin and counts it; a close or reduce can give the escrowed MINE to the

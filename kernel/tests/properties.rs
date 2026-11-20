@@ -194,10 +194,7 @@ fn genesis_is_the_first_block_of_the_design() {
     check_state(&s).unwrap();
     assert_eq!(total_mine(&s), 700 * m);
     assert_eq!(s.house.cash, 100 * m);
-    assert_eq!(
-        s.rule_balance(mine_kernel::RuleAccount::Investors),
-        300 * m
-    );
+    assert_eq!(s.rule_balance(mine_kernel::RuleAccount::Investors), 300 * m);
     assert_eq!(s.rule_balance(mine_kernel::RuleAccount::Team), 200 * m);
     assert_eq!(total_embers(&s), 0);
     assert_eq!(

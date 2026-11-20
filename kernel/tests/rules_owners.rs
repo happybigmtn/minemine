@@ -1001,7 +1001,10 @@ fn a_grant_that_waited_and_finds_the_ring_full_is_never_honoured() {
 fn a_due_grants_first_counted_transaction_signs_at_the_floor_not_zero() {
     let mut c = chain();
     // A first key sends one counted transaction and is revoked: the floor is one.
-    c.run(u(1), authorise(grant(k(1), 10 * MINE, 5 * MINE, c.s.height + 100)));
+    c.run(
+        u(1),
+        authorise(grant(k(1), 10 * MINE, 5 * MINE, c.s.height + 100)),
+    );
     let item = Item::Session {
         key: k(1),
         tx: Tx {
@@ -1071,5 +1074,8 @@ fn a_due_grants_first_counted_transaction_signs_at_the_floor_not_zero() {
         },
     };
     c.ok(vec![item]);
-    assert_eq!(c.s.keys[&u(1)].get(&k(2)).map(|live| live.tipped), Some(MINE));
+    assert_eq!(
+        c.s.keys[&u(1)].get(&k(2)).map(|live| live.tipped),
+        Some(MINE)
+    );
 }

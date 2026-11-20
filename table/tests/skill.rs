@@ -395,8 +395,13 @@ fn a_lone_newcomer_plays(play: GameId, places: usize) {
 /// alone after.
 fn bj_play(state: &Json, seat: usize, play: &str) -> Action {
     let first = state.get("step").and_then(Json::as_int) == Some(0)
-        && state.get("kit").and_then(|k| k.get("tie")).is_some_and(Json::is_null);
-    let token = ints(&state.get("tokens").unwrap().as_arr().unwrap()[seat]).first().copied();
+        && state
+            .get("kit")
+            .and_then(|k| k.get("tie"))
+            .is_some_and(Json::is_null);
+    let token = ints(&state.get("tokens").unwrap().as_arr().unwrap()[seat])
+        .first()
+        .copied();
     match (first, token) {
         (true, Some(t)) => Action::new(&format!("{play}-{t}")),
         _ => Action::new(play),
@@ -562,7 +567,11 @@ fn a_blackjack_seat_that_stays_silent_in_any_round_of_a_hand_scores_nothing_for_
                     vec![bj_play(
                         state,
                         seat,
-                        if seat == 0 && hits == 0 { "hit" } else { "stand" },
+                        if seat == 0 && hits == 0 {
+                            "hit"
+                        } else {
+                            "stand"
+                        },
                     )]
                 })
             },

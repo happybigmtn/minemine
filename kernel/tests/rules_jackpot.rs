@@ -43,7 +43,8 @@ fn pool(game: GameId, terms: PoolTerms) -> Item {
 
 /// A book of `stake` at an even-money bet with C of 1/19, with its feed.
 fn bet(round: u64, game: GameId, stake: Amount, feed: Amount) -> TxBody {
-    TxBody::HouseBet { hand: None,
+    TxBody::HouseBet {
+        hand: None,
         round,
         game,
         stake,

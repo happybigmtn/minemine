@@ -422,8 +422,7 @@ fn a_session_keys_claim_and_answer_are_the_bytes_the_android_miner_is_held_to() 
 #[test]
 fn next_nonce_names_the_floor_of_a_grant_that_has_landed_but_is_not_written() {
     use mine_kernel::{
-        Authoriser, KeyGrant, KeyRing, Owner, OwnerChange, OwnerSet, Pending, Prompted,
-        SessionKey,
+        Authoriser, KeyGrant, KeyRing, Owner, OwnerChange, OwnerSet, Pending, Prompted, SessionKey,
     };
     let mut chain = Local {
         validators: 4,
@@ -494,18 +493,13 @@ fn next_nonce_names_the_floor_of_a_grant_that_has_landed_but_is_not_written() {
     // A key the ring holds: its own nonce, whether or not a grant for another waits.
     chain.kernel.keys.insert(
         AccountId(account),
-        ring(
-            Some(pending(session)),
-            vec![session_key(live, 9)],
-        ),
+        ring(Some(pending(session)), vec![session_key(live, 9)]),
     );
     assert_eq!(chain.next_nonce(&account, Some(&live), &call), 9);
     assert_eq!(chain.next_nonce(&account, Some(&session), &call), 7);
     // A grant that finds the ring full when it lands is dropped and must not sign: the ring
     // answers for it as for a stranger's.
-    let full = (21..=24)
-        .map(|n| session_key(public(&key(n)), 0))
-        .collect();
+    let full = (21..=24).map(|n| session_key(public(&key(n)), 0)).collect();
     chain
         .kernel
         .keys

@@ -53,7 +53,11 @@ fn scripted(play: GameId, state: &Json, seat: usize, round: usize) -> Option<Act
         let hard: i64 = hand.iter().map(pips).sum();
         let soft = hand.iter().any(|c| pips(c) == 1) && hard + 10 <= 21;
         let total = if soft { hard + 10 } else { hard };
-        let play = if total < 17 && status == "in" { "hit" } else { "stand" };
+        let play = if total < 17 && status == "in" {
+            "hit"
+        } else {
+            "stand"
+        };
         if !first {
             return Some(Action::new(play));
         }

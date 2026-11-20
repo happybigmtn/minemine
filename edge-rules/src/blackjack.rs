@@ -126,7 +126,13 @@ pub fn basic(hand: HandView, up: u8, can_double: bool, can_split: bool) -> Play 
             }
         }
     }
-    let double = |yes: bool| if yes && can_double { Play::Double } else { Play::Hit };
+    let double = |yes: bool| {
+        if yes && can_double {
+            Play::Double
+        } else {
+            Play::Hit
+        }
+    };
     let total = hand.total;
     if hand.soft {
         if total >= 19 {
@@ -134,7 +140,11 @@ pub fn basic(hand: HandView, up: u8, can_double: bool, can_split: bool) -> Play 
         }
         if total == 18 {
             if (3..=6).contains(&u) {
-                return if can_double { Play::Double } else { Play::Stand };
+                return if can_double {
+                    Play::Double
+                } else {
+                    Play::Stand
+                };
             }
             return if matches!(u, 2 | 7 | 8) {
                 Play::Stand
@@ -178,12 +188,7 @@ pub fn basic(hand: HandView, up: u8, can_double: bool, can_split: bool) -> Play 
 /// `hand_result`): 0 for a bust or a loss, the stake on a push, twice it on a win, two and a half
 /// times it on a natural the dealer does not match. Amounts are units; a natural's 3 to 2 is
 /// rounded down as the engine rounds its cents, and the chain takes only stakes it halves exactly.
-pub fn hand_return(
-    stake: u128,
-    values: &[u8],
-    from_split: bool,
-    dealer: &[u8],
-) -> Option<u128> {
+pub fn hand_return(stake: u128, values: &[u8], from_split: bool, dealer: &[u8]) -> Option<u128> {
     let total = score(values).0;
     let dealer_total = score(dealer).0;
     let mine = natural(values, from_split);
@@ -217,7 +222,12 @@ mod tests {
     use super::*;
 
     fn play(values: &[u8], up: u8) -> Play {
-        basic(HandView::of(values), up, values.len() == 2, values.len() == 2)
+        basic(
+            HandView::of(values),
+            up,
+            values.len() == 2,
+            values.len() == 2,
+        )
     }
 
     #[test]

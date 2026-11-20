@@ -104,11 +104,7 @@ fn frame_checks(data: &[u8], pick: u16, fault: bool) -> Result<u32, String> {
         }
         // `Settle`/`Fault` resolve only refundable tables; a non-refundable table's (poker's)
         // way out is `SettlePot`, emitted by its own resolution — not a driver input here.
-        let refundable: Vec<_> = before
-            .tables
-            .iter()
-            .filter(|(_, t)| t.refundable)
-            .collect();
+        let refundable: Vec<_> = before.tables.iter().filter(|(_, t)| t.refundable).collect();
         if refundable.is_empty() {
             return;
         }

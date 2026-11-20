@@ -18,7 +18,8 @@ pub struct Dleq {
 /// A proof's canonical bytes: `R1 ‖ R2 ‖ z`, 128 bytes.
 pub const DLEQ_BYTES: usize = 2 * group::POINT_BYTES + group::SCALAR_BYTES;
 
-fn challenge(ctx: &Hash, seat: u8, pos: u8, y: &G1, u: &G1, t: &G1, r1: &G1, r2: &G1) -> Scalar {
+fn challenge(ctx: &Hash, seat: u8, pos: u8, points: [&G1; 5]) -> Scalar {
+    let [y, u, t, r1, r2] = points;
     group::scalar_map(
         DST_DLEQ,
         &crate::ctx::keccak(&[
@@ -46,7 +47,7 @@ pub fn verify_dleq(
     token: &G1,
     proof: &Dleq,
 ) -> Result<(), String> {
-    let c = challenge(ctx, seat, pos, y, u, token, &proof.r1, &proof.r2);
+    let c = challenge(ctx, seat, pos, [y, u, token, &proof.r1, &proof.r2]);
     // z·G == R1 + c·Y_i and z·U == R2 + c·T
     if group::point_eq(
         &group::mul(&group::generator(), &proof.z),
@@ -104,13 +105,13 @@ pub fn prove_token(ctx: &Hash, seat: u8, pos: u8, y: &G1, u: &G1, x: &Scalar) ->
         }
         let r1 = group::mul(&group::generator(), &k);
         let r2 = group::mul(u, &k);
-        let c = challenge(ctx, seat, pos, y, u, &t, &r1, &r2);
+        let c = challenge(ctx, seat, pos, [y, u, &t, &r1, &r2]);
         return (
             t,
             Dleq {
                 r1,
                 r2,
-                z: k + &(c * &x),
+                z: k + &(c * x),
             },
         );
     }

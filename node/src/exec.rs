@@ -479,21 +479,17 @@ fn kernel_leaf(k: &Kernel, key: &KernelKey) -> Option<Vec<u8>> {
         }
         KernelKey::BizQueue(b, n) => k.biz_queue.get(&(*b, *n)).map(kcodec::biz_queued),
         KernelKey::BizClaim(b, n) => k.biz_claims.get(&(*b, *n)).map(kcodec::biz_funded),
-        KernelKey::BizAccount(b, id) => {
-            k.biz_accounts.get(&(*b, *id)).map(kcodec::biz_holder)
-        }
-        KernelKey::BizPending(b, p) => {
-            k.biz_pending.get(&(*b, *p)).map(|v| kcodec::amount_leaf(*v))
-        }
-        KernelKey::BizClose(b, p) => {
-            k.biz_closes.get(&(*b, *p)).map(|v| kcodec::amount_leaf(*v))
-        }
-        KernelKey::BizProduct(b, p) => {
-            k.biz_products.get(&(*b, *p)).map(kcodec::biz_product)
-        }
-        KernelKey::BizExposure(b, p) => {
-            k.biz_exposure.get(&(*b, *p)).map(|v| kcodec::amount_leaf(*v))
-        }
+        KernelKey::BizAccount(b, id) => k.biz_accounts.get(&(*b, *id)).map(kcodec::biz_holder),
+        KernelKey::BizPending(b, p) => k
+            .biz_pending
+            .get(&(*b, *p))
+            .map(|v| kcodec::amount_leaf(*v)),
+        KernelKey::BizClose(b, p) => k.biz_closes.get(&(*b, *p)).map(|v| kcodec::amount_leaf(*v)),
+        KernelKey::BizProduct(b, p) => k.biz_products.get(&(*b, *p)).map(kcodec::biz_product),
+        KernelKey::BizExposure(b, p) => k
+            .biz_exposure
+            .get(&(*b, *p))
+            .map(|v| kcodec::amount_leaf(*v)),
         KernelKey::BizPayable(b, y) => k
             .biz_payables
             .get(&(*b, *y))
@@ -510,9 +506,7 @@ fn kernel_leaf(k: &Kernel, key: &KernelKey) -> Option<Vec<u8>> {
         KernelKey::PerpOpen(m, c, sb, bound, n) => {
             k.perp_open.get(&(*m, *c, *sb, *bound, *n)).map(kcodec::perp_open)
         }
-        KernelKey::BizMatch(b, p, m) => {
-            k.biz_matches.get(&(*b, *p, *m)).map(kcodec::biz_match)
-        }
+        KernelKey::BizMatch(b, p, m) => k.biz_matches.get(&(*b, *p, *m)).map(kcodec::biz_match),
         KernelKey::Globals => Some(kcodec::globals(k)),
     }
 }
@@ -1021,33 +1015,29 @@ impl Chain {
             (
                 Call::Kernel(_) | Call::Enter { .. } | Call::AddOwner { .. } | Call::HouseBet(_),
                 Some(key),
-            ) => self
-                .kernel
-                .keys
-                .get(&AccountId(*signer))
-                .map_or(0, |ring| {
-                    let key = AccountId(*key);
-                    match ring.get(&key) {
-                        Some(live) => live.nonce,
-                        // A grant whose height has come but that is not written into the ring
-                        // yet is written there, at the floor, by the key's first counted
-                        // transaction (`owners::settle`); as `key_may` honours it, so must
-                        // this, or the nonce it gives is refused.
-                        None => match ring.due_grant(self.head.height + 1) {
-                            Some(grant)
-                                if grant.key == key
-                                    && ring.has_room(
-                                        &key,
-                                        self.head.height + 1,
-                                        self.kernel.params.keys_most as usize,
-                                    ) =>
-                            {
-                                ring.floor
-                            }
-                            _ => 0,
-                        },
-                    }
-                }),
+            ) => self.kernel.keys.get(&AccountId(*signer)).map_or(0, |ring| {
+                let key = AccountId(*key);
+                match ring.get(&key) {
+                    Some(live) => live.nonce,
+                    // A grant whose height has come but that is not written into the ring
+                    // yet is written there, at the floor, by the key's first counted
+                    // transaction (`owners::settle`); as `key_may` honours it, so must
+                    // this, or the nonce it gives is refused.
+                    None => match ring.due_grant(self.head.height + 1) {
+                        Some(grant)
+                            if grant.key == key
+                                && ring.has_room(
+                                    &key,
+                                    self.head.height + 1,
+                                    self.kernel.params.keys_most as usize,
+                                ) =>
+                        {
+                            ring.floor
+                        }
+                        _ => 0,
+                    },
+                }
+            }),
             _ => self.registry.nonce_of(signer),
         }
     }
@@ -1414,11 +1404,12 @@ impl Chain {
                 .iter()
                 .map(|(b, p)| (biz_key(*b, b'l', &[]), kcodec::biz_pool(p))),
         );
-        out.extend(
-            k.biz_obligations
-                .iter()
-                .map(|((b, n), o)| (biz_key(*b, b'o', &n.to_be_bytes()), kcodec::biz_obligation(o))),
-        );
+        out.extend(k.biz_obligations.iter().map(|((b, n), o)| {
+            (
+                biz_key(*b, b'o', &n.to_be_bytes()),
+                kcodec::biz_obligation(o),
+            )
+        }));
         out.extend(
             k.biz_queue
                 .iter()
@@ -1444,16 +1435,18 @@ impl Chain {
                 .iter()
                 .map(|((b, p), v)| (biz_key(*b, b'd', &p.to_be_bytes()), kcodec::amount_leaf(*v))),
         );
-        out.extend(
-            k.biz_products
-                .iter()
-                .map(|((b, p), e)| (biz_key(*b, b'p', &p.0.to_be_bytes()), kcodec::biz_product(e))),
-        );
-        out.extend(
-            k.biz_exposure
-                .iter()
-                .map(|((b, p), v)| (biz_key(*b, b'x', &p.0.to_be_bytes()), kcodec::amount_leaf(*v))),
-        );
+        out.extend(k.biz_products.iter().map(|((b, p), e)| {
+            (
+                biz_key(*b, b'p', &p.0.to_be_bytes()),
+                kcodec::biz_product(e),
+            )
+        }));
+        out.extend(k.biz_exposure.iter().map(|((b, p), v)| {
+            (
+                biz_key(*b, b'x', &p.0.to_be_bytes()),
+                kcodec::amount_leaf(*v),
+            )
+        }));
         out.extend(k.biz_payables.iter().map(|((b, y), v)| {
             let mut rest = vec![y.kind];
             rest.extend_from_slice(&y.id);
@@ -1656,22 +1649,27 @@ impl Chain {
                         .map(|v| kcodec::amount_leaf(*v)),
                     b'p' if tail.len() == 4 => k
                         .biz_products
-                        .get(&(b, mine_kernel::ProductId(u32::from_be_bytes(
-                            tail.try_into().ok()?,
-                        ))))
+                        .get(&(
+                            b,
+                            mine_kernel::ProductId(u32::from_be_bytes(tail.try_into().ok()?)),
+                        ))
                         .map(kcodec::biz_product),
                     b'x' if tail.len() == 4 => k
                         .biz_exposure
-                        .get(&(b, mine_kernel::ProductId(u32::from_be_bytes(
-                            tail.try_into().ok()?,
-                        ))))
+                        .get(&(
+                            b,
+                            mine_kernel::ProductId(u32::from_be_bytes(tail.try_into().ok()?)),
+                        ))
                         .map(|v| kcodec::amount_leaf(*v)),
                     b'y' if tail.len() == 33 => k
                         .biz_payables
-                        .get(&(b, mine_kernel::biz::PayeeRef {
-                            kind: tail[0],
-                            id: tail[1..].try_into().ok()?,
-                        }))
+                        .get(&(
+                            b,
+                            mine_kernel::biz::PayeeRef {
+                                kind: tail[0],
+                                id: tail[1..].try_into().ok()?,
+                            },
+                        ))
                         .map(|v| kcodec::amount_leaf(*v)),
                     b'r' if tail.len() == 12 => k
                         .biz_receipts
@@ -1687,9 +1685,7 @@ impl Chain {
                         .biz_windows
                         .get(&(
                             b,
-                            mine_kernel::ProductId(u32::from_be_bytes(
-                                tail[..4].try_into().ok()?,
-                            )),
+                            mine_kernel::ProductId(u32::from_be_bytes(tail[..4].try_into().ok()?)),
                             u64::from_be_bytes(tail[4..].try_into().ok()?),
                         ))
                         .map(|v| kcodec::amount_leaf(*v)),
@@ -1697,9 +1693,7 @@ impl Chain {
                         .biz_matches
                         .get(&(
                             b,
-                            mine_kernel::ProductId(u32::from_be_bytes(
-                                tail[..4].try_into().ok()?,
-                            )),
+                            mine_kernel::ProductId(u32::from_be_bytes(tail[..4].try_into().ok()?)),
                             u64::from_be_bytes(tail[4..].try_into().ok()?),
                         ))
                         .map(kcodec::biz_match),

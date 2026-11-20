@@ -59,10 +59,7 @@ fn chain(params: Params, rich: bool) -> Chain {
 /// matching treasury credit in held back: the supply then reads as decision 143's community
 /// half fully issued, 150 million MINE mined and as much credited.
 fn fill_mined(c: &mut Chain) {
-    let counted = c.s.supply.mined
-        + c.s.supply.unchecked
-        + c.s.supply.owed
-        + c.s.mining.pending;
+    let counted = c.s.supply.mined + c.s.supply.unchecked + c.s.supply.owed + c.s.mining.pending;
     let room = c.s.params.mined_cap.saturating_sub(counted);
     c.s.supply.mined += room;
     c.s.supply.treasury_credit += room;
@@ -970,10 +967,7 @@ fn the_depth_follows_the_supply_a_slice_a_block_and_is_never_more_than_two_fifth
     c.block(vec![]);
     let depth = c.s.forward.pool_in;
     assert_eq!(c.s.forward.depth_due, 0);
-    assert!(
-        (3 * M - 100 * SET..=3 * M).contains(&depth),
-        "{depth}"
-    );
+    assert!((3 * M - 100 * SET..=3 * M).contains(&depth), "{depth}");
     assert_eq!(c.s.forward_price(), 1_000_000_000);
     // When the last thirty days begin, as much again, the same way.
     to_day(&mut c, opened + 170);
@@ -1783,7 +1777,11 @@ fn a_session_key_trades_the_forward_at_a_price_far_from_the_last_days() {
         assert_eq!(by_key(&mut c, alice, body), None);
     }
     let (buy, sell) = shares_of(&c, alice);
-    let (side, shares) = if buy > 0 { (Side::Buy, buy) } else { (Side::Sell, sell) };
+    let (side, shares) = if buy > 0 {
+        (Side::Buy, buy)
+    } else {
+        (Side::Sell, sell)
+    };
     assert!(shares > 0);
     assert_eq!(by_key(&mut c, alice, close(side, shares, 0)), None);
     // A large trade from a fair price is bound by its own price no more: 100,000 MINE, about

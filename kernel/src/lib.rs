@@ -47,10 +47,10 @@ mod staking;
 pub mod state;
 pub mod store;
 mod tables;
-pub mod underlier;
 #[cfg(feature = "testkit")]
 pub mod testkit;
 pub mod types;
+pub mod underlier;
 
 pub use apply::{apply, apply_in_place, apply_tracked, Key};
 pub use effect::{Effect, Refusal, Returned};
@@ -72,6 +72,6 @@ pub use state::{
     SharedRound, Stake, State,
 };
 pub use types::{
-    AccountId, Asset, BusinessId, GameId, Lobby, Owner, Payee, PlaceHolder, ProductId,
-    RuleAccount, Side, TableId, TableKind,
+    AccountId, Asset, BusinessId, GameId, Lobby, Owner, Payee, PlaceHolder, ProductId, RuleAccount,
+    Side, TableId, TableKind,
 };
