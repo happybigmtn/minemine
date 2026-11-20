@@ -661,7 +661,7 @@ fn a_far_future_step_cannot_spend_the_whole_step_sequence() {
             hand: None,
             game: EVERMORE,
             bets: vec![Bet {
-                kind: u64::from(evermore::MANUAL),
+                kind: evermore::MANUAL,
                 amount: MINE,
             }],
         }),

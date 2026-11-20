@@ -293,8 +293,8 @@ proptest! {
         count_c in 1u8..=4,
         seed_byte in any::<u8>(),
     ) {
-        let mut c1 = setup_release(CURVE_RATIONAL_SIGMOID, 32, 64);
-        let mut c2 = setup_release(CURVE_RATIONAL_SIGMOID, 32, 64);
+        let c1 = setup_release(CURVE_RATIONAL_SIGMOID, 32, 64);
+        let c2 = setup_release(CURVE_RATIONAL_SIGMOID, 32, 64);
         let seed = [seed_byte; 32];
         let a = Item::Tx(Tx {
             signer: u(1),

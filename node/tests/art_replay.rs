@@ -9,13 +9,16 @@ use mine_kernel::art::{
     SIGMOID_MIDPOINT_RELEASE1,
 };
 use mine_kernel::biz::{GatesEvidence, PayeeRef, PoolAdmin};
-use mine_kernel::testkit::{id, keys};
-use mine_kernel::{AccountId, ChainInput, Params, State, TxBody, MINE};
+use mine_kernel::{AccountId, ChainInput, State, TxBody, MINE};
 use mine_node::codec::{Reader, Writer};
-use mine_node::exec::{art_release_key, art_token_key, Chain};
+use mine_node::exec::{art_release_key, art_token_key};
 use mine_node::kcodec;
 use mine_node::kstate::KernelBytes;
 use mine_node::local::Local;
+
+fn id(n: u8) -> AccountId {
+    AccountId([n; 32])
+}
 
 const GATES: GatesEvidence = GatesEvidence {
     solvency: [1; 32],
@@ -219,10 +222,21 @@ fn restart_snapshot_and_phase0_replay_produce_identical_state_root() {
     // Build a deterministic sequence of ART blocks matching a Phase 0 ledger scenario:
     // AdmitRelease -> Mint(u1, 2) -> Mint(u2, 1) -> List(#1, 300) -> Buy(#1, u3) -> Burn(#3, u2)
     // -> Close Day 0 -> Close Day 1 -> ClaimPool(u1) -> PayArtistPayable(artist).
-    let local = Local::new(1);
-    let mut chain = Chain::new(local.genesis.clone()).expect("genesis");
-    let mut params = Params::settled(keys(), 1_000_000);
-    params.forward.open_ms = u64::MAX;
+    let local = Local {
+        validators: 4,
+        players: 8,
+        base_port: 0,
+        start_ms: 1_800_000_000_000,
+        tick_ms: 60_000,
+        delay_steps: 300,
+        ceremony_blocks: 30,
+        takeover_blocks: 10,
+        hosts: Vec::new(),
+        house_min: false,
+        window_ms: None,
+    };
+    let mut chain = local.chain();
+    let params = chain.kernel.params.clone();
     let mut k = State::genesis(params.clone()).unwrap();
     // Seed balances cleanly via genesis-compatible funding in Chain's own kernel.
     let artist = AccountId([9; 32]);

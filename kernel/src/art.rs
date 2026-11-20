@@ -1038,19 +1038,14 @@ fn clear_burns(s: &mut State, burns: Vec<ArtBurnOrder>, fx: &mut Vec<Effect>) {
             .collect();
         // Fixed-point slippage loop: dropping an unmet burn lowers M, which raises the average
         // burn price `P(s-M..s)` for all remaining burns, so convergence is guaranteed in <= M steps.
-        let (mut m_live, mut total_base) = (0u32, 0u128);
-        loop {
-            m_live = live.iter().filter(|&&b| b).count() as u32;
+        let (m_live, total_base) = loop {
+            let m_live = live.iter().filter(|&&b| b).count() as u32;
             if m_live == 0 || m_live > rel_copy.active_supply {
-                for l in &mut live {
-                    *l = false;
-                }
-                m_live = 0;
-                total_base = 0;
-                break;
+                live.fill(false);
+                break (0u32, 0u128);
             }
             let from = rel_copy.active_supply - m_live;
-            total_base = range_sum(&rel_copy, from, m_live).unwrap_or(0);
+            let total_base = range_sum(&rel_copy, from, m_live).unwrap_or(0);
             let q = total_base / u128::from(m_live);
             let rem = total_base % u128::from(m_live);
             let mut dropped = false;
@@ -1070,9 +1065,9 @@ fn clear_burns(s: &mut State, burns: Vec<ArtBurnOrder>, fx: &mut Vec<Effect>) {
                 }
             }
             if !dropped {
-                break;
+                break (m_live, total_base);
             }
-        }
+        };
         if m_live > 0 {
             let rel_mut = s.art_releases.get_mut(&release_id).unwrap();
             rel_mut.active_supply -= m_live;

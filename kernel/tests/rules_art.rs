@@ -422,20 +422,17 @@ fn bank_run_256_to_zero_drains_reserve_to_exact_zero() {
     let mut mint_pool_fees: Amount = 0;
     for batch in 0..64u32 {
         let buyer = u((batch % 4) as u8 + 1);
-        let fx = block_with_seed(
-            &mut c,
-            [batch as u8; 32],
-            vec![tx_item(
-                &c,
-                buyer,
-                0,
-                TxBody::ArtMint {
-                    release: 1,
-                    count: 4,
-                    max_cost: 10_000,
-                },
-            )],
+        let item = tx_item(
+            &c,
+            buyer,
+            0,
+            TxBody::ArtMint {
+                release: 1,
+                count: 4,
+                max_cost: 10_000,
+            },
         );
+        let fx = block_with_seed(&mut c, [batch as u8; 32], vec![item]);
         for e in fx {
             if let Effect::ArtMinted {
                 artist_fee,
@@ -738,32 +735,29 @@ fn secondary_p2p_vickrey_clearing_cooldown_and_shared_owner_anti_self_match() {
     let u1_before = c.mine_of(u(1));
     let u2_before = c.mine_of(u(2));
     let u3_before = c.mine_of(u(3));
-    let fx = block_with_seed(
-        &mut c,
-        [0x77; 32],
-        vec![
-            tx_item(
-                &c,
-                u(3),
-                0,
-                TxBody::ArtBuy {
-                    release: 1,
-                    serial: 1,
-                    max_price: 400 * MINE,
-                },
-            ),
-            tx_item(
-                &c,
-                u(2),
-                0,
-                TxBody::ArtBuy {
-                    release: 1,
-                    serial: 1,
-                    max_price: 500 * MINE,
-                },
-            ),
-        ],
-    );
+    let items = vec![
+        tx_item(
+            &c,
+            u(3),
+            0,
+            TxBody::ArtBuy {
+                release: 1,
+                serial: 1,
+                max_price: 400 * MINE,
+            },
+        ),
+        tx_item(
+            &c,
+            u(2),
+            0,
+            TxBody::ArtBuy {
+                release: 1,
+                serial: 1,
+                max_price: 500 * MINE,
+            },
+        ),
+    ];
+    let fx = block_with_seed(&mut c, [0x77; 32], items);
     assert!(fx.contains(&Effect::ArtSold {
         release_id: 1,
         serial: 1,
