@@ -807,11 +807,11 @@ impl PokerHu {
                 .map_err(bad)?;
             s.tokens.insert((seat, pos), t);
             if let (Some(t0), Some(t1)) = (s.tokens.get(&(0, pos)), s.tokens.get(&(1, pos))) {
-                if !s.revealed.contains_key(&pos) {
+                if let std::collections::btree_map::Entry::Vacant(e) = s.revealed.entry(pos) {
                     let m = group::sub(&deck_[pos as usize].v, &group::add(t0, t1));
                     let card =
                         deck::card_index(&m).ok_or_else(|| bad("the decoded point is no card"))?;
-                    s.revealed.insert(pos, card);
+                    e.insert(card);
                 }
             }
         }
