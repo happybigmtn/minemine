@@ -8,6 +8,8 @@
 #![forbid(unsafe_code)]
 
 #[cfg(kani)]
+mod art;
+#[cfg(kani)]
 mod forward;
 #[cfg(kani)]
 mod model;
