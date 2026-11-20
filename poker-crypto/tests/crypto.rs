@@ -398,7 +398,9 @@ fn a_proof_bound_to_one_hand_verifies_on_no_other() {
 #[cfg(not(all(feature = "toy", debug_assertions, poker_dev_profile)))]
 #[test]
 fn the_toy_backend_is_absent() {
-    assert!(!shuffle::TOY);
+    const {
+        assert!(!shuffle::TOY);
+    }
     let a = h0();
     let (_, y) = seat(0);
     let d = deck::initial_deck(&a, &y);
