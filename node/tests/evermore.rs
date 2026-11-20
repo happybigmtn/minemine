@@ -17,12 +17,12 @@ use mine_node::{
     types::{key_of, Call},
 };
 
-fn sim() -> Sim {
+fn local() -> Local {
     mine_node::local::tune(Tuning {
         hour_ms: Some(10_000),
         ..Tuning::default()
     });
-    let mut sim = Sim::new(Local {
+    Local {
         validators: 4,
         players: 4,
         base_port: 0,
@@ -34,7 +34,11 @@ fn sim() -> Sim {
         hosts: Vec::new(),
         house_min: false,
         window_ms: None,
-    });
+    }
+}
+
+fn sim() -> Sim {
+    let mut sim = Sim::new(local());
     sim.check_root = true;
     sim
 }
@@ -1022,15 +1026,26 @@ fn a_window_across_the_a2_hour_keeps_open_exposure_and_counts_new_growth() {
     let mut sim = sim();
     let a = sim.local.player_key(0);
     let b = sim.local.player_key(1);
-    let hour_end = sim.chain.kernel.params.genesis_ms + 3_600_000;
+    let genesis_ms = sim.chain.kernel.params.genesis_ms;
+    let epoch_ms = sim.chain.kernel.params.epoch_ms;
+    let hour = mine_kernel::house::hour_at(genesis_ms, epoch_ms, sim.time_ms);
+    let hour_end = genesis_ms + (hour + 1) * epoch_ms;
     sim.block(hour_end - sim.time_ms - 1_000, vec![]);
     let txs = sim.sign(vec![(&a, book(1, MINE))]);
     assert!(sim.block(200, txs).receipts[0].ok);
+    assert_eq!(
+        mine_kernel::house::hour_at(genesis_ms, epoch_ms, sim.time_ms),
+        hour
+    );
     let id = sim.chain.kernel.house.next_round - 1;
     let first = sim.chain.kernel.house_shared[&id].exposure;
     assert_eq!(first, 3 * MINE / 100);
     let txs = sim.sign(vec![(&b, book(2, MINE))]);
     assert!(sim.block(1_000, txs).receipts[0].ok);
+    assert_eq!(
+        mine_kernel::house::hour_at(genesis_ms, epoch_ms, sim.time_ms),
+        hour + 1
+    );
     let shared = &sim.chain.kernel.house_shared[&id];
     assert_eq!(shared.books, 2);
     assert_eq!(shared.exposure, 9 * MINE / 100);
@@ -1044,18 +1059,36 @@ fn a_window_across_the_a2_hour_keeps_open_exposure_and_counts_new_growth() {
 
 #[test]
 fn a_whole_round_return_restores_the_growth_counted_in_the_current_hour() {
-    let mut sim = sim();
+    let local = local();
+    let mut genesis = local.genesis();
+    // Keep `round_max_ms` inside one A2 hour so the expiry return happens in the growth hour.
+    genesis.params.epoch_ms = genesis.params.house.round_max_ms;
+    genesis.params.genesis_ms = local.start_ms - 5 * genesis.params.epoch_ms;
+    let chain = genesis.build().expect("the settled-hour genesis builds");
+    let mut sim = Sim::on(local, chain);
+    sim.check_root = true;
     let a = sim.local.player_key(0);
     let b = sim.local.player_key(1);
     let other = sim.local.player_key(2);
-    let hour_end = sim.chain.kernel.params.genesis_ms + 3_600_000;
+    let genesis_ms = sim.chain.kernel.params.genesis_ms;
+    let epoch_ms = sim.chain.kernel.params.epoch_ms;
+    let hour = mine_kernel::house::hour_at(genesis_ms, epoch_ms, sim.time_ms);
+    let hour_end = genesis_ms + (hour + 1) * epoch_ms;
     sim.block(hour_end - sim.time_ms - 1_000, vec![]);
     let txs = sim.sign(vec![(&a, book(1, MINE))]);
     assert!(sim.block(200, txs).receipts[0].ok);
     let opened = sim.time_ms;
+    assert_eq!(
+        mine_kernel::house::hour_at(genesis_ms, epoch_ms, opened),
+        hour
+    );
     let id = sim.chain.kernel.house.next_round - 1;
     let txs = sim.sign(vec![(&b, book(2, MINE))]);
     assert!(sim.block(1_000, txs).receipts[0].ok);
+    assert_eq!(
+        mine_kernel::house::hour_at(genesis_ms, epoch_ms, sim.time_ms),
+        hour + 1
+    );
     assert_eq!(sim.chain.kernel.house.hour_profit, 6 * MINE / 100);
     let restored = mine_kernel::State::from_bytes(
         sim.chain.kernel.params.clone(),
@@ -1069,7 +1102,11 @@ fn a_whole_round_return_restores_the_growth_counted_in_the_current_hour() {
     sim.chain.kernel = restored;
 
     let returned_at = opened + sim.chain.kernel.params.house.round_max_ms + 1;
-    assert!(returned_at < hour_end + 3_600_000);
+    assert!(returned_at < hour_end + epoch_ms);
+    assert_eq!(
+        mine_kernel::house::hour_at(genesis_ms, epoch_ms, returned_at),
+        hour + 1
+    );
     let elapsed = returned_at - sim.time_ms;
     assert!(elapsed < sim.chain.kernel.params.gap_ms);
     let other_bets = vec![Bet {
