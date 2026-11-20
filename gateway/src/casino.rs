@@ -185,9 +185,7 @@ impl Casino {
             .unwrap()
             .iter()
             .filter(|e| {
-                game.is_none_or(|g| {
-                    e.get("game").and_then(Json::as_int) == Some(i64::from(g.0))
-                })
+                game.is_none_or(|g| e.get("game").and_then(Json::as_int) == Some(i64::from(g.0)))
             })
             .take(64)
             .cloned()

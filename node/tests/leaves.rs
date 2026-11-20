@@ -12,13 +12,12 @@
 //! it is given a change below, or is named as not a leaf with the reason.
 use mine_kernel::{
     biz::{
-        AssetKind, AttributionFormat, Cadence, ClaimStyle, CompartmentId, CustodyEntry,
-        CustodyMap, DistributionRule, EligibilityRule, EmergencyRights, FundedClaim,
-        GatesEvidence, HolderAccount, IssuanceBasis, IssuanceCurve, IssuanceRule,
-        IssuanceTiming, IssueRem, Lifecycle, MatchRake, Obligation, OwnershipAsset, PayeeRef,
-        PoolAuthority, PoolLedger, PoolManifest, PoolQueued, PoolState, ProductEntry,
-        ProductRegistry, RakeAttribution, Rate, Receipt, ReceiptKey, RegistryRule,
-        RevenueSource, RiskPolicy, ShareRule, TierEdge,
+        AssetKind, AttributionFormat, Cadence, ClaimStyle, CompartmentId, CustodyEntry, CustodyMap,
+        DistributionRule, EligibilityRule, EmergencyRights, FundedClaim, GatesEvidence,
+        HolderAccount, IssuanceBasis, IssuanceCurve, IssuanceRule, IssuanceTiming, IssueRem,
+        Lifecycle, MatchRake, Obligation, OwnershipAsset, PayeeRef, PoolAuthority, PoolLedger,
+        PoolManifest, PoolQueued, PoolState, ProductEntry, ProductRegistry, RakeAttribution, Rate,
+        Receipt, ReceiptKey, RegistryRule, RevenueSource, RiskPolicy, ShareRule, TierEdge,
     },
     state::{
         Bank, DayBudgets, Ending, Hold, Ladder, LaneUse, Mining, Notice, Opened, Pool, Revenue,
@@ -57,8 +56,15 @@ fn a(n: u8) -> AccountId {
 const LOBBY: Lobby = Lobby { tier: 1, room: 0 };
 const BIZ: BusinessId = BusinessId(7);
 const PROD: ProductId = ProductId(3);
-const PAYEE: PayeeRef = PayeeRef { kind: 1, id: [9; 32] };
-const RKEY: ReceiptKey = ReceiptKey { business: BIZ, product: PROD, activity: 5 };
+const PAYEE: PayeeRef = PayeeRef {
+    kind: 1,
+    id: [9; 32],
+};
+const RKEY: ReceiptKey = ReceiptKey {
+    business: BIZ,
+    product: PROD,
+    activity: 5,
+};
 
 fn account(s: &mut State) -> &mut Account {
     s.accounts.get_mut(&a(1)).unwrap()
@@ -393,11 +399,19 @@ fn populated() -> Chain {
     );
     s.biz_queue.insert(
         (BIZ, 0),
-        PoolQueued { account: a(2), owed: 3, obligation: 5 },
+        PoolQueued {
+            account: a(2),
+            owed: 3,
+            obligation: 5,
+        },
     );
     s.biz_claims.insert(
         (BIZ, 0),
-        FundedClaim { account: a(3), owed: 4, obligation: 6 },
+        FundedClaim {
+            account: a(3),
+            owed: 4,
+            obligation: 6,
+        },
     );
     s.biz_accounts.insert(
         (BIZ, a(1)),
@@ -477,15 +491,21 @@ fn legacy_obligation_leaf_round_trips_byte_for_byte() {
     assert_eq!(ob.account, a(1));
     assert_eq!((ob.product, ob.policy_version), (ProductId(2), 3));
     assert_eq!((ob.locked, ob.worst, ob.basis, ob.basis_frac), (4, 5, 6, 7));
-    assert_eq!(ob.issuance_rule, IssuanceRule {
-        timing: IssuanceTiming::AtSettle,
-        basis: IssuanceBasis::ExpectedCost,
-        rate: Rate { num: 8, den: 9 },
-        curve: None,
-    });
+    assert_eq!(
+        ob.issuance_rule,
+        IssuanceRule {
+            timing: IssuanceTiming::AtSettle,
+            basis: IssuanceBasis::ExpectedCost,
+            rate: Rate { num: 8, den: 9 },
+            curve: None,
+        }
+    );
     assert_eq!((ob.delay_closes, ob.window, ob.activity), (10, 11, 12));
     assert_eq!(ob.fee_permitted, None);
-    assert_eq!(mine_node::kcodec::biz_obligation(&ob).as_slice(), bytes.as_slice());
+    assert_eq!(
+        mine_node::kcodec::biz_obligation(&ob).as_slice(),
+        bytes.as_slice()
+    );
 }
 
 #[test]
@@ -547,8 +567,14 @@ fn biz_manifest() -> PoolManifest {
         distribution_rule: DistributionRule {
             floor: MINE,
             share: ShareRule::Tiered(vec![
-                TierEdge { from: 0, rate: Rate { num: 1, den: 4 } },
-                TierEdge { from: 10 * MINE, rate: Rate { num: 1, den: 2 } },
+                TierEdge {
+                    from: 0,
+                    rate: Rate { num: 1, den: 4 },
+                },
+                TierEdge {
+                    from: 10 * MINE,
+                    rate: Rate { num: 1, den: 2 },
+                },
             ]),
             cadence: Cadence::Manual,
             min_sharing: 1,

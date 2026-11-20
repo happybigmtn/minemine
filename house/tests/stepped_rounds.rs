@@ -92,7 +92,10 @@ fn settled(
 fn timeout_choice(g: &dyn Game, bets: &[Bet], stake: u128, shown: &[u8]) -> Option<u8> {
     match g.timeout(bets, shown) {
         Timeout::Choose(c) if g.raise(bets, stake, shown, c) == Ok(0) => Some(c),
-        Timeout::Choose(c) => panic!("timeout choice {c} is not free: {:?}", g.raise(bets, stake, shown, c)),
+        Timeout::Choose(c) => panic!(
+            "timeout choice {c} is not free: {:?}",
+            g.raise(bets, stake, shown, c)
+        ),
         Timeout::Wait => None,
     }
 }
@@ -291,18 +294,9 @@ fn equinox_every_book_settles_once_inside_its_reservation() {
     let g = &equinox::Equinox;
     let u = MINE;
     let mut books: Vec<Vec<Bet>> = (1..=10u64)
-        .map(|k| Bet {
-            kind: k,
-            amount: u,
-        })
-        .chain((11..=20u64).map(|k| Bet {
-            kind: k,
-            amount: u,
-        }))
-        .chain([101u64, 111].map(|k| Bet {
-            kind: k,
-            amount: u,
-        }))
+        .map(|k| Bet { kind: k, amount: u })
+        .chain((11..=20u64).map(|k| Bet { kind: k, amount: u }))
+        .chain([101u64, 111].map(|k| Bet { kind: k, amount: u }))
         .map(|b| vec![b])
         .collect();
     books.push(vec![
@@ -332,7 +326,10 @@ fn equinox_every_book_settles_once_inside_its_reservation() {
         },
     ]);
     books.push(vec![
-        Bet { kind: 10, amount: u },
+        Bet {
+            kind: 10,
+            amount: u,
+        },
         Bet {
             kind: 20,
             amount: u,
@@ -460,7 +457,10 @@ fn explore_craps_book(g: &dyn Game, bets: &[Bet], f: &Frozen, starts: &[craps::T
                 }
                 let mut t2 = t.clone();
                 if t.allows(c).is_ok() {
-                    assert!(t2.apply(c).is_some(), "an allowed choice {c:#x} did not apply");
+                    assert!(
+                        t2.apply(c).is_some(),
+                        "an allowed choice {c:#x} did not apply"
+                    );
                     push(t2);
                 } else {
                     assert!(t2.apply(c).is_none(), "a refused choice {c:#x} applied");
@@ -616,7 +616,10 @@ fn craps_retired_any_craps_is_refused() {
         amount: MINE,
     }];
     assert!(round::quote_by(g, &bets).is_err());
-    assert!(craps::Table::new(&bets).is_some(), "the table still replays it");
+    assert!(
+        craps::Table::new(&bets).is_some(),
+        "the table still replays it"
+    );
 }
 
 #[test]
@@ -844,9 +847,7 @@ fn span_card_event(pos: u16) -> [u8; 2] {
 
 /// The first unseen position of a value, for a value-level move's concrete card.
 fn span_pos_of(pos: &[u16], value: u8) -> Option<u16> {
-    pos.iter()
-        .copied()
-        .find(|p| span::value_at(*p) == value)
+    pos.iter().copied().find(|p| span::value_at(*p) == value)
 }
 
 fn explore_span_book(g: &dyn Game, bets: &[Bet], f: &Frozen) -> Tally {
@@ -870,7 +871,11 @@ fn explore_span_book(g: &dyn Game, bets: &[Bet], f: &Frozen) -> Tally {
             .flat_map(|part| {
                 let mut ends = part.split('-').map(|e| e.parse::<u8>().expect("SPAN_UPS"));
                 let (a, b) = (ends.next().expect("SPAN_UPS"), ends.next().unwrap_or(0));
-                if b == 0 { a..=a } else { a..=b }
+                if b == 0 {
+                    a..=a
+                } else {
+                    a..=b
+                }
             })
             .collect(),
         Err(_) => (1..=10).collect(),
@@ -896,7 +901,11 @@ fn explore_span_up(g: &dyn Game, bets: &[Bet], f: &Frozen, up: u8, tally: &mut T
             .flat_map(|part| {
                 let mut ends = part.split('-').map(|e| e.parse::<u8>().expect("SPAN_C1"));
                 let (a, b) = (ends.next().expect("SPAN_C1"), ends.next().unwrap_or(0));
-                if b == 0 { a..=a } else { a..=b }
+                if b == 0 {
+                    a..=a
+                } else {
+                    a..=b
+                }
             })
             .collect(),
         Err(_) => (1..=10).collect(),
@@ -1022,8 +1031,7 @@ fn explore_span_up(g: &dyn Game, bets: &[Bet], f: &Frozen, up: u8, tally: &mut T
                             values.extend((1..=10).filter(|v| counts[*v as usize] > 0));
                         }
                         (span::Kind::Hole, Some(b)) => {
-                            values
-                                .extend((1..=10).filter(|v| *v != b && counts[*v as usize] > 0));
+                            values.extend((1..=10).filter(|v| *v != b && counts[*v as usize] > 0));
                         }
                         (span::Kind::Barred, Some(b)) => {
                             let tb = counts[b as usize];

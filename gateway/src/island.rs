@@ -120,14 +120,9 @@ pub fn standing(s: &State) -> Json {
             stakers += 1;
             staked = staked.saturating_add(stake.staked);
         }
-        let all = [
-            a.mine,
-            a.bound,
-            stake.staked,
-            stake.leaving,
-        ]
-        .iter()
-        .fold(0u128, |sum, v| sum.saturating_add(*v));
+        let all = [a.mine, a.bound, stake.staked, stake.leaving]
+            .iter()
+            .fold(0u128, |sum, v| sum.saturating_add(*v));
         if all > 0 {
             mine.push(all);
         }

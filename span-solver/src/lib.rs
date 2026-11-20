@@ -61,7 +61,10 @@ fn key(s: &Shoe) -> u64 {
     let mut k = 0u64;
     for (i, c) in s.iter().enumerate() {
         let bits = if i == 9 { 8 } else { 6 };
-        assert!(u64::from(*c) < 1 << bits, "a shoe this large does not fit the key");
+        assert!(
+            u64::from(*c) < 1 << bits,
+            "a shoe this large does not fit the key"
+        );
         k = (k << bits) | u64::from(*c);
     }
     k
@@ -96,7 +99,11 @@ fn compositions(up: u8) -> Vec<Composition> {
     ) {
         let (total, _) = total_of(hard, ace);
         if total >= 17 {
-            let end = if total > 21 { 5 } else { usize::from(total - 17) };
+            let end = if total > 21 {
+                5
+            } else {
+                usize::from(total - 17)
+            };
             let e = map.entry(*drawn).or_insert((end, len, 0));
             assert_eq!(e.0, end, "a multiset ends one way");
             e.2 += 1;

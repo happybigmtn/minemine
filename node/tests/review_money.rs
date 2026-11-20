@@ -104,7 +104,10 @@ fn a_come_alone_comes_down_by_itself_and_gives_its_exposure_and_hour_back() {
     let Stage::Choose { deadline_ms } = r.stage else {
         panic!("{:?}", r.stage)
     };
-    assert!(deadline_ms <= sim.time_ms + IDLE_MS, "a short deadline, not none");
+    assert!(
+        deadline_ms <= sim.time_ms + IDLE_MS,
+        "a short deadline, not none"
+    );
     assert!(sim.chain.kernel.house_rounds[&id].decided);
     // Half a minute on: it is taken down and settled, nothing lost and nothing earned.
     sim.block(IDLE_MS, vec![]);
@@ -120,13 +123,20 @@ fn a_come_alone_comes_down_by_itself_and_gives_its_exposure_and_hour_back() {
     assert_eq!((rec.id, rec.returns.clone()), (id, vec![stake]));
     let state = &sim.chain.kernel;
     assert_eq!(
-        mine_kernel::house::hour_at(state.params.genesis_ms, state.params.epoch_ms, state.time_ms),
+        mine_kernel::house::hour_at(
+            state.params.genesis_ms,
+            state.params.epoch_ms,
+            state.time_ms
+        ),
         opened_hour,
         "the fixture must exercise a same-hour refund",
     );
     assert_eq!(state.house.hour_profit, hour_before);
     assert_eq!(
-        state.house_tables.get(&CRAPS).map_or(0, |table| table.hour_profit),
+        state
+            .house_tables
+            .get(&CRAPS)
+            .map_or(0, |table| table.hour_profit),
         0,
     );
 }
@@ -171,9 +181,15 @@ fn an_old_hours_come_refund_does_not_release_a_new_books_risk() {
     assert!(out.receipts[0].ok, "{}", out.receipts[0].why);
     let new_id = sim.chain.kernel.house.next_round - 1;
     let state = &sim.chain.kernel;
-    let new_hour =
-        mine_kernel::house::hour_at(state.params.genesis_ms, state.params.epoch_ms, state.time_ms);
-    assert!(new_hour > old_hour, "the second book must be in a later hour");
+    let new_hour = mine_kernel::house::hour_at(
+        state.params.genesis_ms,
+        state.params.epoch_ms,
+        state.time_ms,
+    );
+    assert!(
+        new_hour > old_hour,
+        "the second book must be in a later hour"
+    );
     assert_eq!(state.house.hour, new_hour);
     assert_eq!(state.house.hour_profit, 3 * stake);
     assert!(state.house_rounds.contains_key(&old_id));
@@ -185,7 +201,11 @@ fn an_old_hours_come_refund_does_not_release_a_new_books_risk() {
     }
     let state = &sim.chain.kernel;
     assert_eq!(
-        mine_kernel::house::hour_at(state.params.genesis_ms, state.params.epoch_ms, state.time_ms),
+        mine_kernel::house::hour_at(
+            state.params.genesis_ms,
+            state.params.epoch_ms,
+            state.time_ms
+        ),
         new_hour,
         "the old refund must be observed in the new book's hour",
     );
@@ -198,7 +218,10 @@ fn an_old_hours_come_refund_does_not_release_a_new_books_risk() {
     assert_eq!(state.house.open_profit, open_before + 3 * stake);
     assert_eq!(state.house.hour, new_hour);
     assert_eq!(state.house.hour_profit, 3 * stake);
-    let table = state.house_tables.get(&CRAPS).expect("the new book still reserves the table");
+    let table = state
+        .house_tables
+        .get(&CRAPS)
+        .expect("the new book still reserves the table");
     assert_eq!(table.hour, new_hour);
     assert_eq!(table.hour_profit, 3 * stake);
     assert_eq!(table.open, 3 * stake);
@@ -233,7 +256,11 @@ fn a_ridge_round_that_waits_for_its_player_has_no_deadline() {
             )
             .unwrap();
             if !t.done() {
-                assert_eq!(deadline_ms, u64::MAX, "a point is on: it waits for the roll");
+                assert_eq!(
+                    deadline_ms,
+                    u64::MAX,
+                    "a point is on: it waits for the roll"
+                );
                 return;
             }
         }
@@ -301,11 +328,17 @@ fn a_dropped_span_double_cannot_be_replayed_later() {
         };
         let double = sim.sign(vec![(&player, act(id, step, DOUBLE))]);
         let first = sim.block(200, double.clone());
-        assert!(first.receipts[0].ok, "the dropped double is reported carried out");
+        assert!(
+            first.receipts[0].ok,
+            "the dropped double is reported carried out"
+        );
         let r = sim.chain.houses.round(id).unwrap();
         assert!(matches!(r.stage, Stage::Choose { .. }), "{:?}", r.stage);
         assert_eq!(r.step, step + 1, "the dropped choice spent its step");
-        assert_eq!(sim.chain.kernel.house_rounds[&id].stake, unit, "nothing raised");
+        assert_eq!(
+            sim.chain.kernel.house_rounds[&id].stake, unit,
+            "nothing raised"
+        );
         let gift = sim.sign(vec![(
             &friend,
             Call::Kernel(TxBody::Transfer {
@@ -323,8 +356,15 @@ fn a_dropped_span_double_cannot_be_replayed_later() {
         let out = sim.block(200, txs);
         assert!(!out.receipts[0].ok, "the replay is refused");
         assert_eq!(out.receipts[0].why, "house/not-now");
-        assert!(out.receipts[1].ok, "the player's own choice: {}", out.receipts[1].why);
-        assert_eq!(sim.chain.kernel.house_rounds[&id].stake, unit, "nothing raised");
+        assert!(
+            out.receipts[1].ok,
+            "the player's own choice: {}",
+            out.receipts[1].why
+        );
+        assert_eq!(
+            sim.chain.kernel.house_rounds[&id].stake, unit,
+            "nothing raised"
+        );
         return;
     }
     panic!("no round reached a double in forty tries");
@@ -507,7 +547,10 @@ fn a_raise_by_the_key_that_opened_the_round_counts_against_its_day_now() {
     while sim.chain.kernel.key_day() == day || sim.chain.head.height % DAY > DAY - 6 {
         sim.block(200, vec![]);
     }
-    assert!(matches!(sim.chain.houses.round(id).unwrap().stage, Stage::Choose { .. }));
+    assert!(matches!(
+        sim.chain.houses.round(id).unwrap().stage,
+        Stage::Choose { .. }
+    ));
     // The whole of the new day on one even-money book, and the ODDS in the same block.
     let whole = by_key(&sim, &session, book(ROULETTE, &[(153, 95 * MINE)]));
     let out = sim.block(200, vec![whole]);
@@ -517,7 +560,11 @@ fn a_raise_by_the_key_that_opened_the_round_counts_against_its_day_now() {
     let odds = by_key(&sim, &session, act(id, step, ODDS));
     sim.block(200, vec![odds]);
     sim.block(200, vec![]);
-    assert_eq!(sim.chain.kernel.house_rounds[&id].stake, 10 * MINE, "the raise is refused");
+    assert_eq!(
+        sim.chain.kernel.house_rounds[&id].stake,
+        10 * MINE,
+        "the raise is refused"
+    );
     assert_eq!(key_spent(&sim, &session), spent, "nothing more is counted");
     // The round still takes a choice: the owner's own signature, counted against no key.
     let r = sim.chain.houses.round(id).cloned().unwrap();
@@ -544,7 +591,11 @@ fn a_raise_by_the_opening_key_is_held_to_the_keys_terms_now() {
     let odds = by_key(&sim, &session, act(id, step, ODDS));
     sim.block(200, vec![odds]);
     sim.block(200, vec![]);
-    assert_eq!(sim.chain.kernel.house_rounds[&id].stake, 10 * MINE, "the raise is refused");
+    assert_eq!(
+        sim.chain.kernel.house_rounds[&id].stake,
+        10 * MINE,
+        "the raise is refused"
+    );
     assert_eq!(key_spent(&sim, &session), spent);
 }
 
@@ -641,7 +692,10 @@ fn lightning_through_the_node() {
             .collect();
         for k in &ids {
             let q = sim.chain.kernel.house_rounds[k];
-            assert_eq!(q.max_profit, quote.max_profit, "the struck worst case reserved");
+            assert_eq!(
+                q.max_profit, quote.max_profit,
+                "the struck worst case reserved"
+            );
         }
         for _ in 0..3 {
             sim.block(200, vec![]);
@@ -652,13 +706,19 @@ fn lightning_through_the_node() {
             assert_eq!(rec.id, ids[i]);
             let seed = sim.chain.seeds[&targets[i]];
             let strikes = mine_house::draw::strikes(&seed, rec.id, &TEMPERS);
-            assert_eq!(rec.strike, strikes, "the strike anyone works out from the seed");
+            assert_eq!(
+                rec.strike, strikes,
+                "the strike anyone works out from the seed"
+            );
             let settled =
                 mine_house::round::settle_struck(&bolt::Bolt, &bets, &rec.outcome, &strikes)
                     .unwrap();
             assert_eq!(rec.returns, settled.returns);
             let returned: u128 = rec.returns.iter().sum();
-            assert_eq!(sim.chain.kernel.accounts[&who].mine, before[i] - 2 * MINE + returned);
+            assert_eq!(
+                sim.chain.kernel.accounts[&who].mine,
+                before[i] - 2 * MINE + returned
+            );
             assert_eq!(rec.edge, quote.cost);
             if strikes.iter().any(|m| *m > 1) && returned > 2 * MINE * 171 / 100 {
                 struck_wins += 1;
@@ -759,10 +819,16 @@ fn a_transaction_past_its_last_height_is_refused_and_spends_nothing() {
     assert!(tx.verify(&id, &sim.chain.config.wallet));
     let mut forged = tx.clone();
     forged.until = Some(next + 1_000);
-    assert!(!forged.verify(&id, &sim.chain.config.wallet), "the height is signed");
+    assert!(
+        !forged.verify(&id, &sim.chain.config.wallet),
+        "the height is signed"
+    );
     let mut bare = tx.clone();
     bare.until = None;
-    assert!(!bare.verify(&id, &sim.chain.config.wallet), "and cannot be dropped");
+    assert!(
+        !bare.verify(&id, &sim.chain.config.wallet),
+        "and cannot be dropped"
+    );
     assert!(sim.block(200, vec![tx]).receipts[0].ok);
     // One whose last height has passed: refused, its nonce not spent, out of the mempool.
     let nonce = sim.chain.kernel.accounts[&who].nonce;
@@ -772,7 +838,10 @@ fn a_transaction_past_its_last_height_is_refused_and_spends_nothing() {
     let out = sim.block(200, vec![late]);
     assert!(!out.receipts[0].ok);
     assert_eq!(out.receipts[0].why, "node/expired");
-    assert_eq!(sim.chain.kernel.accounts[&who].nonce, nonce, "its nonce is not spent");
+    assert_eq!(
+        sim.chain.kernel.accounts[&who].nonce, nonce,
+        "its nonce is not spent"
+    );
     assert_eq!(sim.chain.kernel.accounts[&to].mine, balance);
     // The page's next transaction at that nonce, without a height, lands as before.
     let txs = sim.sign(vec![(&from, pay(3 * MINE))]);
