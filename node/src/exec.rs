@@ -396,6 +396,20 @@ fn kernel_key(key: &KernelKey) -> Vec<u8> {
             rest.extend_from_slice(&w.to_be_bytes());
             biz_key(*b, b'w', &rest)
         }
+        KernelKey::PerpMarket(p) => perp_key(b'm', &p.0.to_be_bytes()),
+        KernelKey::PerpPosition(b, n) => {
+            let mut rest = b.0.to_be_bytes().to_vec();
+            rest.extend_from_slice(&n.to_be_bytes());
+            perp_key(b'p', &rest)
+        }
+        KernelKey::PerpOpen(m, c, sb, bound, n) => {
+            let mut rest = m.0.to_be_bytes().to_vec();
+            rest.extend_from_slice(&c.to_be_bytes());
+            rest.push(*sb);
+            rest.extend_from_slice(&bound.to_be_bytes());
+            rest.extend_from_slice(&n.to_be_bytes());
+            perp_key(b'i', &rest)
+        }
         KernelKey::BizMatch(b, p, m) => {
             let mut rest = p.0.to_be_bytes().to_vec();
             rest.extend_from_slice(&m.to_be_bytes());
@@ -410,6 +424,15 @@ fn kernel_key(key: &KernelKey) -> Vec<u8> {
 pub fn biz_key(business: mine_kernel::BusinessId, kind: u8, rest: &[u8]) -> Vec<u8> {
     let mut k = b"kl".to_vec();
     k.extend_from_slice(&business.0.to_be_bytes());
+    k.push(kind);
+    k.extend_from_slice(rest);
+    k
+}
+
+/// The key of a PERP product leaf: `ku`, a kind byte and the leaf's own key — the product's
+/// own namespace, never the pool's `kl` (PERP-PRODUCT §3, `docs/build/NODE.md`).
+pub fn perp_key(kind: u8, rest: &[u8]) -> Vec<u8> {
+    let mut k = b"ku".to_vec();
     k.push(kind);
     k.extend_from_slice(rest);
     k
@@ -480,6 +503,13 @@ fn kernel_leaf(k: &Kernel, key: &KernelKey) -> Option<Vec<u8>> {
             .biz_windows
             .get(&(*b, *p, *w))
             .map(|v| kcodec::amount_leaf(*v)),
+        KernelKey::PerpMarket(p) => k.perp_markets.get(p).map(kcodec::perp_market),
+        KernelKey::PerpPosition(b, n) => {
+            k.perp_positions.get(&(*b, *n)).map(kcodec::perp_position)
+        }
+        KernelKey::PerpOpen(m, c, sb, bound, n) => {
+            k.perp_open.get(&(*m, *c, *sb, *bound, *n)).map(kcodec::perp_open)
+        }
         KernelKey::BizMatch(b, p, m) => {
             k.biz_matches.get(&(*b, *p, *m)).map(kcodec::biz_match)
         }
@@ -684,6 +714,10 @@ fn chain_input(w: &mut Writer, input: &ChainInput) {
             w.u32(business.0);
             kcodec::pool_admin(w, call);
         }
+        ChainInput::Perp { call } => {
+            w.u8(7);
+            kcodec::perp_call(w, call);
+        }
     }
 }
 
@@ -720,6 +754,9 @@ fn read_chain_input(r: &mut Reader<'_>) -> Option<ChainInput> {
         6 => ChainInput::PoolAdmin {
             business: mine_kernel::BusinessId(r.u32()?),
             call: Box::new(kcodec::read_pool_admin(r)?),
+        },
+        7 => ChainInput::Perp {
+            call: Box::new(kcodec::read_perp_call(r)?),
         },
         _ => return None,
     })
@@ -1432,6 +1469,24 @@ impl Chain {
             rest.extend_from_slice(&w.to_be_bytes());
             (biz_key(*b, b'w', &rest), kcodec::amount_leaf(*v))
         }));
+        out.extend(
+            k.perp_markets
+                .iter()
+                .map(|(p, m)| (perp_key(b'm', &p.0.to_be_bytes()), kcodec::perp_market(m))),
+        );
+        out.extend(k.perp_positions.iter().map(|((b, n), x)| {
+            let mut rest = b.0.to_be_bytes().to_vec();
+            rest.extend_from_slice(&n.to_be_bytes());
+            (perp_key(b'p', &rest), kcodec::perp_position(x))
+        }));
+        out.extend(k.perp_open.iter().map(|(key, v)| {
+            let mut rest = key.0.0.to_be_bytes().to_vec();
+            rest.extend_from_slice(&key.1.to_be_bytes());
+            rest.push(key.2);
+            rest.extend_from_slice(&key.3.to_be_bytes());
+            rest.extend_from_slice(&key.4.to_be_bytes());
+            (perp_key(b'i', &rest), kcodec::perp_open(v))
+        }));
         out.extend(k.biz_matches.iter().map(|((b, p, n), m)| {
             let mut rest = p.0.to_be_bytes().to_vec();
             rest.extend_from_slice(&n.to_be_bytes());
@@ -1651,6 +1706,38 @@ impl Chain {
                     _ => None,
                 }
             }
+            [b'k', b'u', kind, rest @ ..] => match (kind, rest.len()) {
+                (b'm', 4) => k
+                    .perp_markets
+                    .get(&mine_kernel::ProductId(u32::from_be_bytes(
+                        rest.try_into().ok()?,
+                    )))
+                    .map(kcodec::perp_market),
+                (b'p', 12) => k
+                    .perp_positions
+                    .get(&(
+                        mine_kernel::BusinessId(u32::from_be_bytes(
+                            rest[..4].try_into().ok()?,
+                        )),
+                        u64::from_be_bytes(rest[4..].try_into().ok()?),
+                    ))
+                    .map(kcodec::perp_position),
+                (b'i', 33) => {
+                    let bound = u128::from_be_bytes(rest[9..25].try_into().ok()?);
+                    k.perp_open
+                        .get(&(
+                            mine_kernel::ProductId(u32::from_be_bytes(
+                                rest[..4].try_into().ok()?,
+                            )),
+                            u32::from_be_bytes(rest[4..8].try_into().ok()?),
+                            rest[8],
+                            bound,
+                            u64::from_be_bytes(rest[25..].try_into().ok()?),
+                        ))
+                        .map(kcodec::perp_open)
+                }
+                _ => None,
+            },
             [b'B', rest @ ..] => self.houses.leaf(rest),
             [b'T', rest @ ..] => self.tables.leaf(rest),
             [b'R'] => Some(self.registry.encode()),

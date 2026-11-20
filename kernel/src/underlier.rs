@@ -357,6 +357,14 @@ pub enum LiabilityBound {
     MaxOpenInterest(Amount),
     /// The payout shape itself bounds the liability.
     BoundedPayout,
+    /// Proportional-plus-cap bound (D-224 amended P5/P8):
+    /// `worst = min(theoretical_max, floor(notional * max_move_bps / 10_000), max_win)`.
+    ProportionalMaxWin {
+        /// Maximum favourable move covered as basis points of notional (e.g. 4_000 = 40%).
+        max_move_bps: u32,
+        /// Absolute MINE cap per position.
+        max_win: Amount,
+    },
 }
 
 /// Maximum liability and exposure budgets (§9). Every value is [OPEN].

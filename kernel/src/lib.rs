@@ -41,6 +41,7 @@ pub mod num;
 pub mod owners;
 pub mod params;
 pub mod payout;
+pub mod perp;
 pub mod rules;
 mod staking;
 pub mod state;

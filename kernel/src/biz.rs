@@ -1223,6 +1223,10 @@ fn rate_issue(a: &mut HolderAccount, num: u128, den: u128, basis: Amount, frac: 
 /// `CumulativeCurve` the units are the curve's increment over the account's cumulative basis.
 /// `rule`/`delay` are the terms the obligation (or revenue receipt's policy) pinned.
 /// Returns the whole units issued.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit issuance parameters kept flat for kernel clarity"
+)]
 fn issue(
     s: &mut State,
     b: BusinessId,
@@ -1296,28 +1300,44 @@ fn admission(
     added: Amount,
     long: bool,
 ) -> Option<u8> {
-    let m = &p.manifest.risk_policy;
-    let k = capacity(p);
-    if k < m.min_capacity {
-        return Some(0);
-    }
-    let limit = part(k, if long { m.long_obligation_bps } else { m.obligation_bps });
-    if whole > limit {
-        return Some(1);
-    }
-    let charged = if p.window == now {
-        p.window_used
-    } else {
-        0
-    };
-    if add(charged, added) > part(k, m.window_bps) {
-        return Some(2);
-    }
     let product_open = s
         .biz_exposure
         .get(&(p.manifest.business_id, product))
         .copied()
         .unwrap_or(0);
+    admission_with_product_open(p, product_open, now, whole, added, long)
+}
+
+/// Core A0–A4 admission check against an explicit `product_open` exposure, shared by `accept`
+/// and `check_restructure_pair` so post-settle checks never need to clone `State`.
+fn admission_with_product_open(
+    p: &PoolLedger,
+    product_open: Amount,
+    now: u64,
+    whole: Amount,
+    added: Amount,
+    long: bool,
+) -> Option<u8> {
+    let m = &p.manifest.risk_policy;
+    let k = capacity(p);
+    if k < m.min_capacity {
+        return Some(0);
+    }
+    let limit = part(
+        k,
+        if long {
+            m.long_obligation_bps
+        } else {
+            m.obligation_bps
+        },
+    );
+    if whole > limit {
+        return Some(1);
+    }
+    let charged = if p.window == now { p.window_used } else { 0 };
+    if add(charged, added) > part(k, m.window_bps) {
+        return Some(2);
+    }
     if add(product_open, added) > part(k, m.open_bps) {
         return Some(3);
     }
@@ -1325,6 +1345,144 @@ fn admission(
         return Some(4);
     }
     None
+}
+
+/// Checks whether a fee-free `SettleActivity` on `obligation` returning `returned` followed
+/// immediately by `accept(b, who, product, terms_new)` will both succeed, without mutating or
+/// cloning `State`.
+pub(crate) fn check_restructure_pair(
+    s: &State,
+    b: BusinessId,
+    who: AccountId,
+    obligation: u64,
+    returned: Amount,
+    product: ProductId,
+    terms_new: AcceptTerms,
+) -> Result<(), Refusal> {
+    let p = s.biz_pools.get(&b).ok_or(Refusal::NoSuchPool)?;
+    if !may_settle(p.manifest.lifecycle.state) {
+        return Err(Refusal::PoolNotActive);
+    }
+    let ob = s
+        .biz_obligations
+        .get(&(b, obligation))
+        .copied()
+        .ok_or(Refusal::ObligationSettled)?;
+    let old_claim_style = s
+        .biz_products
+        .get(&(b, ob.product))
+        .map(|entry| entry.claim_style)
+        .ok_or(Refusal::NoSuchProduct)?;
+    if returned > add(ob.locked, ob.worst) {
+        return Err(Refusal::SplitDoesNotAddUp);
+    }
+    if !may_admit(p.manifest.lifecycle.state) {
+        return Err(Refusal::PoolNotActive);
+    }
+    if p.pending_amend
+        .as_ref()
+        .is_some_and(|(_, m)| changes_curve(&p.manifest.issuance_rule, &m.issuance_rule))
+    {
+        return Err(Refusal::PoolAdmission);
+    }
+    let entry = s
+        .biz_products
+        .get(&(b, product))
+        .ok_or(Refusal::NoSuchProduct)?;
+    if !entry.open {
+        return Err(Refusal::NoSuchProduct);
+    }
+    if terms_new.locked == 0 && terms_new.worst == 0 {
+        return Err(Refusal::ZeroAmount);
+    }
+
+    // Mirror the exact post-settle pool ledger scalars and `who`'s account without cloning
+    // `State`: only one `PoolLedger` and one `Account` are copied.
+    let mut post_p = p.clone();
+    let mut post_account = s.accounts.get(&who).cloned();
+    let mut credit_who = |amount: Amount| {
+        if amount == 0 {
+            return;
+        }
+        let acc = post_account.get_or_insert(crate::state::Account {
+            born_day: s.day,
+            ..crate::state::Account::default()
+        });
+        let paid = amount.min(acc.debt);
+        acc.debt -= paid;
+        acc.receive(s.epoch, amount - paid);
+    };
+
+    let stake_back = returned.min(ob.locked);
+    let uprofit = returned - stake_back;
+    let margin = ob.locked - stake_back;
+
+    post_p.escrow_open = sub(post_p.escrow_open, ob.locked);
+    post_p.exposure_open = sub(post_p.exposure_open, ob.worst);
+    let now_window = window_at(&post_p, s.time_ms);
+    if ob.window == now_window {
+        post_p.window_used = post_p.window_used.saturating_sub(ob.worst);
+    }
+    if ob.account == who {
+        credit_who(stake_back);
+    }
+    post_p.backing = add(post_p.backing, margin);
+
+    let mut q_head = post_p.queue_head;
+    while post_p.queue_debt > 0 && post_p.backing > 0 && q_head < post_p.queue_tail {
+        let Some(q) = s.biz_queue.get(&(b, q_head)) else {
+            break;
+        };
+        let pay = q.owed.min(post_p.backing);
+        post_p.backing = sub(post_p.backing, pay);
+        post_p.queue_debt = sub(post_p.queue_debt, pay);
+        if q.account == who {
+            credit_who(pay);
+        }
+        if pay == q.owed {
+            q_head += 1;
+        } else {
+            break;
+        }
+    }
+
+    if uprofit > 0 {
+        if old_claim_style == ClaimStyle::DeferredFunded
+            && post_p.queue_debt == 0
+            && post_p.backing >= uprofit
+        {
+            post_p.backing = sub(post_p.backing, uprofit);
+        } else if post_p.queue_debt == 0 {
+            let paid_now = uprofit.min(post_p.backing);
+            post_p.backing = sub(post_p.backing, paid_now);
+            if ob.account == who {
+                credit_who(paid_now);
+            }
+        }
+    }
+
+    let old_product_open = s.biz_exposure.get(&(b, product)).copied().unwrap_or(0);
+    let post_product_open = if ob.product == product {
+        old_product_open - ob.worst.min(old_product_open)
+    } else {
+        old_product_open
+    };
+    if admission_with_product_open(
+        &post_p,
+        post_product_open,
+        now_window,
+        add(terms_new.locked, terms_new.worst),
+        terms_new.worst,
+        terms_new.long,
+    )
+    .is_some()
+    {
+        return Err(Refusal::PoolAdmission);
+    }
+
+    let acc = post_account.as_ref().ok_or(Refusal::NoAccount)?;
+    crate::ledger::spendable_unchecked(acc, terms_new.locked)?;
+    Ok(())
 }
 
 /// Whether amending from `old` to `new` alters a cumulative curve or transitions to/from one.
@@ -1522,8 +1680,37 @@ fn harvest(s: &mut State, b: BusinessId, fx: &mut Vec<Effect>) {
     }
 }
 
+/// Kernel-internal settlement with an explicit `ExpectedCost` / `CumulativeCurve` settled basis
+/// (D-224 P1/P2): lets a product module (such as PERP) settle on the exact spread actually
+/// charged on an exit path rather than minting an uncharged exit spread.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn settle_with_basis(
+    s: &mut State,
+    b: BusinessId,
+    item: u32,
+    obligation: u64,
+    returned: Amount,
+    fees: &[FeeLeg],
+    rake: Option<RakeReport>,
+    settled_basis: Amount,
+    fx: &mut Vec<Effect>,
+) -> Result<(), Refusal> {
+    settle(
+        s,
+        b,
+        item,
+        obligation,
+        returned,
+        fees,
+        rake,
+        Some(settled_basis),
+        fx,
+    )
+}
+
 /// `settle_activity` (spec §4.1): the obligation is removed, escrow released stake-first, fees
 /// routed, the win paid/funded/queued, the receipt written in the same transition.
+#[allow(clippy::too_many_arguments)]
 fn settle(
     s: &mut State,
     b: BusinessId,
@@ -1532,6 +1719,7 @@ fn settle(
     returned: Amount,
     fees: &[FeeLeg],
     rake: Option<RakeReport>,
+    settled_basis: Option<Amount>,
     fx: &mut Vec<Effect>,
 ) -> Result<(), Refusal> {
     let Some(p) = s.biz_pools.get(&b) else {
@@ -1727,9 +1915,10 @@ fn settle(
     let rule = ob.issuance_rule;
     if rule.timing == IssuanceTiming::AtSettle || rule.timing == IssuanceTiming::AtPeriodClose {
         let (basis, frac) = match rule.basis {
-            IssuanceBasis::ExpectedCost | IssuanceBasis::CumulativeCurve => {
-                (ob.basis, ob.basis_frac)
-            }
+            IssuanceBasis::ExpectedCost | IssuanceBasis::CumulativeCurve => match settled_basis {
+                Some(actual) => (actual, 0),
+                None => (ob.basis, ob.basis_frac),
+            },
             IssuanceBasis::SettledLoss => (margin, 0),
             // D1: the basis is the report's attributed share (0 when the activity bears no
             // rake), never the pool's raw revenue and never elapsed time.
@@ -2195,7 +2384,7 @@ pub fn call(s: &mut State, b: BusinessId, item: u32, call: PoolCall, fx: &mut Ve
             returned,
             fees,
             rake,
-        } => settle(s, b, item, obligation, returned, &fees, rake, fx),
+        } => settle(s, b, item, obligation, returned, &fees, rake, None, fx),
         PoolCall::RecordRevenue { receipt } => record_revenue(s, b, item, receipt, fx),
         PoolCall::RefundObligation { obligation } => give_back(s, b, obligation, fx),
         PoolCall::AcceptFromHold {

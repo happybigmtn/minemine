@@ -117,6 +117,12 @@ pub enum Key {
     BizReceipt(crate::biz::ReceiptKey),
     /// A product's window bucket, in `State::biz_windows`.
     BizWindow(crate::types::BusinessId, crate::types::ProductId, u64),
+    /// A PERP listing's rules and aggregates, in `State::perp_markets`.
+    PerpMarket(crate::types::ProductId),
+    /// A PERP position's product leaf, in `State::perp_positions`.
+    PerpPosition(crate::types::BusinessId, u64),
+    /// A PERP position's liquidation index row, in `State::perp_open`.
+    PerpOpen(crate::types::ProductId, u32, u8, crate::num::Amount, u64),
     /// A match's rake sums and records, in `State::biz_matches`.
     BizMatch(crate::types::BusinessId, crate::types::ProductId, u64),
     /// Everything else: the clock, the supply, the rule-bound accounts, the parameters, the
@@ -166,6 +172,9 @@ pub fn apply_tracked(s: &mut State, inputs: &BlockInputs) -> (Vec<Effect>, Vec<K
     s.biz_payables.record();
     s.biz_receipts.record();
     s.biz_windows.record();
+    s.perp_markets.record();
+    s.perp_positions.record();
+    s.perp_open.record();
     s.biz_matches.record();
     let house_was = s.house;
     let hearth_was = s.hearth;
@@ -283,6 +292,19 @@ pub fn apply_tracked(s: &mut State, inputs: &BlockInputs) -> (Vec<Effect>, Vec<K
             .into_iter()
             .map(|(b, p, w)| Key::BizWindow(b, p, w)),
     );
+    changed.extend(s.perp_markets.changed().into_iter().map(Key::PerpMarket));
+    changed.extend(
+        s.perp_positions
+            .changed()
+            .into_iter()
+            .map(|(b, n)| Key::PerpPosition(b, n)),
+    );
+    changed.extend(
+        s.perp_open
+            .changed()
+            .into_iter()
+            .map(|(m, c, sb, bound, n)| Key::PerpOpen(m, c, sb, bound, n)),
+    );
     changed.extend(
         s.biz_matches
             .changed()
@@ -361,15 +383,35 @@ pub(crate) fn step(s: &mut State, inputs: &BlockInputs) -> Vec<Effect> {
             fx.push(Effect::BeaconRefused(why));
         }
     }
+    // The PERP product's head segment (PERP-PRODUCT §7.1): after the forward's clock, its end
+    // and the bank's trade — so the mark it takes is one no item of the block could move —
+    // and before the block's items, so a fill prices at the head mark the clock left.
+    crate::perp::clock(s, &mut fx);
     // 5. The block's items, in the block's order.
     let mut lanes = Lanes::default();
     for (i, item) in inputs.items.iter().enumerate() {
         let done = match item {
-            Item::Tx(tx) => transact(s, tx, Signed::Account, tx.signer, &mut lanes, &mut fx),
-            Item::Session { key, tx } => transact_for(s, *key, tx, &mut lanes, &mut fx),
-            Item::Owner { by, home, tx } => {
-                transact(s, tx, Signed::Owner(*by), *home, &mut lanes, &mut fx)
+            Item::Tx(tx) => transact(
+                s,
+                tx,
+                Signed::Account,
+                tx.signer,
+                &mut lanes,
+                i as u32,
+                &mut fx,
+            ),
+            Item::Session { key, tx } => {
+                transact_for(s, *key, tx, &mut lanes, i as u32, &mut fx)
             }
+            Item::Owner { by, home, tx } => transact(
+                s,
+                tx,
+                Signed::Owner(*by),
+                *home,
+                &mut lanes,
+                i as u32,
+                &mut fx,
+            ),
             Item::Table(input) => table(s, input, i as u32, &mut fx),
             Item::Mining(close) => {
                 if lanes.mining >= s.params.mining_lane {
@@ -516,6 +558,7 @@ fn transact(
     signed: Signed,
     home: AccountId,
     lanes: &mut Lanes,
+    item: u32,
     fx: &mut Vec<Effect>,
 ) -> Result<(), Refusal> {
     let who = tx.signer;
@@ -578,7 +621,7 @@ fn transact(
     if matches!(by, Owner::Passkey(_)) && !owners::may_prompt(s, &who, &tx.body) {
         return Err(Refusal::NeedsKey);
     }
-    carry_out(s, tx, signed, fx)
+    carry_out(s, tx, signed, item, fx)
 }
 
 /// One transaction signed by a session key of the account it acts for (`keys.rs`).
@@ -594,6 +637,7 @@ fn transact_for(
     key: AccountId,
     tx: &Tx,
     lanes: &mut Lanes,
+    item: u32,
     fx: &mut Vec<Effect>,
 ) -> Result<(), Refusal> {
     let who = tx.signer;
@@ -682,7 +726,7 @@ fn transact_for(
         return Err(Refusal::OutOfScope);
     }
     check_key(s, who, key, cost)?;
-    carry_out(s, tx, Signed::Session(key), fx)?;
+    carry_out(s, tx, Signed::Session(key), item, fx)?;
     // Counted only once the transaction's own rule has carried it out: a refusal moved nothing.
     count_key(s, who, key, cost)
 }
@@ -813,7 +857,13 @@ fn session_key(
 }
 
 /// A transaction's own rule, for the account it acts for.
-fn carry_out(s: &mut State, tx: &Tx, signed: Signed, fx: &mut Vec<Effect>) -> Result<(), Refusal> {
+fn carry_out(
+    s: &mut State,
+    tx: &Tx,
+    signed: Signed,
+    item: u32,
+    fx: &mut Vec<Effect>,
+) -> Result<(), Refusal> {
     let who = tx.signer;
     match &tx.body {
         TxBody::Transfer {
@@ -909,6 +959,9 @@ fn carry_out(s: &mut State, tx: &Tx, signed: Signed, fx: &mut Vec<Effect>) -> Re
         TxBody::PoolFund { business, amount } => {
             crate::biz::fund(s, *business, who, *amount, fx)
         }
+        // The PERP product's user verbs (PERP-PRODUCT §4.2): the verb's own gates run before
+        // any pool call, so a refusal leaves every leaf as it stood.
+        TxBody::Perp { call } => crate::perp::tx(s, who, call, item, fx),
         TxBody::PoolPayPayable { business, payee } => {
             crate::biz::pay_payable(s, *business, *payee, fx)
         }
@@ -1140,6 +1193,9 @@ fn chain(
         ChainInput::PoolAdmin { business, call } => {
             crate::biz::admin(s, *business, item, call.as_ref().clone(), fx)?
         }
+        // The PERP product's authority surface (PERP-PRODUCT §7.2): the underlier's admission
+        // battery must pass before the pool's `AdmitProduct` and the market leaf land.
+        ChainInput::Perp { call } => crate::perp::admin(s, item, call.as_ref(), fx)?,
     }
     Ok(())
 }
