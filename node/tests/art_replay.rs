@@ -318,20 +318,16 @@ fn restart_snapshot_and_phase0_replay_produce_identical_state_root() {
         (
             k.time_ms,
             [3; 32],
-            vec![mine_kernel::Item::Tx(mine_kernel::Tx {
-                signer: u2,
-                nonce: 0,
-                body: TxBody::ArtMint {
-                    release: 1,
-                    count: 1,
-                    max_cost: 500 * MINE,
-                },
-            })],
-        ),
-        (
-            k.time_ms,
-            [4; 32],
             vec![
+                mine_kernel::Item::Tx(mine_kernel::Tx {
+                    signer: u2,
+                    nonce: 0,
+                    body: TxBody::ArtMint {
+                        release: 1,
+                        count: 1,
+                        max_cost: 500 * MINE,
+                    },
+                }),
                 mine_kernel::Item::Tx(mine_kernel::Tx {
                     signer: u1,
                     nonce: 1,
@@ -341,6 +337,12 @@ fn restart_snapshot_and_phase0_replay_produce_identical_state_root() {
                         ask: 300 * MINE,
                     },
                 }),
+            ],
+        ),
+        (
+            k.time_ms,
+            [4; 32],
+            vec![
                 mine_kernel::Item::Tx(mine_kernel::Tx {
                     signer: u3,
                     nonce: 0,

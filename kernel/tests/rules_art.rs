@@ -10,10 +10,10 @@ use mine_kernel::art::{
     ArtReleaseSpec, ART_BUSINESS_ID, ASK_COOLDOWN_BLOCKS, CURVE_EXPONENTIAL, CURVE_LINEAR,
     CURVE_RATIONAL_SIGMOID, DEFAULT_ARTIST_BURN_BPS, DEFAULT_ARTIST_MINT_BPS,
     DEFAULT_ARTIST_SECONDARY_BPS, DEFAULT_BURN_FEE_BPS, DEFAULT_MINT_FEE_BPS,
-    DEFAULT_SECONDARY_FEE_BPS, EXP_R_STEP_RELEASE1, RELEASE1_MAX_ACTIVE, RELEASE1_MAX_MINTS,
-    SIGMOID_HILL_N, SIGMOID_MIDPOINT_RELEASE1,
+    DEFAULT_SECONDARY_FEE_BPS, EXP_R_STEP_RELEASE1, MAX_RELEASE_ACTIVE, RELEASE1_MAX_ACTIVE,
+    RELEASE1_MAX_MINTS, SIGMOID_HILL_N, SIGMOID_MIDPOINT_RELEASE1,
 };
-use mine_kernel::biz::{GatesEvidence, PayeeRef, PoolAdmin, PoolState};
+use mine_kernel::biz::{GatesEvidence, IssuanceTiming, PayeeRef, PoolAdmin, PoolState};
 use mine_kernel::invariants::{check_art, check_state};
 use mine_kernel::keys::{ART, EVERY_SCOPE, PLAY, TRADE};
 use mine_kernel::{
@@ -1169,4 +1169,269 @@ fn fee_split_and_quote_burn_one_invariants() {
     assert_eq!(net + tf, base);
     assert!(fee_split(100, 10_001, 0).is_none());
     assert!(fee_split(100, 500, 501).is_none());
+}
+
+#[test]
+fn same_block_vickrey_ask_sniping_is_blocked_both_front_and_back_run() {
+    let mut c = setup_art_chain(1);
+    let spec = release1_spec(u(9), CURVE_RATIONAL_SIGMOID, MINE, 0);
+    c.ok(vec![art_admin(ArtAdmin::AdmitRelease {
+        spec: Box::new(spec),
+    })]);
+    // u(1) mints serials 1, 2, 3.
+    c.run(
+        u(1),
+        TxBody::ArtMint {
+            release: 1,
+            count: 3,
+            max_cost: 500 * MINE,
+        },
+    );
+
+    // 1. Fresh same-block [ArtList(300), ArtBuy(300)] refuses ArtBuy with ArtAskCooldown.
+    let fx_same = c.block(vec![
+        tx_item(
+            &c,
+            u(1),
+            0,
+            TxBody::ArtList {
+                release: 1,
+                serial: 1,
+                ask: 300 * MINE,
+            },
+        ),
+        tx_item(
+            &c,
+            u(2),
+            0,
+            TxBody::ArtBuy {
+                release: 1,
+                serial: 1,
+                max_price: 300 * MINE,
+            },
+        ),
+    ]);
+    assert!(fx_same.contains(&Effect::Refused {
+        item: 1,
+        why: Refusal::ArtAskCooldown,
+    }));
+    assert_eq!(c.s.art_tokens[&(1, 1)].owner, u(1));
+
+    // Also list serial 2 at 100 MINE and serial 3 at 100 MINE, then wait out the 100-block cooldown.
+    c.run(
+        u(1),
+        TxBody::ArtList {
+            release: 1,
+            serial: 2,
+            ask: 100 * MINE,
+        },
+    );
+    c.run(
+        u(1),
+        TxBody::ArtList {
+            release: 1,
+            serial: 3,
+            ask: 100 * MINE,
+        },
+    );
+    for _ in 0..ASK_COOLDOWN_BLOCKS {
+        c.block(vec![]);
+    }
+
+    // 2. Back-run snipe: [u(2) ArtBuy(500), u(1) ArtList(500)] on serial 2.
+    //    Seller's ArtList is refused (`ArtTokenPending`); buyer clears at committed 100 MINE ask!
+    let u2_before = c.mine_of(u(2));
+    let fx_back = c.block(vec![
+        tx_item(
+            &c,
+            u(2),
+            0,
+            TxBody::ArtBuy {
+                release: 1,
+                serial: 2,
+                max_price: 500 * MINE,
+            },
+        ),
+        tx_item(
+            &c,
+            u(1),
+            0,
+            TxBody::ArtList {
+                release: 1,
+                serial: 2,
+                ask: 500 * MINE,
+            },
+        ),
+    ]);
+    assert!(fx_back.contains(&Effect::Refused {
+        item: 1,
+        why: Refusal::ArtTokenPending,
+    }));
+    assert!(fx_back.contains(&Effect::ArtSold {
+        release_id: 1,
+        serial: 2,
+        buyer: u(2),
+        seller: u(1),
+        clearing_price: 100 * MINE,
+        total_fee: 5 * MINE,
+        artist_fee: 25 * MINE / 10,
+        pool_fee: 25 * MINE / 10,
+        seller_proceeds: 95 * MINE,
+    }));
+    assert_eq!(c.mine_of(u(2)), u2_before - 100 * MINE);
+
+    // 3. Front-run snipe: [u(1) ArtList(500), u(2) ArtBuy(500)] on serial 3 after cooldown.
+    //    Seller reprices to 500, so u(2)'s same-block ArtBuy is refused (`ArtAskCooldown`), keeping
+    //    u(2)'s 500 MINE safe instead of losing 400 MINE of Vickrey surplus!
+    let u2_before_front = c.mine_of(u(2));
+    let fx_front = c.block(vec![
+        tx_item(
+            &c,
+            u(1),
+            0,
+            TxBody::ArtList {
+                release: 1,
+                serial: 3,
+                ask: 500 * MINE,
+            },
+        ),
+        tx_item(
+            &c,
+            u(2),
+            0,
+            TxBody::ArtBuy {
+                release: 1,
+                serial: 3,
+                max_price: 500 * MINE,
+            },
+        ),
+    ]);
+    assert!(fx_front.contains(&Effect::Refused {
+        item: 1,
+        why: Refusal::ArtAskCooldown,
+    }));
+    assert_eq!(c.mine_of(u(2)), u2_before_front);
+    assert_eq!(c.s.art_tokens[&(1, 3)].owner, u(1));
+
+    // 4. Unlist+Relist over pending buy: [u(2) ArtBuy(500), u(1) ArtUnlist, u(1) ArtList(500)] on serial 1.
+    //    ArtList is refused (`ArtTokenPending`), and clear_buys refunds u(2) in full because unlisted.
+    let u2_before_unlist = c.mine_of(u(2));
+    let fx_unlist = c.block(vec![
+        tx_item(
+            &c,
+            u(2),
+            0,
+            TxBody::ArtBuy {
+                release: 1,
+                serial: 1,
+                max_price: 500 * MINE,
+            },
+        ),
+        tx_item(
+            &c,
+            u(1),
+            0,
+            TxBody::ArtUnlist {
+                release: 1,
+                serial: 1,
+            },
+        ),
+        tx_item(
+            &c,
+            u(1),
+            1,
+            TxBody::ArtList {
+                release: 1,
+                serial: 1,
+                ask: 500 * MINE,
+            },
+        ),
+    ]);
+    assert!(fx_unlist.contains(&Effect::Refused {
+        item: 2,
+        why: Refusal::ArtTokenPending,
+    }));
+    assert!(fx_unlist.contains(&Effect::ArtOrderUnmet {
+        release_id: 1,
+        serial: 1,
+        account: u(2),
+        refunded: 500 * MINE,
+    }));
+    assert_eq!(c.mine_of(u(2)), u2_before_unlist);
+    check_state(&c.s).expect("invariants hold after all anti-snipe checks");
+}
+
+#[test]
+fn validate_release_bounds_max_active_and_unused_curve_params() {
+    let mut lin = release1_spec(u(9), CURVE_LINEAR, 1, 0);
+    let make = |spec: &ArtReleaseSpec| ArtRelease {
+        release_id: spec.release_id,
+        artist: spec.artist,
+        code_hash: spec.code_hash,
+        curve_kind: spec.curve_kind,
+        p0: spec.p0,
+        p_cap: spec.p_cap,
+        param_a: spec.param_a,
+        param_b: spec.param_b,
+        max_active: spec.max_active,
+        max_mints: spec.max_mints,
+        active_supply: 0,
+        next_serial: 0,
+        reserve: 0,
+        mint_fee_bps: spec.mint_fee_bps,
+        burn_fee_bps: spec.burn_fee_bps,
+        artist_mint_bps: spec.artist_mint_bps,
+        artist_burn_bps: spec.artist_burn_bps,
+        secondary_fee_bps: spec.secondary_fee_bps,
+        artist_secondary_bps: spec.artist_secondary_bps,
+        open_height: 0,
+        paused: false,
+    };
+
+    // Unbounded max_active refused.
+    lin.max_active = MAX_RELEASE_ACTIVE + 1;
+    lin.max_mints = MAX_RELEASE_ACTIVE + 1;
+    assert_eq!(validate_release(&make(&lin)), Err(Refusal::BadParam));
+
+    // Unused Linear params must be zero.
+    lin.max_active = 256;
+    lin.max_mints = 256;
+    lin.param_a = 1;
+    assert_eq!(validate_release(&make(&lin)), Err(Refusal::BadParam));
+    lin.param_a = 0;
+    lin.param_b = 1;
+    assert_eq!(validate_release(&make(&lin)), Err(Refusal::BadParam));
+
+    // Unused Exponential param_b must be zero.
+    let mut exp = release1_spec(u(9), CURVE_EXPONENTIAL, 1, 0);
+    exp.param_b = 1;
+    assert_eq!(validate_release(&make(&exp)), Err(Refusal::BadParam));
+}
+
+#[test]
+fn check_art_a8_does_not_false_breach_on_at_accept_timing() {
+    let mut c = Chain::settled();
+    let mut m = art_pool_manifest(u(9));
+    m.issuance_rule.timing = IssuanceTiming::AtAccept;
+    m.distribution_rule.min_sharing = 1;
+    c.ok(vec![pool_admin(PoolAdmin::Propose { manifest: m })]);
+    c.ok(vec![pool_admin(PoolAdmin::Qualify { gates: GATES })]);
+    c.ok(vec![pool_admin(PoolAdmin::Activate)]);
+    c.fund(&[(u(1), 15)]);
+    let spec = release1_spec(u(9), CURVE_RATIONAL_SIGMOID, MINE, 0);
+    c.ok(vec![art_admin(ArtAdmin::AdmitRelease {
+        spec: Box::new(spec),
+    })]);
+    c.run(
+        u(1),
+        TxBody::ArtMint {
+            release: 1,
+            count: 1,
+            max_cost: 200 * MINE,
+        },
+    );
+    assert!(c.s.biz_pools[&ART_BUSINESS_ID].won > 0);
+    assert_eq!(c.s.biz_pools[&ART_BUSINESS_ID].issued, 0);
+    check_art(&c.s).expect("A8 holds without false breach under AtAccept timing");
+    check_state(&c.s).expect("global state invariants hold");
 }

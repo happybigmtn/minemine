@@ -713,8 +713,9 @@ fn chain_input(w: &mut Writer, input: &ChainInput) {
             w.u32(business.0);
             kcodec::pool_admin(w, call);
         }
+        // Tag 7 stays reserved for `ChainInput::Perp` (`lead/issue05-perp-v3`).
         ChainInput::ArtAdmin { call } => {
-            w.u8(7);
+            w.u8(8);
             kcodec::art_admin(w, call);
         }
     }
@@ -754,7 +755,7 @@ fn read_chain_input(r: &mut Reader<'_>) -> Option<ChainInput> {
             business: mine_kernel::BusinessId(r.u32()?),
             call: Box::new(kcodec::read_pool_admin(r)?),
         },
-        7 => ChainInput::ArtAdmin {
+        8 => ChainInput::ArtAdmin {
             call: kcodec::read_art_admin(r)?,
         },
         _ => return None,

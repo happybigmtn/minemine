@@ -516,14 +516,17 @@ pub fn check_art(s: &State) -> Result<(), Breach> {
             return bad("A2: ART active_supply or next_serial violates release bounds");
         }
     }
-    // A8: When the canonical ART Business Pool (`BusinessId(4)`) is registered on 1:1
-    // AttributedRevenue, issued units never diverge from cumulative pool_fee (`won`).
+    // A8: When the canonical ART Business Pool (`BusinessId(4)`) is on its initial 1:1
+    // AttributedRevenue policy, issued units never exceed cumulative pool_fee (`won`), and match
+    // it identically whenever settlement issuance is active (`timing != AtAccept`).
     if let Some(pool) = s.biz_pools.get(&crate::art::ART_BUSINESS_ID) {
         let r = pool.manifest.issuance_rule;
-        if r.basis == crate::biz::IssuanceBasis::AttributedRevenue
+        if pool.manifest.policy_version == 1
+            && r.basis == crate::biz::IssuanceBasis::AttributedRevenue
             && r.rate.num == r.rate.den
             && r.rate.den > 0
-            && pool.issued != pool.won
+            && (pool.issued > pool.won
+                || (r.timing != crate::biz::IssuanceTiming::AtAccept && pool.issued != pool.won))
         {
             return bad("A8: ART pool units issued diverged from cumulative pool_fee won");
         }

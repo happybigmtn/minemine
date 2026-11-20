@@ -40,6 +40,10 @@ pub const ART_MIN_SHARING: u128 = 1_000_000_000_000_000;
 /// Maximum editions minted in a single `ArtMint` transaction (`ART-VERTICAL.md` §3.6).
 pub const MAX_MINT_COUNT: u8 = 4;
 
+/// Maximum simultaneously active editions allowed on a single curated release, bounding
+/// `validate_release` and `reserve_at` loops deterministically.
+pub const MAX_RELEASE_ACTIVE: u32 = 65_536;
+
 /// Minimum blocks between creating or changing a token's P2P ask (`ART-VERTICAL.md` §4.2, MYTH M12).
 pub const ASK_COOLDOWN_BLOCKS: u64 = 100;
 
@@ -489,6 +493,7 @@ pub fn quote_burn_one(
 pub fn validate_release(r: &ArtRelease) -> Result<(), Refusal> {
     if r.release_id == 0
         || r.max_active < 2
+        || r.max_active > MAX_RELEASE_ACTIVE
         || r.max_mints < r.max_active
         || r.p0 == 0
         || r.p_cap < r.p0
@@ -505,9 +510,13 @@ pub fn validate_release(r: &ArtRelease) -> Result<(), Refusal> {
         }
     }
     match r.curve_kind {
-        CURVE_LINEAR => {}
+        CURVE_LINEAR => {
+            if r.param_a != 0 || r.param_b != 0 {
+                return Err(Refusal::BadParam);
+            }
+        }
         CURVE_EXPONENTIAL => {
-            if r.param_a < SCALE {
+            if r.param_a < SCALE || r.param_b != 0 {
                 return Err(Refusal::BadParam);
             }
         }
@@ -632,6 +641,13 @@ pub fn owners_overlap(s: &State, a: &AccountId, b: &AccountId, height: u64) -> b
 /// Whether `(release_id, serial)` is already queued for burn in the current block.
 fn is_pending_burn(s: &State, release_id: u32, serial: u32) -> bool {
     s.art_burn_batch
+        .iter()
+        .any(|o| o.release_id == release_id && o.serial == serial)
+}
+
+/// Whether `(release_id, serial)` already has a queued P2P buy bid in the current block.
+fn is_pending_buy(s: &State, release_id: u32, serial: u32) -> bool {
+    s.art_buy_batch
         .iter()
         .any(|o| o.release_id == release_id && o.serial == serial)
 }
@@ -776,7 +792,7 @@ pub(crate) fn burn(
     if tok.listed {
         return Err(Refusal::ArtTokenListed);
     }
-    if is_pending_burn(s, release_id, serial) {
+    if is_pending_burn(s, release_id, serial) || is_pending_buy(s, release_id, serial) {
         return Err(Refusal::ArtTokenPending);
     }
     let seq = s.art_burn_batch.len() as u32;
@@ -805,7 +821,7 @@ pub(crate) fn transfer(
     if who == to {
         return Err(Refusal::SelfTransfer);
     }
-    if is_pending_burn(s, release_id, serial) {
+    if is_pending_burn(s, release_id, serial) || is_pending_buy(s, release_id, serial) {
         return Err(Refusal::ArtTokenPending);
     }
     let tok = s
@@ -847,7 +863,7 @@ pub(crate) fn list(
     if ask == 0 {
         return Err(Refusal::ZeroAmount);
     }
-    if is_pending_burn(s, release_id, serial) {
+    if is_pending_burn(s, release_id, serial) || is_pending_buy(s, release_id, serial) {
         return Err(Refusal::ArtTokenPending);
     }
     let sec_bps = s
@@ -953,6 +969,12 @@ pub(crate) fn buy(
     }
     if !tok.listed {
         return Err(Refusal::ArtTokenNotListed);
+    }
+    // A listing or ask change must stand on-chain for at least 1 block before buys can match it,
+    // preventing a seller from front-running a Vickrey `ArtBuy(max_price)` with a same-block
+    // `ArtList(ask = max_price)` once the 100-block cooldown has elapsed.
+    if tok.ask_height >= s.height {
+        return Err(Refusal::ArtAskCooldown);
     }
     if owners_overlap(s, &who, &tok.owner, s.height) {
         return Err(Refusal::ArtSelfMatch);
@@ -1480,7 +1502,7 @@ fn clear_buys(s: &mut State, buys: Vec<ArtBuyOrder>, block_seed: &[u8; 32], fx: 
             }
             continue;
         };
-        if !pool_ok || tok_copy.burned || !tok_copy.listed {
+        if !pool_ok || tok_copy.burned || !tok_copy.listed || tok_copy.ask_height >= height {
             for b in bids {
                 s.credit(b.buyer, b.max_price);
                 fx.push(Effect::ArtOrderUnmet {
