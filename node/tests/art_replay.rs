@@ -1,0 +1,448 @@
+//! `kcodec` `ka` round-trips, `art-phase0-ledger` canonical 186B/148B leaf byte compatibility,
+//! and snapshot/restart/replay state-root identity for curated ART releases and tokens.
+
+use mine_kernel::art::{
+    art_pool_manifest, ArtAdmin, ArtRelease, ArtReleaseSpec, ArtToken, ART_BUSINESS_ID,
+    CURVE_RATIONAL_SIGMOID, DEFAULT_ARTIST_BURN_BPS, DEFAULT_ARTIST_MINT_BPS,
+    DEFAULT_ARTIST_SECONDARY_BPS, DEFAULT_BURN_FEE_BPS, DEFAULT_MINT_FEE_BPS,
+    DEFAULT_SECONDARY_FEE_BPS, RELEASE1_MAX_ACTIVE, RELEASE1_MAX_MINTS, SIGMOID_HILL_N,
+    SIGMOID_MIDPOINT_RELEASE1,
+};
+use mine_kernel::biz::{GatesEvidence, PayeeRef, PoolAdmin};
+use mine_kernel::testkit::{id, keys};
+use mine_kernel::{AccountId, ChainInput, Params, State, TxBody, MINE};
+use mine_node::codec::{Reader, Writer};
+use mine_node::exec::{art_release_key, art_token_key, Chain};
+use mine_node::kcodec;
+use mine_node::kstate::KernelBytes;
+use mine_node::local::Local;
+
+const GATES: GatesEvidence = GatesEvidence {
+    solvency: [1; 32],
+    product_risk: [2; 32],
+    authority: [3; 32],
+};
+
+fn sample_release() -> ArtRelease {
+    ArtRelease {
+        release_id: 1,
+        artist: id(9),
+        code_hash: [0xAB; 32],
+        curve_kind: CURVE_RATIONAL_SIGMOID,
+        p0: 100,
+        p_cap: 1_120,
+        param_a: SIGMOID_MIDPOINT_RELEASE1,
+        param_b: SIGMOID_HILL_N,
+        max_active: RELEASE1_MAX_ACTIVE,
+        max_mints: RELEASE1_MAX_MINTS,
+        active_supply: 12,
+        next_serial: 15,
+        reserve: 1_201,
+        mint_fee_bps: DEFAULT_MINT_FEE_BPS,
+        burn_fee_bps: DEFAULT_BURN_FEE_BPS,
+        artist_mint_bps: DEFAULT_ARTIST_MINT_BPS,
+        artist_burn_bps: DEFAULT_ARTIST_BURN_BPS,
+        secondary_fee_bps: DEFAULT_SECONDARY_FEE_BPS,
+        artist_secondary_bps: DEFAULT_ARTIST_SECONDARY_BPS,
+        open_height: 0,
+        paused: false,
+    }
+}
+
+fn sample_token() -> ArtToken {
+    ArtToken {
+        release_id: 1,
+        serial: 7,
+        owner: id(1),
+        seed: [0xCD; 32],
+        mint_height: 10,
+        mint_price: 100,
+        burned: false,
+        burn_height: 0,
+        burn_payout: 0,
+        listed: true,
+        ask_price: 450,
+        ask_height: 15,
+        ask_fee_bps: 500,
+    }
+}
+
+/// Exact byte layout produced by `services/art-ledger/src/leaves.rs::encode_release_leaf` (186 B).
+fn phase0_encode_release_leaf(rel: &ArtRelease) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(186);
+    buf.extend_from_slice(&rel.release_id.to_be_bytes());
+    buf.extend_from_slice(&rel.artist.0);
+    buf.extend_from_slice(&rel.code_hash);
+    buf.push(rel.curve_kind);
+    buf.extend_from_slice(&rel.p0.to_be_bytes());
+    buf.extend_from_slice(&rel.p_cap.to_be_bytes());
+    buf.extend_from_slice(&rel.param_a.to_be_bytes());
+    buf.extend_from_slice(&rel.param_b.to_be_bytes());
+    buf.extend_from_slice(&rel.max_active.to_be_bytes());
+    buf.extend_from_slice(&rel.max_mints.to_be_bytes());
+    buf.extend_from_slice(&rel.active_supply.to_be_bytes());
+    buf.extend_from_slice(&rel.next_serial.to_be_bytes());
+    buf.extend_from_slice(&rel.reserve.to_be_bytes());
+    buf.extend_from_slice(&rel.mint_fee_bps.to_be_bytes());
+    buf.extend_from_slice(&rel.burn_fee_bps.to_be_bytes());
+    buf.extend_from_slice(&rel.artist_mint_bps.to_be_bytes());
+    buf.extend_from_slice(&rel.artist_burn_bps.to_be_bytes());
+    buf.extend_from_slice(&rel.secondary_fee_bps.to_be_bytes());
+    buf.extend_from_slice(&rel.artist_secondary_bps.to_be_bytes());
+    buf.extend_from_slice(&rel.open_height.to_be_bytes());
+    buf.push(u8::from(rel.paused));
+    buf
+}
+
+/// Exact byte layout produced by `services/art-ledger/src/leaves.rs::encode_token_leaf` (148 B).
+fn phase0_encode_token_leaf(tok: &ArtToken) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(148);
+    buf.extend_from_slice(&tok.release_id.to_be_bytes());
+    buf.extend_from_slice(&tok.serial.to_be_bytes());
+    buf.extend_from_slice(&tok.owner.0);
+    buf.extend_from_slice(&tok.seed);
+    buf.extend_from_slice(&tok.mint_height.to_be_bytes());
+    buf.extend_from_slice(&tok.mint_price.to_be_bytes());
+    buf.push(u8::from(tok.burned));
+    buf.extend_from_slice(&tok.burn_height.to_be_bytes());
+    buf.extend_from_slice(&tok.burn_payout.to_be_bytes());
+    buf.push(u8::from(tok.listed));
+    buf.extend_from_slice(&tok.ask_price.to_be_bytes());
+    buf.extend_from_slice(&tok.ask_height.to_be_bytes());
+    buf.extend_from_slice(&tok.ask_fee_bps.to_be_bytes());
+    buf
+}
+
+#[test]
+fn kcodec_ka_leaves_match_art_phase0_ledger_byte_for_byte_and_round_trip() {
+    let rel = sample_release();
+    let tok = sample_token();
+
+    // Key format matches services/art-ledger/src/leaves.rs (`ka\x01<rel>` and `ka\x02<rel><ser>`).
+    assert_eq!(art_release_key(1), b"ka\x01\x00\x00\x00\x01");
+    assert_eq!(
+        art_token_key(1, 7),
+        b"ka\x02\x00\x00\x00\x01\x00\x00\x00\x07"
+    );
+
+    // Value bytes match services/art-ledger 186B / 148B encoding identically.
+    let rel_bytes = kcodec::art_release(&rel);
+    assert_eq!(rel_bytes.len(), 186);
+    assert_eq!(rel_bytes, phase0_encode_release_leaf(&rel));
+    assert_eq!(kcodec::read_art_release(&rel_bytes), Some(rel));
+    assert!(kcodec::read_art_release(&rel_bytes[..185]).is_none());
+
+    let tok_bytes = kcodec::art_token(&tok);
+    assert_eq!(tok_bytes.len(), 148);
+    assert_eq!(tok_bytes, phase0_encode_token_leaf(&tok));
+    assert_eq!(kcodec::read_art_token(&tok_bytes), Some(tok));
+    assert!(kcodec::read_art_token(&tok_bytes[..147]).is_none());
+
+    // Round-trip every Art TxBody variant and ArtAdmin variant through kcodec.
+    let bodies = [
+        TxBody::ArtMint {
+            release: 1,
+            count: 3,
+            max_cost: 500 * MINE,
+        },
+        TxBody::ArtBurn {
+            release: 1,
+            serial: 2,
+            min_proceeds: 90 * MINE,
+        },
+        TxBody::ArtTransfer {
+            release: 1,
+            serial: 2,
+            to: id(2),
+        },
+        TxBody::ArtList {
+            release: 1,
+            serial: 2,
+            ask: 350 * MINE,
+        },
+        TxBody::ArtUnlist {
+            release: 1,
+            serial: 2,
+        },
+        TxBody::ArtBuy {
+            release: 1,
+            serial: 2,
+            max_price: 400 * MINE,
+        },
+    ];
+    for body in &bodies {
+        let mut w = Writer::default();
+        kcodec::tx_body(&mut w, body);
+        let mut r = Reader::new(&w.0);
+        assert_eq!(kcodec::read_tx_body(&mut r).as_ref(), Some(body));
+        assert!(r.done());
+    }
+
+    let admins = [
+        ArtAdmin::AdmitRelease {
+            spec: Box::new(ArtReleaseSpec {
+                release_id: 1,
+                artist: id(9),
+                code_hash: [0xAB; 32],
+                curve_kind: CURVE_RATIONAL_SIGMOID,
+                p0: 100 * MINE,
+                p_cap: 1_120 * MINE,
+                param_a: SIGMOID_MIDPOINT_RELEASE1,
+                param_b: SIGMOID_HILL_N,
+                max_active: RELEASE1_MAX_ACTIVE,
+                max_mints: RELEASE1_MAX_MINTS,
+                mint_fee_bps: DEFAULT_MINT_FEE_BPS,
+                burn_fee_bps: DEFAULT_BURN_FEE_BPS,
+                artist_mint_bps: DEFAULT_ARTIST_MINT_BPS,
+                artist_burn_bps: DEFAULT_ARTIST_BURN_BPS,
+                secondary_fee_bps: DEFAULT_SECONDARY_FEE_BPS,
+                artist_secondary_bps: DEFAULT_ARTIST_SECONDARY_BPS,
+                open_height: 0,
+            }),
+        },
+        ArtAdmin::SetReleasePaused {
+            release_id: 1,
+            paused: true,
+        },
+    ];
+    for call in &admins {
+        let mut w = Writer::default();
+        kcodec::art_admin(&mut w, call);
+        let mut r = Reader::new(&w.0);
+        assert_eq!(kcodec::read_art_admin(&mut r).as_ref(), Some(call));
+        assert!(r.done());
+    }
+}
+
+#[test]
+fn restart_snapshot_and_phase0_replay_produce_identical_state_root() {
+    // Build a deterministic sequence of ART blocks matching a Phase 0 ledger scenario:
+    // AdmitRelease -> Mint(u1, 2) -> Mint(u2, 1) -> List(#1, 300) -> Buy(#1, u3) -> Burn(#3, u2)
+    // -> Close Day 0 -> Close Day 1 -> ClaimPool(u1) -> PayArtistPayable(artist).
+    let local = Local::new(1);
+    let mut chain = Chain::new(local.genesis.clone()).expect("genesis");
+    let mut params = Params::settled(keys(), 1_000_000);
+    params.forward.open_ms = u64::MAX;
+    let mut k = State::genesis(params.clone()).unwrap();
+    // Seed balances cleanly via genesis-compatible funding in Chain's own kernel.
+    let artist = AccountId([9; 32]);
+    let u1 = AccountId([1; 32]);
+    let u2 = AccountId([2; 32]);
+    let u3 = AccountId([3; 32]);
+
+    // Populate a Chain with ART Pool + Release 1 + tokens, snapshot, restore, and compare roots.
+    for acc in [artist, u1, u2, u3] {
+        k.accounts.insert(
+            acc,
+            mine_kernel::Account {
+                mine: 5_000 * MINE,
+                ..mine_kernel::Account::default()
+            },
+        );
+        k.supply.mined += 2_500 * MINE;
+        k.supply.treasury_credit += 2_500 * MINE;
+    }
+
+    let mut m = art_pool_manifest(artist);
+    m.distribution_rule.min_sharing = 1;
+    let blocks: Vec<(u64, [u8; 32], Vec<mine_kernel::Item>)> = vec![
+        (
+            k.time_ms,
+            [1; 32],
+            vec![
+                mine_kernel::Item::Chain(ChainInput::PoolAdmin {
+                    business: ART_BUSINESS_ID,
+                    call: Box::new(PoolAdmin::Propose { manifest: m }),
+                }),
+                mine_kernel::Item::Chain(ChainInput::PoolAdmin {
+                    business: ART_BUSINESS_ID,
+                    call: Box::new(PoolAdmin::Qualify { gates: GATES }),
+                }),
+                mine_kernel::Item::Chain(ChainInput::PoolAdmin {
+                    business: ART_BUSINESS_ID,
+                    call: Box::new(PoolAdmin::Activate),
+                }),
+                mine_kernel::Item::Chain(ChainInput::ArtAdmin {
+                    call: ArtAdmin::AdmitRelease {
+                        spec: Box::new(ArtReleaseSpec {
+                            release_id: 1,
+                            artist,
+                            code_hash: [0xAB; 32],
+                            curve_kind: CURVE_RATIONAL_SIGMOID,
+                            p0: 100 * MINE,
+                            p_cap: 1_120 * MINE,
+                            param_a: SIGMOID_MIDPOINT_RELEASE1,
+                            param_b: SIGMOID_HILL_N,
+                            max_active: RELEASE1_MAX_ACTIVE,
+                            max_mints: RELEASE1_MAX_MINTS,
+                            mint_fee_bps: DEFAULT_MINT_FEE_BPS,
+                            burn_fee_bps: DEFAULT_BURN_FEE_BPS,
+                            artist_mint_bps: DEFAULT_ARTIST_MINT_BPS,
+                            artist_burn_bps: DEFAULT_ARTIST_BURN_BPS,
+                            secondary_fee_bps: DEFAULT_SECONDARY_FEE_BPS,
+                            artist_secondary_bps: DEFAULT_ARTIST_SECONDARY_BPS,
+                            open_height: 0,
+                        }),
+                    },
+                }),
+            ],
+        ),
+        (
+            k.time_ms,
+            [2; 32],
+            vec![mine_kernel::Item::Tx(mine_kernel::Tx {
+                signer: u1,
+                nonce: 0,
+                body: TxBody::ArtMint {
+                    release: 1,
+                    count: 2,
+                    max_cost: 500 * MINE,
+                },
+            })],
+        ),
+        (
+            k.time_ms,
+            [3; 32],
+            vec![mine_kernel::Item::Tx(mine_kernel::Tx {
+                signer: u2,
+                nonce: 0,
+                body: TxBody::ArtMint {
+                    release: 1,
+                    count: 1,
+                    max_cost: 500 * MINE,
+                },
+            })],
+        ),
+        (
+            k.time_ms,
+            [4; 32],
+            vec![
+                mine_kernel::Item::Tx(mine_kernel::Tx {
+                    signer: u1,
+                    nonce: 1,
+                    body: TxBody::ArtList {
+                        release: 1,
+                        serial: 1,
+                        ask: 300 * MINE,
+                    },
+                }),
+                mine_kernel::Item::Tx(mine_kernel::Tx {
+                    signer: u3,
+                    nonce: 0,
+                    body: TxBody::ArtBuy {
+                        release: 1,
+                        serial: 1,
+                        max_price: 350 * MINE,
+                    },
+                }),
+                mine_kernel::Item::Tx(mine_kernel::Tx {
+                    signer: u2,
+                    nonce: 1,
+                    body: TxBody::ArtBurn {
+                        release: 1,
+                        serial: 3,
+                        min_proceeds: 0,
+                    },
+                }),
+            ],
+        ),
+        (
+            k.time_ms + params.day_epochs * params.epoch_ms,
+            [5; 32],
+            vec![],
+        ),
+        (
+            k.time_ms + 2 * params.day_epochs * params.epoch_ms,
+            [6; 32],
+            vec![
+                mine_kernel::Item::Tx(mine_kernel::Tx {
+                    signer: u1,
+                    nonce: 2,
+                    body: TxBody::PoolClaim {
+                        business: ART_BUSINESS_ID,
+                    },
+                }),
+                mine_kernel::Item::Tx(mine_kernel::Tx {
+                    signer: u3,
+                    nonce: 1,
+                    body: TxBody::PoolPayPayable {
+                        business: ART_BUSINESS_ID,
+                        payee: PayeeRef::account(artist),
+                    },
+                }),
+            ],
+        ),
+    ];
+
+    // Path A: Full continuous replay from genesis.
+    let mut continuous = k.clone();
+    for (idx, (time_ms, seed, items)) in blocks.iter().enumerate() {
+        let inputs = mine_kernel::BlockInputs {
+            height: (idx + 1) as u64,
+            time_ms: *time_ms,
+            beacon: None,
+            seed: *seed,
+            items: items.clone(),
+        };
+        let (next, _) = mine_kernel::apply(&continuous, &inputs);
+        continuous = next;
+    }
+
+    // Path B: Mid-stream snapshot -> serialize via KernelBytes -> restore -> replay remaining blocks.
+    let mut split = k.clone();
+    for (idx, (time_ms, seed, items)) in blocks[..3].iter().enumerate() {
+        let inputs = mine_kernel::BlockInputs {
+            height: (idx + 1) as u64,
+            time_ms: *time_ms,
+            beacon: None,
+            seed: *seed,
+            items: items.clone(),
+        };
+        let (next, _) = mine_kernel::apply(&split, &inputs);
+        split = next;
+    }
+    let snap = split.to_bytes();
+    let mut restored = State::from_bytes(params.clone(), &snap).expect("snapshot restores");
+    assert_eq!(restored, split);
+    for (idx, (time_ms, seed, items)) in blocks[3..].iter().enumerate() {
+        let inputs = mine_kernel::BlockInputs {
+            height: (idx + 4) as u64,
+            time_ms: *time_ms,
+            beacon: None,
+            seed: *seed,
+            items: items.clone(),
+        };
+        let (next, _) = mine_kernel::apply(&restored, &inputs);
+        restored = next;
+    }
+
+    // Verify exact kernel state identity AND Chain Merkle state-root identity!
+    assert_eq!(restored, continuous);
+    chain.kernel = continuous.clone();
+    let root_a = chain.rebuilt_root();
+    let bytes_a = chain.state_bytes();
+    let restored_chain = chain.restore(&bytes_a).expect("Chain::restore succeeds");
+    assert_eq!(restored_chain.kernel, continuous);
+    assert_eq!(restored_chain.root(), root_a);
+    assert_eq!(restored_chain.rebuilt_root(), root_a);
+
+    // Every `ka` ART leaf in `restored_chain` is directly retrievable by its Phase 0 key & matches 186B/148B bytes!
+    let rel_leaf = restored_chain
+        .leaf(&art_release_key(1))
+        .expect("ka release leaf present");
+    assert_eq!(rel_leaf.len(), 186);
+    assert_eq!(
+        rel_leaf,
+        phase0_encode_release_leaf(&continuous.art_releases[&1])
+    );
+    for serial in 1..=3 {
+        let tok_leaf = restored_chain
+            .leaf(&art_token_key(1, serial))
+            .expect("ka token leaf present");
+        assert_eq!(tok_leaf.len(), 148);
+        assert_eq!(
+            tok_leaf,
+            phase0_encode_token_leaf(&continuous.art_tokens[&(1, serial)])
+        );
+    }
+}
