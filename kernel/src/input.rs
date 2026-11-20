@@ -303,6 +303,14 @@ pub enum TxBody {
         /// How much.
         amount: Amount,
     },
+    /// Permissionlessly push an accrued business-pool payable to its frozen custody owner
+    /// (`docs/build/RAKE.md` D4, D-224 K8; `FwdPayOut` pattern).
+    PoolPayPayable {
+        /// The pool.
+        business: BusinessId,
+        /// The payee reference whose accrued balance is drained.
+        payee: crate::biz::PayeeRef,
+    },
 }
 
 /// What the table layer asks of the kernel. It can name a lobby, a seat key and a table, and it can

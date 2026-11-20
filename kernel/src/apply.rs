@@ -117,6 +117,8 @@ pub enum Key {
     BizReceipt(crate::biz::ReceiptKey),
     /// A product's window bucket, in `State::biz_windows`.
     BizWindow(crate::types::BusinessId, crate::types::ProductId, u64),
+    /// A match's rake sums and records, in `State::biz_matches`.
+    BizMatch(crate::types::BusinessId, crate::types::ProductId, u64),
     /// Everything else: the clock, the supply, the rule-bound accounts, the parameters, the
     /// latches, the pool, the bank, the day's sums, the ladder, the notices and the sets. The
     /// height is among them, so every block that is not refused whole changes this leaf.
@@ -164,6 +166,7 @@ pub fn apply_tracked(s: &mut State, inputs: &BlockInputs) -> (Vec<Effect>, Vec<K
     s.biz_payables.record();
     s.biz_receipts.record();
     s.biz_windows.record();
+    s.biz_matches.record();
     let house_was = s.house;
     let hearth_was = s.hearth;
     let forward_was = (s.forward.clone(), s.rewards);
@@ -279,6 +282,12 @@ pub fn apply_tracked(s: &mut State, inputs: &BlockInputs) -> (Vec<Effect>, Vec<K
             .changed()
             .into_iter()
             .map(|(b, p, w)| Key::BizWindow(b, p, w)),
+    );
+    changed.extend(
+        s.biz_matches
+            .changed()
+            .into_iter()
+            .map(|(b, p, m)| Key::BizMatch(b, p, m)),
     );
     if hearth_was != s.hearth {
         changed.push(Key::Hearth);
@@ -899,6 +908,9 @@ fn carry_out(s: &mut State, tx: &Tx, signed: Signed, fx: &mut Vec<Effect>) -> Re
         }
         TxBody::PoolFund { business, amount } => {
             crate::biz::fund(s, *business, who, *amount, fx)
+        }
+        TxBody::PoolPayPayable { business, payee } => {
+            crate::biz::pay_payable(s, *business, *payee, fx)
         }
     }
 }

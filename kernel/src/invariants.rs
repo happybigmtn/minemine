@@ -420,6 +420,20 @@ fn check_biz(s: &State) -> Result<(), Breach> {
             return Err(Breach::Biz("a receipt names a pool that is not there"));
         }
     }
+    // A match's sums never exceed its charged rake, and its records' attributed shares sum
+    // to the running total (RAKE §5.3).
+    for (key, m) in &s.biz_matches {
+        if !s.biz_pools.contains_key(&key.0) {
+            return Err(Breach::Biz("a match names a pool that is not there"));
+        }
+        if m.attributed > m.fees || m.fees > m.charged {
+            return Err(Breach::Biz("a match's attribution exceeds funded fees or fees exceed charged rake"));
+        }
+        let sum = m.records.iter().fold(0u128, |a, r| add(a, r.attributed));
+        if sum != m.attributed {
+            return Err(Breach::Biz("a match's records do not sum to its attributed total"));
+        }
+    }
     Ok(())
 }
 
@@ -1479,6 +1493,24 @@ pub fn check_block(before: &State, after: &State, effects: &[Effect]) -> Result<
     for (key, was) in &before.biz_receipts {
         if after.biz_receipts.get(key) != Some(was) {
             return Err(Breach::Biz("a receipt was rewritten"));
+        }
+    }
+    // A match's sums only grow and its records only append (RAKE §2.1 receipt semantics).
+    for (key, was) in &before.biz_matches {
+        let Some(now) = after.biz_matches.get(key) else {
+            return Err(Breach::Biz("a match vanished"));
+        };
+        if now.charged != was.charged
+            || now.attributed < was.attributed
+            || now.fees < was.fees
+            || now.records.len() < was.records.len()
+            || was
+                .records
+                .iter()
+                .enumerate()
+                .any(|(i, r)| now.records.get(i) != Some(r))
+        {
+            return Err(Breach::Biz("a match's sums went back or a record was rewritten"));
         }
     }
 

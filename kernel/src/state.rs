@@ -998,6 +998,8 @@ pub struct State {
     pub biz_receipts: Map<crate::biz::ReceiptKey, crate::biz::Receipt>,
     /// Worst case admitted per product per window, by pool, product and window.
     pub biz_windows: Map<(BusinessId, ProductId, u64), Amount>,
+    /// Rake attribution running sums and records, by pool, product and match (RAKE §5.3).
+    pub biz_matches: Map<(BusinessId, ProductId, u64), crate::biz::MatchRake>,
 }
 
 impl State {
@@ -1110,6 +1112,7 @@ impl State {
             biz_payables: Map::new(),
             biz_receipts: Map::new(),
             biz_windows: Map::new(),
+            biz_matches: Map::new(),
             params,
         };
         crate::forward::genesis(&mut state);

@@ -206,6 +206,13 @@ impl Sim {
         self.check();
     }
 
+    /// One block carrying exactly these items, applied as a validator applies them — for the
+    /// kernel items (pool calls, admin) no table-layer call produces.
+    pub fn items(&mut self, items: Vec<Item>) -> Vec<Effect> {
+        self.raw_block(items);
+        self.effects.clone()
+    }
+
     pub fn check(&self) {
         invariants::check_state(&self.kernel).expect("the kernel's invariants hold");
         assert!(self.tables.consistent());

@@ -240,6 +240,11 @@ impl HandState {
         }
     }
 
+    /// Whether all three flop board cards (`{4, 5, 6}`) were publicly revealed ("no flop, no drop").
+    pub fn flop_seen(&self) -> bool {
+        [4u8, 5, 6].iter().all(|p| self.revealed.contains_key(p))
+    }
+
     /// Extend `h` for the closing phase, then move to `phase`.
     pub fn enter(&mut self, phase: Phase) {
         let tag = self.tag();

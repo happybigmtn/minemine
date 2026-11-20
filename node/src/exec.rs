@@ -396,6 +396,11 @@ fn kernel_key(key: &KernelKey) -> Vec<u8> {
             rest.extend_from_slice(&w.to_be_bytes());
             biz_key(*b, b'w', &rest)
         }
+        KernelKey::BizMatch(b, p, m) => {
+            let mut rest = p.0.to_be_bytes().to_vec();
+            rest.extend_from_slice(&m.to_be_bytes());
+            biz_key(*b, b'm', &rest)
+        }
         KernelKey::Globals => b"kg".to_vec(),
     }
 }
@@ -475,6 +480,9 @@ fn kernel_leaf(k: &Kernel, key: &KernelKey) -> Option<Vec<u8>> {
             .biz_windows
             .get(&(*b, *p, *w))
             .map(|v| kcodec::amount_leaf(*v)),
+        KernelKey::BizMatch(b, p, m) => {
+            k.biz_matches.get(&(*b, *p, *m)).map(kcodec::biz_match)
+        }
         KernelKey::Globals => Some(kcodec::globals(k)),
     }
 }
@@ -1424,6 +1432,11 @@ impl Chain {
             rest.extend_from_slice(&w.to_be_bytes());
             (biz_key(*b, b'w', &rest), kcodec::amount_leaf(*v))
         }));
+        out.extend(k.biz_matches.iter().map(|((b, p, n), m)| {
+            let mut rest = p.0.to_be_bytes().to_vec();
+            rest.extend_from_slice(&n.to_be_bytes());
+            (biz_key(*b, b'm', &rest), kcodec::biz_match(m))
+        }));
         for key in self.houses.leaf_keys() {
             if let Some(value) = self.houses.leaf(&key) {
                 out.push((house_key(&key), value));
@@ -1625,6 +1638,16 @@ impl Chain {
                             u64::from_be_bytes(tail[4..].try_into().ok()?),
                         ))
                         .map(|v| kcodec::amount_leaf(*v)),
+                    b'm' if tail.len() == 12 => k
+                        .biz_matches
+                        .get(&(
+                            b,
+                            mine_kernel::ProductId(u32::from_be_bytes(
+                                tail[..4].try_into().ok()?,
+                            )),
+                            u64::from_be_bytes(tail[4..].try_into().ok()?),
+                        ))
+                        .map(kcodec::biz_match),
                     _ => None,
                 }
             }

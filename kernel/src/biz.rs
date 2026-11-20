@@ -19,7 +19,7 @@ use crate::{
     },
     state::State,
     store::Map,
-    types::{AccountId, Asset, BusinessId, GameId, ProductId},
+    types::{AccountId, Asset, BusinessId, GameId, Lobby, Payee, ProductId},
     Amount, Effect, Refusal,
 };
 
@@ -111,9 +111,20 @@ pub enum RevenueSource {
     Grant,
 }
 
-/// What the ownership asset represents (spec §1.4).
+/// What the ownership asset represents (spec §1.4; RAKE D7): its kind, and whether units may
+/// move between accounts — `[OPEN]` (K3). No transfer path exists yet, so `transferable`
+/// records intent only.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum OwnershipAsset {
+pub struct OwnershipAsset {
+    /// What units entitle to.
+    pub kind: AssetKind,
+    /// Whether units may transfer between accounts once a ruling lands a transfer path.
+    pub transferable: bool,
+}
+
+/// The kinds an ownership asset may take (spec §1.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AssetKind {
     /// Units entitle to distributions and may vote in governance.
     Voting,
     /// Units entitle to distributions only.
@@ -217,6 +228,9 @@ pub struct EligibilityRule {
     /// Closes a unit waits before it joins the supply: `house.rs`'s one-day delay generalised.
     /// At least 1 (`manifest.check` gate 9).
     pub delay_closes: u64,
+    /// Whether eligible units also require the account to hold a stake — the K3/B1 slot
+    /// (RAKE D7). No eligibility gate reads it yet.
+    pub staking_required: bool,
 }
 
 /// One edge of a tiered share: for the equity band starting at `from` and ending at the next
@@ -293,6 +307,22 @@ pub enum ClaimStyle {
     DeferredFunded,
 }
 
+/// How a product attributes its rake to its participants (RAKE §2.3): declared at admission
+/// with its `rules_hash` and recorded on every `RakeAttribution` it produces.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum AttributionFormat {
+    /// Tournaments and fixed-fee entries: the participant's actual fee, prize contribution
+    /// excluded.
+    Entry,
+    /// Cash-style pot games: `apportion(charged, weights)` over each seat's contribution into
+    /// the raked pot — poker-hu's format.
+    PotWeighted,
+    /// Generic buy-in games: whatever the product's pinned settlement rule computes, provided
+    /// it replays from the settlement record alone.
+    #[default]
+    Settlement,
+}
+
 /// A product the pool admits (spec §1.8): its id, its claim style, whether it is open, and the
 /// rules hash the settlement module presents under.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -305,6 +335,8 @@ pub struct ProductEntry {
     pub open: bool,
     /// The rules hash the product's settlement module was qualified under.
     pub rules_hash: [u8; 32],
+    /// The §2.3 rule its rake reports attribute under.
+    pub attribution: AttributionFormat,
 }
 
 /// How a product joins the registry (spec §1.8).
@@ -497,10 +529,18 @@ impl PoolManifest {
         Ok(())
     }
 
-    /// Whether the manifest's registry admits obligations at all (any declared product or an
-    /// authority-rule registry). Used only by the empty-registry static check above.
+    /// Whether the manifest obliges at all: it declares an obligation-kind revenue source, so
+    /// its registry must name at least one product or allowlist entry at proposal — an obliging
+    /// pool with an empty registry can never settle anything. Used only by the static check
+    /// above (RAKE D6: reachable for `AuthorityOnly`, whose products may still join later by
+    /// admission).
     fn is_obliging(&self) -> bool {
-        false
+        self.revenue_sources.iter().any(|r| {
+            matches!(
+                r,
+                RevenueSource::ObligationFees { .. } | RevenueSource::ObligationNet { .. }
+            )
+        })
     }
 }
 
@@ -578,14 +618,20 @@ impl Default for PoolManifest {
             keep_versions: 0,
             revenue_sources: Vec::new(),
             custody_accounts: CustodyMap::default(),
-            ownership_asset: OwnershipAsset::EconomicOnly,
+            ownership_asset: OwnershipAsset {
+                kind: AssetKind::EconomicOnly,
+                transferable: false,
+            },
             issuance_rule: IssuanceRule {
                 timing: IssuanceTiming::AtSettle,
                 basis: IssuanceBasis::ExpectedCost,
                 rate: Rate { num: 0, den: 1 },
                 curve: None,
             },
-            eligibility_rule: EligibilityRule { delay_closes: 1 },
+            eligibility_rule: EligibilityRule {
+                delay_closes: 1,
+                staking_required: false,
+            },
             distribution_rule: DistributionRule {
                 floor: 0,
                 share: ShareRule::Flat(Rate { num: 0, den: 1 }),
@@ -765,6 +811,64 @@ pub struct Receipt {
     pub kind: RevenueSource,
 }
 
+// ---- The rake attribution records (RAKE §2) ----
+
+/// The settlement's attribution claim for one activity (RAKE §5.1): the pool verifies the
+/// sums, the product attests the provenance. Carried on `PoolCall::SettleActivity`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RakeReport {
+    /// The product's match the activity belongs to; shares never cross it.
+    pub match_id: u64,
+    /// This participant's attributed share of `charged`.
+    pub attributed: Amount,
+    /// The activity's whole charged rake; identical across the match's reports.
+    pub charged: Amount,
+}
+
+/// One participant's immutable attribution record (RAKE §2.1): written when the obligation
+/// settles, never revised — receipt semantics.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RakeAttribution {
+    /// The pool.
+    pub business: BusinessId,
+    /// The product the activity settled under.
+    pub product: ProductId,
+    /// The product's match id the activity belongs to.
+    pub match_id: u64,
+    /// The participant the share attributes to.
+    pub account: AccountId,
+    /// The product's declared format, recorded for audit — the pool assigns it, the report
+    /// cannot claim another.
+    pub format: AttributionFormat,
+    /// The attributed share.
+    pub attributed: Amount,
+    /// The match's charged rake.
+    pub charged: Amount,
+    /// The policy version the obligation settled under.
+    pub policy_version: u32,
+    /// The block height it settled at.
+    pub height: u64,
+    /// The item's index in that block.
+    pub item: u32,
+}
+
+/// The per-match running sums (RAKE §5.3): `charged`, `attributed` and `fees` accumulate as
+/// each participant's obligation settles; the match completes when `attributed` reaches
+/// `charged`, at which point `fees` must also have reached it. The records ride the same
+/// leaf — each appended once, in settle order (the spec's `MatchRake { charged, attributed,
+/// fees }` plus its records).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MatchRake {
+    /// The match's charged rake, set by the first report and identical after.
+    pub charged: Amount,
+    /// Σ `attributed` over the match's settled reports.
+    pub attributed: Amount,
+    /// Σ fee legs over the match's settled reports.
+    pub fees: Amount,
+    /// The participants' records, in settle order.
+    pub records: Vec<RakeAttribution>,
+}
+
 // ---- The items' payloads (spec §6) ----
 
 /// The terms an obligation opens under: escrowed, gates charged, frozen at accept (spec §4.1).
@@ -804,6 +908,9 @@ pub enum PoolCall {
         returned: Amount,
         /// The fee legs.
         fees: Vec<FeeLeg>,
+        /// The rake attribution report (RAKE §5.1): present iff the activity bears rake —
+        /// a waived, refunded or unmatched activity carries `None`.
+        rake: Option<RakeReport>,
     },
     /// Record a revenue receipt (spec §4.1); identical re-presentation is idempotent.
     RecordRevenue {
@@ -814,6 +921,19 @@ pub enum PoolCall {
     RefundObligation {
         /// The obligation number.
         obligation: u64,
+    },
+    /// Seat from an `s.holds` hold (RAKE D8): the held buy-in escrows as `locked` in one
+    /// transition — release and accept together, so a hold can never be double-spent or
+    /// stranded between items. `terms.locked` must equal the hold's amount.
+    AcceptFromHold {
+        /// The lobby the hold sits in.
+        lobby: Lobby,
+        /// The hold's key.
+        key: AccountId,
+        /// The product.
+        product: ProductId,
+        /// The terms it opens under.
+        terms: AcceptTerms,
     },
 }
 
@@ -873,6 +993,13 @@ pub enum PoolAdmin {
     },
     /// `WindingDown → Retired` once no obligation is open and the queue is empty.
     Retire,
+    /// Drain a payable to its payee's custody entry owner (RAKE D4): the K8 payee set stays
+    /// open — the mechanism pays whatever `custody_accounts` names as the `Payable` entry's
+    /// owner; an entry with no owner (a sink) refuses.
+    PayPayable {
+        /// The payee the fee legs booked.
+        payee: PayeeRef,
+    },
 }
 
 // ---- Internal helpers ----
@@ -1137,6 +1264,11 @@ fn issue(
                 .saturating_add(fraction / SCALE);
             curve.issued(a.cum_basis).saturating_sub(curve.issued(old_cum))
         }
+        (IssuanceBasis::AttributedRevenue, _) => {
+            // Keep the reported basis, but carry fractional units at the obligation's frozen rate.
+            a.cum_basis = a.cum_basis.saturating_add(basis);
+            rate_issue(&mut a, rule.rate.num, rule.rate.den, basis, frac)
+        }
         _ => rate_issue(&mut a, rule.rate.num, rule.rate.den, basis, frac),
     };
     if units > 0 {
@@ -1212,6 +1344,53 @@ pub fn accept(
     product: ProductId,
     terms: AcceptTerms,
 ) -> Result<u64, Refusal> {
+    accept_inner(s, b, who, product, terms, None)
+}
+
+/// `biz::accept_from_hold` (RAKE D8): the obligation opens on a hold's escrowed buy-in —
+/// the hold is released and the accept lands in the same item, so the money can never be
+/// spent twice or stranded. The hold's owner becomes the obligation's account; a hold with
+/// bound MINE refuses (obligations escrow ordinary MINE only — bound has no obligation
+/// form), a bot-held hold refuses (no self-funded loop, RAKE §2.4), and
+/// `terms.locked` must equal the hold's amount exactly.
+pub fn accept_from_hold(
+    s: &mut State,
+    b: BusinessId,
+    lobby: Lobby,
+    key: AccountId,
+    product: ProductId,
+    terms: AcceptTerms,
+) -> Result<u64, Refusal> {
+    let Some(hold) = s.holds.get(&(lobby, key)).copied() else {
+        return Err(Refusal::NotHeld);
+    };
+    if hold.bound > 0 {
+        return Err(Refusal::NotAllowed);
+    }
+    let who = match hold.payee {
+        Payee::Account(id) => id,
+        Payee::Session(k) | Payee::Mandate(k) => s
+            .sessions
+            .get(&k)
+            .map(|x| x.owner)
+            .ok_or(Refusal::NotAllowed)?,
+        Payee::Bots => return Err(Refusal::NotAllowed),
+    };
+    if terms.locked != hold.amount {
+        return Err(Refusal::BadParam);
+    }
+    accept_inner(s, b, who, product, terms, Some((lobby, key)))
+}
+
+/// `accept`'s body; `hold` names the `(lobby, key)` whose escrow replaces the `debit`.
+fn accept_inner(
+    s: &mut State,
+    b: BusinessId,
+    who: AccountId,
+    product: ProductId,
+    terms: AcceptTerms,
+    hold: Option<(Lobby, AccountId)>,
+) -> Result<u64, Refusal> {
     let AcceptTerms {
         locked,
         worst,
@@ -1248,7 +1427,17 @@ pub fn accept(
         .manifest
         .revenue_sources
         .contains(&RevenueSource::ObligationFees { product });
-    s.debit(who, locked)?;
+    match hold {
+        Some(h) => {
+            let removed = s.holds.remove(&h).ok_or(Refusal::NotHeld)?;
+            if let Payee::Session(k) | Payee::Mandate(k) = removed.payee {
+                if let Some(session) = s.sessions.get_mut(&k) {
+                    session.open = session.open.saturating_sub(1);
+                }
+            }
+        }
+        None => s.debit(who, locked)?,
+    }
     let (id, policy_version, issuance_rule, delay_closes) = {
         let p = s.biz_pools.get_mut(&b).unwrap();
         let id = p.next_obligation;
@@ -1342,6 +1531,7 @@ fn settle(
     obligation: u64,
     returned: Amount,
     fees: &[FeeLeg],
+    rake: Option<RakeReport>,
     fx: &mut Vec<Effect>,
 ) -> Result<(), Refusal> {
     let Some(p) = s.biz_pools.get(&b) else {
@@ -1391,6 +1581,7 @@ fn settle(
         let from_escrow = leg.amount.min(escrow_left);
         escrow_left -= from_escrow;
         match leg.payee {
+            None if from_escrow < leg.amount => return Err(Refusal::SplitDoesNotAddUp),
             None => vault_fees = add(vault_fees, from_escrow),
             Some(_) => pool_funded = add(pool_funded, leg.amount - from_escrow),
         }
@@ -1401,6 +1592,38 @@ fn settle(
         let p = s.biz_pools.get(&b).unwrap();
         if pool_funded > add(p.backing, revenue) {
             return Err(Refusal::PoolNotFunded);
+        }
+    }
+    // Only fees actually funded by player escrow (not drawn from pool backing) count toward
+    // attributed rake — returning principal while pool backing funds a payable can never mint
+    // ownership as independently paid participation (Issue 06 / RAKE §2.4).
+    let escrow_funded_fees = fees_total - pool_funded;
+    // RAKE D2: the attribution report's match sums must add up — `charged` identical
+    // across the match's reports, `Σ attributed ≤ charged`, `Σ fees ≤ charged`, and the
+    // settle that completes `Σ attributed == charged` must also complete `Σ fees`.
+    if let Some(r) = rake {
+        let key = (b, ob.product, r.match_id);
+        let m = s.biz_matches.get(&key);
+        if let Some(m) = m {
+            if r.charged != m.charged {
+                return Err(Refusal::ConflictingReceipt);
+            }
+        }
+        let charged = m.map_or(r.charged, |m| m.charged);
+        let attributed = m
+            .map_or(0, |m| m.attributed)
+            .checked_add(r.attributed)
+            .ok_or(Refusal::SplitDoesNotAddUp)?;
+        let match_fees = m
+            .map_or(0, |m| m.fees)
+            .checked_add(escrow_funded_fees)
+            .ok_or(Refusal::SplitDoesNotAddUp)?;
+        // A partial match may issue only against escrow-funded fees already paid by its settlements.
+        if attributed > match_fees || match_fees > charged {
+            return Err(Refusal::SplitDoesNotAddUp);
+        }
+        if attributed == charged && match_fees != charged {
+            return Err(Refusal::SplitDoesNotAddUp);
         }
     }
     // Obligation leaf out first: any later failure would have to roll the escrow back.
@@ -1508,7 +1731,9 @@ fn settle(
                 (ob.basis, ob.basis_frac)
             }
             IssuanceBasis::SettledLoss => (margin, 0),
-            IssuanceBasis::AttributedRevenue => (revenue, 0),
+            // D1: the basis is the report's attributed share (0 when the activity bears no
+            // rake), never the pool's raw revenue and never elapsed time.
+            IssuanceBasis::AttributedRevenue => (rake.map_or(0, |r| r.attributed), 0),
         };
         // `AtPeriodClose` books the units into the period that is still open when the settle
         // runs plus one — they mint as it closes (spec §1.5).
@@ -1539,6 +1764,41 @@ fn settle(
             },
         },
     );
+    // RAKE D2: the match's running sums and this participant's immutable record, written in
+    // the same transition as the settlement they describe.
+    if let Some(r) = rake {
+        let key = (b, ob.product, r.match_id);
+        let mut m = s.biz_matches.get(&key).cloned().unwrap_or_default();
+        m.charged = r.charged;
+        m.attributed = add(m.attributed, r.attributed);
+        m.fees = add(m.fees, escrow_funded_fees);
+        let format = s
+            .biz_products
+            .get(&(b, ob.product))
+            .map(|e| e.attribution)
+            .unwrap_or_default();
+        m.records.push(RakeAttribution {
+            business: b,
+            product: ob.product,
+            match_id: r.match_id,
+            account: ob.account,
+            format,
+            attributed: r.attributed,
+            charged: r.charged,
+            policy_version: ob.policy_version,
+            height: s.height,
+            item,
+        });
+        s.biz_matches.insert(key, m);
+        fx.push(Effect::PoolAttributed {
+            business: b,
+            product: ob.product,
+            match_id: r.match_id,
+            account: ob.account,
+            attributed: r.attributed,
+            charged: r.charged,
+        });
+    }
     fx.push(Effect::PoolSettled {
         business: b,
         obligation,
@@ -1596,8 +1856,12 @@ fn record_revenue(s: &mut State, b: BusinessId, item: u32, receipt: Receipt, fx:
     // Obligation-bound revenue is accepted wherever settlement is; standalone receipts in the
     // active state only (spec §6.2).
     // A receipt exists only for a settled activity (spec §3.2.1): while its obligation leaf
-    // stands the activity is not terminal; its settlement writes the receipt itself.
-    if s.biz_obligations.contains_key(&(b, receipt.key.activity)) {
+    // stands the activity is not terminal; its settlement writes the receipt itself. The
+    // activity-id space is per product (RAKE D5): an obligation of another product with the
+    // same number does not bar this receipt.
+    if s.biz_obligations.iter().any(|((bb, _), o)| {
+        *bb == b && o.product == receipt.key.product && o.activity == receipt.key.activity
+    }) {
         return Err(Refusal::NotAllowed);
     }
     if p.manifest.lifecycle.state != PoolState::Active {
@@ -1619,6 +1883,13 @@ fn record_revenue(s: &mut State, b: BusinessId, item: u32, receipt: Receipt, fx:
         if product != receipt.key.product || !s.biz_products.contains_key(&(b, product)) {
             return Err(Refusal::NoSuchProduct);
         }
+    }
+    // RAKE D5: a `TableRake` receipt's `key.product` names the product the game maps to —
+    // it must be admitted, as the obligation kinds' products are.
+    if matches!(receipt.kind, RevenueSource::TableRake { .. })
+        && !s.biz_products.contains_key(&(b, receipt.key.product))
+    {
+        return Err(Refusal::NoSuchProduct);
     }
     if receipt.asset != Asset::Mine {
         return Err(Refusal::NotAllowed);
@@ -1923,9 +2194,16 @@ pub fn call(s: &mut State, b: BusinessId, item: u32, call: PoolCall, fx: &mut Ve
             obligation,
             returned,
             fees,
-        } => settle(s, b, item, obligation, returned, &fees, fx),
+            rake,
+        } => settle(s, b, item, obligation, returned, &fees, rake, fx),
         PoolCall::RecordRevenue { receipt } => record_revenue(s, b, item, receipt, fx),
         PoolCall::RefundObligation { obligation } => give_back(s, b, obligation, fx),
+        PoolCall::AcceptFromHold {
+            lobby,
+            key,
+            product,
+            terms,
+        } => accept_from_hold(s, b, lobby, key, product, terms).map(|_| ()),
     }
 }
 
@@ -1971,6 +2249,7 @@ pub fn admin(s: &mut State, b: BusinessId, item: u32, call: PoolAdmin, fx: &mut 
                         claim_style: ClaimStyle::AtSettle,
                         open: true,
                         rules_hash: [0; 32],
+                        attribution: AttributionFormat::Settlement,
                     },
                 );
             }
@@ -2032,8 +2311,10 @@ pub fn admin(s: &mut State, b: BusinessId, item: u32, call: PoolAdmin, fx: &mut 
             ) {
                 return Err(Refusal::PoolNotActive);
             }
+            // Payables refer to custody entries by ordinal; the declared map is structural.
             if manifest.business_id != b
                 || manifest.policy_version != p.manifest.policy_version + 1
+                || manifest.custody_accounts != p.manifest.custody_accounts
             {
                 return Err(Refusal::PoolAdmission);
             }
@@ -2250,5 +2531,46 @@ pub fn admin(s: &mut State, b: BusinessId, item: u32, call: PoolAdmin, fx: &mut 
             });
             Ok(())
         }
+        PoolAdmin::PayPayable { payee } => pay_payable(s, b, payee, fx),
     }
+}
+
+/// Permissionless payable drain (D-224 K8 + PS04): anyone may push accrued `biz_payables` to
+/// the payee's frozen custody owner (`FwdPayOut` pattern). Custody accounts are immutable
+/// across manifest amendments (PS04), so accrued destinations can never be redirected.
+/// Ownerless sinks refuse rather than guess.
+pub fn pay_payable(
+    s: &mut State,
+    b: BusinessId,
+    payee: PayeeRef,
+    fx: &mut Vec<Effect>,
+) -> Result<(), Refusal> {
+    let Some(p) = s.biz_pools.get(&b) else {
+        return Err(Refusal::NoSuchPool);
+    };
+    let owed = s.biz_payables.get(&(b, payee)).copied().unwrap_or(0);
+    if owed == 0 {
+        return Err(Refusal::ZeroAmount);
+    }
+    let owner = p
+        .manifest
+        .custody_accounts
+        .entries
+        .iter()
+        .filter(|e| e.compartment == CompartmentId::Payable)
+        .nth(payee.kind as usize)
+        .and_then(|e| e.owner)
+        .ok_or(Refusal::NotAllowed)?;
+    s.biz_payables.remove(&(b, payee));
+    let p = s.biz_pools.get_mut(&b).unwrap();
+    p.payables_unpaid = sub(p.payables_unpaid, owed);
+    p.paid = add(p.paid, owed);
+    s.credit_winnings(owner, owed);
+    fx.push(Effect::PoolPayable {
+        business: b,
+        payee,
+        account: owner,
+        amount: owed,
+    });
+    Ok(())
 }

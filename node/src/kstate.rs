@@ -225,6 +225,13 @@ impl KernelBytes for State {
             w.u64(*n);
             w.u128(*v);
         }
+        w.count(self.biz_matches.len());
+        for ((b, p, n), m) in &self.biz_matches {
+            w.u32(b.0);
+            w.u32(p.0);
+            w.u64(*n);
+            w.bytes(&kcodec::biz_match(m));
+        }
         w.0
     }
 
@@ -425,6 +432,16 @@ impl KernelBytes for State {
                     r.u64()?,
                 ),
                 r.u128()?,
+            );
+        }
+        for _ in 0..r.count_of(12)? {
+            s.biz_matches.insert(
+                (
+                    mine_kernel::BusinessId(r.u32()?),
+                    mine_kernel::ProductId(r.u32()?),
+                    r.u64()?,
+                ),
+                kcodec::read_biz_match(r.bytes()?)?,
             );
         }
         r.done().then_some(s)
