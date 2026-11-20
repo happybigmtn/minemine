@@ -131,6 +131,18 @@ fn leaves_that_differ(before: &State, after: &State) -> BTreeSet<Key> {
     if before.hearth != after.hearth {
         keys.insert(Key::Hearth);
     }
+    differing(
+        &before.art_releases,
+        &after.art_releases,
+        Key::ArtRelease,
+        &mut keys,
+    );
+    differing(
+        &before.art_tokens,
+        &after.art_tokens,
+        |(r, s)| Key::ArtToken(r, s),
+        &mut keys,
+    );
     // Everything not kept by key: the two states with their keyed collections made equal.
     let mut rest = after.clone();
     rest.accounts = before.accounts.clone();
@@ -157,6 +169,8 @@ fn leaves_that_differ(before: &State, after: &State) -> BTreeSet<Key> {
     rest.house_pools = before.house_pools.clone();
     rest.house_days = before.house_days.clone();
     rest.hearth = before.hearth;
+    rest.art_releases = before.art_releases.clone();
+    rest.art_tokens = before.art_tokens.clone();
     if rest != *before {
         keys.insert(Key::Globals);
     }

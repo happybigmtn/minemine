@@ -1000,6 +1000,16 @@ pub struct State {
     pub biz_windows: Map<(BusinessId, ProductId, u64), Amount>,
     /// Rake attribution running sums and records, by pool, product and match (RAKE §5.3).
     pub biz_matches: Map<(BusinessId, ProductId, u64), crate::biz::MatchRake>,
+    /// Curated ART releases (`art.rs`), by `release_id` (`kcodec` namespace `ka`).
+    pub art_releases: Map<u32, crate::art::ArtRelease>,
+    /// Serialized ART editions (live and permanently burned tombstones), by `(release_id, serial)`.
+    pub art_tokens: Map<(u32, u32), crate::art::ArtToken>,
+    /// Pending in-block ART mint orders cleared uniformly at block end. Empty between blocks.
+    pub art_mint_batch: Vec<crate::art::ArtMintOrder>,
+    /// Pending in-block ART burn orders cleared uniformly at block end. Empty between blocks.
+    pub art_burn_batch: Vec<crate::art::ArtBurnOrder>,
+    /// Pending in-block secondary P2P ART buy bids cleared at block end. Empty between blocks.
+    pub art_buy_batch: Vec<crate::art::ArtBuyOrder>,
 }
 
 impl State {
@@ -1113,6 +1123,11 @@ impl State {
             biz_receipts: Map::new(),
             biz_windows: Map::new(),
             biz_matches: Map::new(),
+            art_releases: Map::new(),
+            art_tokens: Map::new(),
+            art_mint_batch: Vec::new(),
+            art_burn_batch: Vec::new(),
+            art_buy_batch: Vec::new(),
             params,
         };
         crate::forward::genesis(&mut state);

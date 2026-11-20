@@ -311,6 +311,60 @@ pub enum TxBody {
         /// The payee reference whose accrued balance is drained.
         payee: crate::biz::PayeeRef,
     },
+    /// Mint `count` (`1..=4`) editions from a curated ART bonding curve in this block's uniform
+    /// batch (`docs/design/ART-VERTICAL.md` §4.2).
+    ArtMint {
+        /// The curated release id.
+        release: u32,
+        /// Number of editions to mint (`1..=4`).
+        count: u8,
+        /// Maximum gross MINE to spend (slippage guard; surplus refunded on clearing).
+        max_cost: Amount,
+    },
+    /// Permanently burn an owned, live, unlisted ART edition back to the curve reserve in this
+    /// block's uniform batch.
+    ArtBurn {
+        /// The curated release id.
+        release: u32,
+        /// The edition serial to retire permanently.
+        serial: u32,
+        /// Minimum net MINE proceeds acceptable (slippage guard).
+        min_proceeds: Amount,
+    },
+    /// Transfer an owned, live, unlisted ART edition directly to `to`.
+    ArtTransfer {
+        /// The curated release id.
+        release: u32,
+        /// The edition serial.
+        serial: u32,
+        /// The recipient account.
+        to: AccountId,
+    },
+    /// List an owned, live ART edition for P2P sale at fixed ask price `ask` (100-block cooldown).
+    ArtList {
+        /// The curated release id.
+        release: u32,
+        /// The edition serial.
+        serial: u32,
+        /// Fixed ask price in MINE.
+        ask: Amount,
+    },
+    /// Cancel an active P2P listing on an owned ART edition.
+    ArtUnlist {
+        /// The curated release id.
+        release: u32,
+        /// The edition serial.
+        serial: u32,
+    },
+    /// Submit a P2P buy bid for a listed ART edition in this block's once-per-block clearing batch.
+    ArtBuy {
+        /// The curated release id.
+        release: u32,
+        /// The edition serial.
+        serial: u32,
+        /// Maximum MINE bid locked in escrow (second-price surplus refunded on clearing).
+        max_price: Amount,
+    },
 }
 
 /// What the table layer asks of the kernel. It can name a lobby, a seat key and a table, and it can
@@ -555,6 +609,12 @@ pub enum ChainInput {
         business: BusinessId,
         /// What it asks.
         call: Box<crate::biz::PoolAdmin>,
+    },
+    /// Curated ART governance administration (`art.rs`): admit curated releases or pause/resume
+    /// primary minting.
+    ArtAdmin {
+        /// The administration call.
+        call: crate::art::ArtAdmin,
     },
 }
 
