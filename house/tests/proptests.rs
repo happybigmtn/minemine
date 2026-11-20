@@ -191,6 +191,7 @@ fn legal_choices(g: &dyn Game, bets: &[Bet], stake: u128, shown: &[u8]) -> Vec<(
 
 /// Stepped rounds stay within the reserved worst case over random legal playouts, and every
 /// bet a playout settles is recorded as won when it returns more than its stake.
+#[allow(clippy::too_many_arguments)]
 fn play_stepped(
     g: &dyn Game,
     bets: &[Bet],

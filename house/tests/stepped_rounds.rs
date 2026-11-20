@@ -925,7 +925,7 @@ fn explore_span_up(g: &dyn Game, bets: &[Bet], f: &Frozen, up: u8, tally: &mut T
         let mut next_seen: HashSet<u128> = HashSet::new();
         while let Some(t) = queue.pop_front() {
             tally.states += 1;
-            if tally.states % 1_000_000 == 0 {
+            if tally.states.is_multiple_of(1_000_000) {
                 eprintln!("  span up={up} hands={hands}: {} states", tally.states);
             }
             if matches!(t.wants(), span::Want::Choice) {

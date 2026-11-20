@@ -315,9 +315,10 @@ fn the_ledgers_leaves_round_trip() {
         ],
     };
     assert_eq!(ledger::decode_closes(&ledger::encode_closes(&c)), Some(c));
-    let mut e = EdgeDays::default();
-    e.before = 30;
-    e.days = vec![(3, 4), (9, 10)];
+    let e = EdgeDays {
+        before: 30,
+        days: vec![(3, 4), (9, 10)],
+    };
     assert_eq!(
         ledger::decode_edge_days(&ledger::encode_edge_days(&e)),
         Some(e)
