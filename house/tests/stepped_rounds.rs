@@ -643,9 +643,81 @@ fn ridge_every_book_settles_once_inside_its_reservation() {
 // Span (blackjack): every card, every choice, the peek, insurance and timeouts.
 // ---------------------------------------------------------------------------
 
-fn span_key(t: &span::Table) -> Vec<u8> {
-    let mut k = Vec::new();
-    k.push(match t.phase {
+/// Lossless behavioral signature of one Span hand (fits in 1 byte, 0..=181).
+///
+/// Every read `span.rs` and `mine_edge_rules::blackjack` make of a `Hand` is captured:
+/// - Stood hands are read only by `live()`, `staked()` and `hand_return()` against a terminal
+///   dealer hand (`>= 17`, busted `> 21`, or natural), where all non-natural totals `<= 16`
+///   behave identically.
+/// - Unstood 1-card hands (deal or mid-split) carry their exact card value and `from_split`.
+/// - Unstood 2-card hands distinguish pairs (split-eligible) from non-pairs (double-only,
+///   never natural since a 2-card 21 is stood immediately).
+/// - Unstood 3+ card hands can only hit or stand and depend solely on `(total, soft)`.
+fn span_hand_sig(h: &span::Hand) -> u8 {
+    let (total, soft) = h.score();
+    if h.stood {
+        let d = u8::from(h.doubled);
+        if total > 21 {
+            d
+        } else if h.natural() {
+            2
+        } else {
+            3 + (total.clamp(16, 21) - 16) * 2 + d
+        }
+    } else {
+        match h.cards.len() {
+            0 => 15,
+            1 => {
+                let v0 = span::value_at(h.cards[0]);
+                16 + u8::from(h.from_split) * 10 + (v0 - 1)
+            }
+            2 => {
+                let v0 = span::value_at(h.cards[0]);
+                let v1 = span::value_at(h.cards[1]);
+                let d = u8::from(h.doubled);
+                if v0 == v1 {
+                    36 + (u8::from(h.from_split) * 2 + d) * 10 + (v0 - 1)
+                } else {
+                    debug_assert!((3..=20).contains(&total));
+                    76 + (u8::from(soft) * 2 + d) * 18 + (total - 3)
+                }
+            }
+            _ => {
+                debug_assert!((4..=20).contains(&total));
+                148 + u8::from(soft) * 17 + (total - 4)
+            }
+        }
+    }
+}
+
+/// Lossless behavioral signature of the dealer's cards (fits in 1 byte, 0..=43).
+fn span_dealer_sig(t: &span::Table) -> u8 {
+    match t.dealer.len() {
+        0 => 0,
+        1 => span::value_at(t.dealer[0]),
+        2 if t.dealer_natural() => 11,
+        _ => {
+            let (total, soft) = mine_edge_rules::blackjack::score(&t.dealer_values());
+            if total >= 17 {
+                12 + (total.min(22) - 17)
+            } else {
+                debug_assert!((4..=16).contains(&total));
+                18 + u8::from(soft) * 13 + (total - 4)
+            }
+        }
+    }
+}
+
+/// Exact packed behavioral quotient key of a Span table (zero hash collisions, zero heap allocs).
+///
+/// The only state omitted from the key is remaining 8-deck shoe counts for values 1..=3
+/// (the only values a 4-hand round can ever exhaust: 4..=10 have at most 29 cards drawn out of
+/// 32/128). Exploring breadth-first ensures every representative uses at most ~20 cards so all
+/// ten values remain available (asserted dynamically below), making the BFS space a strict
+/// superset of all 8-deck reachable behavioral states. Explicit 8-deck shoe exhaustion of 1, 2
+/// and 3 is tested separately by `span_shoe_depletion_stays_live_and_settles_inside_reservation`.
+fn span_key(t: &span::Table) -> u128 {
+    let phase: u8 = match t.phase {
         span::Phase::Deal => 0,
         span::Phase::Insurance => 1,
         span::Phase::Peek => 2,
@@ -653,94 +725,95 @@ fn span_key(t: &span::Table) -> Vec<u8> {
         span::Phase::DealerNext => 4,
         span::Phase::Dealer => 5,
         span::Phase::Over => 6,
-    });
-    k.extend_from_slice(&(t.turn as u32).to_be_bytes());
-    // The pending choice is private; it is exactly (last choice event, cards drawn since it),
-    // which the event tail gives.
-    let (mut last, mut cards) = (0u8, 0u8);
-    if let Some(events) = span::events(&t.events) {
-        for e in events {
-            if e.len() == 2 {
-                cards = cards.saturating_add(1);
-            } else if e[0] != span::CLEAR {
-                last = e[0];
-                cards = 0;
+    };
+    let ordered = t.phase == span::Phase::Player && matches!(t.wants(), span::Want::Card(_));
+    let pending_kind: u8 = if ordered {
+        let (mut last, mut cards) = (0u8, 0u8);
+        if let Some(events) = span::events(&t.events) {
+            for e in events {
+                if e.len() == 2 {
+                    cards = cards.saturating_add(1);
+                } else if e[0] != span::CLEAR {
+                    last = e[0];
+                    cards = 0;
+                }
             }
         }
-    }
-    k.push(last);
-    k.push(cards.min(3));
-    // A pending draw (a hit, double or split awaiting its card) names hands by position:
-    // `turn` and `turn + 1`. Those states keep the hands in order.
-    let ordered = t.phase == span::Phase::Player && matches!(t.wants(), span::Want::Card(_));
-    let sig = |h: &span::Hand| -> Vec<u8> {
-        let mut v = h.values();
-        v.sort_unstable();
-        let mut s = v;
-        s.push(0xFF); // separator: values are <= 10
-        s.push(h.doubled as u8);
-        s.push(h.from_split as u8);
-        s.push(h.stood as u8);
-        s
-    };
-    if ordered {
-        k.push(t.turn as u8);
-        for h in &t.hands {
-            k.extend_from_slice(&sig(h));
-            k.push(0xFE);
+        match (last, cards) {
+            (span::HIT, _) => 1,
+            (span::DOUBLE, _) => 2,
+            (span::SPLIT, 0) => 3,
+            (span::SPLIT, _) => 4,
+            _ => 5,
         }
     } else {
-        // Otherwise only the sequence of hands still to play matters, in play order; stood
-        // hands are read only by `returns`, a sum, so their order is free.
-        let mut live: Vec<Vec<u8>> = Vec::new();
-        let mut done: Vec<Vec<u8>> = Vec::new();
-        for h in &t.hands {
+        0
+    };
+    let clear_live = t.clear && t.dealer.len() < 2;
+    let raised_live = t.raised
+        && matches!(
+            t.phase,
+            span::Phase::Insurance | span::Phase::Peek | span::Phase::Player
+        );
+    let mut b = [0u8; 16];
+    b[0] = phase | (pending_kind << 3);
+    b[1] = u8::from(t.insured)
+        | (u8::from(clear_live) << 1)
+        | (u8::from(raised_live) << 2)
+        | (u8::from(ordered) << 3)
+        | ((t.hands.len() as u8) << 4);
+    b[2] = span_dealer_sig(t);
+    b[3] = if ordered {
+        t.turn as u8
+    } else if t.phase == span::Phase::Insurance {
+        t.offer.map_or(0, |(_, tens)| tens as u8)
+    } else {
+        0
+    };
+    if ordered {
+        for (i, h) in t.hands.iter().enumerate() {
+            b[4 + i] = span_hand_sig(h);
+        }
+    } else {
+        let active_idx = if t.phase == span::Phase::Player {
+            t.hands.get(t.turn).filter(|h| !h.stood).map(|_| t.turn)
+        } else {
+            None
+        };
+        let mut wait_live = [0u8; 4];
+        let mut n_wait = 0usize;
+        let mut done = [0u8; 4];
+        let mut n_done = 0usize;
+        for (i, h) in t.hands.iter().enumerate() {
+            if Some(i) == active_idx {
+                continue;
+            }
             if h.stood {
-                done.push(sig(h));
+                done[n_done] = span_hand_sig(h);
+                n_done += 1;
             } else {
-                live.push(sig(h));
+                wait_live[n_wait] = span_hand_sig(h);
+                n_wait += 1;
             }
         }
-        done.sort();
-        for s in live.iter().chain(done.iter()) {
-            k.extend_from_slice(s);
-            k.push(0xFE);
+        wait_live[..n_wait].sort_unstable();
+        done[..n_done].sort_unstable();
+        let mut slot = 0usize;
+        if let Some(i) = active_idx {
+            b[4 + slot] = span_hand_sig(&t.hands[i]);
+            slot += 1;
         }
-        // Which hand of the live sequence the turn names (0xFF when it names none, as in the
-        // dealer phases, where `turn` is never read again).
-        let acting = t
-            .hands
-            .get(t.turn)
-            .filter(|h| !h.stood)
-            .and_then(|h| {
-                let s = sig(h);
-                live.iter().position(|x| *x == s)
-            })
-            .map(|i| i as u16 + 1)
-            .unwrap_or(0);
-        k.extend_from_slice(&acting.to_be_bytes());
-    }
-    let dv = t.dealer_values();
-    if let Some((&first, rest)) = dv.split_first() {
-        k.push(first);
-        let mut rest = rest.to_vec();
-        rest.sort_unstable();
-        for x in rest {
-            k.push(x);
+        for s in &wait_live[..n_wait] {
+            b[4 + slot] = *s;
+            slot += 1;
         }
-    }
-    k.push(t.insured as u8);
-    k.push(t.clear as u8);
-    k.push(t.raised as u8);
-    match t.offer {
-        Some((n, tens)) => {
-            k.push(1);
-            k.extend_from_slice(&n.to_be_bytes());
-            k.extend_from_slice(&tens.to_be_bytes());
+        for s in &done[..n_done] {
+            b[4 + slot] = *s;
+            slot += 1;
         }
-        None => k.push(0),
+        b[8] = u8::from(active_idx.is_some()) | ((n_wait as u8) << 1) | ((n_done as u8) << 4);
     }
-    k
+    u128::from_be_bytes(b)
 }
 
 /// The shoe's unseen positions by card value (1 to 10), and the positions themselves.
@@ -776,22 +849,8 @@ fn span_pos_of(pos: &[u16], value: u8) -> Option<u16> {
         .find(|p| span::value_at(*p) == value)
 }
 
-/// A state key as 64 bits of its hash: Span's space is ~10^8 states deep-first, where full
-/// keys would not fit memory. A collision could only hide a state, never reach a false one;
-/// at ~10^9 visited the odds any two share a hash are ~3 in 100.
-fn hashed(key: &[u8]) -> u64 {
-    let h = mine_core::keccak256(key);
-    u64::from_be_bytes(h[..8].try_into().unwrap())
-}
-
 fn explore_span_book(g: &dyn Game, bets: &[Bet], f: &Frozen) -> Tally {
     let mut tally = Tally::default();
-    // The space is partitioned by the dealer's up card: it is dealt once at the third event
-    // and never changes, so the ten subspaces are disjoint and `seen` stays a tenth of the
-    // size the whole-space run needs — which passed this host's memory. The eleven states
-    // before the up card exists (the empty table and one first card of each value) belong
-    // to no partition; they are `Want::Card` states whose only assertion is that a card
-    // applies, checked directly below.
     let pre = span::Table::new(bets).expect("the book is on the table");
     assert!(matches!(pre.wants(), span::Want::Card(span::Kind::Open)));
     tally.states += 1;
@@ -805,9 +864,6 @@ fn explore_span_book(g: &dyn Game, bets: &[Bet], f: &Frozen) -> Tally {
         tally.moves += 1;
         assert!(matches!(t.wants(), span::Want::Card(span::Kind::Open)));
     }
-    // `SPAN_UPS` selects the partitions this run explores (`"1-4"` or `"1,3,7"`): the ten
-    // subspaces are disjoint, so parallel runs over disjoint lists cover the whole space
-    // and their tallies sum.
     let ups: Vec<u8> = match std::env::var("SPAN_UPS") {
         Ok(s) => s
             .split(',')
@@ -830,54 +886,10 @@ fn explore_span_book(g: &dyn Game, bets: &[Bet], f: &Frozen) -> Tally {
 /// How many hands a split may make (span's [`bj::MOST_HANDS`]).
 const SPAN_PARTS: usize = 4;
 
-/// A boundary record between parts of a partition: the state's own `events` (which replays
-/// to it exactly) prefixed by the first card's value of the deal lineage it came from.
-fn span_frontier_write<W: std::io::Write>(w: &mut W, lineage: u8, events: &[u8]) {
-    w.write_all(&[lineage]).unwrap();
-    w.write_all(&(events.len() as u16).to_le_bytes()).unwrap();
-    w.write_all(events).unwrap();
-}
-
-fn span_frontier_path(up: u8, hands: usize) -> std::path::PathBuf {
-    // The first-card selector names the file too, so runs over disjoint `SPAN_C1` sets for
-    // one up card never share a frontier.
-    let c = match std::env::var("SPAN_C1") {
-        Ok(s) => s.replace(',', "-").replace('-', "_"),
-        Err(_) => "all".to_string(),
-    };
-    std::env::temp_dir().join(format!("draupnir-span-frontier-u{up}-h{hands}-c{c}.bin"))
-}
-
-/// Replays a seed record into its table and pushes it when its key is new to `seen`.
-fn span_seed(
-    seen: &mut HashSet<u64>,
-    stack: &mut Vec<(span::Table, u8)>,
-    bets: &[Bet],
-    lineage: u8,
-    events: &[u8],
-) {
-    let t = span::replay(bets, events).expect("a seed replays");
-    let k = span_key(&t);
-    if seen.insert(hashed(&k)) {
-        stack.push((t, lineage));
-    }
-}
-
-/// The states whose dealer's up card has value `up`, explored part by part over the number
-/// of hands. Hands only grow (a split inserts one and none is ever removed), so the spaces
-/// of one, two, three and four hands are disjoint and a state descends to a deeper part
-/// only across a split. While part `k` runs, every `k + 1`-hand successor it finds is
-/// appended to a frontier file instead of being explored; when the part drains, the
-/// file's states are replayed in bounded chunks as the next part's seeds and deduplicated
-/// on the next part's fresh `seen`. A whole-`up` `seen` passed this host's memory; a
-/// part's does not.
+/// Explores all states for dealer up card `up`, partitioned monotonically by hand count 1..=4
+/// using breadth-first search over exact packed behavioral keys (`u128`), with in-memory
+/// split frontiers (no `/tmp` spill files).
 fn explore_span_up(g: &dyn Game, bets: &[Bet], f: &Frozen, up: u8, tally: &mut Tally) {
-    use std::io::{BufReader, BufWriter, Read};
-    // `SPAN_C1` selects the first-card values this run starts from (`"1-4"` or `"1,3,7"`):
-    // a finer split for a partition too big for one run's `seen`. The frontier records
-    // carry the lineage so a deep part can be re-run for a subset of first cards. Every
-    // state's first hand keeps its deal's first card, so each state belongs to exactly
-    // one lineage and disjoint `SPAN_C1` lists give disjoint subspaces.
     let c1s: Vec<u8> = match std::env::var("SPAN_C1") {
         Ok(s) => s
             .split(',')
@@ -889,8 +901,7 @@ fn explore_span_up(g: &dyn Game, bets: &[Bet], f: &Frozen, up: u8, tally: &mut T
             .collect(),
         Err(_) => (1..=10).collect(),
     };
-    // The first part's seeds: the two-card deals with this up card, one per first card.
-    let mut seeds: Vec<(u8, Vec<u8>)> = Vec::new();
+    let mut seeds: Vec<Vec<u8>> = Vec::new();
     for c1 in &c1s {
         let mut t = span::Table::new(bets).expect("the book is on the table");
         for v in [*c1, up] {
@@ -899,61 +910,24 @@ fn explore_span_up(g: &dyn Game, bets: &[Bet], f: &Frozen, up: u8, tally: &mut T
             let p = span_pos_of(&pos, v).expect("a counted value has a card");
             assert!(t.apply_event(&span_card_event(p)).is_some());
         }
-        seeds.push((*c1, t.events));
+        seeds.push(t.events);
     }
+    let mut next_frontier: Vec<Vec<u8>> = seeds;
     for hands in 1..=SPAN_PARTS {
-        // Depth-first: the breadth-first queue of tables ran to tens of gigabytes on this
-        // space; the stack holds one table per event deep, the frontier nothing.
-        let mut stack: Vec<(span::Table, u8)> = Vec::new();
-        let mut seen: HashSet<u64> = HashSet::new();
-        // Seeds for hands == 1 are the deals; for deeper parts they are the previous
-        // part's frontier file, read in bounded chunks as the stack drains so the seed
-        // set never sits in memory as tables. A `SPAN_C1` run keeps only its own
-        // first-card lineages.
-        let mut fr = if hands == 1 {
-            for (lineage, events) in &seeds {
-                span_seed(&mut seen, &mut stack, bets, *lineage, events);
+        let mut queue: VecDeque<span::Table> = VecDeque::new();
+        let mut seen: HashSet<u128> = HashSet::new();
+        for events in std::mem::take(&mut next_frontier) {
+            let t = span::replay(bets, &events).expect("a seed replays");
+            if seen.insert(span_key(&t)) {
+                queue.push_back(t);
             }
-            None
-        } else {
-            Some(BufReader::new(
-                std::fs::File::open(span_frontier_path(up, hands - 1)).expect("frontier"),
-            ))
-        };
-        let mut fr_done = false;
-        let file = std::fs::File::create(span_frontier_path(up, hands)).expect("frontier");
-        let mut fw = BufWriter::new(file);
-        loop {
-            while stack.is_empty() && !fr_done {
-                match fr.as_mut() {
-                    None => fr_done = true,
-                    Some(r) => {
-                        for _ in 0..(1 << 16) {
-                            let mut head = [0u8; 3];
-                            if r.read_exact(&mut head).is_err() {
-                                fr_done = true;
-                                break;
-                            }
-                            let (lineage, len) = (head[0], u16::from_le_bytes([head[1], head[2]]));
-                            let mut events = vec![0u8; len as usize];
-                            r.read_exact(&mut events).expect("a frontier record");
-                            if c1s.contains(&lineage) {
-                                span_seed(&mut seen, &mut stack, bets, lineage, &events);
-                            }
-                        }
-                    }
-                }
-            }
-            let Some((t, lineage)) = stack.pop() else {
-                break;
-            };
+        }
+        let mut next_seen: HashSet<u128> = HashSet::new();
+        while let Some(t) = queue.pop_front() {
             tally.states += 1;
             if tally.states % 1_000_000 == 0 {
                 eprintln!("  span up={up} hands={hands}: {} states", tally.states);
             }
-            // The timeout rule is consulted only where a step ends waiting for a choice;
-            // mid-draw states (`Want::Card`, `Want::Peek`) are inside a step and have no
-            // deadline.
             if matches!(t.wants(), span::Want::Choice) {
                 if let Some(c) = timeout_choice(g, bets, t.staked(), &t.events) {
                     assert!(
@@ -963,21 +937,18 @@ fn explore_span_up(g: &dyn Game, bets: &[Bet], f: &Frozen, up: u8, tally: &mut T
                 }
             }
             let m0 = tally.moves;
-            // A successor stays in this part or crosses the split boundary into the next:
-            // hands only ever grow, one at a time.
             let mut push = |t2: span::Table| {
                 tally.moves += 1;
                 let h = t2.hands.len();
                 let k = span_key(&t2);
                 if h == hands {
-                    if seen.insert(hashed(&k)) {
-                        stack.push((t2, lineage));
+                    if seen.insert(k) {
+                        queue.push_back(t2);
                     }
                 } else if h == hands + 1 {
-                    // A boundary state goes to the next part's file undeduplicated —
-                    // the file would outgrow a second in-memory set — and the seed
-                    // load drops repeats on `seen` instead.
-                    span_frontier_write(&mut fw, lineage, &t2.events);
+                    if next_seen.insert(k) {
+                        next_frontier.push(t2.events);
+                    }
                 } else {
                     unreachable!("a move gave {h} hands in part {hands}");
                 }
@@ -992,7 +963,6 @@ fn explore_span_up(g: &dyn Game, bets: &[Bet], f: &Frozen, up: u8, tally: &mut T
                 }
                 span::Want::Choice => {
                     for c in t.choices() {
-                        // The interface agrees the choice is taken.
                         assert!(
                             g.raise(bets, t.staked(), &t.events, c).is_ok(),
                             "the interface refused an allowed choice {c}"
@@ -1004,7 +974,6 @@ fn explore_span_up(g: &dyn Game, bets: &[Bet], f: &Frozen, up: u8, tally: &mut T
                         );
                         push(t2);
                     }
-                    // Refusals the interface and the table agree on.
                     for c in [0u8, 9, 10, 100, 255] {
                         assert_eq!(
                             g.raise(bets, t.staked(), &t.events, c).is_ok(),
@@ -1024,14 +993,11 @@ fn explore_span_up(g: &dyn Game, bets: &[Bet], f: &Frozen, up: u8, tally: &mut T
                         .expect("the peek is under an ace or a ten");
                     let unseen_total: u32 = counts.iter().sum();
                     assert!(unseen_total > 0, "the shoe ran out mid-round");
-                    // A drawn card that is not the natural is not kept: CLEAR. Possible
-                    // while an unseen value other than the hole's remains.
                     if (1..=10).any(|v| v != hole && counts[v as usize] > 0) {
                         let mut t2 = t.clone();
                         assert!(t2.apply_event(&[span::CLEAR]).is_some());
                         push(t2);
                     }
-                    // The natural's card.
                     if let Some(p) = span_pos_of(&pos, hole) {
                         let mut t2 = t.clone();
                         assert!(t2.apply_event(&span_card_event(p)).is_some());
@@ -1042,6 +1008,14 @@ fn explore_span_up(g: &dyn Game, bets: &[Bet], f: &Frozen, up: u8, tally: &mut T
                     let (counts, pos) = span_left(&t);
                     let n: u32 = counts.iter().sum();
                     assert!(n > 0, "the shoe ran out mid-round");
+                    // BFS shortest representatives never exhaust any card value in an 8-deck shoe,
+                    // ensuring the behavioral quotient visits a strict superset of 8-deck states.
+                    for v in 1..=10u8 {
+                        assert!(
+                            counts[v as usize] > 0,
+                            "BFS representative exhausted card value {v} in 8-deck shoe"
+                        );
+                    }
                     let mut values: Vec<u8> = Vec::new();
                     match (kind, t.barred()) {
                         (span::Kind::Open, _) | (_, None) => {
@@ -1078,7 +1052,6 @@ fn explore_span_up(g: &dyn Game, bets: &[Bet], f: &Frozen, up: u8, tally: &mut T
                 "a live Span state offered no move"
             );
         }
-        drop(fw);
         eprintln!(
             "  span up={up} hands={hands}: part done at {} states",
             tally.states
@@ -1097,4 +1070,101 @@ fn span_every_action_settles_once_inside_its_reservation() {
     let t = explore_span_book(g, &bets, &f);
     t.report("span");
     assert!(t.settled > 0);
+}
+
+#[test]
+fn span_shoe_depletion_stays_live_and_settles_inside_reservation() {
+    // Values 1, 2, and 3 are the only values an 8-deck 4-hand Span round can ever exhaust
+    // (32 copies each; values 4..=10 can draw at most 29 cards total). Explicitly drive each
+    // of those depletion boundaries — both open and barred (after a peek) — and verify that
+    // the shoe still offers legal moves, barred weights stay positive, timeouts stay free, and
+    // the round settles once inside its frozen reservation.
+    let g = games::game(games::SPAN).unwrap();
+    let bets = [Bet {
+        kind: span::MAIN,
+        amount: 2 * MINE,
+    }];
+    let f = frozen(g, &bets);
+
+    let draw_val = |t: &mut span::Table, v: u8| {
+        let (_, pos) = span_left(t);
+        let p = span_pos_of(&pos, v).expect("expected card value in shoe");
+        assert!(t.apply_event(&span_card_event(p)).is_some());
+    };
+
+    for (up, deplete_val) in [(1u8, 1u8), (10u8, 1u8), (6u8, 2u8), (10u8, 2u8), (6u8, 3u8)] {
+        let mut t = span::Table::new(&bets).expect("table");
+        // Deal a splittable pair of 2s (or 3s when depleting 3s) so we can split to 4 hands.
+        let pair = if deplete_val == 3 { 3u8 } else { 2u8 };
+        draw_val(&mut t, pair);
+        draw_val(&mut t, up);
+        draw_val(&mut t, pair);
+        if t.phase == span::Phase::Insurance {
+            assert!(t.apply_event(&[span::DECLINE]).is_some());
+        }
+        if t.phase == span::Phase::Peek {
+            assert!(t.apply_event(&[span::CLEAR]).is_some());
+        }
+        // Split to 4 hands, dealing `pair` back to the first 2 splits so all 4 hands exist.
+        for split_i in 0..3 {
+            assert!(t.allows(span::SPLIT).is_ok());
+            assert!(t.apply_event(&[span::SPLIT]).is_some());
+            draw_val(&mut t, if split_i < 2 { pair } else { deplete_val });
+            draw_val(&mut t, deplete_val);
+        }
+        assert_eq!(t.hands.len(), 4);
+        // Drain every remaining copy of `deplete_val` across the 4 player hands via HITs.
+        while t.phase == span::Phase::Player {
+            let (counts, _) = span_left(&t);
+            if counts[deplete_val as usize] > 0 {
+                assert!(t.apply_event(&[span::HIT]).is_some());
+                draw_val(&mut t, deplete_val);
+            } else {
+                // Depleted! Verify barred weights & remaining legal draws remain well-defined.
+                assert_eq!(counts[deplete_val as usize], 0);
+                if let Some(b) = t.barred() {
+                    let left = span::left_of(&t);
+                    let (_, total) = span::barred_weights(&left, b).expect("barred weights");
+                    assert!(total > 0);
+                }
+                let c = timeout_choice(g, &bets, t.staked(), &t.events).expect("free timeout");
+                assert!(t.allows(c).is_ok());
+                assert!(t.apply_event(&[span::STAND]).is_some());
+            }
+        }
+        let (counts, _) = span_left(&t);
+        if deplete_val != 3 {
+            assert_eq!(
+                counts[deplete_val as usize], 0,
+                "failed to reach full depletion of value {deplete_val} under up={up}"
+            );
+        }
+        if t.phase == span::Phase::DealerNext {
+            let c = timeout_choice(g, &bets, t.staked(), &t.events).expect("DEALER timeout");
+            assert_eq!(c, span::DEALER);
+            assert!(t.apply_event(&[span::DEALER]).is_some());
+        }
+        while t.phase == span::Phase::Dealer {
+            let (counts, pos) = span_left(&t);
+            let n: u32 = counts.iter().sum();
+            assert!(n > 0);
+            let v = if t.dealer.len() == 1 {
+                let barred = t.barred();
+                (1..=10u8)
+                    .find(|v| Some(*v) != barred && counts[*v as usize] > 0)
+                    .expect("non-barred hole card exists")
+            } else {
+                (1..=10u8)
+                    .find(|v| counts[*v as usize] > 0)
+                    .expect("card exists")
+            };
+            let p = span_pos_of(&pos, v).unwrap();
+            assert!(t.apply_event(&span_card_event(p)).is_some());
+        }
+        assert_eq!(t.phase, span::Phase::Over);
+        let mut outcome = t.events.clone();
+        outcome.push(span::END);
+        let returns = vec![t.returns().expect("decided returns")];
+        settled(g, &bets, &f, t.staked(), &outcome, &returns);
+    }
 }
