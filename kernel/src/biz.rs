@@ -2574,3 +2574,72 @@ pub fn pay_payable(
     });
     Ok(())
 }
+
+/// Settles `who` against `b`'s reward index and locks `amount` eligible units into dormant spot
+/// custody (excluded from active `p.supply` while in the AMM or a resting limit order).
+/// Refuses if the pool is absent, non-transferable, or lacks eligible units; pending units stay locked.
+pub(crate) fn lock_units_to_spot(
+    s: &mut State,
+    b: BusinessId,
+    who: AccountId,
+    amount: Amount,
+) -> Result<(), Refusal> {
+    if amount == 0 {
+        return Err(Refusal::ZeroAmount);
+    }
+    let p = s.biz_pools.get(&b).ok_or(Refusal::NoSuchPool)?;
+    if !p.manifest.ownership_asset.transferable {
+        return Err(Refusal::NotAllowed);
+    }
+    let index = p.index;
+    let Some(raw) = s.biz_accounts.get(&(b, who)) else {
+        return Err(Refusal::Insufficient);
+    };
+    let mut a = settled(raw, index, &s.biz_closes, b);
+    if a.eligible < amount {
+        return Err(Refusal::Insufficient);
+    }
+    a.eligible -= amount;
+    s.biz_accounts.insert((b, who), a);
+    let p = s.biz_pools.get_mut(&b).unwrap();
+    p.supply = sub(p.supply, amount);
+    Ok(())
+}
+
+/// Settles `who` at `b`'s current reward index and unlocks `amount` dormant units back into
+/// `who`'s eligible balance and active `p.supply`.
+pub(crate) fn unlock_units_from_spot(s: &mut State, b: BusinessId, who: AccountId, amount: Amount) {
+    if amount == 0 {
+        return;
+    }
+    let Some(index) = s.biz_pools.get(&b).map(|p| p.index) else {
+        return;
+    };
+    let mut a = s
+        .biz_accounts
+        .get(&(b, who))
+        .map(|raw| settled(raw, index, &s.biz_closes, b))
+        .unwrap_or(HolderAccount {
+            checkpoint: index,
+            ..HolderAccount::default()
+        });
+    a.eligible = add(a.eligible, amount);
+    s.biz_accounts.insert((b, who), a);
+    let p = s.biz_pools.get_mut(&b).unwrap();
+    p.supply = add(p.supply, amount);
+}
+
+/// Credits MINE swap fees from `b`'s spot pool directly into the business pool's revenue
+/// (draining any queued winner debt first, then sharing with holders at period close; 0% studio cut).
+pub(crate) fn credit_spot_fee(s: &mut State, b: BusinessId, fee: Amount, fx: &mut Vec<Effect>) {
+    if fee == 0 {
+        return;
+    }
+    let Some(p) = s.biz_pools.get_mut(&b) else {
+        return;
+    };
+    p.backing = add(p.backing, fee);
+    p.won = add(p.won, fee);
+    p.period_won = add(p.period_won, fee);
+    harvest(s, b, fx);
+}

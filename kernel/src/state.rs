@@ -1000,6 +1000,14 @@ pub struct State {
     pub biz_windows: Map<(BusinessId, ProductId, u64), Amount>,
     /// Rake attribution running sums and records, by pool, product and match (RAKE §5.3).
     pub biz_matches: Map<(BusinessId, ProductId, u64), crate::biz::MatchRake>,
+    /// Drop-token spot AMM pools, by asset (`spot.rs`).
+    pub spot_pools: Map<crate::types::SpotAsset, crate::spot::SpotPool>,
+    /// Spot LP redemption shares, by asset and account (`spot.rs`).
+    pub spot_lp: Map<(crate::types::SpotAsset, AccountId), u128>,
+    /// Resting spot limit orders, by asset and account (`spot.rs`).
+    pub spot_limits: Map<(crate::types::SpotAsset, AccountId), crate::spot::SpotLimit>,
+    /// Spot swap orders queued in the block being applied. Empty between blocks.
+    pub spot_batch: Vec<crate::spot::SpotOrder>,
 }
 
 impl State {
@@ -1113,6 +1121,10 @@ impl State {
             biz_receipts: Map::new(),
             biz_windows: Map::new(),
             biz_matches: Map::new(),
+            spot_pools: Map::new(),
+            spot_lp: Map::new(),
+            spot_limits: Map::new(),
+            spot_batch: Vec::new(),
             params,
         };
         crate::forward::genesis(&mut state);

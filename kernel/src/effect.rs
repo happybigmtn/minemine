@@ -2,7 +2,7 @@
 //! checks; nothing in the kernel reads them back.
 
 use crate::num::Amount;
-use crate::types::{AccountId, Asset, BusinessId, GameId, ProductId, Side, TableId};
+use crate::types::{AccountId, Asset, BusinessId, GameId, ProductId, Side, SpotAsset, TableId};
 
 /// Why the kernel refused something. A refusal changes nothing but, for a transaction whose nonce
 /// was right, the signer's nonce and allowance.
@@ -182,6 +182,10 @@ pub enum Refusal {
     ConflictingReceipt,
     /// The receipt's policy version is beyond `keep_versions` stale, or one never admitted.
     StalePolicy,
+    /// A spot pool for this drop asset already exists.
+    SpotPoolExists,
+    /// A spot liquidity add or remove did not meet its minimum LP or reserve bounds.
+    SpotSlippage,
 }
 
 /// Why a table's buy-ins went back in full.
@@ -806,5 +810,61 @@ pub enum Effect {
         step: u128,
         /// Eligible units after the close's activation.
         supply: Amount,
+    },
+    /// A drop-token spot pool was created (`spot.rs`).
+    SpotPoolCreated {
+        /// The drop asset paired with MINE.
+        asset: SpotAsset,
+        /// Total swap fee in basis points.
+        fee_bps: u32,
+        /// Share of `fee_bps` routed in MINE to the drop's holders (0% studio cut).
+        holder_fee_bps: u32,
+    },
+    /// Liquidity was added to a spot pool (`spot.rs`).
+    SpotLiquidityAdded {
+        /// The drop asset paired with MINE.
+        asset: SpotAsset,
+        /// The depositor.
+        account: AccountId,
+        /// Ordinary MINE deposited.
+        mine: Amount,
+        /// Dormant eligible drop tokens deposited.
+        tokens: Amount,
+        /// LP redemption shares minted.
+        lp_minted: u128,
+    },
+    /// Liquidity was withdrawn from a spot pool (`spot.rs`).
+    SpotLiquidityRemoved {
+        /// The drop asset paired with MINE.
+        asset: SpotAsset,
+        /// The withdrawer.
+        account: AccountId,
+        /// Ordinary MINE returned.
+        mine: Amount,
+        /// Eligible drop tokens returned.
+        tokens: Amount,
+        /// LP redemption shares burned.
+        lp_burned: u128,
+    },
+    /// One spot pool's uniform-price batch cleared (`spot.rs`).
+    SpotBatchCleared {
+        /// The drop asset paired with MINE.
+        asset: SpotAsset,
+        /// Net MINE sold into the batch (after fees).
+        mine_in: Amount,
+        /// Drop tokens sold into the batch.
+        token_in: Amount,
+        /// Net MINE paid to sellers of drop tokens.
+        mine_out: Amount,
+        /// Drop tokens paid to buyers.
+        token_out: Amount,
+        /// MINE fees routed to the drop's holder pool (0% studio cut).
+        fee_holders: Amount,
+        /// MINE fees retained in `mine_reserve` for LPs.
+        fee_lp: Amount,
+        /// Orders cleared.
+        cleared: u32,
+        /// Orders unmet (refunded or left resting).
+        unmet: u32,
     },
 }
