@@ -719,6 +719,23 @@ fn secondary_p2p_vickrey_clearing_cooldown_and_shared_owner_anti_self_match() {
         c.block(vec![]);
     }
     assert!(owners_overlap(&c.s, &u(1), &u(4), c.s.height + 1));
+    // First attempt settles u(4)'s matured pending AddOwner and still refuses with ArtSelfMatch.
+    let self_fx = c.block(vec![c.tx(
+        u(4),
+        TxBody::ArtBuy {
+            release: 1,
+            serial: 1,
+            max_price: 400 * MINE,
+        },
+    )]);
+    assert_eq!(
+        self_fx,
+        vec![Effect::Refused {
+            item: 0,
+            why: Refusal::ArtSelfMatch
+        }]
+    );
+    // Subsequent attempt (with u(4)'s owner set already materialized) changes nothing but nonce & lane.
     c.refuse_tx(
         u(4),
         TxBody::ArtBuy {

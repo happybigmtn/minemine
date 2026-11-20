@@ -253,6 +253,7 @@ fn restart_snapshot_and_phase0_replay_produce_identical_state_root() {
                 ..mine_kernel::Account::default()
             },
         );
+        k.born.insert((0, acc));
         k.supply.mined += 2_500 * MINE;
         k.supply.treasury_credit += 2_500 * MINE;
     }
