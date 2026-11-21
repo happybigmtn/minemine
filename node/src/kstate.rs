@@ -253,6 +253,17 @@ impl KernelBytes for State {
             w.u64(*n);
             w.bytes(&kcodec::biz_match(m));
         }
+        w.count(self.art_releases.len());
+        for (id, rel) in &self.art_releases {
+            w.u32(*id);
+            w.bytes(&kcodec::art_release(rel));
+        }
+        w.count(self.art_tokens.len());
+        for ((rel, ser), tok) in &self.art_tokens {
+            w.u32(*rel);
+            w.u32(*ser);
+            w.bytes(&kcodec::art_token(tok));
+        }
         w.0
     }
 
@@ -488,6 +499,14 @@ impl KernelBytes for State {
                 ),
                 kcodec::read_biz_match(r.bytes()?)?,
             );
+        }
+        for _ in 0..r.count_of(8)? {
+            s.art_releases
+                .insert(r.u32()?, kcodec::read_art_release(r.bytes()?)?);
+        }
+        for _ in 0..r.count_of(12)? {
+            s.art_tokens
+                .insert((r.u32()?, r.u32()?), kcodec::read_art_token(r.bytes()?)?);
         }
         r.done().then_some(s)
     }

@@ -415,8 +415,31 @@ fn kernel_key(key: &KernelKey) -> Vec<u8> {
             rest.extend_from_slice(&m.to_be_bytes());
             biz_key(*b, b'm', &rest)
         }
+        KernelKey::ArtRelease(release_id) => art_release_key(*release_id),
+        KernelKey::ArtToken(release_id, serial) => art_token_key(*release_id, *serial),
         KernelKey::Globals => b"kg".to_vec(),
     }
+}
+
+/// The key of an ART release leaf (`ka\x01<release_id:be4>`, 7 bytes; disjoint from 34-byte
+/// `ka<account>` account leaves and matching `services/art-ledger/src/leaves.rs`).
+pub fn art_release_key(release_id: u32) -> Vec<u8> {
+    let mut k = Vec::with_capacity(7);
+    k.extend_from_slice(b"ka");
+    k.push(0x01);
+    k.extend_from_slice(&release_id.to_be_bytes());
+    k
+}
+
+/// The key of an ART token leaf (`ka\x02<release_id:be4><serial:be4>`, 11 bytes; matching
+/// `services/art-ledger/src/leaves.rs`).
+pub fn art_token_key(release_id: u32, serial: u32) -> Vec<u8> {
+    let mut k = Vec::with_capacity(11);
+    k.extend_from_slice(b"ka");
+    k.push(0x02);
+    k.extend_from_slice(&release_id.to_be_bytes());
+    k.extend_from_slice(&serial.to_be_bytes());
+    k
 }
 
 /// The key of a business pool's leaf: `kl`, the pool's id, a kind byte, and the leaf's own key
@@ -507,6 +530,12 @@ fn kernel_leaf(k: &Kernel, key: &KernelKey) -> Option<Vec<u8>> {
             k.perp_open.get(&(*m, *c, *sb, *bound, *n)).map(kcodec::perp_open)
         }
         KernelKey::BizMatch(b, p, m) => k.biz_matches.get(&(*b, *p, *m)).map(kcodec::biz_match),
+        KernelKey::ArtRelease(release_id) => {
+            k.art_releases.get(release_id).map(kcodec::art_release)
+        }
+        KernelKey::ArtToken(release_id, serial) => {
+            k.art_tokens.get(&(*release_id, *serial)).map(kcodec::art_token)
+        }
         KernelKey::Globals => Some(kcodec::globals(k)),
     }
 }
@@ -712,6 +741,10 @@ fn chain_input(w: &mut Writer, input: &ChainInput) {
             w.u8(7);
             kcodec::perp_call(w, call);
         }
+        ChainInput::ArtAdmin { call } => {
+            w.u8(8);
+            kcodec::art_admin(w, call);
+        }
     }
 }
 
@@ -751,6 +784,9 @@ fn read_chain_input(r: &mut Reader<'_>) -> Option<ChainInput> {
         },
         7 => ChainInput::Perp {
             call: Box::new(kcodec::read_perp_call(r)?),
+        },
+        8 => ChainInput::ArtAdmin {
+            call: kcodec::read_art_admin(r)?,
         },
         _ => return None,
     })
@@ -1485,6 +1521,16 @@ impl Chain {
             rest.extend_from_slice(&n.to_be_bytes());
             (biz_key(*b, b'm', &rest), kcodec::biz_match(m))
         }));
+        out.extend(
+            k.art_releases
+                .iter()
+                .map(|(id, rel)| (art_release_key(*id), kcodec::art_release(rel))),
+        );
+        out.extend(
+            k.art_tokens
+                .iter()
+                .map(|((rel, ser), tok)| (art_token_key(*rel, *ser), kcodec::art_token(tok))),
+        );
         for key in self.houses.leaf_keys() {
             if let Some(value) = self.houses.leaf(&key) {
                 out.push((house_key(&key), value));
@@ -1542,7 +1588,18 @@ impl Chain {
         let k = &self.kernel;
         let account = |rest: &[u8]| -> Option<AccountId> { Some(AccountId(rest.try_into().ok()?)) };
         match key {
-            [b'k', b'a', rest @ ..] => k.accounts.get(&account(rest)?).map(kcodec::account),
+            [b'k', b'a', rest @ ..] if rest.len() == 32 => {
+                k.accounts.get(&account(rest)?).map(kcodec::account)
+            }
+            [b'k', b'a', 0x01, rest @ ..] if rest.len() == 4 => k
+                .art_releases
+                .get(&u32::from_be_bytes(rest.try_into().ok()?))
+                .map(kcodec::art_release),
+            [b'k', b'a', 0x02, rest @ ..] if rest.len() == 8 => {
+                let rel = u32::from_be_bytes(rest[..4].try_into().ok()?);
+                let ser = u32::from_be_bytes(rest[4..].try_into().ok()?);
+                k.art_tokens.get(&(rel, ser)).map(kcodec::art_token)
+            }
             [b'k', b's', rest @ ..] => k.stakes.get(&account(rest)?).map(kcodec::stake),
             [b'k', b'm', rest @ ..] if rest.len() == 40 => {
                 let epoch = u64::from_be_bytes(rest[..8].try_into().ok()?);

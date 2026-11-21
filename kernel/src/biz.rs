@@ -719,13 +719,48 @@ pub struct FundedClaim {
     pub obligation: u64,
 }
 
+/// Payee kind tag for a direct, frozen account destination (`ECON-ISSUE04-MEMO` K8 Mechanism 1):
+/// the recipient [`AccountId`] is frozen in `PayeeRef::id` at accrual so no manifest amendment can
+/// ever redirect accrued royalties, and anyone may drain it permissionlessly via `PoolPayPayable`.
+pub const PAYEE_KIND_ACCOUNT: u8 = u8::MAX;
+
+/// A frozen payable destination (`ECON-ISSUE04-MEMO` K8 Mechanism 1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PayeeDestination {
+    /// A direct account destination frozen in `PayeeRef { kind: PAYEE_KIND_ACCOUNT, id: account.0 }`.
+    Account(AccountId),
+    /// A manifest-indexed custody slot (`kind < PAYEE_KIND_ACCOUNT`), whose `owner` is immutable
+    /// across amendments (PS04).
+    CustodySlot(u8),
+}
+
 /// A payee of a fee leg (spec §2.2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct PayeeRef {
-    /// The compartment kind: selects among `custody_accounts`' `Payable` entries by ordinal.
+    /// The compartment kind: selects among `custody_accounts`' `Payable` entries by ordinal,
+    /// or [`PAYEE_KIND_ACCOUNT`] for a direct frozen account destination (`K8` Mechanism 1).
     pub kind: u8,
-    /// The payee id (32 bytes, product-chosen; often an `AccountId`).
+    /// The payee id (32 bytes, product-chosen; for [`PAYEE_KIND_ACCOUNT`], the frozen [`AccountId`]).
     pub id: [u8; 32],
+}
+
+impl PayeeRef {
+    /// Construct a frozen direct-account payable reference (`K8` Mechanism 1).
+    pub const fn account(account: AccountId) -> Self {
+        Self {
+            kind: PAYEE_KIND_ACCOUNT,
+            id: account.0,
+        }
+    }
+
+    /// Resolve this payee reference into its frozen [`PayeeDestination`].
+    pub const fn destination(&self) -> PayeeDestination {
+        if self.kind == PAYEE_KIND_ACCOUNT {
+            PayeeDestination::Account(AccountId(self.id))
+        } else {
+            PayeeDestination::CustodySlot(self.kind)
+        }
+    }
 }
 
 /// One fee leg of a settlement (spec §4.1).
@@ -1062,7 +1097,7 @@ fn may_admit(state: PoolState) -> bool {
 }
 
 /// Whether the pool's state accepts settlements (obligation-bound) (spec §6.2).
-fn may_settle(state: PoolState) -> bool {
+pub(crate) fn may_settle(state: PoolState) -> bool {
     matches!(
         state,
         PoolState::Active | PoolState::AdmissionPaused | PoolState::WindingDown
@@ -2238,6 +2273,16 @@ fn close(s: &mut State, b: BusinessId, period: u64, fx: &mut Vec<Effect>) {
     let p = s.biz_pools.get_mut(&b).unwrap();
     let equity = p.backing.saturating_sub(p.queue_debt);
     let earnings = p.period_won.saturating_sub(p.period_lost);
+    // W2-13 (`ECON-ISSUE04-MEMO` §4.1): for non-risk 100%-sharing pools (`floor == 0`,
+    // `min_capacity == 0`, flat `1:1` share), earnings arriving while `supply < min_sharing`
+    // (e.g. Day 0 before first-day units activate after the 1-close delay) carry forward into the
+    // next period rather than stranding in `backing`. Risk-bearing pools retain them as buffer.
+    let carry_forward = p.manifest.distribution_rule.floor == 0
+        && p.manifest.risk_policy.min_capacity == 0
+        && matches!(
+            p.manifest.distribution_rule.share,
+            ShareRule::Flat(r) if r.num == r.den && r.den > 0
+        );
     p.period_won = 0;
     p.period_lost = 0;
     let (mut holders, mut released, mut step) = (0, 0, 0);
@@ -2253,6 +2298,9 @@ fn close(s: &mut State, b: BusinessId, period: u64, fx: &mut Vec<Effect>) {
         released = holders.min(equity.saturating_sub(floor));
         let supply = p.supply;
         holders = if supply < p.manifest.distribution_rule.min_sharing {
+            if carry_forward {
+                p.period_won = earnings;
+            }
             0
         } else {
             released
@@ -2814,10 +2862,66 @@ pub fn admin(
     }
 }
 
+/// Routes exact, already-collected venue fee legs into an active or settling business pool:
+/// - `artist_fee` accrues into frozen `PayeeRef::account(artist)` in `biz_payables` (`K8`
+///   Mechanism 1, drained permissionlessly via `PoolPayPayable`).
+/// - `pool_fee` enters the pool's `Vault` (`won`, `backing`, `period_won`), drains any FIFO queue,
+///   and issues participation units strictly on `pool_fee` paid (never principal or gross volume).
+///
+/// The caller must already have debited `artist_fee + pool_fee` from the payer or isolated reserve
+/// so global MINE conservation holds identically.
+pub(crate) fn credit_venue_fees(
+    s: &mut State,
+    b: BusinessId,
+    artist: AccountId,
+    artist_fee: Amount,
+    pool_fee: Amount,
+    fee_payer: AccountId,
+    fx: &mut Vec<Effect>,
+) -> Result<(), Refusal> {
+    let Some(p) = s.biz_pools.get(&b) else {
+        return Err(Refusal::NoSuchPool);
+    };
+    if !may_settle(p.manifest.lifecycle.state) {
+        return Err(Refusal::PoolNotActive);
+    }
+    if artist_fee > 0 {
+        if s.is_service_key(&artist) {
+            return Err(Refusal::NotAllowed);
+        }
+        let payee = PayeeRef::account(artist);
+        let p = s.biz_pools.get_mut(&b).unwrap();
+        p.payables_in = add(p.payables_in, artist_fee);
+        p.payables_unpaid = add(p.payables_unpaid, artist_fee);
+        let owed = s.biz_payables.get(&(b, payee)).copied().unwrap_or(0);
+        s.biz_payables.insert((b, payee), add(owed, artist_fee));
+    }
+    if pool_fee > 0 {
+        let (rule, delay) = {
+            let p = s.biz_pools.get_mut(&b).unwrap();
+            p.won = add(p.won, pool_fee);
+            p.backing = add(p.backing, pool_fee);
+            p.period_won = add(p.period_won, pool_fee);
+            (
+                p.manifest.issuance_rule,
+                p.manifest.eligibility_rule.delay_closes,
+            )
+        };
+        harvest(s, b, fx);
+        if rule.timing != IssuanceTiming::AtAccept && rule.basis == IssuanceBasis::AttributedRevenue
+        {
+            let skew = u64::from(rule.timing == IssuanceTiming::AtPeriodClose);
+            issue(s, b, fee_payer, pool_fee, 0, skew, &rule, delay);
+        }
+    }
+    Ok(())
+}
+
 /// Permissionless payable drain (D-224 K8 + PS04): anyone may push accrued `biz_payables` to
-/// the payee's frozen custody owner (`FwdPayOut` pattern). Custody accounts are immutable
-/// across manifest amendments (PS04), so accrued destinations can never be redirected.
-/// Ownerless sinks refuse rather than guess.
+/// the payee's frozen destination (`FwdPayOut` pattern). Direct account destinations
+/// (`PayeeDestination::Account`) are frozen in the `biz_payables` key itself at accrual, and
+/// manifest custody slots (`PayeeDestination::CustodySlot`) are immutable across amendments (PS04),
+/// so accrued destinations can never be redirected. Ownerless sinks refuse rather than guess.
 pub fn pay_payable(
     s: &mut State,
     b: BusinessId,
@@ -2831,15 +2935,23 @@ pub fn pay_payable(
     if owed == 0 {
         return Err(Refusal::ZeroAmount);
     }
-    let owner = p
-        .manifest
-        .custody_accounts
-        .entries
-        .iter()
-        .filter(|e| e.compartment == CompartmentId::Payable)
-        .nth(payee.kind as usize)
-        .and_then(|e| e.owner)
-        .ok_or(Refusal::NotAllowed)?;
+    let owner = match payee.destination() {
+        PayeeDestination::Account(dest) => {
+            if s.is_service_key(&dest) {
+                return Err(Refusal::NotAllowed);
+            }
+            dest
+        }
+        PayeeDestination::CustodySlot(slot) => p
+            .manifest
+            .custody_accounts
+            .entries
+            .iter()
+            .filter(|e| e.compartment == CompartmentId::Payable)
+            .nth(slot as usize)
+            .and_then(|e| e.owner)
+            .ok_or(Refusal::NotAllowed)?,
+    };
     s.biz_payables.remove(&(b, payee));
     let p = s.biz_pools.get_mut(&b).unwrap();
     p.payables_unpaid = sub(p.payables_unpaid, owed);

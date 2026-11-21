@@ -519,6 +519,61 @@ pub fn tx_body(w: &mut Writer, body: &TxBody) {
             w.u32(business.0);
             payee_ref(w, payee);
         }
+        TxBody::ArtMint {
+            release,
+            count,
+            max_cost,
+        } => {
+            w.u8(35);
+            w.u32(*release);
+            w.u8(*count);
+            w.u128(*max_cost);
+        }
+        TxBody::ArtBurn {
+            release,
+            serial,
+            min_proceeds,
+        } => {
+            w.u8(36);
+            w.u32(*release);
+            w.u32(*serial);
+            w.u128(*min_proceeds);
+        }
+        TxBody::ArtTransfer {
+            release,
+            serial,
+            to,
+        } => {
+            w.u8(37);
+            w.u32(*release);
+            w.u32(*serial);
+            w.fixed(&to.0);
+        }
+        TxBody::ArtList {
+            release,
+            serial,
+            ask,
+        } => {
+            w.u8(38);
+            w.u32(*release);
+            w.u32(*serial);
+            w.u128(*ask);
+        }
+        TxBody::ArtUnlist { release, serial } => {
+            w.u8(39);
+            w.u32(*release);
+            w.u32(*serial);
+        }
+        TxBody::ArtBuy {
+            release,
+            serial,
+            max_price,
+        } => {
+            w.u8(40);
+            w.u32(*release);
+            w.u32(*serial);
+            w.u128(*max_price);
+        }
     }
 }
 
@@ -857,6 +912,35 @@ pub fn read_tx_body(r: &mut Reader<'_>) -> Option<TxBody> {
         34 => TxBody::PoolPayPayable {
             business: mine_kernel::BusinessId(r.u32()?),
             payee: read_payee_ref(r)?,
+        },
+        35 => TxBody::ArtMint {
+            release: r.u32()?,
+            count: r.u8()?,
+            max_cost: r.u128()?,
+        },
+        36 => TxBody::ArtBurn {
+            release: r.u32()?,
+            serial: r.u32()?,
+            min_proceeds: r.u128()?,
+        },
+        37 => TxBody::ArtTransfer {
+            release: r.u32()?,
+            serial: r.u32()?,
+            to: AccountId(r.arr()?),
+        },
+        38 => TxBody::ArtList {
+            release: r.u32()?,
+            serial: r.u32()?,
+            ask: r.u128()?,
+        },
+        39 => TxBody::ArtUnlist {
+            release: r.u32()?,
+            serial: r.u32()?,
+        },
+        40 => TxBody::ArtBuy {
+            release: r.u32()?,
+            serial: r.u32()?,
+            max_price: r.u128()?,
         },
         _ => return None,
     })
@@ -1395,6 +1479,13 @@ pub fn globals(s: &State) -> Vec<u8> {
         perp_positions: _,
         perp_open: _,
         biz_matches: _,
+        // Curated ART releases and tokens are leaves of their own (`ka\x01`, `ka\x02`); the
+        // three in-block clearing batches are always empty between blocks.
+        art_releases: _,
+        art_tokens: _,
+        art_mint_batch,
+        art_burn_batch,
+        art_buy_batch,
     } = s;
     let mut w = Writer::default();
     w.u64(*height);
@@ -1509,7 +1600,9 @@ pub fn globals(s: &State) -> Vec<u8> {
     for a in barred {
         w.fixed(&a.0);
     }
-    w.count(batch.len());
+    w.count(
+        batch.len() + art_mint_batch.len() + art_burn_batch.len() + art_buy_batch.len(),
+    );
     let mine_kernel::state::Ladder {
         moves,
         since_day,
@@ -3921,6 +4014,209 @@ pub fn read_perp_call(r: &mut Reader<'_>) -> Option<PerpCall> {
         },
         1 => PerpCall::Readmit {
             product: ProductId(r.u32()?),
+        },
+        _ => return None,
+    })
+}
+
+// ===============================================================================================
+// Curated ART (`docs/design/ART-VERTICAL.md`): `ka\x01`/`ka\x02` leaves and `ArtAdmin` payload.
+// ===============================================================================================
+
+/// Curated ART release leaf (`State::art_releases`, `ka\x01<release_id>`): exact 186-byte
+/// big-endian layout matching `services/art-ledger/src/leaves.rs::encode_release_leaf`.
+pub fn art_release(rel: &mine_kernel::ArtRelease) -> Vec<u8> {
+    let mine_kernel::ArtRelease {
+        release_id,
+        artist,
+        code_hash,
+        curve_kind,
+        p0,
+        p_cap,
+        param_a,
+        param_b,
+        max_active,
+        max_mints,
+        active_supply,
+        next_serial,
+        reserve,
+        mint_fee_bps,
+        burn_fee_bps,
+        artist_mint_bps,
+        artist_burn_bps,
+        secondary_fee_bps,
+        artist_secondary_bps,
+        open_height,
+        paused,
+    } = *rel;
+    let mut w = Writer::default();
+    w.u32(release_id);
+    w.fixed(&artist.0);
+    w.fixed(&code_hash);
+    w.u8(curve_kind);
+    w.u128(p0);
+    w.u128(p_cap);
+    w.u128(param_a);
+    w.u128(param_b);
+    w.u32(max_active);
+    w.u32(max_mints);
+    w.u32(active_supply);
+    w.u32(next_serial);
+    w.u128(reserve);
+    w.u16(mint_fee_bps);
+    w.u16(burn_fee_bps);
+    w.u16(artist_mint_bps);
+    w.u16(artist_burn_bps);
+    w.u16(secondary_fee_bps);
+    w.u16(artist_secondary_bps);
+    w.u64(open_height);
+    w.bool(paused);
+    w.0
+}
+
+/// The `ArtRelease` its canonical 186-byte `ka` leaf holds.
+pub fn read_art_release(bytes: &[u8]) -> Option<mine_kernel::ArtRelease> {
+    let mut r = Reader::new(bytes);
+    let rel = mine_kernel::ArtRelease {
+        release_id: r.u32()?,
+        artist: AccountId(r.arr()?),
+        code_hash: r.arr()?,
+        curve_kind: r.u8()?,
+        p0: r.u128()?,
+        p_cap: r.u128()?,
+        param_a: r.u128()?,
+        param_b: r.u128()?,
+        max_active: r.u32()?,
+        max_mints: r.u32()?,
+        active_supply: r.u32()?,
+        next_serial: r.u32()?,
+        reserve: r.u128()?,
+        mint_fee_bps: r.u16()?,
+        burn_fee_bps: r.u16()?,
+        artist_mint_bps: r.u16()?,
+        artist_burn_bps: r.u16()?,
+        secondary_fee_bps: r.u16()?,
+        artist_secondary_bps: r.u16()?,
+        open_height: r.u64()?,
+        paused: r.bool()?,
+    };
+    r.done().then_some(rel)
+}
+
+/// Curated ART token leaf (`State::art_tokens`, `ka\x02<release_id><serial>`): exact 148-byte
+/// big-endian layout matching `services/art-ledger/src/leaves.rs::encode_token_leaf`.
+pub fn art_token(tok: &mine_kernel::ArtToken) -> Vec<u8> {
+    let mine_kernel::ArtToken {
+        release_id,
+        serial,
+        owner,
+        seed,
+        mint_height,
+        mint_price,
+        burned,
+        burn_height,
+        burn_payout,
+        listed,
+        ask_price,
+        ask_height,
+        ask_fee_bps,
+    } = *tok;
+    let mut w = Writer::default();
+    w.u32(release_id);
+    w.u32(serial);
+    w.fixed(&owner.0);
+    w.fixed(&seed);
+    w.u64(mint_height);
+    w.u128(mint_price);
+    w.bool(burned);
+    w.u64(burn_height);
+    w.u128(burn_payout);
+    w.bool(listed);
+    w.u128(ask_price);
+    w.u64(ask_height);
+    w.u16(ask_fee_bps);
+    w.0
+}
+
+/// The `ArtToken` its canonical 148-byte `ka` leaf holds.
+pub fn read_art_token(bytes: &[u8]) -> Option<mine_kernel::ArtToken> {
+    let mut r = Reader::new(bytes);
+    let tok = mine_kernel::ArtToken {
+        release_id: r.u32()?,
+        serial: r.u32()?,
+        owner: AccountId(r.arr()?),
+        seed: r.arr()?,
+        mint_height: r.u64()?,
+        mint_price: r.u128()?,
+        burned: r.bool()?,
+        burn_height: r.u64()?,
+        burn_payout: r.u128()?,
+        listed: r.bool()?,
+        ask_price: r.u128()?,
+        ask_height: r.u64()?,
+        ask_fee_bps: r.u16()?,
+    };
+    r.done().then_some(tok)
+}
+
+/// A `ChainInput::ArtAdmin` call's bytes (`art::ArtAdmin`).
+pub fn art_admin(w: &mut Writer, call: &mine_kernel::ArtAdmin) {
+    match call {
+        mine_kernel::ArtAdmin::AdmitRelease { spec } => {
+            w.u8(0);
+            w.u32(spec.release_id);
+            w.fixed(&spec.artist.0);
+            w.fixed(&spec.code_hash);
+            w.u8(spec.curve_kind);
+            w.u128(spec.p0);
+            w.u128(spec.p_cap);
+            w.u128(spec.param_a);
+            w.u128(spec.param_b);
+            w.u32(spec.max_active);
+            w.u32(spec.max_mints);
+            w.u16(spec.mint_fee_bps);
+            w.u16(spec.burn_fee_bps);
+            w.u16(spec.artist_mint_bps);
+            w.u16(spec.artist_burn_bps);
+            w.u16(spec.secondary_fee_bps);
+            w.u16(spec.artist_secondary_bps);
+            w.u64(spec.open_height);
+        }
+        mine_kernel::ArtAdmin::SetReleasePaused { release_id, paused } => {
+            w.u8(1);
+            w.u32(*release_id);
+            w.bool(*paused);
+        }
+    }
+}
+
+/// The `ArtAdmin` its bytes hold.
+pub fn read_art_admin(r: &mut Reader<'_>) -> Option<mine_kernel::ArtAdmin> {
+    Some(match r.u8()? {
+        0 => mine_kernel::ArtAdmin::AdmitRelease {
+            spec: Box::new(mine_kernel::ArtReleaseSpec {
+                release_id: r.u32()?,
+                artist: AccountId(r.arr()?),
+                code_hash: r.arr()?,
+                curve_kind: r.u8()?,
+                p0: r.u128()?,
+                p_cap: r.u128()?,
+                param_a: r.u128()?,
+                param_b: r.u128()?,
+                max_active: r.u32()?,
+                max_mints: r.u32()?,
+                mint_fee_bps: r.u16()?,
+                burn_fee_bps: r.u16()?,
+                artist_mint_bps: r.u16()?,
+                artist_burn_bps: r.u16()?,
+                secondary_fee_bps: r.u16()?,
+                artist_secondary_bps: r.u16()?,
+                open_height: r.u64()?,
+            }),
+        },
+        1 => mine_kernel::ArtAdmin::SetReleasePaused {
+            release_id: r.u32()?,
+            paused: r.bool()?,
         },
         _ => return None,
     })

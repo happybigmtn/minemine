@@ -24,8 +24,11 @@ pub const MINE: u8 = 2;
 pub const TRADE: u8 = 4;
 /// Scope: a transfer of MINE inside the day's tip allowance.
 pub const TIP: u8 = 8;
+/// Scope: curated ART primary mints and secondary P2P buys, bounded by the key's daily limit
+/// (`ART-VERTICAL.md` §4.2). Bit 16 stays reserved for MYTH (`M04`).
+pub const ART: u8 = 32;
 /// Every scope there is. A grant that names any other bit is refused.
-pub const EVERY_SCOPE: u8 = PLAY | MINE | TRADE | TIP;
+pub const EVERY_SCOPE: u8 = PLAY | MINE | TRADE | TIP | ART;
 
 /// Who may add or remove an account's session keys: its owners.
 ///
@@ -261,6 +264,16 @@ pub(crate) fn price(s: &State, body: &TxBody) -> Result<(u8, Cost), Refusal> {
                 }
             }),
         ),
+        // Curated ART purchases (`ArtMint`, `ArtBuy`) count their maximum debit against the
+        // session key's daily spend limit under scope `ART = 32`. Ownership-moving and
+        // destructive ART actions (`ArtBurn`, `ArtTransfer`, `ArtList`, `ArtUnlist`) stay
+        // owner-only.
+        TxBody::ArtMint { max_cost, .. } => (ART, Cost::spend(*max_cost)),
+        TxBody::ArtBuy { max_price, .. } => (ART, Cost::spend(*max_price)),
+        TxBody::ArtBurn { .. }
+        | TxBody::ArtTransfer { .. }
+        | TxBody::ArtList { .. }
+        | TxBody::ArtUnlist { .. } => return Err(Refusal::OutOfScope),
         TxBody::Transfer {
             asset: Asset::Mine,
             amount,

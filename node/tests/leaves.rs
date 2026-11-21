@@ -28,7 +28,8 @@ use mine_kernel::{
         AdmissionRecord, DailySample, FillSide, GapSamples, HeadQuote, LiabilityBound, ListingState,
         Mark, MarkTransform, NdfManifest, StaleLiqPolicy,
     },
-    Account, AccountId, Asset, Authoriser, BusinessId, Change, DayTally, EdgeAccount, EmberRule,
+    Account, AccountId, ArtRelease, ArtToken, Asset, Authoriser, BusinessId, Change, DayTally,
+    EdgeAccount, EmberRule,
     Exposure, Forward, FwdBank, GameId, Hearth, HouseBank, HouseRound, Instructions, JackpotPool,
     KeyRing, Lobby, Payee, PlaceHolder, PoolEnd, PoolTerms, Position, ProductId, Queued,
     RuleAccount, SessionKey, Settled, SharedRound, Stake, State, TableId, TableKind, MINE,
@@ -503,6 +504,50 @@ fn populated() -> Chain {
         },
     );
     s.perp_open.insert((PROD, 1, 0, 900_000_000, 5), ());
+    s.art_releases.insert(
+        1,
+        ArtRelease {
+            release_id: 1,
+            artist: a(11),
+            code_hash: [0xAB; 32],
+            curve_kind: mine_kernel::art::CURVE_RATIONAL_SIGMOID,
+            p0: 100 * MINE,
+            p_cap: 1_120 * MINE,
+            param_a: 128,
+            param_b: 3,
+            max_active: 256,
+            max_mints: 384,
+            active_supply: 1,
+            next_serial: 1,
+            reserve: 100 * MINE,
+            mint_fee_bps: 500,
+            burn_fee_bps: 500,
+            artist_mint_bps: 350,
+            artist_burn_bps: 250,
+            secondary_fee_bps: 500,
+            artist_secondary_bps: 250,
+            open_height: 5,
+            paused: false,
+        },
+    );
+    s.art_tokens.insert(
+        (1, 1),
+        ArtToken {
+            release_id: 1,
+            serial: 1,
+            owner: a(1),
+            seed: [0xCD; 32],
+            mint_height: 6,
+            mint_price: 100 * MINE,
+            burned: false,
+            burn_height: 0,
+            burn_payout: 0,
+            listed: true,
+            ask_price: 250 * MINE,
+            ask_height: 7,
+            ask_fee_bps: 500,
+        },
+    );
     chain
 }
 
@@ -770,6 +815,14 @@ fn biz_attribution(s: &mut State) -> &mut RakeAttribution {
     &mut biz_match(s).records[0]
 }
 
+fn art_rel(s: &mut State) -> &mut ArtRelease {
+    s.art_releases.get_mut(&1).unwrap()
+}
+
+fn art_tok(s: &mut State) -> &mut ArtToken {
+    s.art_tokens.get_mut(&(1, 1)).unwrap()
+}
+
 fn mutations() -> Vec<Mutation> {
     let mut all = Vec::new();
     all.extend(fields!(State {
@@ -919,7 +972,55 @@ fn mutations() -> Vec<Mutation> {
             let m = biz_match(s).clone();
             s.biz_matches.insert((BIZ, ProductId(9), 7), m);
         },
-    } not leaves: waiting_sell_embers, waiting_sell_mine, born, batch));
+        art_releases => |s| {
+            let mut rel = *art_rel(s);
+            rel.release_id = 2;
+            s.art_releases.insert(2, rel);
+        },
+        art_tokens => |s| {
+            let mut tok = *art_tok(s);
+            tok.serial = 2;
+            s.art_tokens.insert((1, 2), tok);
+        },
+    } not leaves: waiting_sell_embers, waiting_sell_mine, born, batch, art_mint_batch, art_burn_batch, art_buy_batch));
+    all.extend(fields!(ArtRelease {
+        release_id => |s| art_rel(s).release_id += 1,
+        artist => |s| art_rel(s).artist = a(12),
+        code_hash => |s| art_rel(s).code_hash[0] ^= 1,
+        curve_kind => |s| art_rel(s).curve_kind = mine_kernel::art::CURVE_LINEAR,
+        p0 => |s| art_rel(s).p0 += 1,
+        p_cap => |s| art_rel(s).p_cap += 1,
+        param_a => |s| art_rel(s).param_a += 1,
+        param_b => |s| art_rel(s).param_b += 1,
+        max_active => |s| art_rel(s).max_active += 1,
+        max_mints => |s| art_rel(s).max_mints += 1,
+        active_supply => |s| art_rel(s).active_supply += 1,
+        next_serial => |s| art_rel(s).next_serial += 1,
+        reserve => |s| art_rel(s).reserve += 1,
+        mint_fee_bps => |s| art_rel(s).mint_fee_bps += 1,
+        burn_fee_bps => |s| art_rel(s).burn_fee_bps += 1,
+        artist_mint_bps => |s| art_rel(s).artist_mint_bps += 1,
+        artist_burn_bps => |s| art_rel(s).artist_burn_bps += 1,
+        secondary_fee_bps => |s| art_rel(s).secondary_fee_bps += 1,
+        artist_secondary_bps => |s| art_rel(s).artist_secondary_bps += 1,
+        open_height => |s| art_rel(s).open_height += 1,
+        paused => |s| art_rel(s).paused = !art_rel(s).paused,
+    }));
+    all.extend(fields!(ArtToken {
+        release_id => |s| art_tok(s).release_id += 1,
+        serial => |s| art_tok(s).serial += 1,
+        owner => |s| art_tok(s).owner = a(2),
+        seed => |s| art_tok(s).seed[0] ^= 1,
+        mint_height => |s| art_tok(s).mint_height += 1,
+        mint_price => |s| art_tok(s).mint_price += 1,
+        burned => |s| art_tok(s).burned = !art_tok(s).burned,
+        burn_height => |s| art_tok(s).burn_height += 1,
+        burn_payout => |s| art_tok(s).burn_payout += 1,
+        listed => |s| art_tok(s).listed = !art_tok(s).listed,
+        ask_price => |s| art_tok(s).ask_price += 1,
+        ask_height => |s| art_tok(s).ask_height += 1,
+        ask_fee_bps => |s| art_tok(s).ask_fee_bps += 1,
+    }));
     all.extend(fields!(PoolLedger {
         manifest => |s| biz_ledger(s).manifest.keep_versions += 1,
         escrow_open => |s| biz_ledger(s).escrow_open += 1,

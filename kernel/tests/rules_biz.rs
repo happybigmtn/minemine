@@ -1910,12 +1910,7 @@ fn receipt_binds_and_dedupes() {
     );
     // A fee receipt lands; an identical re-presentation is a no-op, a conflicting one refuses.
     let fr = fee_receipt(B, 50, 8, u(2));
-    c.ok(vec![pool(
-        B,
-        PoolCall::RecordRevenue {
-            receipt: fr.clone(),
-        },
-    )]);
+    c.ok(vec![pool(B, PoolCall::RecordRevenue { receipt: fr })]);
     let won = ledger(&c, B).won;
     let effects = c.ok(vec![pool(B, PoolCall::RecordRevenue { receipt: fr })]);
     assert_eq!(

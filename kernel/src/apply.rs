@@ -125,6 +125,10 @@ pub enum Key {
     PerpOpen(crate::types::ProductId, u32, u8, crate::num::Amount, u64),
     /// A match's rake sums and records, in `State::biz_matches`.
     BizMatch(crate::types::BusinessId, crate::types::ProductId, u64),
+    /// A curated ART release leaf, in `State::art_releases`.
+    ArtRelease(u32),
+    /// A serialized ART edition leaf, in `State::art_tokens`.
+    ArtToken(u32, u32),
     /// Everything else: the clock, the supply, the rule-bound accounts, the parameters, the
     /// latches, the pool, the bank, the day's sums, the ladder, the notices and the sets. The
     /// height is among them, so every block that is not refused whole changes this leaf.
@@ -176,6 +180,8 @@ pub fn apply_tracked(s: &mut State, inputs: &BlockInputs) -> (Vec<Effect>, Vec<K
     s.perp_positions.record();
     s.perp_open.record();
     s.biz_matches.record();
+    s.art_releases.record();
+    s.art_tokens.record();
     let house_was = s.house;
     let hearth_was = s.hearth;
     let forward_was = (s.forward.clone(), s.rewards);
@@ -230,6 +236,9 @@ pub fn apply_tracked(s: &mut State, inputs: &BlockInputs) -> (Vec<Effect>, Vec<K
     changed.extend(s.house_closes.changed().into_iter().map(Key::HouseClose));
     changed.extend(s.house_pools.changed().into_iter().map(Key::HousePool));
     changed.extend(s.house_days.changed().into_iter().map(Key::HouseDay));
+    if hearth_was != s.hearth {
+        changed.push(Key::Hearth);
+    }
     changed.extend(s.biz_pools.changed().into_iter().map(Key::BizPool));
     changed.extend(
         s.biz_obligations
@@ -311,9 +320,13 @@ pub fn apply_tracked(s: &mut State, inputs: &BlockInputs) -> (Vec<Effect>, Vec<K
             .into_iter()
             .map(|(b, p, m)| Key::BizMatch(b, p, m)),
     );
-    if hearth_was != s.hearth {
-        changed.push(Key::Hearth);
-    }
+    changed.extend(s.art_releases.changed().into_iter().map(Key::ArtRelease));
+    changed.extend(
+        s.art_tokens
+            .changed()
+            .into_iter()
+            .map(|(r, ser)| Key::ArtToken(r, ser)),
+    );
     // A block refused whole changes nothing. Any other block moves the height.
     if !matches!(effects.as_slice(), [Effect::BlockRefused(_)]) {
         changed.push(Key::Globals);
@@ -460,6 +473,8 @@ pub(crate) fn step(s: &mut State, inputs: &BlockInputs) -> Vec<Effect> {
     }
     // 8. Every swap of the block, at one price.
     market::clear(s, &mut fx);
+    // 9. Every curated ART burn, mint, and secondary P2P buy of the block, cleared uniformly once per block.
+    crate::art::clear(s, &inputs.seed, &mut fx);
     fx
 }
 
@@ -961,6 +976,32 @@ fn carry_out(
         TxBody::PoolPayPayable { business, payee } => {
             crate::biz::pay_payable(s, *business, *payee, fx)
         }
+        TxBody::ArtMint {
+            release,
+            count,
+            max_cost,
+        } => crate::art::mint(s, who, *release, *count, *max_cost),
+        TxBody::ArtBurn {
+            release,
+            serial,
+            min_proceeds,
+        } => crate::art::burn(s, who, *release, *serial, *min_proceeds),
+        TxBody::ArtTransfer {
+            release,
+            serial,
+            to,
+        } => crate::art::transfer(s, who, *release, *serial, *to, fx),
+        TxBody::ArtList {
+            release,
+            serial,
+            ask,
+        } => crate::art::list(s, who, *release, *serial, *ask, fx),
+        TxBody::ArtUnlist { release, serial } => crate::art::unlist(s, who, *release, *serial, fx),
+        TxBody::ArtBuy {
+            release,
+            serial,
+            max_price,
+        } => crate::art::buy(s, who, *release, *serial, *max_price),
     }
 }
 
@@ -1192,6 +1233,7 @@ fn chain(
         // The PERP product's authority surface (PERP-PRODUCT §7.2): the underlier's admission
         // battery must pass before the pool's `AdmitProduct` and the market leaf land.
         ChainInput::Perp { call } => crate::perp::admin(s, item, call.as_ref(), fx)?,
+        ChainInput::ArtAdmin { call } => crate::art::admin(s, call, fx)?,
     }
     Ok(())
 }

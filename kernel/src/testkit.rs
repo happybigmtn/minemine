@@ -578,7 +578,7 @@ fn house_bet(g: &mut Script, s: &State, signer: AccountId, mine: Amount, wild: b
     let game = if !on.is_empty() && g.below(12) != 0 {
         GameId(crate::house::CASINO_FIRST + on[g.below(on.len())])
     } else {
-        GameId(crate::house::CASINO_FIRST as u32 + g.below(40) as u32)
+        GameId(crate::house::CASINO_FIRST + g.below(40) as u32)
     };
     // A round number that is new, an old one, or one far ahead.
     let next = s.house.next_round;
@@ -1029,7 +1029,7 @@ fn house_return(g: &mut Script, s: &State) -> TableInput {
 
 /// A game's jackpot pool takes its terms, once.
 fn house_pool(g: &mut Script, s: &State) -> TableInput {
-    let game = GameId(crate::house::CASINO_FIRST as u32 + g.below(12) as u32);
+    let game = GameId(crate::house::CASINO_FIRST + g.below(12) as u32);
     if let Some(pool) = s.house_pools.get(&game) {
         if g.below(3) != 0 {
             return TableInput::HousePool {
@@ -1050,7 +1050,7 @@ fn house_pool(g: &mut Script, s: &State) -> TableInput {
                 crate::state::PoolEnd::Draw
             } else {
                 crate::state::PoolEnd::Roll(GameId(
-                    crate::house::CASINO_FIRST as u32 + g.below(12) as u32,
+                    crate::house::CASINO_FIRST + g.below(12) as u32,
                 ))
             },
         },
@@ -1062,7 +1062,7 @@ fn house_pool_end(g: &mut Script, s: &State) -> TableInput {
     let games: Vec<GameId> = s.house_pools.keys().copied().collect();
     if games.is_empty() {
         return TableInput::HousePoolEnd {
-            game: GameId(crate::house::CASINO_FIRST as u32 + g.below(12) as u32),
+            game: GameId(crate::house::CASINO_FIRST + g.below(12) as u32),
             pick: g.word() as Amount,
         };
     }
@@ -1193,7 +1193,7 @@ fn chain(g: &mut Script, s: &State) -> ChainInput {
             }
         }
         5 => ChainInput::HouseGame {
-            game: GameId(crate::house::CASINO_FIRST as u32 + g.below(12) as u32),
+            game: GameId(crate::house::CASINO_FIRST + g.below(12) as u32),
             on: g.below(3) != 0,
         },
         _ => ChainInput::GameReleased {
