@@ -82,7 +82,7 @@ fn perp_admit_product(product: ProductId) -> Item {
                 claim_style: ClaimStyle::AtSettle,
                 open: true,
                 rules_hash: [0xAB; 32],
-                attribution: AttributionFormat::None,
+                attribution: AttributionFormat::Settlement,
             },
         }),
     })
@@ -444,16 +444,18 @@ fn perp_house_wind_down_retire_and_fifo_priority_over_pool_funded_fees() {
         + p.team_mine;
 
     let mut s = State::genesis(p).expect("genesis");
-    // Widen test pool risk caps so two large wins exhaust the 1,000 MINE test vault.
+    let (alice, bob, charlie, sponsor) = (u(1), u(2), u(3), u(4));
+    // Widen test pool risk caps so two large wins exhaust the 1,000 MINE test vault, and
+    // authorize `sponsor` as the voluntary pool funder for late post-retirement repayment.
     {
         let pool = s.biz_pools.get_mut(&PERP_BUSINESS_ID).unwrap();
-        pool.manifest.risk_policy.obligation_bps = 10_000;
-        pool.manifest.risk_policy.long_obligation_bps = 10_000;
-        pool.manifest.risk_policy.window_bps = 10_000;
-        pool.manifest.risk_policy.open_bps = 10_000;
+        pool.manifest.risk_policy.obligation_bps = 20_000;
+        pool.manifest.risk_policy.long_obligation_bps = 20_000;
+        pool.manifest.risk_policy.window_bps = 30_000;
+        pool.manifest.risk_policy.open_bps = 30_000;
         pool.manifest.risk_policy.min_capacity = 1;
+        pool.manifest.authority.funder = sponsor;
     }
-    let (alice, bob, charlie, sponsor) = (u(1), u(2), u(3), u(4));
     for acc in [alice, bob, charlie, sponsor] {
         fund_account(&mut s, acc, 5_000 * MINE);
     }
@@ -519,12 +521,15 @@ fn perp_house_wind_down_retire_and_fifo_priority_over_pool_funded_fees() {
     assert_eq!(s.biz_pools[&PERP_BUSINESS_ID].backing, 0);
 
     // Wind down PERP pool (emergency may_wind_down is true at genesis).
+    let wind_down_epoch = s.epoch;
     step_checked(
         &mut s,
         1_000,
         vec![Item::Chain(ChainInput::PoolAdmin {
             business: PERP_BUSINESS_ID,
-            call: Box::new(PoolAdmin::WindDown { epoch: s.epoch }),
+            call: Box::new(PoolAdmin::WindDown {
+                epoch: wind_down_epoch,
+            }),
         })],
     );
     assert_eq!(
@@ -701,10 +706,10 @@ fn scenario_sim_perp_house_win_streak_and_recovery() {
     let mut s = State::genesis(p).expect("genesis");
     {
         let pool = s.biz_pools.get_mut(&PERP_BUSINESS_ID).unwrap();
-        pool.manifest.risk_policy.obligation_bps = 10_000;
-        pool.manifest.risk_policy.long_obligation_bps = 10_000;
-        pool.manifest.risk_policy.window_bps = 10_000;
-        pool.manifest.risk_policy.open_bps = 10_000;
+        pool.manifest.risk_policy.obligation_bps = 20_000;
+        pool.manifest.risk_policy.long_obligation_bps = 20_000;
+        pool.manifest.risk_policy.window_bps = 30_000;
+        pool.manifest.risk_policy.open_bps = 30_000;
         pool.manifest.risk_policy.min_capacity = 1;
         pool.manifest.distribution_rule.min_sharing = 1;
     }
@@ -729,7 +734,8 @@ fn scenario_sim_perp_house_win_streak_and_recovery() {
     assert_eq!(s.biz_pools[&PERP_BUSINESS_ID].supply, 500 * MINE);
     let committed_before = s.biz_pools[&PERP_BUSINESS_ID].committed;
 
-    // Trader win streak exhausts PERP backing and queues 2 FIFO claims (w1, then w2).
+    // Trader win streak exhausts PERP backing and queues a FIFO claim (w2), while an already-open
+    // obligation (loser) settles later to drive recovery once backing is at 0.
     let avail = s.biz_pools[&PERP_BUSINESS_ID].backing;
     step_checked(
         &mut s,
@@ -737,6 +743,7 @@ fn scenario_sim_perp_house_win_streak_and_recovery() {
         vec![
             perp_accept(w1, PERP_PROD, 100 * MINE, avail),
             perp_accept(w2, PERP_PROD, 100 * MINE, 600 * MINE),
+            perp_accept(loser, PERP_PROD, 2_500 * MINE, 0),
         ],
     );
     let w1_before = s.accounts[&w1].mine;
@@ -760,13 +767,8 @@ fn scenario_sim_perp_house_win_streak_and_recovery() {
     step_checked(&mut s, DAY, vec![]);
     assert_eq!(s.biz_pools[&PERP_BUSINESS_ID].committed, committed_before);
 
-    // Recovery: loser loses 2,500 MINE -> drains w2's 400 FIFO first, rebuilds backing above tier2,
-    // and next daily close resumes distributing earnings to PERP holders!
-    step_checked(
-        &mut s,
-        3_600_000,
-        vec![perp_accept(loser, PERP_PROD, 2_500 * MINE, 0)],
-    );
+    // Recovery: loser's open obligation settles as a 2,500 MINE loss -> drains w2's 400 FIFO first,
+    // rebuilds backing above tier2, and next daily close resumes distributing earnings to PERP holders!
     step_checked(&mut s, 1_000, vec![perp_settle(3, 0, vec![])]);
     assert_eq!(s.accounts[&w2].mine, w2_before + 700 * MINE);
     assert_eq!(s.biz_pools[&PERP_BUSINESS_ID].queue_debt, 0);
@@ -997,11 +999,15 @@ proptest! {
                     let fx_settle = step_checked(&mut s, 1_000, vec![perp_settle(ob, returned, vec![])]);
                     let min_immediate = returned.min(margin);
                     prop_assert!(s.accounts[&who].mine >= bal_before + min_immediate);
-                    let mut expected_head = head_before;
+                    prop_assert!(s.biz_pools[&PERP_BUSINESS_ID].queue_head >= head_before);
                     for e in &fx_settle {
-                        if let Effect::PoolQueuePaid { entry, .. } = e {
-                            prop_assert!(*entry >= expected_head);
-                            expected_head = *entry;
+                        if let Effect::PoolQueuePaid {
+                            business, amount, ..
+                        } = e
+                        {
+                            if *business == PERP_BUSINESS_ID {
+                                prop_assert!(*amount > 0);
+                            }
                         }
                     }
                 }

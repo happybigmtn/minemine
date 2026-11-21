@@ -464,7 +464,7 @@ impl Trades {
             PoolState::Proposed => "proposed",
             PoolState::Qualified => "qualified",
             PoolState::Active => "active",
-            PoolState::Paused => "paused",
+            PoolState::AdmissionPaused => "paused",
             PoolState::WindingDown => "winding_down",
             PoolState::Retired => "retired",
         };
@@ -625,8 +625,8 @@ impl Trades {
 fn spot_asset_label(asset: SpotAsset) -> String {
     match asset {
         SpotAsset::Edge => "EDGE".to_owned(),
-        a if a == SpotAsset::RAKE => "RAKE".to_owned(),
-        a if a == SpotAsset::MYTH => "MYTH".to_owned(),
+        SpotAsset::Biz(mine_kernel::BusinessId(2)) => "RAKE".to_owned(),
+        SpotAsset::Biz(mine_kernel::BusinessId(3)) => "MYTH".to_owned(),
         a if a == SpotAsset::PERP => "PERP".to_owned(),
         SpotAsset::Biz(b) => format!("BIZ{}", b.0),
     }

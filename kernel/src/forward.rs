@@ -30,7 +30,7 @@
 
 use crate::effect::{Effect, Refusal};
 use crate::num::{add, checked_mul_div, cmp_products, part, Amount};
-use crate::state::{Forward, FwdObligation, Position, Settled, State};
+use crate::state::{Forward, Position, Settled, State};
 use crate::types::{AccountId, RuleAccount, Side};
 use crate::vault::{Vault, VaultSnapshot, VaultStatus};
 use core::cmp::Ordering;

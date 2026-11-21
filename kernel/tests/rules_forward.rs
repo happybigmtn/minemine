@@ -47,9 +47,9 @@ fn chain(params: Params, rich: bool) -> Chain {
     let players: Vec<(AccountId, u32)> = (1..=8).map(|n| (u(n), 1)).collect();
     c.fund(&players);
     if rich {
-        // By hand, out of the market's reserve, so that no sum changes.
+        // By hand, out of the investors' rule-bound bucket, so that no sum changes.
         for n in 1..=4 {
-            c.s.rule[RuleAccount::MarketReserve.index()] -= M;
+            c.s.rule[RuleAccount::Investors.index()] -= M;
             c.s.accounts.get_mut(&u(n)).unwrap().mine += M;
         }
     }
@@ -353,7 +353,7 @@ fn only_ordinary_mine_is_posted_and_no_more_than_the_account_holds() {
 #[test]
 fn the_treasury_and_the_projects_keys_do_not_trade_the_forward() {
     let mut c = chain(real(), false);
-    c.s.rule[RuleAccount::MarketReserve.index()] -= M;
+    c.s.rule[RuleAccount::Investors.index()] -= M;
     c.s.accounts.get_mut(&treasury()).unwrap().mine += M;
     c.refuse_tx(
         treasury(),
@@ -981,12 +981,13 @@ fn the_depth_follows_the_supply_a_slice_a_block_and_is_never_more_than_two_fifth
         "{depth}"
     );
     assert_eq!(c.s.forward_price(), 1_000_000_000);
-    // When the last thirty days begin, as much again, the same way.
+    // When the last thirty days begin, as much again, capped at two fifths of what the maker holds.
     to_day(&mut c, opened + 170);
     for _ in 0..100 {
         c.block(vec![]);
     }
-    assert!(c.s.forward.pool_in > 2 * depth - 100 * SET && c.s.forward.pool_in <= 2 * depth);
+    let cap = (c.s.params.forward.maker_mine * 2 / 5).min(2 * depth);
+    assert!(c.s.forward.pool_in > cap - 100 * SET && c.s.forward.pool_in <= cap);
     // A maker with little left puts in two fifths of what it holds and no more.
     let mut poor = real();
     poor.forward.maker_mine = 500_000 * MINE;
@@ -1271,7 +1272,7 @@ fn the_bank_takes_back_every_set_it_holds_as_a_pair_and_leans_against_its_own_po
     // side. A draw of 8,999 sells; one of 9,000 buys.
     let mut heavy = c.clone();
     let f = &mut heavy.s.forward;
-    let more = (250_000 * MINE) / f.set;
+    let more = (500_000 * MINE) / f.set;
     f.bank.buy += more;
     f.kept_sell += more;
     f.sets += more;
@@ -1765,7 +1766,7 @@ fn a_trader_around_a_step_of_the_floor_is_not_paid_by_the_maker() {
 /// `pushed`, with a second account rich enough to push the price itself.
 fn super_pushed() -> (Chain, Amount) {
     let (mut c, shares) = pushed();
-    c.s.rule[RuleAccount::MarketReserve.index()] -= 2 * M;
+    c.s.rule[RuleAccount::Investors.index()] -= 2 * M;
     c.s.accounts.get_mut(&u(2)).unwrap().mine += 2 * M;
     (c, shares)
 }
@@ -1988,7 +1989,7 @@ fn no_size_of_push_around_a_review_or_a_step_ends_ahead() {
         p.forward.life_days = 200;
         p.forward.trade_cap_bps = 0;
         let mut c = chain(p, true);
-        c.s.rule[RuleAccount::MarketReserve.index()] -= 2 * M;
+        c.s.rule[RuleAccount::Investors.index()] -= 2 * M;
         c.s.accounts.get_mut(&u(1)).unwrap().mine += 2 * M;
         fill_mined(&mut c);
         let opened = c.s.forward.opened_day;

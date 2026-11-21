@@ -44,6 +44,7 @@ mod fx {
     pub fn params() -> Params {
         let mut p = Params::settled(mine_kernel::testkit::keys(), GENESIS_MS);
         p.pool_top_bps = 0;
+        p.mm_guard = mine_kernel::MmGuardParams::off();
         p
     }
 
@@ -309,7 +310,7 @@ fn rich(c: &mut Chain, who: AccountId, amount: Amount) {
     let have = c.mine_of(who);
     if have < amount {
         let need = amount - have;
-        c.s.rule[mine_kernel::RuleAccount::MarketReserve.index()] -= need;
+        c.s.rule[mine_kernel::RuleAccount::Investors.index()] -= need;
         c.s.accounts.get_mut(&who).unwrap().mine += need;
     }
 }
@@ -519,7 +520,7 @@ fn boundary_local(entry: Amount, side: FillSide, leverage: u32, buffer_bps: u32)
         FillSide::Long => 10_000u128 - distance,
         FillSide::Short => 10_000u128 + distance,
     };
-    (entry as u128 * factor / 10_000) as Amount
+    entry * factor / 10_000
 }
 
 /// Lets `expected` take the after-state's `last_mark` on every market — the one leaf the PERP
@@ -1198,7 +1199,7 @@ fn queued_winnings_keep_priority_over_later_wins() {
     let l = open(&mut c, u(3), PERP, FillSide::Short, 5_000 * MINE, 5);
 
     // Rally: the big loser forfeits part of its margin — the period's earnings.
-    jump(&mut c, u(4), Side::Buy, 100_000 * MINE);
+    jump(&mut c, u(4), Side::Buy, 35_000 * MINE);
     roll_day(&mut c);
     let mark_up = live_mark(&c, PERP);
     assert!(mark_up < pos(&c, w1).boundary && mark_up < pos(&c, l).boundary);
@@ -1394,7 +1395,7 @@ fn two_listings_are_isolated() {
     assert!(b_a < b_b);
 
     // Rally between the two boundaries: PERP liquidates on the day roll, PERP2 does not.
-    jump(&mut c, u(3), Side::Buy, 400_000 * MINE);
+    jump(&mut c, u(3), Side::Buy, 200_000 * MINE);
     let mkt_b_before = mkt(&c, PERP2);
     let exp_b_before = c.s.biz_exposure.get(&(B, PERP2)).copied().unwrap_or(0);
 

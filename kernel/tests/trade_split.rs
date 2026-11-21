@@ -290,13 +290,15 @@ fn perp_is_sole_house_issues_perp_on_loss_and_trades_on_perp_mine_spot() {
     let open = tx(
         &s,
         trader,
-        TxBody::Perp(PerpUserCall::Open {
-            market: ProductId(1),
-            side: FillSide::Long,
-            margin: 1_000 * MINE,
-            leverage: 4,
-            expect: None,
-        }),
+        TxBody::Perp {
+            call: PerpUserCall::Open {
+                market: ProductId(1),
+                side: FillSide::Long,
+                margin: 1_000 * MINE,
+                leverage: 4,
+                expect: None,
+            },
+        },
     );
     let fx = step(&mut s, 1_000, vec![open]);
     assert!(
@@ -306,10 +308,12 @@ fn perp_is_sole_house_issues_perp_on_loss_and_trades_on_perp_mine_spot() {
     let close = tx(
         &s,
         trader,
-        TxBody::Perp(PerpUserCall::Close {
-            obligation: 0,
-            expect: None,
-        }),
+        TxBody::Perp {
+            call: PerpUserCall::Close {
+                obligation: 0,
+                expect: None,
+            },
+        },
     );
     let fx = step(&mut s, 1_000, vec![close]);
     assert!(
@@ -325,7 +329,7 @@ fn perp_is_sole_house_issues_perp_on_loss_and_trades_on_perp_mine_spot() {
     // 3. Advance 2 daily closes so pending PERP units become eligible and transferable.
     step(&mut s, DAY, vec![]);
     step(&mut s, DAY, vec![]);
-    let eligible_perp = s.biz_accounts[&(PERP_BUSINESS_ID, trader)].eligible;
+    let eligible_perp = mine_kernel::biz::account_of(&s, PERP_BUSINESS_ID, trader).eligible;
     assert_eq!(eligible_perp, issued_perp);
 
     // 4. Create the canonical PERP/MINE delivered spot pool, seed liquidity, and swap both ways!
@@ -430,13 +434,15 @@ fn perp_supports_spot_underlier_listings_and_settles_with_zero_contagion() {
     let open = tx(
         &s,
         trader,
-        TxBody::Perp(PerpUserCall::Open {
-            market: ProductId(2),
-            side: FillSide::Long,
-            margin: 500 * MINE,
-            leverage: 3,
-            expect: None,
-        }),
+        TxBody::Perp {
+            call: PerpUserCall::Open {
+                market: ProductId(2),
+                side: FillSide::Long,
+                margin: 500 * MINE,
+                leverage: 3,
+                expect: None,
+            },
+        },
     );
     let fx = step(&mut s, 1_000, vec![open]);
     assert!(
@@ -462,10 +468,12 @@ fn perp_supports_spot_underlier_listings_and_settles_with_zero_contagion() {
     let close = tx(
         &s,
         trader,
-        TxBody::Perp(PerpUserCall::Close {
-            obligation: 0,
-            expect: None,
-        }),
+        TxBody::Perp {
+            call: PerpUserCall::Close {
+                obligation: 0,
+                expect: None,
+            },
+        },
     );
     let fx = step(&mut s, 1_000, vec![close]);
     assert!(
@@ -505,13 +513,15 @@ fn mm_guard_damps_ndf_manipulation_and_prevents_liquidation_cascade() {
     let open = tx(
         &s,
         trader,
-        TxBody::Perp(PerpUserCall::Open {
-            market: ProductId(1),
-            side: FillSide::Long,
-            margin: 1_000 * MINE,
-            leverage: 5,
-            expect: None,
-        }),
+        TxBody::Perp {
+            call: PerpUserCall::Open {
+                market: ProductId(1),
+                side: FillSide::Long,
+                margin: 1_000 * MINE,
+                leverage: 5,
+                expect: None,
+            },
+        },
     );
     let fx = step(&mut s, 1_000, vec![open]);
     assert!(!fx.iter().any(|e| matches!(e, Effect::Refused { .. })));
@@ -621,13 +631,15 @@ fn mm_guard_damps_spot_manipulation_on_edge_mine_perp() {
     let open = tx(
         &s,
         trader,
-        TxBody::Perp(PerpUserCall::Open {
-            market: ProductId(2),
-            side: FillSide::Long,
-            margin: 1_000 * MINE,
-            leverage: 4,
-            expect: None,
-        }),
+        TxBody::Perp {
+            call: PerpUserCall::Open {
+                market: ProductId(2),
+                side: FillSide::Long,
+                margin: 1_000 * MINE,
+                leverage: 4,
+                expect: None,
+            },
+        },
     );
     step(&mut s, 1_000, vec![open]);
 

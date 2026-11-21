@@ -531,10 +531,6 @@ pub enum PerpUserCall {
 
 /// What the chain's own rules ask the PERP product for — the authority surface (§7.2, §6.5).
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[expect(
-    clippy::large_enum_variant,
-    reason = "PerpCall is always boxed inside ChainInput::Perp"
-)]
 pub enum PerpCall {
     /// Admit a leveraged listing: the §8 battery must pass, then the pool registers the
     /// `ProductEntry` and this layer writes the `PerpMarket` leaf in the same transition.

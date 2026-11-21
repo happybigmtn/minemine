@@ -183,9 +183,10 @@ fn the_generator_reaches_every_rule() {
 
 #[test]
 fn genesis_is_the_first_block_of_the_design() {
-    // GDD 9.1, D-304 revised: of the one billion, 100 million market making & liquidity (40M EDGE
-    // house, 35M NDF/TRADE house: 10.5M maker, 1.75M bank, 1.75M rewards, 21M market reserve; and
-    // 25M spot AMM liquidity in RuleAccount::Liquidity), 300 million investors' and 300 million
+    // GDD 9.1, D-304 revised + D-307: of the one billion, 100 million market making & liquidity
+    // (40M EDGE house, 35M PERP bankruptcy-remote house, 10M passive NDF AMM: 7M maker, 1M bank,
+    // 1M rewards, 1M market reserve; 10M spot AMM liquidity in RuleAccount::Liquidity; and 5M
+    // rule-bound MM guard in RuleAccount::MarketMaker), 300 million investors' and 300 million
     // team's, all rule-bound. The public's 300 million — 150 million mined by work and the
     // treasury's equal credit — is not yet issued. No Ember exists (decision 97).
     let m = 1_000_000 * mine_kernel::MINE;
@@ -193,7 +194,9 @@ fn genesis_is_the_first_block_of_the_design() {
     check_state(&s).unwrap();
     assert_eq!(total_mine(&s), 700 * m);
     assert_eq!(s.house.cash, 40 * m);
-    assert_eq!(s.rule_balance(mine_kernel::RuleAccount::Liquidity), 25 * m);
+    assert_eq!(s.biz_pools[&mine_kernel::PERP_BUSINESS_ID].backing, 35 * m);
+    assert_eq!(s.rule_balance(mine_kernel::RuleAccount::Liquidity), 10 * m);
+    assert_eq!(s.rule_balance(mine_kernel::RuleAccount::MarketMaker), 5 * m);
     assert_eq!(s.rule_balance(mine_kernel::RuleAccount::Investors), 300 * m);
     assert_eq!(s.rule_balance(mine_kernel::RuleAccount::Team), 300 * m);
     assert_eq!(total_embers(&s), 0);
