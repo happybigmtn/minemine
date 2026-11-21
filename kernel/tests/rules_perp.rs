@@ -519,7 +519,7 @@ fn boundary_local(entry: Amount, side: FillSide, leverage: u32, buffer_bps: u32)
         FillSide::Long => 10_000u128 - distance,
         FillSide::Short => 10_000u128 + distance,
     };
-    (entry as u128 * factor / 10_000) as Amount
+    entry * factor / 10_000
 }
 
 /// Lets `expected` take the after-state's `last_mark` on every market — the one leaf the PERP
