@@ -271,6 +271,79 @@ impl Trades {
     pub fn answer(&self, s: &State, who: Option<AccountId>) -> Json {
         self.ledger.lock().unwrap().answer(s.height, s.time_ms, who)
     }
+
+    /// The `forwardHouse` read: bankruptcy-remote telemetry for the NDF/TRADE house vault
+    /// (backing, reserved exposure, claims queue length/total/next-to-pay, lifecycle status, and
+    /// leaf keys for light-client proofs and the CHAIN explorer indexer).
+    pub fn forward_house(&self, s: &State) -> Json {
+        let f = &s.forward;
+        let head = f.queue_head;
+        let snap = mine_kernel::forward::vault_snapshot(s);
+        let entry_json = |entry: u64, q: &mine_kernel::Queued| {
+            Json::obj([
+                ("entry", Json::from(entry.to_string())),
+                ("account", Json::from(hex(&q.account.0))),
+                ("owed", Json::from(q.owed.to_string())),
+                ("round", Json::from(q.round.to_string())),
+                (
+                    "place",
+                    Json::from((entry - head.min(entry) + 1).to_string()),
+                ),
+                (
+                    "key",
+                    Json::from(hex(&mine_node::exec::fwd_queue_key(entry))),
+                ),
+            ])
+        };
+        let queue: Vec<Json> = s
+            .fwd_queue
+            .iter()
+            .take(crate::casino::QUEUE_LISTED)
+            .map(|(entry, q)| entry_json(*entry, q))
+            .collect();
+        let next_to_pay = snap
+            .next_to_pay
+            .map_or(Json::Null, |(entry, q)| entry_json(entry, &q));
+        Json::obj([
+            ("t", Json::from("forwardHouse")),
+            ("height", num(s.height)),
+            ("timeMs", Json::from(s.time_ms.to_string())),
+            ("status", Json::from(snap.status.as_str())),
+            (
+                "backing",
+                Json::from(mine_kernel::forward::total_backing(f).to_string()),
+            ),
+            ("maker", Json::from(f.maker.to_string())),
+            ("poolIn", Json::from(f.pool_in.to_string())),
+            ("bankMine", Json::from(f.bank.mine.to_string())),
+            (
+                "equity",
+                Json::from(mine_kernel::forward::equity(s).to_string()),
+            ),
+            (
+                "capacity",
+                Json::from(mine_kernel::forward::capacity(s).to_string()),
+            ),
+            ("reserved", Json::from(snap.reserved.to_string())),
+            ("openProfit", Json::from(f.open_profit.to_string())),
+            ("openObligations", num(s.fwd_obligations.len())),
+            ("allocation", Json::from(f.vault_allocation.to_string())),
+            ("income", Json::from(f.vault_income.to_string())),
+            ("paid", Json::from(f.vault_paid.to_string())),
+            ("distributed", Json::from(f.vault_distributed.to_string())),
+            ("queueDebt", Json::from(snap.queue_debt.to_string())),
+            ("queueHead", Json::from(f.queue_head.to_string())),
+            ("queueTail", Json::from(f.queue_tail.to_string())),
+            ("queueLength", Json::from(snap.queue_len.to_string())),
+            ("nextToPay", next_to_pay),
+            ("queue", Json::Arr(queue)),
+            ("queued", num(s.fwd_queue.len())),
+            (
+                "forwardKey",
+                Json::from(hex(&mine_node::exec::forward_key())),
+            ),
+        ])
+    }
 }
 
 #[cfg(test)]

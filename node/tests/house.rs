@@ -76,7 +76,7 @@ fn a_roulette_book_settles_from_the_next_views_seed_and_earns_its_edge() {
     let mut sim = sim();
     let player = sim.local.player_key(0);
     let who = account(&player);
-    assert_eq!(sim.chain.kernel.house.cash, 100_000_000 * MINE);
+    assert_eq!(sim.chain.kernel.house.cash, 40_000_000 * MINE);
     let before = sim.chain.kernel.accounts[&who].mine;
     // Straight up on 17 and Red, a MINE each.
     let seventeen = mine_house::games::roulette::roster()

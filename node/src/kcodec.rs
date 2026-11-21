@@ -6,9 +6,10 @@
 use crate::codec::{Reader, Writer};
 use mine_kernel::{
     state::{Hold, LaneUse, Notice, Seat, Session, Share, Table, Waiting},
-    Account, AccountId, Asset, Authoriser, Authority, Change, EmberRule, Forward, FwdBank, GameId,
-    Instructions, KeyGrant, KeyRing, Lobby, Owner, OwnerChange, OwnerSet, Payee, Pending,
-    PlaceHolder, Position, Prompted, SessionKey, Settled, Side, Stake, State, TableKind, TxBody,
+    Account, AccountId, Asset, Authoriser, Authority, Change, EmberRule, Forward, FwdBank,
+    FwdObligation, GameId, Instructions, KeyGrant, KeyRing, Lobby, Owner, OwnerChange, OwnerSet,
+    Payee, Pending, PlaceHolder, Position, Prompted, SessionKey, Settled, Side, Stake, State,
+    TableKind, TxBody, VaultStatus,
 };
 
 /// The version of the leaf that holds an account's session keys. A leaf that begins with
@@ -515,6 +516,26 @@ pub fn tx_body(w: &mut Writer, body: &TxBody) {
             w.u32(business.0);
             payee_ref(w, payee);
         }
+        TxBody::HouseFund { amount } => {
+            w.u8(35);
+            w.u128(*amount);
+        }
+        TxBody::FwdFund { amount } => {
+            w.u8(36);
+            w.u128(*amount);
+        }
+        TxBody::FwdHouseOpen {
+            id,
+            side: s,
+            margin,
+            max_profit,
+        } => {
+            w.u8(37);
+            w.u64(*id);
+            side(w, *s);
+            w.u128(*margin);
+            w.u128(*max_profit);
+        }
     }
 }
 
@@ -570,6 +591,18 @@ pub fn forward(s: &State) -> Vec<u8> {
         last_price,
         last_floor,
         last_set,
+        vault_status,
+        vault_allocation,
+        vault_income,
+        vault_paid,
+        vault_distributed,
+        maker_to_pot,
+        maker_from_pot,
+        queue_debt,
+        queue_head,
+        queue_tail,
+        open_profit,
+        next_obligation,
     } = &s.forward;
     let mut w = Writer::default();
     w.u32(*contract);
@@ -614,6 +647,23 @@ pub fn forward(s: &State) -> Vec<u8> {
     w.u128(*depth_slice);
     w.u32(*step_days);
     w.bool(*step_due);
+    // Bankruptcy-remote NDF house vault state (D-305), at the leaf's end.
+    w.u8(vault_status.as_u8());
+    for v in [
+        vault_allocation,
+        vault_income,
+        vault_paid,
+        vault_distributed,
+        maker_to_pot,
+        maker_from_pot,
+        queue_debt,
+        open_profit,
+    ] {
+        w.u128(*v);
+    }
+    w.u64(*queue_head);
+    w.u64(*queue_tail);
+    w.u64(*next_obligation);
     w.0
 }
 
@@ -642,13 +692,43 @@ pub fn read_forward(leaf: &[u8]) -> Option<(Forward, u128)> {
     }
     let (last_price, last_floor, last_set) = (r.u128()?, r.u128()?, r.u128()?);
     let rewards = r.u128()?;
+    let started = r.bool()?;
+    let listed = r.u128()?;
+    let depth_due = r.u128()?;
+    let depth_slice = r.u128()?;
+    let step_days = r.u32()?;
+    let step_due = r.bool()?;
+    let vault_status = VaultStatus::from_u8(r.u8()?)?;
+    let vault_allocation = r.u128()?;
+    let vault_income = r.u128()?;
+    let vault_paid = r.u128()?;
+    let vault_distributed = r.u128()?;
+    let maker_to_pot = r.u128()?;
+    let maker_from_pot = r.u128()?;
+    let queue_debt = r.u128()?;
+    let open_profit = r.u128()?;
+    let queue_head = r.u64()?;
+    let queue_tail = r.u64()?;
+    let next_obligation = r.u64()?;
     let f = Forward {
-        started: r.bool()?,
-        listed: r.u128()?,
-        depth_due: r.u128()?,
-        depth_slice: r.u128()?,
-        step_days: r.u32()?,
-        step_due: r.bool()?,
+        started,
+        listed,
+        depth_due,
+        depth_slice,
+        step_days,
+        step_due,
+        vault_status,
+        vault_allocation,
+        vault_income,
+        vault_paid,
+        vault_distributed,
+        maker_to_pot,
+        maker_from_pot,
+        queue_debt,
+        queue_head,
+        queue_tail,
+        open_profit,
+        next_obligation,
         contract,
         open,
         opened_day,
@@ -677,6 +757,40 @@ pub fn read_forward(leaf: &[u8]) -> Option<(Forward, u128)> {
         last_set,
     };
     r.done().then_some((f, rewards))
+}
+
+/// An open NDF house obligation: its leaf.
+pub fn fwd_obligation(o: &FwdObligation) -> Vec<u8> {
+    let FwdObligation {
+        account,
+        side: s,
+        contract,
+        margin,
+        max_profit,
+        opened_ms,
+    } = o;
+    let mut w = Writer::default();
+    w.fixed(&account.0);
+    side(&mut w, *s);
+    w.u32(*contract);
+    w.u128(*margin);
+    w.u128(*max_profit);
+    w.u64(*opened_ms);
+    w.0
+}
+
+/// An open NDF house obligation, from its leaf.
+pub fn read_fwd_obligation(leaf: &[u8]) -> Option<FwdObligation> {
+    let mut r = Reader::new(leaf);
+    let o = FwdObligation {
+        account: AccountId(r.arr()?),
+        side: read_side(&mut r)?,
+        contract: r.u32()?,
+        margin: r.u128()?,
+        max_profit: r.u128()?,
+        opened_ms: r.u64()?,
+    };
+    r.done().then_some(o)
 }
 
 /// An account's shares of the forward: its leaf.
@@ -850,6 +964,14 @@ pub fn read_tx_body(r: &mut Reader<'_>) -> Option<TxBody> {
         34 => TxBody::PoolPayPayable {
             business: mine_kernel::BusinessId(r.u32()?),
             payee: read_payee_ref(r)?,
+        },
+        35 => TxBody::HouseFund { amount: r.u128()? },
+        36 => TxBody::FwdFund { amount: r.u128()? },
+        37 => TxBody::FwdHouseOpen {
+            id: r.u64()?,
+            side: read_side(r)?,
+            margin: r.u128()?,
+            max_profit: r.u128()?,
         },
         _ => return None,
     })
@@ -1354,6 +1476,8 @@ pub fn globals(s: &State) -> Vec<u8> {
         forward: _,
         positions: _,
         settled: _,
+        fwd_queue: _,
+        fwd_obligations: _,
         rewards: _,
         // The house and each of its collections are leaves of their own (`house_bank`,
         // `house_round`, `house_queued`, `house_exposure`, `edge_account`, `house_pending`,
@@ -1800,6 +1924,7 @@ pub fn house_bank(b: &mine_kernel::HouseBank) -> Vec<u8> {
     w.u32(b.games);
     w.u64(b.hour);
     w.u128(b.hour_profit);
+    w.u8(b.status.as_u8());
     w.0
 }
 
@@ -1829,6 +1954,7 @@ pub fn read_house_bank(bytes: &[u8]) -> Option<mine_kernel::HouseBank> {
         games: r.u32()?,
         hour: r.u64()?,
         hour_profit: r.u128()?,
+        status: VaultStatus::from_u8(r.u8()?)?,
     };
     r.done().then_some(b)
 }
@@ -2179,9 +2305,9 @@ use mine_kernel::biz::{
     DistributionRule, EligibilityRule, EmergencyRights, FeeLeg, FundedClaim, GatesEvidence,
     HolderAccount, IssuanceBasis, IssuanceCurve, IssuanceRule, IssuanceTiming, IssueRem, Lifecycle,
     MatchRake, Obligation, OwnershipAsset, PayeeRef, PoolAdmin, PoolAuthority, PoolCall,
-    PoolLedger, PoolManifest, PoolQueued, PoolState, ProductEntry, ProductRegistry, RakeAttribution,
-    RakeReport, Rate, Receipt, ReceiptKey, RegistryRule, RevenueSource, RiskPolicy, ShareRule,
-    TierEdge,
+    PoolLedger, PoolManifest, PoolQueued, PoolState, ProductEntry, ProductRegistry,
+    RakeAttribution, RakeReport, Rate, Receipt, ReceiptKey, RegistryRule, RevenueSource,
+    RiskPolicy, ShareRule, TierEdge,
 };
 use mine_kernel::{BusinessId, ProductId};
 

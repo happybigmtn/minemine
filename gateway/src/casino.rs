@@ -317,6 +317,10 @@ impl Casino {
             }
             limits
         });
+        let next_to_pay = k
+            .house_queue
+            .get(&head)
+            .map_or(Json::Null, |q| mine_house::view::queued(head, q, head));
         Json::obj([
             ("t", Json::from("house")),
             ("height", num(k.height)),
@@ -329,6 +333,7 @@ impl Casino {
             ("timeMs", num(k.time_ms)),
             ("queue", Json::Arr(queue.collect())),
             ("queued", num(k.house_queue.len())),
+            ("nextToPay", next_to_pay),
             ("games", Json::Arr(games.collect())),
             (
                 "closes",
