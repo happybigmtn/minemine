@@ -27,6 +27,7 @@ fn covered_by(why: Refusal) -> (&'static str, &'static str) {
     const JACKPOT: &str = "rules_jackpot.rs";
     const BIZ: &str = "rules_biz.rs";
     const SPOT: &str = "rules_spot.rs";
+    const PERP: &str = "rules_perp.rs";
     match why {
         Refusal::WrongHeight => (ACCOUNTS, "a_block_with_the_wrong_height_is_refused_whole"),
         Refusal::TimeWentBack => (ACCOUNTS, "a_block_whose_time_went_back_is_refused_whole"),
@@ -261,12 +262,17 @@ fn covered_by(why: Refusal) -> (&'static str, &'static str) {
         Refusal::StalePolicy => (BIZ, "stale_policy_receipt_refused"),
         Refusal::SpotPoolExists => (SPOT, "spot_pool_creation_gates_and_duplicates"),
         Refusal::SpotSlippage => (SPOT, "spot_lp_slippage_and_removal_bounds"),
+        Refusal::PerpShut => (
+            PERP,
+            "a_stale_mark_stops_new_opens_and_follows_the_declared_policy",
+        ),
+        Refusal::PerpTerms => (PERP, "margin_sufficiency_refuses_undermargined_opens"),
     }
 }
 
 /// Every refusal. `covered_by` keeps this honest: a variant missing here is still a compile error
 /// there, and the count below is checked against the kernel's own source.
-const ALL: [Refusal; 83] = [
+const ALL: [Refusal; 85] = [
     Refusal::WrongHeight,
     Refusal::TimeWentBack,
     Refusal::NoAccount,
@@ -350,6 +356,8 @@ const ALL: [Refusal; 83] = [
     Refusal::StalePolicy,
     Refusal::SpotPoolExists,
     Refusal::SpotSlippage,
+    Refusal::PerpShut,
+    Refusal::PerpTerms,
 ];
 
 /// The text of one test function in a test file: from its `fn` line to the next line that is a

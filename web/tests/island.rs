@@ -411,7 +411,9 @@ fn a_buy_in_waiting_for_a_seat_or_refused_still_leaves_the_market_proven() {
     assert_eq!(field(verdict, &["proven"]).as_bool(), Some(true));
     // The market was proven in that same block, and the buy-in is done waiting.
     assert!(
-        field(&block, &["island", "forward", "price"]).as_str().is_some(),
+        field(&block, &["island", "forward", "price"])
+            .as_str()
+            .is_some(),
         "{block:?}"
     );
     assert_eq!(t.page.0.watch().len(), 5);
@@ -424,12 +426,18 @@ fn a_buy_in_waiting_for_a_seat_or_refused_still_leaves_the_market_proven() {
     assert_eq!(field(verdict, &["ok"]).as_bool(), Some(true));
     assert_eq!(field(verdict, &["proven"]).as_bool(), Some(true));
     let watch = t.page.0.watch();
-    assert_eq!(watch.len(), 7, "account, hold, counters, and the market's four");
+    assert_eq!(
+        watch.len(),
+        7,
+        "account, hold, counters, and the market's four"
+    );
     assert!(watch.contains(&forward_key()) && watch.contains(&globals_key()));
     for _ in 0..3 {
         let block = t.next(Vec::new(), |_| {});
         assert!(
-            field(&block, &["island", "forward", "price"]).as_str().is_some(),
+            field(&block, &["island", "forward", "price"])
+                .as_str()
+                .is_some(),
             "{block:?}"
         );
     }

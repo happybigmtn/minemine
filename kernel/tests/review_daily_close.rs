@@ -14,7 +14,8 @@ use mine_kernel::{Amount, Effect, GameId, Item, TableInput, TxBody, MINE};
 const ROULETTE: GameId = GameId(100);
 
 fn bet(round: u64, stake: Amount, cost: Amount) -> TxBody {
-    TxBody::HouseBet { hand: None,
+    TxBody::HouseBet {
+        hand: None,
         round,
         game: ROULETTE,
         stake,
@@ -92,7 +93,10 @@ fn an_accrual_past_what_the_index_committed_pays_only_what_is_committed() {
         _ => None,
     });
     // Never more than the index committed and nobody has claimed.
-    assert!(paid <= committed - claimed, "paid {paid} past committed {committed}");
+    assert!(
+        paid <= committed - claimed,
+        "paid {paid} past committed {committed}"
+    );
     assert_eq!(c.mine_of(u(1)) - before, paid);
     assert!(c.s.house.claimed <= c.s.house.committed);
     // The account's record is consistent afterwards: no phantom accrual left to panic on.

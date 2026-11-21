@@ -90,7 +90,7 @@ fn key_share_pop_verifies_and_rejects() {
         0,
         &y0,
         &key::Pop {
-            r: pop1.r.clone(),
+            r: pop1.r,
             z: pop0.z.clone()
         }
     )
@@ -183,7 +183,7 @@ fn dleq_tokens_verify_and_reject() {
 #[test]
 fn toy_shuffle_verifies_and_rejects() {
     let h0 = h0();
-    let (x0, y0) = seat(0);
+    let (_x0, y0) = seat(0);
     let (_x1, y1) = seat(1);
     let joint = group::add(&y0, &y1);
     let inn = deck::initial_deck(&h0, &joint);
@@ -242,7 +242,7 @@ fn toy_shuffle_verifies_and_rejects() {
     ];
     assert!(rejections.iter().all(|r| r.is_err()), "{rejections:?}");
     // The toy marker is the release-absence anchor: true only where toy is compiled in.
-    assert!(shuffle::TOY);
+    const { assert!(shuffle::TOY) };
 }
 
 #[test]

@@ -54,7 +54,9 @@ fn main() {
             combine(&files, decks, &out);
         }
         _ => {
-            eprintln!("span-solve part --ups 1,2 --out FILE | span-solve combine FILE... --out FILE");
+            eprintln!(
+                "span-solve part --ups 1,2 --out FILE | span-solve combine FILE... --out FILE"
+            );
             std::process::exit(2);
         }
     }
@@ -166,7 +168,11 @@ fn decimal(n: &BigInt, d: &BigInt, places: u32) -> String {
     let neg = n.is_negative() != d.is_negative() && !n.is_zero();
     let (n, d) = (n.abs(), d.abs());
     let scaled = (&n * BigInt::from(10u32).pow(places)) / &d;
-    let s = format!("{:0>width$}", scaled.to_string(), width = places as usize + 1);
+    let s = format!(
+        "{:0>width$}",
+        scaled.to_string(),
+        width = places as usize + 1
+    );
     let (int, frac) = s.split_at(s.len() - places as usize);
     format!("{}{}.{}", if neg { "-" } else { "" }, int, frac)
 }

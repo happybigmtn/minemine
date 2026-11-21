@@ -14,8 +14,8 @@ use mine_kernel::biz::{
     RegistryRule, RevenueSource, RiskPolicy, ShareRule,
 };
 use mine_kernel::{
-    AccountId, Amount, Asset, Authority, BusinessId, ChainInput, Item, ProductId, TableInput,
-    Tx, TxBody,
+    AccountId, Amount, Asset, Authority, BusinessId, ChainInput, Item, ProductId, TableInput, Tx,
+    TxBody,
 };
 use mine_poker::rules::settle as settle_hand;
 use mine_table::apportion;
@@ -184,7 +184,13 @@ fn up(sim: &mut Sim) {
 fn poker_hand_settles_into_exact_attribution() {
     let mut sim = Sim::new(10, |_| {});
     up(&mut sim);
-    let s = settle_hand([600, 600], [9_400, 9_400], [false, true], [None, Some(1)], 1);
+    let s = settle_hand(
+        [600, 600],
+        [9_400, 9_400],
+        [false, true],
+        [None, Some(1)],
+        1,
+    );
     assert_eq!(s.pot, 1_200);
     assert_eq!(s.weights, [600, 600]);
     assert_eq!(s.gross, [9_400, 10_600]);
@@ -194,10 +200,7 @@ fn poker_hand_settles_into_exact_attribution() {
     assert_eq!(attributed, vec![30, 30]);
     let rake_cost = apportion(charged, &[s.pot_shares[0], s.pot_shares[1]]);
     assert_eq!(rake_cost, vec![0, 60]);
-    let returned = [
-        s.gross[0] - rake_cost[0],
-        s.gross[1] - rake_cost[1],
-    ];
+    let returned = [s.gross[0] - rake_cost[0], s.gross[1] - rake_cost[1]];
 
     // Each seat's buy-in escrows as an obligation at seating; the hand's terminal settlement
     // then presents one `SettleActivity` per seat, all inside match 1.
@@ -235,27 +238,17 @@ fn poker_hand_settles_into_exact_attribution() {
         assert_eq!(r.product, POKE);
     }
     // `AttributedRevenue` at rate 1:1 issued each seat its share — 30 units apiece.
-    assert_eq!(
-        sim.kernel.biz_pools.get(&BIZ).unwrap().issued,
-        60
-    );
-    assert_eq!(
-        biz::account_of(&sim.kernel, BIZ, user(1)).cum_basis,
-        30
-    );
-    assert_eq!(
-        biz::account_of(&sim.kernel, BIZ, user(2)).cum_basis,
-        30
-    );
+    assert_eq!(sim.kernel.biz_pools.get(&BIZ).unwrap().issued, 60);
+    assert_eq!(biz::account_of(&sim.kernel, BIZ, user(1)).cum_basis, 30);
+    assert_eq!(biz::account_of(&sim.kernel, BIZ, user(2)).cum_basis, 30);
 
     // Replayed `TableInput::Pool` items cannot settle or issue twice: the obligation leaf is
     // the dedup key and the second presentation refuses.
     let issued = sim.kernel.biz_pools.get(&BIZ).unwrap().issued;
     let replayed = sim.items(vec![settle(0, 0), settle(1, 1)]);
-    assert!(replayed.iter().all(|e| matches!(
-        e,
-        mine_kernel::Effect::Refused { .. }
-    )));
+    assert!(replayed
+        .iter()
+        .all(|e| matches!(e, mine_kernel::Effect::Refused { .. })));
     assert_eq!(sim.kernel.biz_pools.get(&BIZ).unwrap().issued, issued);
 }
 
@@ -302,7 +295,13 @@ fn poker_k5_no_flop_no_drop_and_5bb_cap_into_rake() {
 
     let bb: Amount = 100;
     // Hand 1: pre-flop fold ("no flop, no drop") => 0 rake, 0 RAKE minted.
-    let preflop = settle_hand([600, 600], [9_400, 9_400], [false, true], [None, Some(1)], 1);
+    let preflop = settle_hand(
+        [600, 600],
+        [9_400, 9_400],
+        [false, true],
+        [None, Some(1)],
+        1,
+    );
     let charged_pre = mine_poker::rules::rake_k5(preflop.pot, bb, false);
     assert_eq!(charged_pre, 0);
     sim.items(vec![accept(user(1), 10_000), accept(user(2), 10_000)]);
@@ -331,7 +330,13 @@ fn poker_k5_no_flop_no_drop_and_5bb_cap_into_rake() {
     assert_eq!(sim.kernel.biz_pools.get(&BIZ).unwrap().issued, 0);
 
     // Hand 2: post-flop deep all-in pot (40,000 chips = 400 BB) => 2% = 800, capped at 5 BB = 500.
-    let deep = settle_hand([20_000, 20_000], [0, 0], [true, true], [Some(10), Some(5)], 1);
+    let deep = settle_hand(
+        [20_000, 20_000],
+        [0, 0],
+        [true, true],
+        [Some(10), Some(5)],
+        1,
+    );
     let charged_deep = mine_poker::rules::rake_k5(deep.pot, bb, true);
     assert_eq!(charged_deep, 500, "2% of 40,000 capped at 5 BB = 500");
     let attr = apportion(charged_deep, &[deep.weights[0], deep.weights[1]]);

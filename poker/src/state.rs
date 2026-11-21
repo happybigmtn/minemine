@@ -183,7 +183,7 @@ impl HandState {
             Phase::Runout => self
                 .board_positions()
                 .into_iter()
-                .filter(|p| self.revealed.get(p).is_none())
+                .filter(|p| !self.revealed.contains_key(p))
                 .collect(),
             Phase::Showdown => vec![0, 1, 2, 3],
             _ => Vec::new(),
@@ -336,7 +336,7 @@ pub fn state_from_json(j: &Json) -> Option<HandState> {
             _ => None,
         })
         .collect::<Option<Vec<_>>>()?;
-    let pubs: [Option<G1>; SEATS] = [pubs.first()?.clone(), pubs.get(1)?.clone()];
+    let pubs: [Option<G1>; SEATS] = [*pubs.first()?, *pubs.get(1)?];
     let joint = match j.get("joint")? {
         Json::Null => None,
         Json::Str(s) => Some(group::point_decode(&crate::hand::unhex(s).ok()?).ok()?),

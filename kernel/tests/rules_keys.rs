@@ -972,7 +972,8 @@ fn a_session_key_counts_a_books_jackpot_feed_against_its_daily_limit() {
         },
     })]);
     // A book of `stake` at an even-money bet, paying the pool 1% of it on top.
-    let book = |round: u64, stake: Amount, feed: Amount| TxBody::HouseBet { hand: None,
+    let book = |round: u64, stake: Amount, feed: Amount| TxBody::HouseBet {
+        hand: None,
         round,
         game: roulette,
         stake,

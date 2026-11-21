@@ -304,6 +304,14 @@ pub enum TxBody {
         /// How much.
         amount: Amount,
     },
+    /// A PERP position verb (`docs/build/PERP-PRODUCT.md` §2): open, increase, reduce or
+    /// close a leveraged position on one of the product's listings. The margin it commits is
+    /// escrowed by the listing's business pool; every price the verb consumes is the
+    /// underlier's own mark or fixing. General lane.
+    Perp {
+        /// What it asks.
+        call: crate::perp::PerpUserCall,
+    },
     /// Permissionlessly push an accrued business-pool payable to its frozen custody owner
     /// (`docs/build/RAKE.md` D4, D-224 K8; `FwdPayOut` pattern).
     PoolPayPayable {
@@ -660,6 +668,14 @@ pub enum ChainInput {
         fee_bps: u32,
         /// Share of `fee_bps` routed in MINE to the drop's holders (remainder stays for LPs).
         holder_fee_bps: u32,
+    },
+    /// The PERP product's authority surface (`docs/build/PERP-PRODUCT.md` §7.2): admit a
+    /// leveraged listing through the underlier's admission battery, or re-admit a degraded
+    /// one. The kernel checks the gates; who raised the item is not kernel-checkable, as for
+    /// `PoolAdmin`.
+    Perp {
+        /// What it asks.
+        call: Box<crate::perp::PerpCall>,
     },
 }
 

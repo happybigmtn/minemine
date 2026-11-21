@@ -78,7 +78,7 @@ pub fn prove_pop(ctx: &Hash, seat: u8, x: &Scalar) -> Pop {
         }
         let r = group::mul(&group::generator(), &k);
         let c = challenge(ctx, seat, &y, &r);
-        let z = k + &(c * &x);
+        let z = k + &(c * x);
         return Pop { r, z };
     }
     unreachable!("the counter space is unbounded")

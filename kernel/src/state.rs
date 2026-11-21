@@ -1049,6 +1049,15 @@ pub struct State {
     pub biz_receipts: Map<crate::biz::ReceiptKey, crate::biz::Receipt>,
     /// Worst case admitted per product per window, by pool, product and window.
     pub biz_windows: Map<(BusinessId, ProductId, u64), Amount>,
+    /// The PERP product's listings, keyed by their product id — one `PerpMarket` per
+    /// `biz_products` entry the product admitted (`docs/build/PERP-PRODUCT.md` §3.1).
+    pub perp_markets: Map<ProductId, crate::perp::PerpMarket>,
+    /// The PERP product's positions, keyed by the same `(business, obligation)` as the pool's
+    /// `biz_obligations` leaf they are bound to (PERP-PRODUCT §3.2).
+    pub perp_positions: Map<(BusinessId, u64), crate::perp::PerpPosition>,
+    /// The PERP liquidation index: `(market, contract, side bit, boundary, obligation) → ()`,
+    /// ordered so the clock's mark-driven scan is bounded (PERP-PRODUCT §3.3).
+    pub perp_open: Map<crate::perp::OpenKey, ()>,
     /// Rake attribution running sums and records, by pool, product and match (RAKE §5.3).
     pub biz_matches: Map<(BusinessId, ProductId, u64), crate::biz::MatchRake>,
     /// Drop-token spot AMM pools, by asset (`spot.rs`).
@@ -1174,6 +1183,9 @@ impl State {
             biz_payables: Map::new(),
             biz_receipts: Map::new(),
             biz_windows: Map::new(),
+            perp_markets: Map::new(),
+            perp_positions: Map::new(),
+            perp_open: Map::new(),
             biz_matches: Map::new(),
             spot_pools: Map::new(),
             spot_lp: Map::new(),

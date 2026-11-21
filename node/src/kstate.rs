@@ -235,6 +235,27 @@ impl KernelBytes for State {
             w.u64(*n);
             w.u128(*v);
         }
+        // The PERP product (`docs/build/PERP-PRODUCT.md` §3): its listings, positions and
+        // the liquidation index, each keyed collection in the order `State` declares it.
+        w.count(self.perp_markets.len());
+        for (p, m) in &self.perp_markets {
+            w.u32(p.0);
+            w.bytes(&kcodec::perp_market(m));
+        }
+        w.count(self.perp_positions.len());
+        for ((b, n), x) in &self.perp_positions {
+            w.u32(b.0);
+            w.u64(*n);
+            w.bytes(&kcodec::perp_position(x));
+        }
+        w.count(self.perp_open.len());
+        for (key, _) in &self.perp_open {
+            w.u32(key.0.0);
+            w.u32(key.1);
+            w.u8(key.2);
+            w.u128(key.3);
+            w.u64(key.4);
+        }
         w.count(self.biz_matches.len());
         for ((b, p, n), m) in &self.biz_matches {
             w.u32(b.0);
@@ -467,6 +488,30 @@ impl KernelBytes for State {
                     r.u64()?,
                 ),
                 r.u128()?,
+            );
+        }
+        for _ in 0..r.count_of(8)? {
+            s.perp_markets.insert(
+                mine_kernel::ProductId(r.u32()?),
+                kcodec::read_perp_market(r.bytes()?)?,
+            );
+        }
+        for _ in 0..r.count_of(16)? {
+            s.perp_positions.insert(
+                (mine_kernel::BusinessId(r.u32()?), r.u64()?),
+                kcodec::read_perp_position(r.bytes()?)?,
+            );
+        }
+        for _ in 0..r.count_of(32)? {
+            s.perp_open.insert(
+                (
+                    mine_kernel::ProductId(r.u32()?),
+                    r.u32()?,
+                    r.u8()?,
+                    r.u128()?,
+                    r.u64()?,
+                ),
+                (),
             );
         }
         for _ in 0..r.count_of(12)? {

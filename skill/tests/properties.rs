@@ -969,10 +969,7 @@ fn craps_rolls_go_on_until_a_seven_or_the_limit() {
     assert_eq!(craps::end_of(&[5, 4, 5]), None);
     assert_eq!(craps::end_of(&[7]), Some(craps::End::Seven));
     assert_eq!(craps::end_of(&[6; craps::LIMIT - 1]), None);
-    assert_eq!(
-        craps::end_of(&[6; craps::LIMIT]),
-        Some(craps::End::Limit)
-    );
+    assert_eq!(craps::end_of(&[6; craps::LIMIT]), Some(craps::End::Limit));
     // Pass is decided on the way: a natural, craps, its point again, or a 7 first.
     assert_eq!(craps::pass_of(&[11]), Some(true));
     assert_eq!(craps::pass_of(&[12]), Some(false));

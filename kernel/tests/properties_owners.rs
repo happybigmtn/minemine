@@ -490,11 +490,7 @@ fn a_passkey_and_its_keys_drain(noise: &[u8]) -> (u128, Option<String>) {
     state = mine(&state, who, 0xff);
     let rich = state.accounts.get(&who).map_or(0, |a| a.mine);
     assert!(rich >= 1_000 * MINE, "the account holds {rich}");
-    let held = |s: &State| {
-        s.accounts
-            .get(&who)
-            .map_or(0, |a| a.mine + a.bound)
-    };
+    let held = |s: &State| s.accounts.get(&who).map_or(0, |a| a.mine + a.bound);
     let (limit, tips) = state.prompt_ceilings();
     let mut g = Script::new(noise);
     let mut day = state.key_day();

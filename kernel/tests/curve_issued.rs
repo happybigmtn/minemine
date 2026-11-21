@@ -33,5 +33,8 @@ fn curve_matches_independent_integer_vectors() {
         );
         count += 1;
     }
-    assert_eq!(count, 2132, "the frozen independent vector set is incomplete");
+    assert_eq!(
+        count, 2132,
+        "the frozen independent vector set is incomplete"
+    );
 }

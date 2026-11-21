@@ -14,7 +14,7 @@ use mine_house::ledger::{self, CloseRow, Closes, EdgeDays, Extreme, GameLedger, 
 use mine_house::round;
 use mine_house::rules::{self, Game, Lightning};
 use mine_house::state::{self, Joining, LadderCycle, Stage};
-use mine_house::{Bet, Hand, Houses, Presence, Record, Round, Shared, Settled};
+use mine_house::{Bet, Hand, Houses, Presence, Record, Round, Settled, Shared};
 use mine_kernel::{AccountId, GameId, MINE};
 
 fn account(n: u8) -> AccountId {
@@ -22,10 +22,7 @@ fn account(n: u8) -> AccountId {
 }
 
 fn bet(kind: u64) -> Bet {
-    Bet {
-        kind,
-        amount: MINE,
-    }
+    Bet { kind, amount: MINE }
 }
 
 fn quote() -> mine_house::Quote {
@@ -92,10 +89,7 @@ fn hand() -> Hand {
         began_height: 4,
         events: vec![3, 1, 4, 1, 5],
         rounds: vec![5, 6, 7],
-        pending: Some((
-            mine_table::SeedId { term: 1, view: 2 },
-            3,
-        )),
+        pending: Some((mine_table::SeedId { term: 1, view: 2 }, 3)),
         over: false,
         until_ms: Some(9_999),
     }
@@ -174,7 +168,10 @@ fn shared_rounds_cycles_and_small_leaves_round_trip() {
         },
         LadderCycle::Climb { shared: 4 },
     ] {
-        assert_eq!(state::decode_cycle(&state::encode_cycle(&cycle)), Some(cycle));
+        assert_eq!(
+            state::decode_cycle(&state::encode_cycle(&cycle)),
+            Some(cycle)
+        );
     }
     let t = mine_house::Totals {
         rounds: 3,
@@ -217,7 +214,13 @@ fn shared_rounds_cycles_and_small_leaves_round_trip() {
 
 #[test]
 fn records_and_hands_round_trip() {
-    let records = vec![record(), Record { strike: Vec::new(), ..record() }];
+    let records = vec![
+        record(),
+        Record {
+            strike: Vec::new(),
+            ..record()
+        },
+    ];
     assert_eq!(
         state::decode_records(&state::encode_records(&records)),
         Some(records)
@@ -315,9 +318,10 @@ fn the_ledgers_leaves_round_trip() {
         ],
     };
     assert_eq!(ledger::decode_closes(&ledger::encode_closes(&c)), Some(c));
-    let mut e = EdgeDays::default();
-    e.before = 30;
-    e.days = vec![(3, 4), (9, 10)];
+    let e = EdgeDays {
+        before: 30,
+        days: vec![(3, 4), (9, 10)],
+    };
     assert_eq!(
         ledger::decode_edge_days(&ledger::encode_edge_days(&e)),
         Some(e)
@@ -536,7 +540,13 @@ fn mutated(rng: &mut Rng, base: &[u8]) -> Vec<u8> {
 fn no_decoder_panics_on_any_input() {
     let valid: Vec<Vec<u8>> = vec![
         state::encode_round(&round_with(Stage::Choose { deadline_ms: 1 })),
-        state::encode_records(&[record(), Record { strike: Vec::new(), ..record() }]),
+        state::encode_records(&[
+            record(),
+            Record {
+                strike: Vec::new(),
+                ..record()
+            },
+        ]),
         state::encode_shared(&Shared {
             id: 1,
             game: GameId(1),
@@ -567,7 +577,9 @@ fn no_decoder_panics_on_any_input() {
         let input = match rng.below(3) {
             0 => {
                 // Pure noise.
-                (0..rng.below(600)).map(|_| rng.next() as u8).collect::<Vec<u8>>()
+                (0..rng.below(600))
+                    .map(|_| rng.next() as u8)
+                    .collect::<Vec<u8>>()
             }
             1 => mutated(&mut rng, base),
             _ => base.clone(),
@@ -702,14 +714,8 @@ fn a_strike_list_past_one_byte_does_not_round_trip() {
 fn a_game_with_more_tempers_than_a_leaf_holds_is_refused() {
     assert_eq!(rules::lightning_ok(&Broad), Err("house/lightning"));
     // A bet under a table would give its round 256 strikes: refused.
-    assert_eq!(
-        round::check(&Broad, &[bet(0)]),
-        Err("house/lightning")
-    );
-    assert_eq!(
-        round::quote_by(&Broad, &[bet(0)]),
-        Err("house/lightning")
-    );
+    assert_eq!(round::check(&Broad, &[bet(0)]), Err("house/lightning"));
+    assert_eq!(round::quote_by(&Broad, &[bet(0)]), Err("house/lightning"));
     // A calm-only book stores no strikes and still checks.
     assert!(round::check(&Broad, &[bet(1)]).is_ok());
 }

@@ -767,10 +767,7 @@ fn scripted_miners_claim_are_picked_and_answer_and_one_that_did_not_work_loses_i
     let a = account(&sim, &old.id()).unwrap();
     assert_eq!((a.fresh, a.mine), (0, old_mined + shares[0]));
     let a = account(&sim, &new.id()).expect("the account is made by its first check");
-    assert_eq!(
-        (a.fresh, a.mine, a.checked),
-        (0, shares[1], shares[1])
-    );
+    assert_eq!((a.fresh, a.mine, a.checked), (0, shares[1], shares[1]));
     // The account that claimed without the work, and the one nobody answered for, lose the
     // hour: what had landed is taken back and destroyed.
     let a = account(&sim, &cheat.id()).unwrap();

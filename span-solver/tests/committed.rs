@@ -10,9 +10,9 @@ fn decimal(s: &str) -> V {
         Some(d) => (true, d),
         None => (false, s),
     };
-    let v = digits
-        .bytes()
-        .fold(V::ZERO, |a, d| a.mul(V::int(10)).add(V::int(usize::from(d - b'0'))));
+    let v = digits.bytes().fold(V::ZERO, |a, d| {
+        a.mul(V::int(10)).add(V::int(usize::from(d - b'0')))
+    });
     if neg {
         v.neg()
     } else {

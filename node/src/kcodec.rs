@@ -511,6 +511,10 @@ pub fn tx_body(w: &mut Writer, body: &TxBody) {
             w.u32(business.0);
             w.u128(*amount);
         }
+        TxBody::Perp { call } => {
+            w.u8(33);
+            perp_user_call(w, call);
+        }
         TxBody::PoolPayPayable { business, payee } => {
             w.u8(34);
             w.u32(business.0);
@@ -1012,6 +1016,9 @@ pub fn read_tx_body(r: &mut Reader<'_>) -> Option<TxBody> {
         32 => TxBody::PoolFund {
             business: mine_kernel::BusinessId(r.u32()?),
             amount: r.u128()?,
+        },
+        33 => TxBody::Perp {
+            call: read_perp_user_call(r)?,
         },
         34 => TxBody::PoolPayPayable {
             business: mine_kernel::BusinessId(r.u32()?),
@@ -1587,6 +1594,9 @@ pub fn globals(s: &State) -> Vec<u8> {
         biz_payables: _,
         biz_receipts: _,
         biz_windows: _,
+        perp_markets: _,
+        perp_positions: _,
+        perp_open: _,
         biz_matches: _,
         // Every `spot_*` collection is a leaf of its own (`spot_pool`, `amount_leaf`, `spot_limit`),
         // and `spot_batch` is transient within a block.
@@ -3502,6 +3512,76 @@ pub fn spot_asset(w: &mut Writer, a: mine_kernel::SpotAsset) {
     }
 }
 
+// ===============================================================================================
+// PERP (docs/build/PERP-PRODUCT.md): the `ku` leaves and the product's call payloads.
+// ===============================================================================================
+
+use mine_kernel::perp::{
+    PerpCall, PerpIssuance, PerpMarket, PerpPosition, PerpRules, PerpUserCall, PayoutConvention,
+};
+use mine_kernel::underlier::{
+    AdmissionRecord, DailySample, FillSide, GapSamples, HeadQuote, LiabilityBound, ListingState,
+    Mark, MarkTransform, NdfManifest, SampleSource, StaleLiqPolicy, Stat,
+};
+
+fn fill_side(w: &mut Writer, s: &FillSide) {
+    w.u8(match s {
+        FillSide::Long => 0,
+        FillSide::Short => 1,
+    });
+}
+
+fn read_fill_side(r: &mut Reader<'_>) -> Option<FillSide> {
+    match r.u8()? {
+        0 => Some(FillSide::Long),
+        1 => Some(FillSide::Short),
+        _ => None,
+    }
+}
+
+fn listing_state(w: &mut Writer, s: &ListingState) {
+    w.u8(match s {
+        ListingState::Active => 0,
+        ListingState::Degraded => 1,
+        ListingState::Settled => 2,
+        ListingState::Terminated => 3,
+        ListingState::Void => 4,
+    });
+}
+
+fn read_listing_state(r: &mut Reader<'_>) -> Option<ListingState> {
+    Some(match r.u8()? {
+        0 => ListingState::Active,
+        1 => ListingState::Degraded,
+        2 => ListingState::Settled,
+        3 => ListingState::Terminated,
+        4 => ListingState::Void,
+        _ => return None,
+    })
+}
+
+fn liability_bound(w: &mut Writer, b: &LiabilityBound) {
+    match b {
+        LiabilityBound::MaxWinPerPosition(cap) => {
+            w.u8(0);
+            w.u128(*cap);
+        }
+        LiabilityBound::MaxOpenInterest(cap) => {
+            w.u8(1);
+            w.u128(*cap);
+        }
+        LiabilityBound::BoundedPayout => w.u8(2),
+        LiabilityBound::ProportionalMaxWin {
+            max_move_bps,
+            max_win,
+        } => {
+            w.u8(3);
+            w.u32(*max_move_bps);
+            w.u128(*max_win);
+        }
+    }
+}
+
 /// A spot asset from its bytes.
 pub fn read_spot_asset(r: &mut Reader<'_>) -> Option<mine_kernel::SpotAsset> {
     match r.u8()? {
@@ -3565,6 +3645,435 @@ pub fn read_spot_pool(leaf: &[u8]) -> Option<mine_kernel::spot::SpotPool> {
     r.done().then_some(p)
 }
 
+fn read_liability_bound(r: &mut Reader<'_>) -> Option<LiabilityBound> {
+    Some(match r.u8()? {
+        0 => LiabilityBound::MaxWinPerPosition(r.u128()?),
+        1 => LiabilityBound::MaxOpenInterest(r.u128()?),
+        2 => LiabilityBound::BoundedPayout,
+        3 => LiabilityBound::ProportionalMaxWin {
+            max_move_bps: r.u32()?,
+            max_win: r.u128()?,
+        },
+        _ => return None,
+    })
+}
+
+fn mark_transform(w: &mut Writer, t: &MarkTransform) {
+    match t {
+        MarkTransform::Identity => w.u8(0),
+        MarkTransform::Reference => w.u8(1),
+        MarkTransform::BandedLive { band_bps } => {
+            w.u8(2);
+            w.u32(*band_bps);
+        }
+        MarkTransform::WindowedStat {
+            source,
+            window,
+            stat,
+        } => {
+            w.u8(3);
+            w.u8(match source {
+                SampleSource::DailyCloses => 0,
+                SampleSource::HeadPrices => 1,
+            });
+            w.u32(*window);
+            w.u8(match stat {
+                Stat::Mean => 0,
+                Stat::Median => 1,
+            });
+        }
+    }
+}
+
+fn read_mark_transform(r: &mut Reader<'_>) -> Option<MarkTransform> {
+    Some(match r.u8()? {
+        0 => MarkTransform::Identity,
+        1 => MarkTransform::Reference,
+        2 => MarkTransform::BandedLive {
+            band_bps: r.u32()?,
+        },
+        3 => MarkTransform::WindowedStat {
+            source: match r.u8()? {
+                0 => SampleSource::DailyCloses,
+                1 => SampleSource::HeadPrices,
+                _ => return None,
+            },
+            window: r.u32()?,
+            stat: match r.u8()? {
+                0 => Stat::Mean,
+                1 => Stat::Median,
+                _ => return None,
+            },
+        },
+        _ => return None,
+    })
+}
+
+fn ndf_manifest(w: &mut Writer, m: &NdfManifest) {
+    w.u32(m.first_contract);
+    w.u64(m.max_obs_age_blocks);
+    w.u8(match m.gap_samples {
+        GapSamples::CountAsObserved => 0,
+        GapSamples::Exclude => 1,
+    });
+    mark_transform(w, &m.transform);
+    w.u8(match m.stale_liq_policy {
+        StaleLiqPolicy::LiquidateAtLastMark => 0,
+        StaleLiqPolicy::SuspendLiquidation => 1,
+    });
+    w.u32(m.max_liquidations_per_block);
+    w.u32(m.entry_bps);
+    w.u32(m.exit_bps);
+    w.u32(m.max_slippage_bps);
+    w.u64(m.expiry_admission_cutoff);
+    w.u128(m.max_liability);
+    liability_bound(w, &m.liability_bound);
+    w.u128(m.market_budget);
+    w.u128(m.aggregate_budget);
+    w.u32(m.max_leverage);
+    w.u128(m.max_position_margin);
+    w.u128(m.max_position_notional);
+    w.u128(m.min_depth);
+    w.u32(m.gate_bps);
+    w.u128(m.min_manip_cost);
+    w.u32(m.worst_mark_gap_bps);
+    w.u32(m.liquidation_buffer_bps);
+}
+
+fn read_ndf_manifest(r: &mut Reader<'_>) -> Option<NdfManifest> {
+    Some(NdfManifest {
+        first_contract: r.u32()?,
+        max_obs_age_blocks: r.u64()?,
+        gap_samples: match r.u8()? {
+            0 => GapSamples::CountAsObserved,
+            1 => GapSamples::Exclude,
+            _ => return None,
+        },
+        transform: read_mark_transform(r)?,
+        stale_liq_policy: match r.u8()? {
+            0 => StaleLiqPolicy::LiquidateAtLastMark,
+            1 => StaleLiqPolicy::SuspendLiquidation,
+            _ => return None,
+        },
+        max_liquidations_per_block: r.u32()?,
+        entry_bps: r.u32()?,
+        exit_bps: r.u32()?,
+        max_slippage_bps: r.u32()?,
+        expiry_admission_cutoff: r.u64()?,
+        max_liability: r.u128()?,
+        liability_bound: read_liability_bound(r)?,
+        market_budget: r.u128()?,
+        aggregate_budget: r.u128()?,
+        max_leverage: r.u32()?,
+        max_position_margin: r.u128()?,
+        max_position_notional: r.u128()?,
+        min_depth: r.u128()?,
+        gate_bps: r.u32()?,
+        min_manip_cost: r.u128()?,
+        worst_mark_gap_bps: r.u32()?,
+        liquidation_buffer_bps: r.u32()?,
+    })
+}
+
+fn admission_record(w: &mut Writer, a: &AdmissionRecord) {
+    w.u64(a.admitted_at);
+    w.u32(a.admitted_contract);
+    w.u128(a.min_depth);
+    w.u32(a.gate_bps);
+    w.u128(a.min_manip_cost);
+    w.u128(a.manip_cost_estimate);
+    w.u32(a.worst_mark_gap_bps);
+    w.u32(a.liquidation_buffer_bps);
+    w.u32(a.admitted_leverage);
+}
+
+fn read_admission_record(r: &mut Reader<'_>) -> Option<AdmissionRecord> {
+    Some(AdmissionRecord {
+        admitted_at: r.u64()?,
+        admitted_contract: r.u32()?,
+        min_depth: r.u128()?,
+        gate_bps: r.u32()?,
+        min_manip_cost: r.u128()?,
+        manip_cost_estimate: r.u128()?,
+        worst_mark_gap_bps: r.u32()?,
+        liquidation_buffer_bps: r.u32()?,
+        admitted_leverage: r.u32()?,
+    })
+}
+
+fn daily_sample(w: &mut Writer, d: &DailySample) {
+    w.u64(d.day);
+    w.u128(d.price);
+    w.u64(d.height);
+    w.u8(u8::from(d.gap_filled));
+}
+
+fn read_daily_sample(r: &mut Reader<'_>) -> Option<DailySample> {
+    Some(DailySample {
+        day: r.u64()?,
+        price: r.u128()?,
+        height: r.u64()?,
+        gap_filled: r.bool()?,
+    })
+}
+
+fn head_quote(w: &mut Writer, q: &HeadQuote) {
+    w.u64(q.height);
+    w.u128(q.price);
+}
+
+fn read_head_quote(r: &mut Reader<'_>) -> Option<HeadQuote> {
+    Some(HeadQuote {
+        height: r.u64()?,
+        price: r.u128()?,
+    })
+}
+
+fn payout_convention(w: &mut Writer, p: &Option<PayoutConvention>) {
+    match p {
+        None => w.u8(0),
+        Some(PayoutConvention::LinearReturn) => w.u8(1),
+    }
+}
+
+fn read_payout_convention(r: &mut Reader<'_>) -> Option<Option<PayoutConvention>> {
+    Some(match r.u8()? {
+        0 => None,
+        1 => Some(PayoutConvention::LinearReturn),
+        _ => return None,
+    })
+}
+
+fn issuance_timing(w: &mut Writer, t: &IssuanceTiming) {
+    w.u8(match t {
+        IssuanceTiming::AtAccept => 0,
+        IssuanceTiming::AtSettle => 1,
+        IssuanceTiming::AtPeriodClose => 2,
+    })
+}
+
+fn read_issuance_timing(r: &mut Reader<'_>) -> Option<IssuanceTiming> {
+    Some(match r.u8()? {
+        0 => IssuanceTiming::AtAccept,
+        1 => IssuanceTiming::AtSettle,
+        2 => IssuanceTiming::AtPeriodClose,
+        _ => return None,
+    })
+}
+
+fn issuance_basis(w: &mut Writer, b: &IssuanceBasis) {
+    w.u8(match b {
+        IssuanceBasis::ExpectedCost => 0,
+        IssuanceBasis::SettledLoss => 1,
+        IssuanceBasis::AttributedRevenue => 2,
+        IssuanceBasis::CumulativeCurve => 3,
+    })
+}
+
+fn read_issuance_basis(r: &mut Reader<'_>) -> Option<IssuanceBasis> {
+    Some(match r.u8()? {
+        0 => IssuanceBasis::ExpectedCost,
+        1 => IssuanceBasis::SettledLoss,
+        2 => IssuanceBasis::AttributedRevenue,
+        3 => IssuanceBasis::CumulativeCurve,
+        _ => return None,
+    })
+}
+
+fn perp_issuance(w: &mut Writer, p: &Option<PerpIssuance>) {
+    match p {
+        None => w.u8(0),
+        Some(i) => {
+            w.u8(1);
+            issuance_timing(w, &i.timing);
+            issuance_basis(w, &i.basis);
+        }
+    }
+}
+
+fn read_perp_issuance(r: &mut Reader<'_>) -> Option<Option<PerpIssuance>> {
+    Some(match r.u8()? {
+        0 => None,
+        1 => Some(PerpIssuance {
+            timing: read_issuance_timing(r)?,
+            basis: read_issuance_basis(r)?,
+        }),
+        _ => return None,
+    })
+}
+
+fn perp_rules(w: &mut Writer, p: &PerpRules) {
+    payout_convention(w, &p.payout);
+    perp_issuance(w, &p.issuance);
+    w.u128(p.min_position_margin);
+    w.u32(p.admission_stop_trigger);
+    w.u32(p.hold_bps);
+    w.u32(p.vault_bps);
+    w.u32(p.payee_bps);
+    match &p.payee {
+        None => w.u8(0),
+        Some(y) => {
+            w.u8(1);
+            payee_ref(w, y);
+        }
+    }
+    w.u8(u8::from(p.allow_increase));
+    w.u8(u8::from(p.force_close_at_cutoff));
+}
+
+fn read_perp_rules(r: &mut Reader<'_>) -> Option<PerpRules> {
+    Some(PerpRules {
+        payout: read_payout_convention(r)?,
+        issuance: read_perp_issuance(r)?,
+        min_position_margin: r.u128()?,
+        admission_stop_trigger: r.u32()?,
+        hold_bps: r.u32()?,
+        vault_bps: r.u32()?,
+        payee_bps: r.u32()?,
+        payee: match r.u8()? {
+            0 => None,
+            1 => Some(read_payee_ref(r)?),
+            _ => return None,
+        },
+        allow_increase: r.bool()?,
+        force_close_at_cutoff: r.bool()?,
+    })
+}
+
+fn mark(w: &mut Writer, m: &Mark) {
+    w.u128(m.price);
+    w.u64(m.height);
+}
+
+fn read_mark(r: &mut Reader<'_>) -> Option<Mark> {
+    Some(Mark {
+        price: r.u128()?,
+        height: r.u64()?,
+    })
+}
+
+/// A PERP listing's leaf (`State::perp_markets`): the manifest, the admission record it
+/// stands under, the product-layer rules, and the persisted observation windows.
+pub fn perp_market(m: &PerpMarket) -> Vec<u8> {
+    let mut w = Writer::default();
+    w.u32(m.business.0);
+    w.u32(m.underlier);
+    ndf_manifest(&mut w, &m.manifest);
+    admission_record(&mut w, &m.record);
+    perp_rules(&mut w, &m.rules);
+    listing_state(&mut w, &m.state);
+    w.u32(m.live_contract);
+    match &m.last_mark {
+        None => w.u8(0),
+        Some(last) => {
+            w.u8(1);
+            mark(&mut w, last);
+        }
+    }
+    w.u8(u8::from(m.seen));
+    w.count(m.samples.len());
+    for d in &m.samples {
+        daily_sample(&mut w, d);
+    }
+    w.count(m.head_quotes.len());
+    for q in &m.head_quotes {
+        head_quote(&mut w, q);
+    }
+    w.u128(m.oi_long);
+    w.u128(m.oi_short);
+    w.u128(m.worst_sum);
+    w.u32(m.positions);
+    w.u32(m.starved);
+    w.u8(u8::from(m.admission_stopped));
+    w.0
+}
+
+/// The PERP listing its leaf holds.
+pub fn read_perp_market(bytes: &[u8]) -> Option<PerpMarket> {
+    let mut r = Reader::new(bytes);
+    let business = BusinessId(r.u32()?);
+    let underlier = r.u32()?;
+    let manifest = read_ndf_manifest(&mut r)?;
+    let record = read_admission_record(&mut r)?;
+    let rules = read_perp_rules(&mut r)?;
+    let state = read_listing_state(&mut r)?;
+    let live_contract = r.u32()?;
+    let last_mark = match r.u8()? {
+        0 => None,
+        1 => Some(read_mark(&mut r)?),
+        _ => return None,
+    };
+    let seen = r.bool()?;
+    let mut samples = Vec::new();
+    for _ in 0..r.count_of(32)? {
+        samples.push(read_daily_sample(&mut r)?);
+    }
+    let mut head_quotes = Vec::new();
+    for _ in 0..r.count_of(32)? {
+        head_quotes.push(read_head_quote(&mut r)?);
+    }
+    let m = PerpMarket {
+        business,
+        underlier,
+        manifest,
+        record,
+        rules,
+        state,
+        live_contract,
+        last_mark,
+        seen,
+        samples,
+        head_quotes,
+        oi_long: r.u128()?,
+        oi_short: r.u128()?,
+        worst_sum: r.u128()?,
+        positions: r.u32()?,
+        starved: r.u32()?,
+        admission_stopped: match r.u8()? {
+            0 => false,
+            1 => true,
+            _ => return None,
+        },
+    };
+    r.done().then_some(m)
+}
+
+/// A PERP position's leaf (`State::perp_positions`).
+pub fn perp_position(p: &PerpPosition) -> Vec<u8> {
+    let mut w = Writer::default();
+    w.u32(p.market.0);
+    w.u32(p.contract);
+    fill_side(&mut w, &p.side);
+    w.u128(p.entry);
+    w.u128(p.notional);
+    w.u32(p.leverage);
+    w.u128(p.boundary);
+    w.u64(p.opened);
+    w.u32(p.rules_version);
+    w.u128(p.accrued);
+    w.u8(u8::from(p.settling));
+    w.0
+}
+
+/// The PERP position its leaf holds.
+pub fn read_perp_position(bytes: &[u8]) -> Option<PerpPosition> {
+    let mut r = Reader::new(bytes);
+    let p = PerpPosition {
+        market: ProductId(r.u32()?),
+        contract: r.u32()?,
+        side: read_fill_side(&mut r)?,
+        entry: r.u128()?,
+        notional: r.u128()?,
+        leverage: r.u32()?,
+        boundary: r.u128()?,
+        opened: r.u64()?,
+        rules_version: r.u32()?,
+        accrued: r.u128()?,
+        settling: r.bool()?,
+    };
+    r.done().then_some(p)
+}
+
 /// A spot resting limit order's leaf (`State::spot_limits`).
 pub fn spot_limit(l: &mine_kernel::spot::SpotLimit) -> Vec<u8> {
     let mine_kernel::spot::SpotLimit {
@@ -3591,4 +4100,143 @@ pub fn read_spot_limit(leaf: &[u8]) -> Option<mine_kernel::spot::SpotLimit> {
         price_key: r.u128()?,
     };
     r.done().then_some(l)
+}
+
+/// An index row's leaf (`State::perp_open`): presence alone is the row's value.
+pub fn perp_open(_: &()) -> Vec<u8> {
+    Vec::new()
+}
+
+/// A `TxBody::Perp` call's bytes (`perp::PerpUserCall`).
+pub fn perp_user_call(w: &mut Writer, call: &PerpUserCall) {
+    match call {
+        PerpUserCall::Open {
+            market,
+            side,
+            margin,
+            leverage,
+            expect,
+        } => {
+            w.u8(0);
+            w.u32(market.0);
+            fill_side(w, side);
+            w.u128(*margin);
+            w.u32(*leverage);
+            match expect {
+                None => w.u8(0),
+                Some(e) => {
+                    w.u8(1);
+                    w.u128(*e);
+                }
+            }
+        }
+        PerpUserCall::Increase {
+            obligation,
+            add_margin,
+            add_notional,
+        } => {
+            w.u8(1);
+            w.u64(*obligation);
+            w.u128(*add_margin);
+            w.u128(*add_notional);
+        }
+        PerpUserCall::Reduce {
+            obligation,
+            keep_margin,
+            keep_notional,
+        } => {
+            w.u8(2);
+            w.u64(*obligation);
+            w.u128(*keep_margin);
+            w.u128(*keep_notional);
+        }
+        PerpUserCall::Close { obligation, expect } => {
+            w.u8(3);
+            w.u64(*obligation);
+            match expect {
+                None => w.u8(0),
+                Some(e) => {
+                    w.u8(1);
+                    w.u128(*e);
+                }
+            }
+        }
+    }
+}
+
+/// The `PerpUserCall` its bytes hold.
+pub fn read_perp_user_call(r: &mut Reader<'_>) -> Option<PerpUserCall> {
+    Some(match r.u8()? {
+        0 => PerpUserCall::Open {
+            market: ProductId(r.u32()?),
+            side: read_fill_side(r)?,
+            margin: r.u128()?,
+            leverage: r.u32()?,
+            expect: match r.u8()? {
+                0 => None,
+                1 => Some(r.u128()?),
+                _ => return None,
+            },
+        },
+        1 => PerpUserCall::Increase {
+            obligation: r.u64()?,
+            add_margin: r.u128()?,
+            add_notional: r.u128()?,
+        },
+        2 => PerpUserCall::Reduce {
+            obligation: r.u64()?,
+            keep_margin: r.u128()?,
+            keep_notional: r.u128()?,
+        },
+        3 => PerpUserCall::Close {
+            obligation: r.u64()?,
+            expect: match r.u8()? {
+                0 => None,
+                1 => Some(r.u128()?),
+                _ => return None,
+            },
+        },
+        _ => return None,
+    })
+}
+
+/// A `ChainInput::Perp` call's bytes (`perp::PerpCall`).
+pub fn perp_call(w: &mut Writer, call: &PerpCall) {
+    match call {
+        PerpCall::AdmitListing {
+            business,
+            product,
+            manifest,
+            rules,
+            rules_hash,
+        } => {
+            w.u8(0);
+            w.u32(business.0);
+            w.u32(product.0);
+            ndf_manifest(w, manifest);
+            perp_rules(w, rules);
+            w.fixed(rules_hash);
+        }
+        PerpCall::Readmit { product } => {
+            w.u8(1);
+            w.u32(product.0);
+        }
+    }
+}
+
+/// The `PerpCall` its bytes hold.
+pub fn read_perp_call(r: &mut Reader<'_>) -> Option<PerpCall> {
+    Some(match r.u8()? {
+        0 => PerpCall::AdmitListing {
+            business: BusinessId(r.u32()?),
+            product: ProductId(r.u32()?),
+            manifest: read_ndf_manifest(r)?,
+            rules: read_perp_rules(r)?,
+            rules_hash: r.arr()?,
+        },
+        1 => PerpCall::Readmit {
+            product: ProductId(r.u32()?),
+        },
+        _ => return None,
+    })
 }

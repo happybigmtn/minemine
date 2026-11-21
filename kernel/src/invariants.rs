@@ -86,6 +86,11 @@ pub enum Breach {
     Biz(&'static str),
     /// Drop-token spot markets (docs/build/TRADE-SPOT-MARKETS.md; `spot.rs`): which of S1–S7 does not hold.
     Spot(&'static str),
+    /// A PERP product invariant (PERP-PRODUCT §5.5/§6.6): the market aggregates are not their
+    /// position leaves', a position is missing its obligation or its index row (or the
+    /// reverse), the exposure join does not hold, or an index row disagrees with its
+    /// position.
+    Perp(&'static str),
 }
 
 /// All MINE the state holds, wherever it is.
@@ -697,6 +702,90 @@ fn on_ladder(s: &State, tier: u8, buy_in: Amount) -> bool {
     (0..=s.ladder.moves).any(|moves| opening / crate::state::ladder_divisor(moves) == buy_in)
 }
 
+/// The PERP product's invariants (PERP-PRODUCT §5.5/§6.6): every market's `oi_*`, `worst_sum`
+/// and `positions` are exactly its open positions' sums; every position is its pool's
+/// obligation and its index row (and the reverse); and the per-market `worst_sum` is the
+/// pool's `biz_exposure` for the product.
+fn check_perp(s: &State) -> Result<(), Breach> {
+    let bad = |what: &'static str| Err(Breach::Perp(what));
+    for (product, mkt) in &s.perp_markets {
+        let (mut oi_long, mut oi_short, mut worst, mut n) =
+            (0 as Amount, 0 as Amount, 0 as Amount, 0u32);
+        for ((b, obligation), pos) in &s.perp_positions {
+            if pos.market != *product {
+                continue;
+            }
+            if *b != mkt.business {
+                return bad("a position sits on a pool its market does not name");
+            }
+            let Some(ob) = s.biz_obligations.get(&(*b, *obligation)) else {
+                return bad("a position has no obligation");
+            };
+            if ob.product != *product {
+                return bad("an obligation and its position disagree on the listing");
+            }
+            match pos.side {
+                crate::underlier::FillSide::Long => oi_long = add(oi_long, pos.notional),
+                crate::underlier::FillSide::Short => oi_short = add(oi_short, pos.notional),
+            }
+            worst = add(worst, ob.worst);
+            n += 1;
+            let row = (
+                *product,
+                pos.contract,
+                match pos.side {
+                    crate::underlier::FillSide::Long => 0,
+                    crate::underlier::FillSide::Short => 1,
+                },
+                pos.boundary,
+                *obligation,
+            );
+            if !s.perp_open.contains_key(&row) {
+                return bad("a position is missing its index row");
+            }
+        }
+        if oi_long != mkt.oi_long || oi_short != mkt.oi_short {
+            return bad("the market's open interest is not its positions'");
+        }
+        if worst != mkt.worst_sum || n != mkt.positions {
+            return bad("the market's worst or count is not its positions'");
+        }
+        if s.biz_exposure.get(&(mkt.business, *product)).copied().unwrap_or(0) != mkt.worst_sum {
+            return bad("the market's worst is not the pool's exposure for it");
+        }
+    }
+    // The reverse joins: every index row has a position that agrees, and every obligation on
+    // a PERP listing's product has its product leaf.
+    for ((market, contract, sb, boundary, obligation), _) in &s.perp_open {
+        let Some(mkt) = s.perp_markets.get(market) else {
+            return bad("an index row sits on a market the state does not have");
+        };
+        let Some(pos) = s.perp_positions.get(&(mkt.business, *obligation)) else {
+            return bad("an index row has no position");
+        };
+        let side = match sb {
+            0 => crate::underlier::FillSide::Long,
+            1 => crate::underlier::FillSide::Short,
+            _ => return bad("an index row's side bit is not a side"),
+        };
+        if pos.market != *market
+            || pos.contract != *contract
+            || pos.side != side
+            || pos.boundary != *boundary
+        {
+            return bad("an index row and its position disagree");
+        }
+    }
+    for ((b, obligation), ob) in &s.biz_obligations {
+        if s.perp_markets.contains_key(&ob.product)
+            && !s.perp_positions.contains_key(&(*b, *obligation))
+        {
+            return bad("a PERP obligation has no product leaf");
+        }
+    }
+    Ok(())
+}
+
 /// The invariants that hold of a single state.
 pub fn check_state(s: &State) -> Result<(), Breach> {
     let p = &s.params;
@@ -707,6 +796,7 @@ pub fn check_state(s: &State) -> Result<(), Breach> {
     }
     check_house(s)?;
     check_biz(s)?;
+    check_perp(s)?;
     // 1. Never more than all MINE: `all_mine` beside the EDGE house's allocation is one billion
     // (GDD 9.1, D-304 revised).
     if issued > p.all_mine + p.house.allocation

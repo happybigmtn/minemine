@@ -188,6 +188,15 @@ pub enum Refusal {
     SpotPoolExists,
     /// A spot liquidity add or remove did not meet its minimum LP or reserve bounds.
     SpotSlippage,
+    /// The PERP listing is not open for the item: it is degraded, settled or terminated, its
+    /// mark is absent or stale, or its bound contract is not the underlier's current one —
+    /// or the item asked a market the state does not have. Drain and settle still run.
+    PerpShut,
+    /// The PERP item's own terms are out of the listing's bounds: no leverage, margin below
+    /// the floor or past the cap, notional past the cap, an open-interest or liability budget
+    /// broken, a kept leg that cannot stand, or a quote the fill missed by more than
+    /// `max_slippage_bps`.
+    PerpTerms,
 }
 
 /// Why a table's buy-ins went back in full.
@@ -916,5 +925,35 @@ pub enum Effect {
         cleared: u32,
         /// Orders unmet (refunded or left resting).
         unmet: u32,
+    },
+    /// A PERP listing was admitted — its `PerpMarket` leaf written in the same transition —
+    /// or a degraded listing passed a fresh admission and is back (PERP-PRODUCT §7.2, §6.5).
+    PerpAdmitted {
+        /// The pool the listing lives in.
+        business: BusinessId,
+        /// The listing's product id.
+        product: ProductId,
+    },
+    /// A PERP position settled — by a close, a liquidation or the expiry drain — with the
+    /// pool's `SettleActivity` in the same transition (PERP-PRODUCT §4.4).
+    PerpSettled {
+        /// The pool the listing lives in.
+        business: BusinessId,
+        /// The obligation that died with the position.
+        obligation: u64,
+        /// The listing.
+        market: ProductId,
+        /// The underlier contract the position was bound to.
+        contract: u32,
+        /// Long or short.
+        side: crate::underlier::FillSide,
+        /// The entry fill the position was opened at — carried over restructures, never
+        /// repriced.
+        entry: Amount,
+        /// The price it settled at: the exit fill, the observed mark or the terminal fixing.
+        exit: Amount,
+        /// What `settle` returned to the account's account: stake plus win or less loss,
+        /// net of accrued charges.
+        returned: Amount,
     },
 }
