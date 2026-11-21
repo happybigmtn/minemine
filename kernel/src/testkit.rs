@@ -1049,9 +1049,7 @@ fn house_pool(g: &mut Script, s: &State) -> TableInput {
             end: if g.below(2) == 0 {
                 crate::state::PoolEnd::Draw
             } else {
-                crate::state::PoolEnd::Roll(GameId(
-                    crate::house::CASINO_FIRST + g.below(12) as u32,
-                ))
+                crate::state::PoolEnd::Roll(GameId(crate::house::CASINO_FIRST + g.below(12) as u32))
             },
         },
     }

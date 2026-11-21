@@ -472,10 +472,7 @@ fn check_biz(s: &State) -> Result<(), Breach> {
 ///   `AttributedRevenue` issuance, `pool.issued == pool.won`.
 pub fn check_art(s: &State) -> Result<(), Breach> {
     let bad = |what: &'static str| Err(Breach::Art(what));
-    if !s.art_mint_batch.is_empty()
-        || !s.art_burn_batch.is_empty()
-        || !s.art_buy_batch.is_empty()
-    {
+    if !s.art_mint_batch.is_empty() || !s.art_burn_batch.is_empty() || !s.art_buy_batch.is_empty() {
         return bad("A5: an ART batch queue was not cleared at the end of the block");
     }
     // Count live and total tokens per release while checking A3 and A4.
@@ -909,7 +906,12 @@ fn check_perp(s: &State) -> Result<(), Breach> {
         if worst != mkt.worst_sum || n != mkt.positions {
             return bad("the market's worst or count is not its positions'");
         }
-        if s.biz_exposure.get(&(mkt.business, *product)).copied().unwrap_or(0) != mkt.worst_sum {
+        if s.biz_exposure
+            .get(&(mkt.business, *product))
+            .copied()
+            .unwrap_or(0)
+            != mkt.worst_sum
+        {
             return bad("the market's worst is not the pool's exposure for it");
         }
     }

@@ -1600,9 +1600,7 @@ pub fn globals(s: &State) -> Vec<u8> {
     for a in barred {
         w.fixed(&a.0);
     }
-    w.count(
-        batch.len() + art_mint_batch.len() + art_burn_batch.len() + art_buy_batch.len(),
-    );
+    w.count(batch.len() + art_mint_batch.len() + art_burn_batch.len() + art_buy_batch.len());
     let mine_kernel::state::Ladder {
         moves,
         since_day,
@@ -3386,7 +3384,7 @@ pub fn read_pool_admin(r: &mut Reader<'_>) -> Option<PoolAdmin> {
 // ===============================================================================================
 
 use mine_kernel::perp::{
-    PerpCall, PerpIssuance, PerpMarket, PerpPosition, PerpRules, PerpUserCall, PayoutConvention,
+    PayoutConvention, PerpCall, PerpIssuance, PerpMarket, PerpPosition, PerpRules, PerpUserCall,
 };
 use mine_kernel::underlier::{
     AdmissionRecord, DailySample, FillSide, GapSamples, HeadQuote, LiabilityBound, ListingState,
@@ -3495,9 +3493,7 @@ fn read_mark_transform(r: &mut Reader<'_>) -> Option<MarkTransform> {
     Some(match r.u8()? {
         0 => MarkTransform::Identity,
         1 => MarkTransform::Reference,
-        2 => MarkTransform::BandedLive {
-            band_bps: r.u32()?,
-        },
+        2 => MarkTransform::BandedLive { band_bps: r.u32()? },
         3 => MarkTransform::WindowedStat {
             source: match r.u8()? {
                 0 => SampleSource::DailyCloses,

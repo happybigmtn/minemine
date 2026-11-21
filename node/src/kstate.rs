@@ -240,7 +240,7 @@ impl KernelBytes for State {
         }
         w.count(self.perp_open.len());
         for (key, _) in &self.perp_open {
-            w.u32(key.0.0);
+            w.u32(key.0 .0);
             w.u32(key.1);
             w.u8(key.2);
             w.u128(key.3);
