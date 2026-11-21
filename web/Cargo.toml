@@ -18,6 +18,7 @@ mine-gateway.workspace = true
 mine-light.workspace = true
 mine-house.workspace = true
 mine-edge-rules.workspace = true
+mine-poker-crypto = { workspace = true, features = ["prover"] }
 draupnir-mining = { path = "../mining" }
 commonware-cryptography.workspace = true
 commonware-utils.workspace = true

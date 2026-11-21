@@ -314,6 +314,190 @@ fn pokerkit_settlement_vectors() {
         1,
     );
     assert_eq!((s.pot, s.gross), (20_000, [10_000, 10_000]));
+
+    // 5. PokerKit hand-evaluation & showdown settlement vectors:
+    //    (a) Counterfeited two-pair: board A-A-K-K-7, seat 0 has Q-2, seat 1 has 8-8 -> seat 0
+    //        wins with A-A-K-K-Q vs A-A-K-K-8!
+    let board = [c(12, 0), c(12, 1), c(11, 0), c(11, 1), c(5, 2)];
+    let r0 = eval7([
+        c(10, 2),
+        c(0, 3),
+        board[0],
+        board[1],
+        board[2],
+        board[3],
+        board[4],
+    ]);
+    let r1 = eval7([
+        c(6, 2),
+        c(6, 3),
+        board[0],
+        board[1],
+        board[2],
+        board[3],
+        board[4],
+    ]);
+    assert!(r0 > r1, "Q kicker beats counterfeited pocket 8s on AAKK7");
+    let s = settle(
+        [5_000, 5_000],
+        [5_000, 5_000],
+        [true, true],
+        [Some(r0), Some(r1)],
+        1,
+    );
+    assert_eq!((s.pot, s.gross), (10_000, [15_000, 5_000]));
+
+    //    (b) Board plays royal flush: both players tie regardless of hole cards -> exact split.
+    let royal_board = [c(12, 3), c(11, 3), c(10, 3), c(9, 3), c(8, 3)];
+    let ra = eval7([
+        c(0, 0),
+        c(1, 1),
+        royal_board[0],
+        royal_board[1],
+        royal_board[2],
+        royal_board[3],
+        royal_board[4],
+    ]);
+    let rb = eval7([
+        c(12, 0),
+        c(12, 1),
+        royal_board[0],
+        royal_board[1],
+        royal_board[2],
+        royal_board[3],
+        royal_board[4],
+    ]);
+    assert_eq!(ra, rb, "board royal flush ties");
+    let s = settle(
+        [3_750, 3_750],
+        [6_250, 6_250],
+        [true, true],
+        [Some(ra), Some(rb)],
+        0,
+    );
+    assert_eq!((s.pot, s.gross), (7_500, [10_000, 10_000]));
+
+    //    (c) Multi-street short-stack all-in with side-pot return (PokerKit side-pot slicing):
+    //        seat 0 commits 4_200 (stack 5_800), seat 1 all-in 2_500 (stack 0).
+    //        Main pot = 5_000, side-pot excess = 1_700 returned to seat 0.
+    //        When seat 1 wins with wheel straight vs seat 0's trips:
+    let wheel_board = [c(0, 0), c(1, 1), c(2, 2), c(9, 0), c(9, 1)];
+    let r_trips = eval7([
+        c(9, 2),
+        c(11, 3),
+        wheel_board[0],
+        wheel_board[1],
+        wheel_board[2],
+        wheel_board[3],
+        wheel_board[4],
+    ]);
+    let r_wheel = eval7([
+        c(12, 3),
+        c(3, 1),
+        wheel_board[0],
+        wheel_board[1],
+        wheel_board[2],
+        wheel_board[3],
+        wheel_board[4],
+    ]);
+    assert!(r_wheel > r_trips, "wheel straight beats trips");
+    let s = settle(
+        [4_200, 2_500],
+        [5_800, 0],
+        [true, true],
+        [Some(r_trips), Some(r_wheel)],
+        1,
+    );
+    assert_eq!(
+        (s.pot, s.pot_shares, s.gross),
+        (5_000, [0, 5_000], [7_500, 5_000])
+    );
+}
+
+/// Independent PokerKit-style general multi-pot side-pot settlement oracle: slices commitments
+/// by distinct non-zero contribution levels, returns uncontested single-contributor slices, and
+/// awards each contested slice to its highest-ranked live contender(s) with odd chips going in
+/// positional order from `first`.
+fn pokerkit_general_side_pot_oracle(
+    committed: &[u128],
+    stack: &[u128],
+    alive: &[bool],
+    rank: &[Option<Rank>],
+    first: usize,
+) -> (u128, Vec<u128>) {
+    let n = committed.len();
+    let mut gross = stack.to_vec();
+    let any_contender = (0..n).any(|i| alive[i] && rank[i].is_some());
+    if !any_contender {
+        for i in 0..n {
+            gross[i] += committed[i];
+        }
+        return (0, gross);
+    }
+    let mut levels: Vec<u128> = committed.iter().copied().filter(|&c| c > 0).collect();
+    levels.sort_unstable();
+    levels.dedup();
+    let mut prev = 0u128;
+    let mut total_contested_pot = 0u128;
+    for level in levels {
+        let delta = level - prev;
+        prev = level;
+        let contributors: Vec<usize> = (0..n).filter(|&i| committed[i] >= level).collect();
+        let slice_amount = delta * contributors.len() as u128;
+        if contributors.len() == 1 {
+            // Unmatched bet slice returns directly to the sole contributor (not raked).
+            gross[contributors[0]] += slice_amount;
+            continue;
+        }
+        total_contested_pot += slice_amount;
+        let eligible: Vec<usize> = contributors
+            .iter()
+            .copied()
+            .filter(|&i| alive[i] && rank[i].is_some())
+            .collect();
+        if eligible.is_empty() {
+            // Fallback: return slice to its contributors.
+            for &i in &contributors {
+                gross[i] += delta;
+            }
+            continue;
+        }
+        let best = eligible.iter().map(|&i| rank[i].unwrap()).max().unwrap();
+        let mut winners: Vec<usize> = eligible
+            .into_iter()
+            .filter(|&i| rank[i] == Some(best))
+            .collect();
+        winners.sort_by_key(|&i| (n + i - first) % n);
+        let each = slice_amount / winners.len() as u128;
+        let mut rem = slice_amount - each * winners.len() as u128;
+        for &w in &winners {
+            gross[w] += each;
+        }
+        for &w in &winners {
+            if rem == 0 {
+                break;
+            }
+            gross[w] += 1;
+            rem -= 1;
+        }
+    }
+    (total_contested_pot, gross)
+}
+
+#[test]
+fn pokerkit_multiway_side_pot_oracle_sanity() {
+    // 3-way side-pot check: seat 0 all-in 100 (best hand), seat 1 all-in 300 (second),
+    // seat 2 commits 500 (worst) -> main pot 300 to seat 0, side pot 400 to seat 1,
+    // unmatched 200 returned to seat 2.
+    let (pot, gross) = pokerkit_general_side_pot_oracle(
+        &[100, 300, 500],
+        &[0, 0, 500],
+        &[true, true, true],
+        &[Some(30), Some(20), Some(10)],
+        1,
+    );
+    assert_eq!(pot, 700);
+    assert_eq!(gross, vec![300, 400, 700]);
 }
 
 proptest! {
@@ -355,6 +539,11 @@ proptest! {
         if contenders.len() == 1 {
             prop_assert_eq!(s.pot_shares[contenders[0]], s.pot);
         }
+        // Cross-check exact chip parity against the general PokerKit side-pot oracle.
+        let (oracle_pot, oracle_gross) =
+            pokerkit_general_side_pot_oracle(&committed, &stack, &alive, &rank, first);
+        prop_assert_eq!(s.pot, oracle_pot);
+        prop_assert_eq!(s.gross.to_vec(), oracle_gross);
     }
 
     /// A betting round driven randomly never lets a seat act out of turn, never loses chips
