@@ -3293,7 +3293,7 @@ pub fn read_pool_admin(r: &mut Reader<'_>) -> Option<PoolAdmin> {
 // ===============================================================================================
 
 use mine_kernel::perp::{
-    PerpCall, PerpIssuance, PerpMarket, PerpPosition, PerpRules, PerpUserCall, PayoutConvention,
+    PayoutConvention, PerpCall, PerpIssuance, PerpMarket, PerpPosition, PerpRules, PerpUserCall,
 };
 use mine_kernel::underlier::{
     AdmissionRecord, DailySample, FillSide, GapSamples, HeadQuote, LiabilityBound, ListingState,
@@ -3402,9 +3402,7 @@ fn read_mark_transform(r: &mut Reader<'_>) -> Option<MarkTransform> {
     Some(match r.u8()? {
         0 => MarkTransform::Identity,
         1 => MarkTransform::Reference,
-        2 => MarkTransform::BandedLive {
-            band_bps: r.u32()?,
-        },
+        2 => MarkTransform::BandedLive { band_bps: r.u32()? },
         3 => MarkTransform::WindowedStat {
             source: match r.u8()? {
                 0 => SampleSource::DailyCloses,
@@ -3718,11 +3716,11 @@ pub fn read_perp_market(bytes: &[u8]) -> Option<PerpMarket> {
     };
     let seen = r.bool()?;
     let mut samples = Vec::new();
-    for _ in 0..r.count_of(32)? {
+    for _ in 0..r.count_of(33)? {
         samples.push(read_daily_sample(&mut r)?);
     }
     let mut head_quotes = Vec::new();
-    for _ in 0..r.count_of(32)? {
+    for _ in 0..r.count_of(24)? {
         head_quotes.push(read_head_quote(&mut r)?);
     }
     let m = PerpMarket {

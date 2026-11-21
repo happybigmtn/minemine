@@ -2601,6 +2601,11 @@ pub fn admin(
             {
                 return Err(Refusal::PoolAdmission);
             }
+            if s.perp_markets.values().any(|m| {
+                m.business == b && !crate::perp::d224_bounds_ok(&m.manifest, &m.rules, &manifest)
+            }) {
+                return Err(Refusal::PoolAdmission);
+            }
             let policy_version = manifest.policy_version;
             let p = s.biz_pools.get_mut(&b).unwrap();
             p.pending_amend = Some((epoch, manifest));

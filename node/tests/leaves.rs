@@ -19,14 +19,14 @@ use mine_kernel::{
         PoolManifest, PoolQueued, PoolState, ProductEntry, ProductRegistry, RakeAttribution, Rate,
         Receipt, ReceiptKey, RegistryRule, RevenueSource, RiskPolicy, ShareRule, TierEdge,
     },
-    perp::{PerpIssuance, PerpMarket, PerpPosition, PerpRules, PayoutConvention},
+    perp::{PayoutConvention, PerpIssuance, PerpMarket, PerpPosition, PerpRules},
     state::{
         Bank, DayBudgets, Ending, Hold, Ladder, LaneUse, Mining, Notice, Opened, Pool, Revenue,
         Seat, Session, Share, Supply, Table, Waiting,
     },
     underlier::{
-        AdmissionRecord, DailySample, FillSide, GapSamples, HeadQuote, LiabilityBound, ListingState,
-        Mark, MarkTransform, NdfManifest, StaleLiqPolicy,
+        AdmissionRecord, DailySample, FillSide, GapSamples, HeadQuote, LiabilityBound,
+        ListingState, Mark, MarkTransform, NdfManifest, StaleLiqPolicy,
     },
     Account, AccountId, Asset, Authoriser, BusinessId, Change, DayTally, EdgeAccount, EmberRule,
     Exposure, Forward, FwdBank, GameId, Hearth, HouseBank, HouseRound, Instructions, JackpotPool,
@@ -1683,4 +1683,49 @@ fn bytes_that_are_cut_short_go_on_or_hold_a_blocks_batch_are_no_state() {
         then_stake: false,
     });
     assert!(State::from_bytes(state.params.clone(), &state.to_bytes()).is_none());
+}
+
+#[test]
+fn read_perp_market_accepts_many_head_quotes_and_rejects_forged_count() {
+    // HeadQuote encodes as 24 bytes (u64 height + u128 price). Under the old `count_of(32)`
+    // bound, >= 8 head quotes exceeded `(24 * n + 57) / 32` and failed to decode.
+    for count in [8usize, 16, 64] {
+        let mut m = perp_market();
+        m.head_quotes = (0..count)
+            .map(|i| HeadQuote {
+                height: 100 + i as u64,
+                price: 1_000_000_000 + i as u128,
+            })
+            .collect();
+        let bytes = mine_node::kcodec::perp_market(&m);
+        let decoded = mine_node::kcodec::read_perp_market(&bytes)
+            .unwrap_or_else(|| panic!("expected {count} head quotes to decode"));
+        assert_eq!(decoded, m);
+    }
+
+    // Forging the head_quotes u32 length prefix beyond what the remaining bytes can hold
+    // at 24 bytes per HeadQuote must be rejected before allocating.
+    let mut m = perp_market();
+    m.head_quotes = vec![
+        HeadQuote {
+            height: 1,
+            price: 1_000_000_000,
+        };
+        2
+    ];
+    let mut bytes = mine_node::kcodec::perp_market(&m);
+    // Tail after head_quotes is 57 bytes (3*u128 + 2*u32 + u8), preceded by 2 * 24 = 48 bytes
+    // of quotes and the 4-byte count prefix.
+    let tail_after_count = 2 * 24 + 57;
+    let count_pos = bytes.len() - tail_after_count - 4;
+    assert_eq!(
+        u32::from_be_bytes(bytes[count_pos..count_pos + 4].try_into().unwrap()),
+        2
+    );
+    let too_many = ((tail_after_count / 24) + 1) as u32;
+    bytes[count_pos..count_pos + 4].copy_from_slice(&too_many.to_be_bytes());
+    assert!(
+        mine_node::kcodec::read_perp_market(&bytes).is_none(),
+        "forged head_quotes count {too_many} must be rejected"
+    );
 }

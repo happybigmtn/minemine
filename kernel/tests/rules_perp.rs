@@ -3458,3 +3458,227 @@ fn rake_profitable_and_small_loss_perp_closes_work_with_vault_bps() {
     );
     assert_c1(&c);
 }
+
+#[test]
+fn p3_d224_share_u128_max_boundary_and_post_admit_amend_bounds() {
+    let base_pm = fx::pool_manifest(B, u(9));
+    let base_ndf = fx::ndf(StaleLiqPolicy::LiquidateAtLastMark, 16);
+    let base_rules = fx::plain_rules();
+
+    let tiered_with_mid = |rate: Rate| {
+        let mut pm = base_pm.clone();
+        pm.distribution_rule.share = ShareRule::Tiered(vec![
+            TierEdge {
+                from: 0,
+                rate: Rate { num: 0, den: 1 },
+            },
+            TierEdge {
+                from: 500_000 * MINE,
+                rate,
+            },
+            TierEdge {
+                from: 750_000 * MINE,
+                rate: Rate { num: 1, den: 1 },
+            },
+        ]);
+        pm
+    };
+
+    // 1. Admission at `u128::MAX` boundary: `u128::MAX / 2` (< 50%) and `(u128::MAX - 1) / 2`
+    //    (= 50%) succeed; `u128::MAX / 2 + 1` (> 50%) and `u128::MAX / u128::MAX` (100%) refuse.
+    for (label, rate, expect_ok) in [
+        (
+            "u128::MAX / 2 over u128::MAX",
+            Rate {
+                num: u128::MAX / 2,
+                den: u128::MAX,
+            },
+            true,
+        ),
+        (
+            "u128::MAX / 2 + 1 over u128::MAX",
+            Rate {
+                num: u128::MAX / 2 + 1,
+                den: u128::MAX,
+            },
+            false,
+        ),
+        (
+            "u128::MAX over u128::MAX",
+            Rate {
+                num: u128::MAX,
+                den: u128::MAX,
+            },
+            false,
+        ),
+        (
+            "(u128::MAX - 1) / 2 over u128::MAX - 1",
+            Rate {
+                num: (u128::MAX - 1) / 2,
+                den: u128::MAX - 1,
+            },
+            true,
+        ),
+        (
+            "(u128::MAX - 1) / 2 + 1 over u128::MAX - 1",
+            Rate {
+                num: (u128::MAX - 1) / 2 + 1,
+                den: u128::MAX - 1,
+            },
+            false,
+        ),
+    ] {
+        let mut c = up();
+        let pm = tiered_with_mid(rate);
+        c.ok(vec![fx::pool_admin(B, PoolAdmin::Propose { manifest: pm })]);
+        c.ok(vec![fx::pool_admin(
+            B,
+            PoolAdmin::Qualify {
+                gates: GatesEvidence {
+                    solvency: [1; 32],
+                    product_risk: [2; 32],
+                    authority: [3; 32],
+                },
+            },
+        )]);
+        let effects = c.block(vec![admit_item(B, PERP, &base_ndf, &base_rules)]);
+        let admitted = effects
+            .iter()
+            .any(|e| matches!(e, Effect::PerpAdmitted { product, .. } if *product == PERP));
+        let refused = effects.iter().any(|e| {
+            matches!(
+                e,
+                Effect::Refused {
+                    why: Refusal::PoolAdmission,
+                    ..
+                }
+            )
+        });
+        assert_eq!(admitted, expect_ok, "admitted mismatch for {label}");
+        assert_eq!(refused, !expect_ok, "refused mismatch for {label}");
+    }
+
+    // 2. Post-admit `PoolAdmin::Amend`: any manifest that violates D-224 B2 or B3 is refused
+    //    with `PoolAdmission` and leaves `pending_amend` empty, while a compliant amend succeeds.
+    let mut c = fixture(500_000 * MINE);
+    let bad_amends: [(&str, fn(&mut PoolManifest)); 8] = [
+        ("B2 floor < 250K", |m| {
+            m.distribution_rule.floor = 249_999 * MINE;
+        }),
+        ("B2 flat 100%", |m| {
+            m.distribution_rule.share = ShareRule::Flat(Rate { num: 1, den: 1 });
+        }),
+        ("B2 tiered u128::MAX/2 + 1 over u128::MAX", |m| {
+            m.distribution_rule.share = ShareRule::Tiered(vec![
+                TierEdge {
+                    from: 0,
+                    rate: Rate { num: 0, den: 1 },
+                },
+                TierEdge {
+                    from: 500_000 * MINE,
+                    rate: Rate {
+                        num: u128::MAX / 2 + 1,
+                        den: u128::MAX,
+                    },
+                },
+            ]);
+        }),
+        ("B3 min_capacity < 250K", |m| {
+            m.risk_policy.min_capacity = 249_999 * MINE;
+        }),
+        ("B3 obligation_bps > 300", |m| {
+            m.risk_policy.obligation_bps = 301;
+        }),
+        ("B3 long_obligation_bps > 300", |m| {
+            m.risk_policy.long_obligation_bps = 301;
+        }),
+        ("B3 window_bps > 2000", |m| {
+            m.risk_policy.window_bps = 2_001;
+        }),
+        ("B3 open_bps > 5000", |m| {
+            m.risk_policy.open_bps = 5_001;
+        }),
+    ];
+    for (label, edit) in bad_amends {
+        let mut next = fx::pool_manifest(B, u(9));
+        next.policy_version = pool(&c).manifest.policy_version + 1;
+        edit(&mut next);
+        let effects = c.block(vec![fx::pool_admin(
+            B,
+            PoolAdmin::Amend {
+                manifest: next,
+                epoch: c.s.epoch,
+            },
+        )]);
+        assert!(
+            effects.iter().any(|e| matches!(
+                e,
+                Effect::Refused {
+                    why: Refusal::PoolAdmission,
+                    ..
+                }
+            )),
+            "expected PoolAdmission refusal on post-admit Amend for {label}"
+        );
+        assert!(
+            pool(&c).pending_amend.is_none(),
+            "refused Amend must not stage pending_amend for {label}"
+        );
+    }
+
+    // A D-224-compliant amendment still lands cleanly.
+    let mut ok_next = fx::pool_manifest(B, u(9));
+    ok_next.policy_version = pool(&c).manifest.policy_version + 1;
+    ok_next.risk_policy.obligation_bps = 250;
+    c.ok(vec![fx::pool_admin(
+        B,
+        PoolAdmin::Amend {
+            manifest: ok_next,
+            epoch: c.s.epoch,
+        },
+    )]);
+    c.block(vec![]);
+    assert_eq!(pool(&c).manifest.risk_policy.obligation_bps, 250);
+
+    // 3. Pre-admit queued `pending_amend` that violates D-224 blocks `AdmitListing`.
+    let mut c2 = up();
+    c2.ok(vec![fx::pool_admin(
+        B,
+        PoolAdmin::Propose {
+            manifest: base_pm.clone(),
+        },
+    )]);
+    c2.ok(vec![fx::pool_admin(
+        B,
+        PoolAdmin::Qualify {
+            gates: GatesEvidence {
+                solvency: [1; 32],
+                product_risk: [2; 32],
+                authority: [3; 32],
+            },
+        },
+    )]);
+    let mut violating = base_pm.clone();
+    violating.policy_version = 2;
+    violating.risk_policy.open_bps = 9_000;
+    c2.ok(vec![fx::pool_admin(
+        B,
+        PoolAdmin::Amend {
+            manifest: violating,
+            epoch: c2.s.epoch + 1,
+        },
+    )]);
+    let effects = c2.block(vec![admit_item(B, PERP, &base_ndf, &base_rules)]);
+    assert!(
+        effects.iter().any(|e| matches!(
+            e,
+            Effect::Refused {
+                why: Refusal::PoolAdmission,
+                ..
+            }
+        )),
+        "AdmitListing must refuse when a queued pending_amend violates D-224"
+    );
+    assert_c1(&c);
+    assert_c1(&c2);
+}
