@@ -109,6 +109,24 @@ fn forward_json(height: u64, f: &Forward, rewards: u128) -> Json {
         ("stepDays", Json::Int(i64::from(f.step_days))),
         ("stepDue", Json::Bool(f.step_due)),
         ("rewards", dec(rewards)),
+        ("vaultStatus", Json::from(f.vault_status.as_str())),
+        ("vaultAllocation", dec(f.vault_allocation)),
+        ("vaultIncome", dec(f.vault_income)),
+        ("vaultPaid", dec(f.vault_paid)),
+        ("vaultDistributed", dec(f.vault_distributed)),
+        ("queueDebt", dec(f.queue_debt)),
+        ("queueHead", Json::Int(f.queue_head as i64)),
+        ("queueTail", Json::Int(f.queue_tail as i64)),
+        (
+            "queueLength",
+            Json::Int(f.queue_tail.saturating_sub(f.queue_head) as i64),
+        ),
+        ("openProfit", dec(f.open_profit)),
+        (
+            "reservedExposure",
+            dec(f.open_profit.saturating_add(f.pool_in)),
+        ),
+        ("totalBacking", dec(forward::total_backing(f))),
     ])
 }
 

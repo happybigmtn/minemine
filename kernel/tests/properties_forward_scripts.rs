@@ -53,7 +53,7 @@ fn play(data: &[u8]) -> Walked {
     let traders: Vec<(AccountId, u32)> = (1..=TRADERS).map(|n| (u(n), 1)).collect();
     c.fund(&traders);
     for n in 1..=TRADERS {
-        c.s.rule[RuleAccount::MarketReserve.index()] -= 6 * M;
+        c.s.rule[RuleAccount::Team.index()] -= 6 * M;
         c.s.accounts.get_mut(&u(n)).unwrap().mine += 6 * M;
     }
     let total = total_mine(&c.s);

@@ -60,10 +60,7 @@ fn chain(params: Params, rich: bool) -> Chain {
 /// matching treasury credit in held back: the supply then reads as decision 143's community
 /// half fully issued, 150 million MINE mined and as much credited.
 fn fill_mined(c: &mut Chain) {
-    let counted = c.s.supply.mined
-        + c.s.supply.unchecked
-        + c.s.supply.owed
-        + c.s.mining.pending;
+    let counted = c.s.supply.mined + c.s.supply.unchecked + c.s.supply.owed + c.s.mining.pending;
     let room = c.s.params.mined_cap.saturating_sub(counted);
     c.s.supply.mined += room;
     c.s.supply.treasury_credit += room;
@@ -313,7 +310,7 @@ fn a_sell_is_the_same_with_the_sides_changed_and_what_does_not_make_a_set_is_not
 fn a_trade_that_gives_less_than_its_least_moves_nothing() {
     let mut c = chain(real(), true);
     // What the pool gives a lone buy of 1,000 MINE now, and one share more.
-    let gives = 997_009_220;
+    let gives = 996_088_818;
     c.refuse_tx(
         u(1),
         open(Side::Buy, 1_000 * MINE, gives + 1),
@@ -539,7 +536,7 @@ fn a_trade_in_the_first_block_of_a_day_counts_in_that_day_and_not_the_one_before
         price: 1_000_000_000
     }));
     assert_eq!(c.s.forward.day, day + 1);
-    assert_eq!(c.s.forward.day_units, 997_009_220);
+    assert_eq!(c.s.forward.day_units, 996_088_818);
 }
 
 // ---- Settlement ----
@@ -650,7 +647,7 @@ fn the_next_contract_opens_at_the_settlement_price_with_its_floor_at_half() {
     assert_eq!(f.set, SCALE / f.floor);
     assert_eq!(f.pool_buy, f.pool_sell);
     assert_eq!(c.s.forward_price(), s_price - 1);
-    assert_eq!(f.pool_in, M / f.set * f.set);
+    assert_eq!(f.pool_in, INIT_POOL_MINE / f.set * f.set);
     assert!(f.prices.is_empty() && f.steps == 0);
     assert!(fx.iter().any(|e| matches!(
         e,
@@ -728,7 +725,7 @@ fn a_position_opened_in_the_last_block_before_settlement_is_paid_by_the_same_rul
     to_day(&mut c, opened + 35);
     let record = c.s.settled[&1];
     // Its day's price is in the mean with a thirtieth's weight, and it moved S by that much.
-    assert!(record.price > 1_000_598_045 && record.price < 1_004_000_000);
+    assert!(record.price > 1_001_706_265 && record.price < 1_010_000_000);
     c.run(carol, TxBody::FwdClaim);
     let back = c.mine_of(carol) + posted - before;
     assert_eq!(back, buy_pay(shares, SET, FLOOR, record.price));
@@ -771,7 +768,7 @@ fn to_step(c: &mut Chain) -> u64 {
 fn the_floor_steps_only_when_the_mean_has_stood_at_three_floors_for_a_whole_window() {
     let (mut c, _) = pushed();
     let showing = c.s.forward_price();
-    assert_eq!(showing, 1_777_607_104);
+    assert_eq!(showing, 4_172_078_963);
     let opened = c.s.forward.opened_day;
     // Thirty closed days fill the window, and its mean is over three floors from then on. The
     // floor does not move: the mean must stand there at thirty daily closes, one after another
@@ -802,7 +799,7 @@ fn the_floor_steps_only_when_the_mean_has_stood_at_three_floors_for_a_whole_wind
     // with the MINE the old pool had and no more.
     let now = c.s.forward_price();
     assert!(f.floor * 2 <= now + 1 && now <= showing && showing - now < 10);
-    assert!(f.pool_in <= M && f.pool_in > M - f.set);
+    assert!(f.pool_in <= INIT_POOL_MINE && f.pool_in > INIT_POOL_MINE - f.set);
 }
 
 #[test]
@@ -1323,7 +1320,7 @@ fn at_the_big_bang_the_contract_settles_and_what_the_maker_and_the_bank_hold_joi
     assert!(!f.open && f.maker == 0 && f.bank.mine == 0 && c.s.rewards == 0);
     // The 30 days before the end had no trade: S is the price the pool showed.
     let record = c.s.settled[&1];
-    assert_eq!(record.price, 1_000_998_003);
+    assert_eq!(record.price, 1_002_854_079);
     assert_eq!(f.prices.len(), 30);
     // No contract is listed after it, and nobody can trade.
     assert_eq!(f.contract, 1);
@@ -1492,7 +1489,7 @@ fn a_close_by_a_session_key_counts_the_shares_at_the_better_of_the_pools_price_a
     let f = &c.s.forward;
     let at_last_day = forward::worth(Side::Buy, shares, f.set, f.floor, *f.prices.last().unwrap());
     assert_eq!(c.s.forward_worth(Side::Buy, shares), at_last_day);
-    assert!(at_last_day > fair / 1_000 * 999 && at_last_day <= fair);
+    assert!(at_last_day > fair / 1_000 * 995 && at_last_day <= fair);
     // And for Sell shares the same, the other way round: buying the price up for a block does
     // not make them count for less than they were worth at the last day's price.
     let mut c = chain(staged(), true);
@@ -1694,6 +1691,7 @@ fn a_trader_around_a_review_of_the_depth_is_not_paid_by_the_maker() {
         for side in [Side::Buy, Side::Sell] {
             let mut p = staged();
             p.forward.life_days = 200;
+            p.forward.trade_cap_bps = 0;
             let mut c = chain(p, true);
             let eve = u(1);
             c.s.rule[RuleAccount::Team.index()] -= 20 * M;
@@ -1794,7 +1792,11 @@ fn a_session_key_trades_the_forward_at_a_price_far_from_the_last_days() {
         assert_eq!(by_key(&mut c, alice, body), None);
     }
     let (buy, sell) = shares_of(&c, alice);
-    let (side, shares) = if buy > 0 { (Side::Buy, buy) } else { (Side::Sell, sell) };
+    let (side, shares) = if buy > 0 {
+        (Side::Buy, buy)
+    } else {
+        (Side::Sell, sell)
+    };
     assert!(shares > 0);
     assert_eq!(by_key(&mut c, alice, close(side, shares, 0)), None);
     // A large trade from a fair price is bound by its own price no more: 100,000 MINE, about
@@ -1983,6 +1985,7 @@ fn no_size_of_push_around_a_review_or_a_step_ends_ahead() {
     let review = || {
         let mut p = staged();
         p.forward.life_days = 200;
+        p.forward.trade_cap_bps = 0;
         let mut c = chain(p, true);
         c.s.rule[RuleAccount::MarketReserve.index()] -= 2 * M;
         c.s.accounts.get_mut(&u(1)).unwrap().mine += 2 * M;
@@ -1993,6 +1996,7 @@ fn no_size_of_push_around_a_review_or_a_step_ends_ahead() {
     };
     let step = || {
         let (mut c, _) = super_pushed();
+        c.s.params.forward.trade_cap_bps = 0;
         let opened = c.s.forward.opened_day;
         for day in 1..=58 {
             to_day(&mut c, opened + day);

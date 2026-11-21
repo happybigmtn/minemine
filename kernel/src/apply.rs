@@ -71,6 +71,10 @@ pub enum Key {
     Position(AccountId),
     /// A settled contract of the forward that still has positions to pay, in `State::settled`.
     Settled(u32),
+    /// A queued NDF house winner, in `State::fwd_queue`.
+    FwdQueue(u64),
+    /// An open NDF house obligation, in `State::fwd_obligations`.
+    FwdObligation(u64),
     /// The house bank, `State::house`.
     HouseBank,
     /// An open house book, in `State::house_rounds`.
@@ -145,6 +149,8 @@ pub fn apply_tracked(s: &mut State, inputs: &BlockInputs) -> (Vec<Effect>, Vec<K
     s.revenue.played_closed.record();
     s.positions.record();
     s.settled.record();
+    s.fwd_queue.record();
+    s.fwd_obligations.record();
     s.house_rounds.record();
     s.house_shared.record();
     s.house_queue.record();
@@ -209,6 +215,13 @@ pub fn apply_tracked(s: &mut State, inputs: &BlockInputs) -> (Vec<Effect>, Vec<K
     }
     changed.extend(s.positions.changed().into_iter().map(Key::Position));
     changed.extend(s.settled.changed().into_iter().map(Key::Settled));
+    changed.extend(s.fwd_queue.changed().into_iter().map(Key::FwdQueue));
+    changed.extend(
+        s.fwd_obligations
+            .changed()
+            .into_iter()
+            .map(Key::FwdObligation),
+    );
     if house_was != s.house {
         changed.push(Key::HouseBank);
     }
@@ -858,6 +871,7 @@ fn carry_out(s: &mut State, tx: &Tx, signed: Signed, fx: &mut Vec<Effect>) -> Re
             },
         ),
         TxBody::HouseClaim => crate::house::claim(s, who, fx),
+        TxBody::HouseFund { amount } => crate::house::fund(s, who, *amount, fx),
         TxBody::HearthGive { amount } => crate::hearth::give(s, who, *amount, fx),
         TxBody::HearthTake => crate::hearth::take(s, who, fx),
         TxBody::HearthLeave { amount } => crate::hearth::leave(s, who, *amount, fx),
@@ -884,9 +898,7 @@ fn carry_out(s: &mut State, tx: &Tx, signed: Signed, fx: &mut Vec<Effect>) -> Re
             then_stake,
         } => market::set_waiting(s, who, *sell, *amount, *min_out, *then_stake),
         TxBody::CancelWaiting => market::cancel_waiting(s, who),
-        TxBody::FwdOpen { side, mine, least } => {
-            forward::trade(s, who, *side, *mine, *least, fx)
-        }
+        TxBody::FwdOpen { side, mine, least } => forward::trade(s, who, *side, *mine, *least, fx),
         TxBody::FwdClose {
             side,
             shares,
@@ -894,6 +906,13 @@ fn carry_out(s: &mut State, tx: &Tx, signed: Signed, fx: &mut Vec<Effect>) -> Re
         } => forward::close_shares(s, who, *side, *shares, *least, fx),
         TxBody::FwdClaim => forward::claim(s, who, fx),
         TxBody::FwdPayOut { account } => forward::claim(s, *account, fx),
+        TxBody::FwdFund { amount } => forward::fund(s, who, *amount, fx),
+        TxBody::FwdHouseOpen {
+            id,
+            side,
+            margin,
+            max_profit,
+        } => forward::house_open(s, who, *id, *side, *margin, *max_profit),
         TxBody::Instruct(i) => instruct::set(s, who, *i),
         TxBody::Authorise { by, grant } => keys::authorise(s, who, signed, *by, grant),
         TxBody::RevokeKey { by, key } => keys::revoke(s, who, signed, *by, *key),
@@ -906,9 +925,7 @@ fn carry_out(s: &mut State, tx: &Tx, signed: Signed, fx: &mut Vec<Effect>) -> Re
         TxBody::PoolCollect { business, claim } => {
             crate::biz::collect(s, *business, who, *claim, fx)
         }
-        TxBody::PoolFund { business, amount } => {
-            crate::biz::fund(s, *business, who, *amount, fx)
-        }
+        TxBody::PoolFund { business, amount } => crate::biz::fund(s, *business, who, *amount, fx),
         TxBody::PoolPayPayable { business, payee } => {
             crate::biz::pay_payable(s, *business, *payee, fx)
         }
@@ -1075,6 +1092,7 @@ fn table(
         TableInput::Pool { business, call } => {
             crate::biz::call(s, *business, item, call.clone(), fx)
         }
+        TableInput::FwdHouseSettle { id, returned } => forward::house_settle(s, *id, *returned, fx),
     }
 }
 
@@ -1136,6 +1154,10 @@ fn chain(
             s.suspended.remove(game);
         }
         ChainInput::HouseGame { game, on } => crate::house::switch(s, *game, *on)?,
+        ChainInput::HouseWindDown => crate::house::wind_down(s, fx)?,
+        ChainInput::HouseRetire => crate::house::retire(s, fx)?,
+        ChainInput::FwdWindDown => forward::wind_down(s, fx)?,
+        ChainInput::FwdRetire => forward::retire(s, fx)?,
         ChainInput::Notice { change, epoch } => announce(s, *change, *epoch)?,
         ChainInput::PoolAdmin { business, call } => {
             crate::biz::admin(s, *business, item, call.as_ref().clone(), fx)?

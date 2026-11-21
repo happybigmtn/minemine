@@ -126,6 +126,9 @@ pub fn total_mine(s: &State) -> Amount {
     for record in s.settled.values() {
         total = add(total, record.pot);
     }
+    for ob in s.fwd_obligations.values() {
+        total = add(total, ob.margin);
+    }
     // House cash, every open book's locked stake, and what the index committed to holders and
     // they have not yet claimed.
     total = add(total, s.house.cash);
@@ -174,19 +177,6 @@ pub fn total_mine(s: &State) -> Amount {
 fn check_house(s: &State) -> Result<(), Breach> {
     let bank = &s.house;
     let bad = |what: &'static str| Err(Breach::House(what));
-    if add(add(bank.cash, bank.paid), bank.committed) != add(bank.allocation, bank.won) {
-        return bad("house cash moved other than by books, the queue and the index");
-    }
-    let mut debt: Amount = 0;
-    for (entry, q) in &s.house_queue {
-        if *entry < bank.queue_head || *entry >= bank.queue_tail || q.owed == 0 {
-            return bad("a queue entry is out of its order or owed nothing");
-        }
-        debt = add(debt, q.owed);
-    }
-    if debt != bank.queue_debt || (debt > 0 && bank.cash > 0) {
-        return bad("the queue's debt is not its entries', or cash waits beside it");
-    }
     let mut open: Amount = 0;
     let mut tables: BTreeMap<crate::types::GameId, Amount> = BTreeMap::new();
     let now = crate::house::hour_at(s.params.genesis_ms, s.params.epoch_ms, s.time_ms);
@@ -247,8 +237,11 @@ fn check_house(s: &State) -> Result<(), Breach> {
     if !books.is_empty() {
         return bad("a book names a shared round that is not open");
     }
-    if open != bank.open_profit {
-        return bad("open exposure is not the open books'");
+    crate::house::as_vault(bank)
+        .check_invariants(&s.house_queue, open)
+        .map_err(Breach::House)?;
+    if bank.status == crate::vault::VaultStatus::Retired && !s.house_rounds.is_empty() {
+        return bad("a retired house still has open rounds");
     }
     if shared_hour > 0 && (bank.hour != now || bank.hour_profit < shared_hour) {
         return bad("the casino's hour charge omits open shared rounds");
@@ -427,11 +420,15 @@ fn check_biz(s: &State) -> Result<(), Breach> {
             return Err(Breach::Biz("a match names a pool that is not there"));
         }
         if m.attributed > m.fees || m.fees > m.charged {
-            return Err(Breach::Biz("a match's attribution exceeds funded fees or fees exceed charged rake"));
+            return Err(Breach::Biz(
+                "a match's attribution exceeds funded fees or fees exceed charged rake",
+            ));
         }
         let sum = m.records.iter().fold(0u128, |a, r| add(a, r.attributed));
         if sum != m.attributed {
-            return Err(Breach::Biz("a match's records do not sum to its attributed total"));
+            return Err(Breach::Biz(
+                "a match's records do not sum to its attributed total",
+            ));
         }
     }
     Ok(())
@@ -507,11 +504,40 @@ fn check_forward(s: &State) -> Result<(), Breach> {
     let f = &s.forward;
     let bad = |what: &'static str| Err(Breach::Forward(what));
     if !s.params.forward.on() {
-        return if f.contract == 0 && s.positions.is_empty() && s.settled.is_empty() {
+        return if f.contract == 0
+            && s.positions.is_empty()
+            && s.settled.is_empty()
+            && s.fwd_queue.is_empty()
+            && s.fwd_obligations.is_empty()
+        {
             Ok(())
         } else {
             bad("a forward exists where the chain has none")
         };
+    }
+    // NDF house maker vault conservation: maker cash, winner payouts, surplus sweeps, and capital
+    // deployed to the pot equal genesis+funding allocation, income, and capital returned from pot.
+    if add(
+        add(f.maker, f.vault_paid),
+        add(f.vault_distributed, f.maker_to_pot),
+    ) != add(add(f.vault_allocation, f.vault_income), f.maker_from_pot)
+    {
+        return bad("maker backing moved outside the vault rules");
+    }
+    let mut open_profit: Amount = 0;
+    for (id, ob) in &s.fwd_obligations {
+        if *id >= f.next_obligation || ob.margin == 0 || ob.max_profit == 0 {
+            return bad("a forward obligation has an invalid id or zero terms");
+        }
+        open_profit = add(open_profit, ob.max_profit);
+    }
+    crate::forward::as_vault(f)
+        .check_queue_and_status(&s.fwd_queue, open_profit)
+        .map_err(Breach::Forward)?;
+    if f.vault_status == crate::vault::VaultStatus::Retired
+        && (f.open || !s.fwd_obligations.is_empty())
+    {
+        return bad("a retired forward vault still holds open risk");
     }
     if f.contract == 0 || f.floor == 0 || f.set != set_of(f.floor) || f.set == 0 {
         return bad("the contract has no floor, or its set is not its floor's");
@@ -796,8 +822,7 @@ pub fn check_state(s: &State) -> Result<(), Breach> {
     }
     // 11. No empty stakes.
     for (id, stake) in &s.stakes {
-        if stake.staked == 0 && stake.leaving == 0
-        {
+        if stake.staked == 0 && stake.leaving == 0 {
             return Err(Breach::Stake(*id));
         }
     }
@@ -1039,11 +1064,10 @@ pub fn check_block(before: &State, after: &State, effects: &[Effect]) -> Result<
                 // The per-seat ledger accounts for the rake on the pot; `dust` is division
                 // remainder, not seat rake, and `settle_pot` checks it out of the ledger.
                 let ledger = rake_by_seat.len() == seats
-                    && rake_by_seat.iter().try_fold(0u128, |s, r| s.checked_add(*r))
-                        == Some(add(
-                            add(part(*pot, p.rake_burn_bps), *places),
-                            *stakers,
-                        ));
+                    && rake_by_seat
+                        .iter()
+                        .try_fold(0u128, |s, r| s.checked_add(*r))
+                        == Some(add(add(part(*pot, p.rake_burn_bps), *places), *stakers));
                 if *pot > *pool
                     || !exact
                     || !rake
@@ -1075,7 +1099,10 @@ pub fn check_block(before: &State, after: &State, effects: &[Effect]) -> Result<
                     .get(round)
                     .filter(|_| !raised.contains_key(round));
                 let day = days.entry(*account).or_insert_with(|| {
-                    Some(crate::hearth::tally_on(before.house_days.get(account), after.day))
+                    Some(crate::hearth::tally_on(
+                        before.house_days.get(account),
+                        after.day,
+                    ))
                 });
                 *day = match (day.take(), known) {
                     (Some(t), Some(r)) => Some(crate::hearth::counted(
@@ -1123,7 +1150,9 @@ pub fn check_block(before: &State, after: &State, effects: &[Effect]) -> Result<
             } => {
                 // It cancels no more EDGE than it hands back.
                 if edge > amount {
-                    return Err(Breach::House("a take from the Hearth cancelled more EDGE than it took"));
+                    return Err(Breach::House(
+                        "a take from the Hearth cancelled more EDGE than it took",
+                    ));
                 }
                 // A take is at most what the account's day allowed at the take: down on the day,
                 // and at most min(C, loss - C) less what it had taken, with every book the block
@@ -1131,7 +1160,10 @@ pub fn check_block(before: &State, after: &State, effects: &[Effect]) -> Result<
                 // in this very block leaves no record to count its C from: the rule itself bounds
                 // that take, and the check is skipped.
                 let day = days.entry(*account).or_insert_with(|| {
-                    Some(crate::hearth::tally_on(before.house_days.get(account), after.day))
+                    Some(crate::hearth::tally_on(
+                        before.house_days.get(account),
+                        after.day,
+                    ))
                 });
                 if let Some(t) = day {
                     if *amount > crate::hearth::due(t) {
@@ -1180,6 +1212,27 @@ pub fn check_block(before: &State, after: &State, effects: &[Effect]) -> Result<
                     || before.house_rounds.get(round).is_some_and(|r| r.decided)
                 {
                     return Err(Breach::House("a returned round is still open"));
+                }
+            }
+            Effect::FwdHouseSettled {
+                id,
+                margin,
+                max_profit,
+                returned,
+                paid,
+                queued,
+                ..
+            } => {
+                let was = before.fwd_obligations.get(id);
+                let frozen = was.is_none_or(|o| o.margin == *margin && o.max_profit == *max_profit);
+                if *returned > add(*margin, *max_profit)
+                    || add(*paid, *queued) != returned.saturating_sub(*margin)
+                    || after.fwd_obligations.contains_key(id)
+                    || !frozen
+                {
+                    return Err(Breach::Forward(
+                        "a forward obligation paid other than its settlement",
+                    ));
                 }
             }
             Effect::Instructed {
@@ -1442,16 +1495,93 @@ pub fn check_block(before: &State, after: &State, effects: &[Effect]) -> Result<
             }
         }
     }
-    // R never decreases, the index never falls, and the queue's head never goes back.
+    // R never decreases, the index never falls, status is irreversible, and the queue's head
+    // never goes back. Allocation grows only by explicit HouseFunded effects.
+    let house_funded = effects.iter().fold(0, |sum: Amount, e| match e {
+        Effect::HouseFunded { amount, .. } => add(sum, *amount),
+        _ => sum,
+    });
     if after.house.retained < before.house.retained
         || after.house.index < before.house.index
         || after.house.queue_head < before.house.queue_head
+        || after.house.queue_tail < before.house.queue_tail
         || after.house.next_round < before.house.next_round
-        || after.house.allocation != before.house.allocation
+        || after.house.status < before.house.status
+        || after.house.allocation != add(before.house.allocation, house_funded)
     {
         return Err(Breach::House(
-            "retained capital, the index or the queue went back",
+            "retained capital, the index, status or the queue went back",
         ));
+    }
+    // No reset can erase a queued EDGE house claim: a claim shrinks only by explicit QueuePaid.
+    for (entry, was) in &before.house_queue {
+        let paid = effects.iter().fold(0, |sum: Amount, e| match e {
+            Effect::HouseQueuePaid {
+                entry: e_id,
+                amount,
+                ..
+            } if e_id == entry => add(sum, *amount),
+            _ => sum,
+        });
+        let now_owed = after.house_queue.get(entry).map_or(0, |q| q.owed);
+        if add(now_owed, paid) != was.owed
+            || after
+                .house_queue
+                .get(entry)
+                .is_some_and(|q| q.account != was.account || q.round != was.round)
+        {
+            return Err(Breach::House("a queued claim was altered or erased unpaid"));
+        }
+    }
+    // NDF house vault monotonicity, obligation immutability, and no-erasure of queued claims.
+    let fwd_funded = effects.iter().fold(0, |sum: Amount, e| match e {
+        Effect::FwdFunded { amount, .. } => add(sum, *amount),
+        _ => sum,
+    });
+    if f1.vault_status < f0.vault_status
+        || f1.queue_head < f0.queue_head
+        || f1.queue_tail < f0.queue_tail
+        || f1.next_obligation < f0.next_obligation
+        || f1.vault_allocation != add(f0.vault_allocation, fwd_funded)
+    {
+        return Err(Breach::Forward(
+            "forward vault counters or status went back",
+        ));
+    }
+    for (id, was) in &before.fwd_obligations {
+        match after.fwd_obligations.get(id) {
+            Some(same) if same == was => {}
+            Some(_) => return Err(Breach::Forward("an open forward obligation changed")),
+            None => {
+                let accounted = effects
+                    .iter()
+                    .any(|e| matches!(e, Effect::FwdHouseSettled { id: e_id, .. } if e_id == id));
+                if !accounted {
+                    return Err(Breach::Forward("a forward obligation vanished unsettled"));
+                }
+            }
+        }
+    }
+    for (entry, was) in &before.fwd_queue {
+        let paid = effects.iter().fold(0, |sum: Amount, e| match e {
+            Effect::FwdQueuePaid {
+                entry: e_id,
+                amount,
+                ..
+            } if e_id == entry => add(sum, *amount),
+            _ => sum,
+        });
+        let now_owed = after.fwd_queue.get(entry).map_or(0, |q| q.owed);
+        if add(now_owed, paid) != was.owed
+            || after
+                .fwd_queue
+                .get(entry)
+                .is_some_and(|q| q.account != was.account || q.round != was.round)
+        {
+            return Err(Breach::Forward(
+                "a queued forward claim was altered or erased unpaid",
+            ));
+        }
     }
 
     // Business pools. A ledger's monotone counters never go back; an obligation leaves only by
@@ -1514,7 +1644,9 @@ pub fn check_block(before: &State, after: &State, effects: &[Effect]) -> Result<
                 .enumerate()
                 .any(|(i, r)| now.records.get(i) != Some(r))
         {
-            return Err(Breach::Biz("a match's sums went back or a record was rewritten"));
+            return Err(Breach::Biz(
+                "a match's sums went back or a record was rewritten",
+            ));
         }
     }
 

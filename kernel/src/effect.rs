@@ -69,6 +69,8 @@ pub enum Refusal {
     /// A sum of the forward's did not fit or would have gone below nothing, or the step left
     /// one of its invariants broken. Everything the step changed was put back.
     FwdFault,
+    /// A forward trade or house-backed NDF obligation exceeded the NDF house's exposure caps.
+    FwdLimit,
     /// The division does not add up to the pool less the rake.
     SplitDoesNotAddUp,
     /// Staking has not opened.
@@ -650,6 +652,54 @@ pub enum Effect {
         stake: Amount,
         /// Why.
         why: Returned,
+    },
+    /// Voluntary MINE was funded into the EDGE house backing (draining queued claims FIFO first).
+    HouseFunded {
+        /// The funding account.
+        account: AccountId,
+        /// How much MINE was contributed.
+        amount: Amount,
+    },
+    /// The EDGE house irreversibly entered `WindingDown`.
+    HouseWindDown,
+    /// The EDGE house irreversibly entered `Retired`.
+    HouseRetired,
+    /// Voluntary MINE was funded into the NDF house backing (draining queued claims FIFO first).
+    FwdFunded {
+        /// The funding account.
+        account: AccountId,
+        /// How much MINE was contributed.
+        amount: Amount,
+    },
+    /// The NDF house irreversibly entered `WindingDown`.
+    FwdWindDown,
+    /// The NDF house irreversibly entered `Retired`.
+    FwdRetired,
+    /// A house-backed NDF obligation settled (margin returned first; profit paid or queued FIFO).
+    FwdHouseSettled {
+        /// The obligation number.
+        id: u64,
+        /// The trader.
+        account: AccountId,
+        /// Locked margin.
+        margin: Amount,
+        /// Frozen worst-case profit.
+        max_profit: Amount,
+        /// Gross return, margin included.
+        returned: Amount,
+        /// Profit paid immediately out of NDF house backing.
+        paid: Amount,
+        /// Unpaid profit appended to the NDF FIFO claims queue.
+        queued: Amount,
+    },
+    /// A queued NDF house winner was paid, in part or in full, from NDF house income or funding.
+    FwdQueuePaid {
+        /// The FIFO queue entry number.
+        entry: u64,
+        /// The claimant.
+        account: AccountId,
+        /// How much MINE was paid.
+        amount: Amount,
     },
     /// The last batch ran and the Ember ceased to exist.
     LastBatch {

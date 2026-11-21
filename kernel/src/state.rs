@@ -271,6 +271,8 @@ pub struct HouseBank {
     /// The maximum profit accepted at every table together in that hour: A2 summed across the
     /// casino (`docs/build/CASINO-SPEC.md`, Revision 3, "Limits").
     pub hour_profit: Amount,
+    /// Bankruptcy-remote lifecycle state (`Active -> WindingDown -> Retired`; D-305).
+    pub status: crate::vault::VaultStatus,
 }
 
 /// An open house book: the account's stake locked, and what the house may have to pay.
@@ -638,6 +640,26 @@ pub struct FwdBank {
     pub traded: u64,
 }
 
+/// An open house-backed NDF obligation (`docs/build/BANKRUPTCY-REMOTE.md`; D-305): the trader's
+/// isolated margin is locked in escrow, and `max_profit` is reserved up front against the NDF
+/// house vault's capacity. At settlement the player's own margin returns first; only profit above
+/// margin draws on NDF house backing or queues FIFO.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FwdObligation {
+    /// The trader who posted the margin.
+    pub account: AccountId,
+    /// Direction of the position.
+    pub side: crate::types::Side,
+    /// Contract number the obligation opened under.
+    pub contract: u32,
+    /// Principal locked in escrow (always returned first up to `returned.min(margin)`).
+    pub margin: Amount,
+    /// Worst-case profit above `margin`, frozen and reserved at open.
+    pub max_profit: Amount,
+    /// Block timestamp when the obligation opened.
+    pub opened_ms: u64,
+}
+
 /// The forward on MINE's launch price: the open contract, its pot, the maker's pool and the
 /// day's sums (GDD 9.5; `forward.rs`).
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
@@ -695,7 +717,7 @@ pub struct Forward {
     pub step_due: bool,
     /// How many times the floor has stepped in this contract.
     pub steps: u32,
-    /// The maker's MINE outside the pot.
+    /// The maker's MINE outside the pot (ring-fenced NDF house vault liquid backing).
     pub maker: Amount,
     /// The bank.
     pub bank: FwdBank,
@@ -711,6 +733,30 @@ pub struct Forward {
     pub last_floor: Amount,
     /// The MINE of its set at settlement.
     pub last_set: Amount,
+    /// Bankruptcy-remote NDF house lifecycle status (`Active -> WindingDown -> Retired`).
+    pub vault_status: crate::vault::VaultStatus,
+    /// Initial maker allocation plus any voluntary external `FwdFund` grants.
+    pub vault_allocation: Amount,
+    /// Cumulative house income credited to the NDF vault (fees, forfeited margin, bank drain at end).
+    pub vault_income: Amount,
+    /// Cumulative profit paid to winning NDF house obligations (immediately or via FIFO queue).
+    pub vault_paid: Amount,
+    /// Cumulative surplus distributed or swept out of `maker` after the queue was clear.
+    pub vault_distributed: Amount,
+    /// Cumulative MINE moved from `maker` into `pot` (`deepen`).
+    pub maker_to_pot: Amount,
+    /// Cumulative MINE returned from `pot` to `maker` (`maker_pairs`, `step_floor`, `settle`, dust).
+    pub maker_from_pot: Amount,
+    /// Total unpaid profit waiting in `State::fwd_queue` (liability, not cash).
+    pub queue_debt: Amount,
+    /// Oldest live entry in `State::fwd_queue`.
+    pub queue_head: u64,
+    /// Next entry number to assign in `State::fwd_queue`.
+    pub queue_tail: u64,
+    /// Worst-case profit reserved up front across open `State::fwd_obligations`.
+    pub open_profit: Amount,
+    /// Next obligation number in `State::fwd_obligations`.
+    pub next_obligation: u64,
 }
 
 /// What exists and what was destroyed. The supply invariant is stated on these.
@@ -950,6 +996,10 @@ pub struct State {
     pub positions: Map<AccountId, Position>,
     /// Contracts that have settled and still have positions to pay, by contract.
     pub settled: Map<u32, Settled>,
+    /// Public FIFO claims queue for unpaid NDF house profits, oldest entry first.
+    pub fwd_queue: Map<u64, Queued>,
+    /// Open house-backed NDF obligations with locked margin and reserved worst-case profit.
+    pub fwd_obligations: Map<u64, FwdObligation>,
     /// MINE not yet paid out as rewards (GDD 9.5, "Rewards in MINE"; decision 116).
     pub rewards: Amount,
     /// The house bank.
@@ -1089,6 +1139,8 @@ impl State {
             forward: Forward::default(),
             positions: Map::new(),
             settled: Map::new(),
+            fwd_queue: Map::new(),
+            fwd_obligations: Map::new(),
             rewards: 0,
             house: HouseBank::default(),
             house_rounds: Map::new(),

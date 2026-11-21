@@ -410,8 +410,8 @@ pub struct HouseParams {
 }
 
 impl HouseParams {
-    /// The settled house mode (D-304 revised: 40M EDGE house backing, rescaled proportionally
-    /// from the old 100M allocation).
+    /// The settled house mode, rescaled for the 40M EDGE house backing from D-304's 10%
+    /// market-making and liquidity bucket (`docs/build/BANKRUPTCY-REMOTE.md`).
     pub fn settled() -> HouseParams {
         HouseParams {
             allocation: 40_000_000 * MINE,
@@ -521,12 +521,23 @@ pub struct ForwardParams {
     /// that block's draw (`BlockInputs::seed`). No transaction lands its trade, none can leave
     /// it out, and no leader can move it to another block.
     pub bank_blocks: u64,
+    /// Bankruptcy-remote per-obligation worst-case profit cap in bps of NDF vault capacity (200 = 2%).
+    /// Zero disables this cap.
+    pub position_bps: u32,
+    /// Bankruptcy-remote aggregate reserved-exposure cap in bps of NDF vault capacity (5,000 = 50%).
+    /// Zero disables this cap.
+    pub open_cap_bps: u32,
+    /// Bankruptcy-remote per-trade cap on `FwdOpen` in bps of total NDF house backing
+    /// (`maker + pool_in + bank.mine`, 1,000 = 10%). Zero disables this cap.
+    pub trade_cap_bps: u32,
+    /// Minimum capacity floor `K_min` for the NDF house vault so recovery flow can drain a queue.
+    pub k_min: Amount,
 }
 
 impl ForwardParams {
-    /// The forward as GDD 9.5 and D-304 revised set it, on the real clock: a UTC day, one contract
-    /// to the Big Bang, the bank once an hour. Funded from the 35M NDF/TRADE house bucket (0.35x
-    /// of the old 100M Trade pool: 10.5M maker, 1.75M bank, 1.75M rewards, 21M market reserve).
+    /// The forward as GDD 9.5 + D-304/D-305 sets it, on the real clock: funded from the 35M
+    /// NDF/TRADE house bucket (10.5M maker, 1.75M bank, 1.75M rewards, 21M market reserve;
+    /// 0.35x of the legacy 100M Trade pool) with scaled depth and bankruptcy-remote exposure caps.
     pub fn settled() -> ForwardParams {
         ForwardParams {
             maker_mine: 10_500_000 * MINE,
@@ -553,6 +564,10 @@ impl ForwardParams {
             day_ms: 86_400_000,
             life_days: 0,
             bank_blocks: 18_000,
+            position_bps: 200,
+            open_cap_bps: 5_000,
+            trade_cap_bps: 1_000,
+            k_min: 250_000 * MINE,
         }
     }
 
@@ -610,9 +625,9 @@ impl Params {
         }
     }
 
-    /// The parameters as `GDD.md` and D-304 revised settle them: 30% investors (300M), 30% team
+    /// The parameters as `GDD.md` + D-304/D-305 settles them: 30% investors (300M), 30% team
     /// (300M), 30% public (150M mined + 150M treasury equal credit), 10% market making and
-    /// liquidity (40M EDGE house, 35M NDF/TRADE house, 25M spot AMM liquidity); no Ember.
+    /// liquidity (40M EDGE house, 35M NDF house, 25M Spot AMM liquidity); no Ember.
     pub fn settled(keys: ProjectKeys, genesis_ms: u64) -> Params {
         Params {
             keys,
@@ -817,6 +832,9 @@ impl Params {
                 || f.bank_busy_bps > 10_000
                 || f.bank_own_calm_bps > 10_000
                 || f.bank_own_busy_bps > 10_000
+                || f.position_bps > 10_000
+                || f.open_cap_bps > 10_000
+                || f.trade_cap_bps > 10_000
             {
                 return Err(
                     "the forward's opening price, its periods or its bank are out of range",

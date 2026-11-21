@@ -125,6 +125,10 @@ fn covered_by(why: Refusal) -> (&'static str, &'static str) {
             FORWARD,
             "a_sum_that_would_go_below_nothing_refuses_its_transaction_and_undoes_it_and_no_validator_stops",
         ),
+        Refusal::FwdLimit => (
+            "bankruptcy_remote.rs",
+            "ndf_exposure_caps_and_trade_cap_refuse_over_limit",
+        ),
         Refusal::GameSuspended => (
             TABLES,
             "a_suspended_game_is_not_seated_until_a_release_lifts_it",
@@ -259,7 +263,7 @@ fn covered_by(why: Refusal) -> (&'static str, &'static str) {
 
 /// Every refusal. `covered_by` keeps this honest: a variant missing here is still a compile error
 /// there, and the count below is checked against the kernel's own source.
-const ALL: [Refusal; 80] = [
+const ALL: [Refusal; 81] = [
     Refusal::WrongHeight,
     Refusal::TimeWentBack,
     Refusal::NoAccount,
@@ -290,6 +294,7 @@ const ALL: [Refusal; 80] = [
     Refusal::FwdUnmet,
     Refusal::FwdNoPosition,
     Refusal::FwdFault,
+    Refusal::FwdLimit,
     Refusal::SplitDoesNotAddUp,
     Refusal::StakingShut,
     Refusal::BadTerm,

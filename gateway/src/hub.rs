@@ -745,6 +745,9 @@ impl Hub {
                 };
                 Some(self.trades.answer(&chain.kernel, who))
             }
+            // Bankruptcy-remote NDF/TRADE house vault read: backing, reserved exposure, claims
+            // queue (length, total, next to pay), status, and leaf keys for explorer/dashboards.
+            "forwardHouse" => Some(self.trades.forward_house(&chain.kernel)),
             // The casino (`casino`): figures with the keys of the leaves that prove them.
             "house" => Some(self.casino.answer(&chain)),
             "jackpot" => {
