@@ -400,9 +400,7 @@ pub(crate) fn step(s: &mut State, inputs: &BlockInputs) -> Vec<Effect> {
                 i as u32,
                 &mut fx,
             ),
-            Item::Session { key, tx } => {
-                transact_for(s, *key, tx, &mut lanes, i as u32, &mut fx)
-            }
+            Item::Session { key, tx } => transact_for(s, *key, tx, &mut lanes, i as u32, &mut fx),
             Item::Owner { by, home, tx } => transact(
                 s,
                 tx,

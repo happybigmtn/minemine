@@ -705,7 +705,12 @@ fn check_perp(s: &State) -> Result<(), Breach> {
         if worst != mkt.worst_sum || n != mkt.positions {
             return bad("the market's worst or count is not its positions'");
         }
-        if s.biz_exposure.get(&(mkt.business, *product)).copied().unwrap_or(0) != mkt.worst_sum {
+        if s.biz_exposure
+            .get(&(mkt.business, *product))
+            .copied()
+            .unwrap_or(0)
+            != mkt.worst_sum
+        {
             return bad("the market's worst is not the pool's exposure for it");
         }
     }

@@ -500,12 +500,11 @@ fn kernel_leaf(k: &Kernel, key: &KernelKey) -> Option<Vec<u8>> {
             .get(&(*b, *p, *w))
             .map(|v| kcodec::amount_leaf(*v)),
         KernelKey::PerpMarket(p) => k.perp_markets.get(p).map(kcodec::perp_market),
-        KernelKey::PerpPosition(b, n) => {
-            k.perp_positions.get(&(*b, *n)).map(kcodec::perp_position)
-        }
-        KernelKey::PerpOpen(m, c, sb, bound, n) => {
-            k.perp_open.get(&(*m, *c, *sb, *bound, *n)).map(kcodec::perp_open)
-        }
+        KernelKey::PerpPosition(b, n) => k.perp_positions.get(&(*b, *n)).map(kcodec::perp_position),
+        KernelKey::PerpOpen(m, c, sb, bound, n) => k
+            .perp_open
+            .get(&(*m, *c, *sb, *bound, *n))
+            .map(kcodec::perp_open),
         KernelKey::BizMatch(b, p, m) => k.biz_matches.get(&(*b, *p, *m)).map(kcodec::biz_match),
         KernelKey::Globals => Some(kcodec::globals(k)),
     }
@@ -1473,7 +1472,7 @@ impl Chain {
             (perp_key(b'p', &rest), kcodec::perp_position(x))
         }));
         out.extend(k.perp_open.iter().map(|(key, v)| {
-            let mut rest = key.0.0.to_be_bytes().to_vec();
+            let mut rest = key.0 .0.to_be_bytes().to_vec();
             rest.extend_from_slice(&key.1.to_be_bytes());
             rest.push(key.2);
             rest.extend_from_slice(&key.3.to_be_bytes());
@@ -1710,9 +1709,7 @@ impl Chain {
                 (b'p', 12) => k
                     .perp_positions
                     .get(&(
-                        mine_kernel::BusinessId(u32::from_be_bytes(
-                            rest[..4].try_into().ok()?,
-                        )),
+                        mine_kernel::BusinessId(u32::from_be_bytes(rest[..4].try_into().ok()?)),
                         u64::from_be_bytes(rest[4..].try_into().ok()?),
                     ))
                     .map(kcodec::perp_position),
@@ -1720,9 +1717,7 @@ impl Chain {
                     let bound = u128::from_be_bytes(rest[9..25].try_into().ok()?);
                     k.perp_open
                         .get(&(
-                            mine_kernel::ProductId(u32::from_be_bytes(
-                                rest[..4].try_into().ok()?,
-                            )),
+                            mine_kernel::ProductId(u32::from_be_bytes(rest[..4].try_into().ok()?)),
                             u32::from_be_bytes(rest[4..8].try_into().ok()?),
                             rest[8],
                             bound,
