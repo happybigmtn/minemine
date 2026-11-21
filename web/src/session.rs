@@ -659,9 +659,13 @@ fn casino_rules(params: &Json) -> Option<(u64, mine_kernel::HouseParams, u64, u6
     p.open_bps = bps("openBps")?;
     p.min_stake = num(h, "minStake")?;
     let epoch_ms = u64::try_from(num(params, "epochMs")?).ok()?;
+    p.hour_ms = num(h, "hourMs")
+        .and_then(|v| u64::try_from(v).ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(epoch_ms);
     let day_epochs = u64::try_from(num(params, "dayEpochs")?).ok()?;
     let day_ms = epoch_ms.checked_mul(day_epochs).filter(|d| *d > 0)?;
-    Some((genesis_ms, p, epoch_ms, day_ms))
+    Some((genesis_ms, p, p.hour_ms, day_ms))
 }
 
 fn text<'a>(json: &'a Json, key: &str) -> &'a str {

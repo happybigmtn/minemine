@@ -116,6 +116,7 @@ pub fn params(p: &Params) -> Json {
                 ("minStake", amount(p.house.min_stake)),
                 ("games", Json::from(p.house.games)),
                 ("roundMaxMs", Json::from(p.house.round_max_ms.to_string())),
+                ("hourMs", Json::from(p.house.hour_ms.to_string())),
             ]),
         ),
         (
@@ -288,6 +289,30 @@ impl NodeRules {
             newcomer_claims_per_minute: 500,
             answers_per_block: 16,
             passkeys_per_block: 100,
+        }
+    }
+
+    /// Proposal prototype (`docs/build/MINE-EPOCH-STUDY.md`) for 10-minute epochs:
+    /// `checks = 2` (strictly stricter overclaim deterrence than hourly `checks = 3` while
+    /// cutting answer bytes 30% and verify CPU 33%), `proving_ms = 5 min` (beacon ~1.5 min +
+    /// 8.5 min effective window at `credit_after_epochs = 2`), `answers_per_block = 24` (same
+    /// ~21 ms/block verify budget at 2 proofs/answer), unchanged 36M beacon delay.
+    pub const fn settled_10min() -> NodeRules {
+        NodeRules {
+            checks: 2,
+            proving_ms: 5 * 60_000,
+            answers_per_block: 24,
+            ..NodeRules::settled()
+        }
+    }
+
+    /// Proposal prototype (`docs/build/MINE-EPOCH-STUDY.md`) for 20-minute epochs.
+    pub const fn settled_20min() -> NodeRules {
+        NodeRules {
+            checks: 2,
+            proving_ms: 10 * 60_000,
+            answers_per_block: 24,
+            ..NodeRules::settled()
         }
     }
 

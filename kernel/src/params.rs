@@ -401,6 +401,9 @@ pub struct HouseParams {
     /// whole: an hour. Books are drawn in seconds; this bounds a fault of the house layer only,
     /// and never touches a round any outcome of which exists.
     pub round_max_ms: u64,
+    /// Length of the A2 exposure window in milliseconds: one wall-clock hour (3,600,000 ms),
+    /// decoupled from `Params::epoch_ms` so shorter mining epochs never loosen hourly casino limits.
+    pub hour_ms: u64,
 }
 
 impl HouseParams {
@@ -426,6 +429,7 @@ impl HouseParams {
             // coin flip, the Adit's Equinox (109).
             games: 0b11_1111_1111,
             round_max_ms: 3_600_000,
+            hour_ms: 3_600_000,
         }
     }
 }
@@ -723,6 +727,48 @@ impl Params {
         }
     }
 
+    /// Proposal prototype (`docs/build/MINE-EPOCH-STUDY.md`): 10-minute mining epochs
+    /// (6× faster than hourly) preserving the exact 250 MINE/min pool, exact 150M `mined_cap`,
+    /// exact 5,000-hour halving eras, exact 24-hour day, 30-day fleet stop, 4-year backstop,
+    /// hourly general-lane allowance rate, and 1-hour EDGE casino A2 limits (`house.hour_ms`).
+    pub fn settled_10min(keys: ProjectKeys, genesis_ms: u64) -> Params {
+        Params {
+            epoch_ms: 600_000,
+            day_epochs: 144,
+            epoch_pool: 2_500 * MINE,
+            halving_epochs: 30_000,
+            minutes: 10,
+            credit_after_epochs: 2,
+            fleet_stop_epochs: 4_320,
+            backstop_epoch: 210_240,
+            // 10 base + up to 90 extra = 100/epoch (600/hr), reaching cap at the same 5,400 MINE.
+            general_allowance: 10,
+            allowance_step: 60 * MINE,
+            allowance_extra_most: 90,
+            ..Params::settled(keys, genesis_ms)
+        }
+    }
+
+    /// Proposal prototype (`docs/build/MINE-EPOCH-STUDY.md`): 20-minute mining epochs
+    /// (3× faster than hourly) preserving all daily, era, cap, allowance, and A2 invariants.
+    pub fn settled_20min(keys: ProjectKeys, genesis_ms: u64) -> Params {
+        Params {
+            epoch_ms: 1_200_000,
+            day_epochs: 72,
+            epoch_pool: 5_000 * MINE,
+            halving_epochs: 15_000,
+            minutes: 20,
+            credit_after_epochs: 2,
+            fleet_stop_epochs: 2_160,
+            backstop_epoch: 105_120,
+            // 20 base + up to 180 extra = 200/epoch (600/hr), reaching cap at the same 5,400 MINE.
+            general_allowance: 20,
+            allowance_step: 30 * MINE,
+            allowance_extra_most: 180,
+            ..Params::settled(keys, genesis_ms)
+        }
+    }
+
     /// Why these parameters cannot begin a chain, if they cannot.
     pub fn check(&self) -> Result<(), &'static str> {
         if self.epoch_ms == 0
@@ -746,6 +792,7 @@ impl Params {
         let h = &self.house;
         if h.tier2_from > h.tier3_from
             || h.min_stake == 0
+            || h.hour_ms == 0
             || [
                 h.book_bps,
                 h.long_book_bps,
