@@ -20,7 +20,9 @@ fn key(a: &AccountId) -> Json {
 pub fn frozen(p: &Params) -> Json {
     Json::obj([
         ("poolMine", amount(p.pool_mine)),
+        ("perpHouseMine", amount(p.perp_house_mine)),
         ("spotLiquidityMine", amount(p.spot_liquidity_mine)),
+        ("mmGuardMine", amount(p.mm_guard_mine)),
         ("minedCap", amount(p.mined_cap)),
         ("epochPool", amount(p.epoch_pool)),
         ("halvingEpochs", Json::from(p.halving_epochs.to_string())),
@@ -104,6 +106,31 @@ pub fn params(p: &Params) -> Json {
         ("investorsMine", amount(p.investors_mine)),
         ("teamMine", amount(p.team_mine)),
         ("forward", forward(p)),
+        (
+            "mmGuard",
+            Json::obj([
+                ("enabled", Json::Bool(p.mm_guard.enabled)),
+                (
+                    "windowBlocks",
+                    Json::from(p.mm_guard.window_blocks.to_string()),
+                ),
+                ("thresholdBps", Json::from(p.mm_guard.threshold_bps)),
+                (
+                    "liqClusterThresholdBps",
+                    Json::from(p.mm_guard.liq_cluster_threshold_bps),
+                ),
+                (
+                    "liqClusterBandBps",
+                    Json::from(p.mm_guard.liq_cluster_band_bps),
+                ),
+                ("windowBudgetMine", amount(p.mm_guard.window_budget_mine)),
+                ("maxTradeMine", amount(p.mm_guard.max_trade_mine)),
+                (
+                    "cooldownBlocks",
+                    Json::from(p.mm_guard.cooldown_blocks.to_string()),
+                ),
+            ]),
+        ),
         (
             "house",
             Json::obj([
@@ -527,6 +554,7 @@ pub fn schema() -> Json {
                     "kk+account:32 -> version:u8 (1) authoriser:u8 (0: the owner the account is named by; 2: its written owners, which follow as count:u8 owners, then waiting:u8 (0 nothing, 1 add owner, 2 remove owner, 3 grant key:32 scope:u8 limit:u128 tips:u128 expires:u64) and, if something waits, lands:u64 by:owner) floor:u64 promptedDay:u64 promptedSpent:u128 promptedTipped:u128 spareEpoch:u64 spare:u32 keys:count*(key:32 scope:u8 limit:u128 tips:u128 expires:u64 nonce:u64 day:u64 spent:u128 tipped:u128 generalEpoch:u64 general:u32 prompted:bool)",
                     "kw+account:32 -> a waiting swap",
                     "kr+kind:u8+account:32 -> a day's rake by account",
+                    "kG -> the rule-bound MM rebalancing guard: window windowUsed totalActions totalVolumeMine ndfBuy ndfSell spotInventory venues",
                     "kg -> the kernel's globals",
                     "kb -> the house: cash retained allocation won paid queueDebt:u128 queueHead queueTail:u64 openProfit:u128 nextRound:u64 dayWon dayLost:u128 closed:u64 eligibleEdge issuedEdge index carry committed claimed:u128 games:u32 hour:u64 hourProfit:u128 status:u8",
                     "kQ+entry:u64 -> a waiting NDF house winner: account:32 owed:u128 round:u64",

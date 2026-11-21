@@ -11,7 +11,10 @@
 //! Read-only: it reads effects and the state after a block, and changes nothing.
 use crate::hub::num;
 use mine_core::{hex, Json};
-use mine_kernel::{forward::fill_price, AccountId, Amount, Effect, Side, State};
+use mine_kernel::{
+    biz::PoolState, forward::fill_price, perp::PerpUnderlier, AccountId, Amount, Effect, MmVenue,
+    RuleAccount, Side, SpotAsset, State, PERP_BUSINESS_ID,
+};
 use mine_node::{app::Published, exec::Note};
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -93,6 +96,35 @@ pub struct Book {
     pub last: VecDeque<Trade>,
 }
 
+/// One rule-bound MM rebalancing guard action observed in a finalized block (D-307).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GuardAction {
+    /// Block timestamp in chain milliseconds.
+    pub time_ms: u64,
+    /// Block height.
+    pub height: u64,
+    /// Passive AMM venue rebalanced.
+    pub venue: MmVenue,
+    /// True if buying base asset against a downward spike.
+    pub buy_base: bool,
+    /// MINE leg size.
+    pub mine_amount: Amount,
+    /// Counter-asset leg size.
+    pub token_amount: Amount,
+    /// Price before guard trade.
+    pub price_before: Amount,
+    /// Price after guard trade.
+    pub price_after: Amount,
+    /// Rolling window anchor price.
+    pub anchor_price: Amount,
+    /// Cumulative window budget used after this trade.
+    pub window_used: Amount,
+    /// Per-window budget ceiling.
+    pub window_budget: Amount,
+    /// Whether an open PERP liquidation cluster triggered the tighter band.
+    pub near_liquidation: bool,
+}
+
 /// Everything the gateway has counted.
 #[derive(Debug, Default)]
 pub struct Ledger {
@@ -102,6 +134,8 @@ pub struct Ledger {
     pub recent: VecDeque<Trade>,
     /// Each account's record.
     pub books: BTreeMap<AccountId, Book>,
+    /// Recent rule-bound MM rebalancing guard actions, oldest first.
+    pub guard_actions: VecDeque<GuardAction>,
 }
 
 impl Ledger {
@@ -144,6 +178,36 @@ impl Ledger {
                 Note::Kernel(Effect::FwdPaid { account, mine }) => {
                     let book = self.books.entry(*account).or_default();
                     book.paid = book.paid.saturating_add(*mine);
+                }
+                Note::Kernel(Effect::MmGuardRebalanced {
+                    venue,
+                    buy_base,
+                    mine_amount,
+                    token_amount,
+                    price_before,
+                    price_after,
+                    anchor_price,
+                    window_used,
+                    window_budget,
+                    near_liquidation,
+                }) => {
+                    if self.guard_actions.len() >= RECENT {
+                        self.guard_actions.pop_front();
+                    }
+                    self.guard_actions.push_back(GuardAction {
+                        time_ms: at.time_ms,
+                        height: at.height,
+                        venue: *venue,
+                        buy_base: *buy_base,
+                        mine_amount: *mine_amount,
+                        token_amount: *token_amount,
+                        price_before: *price_before,
+                        price_after: *price_after,
+                        anchor_price: *anchor_price,
+                        window_used: *window_used,
+                        window_budget: *window_budget,
+                        near_liquidation: *near_liquidation,
+                    });
                 }
                 _ => {}
             }
@@ -306,6 +370,7 @@ impl Trades {
             .map_or(Json::Null, |(entry, q)| entry_json(entry, &q));
         Json::obj([
             ("t", Json::from("forwardHouse")),
+            ("role", Json::from("passive_amm")),
             ("height", num(s.height)),
             ("timeMs", Json::from(s.time_ms.to_string())),
             ("status", Json::from(snap.status.as_str())),
@@ -344,6 +409,251 @@ impl Trades {
             ),
         ])
     }
+
+    /// The `perpHouse` read (D-307): bankruptcy-remote telemetry for the sole trading house
+    /// (`PERP_BUSINESS_ID`, 35M MINE genesis vault, 1:1 PERP issuance on loss, FIFO claims queue,
+    /// and admitted NDF + SPOT perp markets).
+    pub fn perp_house(&self, s: &State) -> Json {
+        let pool = s.biz_pools.get(&PERP_BUSINESS_ID);
+        let pool_key = hex(&mine_node::exec::biz_key(PERP_BUSINESS_ID, b'l', &[]));
+        let markets: Vec<Json> = s
+            .perp_markets
+            .iter()
+            .filter(|(_, m)| m.business == PERP_BUSINESS_ID)
+            .map(|(pid, m)| {
+                let source = match m.source {
+                    PerpUnderlier::Ndf => "ndf".to_owned(),
+                    PerpUnderlier::Spot(a) => format!("spot:{}", spot_asset_label(a)),
+                };
+                Json::obj([
+                    ("product", num(pid.0)),
+                    ("underlier", num(m.underlier)),
+                    ("source", Json::from(source)),
+                    ("state", Json::from(format!("{:?}", m.state))),
+                    ("liveContract", num(m.live_contract)),
+                    ("oiLong", Json::from(m.oi_long.to_string())),
+                    ("oiShort", Json::from(m.oi_short.to_string())),
+                    ("worstSum", Json::from(m.worst_sum.to_string())),
+                    ("positions", num(m.positions)),
+                    ("maxLeverage", num(m.manifest.max_leverage)),
+                    (
+                        "lastMark",
+                        m.last_mark.map_or(Json::Null, |mk| {
+                            Json::obj([
+                                ("price", Json::from(mk.price.to_string())),
+                                ("height", num(mk.height)),
+                            ])
+                        }),
+                    ),
+                ])
+            })
+            .collect();
+        let Some(p) = pool else {
+            return Json::obj([
+                ("t", Json::from("perpHouse")),
+                ("businessId", num(PERP_BUSINESS_ID.0)),
+                ("height", num(s.height)),
+                ("timeMs", Json::from(s.time_ms.to_string())),
+                ("active", Json::Bool(false)),
+                ("status", Json::from("uninitialized")),
+                ("perpPoolKey", Json::from(pool_key)),
+                ("markets", Json::Arr(markets)),
+            ]);
+        };
+        let status = match p.manifest.lifecycle.state {
+            PoolState::Proposed => "proposed",
+            PoolState::Qualified => "qualified",
+            PoolState::Active => "active",
+            PoolState::Paused => "paused",
+            PoolState::WindingDown => "winding_down",
+            PoolState::Retired => "retired",
+        };
+        let head = p.queue_head;
+        let queue_len = p.queue_tail.saturating_sub(p.queue_head);
+        let entry_json = |entry: u64, q: &mine_kernel::biz::PoolQueued| {
+            Json::obj([
+                ("entry", Json::from(entry.to_string())),
+                ("account", Json::from(hex(&q.account.0))),
+                ("owed", Json::from(q.owed.to_string())),
+                ("obligation", Json::from(q.obligation.to_string())),
+                (
+                    "place",
+                    Json::from((entry - head.min(entry) + 1).to_string()),
+                ),
+                (
+                    "key",
+                    Json::from(hex(&mine_node::exec::biz_key(
+                        PERP_BUSINESS_ID,
+                        b'q',
+                        &entry.to_be_bytes(),
+                    ))),
+                ),
+            ])
+        };
+        let queue: Vec<Json> = s
+            .biz_queue
+            .iter()
+            .filter(|((b, _), _)| *b == PERP_BUSINESS_ID)
+            .take(crate::casino::QUEUE_LISTED)
+            .map(|((_, entry), q)| entry_json(*entry, q))
+            .collect();
+        let next_to_pay = s
+            .biz_queue
+            .get(&(PERP_BUSINESS_ID, head))
+            .map_or(Json::Null, |q| entry_json(head, q));
+        Json::obj([
+            ("t", Json::from("perpHouse")),
+            ("businessId", num(PERP_BUSINESS_ID.0)),
+            ("height", num(s.height)),
+            ("timeMs", Json::from(s.time_ms.to_string())),
+            (
+                "active",
+                Json::Bool(p.manifest.lifecycle.state == PoolState::Active),
+            ),
+            ("status", Json::from(status)),
+            ("backing", Json::from(p.backing.to_string())),
+            ("allocation", Json::from(p.allocation.to_string())),
+            ("won", Json::from(p.won.to_string())),
+            ("paid", Json::from(p.paid.to_string())),
+            ("committed", Json::from(p.committed.to_string())),
+            ("claimed", Json::from(p.claimed.to_string())),
+            ("escrowOpen", Json::from(p.escrow_open.to_string())),
+            ("reserved", Json::from(p.exposure_open.to_string())),
+            ("exposureOpen", Json::from(p.exposure_open.to_string())),
+            ("claimsUnpaid", Json::from(p.claims_unpaid.to_string())),
+            ("payablesUnpaid", Json::from(p.payables_unpaid.to_string())),
+            ("queueDebt", Json::from(p.queue_debt.to_string())),
+            ("queueHead", Json::from(p.queue_head.to_string())),
+            ("queueTail", Json::from(p.queue_tail.to_string())),
+            ("queueLength", Json::from(queue_len.to_string())),
+            ("nextToPay", next_to_pay),
+            ("queue", Json::Arr(queue)),
+            ("eligiblePerp", Json::from(p.supply.to_string())),
+            ("issuedPerp", Json::from(p.issued.to_string())),
+            ("index", Json::from(p.index.to_string())),
+            (
+                "floor",
+                Json::from(p.manifest.distribution_rule.floor.to_string()),
+            ),
+            ("perpPoolKey", Json::from(pool_key)),
+            ("markets", Json::Arr(markets)),
+        ])
+    }
+
+    /// The `mmGuard` read (D-307): rule-bound market-maker rebalancing guard status, budget,
+    /// thresholds, per-venue anchors, spot inventory, and recent observed rebalances.
+    pub fn mm_guard(&self, s: &State) -> Json {
+        let gp = &s.params.mm_guard;
+        let g = &s.mm_guard;
+        let balance = s.rule_balance(RuleAccount::MarketMaker);
+        let remaining = gp.window_budget_mine.saturating_sub(g.window_used);
+        let spot_inventory: Vec<Json> = g
+            .spot_inventory
+            .iter()
+            .map(|(asset, amt)| {
+                Json::obj([
+                    ("asset", Json::from(spot_asset_label(*asset))),
+                    ("amount", Json::from(amt.to_string())),
+                ])
+            })
+            .collect();
+        let venues: Vec<Json> = g
+            .venues
+            .iter()
+            .map(|(venue, vs)| {
+                Json::obj([
+                    ("venue", Json::from(mm_venue_label(*venue))),
+                    ("anchorPrice", Json::from(vs.anchor_price.to_string())),
+                    ("anchorWindow", num(vs.anchor_window)),
+                    ("lastRebalanceHeight", num(vs.last_rebalance_height)),
+                    ("actions", num(vs.actions)),
+                    ("volumeMine", Json::from(vs.volume_mine.to_string())),
+                ])
+            })
+            .collect();
+        let recent: Vec<Json> = self
+            .ledger
+            .lock()
+            .unwrap()
+            .guard_actions
+            .iter()
+            .rev()
+            .map(guard_action_json)
+            .collect();
+        Json::obj([
+            ("t", Json::from("mmGuard")),
+            ("height", num(s.height)),
+            ("timeMs", Json::from(s.time_ms.to_string())),
+            ("enabled", Json::Bool(gp.enabled)),
+            ("balance", Json::from(balance.to_string())),
+            ("window", num(g.window)),
+            ("windowUsed", Json::from(g.window_used.to_string())),
+            ("windowRemaining", Json::from(remaining.to_string())),
+            ("totalActions", num(g.total_actions)),
+            (
+                "totalVolumeMine",
+                Json::from(g.total_volume_mine.to_string()),
+            ),
+            ("ndfBuy", Json::from(g.ndf_buy.to_string())),
+            ("ndfSell", Json::from(g.ndf_sell.to_string())),
+            ("spotInventory", Json::Arr(spot_inventory)),
+            ("venues", Json::Arr(venues)),
+            (
+                "params",
+                Json::obj([
+                    ("windowBlocks", num(gp.window_blocks)),
+                    ("thresholdBps", num(gp.threshold_bps)),
+                    ("liqClusterThresholdBps", num(gp.liq_cluster_threshold_bps)),
+                    ("liqClusterBandBps", num(gp.liq_cluster_band_bps)),
+                    (
+                        "windowBudgetMine",
+                        Json::from(gp.window_budget_mine.to_string()),
+                    ),
+                    ("maxTradeMine", Json::from(gp.max_trade_mine.to_string())),
+                    ("cooldownBlocks", num(gp.cooldown_blocks)),
+                ]),
+            ),
+            (
+                "mmGuardKey",
+                Json::from(hex(&mine_node::exec::mm_guard_key())),
+            ),
+            ("recent", Json::Arr(recent)),
+        ])
+    }
+}
+
+fn spot_asset_label(asset: SpotAsset) -> String {
+    match asset {
+        SpotAsset::Edge => "EDGE".to_owned(),
+        a if a == SpotAsset::RAKE => "RAKE".to_owned(),
+        a if a == SpotAsset::MYTH => "MYTH".to_owned(),
+        a if a == SpotAsset::PERP => "PERP".to_owned(),
+        SpotAsset::Biz(b) => format!("BIZ{}", b.0),
+    }
+}
+
+fn mm_venue_label(venue: MmVenue) -> String {
+    match venue {
+        MmVenue::Ndf => "NDF".to_owned(),
+        MmVenue::Spot(a) => format!("SPOT:{}/MINE", spot_asset_label(a)),
+    }
+}
+
+fn guard_action_json(a: &GuardAction) -> Json {
+    Json::obj([
+        ("timeMs", num(a.time_ms)),
+        ("height", num(a.height)),
+        ("venue", Json::from(mm_venue_label(a.venue))),
+        ("buyBase", Json::Bool(a.buy_base)),
+        ("mineAmount", Json::from(a.mine_amount.to_string())),
+        ("tokenAmount", Json::from(a.token_amount.to_string())),
+        ("priceBefore", Json::from(a.price_before.to_string())),
+        ("priceAfter", Json::from(a.price_after.to_string())),
+        ("anchorPrice", Json::from(a.anchor_price.to_string())),
+        ("windowUsed", Json::from(a.window_used.to_string())),
+        ("windowBudget", Json::from(a.window_budget.to_string())),
+        ("nearLiquidation", Json::Bool(a.near_liquidation)),
+    ])
 }
 
 #[cfg(test)]

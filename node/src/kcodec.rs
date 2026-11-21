@@ -1333,7 +1333,7 @@ fn market_from(r: &mut Reader<'_>) -> Option<Market> {
 }
 
 /// How many rule-bound accounts the globals leaf carries a balance for (`State::rule`).
-const RULE_ACCOUNTS: usize = 11;
+const RULE_ACCOUNTS: usize = 12;
 
 /// A stake's leaf.
 pub fn stake(s: &Stake) -> Vec<u8> {
@@ -1604,6 +1604,8 @@ pub fn globals(s: &State) -> Vec<u8> {
         spot_lp: _,
         spot_limits: _,
         spot_batch: _,
+        // The rule-bound MM guard is a leaf of its own (`mm_guard`, key `kG`).
+        mm_guard: _,
     } = s;
     let mut w = Writer::default();
     w.u64(*height);
@@ -3517,7 +3519,8 @@ pub fn spot_asset(w: &mut Writer, a: mine_kernel::SpotAsset) {
 // ===============================================================================================
 
 use mine_kernel::perp::{
-    PerpCall, PerpIssuance, PerpMarket, PerpPosition, PerpRules, PerpUserCall, PayoutConvention,
+    PayoutConvention, PerpCall, PerpIssuance, PerpMarket, PerpPosition, PerpRules, PerpUnderlier,
+    PerpUserCall,
 };
 use mine_kernel::underlier::{
     AdmissionRecord, DailySample, FillSide, GapSamples, HeadQuote, LiabilityBound, ListingState,
@@ -3689,9 +3692,7 @@ fn read_mark_transform(r: &mut Reader<'_>) -> Option<MarkTransform> {
     Some(match r.u8()? {
         0 => MarkTransform::Identity,
         1 => MarkTransform::Reference,
-        2 => MarkTransform::BandedLive {
-            band_bps: r.u32()?,
-        },
+        2 => MarkTransform::BandedLive { band_bps: r.u32()? },
         3 => MarkTransform::WindowedStat {
             source: match r.u8()? {
                 0 => SampleSource::DailyCloses,
@@ -3952,12 +3953,31 @@ fn read_mark(r: &mut Reader<'_>) -> Option<Mark> {
     })
 }
 
+fn perp_underlier(w: &mut Writer, src: PerpUnderlier) {
+    match src {
+        PerpUnderlier::Ndf => w.u8(0),
+        PerpUnderlier::Spot(asset) => {
+            w.u8(1);
+            spot_asset(w, asset);
+        }
+    }
+}
+
+fn read_perp_underlier(r: &mut Reader<'_>) -> Option<PerpUnderlier> {
+    Some(match r.u8()? {
+        0 => PerpUnderlier::Ndf,
+        1 => PerpUnderlier::Spot(read_spot_asset(r)?),
+        _ => return None,
+    })
+}
+
 /// A PERP listing's leaf (`State::perp_markets`): the manifest, the admission record it
 /// stands under, the product-layer rules, and the persisted observation windows.
 pub fn perp_market(m: &PerpMarket) -> Vec<u8> {
     let mut w = Writer::default();
     w.u32(m.business.0);
     w.u32(m.underlier);
+    perp_underlier(&mut w, m.source);
     ndf_manifest(&mut w, &m.manifest);
     admission_record(&mut w, &m.record);
     perp_rules(&mut w, &m.rules);
@@ -3993,6 +4013,7 @@ pub fn read_perp_market(bytes: &[u8]) -> Option<PerpMarket> {
     let mut r = Reader::new(bytes);
     let business = BusinessId(r.u32()?);
     let underlier = r.u32()?;
+    let source = read_perp_underlier(&mut r)?;
     let manifest = read_ndf_manifest(&mut r)?;
     let record = read_admission_record(&mut r)?;
     let rules = read_perp_rules(&mut r)?;
@@ -4015,6 +4036,7 @@ pub fn read_perp_market(bytes: &[u8]) -> Option<PerpMarket> {
     let m = PerpMarket {
         business,
         underlier,
+        source,
         manifest,
         record,
         rules,
@@ -4221,6 +4243,22 @@ pub fn perp_call(w: &mut Writer, call: &PerpCall) {
             w.u8(1);
             w.u32(product.0);
         }
+        PerpCall::AdmitSpotListing {
+            business,
+            product,
+            asset,
+            manifest,
+            rules,
+            rules_hash,
+        } => {
+            w.u8(2);
+            w.u32(business.0);
+            w.u32(product.0);
+            spot_asset(w, *asset);
+            ndf_manifest(w, manifest);
+            perp_rules(w, rules);
+            w.fixed(rules_hash);
+        }
     }
 }
 
@@ -4237,6 +4275,99 @@ pub fn read_perp_call(r: &mut Reader<'_>) -> Option<PerpCall> {
         1 => PerpCall::Readmit {
             product: ProductId(r.u32()?),
         },
+        2 => PerpCall::AdmitSpotListing {
+            business: BusinessId(r.u32()?),
+            product: ProductId(r.u32()?),
+            asset: read_spot_asset(r)?,
+            manifest: read_ndf_manifest(r)?,
+            rules: read_perp_rules(r)?,
+            rules_hash: r.arr()?,
+        },
         _ => return None,
     })
+}
+
+/// An MM rebalancing guard venue (`mm_guard::MmVenue`).
+pub fn mm_venue(w: &mut Writer, venue: mine_kernel::MmVenue) {
+    match venue {
+        mine_kernel::MmVenue::Ndf => w.u8(0),
+        mine_kernel::MmVenue::Spot(asset) => {
+            w.u8(1);
+            spot_asset(w, asset);
+        }
+    }
+}
+
+/// The `MmVenue` its bytes hold.
+pub fn read_mm_venue(r: &mut Reader<'_>) -> Option<mine_kernel::MmVenue> {
+    Some(match r.u8()? {
+        0 => mine_kernel::MmVenue::Ndf,
+        1 => mine_kernel::MmVenue::Spot(read_spot_asset(r)?),
+        _ => return None,
+    })
+}
+
+/// The MM rebalancing guard leaf (`State::mm_guard`, key `kG`).
+pub fn mm_guard(g: &mine_kernel::MmGuardState) -> Vec<u8> {
+    let mut w = Writer::default();
+    w.u64(g.window);
+    w.u128(g.window_used);
+    w.u64(g.total_actions);
+    w.u128(g.total_volume_mine);
+    w.u128(g.ndf_buy);
+    w.u128(g.ndf_sell);
+    w.count(g.spot_inventory.len());
+    for (asset, amount) in &g.spot_inventory {
+        spot_asset(&mut w, *asset);
+        w.u128(*amount);
+    }
+    w.count(g.venues.len());
+    for (venue, vs) in &g.venues {
+        mm_venue(&mut w, *venue);
+        w.u128(vs.anchor_price);
+        w.u64(vs.anchor_window);
+        w.u64(vs.last_rebalance_height);
+        w.u64(vs.actions);
+        w.u128(vs.volume_mine);
+    }
+    w.0
+}
+
+/// The `MmGuardState` its `kG` leaf holds.
+pub fn read_mm_guard(bytes: &[u8]) -> Option<mine_kernel::MmGuardState> {
+    let mut r = Reader::new(bytes);
+    let window = r.u64()?;
+    let window_used = r.u128()?;
+    let total_actions = r.u64()?;
+    let total_volume_mine = r.u128()?;
+    let ndf_buy = r.u128()?;
+    let ndf_sell = r.u128()?;
+    let mut spot_inventory = mine_kernel::store::Map::new();
+    for _ in 0..r.count_of(17)? {
+        let asset = read_spot_asset(&mut r)?;
+        spot_inventory.insert(asset, r.u128()?);
+    }
+    let mut venues = mine_kernel::store::Map::new();
+    for _ in 0..r.count_of(57)? {
+        let venue = read_mm_venue(&mut r)?;
+        let vs = mine_kernel::MmVenueState {
+            anchor_price: r.u128()?,
+            anchor_window: r.u64()?,
+            last_rebalance_height: r.u64()?,
+            actions: r.u64()?,
+            volume_mine: r.u128()?,
+        };
+        venues.insert(venue, vs);
+    }
+    let g = mine_kernel::MmGuardState {
+        window,
+        window_used,
+        total_actions,
+        total_volume_mine,
+        ndf_buy,
+        ndf_sell,
+        spot_inventory,
+        venues,
+    };
+    r.done().then_some(g)
 }

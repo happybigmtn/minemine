@@ -420,6 +420,7 @@ fn kernel_key(key: &KernelKey) -> Vec<u8> {
         KernelKey::SpotPool(a) => spot_key(*a, b'p', &[]),
         KernelKey::SpotLp(a, id) => spot_key(*a, b'l', &id.0),
         KernelKey::SpotLimit(a, id) => spot_key(*a, b'o', &id.0),
+        KernelKey::MmGuard => mm_guard_key(),
         KernelKey::Globals => b"kg".to_vec(),
     }
 }
@@ -527,21 +528,23 @@ fn kernel_leaf(k: &Kernel, key: &KernelKey) -> Option<Vec<u8>> {
             .get(&(*b, *p, *w))
             .map(|v| kcodec::amount_leaf(*v)),
         KernelKey::PerpMarket(p) => k.perp_markets.get(p).map(kcodec::perp_market),
-        KernelKey::PerpPosition(b, n) => {
-            k.perp_positions.get(&(*b, *n)).map(kcodec::perp_position)
-        }
-        KernelKey::PerpOpen(m, c, sb, bound, n) => {
-            k.perp_open.get(&(*m, *c, *sb, *bound, *n)).map(kcodec::perp_open)
-        }
+        KernelKey::PerpPosition(b, n) => k.perp_positions.get(&(*b, *n)).map(kcodec::perp_position),
+        KernelKey::PerpOpen(m, c, sb, bound, n) => k
+            .perp_open
+            .get(&(*m, *c, *sb, *bound, *n))
+            .map(kcodec::perp_open),
         KernelKey::BizMatch(b, p, m) => k.biz_matches.get(&(*b, *p, *m)).map(kcodec::biz_match),
         KernelKey::SpotPool(a) => k.spot_pools.get(a).map(kcodec::spot_pool),
-        KernelKey::SpotLp(a, id) => k
-            .spot_lp
-            .get(&(*a, *id))
-            .map(|v| kcodec::amount_leaf(*v)),
+        KernelKey::SpotLp(a, id) => k.spot_lp.get(&(*a, *id)).map(|v| kcodec::amount_leaf(*v)),
         KernelKey::SpotLimit(a, id) => k.spot_limits.get(&(*a, *id)).map(kcodec::spot_limit),
+        KernelKey::MmGuard => Some(kcodec::mm_guard(&k.mm_guard)),
         KernelKey::Globals => Some(kcodec::globals(k)),
     }
+}
+
+/// The key of the rule-bound MM rebalancing guard's leaf (`State::mm_guard`, D-307).
+pub fn mm_guard_key() -> Vec<u8> {
+    b"kG".to_vec()
 }
 
 /// The key of the house bank's leaf (`docs/build/HOUSE-API.md`).
@@ -769,6 +772,11 @@ fn chain_input(w: &mut Writer, input: &ChainInput) {
             w.u8(12);
             kcodec::perp_call(w, call);
         }
+        ChainInput::MmRebalance { venue, max_mine } => {
+            w.u8(13);
+            kcodec::mm_venue(w, *venue);
+            w.u128(*max_mine);
+        }
     }
 }
 
@@ -817,6 +825,10 @@ fn read_chain_input(r: &mut Reader<'_>) -> Option<ChainInput> {
         },
         12 => ChainInput::Perp {
             call: Box::new(kcodec::read_perp_call(r)?),
+        },
+        13 => ChainInput::MmRebalance {
+            venue: kcodec::read_mm_venue(r)?,
+            max_mine: r.u128()?,
         },
         _ => return None,
     })
@@ -1539,7 +1551,7 @@ impl Chain {
             (perp_key(b'p', &rest), kcodec::perp_position(x))
         }));
         out.extend(k.perp_open.iter().map(|(key, v)| {
-            let mut rest = key.0.0.to_be_bytes().to_vec();
+            let mut rest = key.0 .0.to_be_bytes().to_vec();
             rest.extend_from_slice(&key.1.to_be_bytes());
             rest.push(key.2);
             rest.extend_from_slice(&key.3.to_be_bytes());
@@ -1566,6 +1578,7 @@ impl Chain {
                 .iter()
                 .map(|((a, id), l)| (spot_key(*a, b'o', &id.0), kcodec::spot_limit(l))),
         );
+        out.push((mm_guard_key(), kcodec::mm_guard(&k.mm_guard)));
         for key in self.houses.leaf_keys() {
             if let Some(value) = self.houses.leaf(&key) {
                 out.push((house_key(&key), value));
@@ -1681,6 +1694,7 @@ impl Chain {
                 map.get(&account(rest)?).map(|v| v.to_be_bytes().to_vec())
             }
             [b'k', b'g'] => Some(kcodec::globals(k)),
+            [b'k', b'G'] => Some(kcodec::mm_guard(&k.mm_guard)),
             [b'k', b'b'] => Some(kcodec::house_bank(&k.house)),
             [b'k', b'q', rest @ ..] => k
                 .house_rounds
@@ -1831,9 +1845,7 @@ impl Chain {
                 (b'p', 12) => k
                     .perp_positions
                     .get(&(
-                        mine_kernel::BusinessId(u32::from_be_bytes(
-                            rest[..4].try_into().ok()?,
-                        )),
+                        mine_kernel::BusinessId(u32::from_be_bytes(rest[..4].try_into().ok()?)),
                         u64::from_be_bytes(rest[4..].try_into().ok()?),
                     ))
                     .map(kcodec::perp_position),
@@ -1841,9 +1853,7 @@ impl Chain {
                     let bound = u128::from_be_bytes(rest[9..25].try_into().ok()?);
                     k.perp_open
                         .get(&(
-                            mine_kernel::ProductId(u32::from_be_bytes(
-                                rest[..4].try_into().ok()?,
-                            )),
+                            mine_kernel::ProductId(u32::from_be_bytes(rest[..4].try_into().ok()?)),
                             u32::from_be_bytes(rest[4..8].try_into().ok()?),
                             rest[8],
                             bound,

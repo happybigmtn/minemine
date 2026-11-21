@@ -10,6 +10,7 @@
 //! The list cannot fall behind the kernel. Each struct of the kernel's state is taken apart
 //! here with every field named and no `..`, so a field the kernel gains does not compile until
 //! it is given a change below, or is named as not a leaf with the reason.
+use mine_kernel::spot::{SpotLimit, SpotPool};
 use mine_kernel::{
     biz::{
         AssetKind, AttributionFormat, Cadence, ClaimStyle, CompartmentId, CustodyEntry, CustodyMap,
@@ -19,22 +20,21 @@ use mine_kernel::{
         PoolManifest, PoolQueued, PoolState, ProductEntry, ProductRegistry, RakeAttribution, Rate,
         Receipt, ReceiptKey, RegistryRule, RevenueSource, RiskPolicy, ShareRule, TierEdge,
     },
-    perp::{PerpIssuance, PerpMarket, PerpPosition, PerpRules, PayoutConvention},
+    perp::{PayoutConvention, PerpIssuance, PerpMarket, PerpPosition, PerpRules, PerpUnderlier},
     state::{
         Bank, DayBudgets, Ending, Hold, Ladder, LaneUse, Mining, Notice, Opened, Pool, Revenue,
         Seat, Session, Share, Supply, Table, Waiting,
     },
     underlier::{
-        AdmissionRecord, DailySample, FillSide, GapSamples, HeadQuote, LiabilityBound, ListingState,
-        Mark, MarkTransform, NdfManifest, StaleLiqPolicy,
+        AdmissionRecord, DailySample, FillSide, GapSamples, HeadQuote, LiabilityBound,
+        ListingState, Mark, MarkTransform, NdfManifest, StaleLiqPolicy,
     },
     Account, AccountId, Asset, Authoriser, BusinessId, Change, DayTally, EdgeAccount, EmberRule,
     Exposure, Forward, FwdBank, FwdObligation, GameId, Hearth, HouseBank, HouseRound, Instructions,
-    JackpotPool, KeyRing, Lobby, Payee, PlaceHolder, PoolEnd, PoolTerms, Position, ProductId,
-    Queued, RuleAccount, SessionKey, Settled, SharedRound, Side, SpotAsset, SpotSide, Stake, State,
-    TableId, TableKind, VaultStatus, MINE,
+    JackpotPool, KeyRing, Lobby, MmGuardState, MmVenue, MmVenueState, Payee, PlaceHolder, PoolEnd,
+    PoolTerms, Position, ProductId, Queued, RuleAccount, SessionKey, Settled, SharedRound, Side,
+    SpotAsset, SpotSide, Stake, State, TableId, TableKind, VaultStatus, MINE,
 };
-use mine_kernel::spot::{SpotLimit, SpotPool};
 use mine_node::{exec::Chain, kstate::KernelBytes, local::Local};
 
 type Mutation = (&'static str, Box<dyn Fn(&mut State)>);
@@ -524,6 +524,23 @@ fn populated() -> Chain {
         },
     );
     s.perp_open.insert((PROD, 1, 0, 900_000_000, 5), ());
+    s.mm_guard.window = 2;
+    s.mm_guard.window_used = 100;
+    s.mm_guard.total_actions = 3;
+    s.mm_guard.total_volume_mine = 500;
+    s.mm_guard.ndf_buy = 7;
+    s.mm_guard.ndf_sell = 9;
+    s.mm_guard.spot_inventory.insert(SpotAsset::Edge, 42);
+    s.mm_guard.venues.insert(
+        MmVenue::Ndf,
+        MmVenueState {
+            anchor_price: 1_000_000_000,
+            anchor_window: 2,
+            last_rebalance_height: 11,
+            actions: 3,
+            volume_mine: 500,
+        },
+    );
     chain
 }
 
@@ -533,6 +550,7 @@ fn perp_market() -> PerpMarket {
     PerpMarket {
         business: BIZ,
         underlier: 1,
+        source: PerpUnderlier::Ndf,
         manifest: ndf_manifest(),
         record: AdmissionRecord {
             admitted_at: 1,
@@ -974,7 +992,31 @@ fn mutations() -> Vec<Mutation> {
                 },
             );
         },
+        mm_guard => |s| {
+            s.mm_guard.total_actions += 1;
+        },
     } not leaves: waiting_sell_embers, waiting_sell_mine, born, batch, spot_batch));
+    all.extend(fields!(MmGuardState {
+        window => |s| s.mm_guard.window += 1,
+        window_used => |s| s.mm_guard.window_used += 1,
+        total_actions => |s| s.mm_guard.total_actions += 1,
+        total_volume_mine => |s| s.mm_guard.total_volume_mine += 1,
+        ndf_buy => |s| s.mm_guard.ndf_buy += 1,
+        ndf_sell => |s| s.mm_guard.ndf_sell += 1,
+        spot_inventory => |s| {
+            s.mm_guard.spot_inventory.insert(SpotAsset::PERP, 99);
+        },
+        venues => |s| {
+            s.mm_guard.venues.get_mut(&MmVenue::Ndf).unwrap().actions += 1;
+        },
+    }));
+    all.extend(fields!(MmVenueState {
+        anchor_price => |s| s.mm_guard.venues.get_mut(&MmVenue::Ndf).unwrap().anchor_price += 1,
+        anchor_window => |s| s.mm_guard.venues.get_mut(&MmVenue::Ndf).unwrap().anchor_window += 1,
+        last_rebalance_height => |s| s.mm_guard.venues.get_mut(&MmVenue::Ndf).unwrap().last_rebalance_height += 1,
+        actions => |s| s.mm_guard.venues.get_mut(&MmVenue::Ndf).unwrap().actions += 1,
+        volume_mine => |s| s.mm_guard.venues.get_mut(&MmVenue::Ndf).unwrap().volume_mine += 1,
+    }));
     all.extend(fields!(PoolLedger {
         manifest => |s| biz_ledger(s).manifest.keep_versions += 1,
         escrow_open => |s| biz_ledger(s).escrow_open += 1,
@@ -1190,6 +1232,7 @@ fn mutations() -> Vec<Mutation> {
     all.extend(fields!(PerpMarket {
         business => |s| perp_mkt(s).business = BusinessId(9),
         underlier => |s| perp_mkt(s).underlier += 1,
+        source => |s| perp_mkt(s).source = PerpUnderlier::Spot(SpotAsset::Edge),
         manifest => |s| perp_mkt(s).manifest.max_liquidations_per_block += 1,
         record => |s| perp_mkt(s).record.admitted_at += 1,
         rules => |s| perp_rules(s).min_position_margin += 1,

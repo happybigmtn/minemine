@@ -250,7 +250,7 @@ impl KernelBytes for State {
         }
         w.count(self.perp_open.len());
         for (key, _) in &self.perp_open {
-            w.u32(key.0.0);
+            w.u32(key.0 .0);
             w.u32(key.1);
             w.u8(key.2);
             w.u128(key.3);
@@ -280,6 +280,7 @@ impl KernelBytes for State {
             w.fixed(&id.0);
             w.bytes(&kcodec::spot_limit(l));
         }
+        w.bytes(&kcodec::mm_guard(&self.mm_guard));
         w.0
     }
 
@@ -403,6 +404,7 @@ impl KernelBytes for State {
                 .insert(AccountId(r.arr()?), kcodec::read_day_tally(r.bytes()?)?);
         }
         s.hearth = kcodec::read_hearth(r.bytes()?)?;
+        s.biz_pools = Map::new();
         for _ in 0..r.count_of(8)? {
             s.biz_pools.insert(
                 mine_kernel::BusinessId(r.u32()?),
@@ -535,9 +537,12 @@ impl KernelBytes for State {
         }
         for _ in 0..r.count_of(37)? {
             let asset = kcodec::read_spot_asset(&mut r)?;
-            s.spot_limits
-                .insert((asset, AccountId(r.arr()?)), kcodec::read_spot_limit(r.bytes()?)?);
+            s.spot_limits.insert(
+                (asset, AccountId(r.arr()?)),
+                kcodec::read_spot_limit(r.bytes()?)?,
+            );
         }
+        s.mm_guard = kcodec::read_mm_guard(r.bytes()?)?;
         r.done().then_some(s)
     }
 }
