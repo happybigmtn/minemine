@@ -197,6 +197,9 @@ pub enum Refusal {
     /// broken, a kept leg that cannot stand, or a quote the fill missed by more than
     /// `max_slippage_bps`.
     PerpTerms,
+    /// A market-maker guard rebalance violated published thresholds, cooldown, direction,
+    /// inventory, or per-window budget bounds (`mm_guard.rs`, D-307).
+    MmGuardBound,
 }
 
 /// Why a table's buy-ins went back in full.
@@ -955,5 +958,29 @@ pub enum Effect {
         /// What `settle` returned to the account's account: stake plus win or less loss,
         /// net of accrued charges.
         returned: Amount,
+    },
+    /// The rule-bound market-maker rebalancing guard executed a counter-trend damping trade on a
+    /// passive SPOT or NDF AMM (`mm_guard.rs`, D-307). Logged on CHAIN.
+    MmGuardRebalanced {
+        /// Which passive AMM venue was rebalanced (`Ndf` or `Spot(asset)`).
+        venue: crate::mm_guard::MmVenue,
+        /// Direction: `true` if the guard pushed the price UP (bought base/NDF Buy), `false` if DOWN.
+        buy_base: bool,
+        /// MINE notional deployed (spent on buy, or gross received on sell).
+        mine_amount: Amount,
+        /// Shares (NDF) or dormant drop tokens (SPOT) moved.
+        token_amount: Amount,
+        /// Venue live price immediately before the rebalance.
+        price_before: Amount,
+        /// Venue live price immediately after the rebalance.
+        price_after: Amount,
+        /// Rolling window anchor price the guard rebalanced toward.
+        anchor_price: Amount,
+        /// Cumulative MINE guard budget consumed in the current window after this trade.
+        window_used: Amount,
+        /// Published per-window MINE guard budget cap.
+        window_budget: Amount,
+        /// Whether an open PERP liquidation cluster sat within the proximity band.
+        near_liquidation: bool,
     },
 }

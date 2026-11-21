@@ -8,7 +8,7 @@ mod common;
 use common::*;
 use mine_kernel::invariants::{check_state, issued_mine, total_mine};
 use mine_kernel::testkit::{play, quick_params};
-use mine_kernel::{Params, RuleAccount, State, MINE};
+use mine_kernel::{Params, RuleAccount, State, MINE, PERP_BUSINESS_ID};
 
 const MILLION: u128 = 1_000_000 * MINE;
 
@@ -101,13 +101,20 @@ fn whole(p: &Params) -> u128 {
 fn the_settled_supply_is_one_billion_in_the_shares_of_d304_revised() {
     let p = Params::settled(mine_kernel::testkit::keys(), GENESIS_MS);
     assert_eq!(whole(&p), 1_000 * MILLION);
-    // Market making and liquidity (10% = 100M): EDGE house 40M, NDF/TRADE house 35M (maker, bank,
-    // rewards and market reserve), spot AMM liquidity 25M.
+    // Market making and liquidity (10% = 100M, D-304 + D-307):
+    // EDGE house 40M, PERP house 35M, NDF passive AMM 10M (7M maker, 1M bank, 1M rewards, 1M reserve),
+    // spot AMM liquidity 10M, MM rebalancing guard 5M.
     assert_eq!(p.house.allocation, 40 * MILLION);
-    assert_eq!(p.pool_mine, 35 * MILLION);
-    assert_eq!(p.spot_liquidity_mine, 25 * MILLION);
+    assert_eq!(p.perp_house_mine, 35 * MILLION);
+    assert_eq!(p.pool_mine, 10 * MILLION);
+    assert_eq!(p.spot_liquidity_mine, 10 * MILLION);
+    assert_eq!(p.mm_guard_mine, 5 * MILLION);
     assert_eq!(
-        p.house.allocation + p.pool_mine + p.spot_liquidity_mine,
+        p.house.allocation
+            + p.perp_house_mine
+            + p.pool_mine
+            + p.spot_liquidity_mine
+            + p.mm_guard_mine,
         100 * MILLION
     );
     // Public (30% = 300M): 150M mined by work + 150M treasury equal credit.
@@ -118,7 +125,9 @@ fn the_settled_supply_is_one_billion_in_the_shares_of_d304_revised() {
     assert_eq!(p.team_mine, 300 * MILLION);
     assert_eq!(
         p.pool_mine
+            + p.perp_house_mine
             + p.spot_liquidity_mine
+            + p.mm_guard_mine
             + p.house.allocation
             + 2 * p.mined_cap
             + p.investors_mine
@@ -130,15 +139,23 @@ fn the_settled_supply_is_one_billion_in_the_shares_of_d304_revised() {
     assert_eq!(p.house.tier3_from, 40 * MILLION);
     assert_eq!(p.house.floor, 2 * MILLION);
     assert_eq!(p.house.k_min, 700_000 * MINE);
-    // Rescaled forward parameters (0.35x of the old 100M Trade pool).
-    assert_eq!(p.forward.maker_mine, 10_500_000 * MINE);
-    assert_eq!(p.forward.bank_mine, 1_750_000 * MINE);
-    assert_eq!(p.forward.reward_mine, 1_750_000 * MINE);
+    // Passive NDF AMM parameters (D-307: 10M total seed, zero house exposure).
+    assert_eq!(p.forward.maker_mine, 7_000_000 * MINE);
+    assert_eq!(p.forward.bank_mine, 1_000_000 * MINE);
+    assert_eq!(p.forward.reward_mine, 1_000_000 * MINE);
     assert_eq!(p.forward.depth_least, 350_000 * MINE);
     assert_eq!(p.forward.depth_most, 1_750_000 * MINE);
+    assert_eq!(p.forward.position_bps, 0);
+    assert_eq!(p.forward.open_cap_bps, 0);
     // Genesis rejects any perturbation to the supply parts.
     let mut bad = p.clone();
     bad.spot_liquidity_mine += 1;
+    assert!(bad.check().is_err());
+    let mut bad = p.clone();
+    bad.mm_guard_mine += 1;
+    assert!(bad.check().is_err());
+    let mut bad = p.clone();
+    bad.perp_house_mine -= 1;
     assert!(bad.check().is_err());
     let mut bad = p.clone();
     bad.team_mine -= 1;
@@ -153,17 +170,21 @@ fn the_genesis_state_holds_each_share_at_its_percentage_and_conserves() {
     let whole = whole(&p);
     // The buckets at the first block. The public's 30% is not yet a balance: it is what the
     // mining schedule and the treasury's equal credit can still issue.
-    let ndf_house = s.forward.maker
+    let ndf_amm = s.forward.maker
         + s.forward.pot
         + s.forward.bank.mine
         + s.rewards
         + s.rule_balance(RuleAccount::MarketReserve);
+    let perp_house = s.biz_pools[&PERP_BUSINESS_ID].backing;
     let spot_amm = s.rule_balance(RuleAccount::Liquidity);
+    let mm_guard = s.rule_balance(RuleAccount::MarketMaker);
     let edge_house = s.house.cash;
     assert_eq!(edge_house, 40 * MILLION);
-    assert_eq!(ndf_house, 35 * MILLION);
-    assert_eq!(spot_amm, 25 * MILLION);
-    let mm_and_liq = edge_house + ndf_house + spot_amm;
+    assert_eq!(perp_house, 35 * MILLION);
+    assert_eq!(ndf_amm, 10 * MILLION);
+    assert_eq!(spot_amm, 10 * MILLION);
+    assert_eq!(mm_guard, 5 * MILLION);
+    let mm_and_liq = edge_house + perp_house + ndf_amm + spot_amm + mm_guard;
     let buckets = [
         ("mm_and_liq", mm_and_liq, 10u128),
         ("public", 2 * p.mined_cap, 30),

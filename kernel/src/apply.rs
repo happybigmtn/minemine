@@ -135,6 +135,8 @@ pub enum Key {
     SpotLp(crate::types::SpotAsset, AccountId),
     /// A resting limit order on a spot pool, in `State::spot_limits`.
     SpotLimit(crate::types::SpotAsset, AccountId),
+    /// The rule-bound market-maker rebalancing guard, `State::mm_guard` (leaf `kG`).
+    MmGuard,
     /// Everything else: the clock, the supply, the rule-bound accounts, the parameters, the
     /// latches, the pool, the bank, the day's sums, the ladder, the notices and the sets. The
     /// height is among them, so every block that is not refused whole changes this leaf.
@@ -194,6 +196,7 @@ pub fn apply_tracked(s: &mut State, inputs: &BlockInputs) -> (Vec<Effect>, Vec<K
     let house_was = s.house;
     let hearth_was = s.hearth;
     let forward_was = (s.forward.clone(), s.rewards);
+    let mm_guard_was = s.mm_guard.clone();
     let effects = apply_in_place(s, inputs);
     let mut changed: Vec<Key> = Vec::new();
     changed.extend(s.accounts.changed().into_iter().map(Key::Account));
@@ -349,6 +352,9 @@ pub fn apply_tracked(s: &mut State, inputs: &BlockInputs) -> (Vec<Effect>, Vec<K
     if hearth_was != s.hearth {
         changed.push(Key::Hearth);
     }
+    if mm_guard_was != s.mm_guard {
+        changed.push(Key::MmGuard);
+    }
     // A block refused whole changes nothing. Any other block moves the height.
     if !matches!(effects.as_slice(), [Effect::BlockRefused(_)]) {
         changed.push(Key::Globals);
@@ -418,6 +424,10 @@ pub(crate) fn step(s: &mut State, inputs: &BlockInputs) -> Vec<Effect> {
             fx.push(Effect::BeaconRefused(why));
         }
     }
+    // Rule-bound MM rebalancing guard (D-307): runs after the forward's clock/end/beacon and
+    // BEFORE `perp::clock` so manipulative moves on SPOT or NDF pools are damped before PERP
+    // liquidation boundaries are evaluated.
+    crate::mm_guard::clock(s, &mut fx);
     // The PERP product's head segment (PERP-PRODUCT §7.1): after the forward's clock, its end
     // and the bank's trade — so the mark it takes is one no item of the block could move —
     // and before the block's items, so a fill prices at the head mark the clock left.
@@ -435,9 +445,7 @@ pub(crate) fn step(s: &mut State, inputs: &BlockInputs) -> Vec<Effect> {
                 i as u32,
                 &mut fx,
             ),
-            Item::Session { key, tx } => {
-                transact_for(s, *key, tx, &mut lanes, i as u32, &mut fx)
-            }
+            Item::Session { key, tx } => transact_for(s, *key, tx, &mut lanes, i as u32, &mut fx),
             Item::Owner { by, home, tx } => transact(
                 s,
                 tx,
@@ -1271,6 +1279,9 @@ fn chain(
         // The PERP product's authority surface (PERP-PRODUCT §7.2): the underlier's admission
         // battery must pass before the pool's `AdmitProduct` and the market leaf land.
         ChainInput::Perp { call } => crate::perp::admin(s, item, call.as_ref(), fx)?,
+        ChainInput::MmRebalance { venue, max_mine } => {
+            crate::mm_guard::rebalance(s, *venue, *max_mine, fx)?
+        }
     }
     Ok(())
 }

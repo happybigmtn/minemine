@@ -363,7 +363,9 @@ impl State {
 struct Saved {
     forward: crate::state::Forward,
     rewards: Amount,
-    rule: [Amount; 11],
+    rule: [Amount; 12],
+    mm_ndf_buy: Amount,
+    mm_ndf_sell: Amount,
     account: Option<(AccountId, Option<crate::state::Account>)>,
     position: Option<(AccountId, Option<Position>)>,
     records: Vec<(u32, Option<Settled>)>,
@@ -385,6 +387,8 @@ impl Saved {
             forward: s.forward.clone(),
             rewards: s.rewards,
             rule: s.rule,
+            mm_ndf_buy: s.mm_guard.ndf_buy,
+            mm_ndf_sell: s.mm_guard.ndf_sell,
             account: who.map(|id| (id, s.accounts.get(&id).cloned())),
             position,
             records: contracts
@@ -399,6 +403,8 @@ impl Saved {
         s.forward = self.forward;
         s.rewards = self.rewards;
         s.rule = self.rule;
+        s.mm_guard.ndf_buy = self.mm_ndf_buy;
+        s.mm_guard.ndf_sell = self.mm_ndf_sell;
         if let Some((id, Some(account))) = self.account {
             s.accounts.insert(id, account);
         }
@@ -429,12 +435,24 @@ fn sound(s: &State, who: Option<AccountId>) -> bool {
         .sets
         .checked_mul(f.set)
         .and_then(|v| v.checked_add(f.owed));
-    let buy = [f.held_buy, f.pool_buy, f.kept_buy, f.bank.buy]
-        .iter()
-        .try_fold(0 as Amount, |sum, v| sum.checked_add(*v));
-    let sell = [f.held_sell, f.pool_sell, f.kept_sell, f.bank.sell]
-        .iter()
-        .try_fold(0 as Amount, |sum, v| sum.checked_add(*v));
+    let buy = [
+        f.held_buy,
+        f.pool_buy,
+        f.kept_buy,
+        f.bank.buy,
+        s.mm_guard.ndf_buy,
+    ]
+    .iter()
+    .try_fold(0 as Amount, |sum, v| sum.checked_add(*v));
+    let sell = [
+        f.held_sell,
+        f.pool_sell,
+        f.kept_sell,
+        f.bank.sell,
+        s.mm_guard.ndf_sell,
+    ]
+    .iter()
+    .try_fold(0 as Amount, |sum, v| sum.checked_add(*v));
     let position = who.and_then(|id| s.positions.get(&id)).is_none_or(|pos| {
         (pos.buy == 0 || pos.sell == 0)
             && (pos.buy > 0 || pos.sell > 0)
@@ -446,6 +464,7 @@ fn sound(s: &State, who: Option<AccountId>) -> bool {
         && (f.pool_buy == 0) == (f.pool_sell == 0)
         && (f.kept_buy == 0 || f.kept_sell == 0)
         && (f.bank.buy == 0 || f.bank.sell == 0)
+        && (s.mm_guard.ndf_buy == 0 || s.mm_guard.ndf_sell == 0)
         && (f.open || (f.sets == 0 && f.pot == 0))
         && position
 }
@@ -1191,17 +1210,21 @@ fn step_floor(s: &mut State, effects: &mut Vec<Effect>) -> Res<()> {
     // Every Buy share is paid the MINE between the floors, and its set shrinks to match.
     let to_maker = cmul(f.kept_buy, between)?;
     let to_bank = cmul(f.bank.buy, between)?;
+    let to_mm = cmul(s.mm_guard.ndf_buy, between)?;
     let to_accounts = cmul(f.held_buy, between)?;
     f.maker = cadd(f.maker, to_maker)?;
     f.maker_from_pot = cadd(f.maker_from_pot, to_maker)?;
     f.bank.mine = cadd(f.bank.mine, to_bank)?;
     f.owed = cadd(f.owed, to_accounts)?;
-    f.pot = csub(f.pot, cadd(to_maker, to_bank)?)?;
+    f.pot = csub(f.pot, cadd(cadd(to_maker, to_bank)?, to_mm)?)?;
     f.floor = floor;
     f.set = set;
     f.steps += 1;
     f.step_days = 0;
     f.step_due = false;
+    if to_mm > 0 {
+        s.rule_add(RuleAccount::MarketMaker, to_mm);
+    }
     maker_pairs(s)?;
     let put = deepen(s, had, showing)?;
     // What the schedule asks for beyond the old pool's MINE is added over the blocks to come.
@@ -1210,7 +1233,7 @@ fn step_floor(s: &mut State, effects: &mut Vec<Effect>) -> Res<()> {
     f.depth_due = f.depth_due.max(target.saturating_sub(f.pool_in));
     effects.push(Effect::FwdStepped {
         floor,
-        paid: cadd(cadd(to_maker, to_bank)?, to_accounts)?,
+        paid: cadd(cadd(cadd(to_maker, to_bank)?, to_mm)?, to_accounts)?,
         depth: put,
     });
     Ok(())
@@ -1238,6 +1261,10 @@ fn settle(s: &mut State, effects: &mut Vec<Effect>) -> Res<()> {
         buy_pay(f.bank.buy, set, floor, price),
         sell_pay(f.bank.sell, set, floor, price),
     )?;
+    let mm_paid = cadd(
+        buy_pay(s.mm_guard.ndf_buy, set, floor, price),
+        sell_pay(s.mm_guard.ndf_sell, set, floor, price),
+    )?;
     // What the accounts' shares are paid at most: each account's payout rounds down, so the sum
     // of them is no more than the same rule on all their shares together.
     let reserved = cadd(
@@ -1247,7 +1274,7 @@ fn settle(s: &mut State, effects: &mut Vec<Effect>) -> Res<()> {
             sell_pay(f.held_sell, set, floor, price),
         )?,
     )?;
-    let maker_paid = csub(f.pot, cadd(bank_paid, reserved)?)?;
+    let maker_paid = csub(f.pot, cadd(cadd(bank_paid, mm_paid)?, reserved)?)?;
     let record = Settled {
         price,
         floor,
@@ -1285,6 +1312,11 @@ fn settle(s: &mut State, effects: &mut Vec<Effect>) -> Res<()> {
         f.maker_from_pot = cadd(f.maker_from_pot, record.pot)?;
     } else {
         s.settled.insert(contract, record);
+    }
+    s.mm_guard.ndf_buy = 0;
+    s.mm_guard.ndf_sell = 0;
+    if mm_paid > 0 {
+        s.rule_add(RuleAccount::MarketMaker, mm_paid);
     }
     effects.push(Effect::FwdSettled {
         contract,
@@ -1542,123 +1574,90 @@ pub(crate) fn end(s: &mut State, effects: &mut Vec<Effect>) {
     }
 }
 
-/// Opens a capped-exposure house-backed NDF obligation (`TxBody::FwdHouseOpen`): locks the
-/// trader's `margin` up front and reserves `max_profit` against the NDF house vault's per-position
-/// and open-interest exposure caps (`position_bps`, `open_cap_bps`).
+/// D-307: NDF is a pure passive AMM with zero house exposure or house backing.
+/// House-backed obligations live exclusively on PERP (`perp.rs` / `PERP_BUSINESS_ID`).
+/// Permanently refused with `Refusal::FwdShut`.
 pub(crate) fn house_open(
-    s: &mut State,
-    who: AccountId,
-    id: u64,
-    side: Side,
-    margin: Amount,
-    max_profit: Amount,
+    _s: &mut State,
+    _who: AccountId,
+    _id: u64,
+    _side: Side,
+    _margin: Amount,
+    _max_profit: Amount,
 ) -> Result<(), Refusal> {
-    if !s.params.forward.on() {
-        return Err(Refusal::FwdShut);
-    }
-    if s.is_service_key(&who) {
-        return Err(Refusal::NotAllowed);
-    }
-    if s.ending.done || !s.forward.vault_status.is_active() {
-        return Err(Refusal::FwdShut);
-    }
-    if margin == 0 || max_profit == 0 {
-        return Err(Refusal::ZeroAmount);
-    }
-    if id != s.forward.next_obligation || s.fwd_obligations.contains_key(&id) {
-        return Err(Refusal::FwdLimit);
-    }
-    let p = s.params.forward;
-    let cap = capacity(s);
-    let mut v = as_vault(&s.forward);
-    v.check_reserve(
-        cap,
-        max_profit,
-        p.position_bps,
-        p.open_cap_bps,
-        Refusal::FwdLimit,
-    )?;
-    s.debit(who, margin)?;
-    v.reserve(max_profit);
-    sync_vault(&mut s.forward, v);
-    s.forward.next_obligation += 1;
-    s.fwd_obligations.insert(
-        id,
-        FwdObligation {
-            account: who,
-            side,
-            contract: s.forward.contract,
-            margin,
-            max_profit,
-            opened_ms: s.time_ms,
-        },
-    );
-    Ok(())
+    Err(Refusal::FwdShut)
 }
 
-/// Settles an open NDF house obligation (`TableInput::FwdHouseSettle`) using the shared
-/// Papertrade-style stake-first rule (`Vault::settle_stake_first`):
-///
-/// 1. The trader's own `margin` is returned immediately up to `returned.min(margin)`.
-/// 2. If `returned < margin`, the forfeited margin enters NDF house income and immediately drains
-///    any waiting FIFO claims before rebuilding free maker backing.
-/// 3. If `returned > margin`, profit is paid from free maker backing only while the FIFO queue is
-///    clear; any shortfall is appended to `State::fwd_queue` in strict FIFO order.
+/// D-307: NDF has no house-backed obligations (PERP is the sole trading house).
+/// Permanently refused with `Refusal::FwdShut`.
 pub(crate) fn house_settle(
-    s: &mut State,
-    id: u64,
-    returned: Amount,
-    effects: &mut Vec<Effect>,
+    _s: &mut State,
+    _id: u64,
+    _returned: Amount,
+    _effects: &mut Vec<Effect>,
 ) -> Result<(), Refusal> {
-    let ob = s
-        .fwd_obligations
-        .get(&id)
-        .copied()
-        .ok_or(Refusal::FwdLimit)?;
-    let ceil = ob
-        .margin
-        .checked_add(ob.max_profit)
-        .ok_or(Refusal::FwdLimit)?;
-    if returned > ceil {
-        return Err(Refusal::FwdLimit);
+    Err(Refusal::FwdShut)
+}
+
+/// Counter-trend rebalancing trade executed by the rule-bound MM guard (`mm_guard.rs`) against
+/// the passive NDF AMM using MINE from `RuleAccount::MarketMaker`. Any opposing Buy/Sell shares
+/// held by the guard are paired back into `RuleAccount::MarketMaker` immediately.
+/// Returns `(mine_spent_including_fee, shares_acquired)`.
+pub(crate) fn mm_trade(
+    s: &mut State,
+    side: Side,
+    offer: Amount,
+    effects: &mut Vec<Effect>,
+) -> Result<(Amount, Amount), Refusal> {
+    if !s.forward_live() || !s.forward.vault_status.is_active() {
+        return Err(Refusal::MmGuardBound);
     }
-    s.fwd_obligations.remove(&id);
-    let mut v = as_vault(&s.forward);
-    v.release(ob.max_profit);
-    let mut payouts = Vec::new();
-    let settled = v.settle_stake_first(
-        ob.account,
-        id,
-        ob.margin,
-        returned,
-        &mut s.fwd_queue,
-        |entry, account, amount| payouts.push((entry, account, amount)),
-    );
-    sync_vault(&mut s.forward, v);
-    if settled.stake_returned > 0 {
-        s.credit(ob.account, settled.stake_returned);
+    let available = s.rule_balance(RuleAccount::MarketMaker);
+    if offer == 0 || offer > available {
+        return Err(Refusal::MmGuardBound);
     }
-    if settled.profit_paid > 0 {
-        s.credit_winnings(ob.account, settled.profit_paid);
-    }
-    effects.push(Effect::FwdHouseSettled {
-        id,
-        account: ob.account,
-        margin: ob.margin,
-        max_profit: ob.max_profit,
-        returned,
-        paid: settled.profit_paid,
-        queued: settled.profit_queued,
-    });
-    for (entry, account, amount) in payouts {
-        s.credit_winnings(account, amount);
-        effects.push(Effect::FwdQueuePaid {
-            entry,
-            account,
-            amount,
-        });
-    }
-    Ok(())
+    let mut out = (0 as Amount, 0 as Amount);
+    guarded(s, None, effects, |s, _fx| {
+        let f = &s.forward;
+        let opening = open(
+            f.pool_buy,
+            f.pool_sell,
+            f.set,
+            side,
+            offer,
+            s.params.swap_fee_bps,
+        )
+        .ok_or(Refusal::MmGuardBound)?;
+        let spent = cadd(opening.cost, opening.fee)?;
+        if spent > s.rule_balance(RuleAccount::MarketMaker) {
+            return Err(Refusal::MmGuardBound);
+        }
+        s.rule_sub(RuleAccount::MarketMaker, spent);
+        let f = &mut s.forward;
+        f.pot = cadd(f.pot, opening.cost)?;
+        f.sets = cadd(f.sets, opening.sets)?;
+        f.pool_buy = opening.pool_buy;
+        f.pool_sell = opening.pool_sell;
+        f.maker = cadd(f.maker, opening.fee)?;
+        f.vault_income = cadd(f.vault_income, opening.fee)?;
+        match side {
+            Side::Buy => s.mm_guard.ndf_buy = cadd(s.mm_guard.ndf_buy, opening.shares)?,
+            Side::Sell => s.mm_guard.ndf_sell = cadd(s.mm_guard.ndf_sell, opening.shares)?,
+        }
+        let pairs = s.mm_guard.ndf_buy.min(s.mm_guard.ndf_sell);
+        if pairs > 0 {
+            let back = cmul(pairs, s.forward.set)?;
+            s.mm_guard.ndf_buy -= pairs;
+            s.mm_guard.ndf_sell -= pairs;
+            s.forward.sets = csub(s.forward.sets, pairs)?;
+            s.forward.pot = csub(s.forward.pot, back)?;
+            s.rule_add(RuleAccount::MarketMaker, back);
+        }
+        count(s, side, opening.shares, opening.cost);
+        out = (spent, opening.shares);
+        Ok(())
+    })?;
+    Ok(out)
 }
 
 /// Voluntary external top-up to the NDF house vault (`TxBody::FwdFund`). Works in `Active`,

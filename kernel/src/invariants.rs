@@ -91,6 +91,9 @@ pub enum Breach {
     /// reverse), the exposure join does not hold, or an index row disagrees with its
     /// position.
     Perp(&'static str),
+    /// The rule-bound market-maker rebalancing guard (`mm_guard.rs`, D-307): budget cap,
+    /// inventory, or dual-side invariant broken.
+    MmGuard(&'static str),
 }
 
 /// All MINE the state holds, wherever it is.
@@ -552,20 +555,20 @@ fn check_forward(s: &State) -> Result<(), Breach> {
     {
         return bad("maker backing moved outside the vault rules");
     }
-    let mut open_profit: Amount = 0;
-    for (id, ob) in &s.fwd_obligations {
-        if *id >= f.next_obligation || ob.margin == 0 || ob.max_profit == 0 {
-            return bad("a forward obligation has an invalid id or zero terms");
-        }
-        open_profit = add(open_profit, ob.max_profit);
+    // D-307: NDF is a pure passive AMM with zero house obligations or queue debt (PERP is the sole
+    // trading house).
+    if !s.fwd_obligations.is_empty()
+        || !s.fwd_queue.is_empty()
+        || f.queue_debt != 0
+        || f.open_profit != 0
+    {
+        return bad("NDF passive AMM cannot hold house obligations or queue debt");
     }
     crate::forward::as_vault(f)
-        .check_queue_and_status(&s.fwd_queue, open_profit)
+        .check_queue_and_status(&s.fwd_queue, 0)
         .map_err(Breach::Forward)?;
-    if f.vault_status == crate::vault::VaultStatus::Retired
-        && (f.open || !s.fwd_obligations.is_empty())
-    {
-        return bad("a retired forward vault still holds open risk");
+    if f.vault_status == crate::vault::VaultStatus::Retired && f.open {
+        return bad("a retired forward vault still holds an open contract");
     }
     if f.contract == 0 || f.floor == 0 || f.set != set_of(f.floor) || f.set == 0 {
         return bad("the contract has no floor, or its set is not its floor's");
@@ -574,16 +577,25 @@ fn check_forward(s: &State) -> Result<(), Breach> {
     if sets_mine.and_then(|mine| mine.checked_add(f.owed)) != Some(f.pot) {
         return bad("the pot is not the sets outstanding and what is owed");
     }
-    let buy = add(add(f.held_buy, f.pool_buy), add(f.kept_buy, f.bank.buy));
-    let sell = add(add(f.held_sell, f.pool_sell), add(f.kept_sell, f.bank.sell));
+    let buy = add(
+        add(f.held_buy, f.pool_buy),
+        add(add(f.kept_buy, f.bank.buy), s.mm_guard.ndf_buy),
+    );
+    let sell = add(
+        add(f.held_sell, f.pool_sell),
+        add(add(f.kept_sell, f.bank.sell), s.mm_guard.ndf_sell),
+    );
     if buy != f.sets || sell != f.sets {
         return bad("a set does not have one Buy share and one Sell share");
     }
     if (f.pool_buy == 0) != (f.pool_sell == 0) {
         return bad("the pool has one empty side");
     }
-    if (f.kept_buy > 0 && f.kept_sell > 0) || (f.bank.buy > 0 && f.bank.sell > 0) {
-        return bad("the maker or the bank holds a set as shares");
+    if (f.kept_buy > 0 && f.kept_sell > 0)
+        || (f.bank.buy > 0 && f.bank.sell > 0)
+        || (s.mm_guard.ndf_buy > 0 && s.mm_guard.ndf_sell > 0)
+    {
+        return bad("the maker, bank, or MM guard holds a set as shares");
     }
     if !f.open && (f.sets != 0 || f.pot != 0) {
         return bad("a contract that is not open holds MINE");
@@ -750,7 +762,12 @@ fn check_perp(s: &State) -> Result<(), Breach> {
         if worst != mkt.worst_sum || n != mkt.positions {
             return bad("the market's worst or count is not its positions'");
         }
-        if s.biz_exposure.get(&(mkt.business, *product)).copied().unwrap_or(0) != mkt.worst_sum {
+        if s.biz_exposure
+            .get(&(mkt.business, *product))
+            .copied()
+            .unwrap_or(0)
+            != mkt.worst_sum
+        {
             return bad("the market's worst is not the pool's exposure for it");
         }
     }
@@ -798,11 +815,13 @@ pub fn check_state(s: &State) -> Result<(), Breach> {
     check_biz(s)?;
     check_perp(s)?;
     // 1. Never more than all MINE: `all_mine` beside the EDGE house's allocation is one billion
-    // (GDD 9.1, D-304 revised).
+    // (GDD 9.1, D-304 revised + D-307).
     if issued > p.all_mine + p.house.allocation
         || s.supply.genesis
             != p.pool_mine
+                + p.perp_house_mine
                 + p.spot_liquidity_mine
+                + p.mm_guard_mine
                 + p.house.allocation
                 + p.investors_mine
                 + p.team_mine
@@ -960,7 +979,28 @@ pub fn check_state(s: &State) -> Result<(), Breach> {
         }
     }
     check_spot(s)?;
+    check_mm_guard(s)?;
     check_keys(s)
+}
+
+/// Rule-bound market-maker rebalancing guard invariants (`mm_guard.rs`, D-307).
+fn check_mm_guard(s: &State) -> Result<(), Breach> {
+    let g = &s.mm_guard;
+    let p = &s.params.mm_guard;
+    if p.enabled {
+        if g.window_used > p.window_budget_mine {
+            return Err(Breach::MmGuard("MM guard exceeded per-window budget cap"));
+        }
+    } else if g.window_used > 0 || g.total_actions > 0 {
+        return Err(Breach::MmGuard("MM guard acted while disabled"));
+    }
+    if g.ndf_buy > 0 && g.ndf_sell > 0 {
+        return Err(Breach::MmGuard("MM guard holds opposing NDF shares"));
+    }
+    if g.spot_inventory.values().any(|&v| v == 0) {
+        return Err(Breach::MmGuard("MM guard has zero spot inventory entry"));
+    }
+    Ok(())
 }
 
 /// Drop-token spot market invariants S1–S7 (`spot.rs`).
@@ -1854,9 +1894,9 @@ pub fn check_block(before: &State, after: &State, effects: &[Effect]) -> Result<
         if now.fees_to_holders < was.fees_to_holders {
             return Err(Breach::Spot("cumulative spot holder fees fell"));
         }
-        let removed = effects.iter().any(|e| {
-            matches!(e, Effect::SpotLiquidityRemoved { asset: a, .. } if a == asset)
-        });
+        let removed = effects
+            .iter()
+            .any(|e| matches!(e, Effect::SpotLiquidityRemoved { asset: a, .. } if a == asset));
         if !removed
             && cmp_products(
                 now.mine_reserve,

@@ -33,19 +33,25 @@ use crate::effect::Effect;
 use crate::forward;
 use crate::input::BlockInputs;
 use crate::num::{checked_mul_div, part, Amount, BPS};
+use crate::params::PRICE_ONE;
+use crate::spot;
 use crate::state::{FwdBank, Settled, State};
+use crate::types::{BusinessId, SpotAsset};
 use std::collections::VecDeque;
 
 // ===============================================================================================
 // §3 — the record
 // ===============================================================================================
 
-/// What the underlier is (§2).
+/// What the underlier is (§2; extended in D-307 for delivered SPOT AMM pairs).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UnderlierKind {
     /// A non-deliverable forward with a kernel-settled fixing — the MINE/USDC NDF of
     /// `crate::forward`.
     Ndf,
+    /// A delivered drop-token/MINE spot AMM (`crate::spot`): EDGE/MINE, RAKE/MINE, MYTH/MINE,
+    /// PERP/MINE. Perpetual (`contract = 0`), priced at `PRICE_ONE` scale (`10^18`).
+    Spot(SpotAsset),
     /// A prediction market; must supply a deterministic native outcome and a cancellation
     /// rule at admission. None exists yet.
     Prediction,
@@ -60,6 +66,11 @@ pub enum SeriesBinding {
     ForwardSequence {
         /// The first admissible contract number.
         first: u32,
+    },
+    /// A perpetual delivered spot AMM pair (`spot.rs`, D-307): never expires (`contract = 0`).
+    SpotPerpetual {
+        /// The drop token paired with MINE.
+        asset: SpotAsset,
     },
     /// A named prediction outcome series; the market's own manifest gives the binding,
     /// the outcome space and the void rule.
@@ -288,6 +299,8 @@ pub enum UnderlierState {
 pub enum FixingSource {
     /// `Settled.price` / `FwdSettled.price` of the bound contract — the NDF's `S`.
     SettledContract,
+    /// Perpetual spot AMM underlier: no contract expiry fixing (exits price at live mark / fill).
+    Perpetual,
 }
 
 /// What a position pays when a series voids (§8.3). [OPEN per underlier]
@@ -342,6 +355,28 @@ pub fn underlier_state(s: &State) -> UnderlierState {
         UnderlierState::BetweenContracts
     }
 }
+
+/// Stable `underlier_id` for a delivered SPOT pair (disjoint from `0` and `NDF_UNDERLIER_ID = 1`).
+pub fn spot_underlier_id(asset: SpotAsset) -> u32 {
+    match asset {
+        SpotAsset::Edge => 2,
+        SpotAsset::Biz(BusinessId(2)) => 3,
+        SpotAsset::Biz(BusinessId(3)) => 4,
+        SpotAsset::Biz(BusinessId(4)) => 5,
+        SpotAsset::Biz(BusinessId(n)) => 100u32.saturating_add(n),
+    }
+}
+
+/// The state of a delivered SPOT AMM underlier at head `s`.
+pub fn spot_underlier_state(s: &State, asset: SpotAsset) -> UnderlierState {
+    match s.spot_pools.get(&asset) {
+        Some(p) if p.active && p.mine_reserve > 0 && p.token_reserve > 0 => UnderlierState::Open,
+        _ => UnderlierState::BetweenContracts,
+    }
+}
+
+/// Upper quote cap for SPOT underliers at `PRICE_ONE` scale (1 billion MINE per drop token).
+pub const SPOT_PRICE_MOST: Amount = 1_000_000_000 * PRICE_ONE;
 
 // ===============================================================================================
 // §9 — budgets
@@ -990,8 +1025,11 @@ impl UnderlierSpec {
     }
 
     /// Whether `contract` is settled — its `FwdSettled` landed, whether or not the
-    /// record still stands to pay positions (§8.2).
+    /// record still stands to pay positions (§8.2). Perpetual SPOT underliers never settle.
     pub fn contract_settled(&self, obs: &NdfObservation, contract: u32) -> bool {
+        if matches!(self.kind, UnderlierKind::Spot(_)) {
+            return false;
+        }
         contract > 0 && (contract < obs.contract || (!obs.open && contract == obs.contract))
     }
 
@@ -1018,8 +1056,11 @@ impl UnderlierSpec {
 
     /// The forward-day a bound contract expires on, where known (§8.3): for a staged
     /// contract `opened_day + life_days`; under the real rule the incubation's last
-    /// day. `None` for a contract not open — its expiry has already passed.
+    /// day. `None` for a contract not open or for a perpetual SPOT underlier.
     pub fn bound_expiry_day(&self, s: &State, contract: u32) -> Option<u64> {
+        if matches!(self.kind, UnderlierKind::Spot(_)) {
+            return None;
+        }
         let f = &s.forward;
         if contract != f.contract || !f.open {
             return None;
@@ -1033,9 +1074,12 @@ impl UnderlierSpec {
     }
 
     /// Whether the listing may accept a position bound to the current contract at this
-    /// state (§8.3): the underlier is `Open` and more than `expiry_admission_cutoff`
-    /// days remain before the bound expiry.
+    /// state (§8.3): for NDF, the underlier is `Open` and more than `expiry_admission_cutoff`
+    /// days remain; for SPOT, the spot pool is active and seeded with both assets.
     pub fn accepts_new_positions(&self, s: &State) -> bool {
+        if let UnderlierKind::Spot(asset) = self.kind {
+            return spot_underlier_state(s, asset) == UnderlierState::Open;
+        }
         let Some(expiry) = self.bound_expiry_day(s, s.forward.contract) else {
             return false;
         };
@@ -1166,6 +1210,73 @@ impl UnderlierSpec {
             admission: admission_record(manifest, s),
         }
     }
+
+    /// A delivered SPOT pair's spec record for `manifest`, standing at head `s` (D-307):
+    /// perpetual (`contract = 0`), priced in MINE per drop token at `PRICE_ONE` (`10^18`) scale,
+    /// with continuous G3 depth and G4 manipulation-cost bounds measured against `spot_pool.mine_reserve`.
+    pub fn spot(asset: SpotAsset, manifest: &NdfManifest, s: &State) -> UnderlierSpec {
+        UnderlierSpec {
+            underlier_id: spot_underlier_id(asset),
+            kind: UnderlierKind::Spot(asset),
+            series: SeriesBinding::SpotPerpetual { asset },
+            units: UnitsSpec {
+                quote_unit_num: 1,
+                quote_unit_den: PRICE_ONE,
+                settlement_asset: SettlementAsset::Mine,
+                quote_floor: None,
+                quote_cap: SPOT_PRICE_MOST,
+            },
+            observations: ObservationSpec {
+                max_obs_age_blocks: manifest.max_obs_age_blocks,
+                gap_samples: manifest.gap_samples,
+            },
+            mark: MarkSpec {
+                transform: manifest.transform,
+                stale_liq_policy: manifest.stale_liq_policy,
+                max_liquidations_per_block: manifest.max_liquidations_per_block,
+            },
+            fills: FillSpec {
+                entry_bps: manifest.entry_bps,
+                exit_bps: manifest.exit_bps,
+                max_slippage_bps: manifest.max_slippage_bps,
+            },
+            lifecycle: LifecycleSpec {
+                expiry_admission_cutoff: manifest.expiry_admission_cutoff,
+                fixing: FixingSource::Perpetual,
+                void_settlement: None,
+            },
+            budgets: BudgetSpec {
+                max_liability: manifest.max_liability,
+                liability_bound: manifest.liability_bound,
+                market_budget: manifest.market_budget,
+                aggregate_budget: manifest.aggregate_budget,
+                max_leverage: manifest.max_leverage,
+                max_position_margin: manifest.max_position_margin,
+                max_position_notional: manifest.max_position_notional,
+            },
+            admission: spot_admission_record(asset, manifest, s),
+        }
+    }
+}
+
+/// The record the §10 gates write for a SPOT listing at head `s`.
+pub fn spot_admission_record(asset: SpotAsset, m: &NdfManifest, s: &State) -> AdmissionRecord {
+    AdmissionRecord {
+        admitted_at: s.height,
+        admitted_contract: 0,
+        min_depth: m.min_depth,
+        gate_bps: m.gate_bps,
+        min_manip_cost: m.min_manip_cost,
+        manip_cost_estimate: manip_cost_for_spot(asset, m.transform, s, m.gate_bps),
+        worst_mark_gap_bps: m.worst_mark_gap_bps,
+        liquidation_buffer_bps: m.liquidation_buffer_bps,
+        admitted_leverage: LEVERAGE_CEILING
+            .min(gap_bound_leverage(
+                m.worst_mark_gap_bps,
+                m.liquidation_buffer_bps,
+            ))
+            .min(m.max_leverage),
+    }
 }
 
 /// The record the §10 gates write for `m` at head `s` (§3): the manifest's thresholds
@@ -1250,6 +1361,44 @@ fn manip_cost_of(transform: MarkTransform, s: &State, gate_bps: u32) -> Amount {
     }
 }
 
+/// The §10 G4 estimate for `transform` over a SPOT pair's passive AMM reserves at head `s`.
+fn manip_cost_for_spot(
+    asset: SpotAsset,
+    transform: MarkTransform,
+    s: &State,
+    gate_bps: u32,
+) -> Amount {
+    let Some(pool) = s.spot_pools.get(&asset) else {
+        return 0;
+    };
+    if !pool.active || pool.mine_reserve == 0 || pool.token_reserve == 0 {
+        return 0;
+    }
+    let depth = pool.mine_reserve;
+    let fee = pool.fee_bps;
+    match transform {
+        MarkTransform::Identity => held_quote_cost(depth, gate_bps, fee),
+        MarkTransform::BandedLive { band_bps } => {
+            held_quote_cost(depth, gate_bps.min(band_bps), fee)
+        }
+        MarkTransform::Reference => wash_cost(depth, 1, gate_bps, fee),
+        MarkTransform::WindowedStat {
+            source,
+            window,
+            stat,
+            ..
+        } => match (source, stat) {
+            (SampleSource::DailyCloses, Stat::Mean) => {
+                wash_cost(depth, window.max(1) as u64, gate_bps, fee)
+            }
+            (SampleSource::DailyCloses, Stat::Median) => {
+                wash_cost(depth, window.max(1) as u64 / 2 + 1, gate_bps, fee)
+            }
+            (SampleSource::HeadPrices, _) => held_quote_cost(depth, gate_bps, fee),
+        },
+    }
+}
+
 /// The §10 G5 gap bound: at leverage `L` the liquidation distance is `BPS/L` before the
 /// buffer `b`, and it must exceed the declared worst gap `g` — `BPS/L − b > g`, so the
 /// most leverage the bound admits is `L < BPS/(g+b)`, the integer `(BPS−1)/(g+b)`. A
@@ -1275,12 +1424,18 @@ pub fn admitted_leverage(spec: &UnderlierSpec) -> u32 {
 
 /// The §10 G4 manipulation-cost estimate of `spec`'s declared mark at head `s`.
 pub fn manip_cost_estimate(spec: &UnderlierSpec, s: &State) -> Amount {
-    manip_cost_of(spec.mark.transform, s, spec.admission.gate_bps)
+    match spec.kind {
+        UnderlierKind::Ndf => manip_cost_of(spec.mark.transform, s, spec.admission.gate_bps),
+        UnderlierKind::Spot(asset) => {
+            manip_cost_for_spot(asset, spec.mark.transform, s, spec.admission.gate_bps)
+        }
+        UnderlierKind::Prediction => 0,
+    }
 }
 
 /// G1 (§10): the binding resolves to exactly one kernel-native market with units fixed —
-/// for the NDF, identity `1`, `ForwardSequence` into the live contract sequence, and the
-/// kernel's own units.
+/// for the NDF, identity `1`, `ForwardSequence` into the live contract sequence; for a SPOT
+/// pair, `spot_underlier_id(asset)`, `SpotPerpetual`, and an active seeded spot pool.
 pub fn g1_binding(spec: &UnderlierSpec, s: &State) -> bool {
     if spec.underlier_id == 0 || spec.units.quote_unit_num == 0 || spec.units.quote_unit_den == 0 {
         return false;
@@ -1295,40 +1450,76 @@ pub fn g1_binding(spec: &UnderlierSpec, s: &State) -> bool {
                 && spec.units.quote_unit_den == 1_000_000_000_000
                 && spec.units.quote_cap == forward::PRICE_MOST
         }
+        (UnderlierKind::Spot(a), SeriesBinding::SpotPerpetual { asset }) => {
+            a == asset
+                && spec.underlier_id == spot_underlier_id(asset)
+                && s.spot_pools
+                    .get(&asset)
+                    .is_some_and(|p| p.active && spot::spot_price(p).is_some())
+                && spec.units.settlement_asset == SettlementAsset::Mine
+                && spec.units.quote_unit_num == 1
+                && spec.units.quote_unit_den == PRICE_ONE
+                && spec.units.quote_cap == SPOT_PRICE_MOST
+        }
         _ => false,
     }
 }
 
 /// G2 (§10): the authoritative set exists and is provable at the cadence the mark
-/// contract needs — for the NDF, `kf` fields every block and `Fwd*` effects as they
-/// land, and a `DailyCloses` window the kernel's `window_days` can feed. An underlier
-/// that cannot feed the declared mark cannot carry it.
+/// contract needs — `kf` for NDF, `kS` for SPOT pairs.
 pub fn g2_observation(spec: &UnderlierSpec, s: &State) -> bool {
-    if spec.kind != UnderlierKind::Ndf
-        || !s.params.forward.on()
-        || spec.observations.max_obs_age_blocks == 0
-    {
+    if spec.observations.max_obs_age_blocks == 0 {
         return false;
     }
-    match spec.mark.transform {
-        MarkTransform::WindowedStat {
-            source: SampleSource::DailyCloses,
-            window,
-            ..
-        } => window > 0 && window <= s.params.forward.window_days,
-        MarkTransform::WindowedStat {
-            source: SampleSource::HeadPrices,
-            window,
-            ..
-        } => window > 0,
-        _ => true,
+    match spec.kind {
+        UnderlierKind::Ndf => {
+            if !s.params.forward.on() {
+                return false;
+            }
+            match spec.mark.transform {
+                MarkTransform::WindowedStat {
+                    source: SampleSource::DailyCloses,
+                    window,
+                    ..
+                } => window > 0 && window <= s.params.forward.window_days,
+                MarkTransform::WindowedStat {
+                    source: SampleSource::HeadPrices,
+                    window,
+                    ..
+                } => window > 0,
+                _ => true,
+            }
+        }
+        UnderlierKind::Spot(asset) => {
+            if !s
+                .spot_pools
+                .get(&asset)
+                .is_some_and(|p| p.active && p.mine_reserve > 0 && p.token_reserve > 0)
+            {
+                return false;
+            }
+            match spec.mark.transform {
+                MarkTransform::WindowedStat { window, .. } => window > 0 && window <= 30,
+                _ => true,
+            }
+        }
+        UnderlierKind::Prediction => false,
     }
 }
 
-/// G3 (§10): the underlier's backing depth — `forward.pool_in` for the NDF — at or above
-/// `min_depth`. Re-checked continuously, not just at admission.
+/// G3 (§10): the underlier's backing depth — `forward.pool_in` for NDF or `spot_pool.mine_reserve`
+/// for SPOT — at or above `min_depth`. Re-checked continuously, not just at admission.
 pub fn g3_depth(spec: &UnderlierSpec, s: &State) -> bool {
-    s.forward.pool_in >= spec.admission.min_depth
+    let depth = match spec.kind {
+        UnderlierKind::Ndf => s.forward.pool_in,
+        UnderlierKind::Spot(asset) => s
+            .spot_pools
+            .get(&asset)
+            .filter(|p| p.active)
+            .map_or(0, |p| p.mine_reserve),
+        UnderlierKind::Prediction => 0,
+    };
+    depth >= spec.admission.min_depth
 }
 
 /// G4 (§10): the measured cost to move the declared mark by `gate_bps` over its window,
@@ -1347,20 +1538,29 @@ pub fn g5_gap(spec: &UnderlierSpec) -> bool {
     bound > 0 && spec.budgets.max_leverage <= bound
 }
 
-/// G6 (§10): the terminal fixing is the kernel record — the declared source reads
-/// `FwdSettled.price`/`Settled.price` and honours the finding's boundary semantics;
-/// never recomputes.
+/// G6 (§10): the terminal fixing is the kernel record — `SettledContract` for NDF, or
+/// `Perpetual` for SPOT AMM underliers.
 pub fn g6_fixing(spec: &UnderlierSpec) -> bool {
-    spec.kind == UnderlierKind::Ndf && spec.lifecycle.fixing == FixingSource::SettledContract
+    match spec.kind {
+        UnderlierKind::Ndf => spec.lifecycle.fixing == FixingSource::SettledContract,
+        UnderlierKind::Spot(_) => spec.lifecycle.fixing == FixingSource::Perpetual,
+        UnderlierKind::Prediction => false,
+    }
 }
 
-/// G7 (§10): lifecycle complete — a defined `expiry_admission_cutoff`, `void_settlement`
-/// where a void path exists (the NDF has none), and no listing admitted to a `Terminal`
-/// series.
+/// G7 (§10): lifecycle complete — a defined `expiry_admission_cutoff` for expiring NDFs,
+/// active spot pool for perpetual SPOTs, and no listing admitted to a `Terminal` series.
 pub fn g7_lifecycle(spec: &UnderlierSpec, s: &State) -> bool {
-    underlier_state(s) != UnderlierState::Terminal
-        && spec.lifecycle.expiry_admission_cutoff >= 1
-        && (spec.kind == UnderlierKind::Ndf || spec.lifecycle.void_settlement.is_some())
+    match spec.kind {
+        UnderlierKind::Ndf => {
+            underlier_state(s) != UnderlierState::Terminal
+                && spec.lifecycle.expiry_admission_cutoff >= 1
+        }
+        UnderlierKind::Spot(asset) => spot_underlier_state(s, asset) == UnderlierState::Open,
+        UnderlierKind::Prediction => {
+            spec.lifecycle.expiry_admission_cutoff >= 1 && spec.lifecycle.void_settlement.is_some()
+        }
+    }
 }
 
 /// G8 (§10): budgets recorded and checkable — the listing's cap inside the aggregate,
@@ -1413,7 +1613,15 @@ pub fn check_admission(spec: &UnderlierSpec, s: &State, committed: Amount) -> Ve
         GateReport {
             gate: Gate::Depth,
             passed: g3_depth(spec, s),
-            measured: s.forward.pool_in,
+            measured: match spec.kind {
+                UnderlierKind::Ndf => s.forward.pool_in,
+                UnderlierKind::Spot(asset) => s
+                    .spot_pools
+                    .get(&asset)
+                    .filter(|p| p.active)
+                    .map_or(0, |p| p.mine_reserve),
+                UnderlierKind::Prediction => 0,
+            },
         },
         GateReport {
             gate: Gate::ManipulationCost,

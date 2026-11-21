@@ -677,6 +677,15 @@ pub enum ChainInput {
         /// What it asks.
         call: Box<crate::perp::PerpCall>,
     },
+    /// Rule-bound market-maker rebalancing trade on a SPOT or NDF passive AMM (`mm_guard.rs`, D-307).
+    /// Enforces published deviation thresholds, counter-trend direction, cooldown, per-trade cap,
+    /// and per-window budget cap.
+    MmRebalance {
+        /// The passive AMM venue to rebalance.
+        venue: crate::mm_guard::MmVenue,
+        /// Maximum MINE to deploy in this rebalancing step (clamped to published caps).
+        max_mine: Amount,
+    },
 }
 
 /// The parameters that can change on notice, and nothing else can (GDD 10.6). The swap fee is not

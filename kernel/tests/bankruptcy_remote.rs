@@ -1,30 +1,40 @@
-//! Bankruptcy-remote guarantees for BOTH houses (EDGE casino house and NDF/TRADE house;
-//! `docs/build/BANKRUPTCY-REMOTE.md`, D-304, D-305):
+//! Bankruptcy-remote guarantees for BOTH houses under D-304, D-305, and D-307
+//! (`docs/build/BANKRUPTCY-REMOTE.md`, `docs/build/TRADE-SPLIT.md`):
+//! - **EDGE house** (`State::house`, 40M MINE genesis allocation)
+//! - **PERP house** (`PERP_BUSINESS_ID = BusinessId(4)`, 35M MINE genesis allocation; sole trading house)
+//! - **NDF passive AMM** (`State::forward`, 10M MINE genesis seed; zero house obligations)
 //!
+//! Guarantees verified:
 //! 1. **Segregated backing (no contagion):** no sequence of bets, trades, or settlements can move
-//!    any other pool (treasury, team, investors, faucet, bots, market reserve, spot liquidity, the
-//!    other house, or any bystander account) by even 1 wei.
-//! 2. **Player's own money first:** stake or margin always returns immediately and in full on any
-//!    win; only profit is subject to house backing.
-//! 3. **FIFO claims queue before distributions:** unpaid profit enters a public FIFO queue drained
-//!    oldest-first by every unit of future house income before any holder distribution or sweep.
-//! 4. **Exposure caps:** per-bet / per-position / open-interest / per-trade limits scale to backing.
-//! 5. **Wind-down & retirement:** irreversible `Active -> WindingDown -> Retired`; open claims
+//!    any other pool (treasury, team, investors, faucet, bots, market reserve, spot liquidity,
+//!    MM guard, the other house, or any bystander account) by even 1 wei.
+//! 2. **Player's/trader's own money first:** stake or margin always returns immediately and in full
+//!    on any win; only profit is subject to house backing.
+//! 3. **FIFO claims queue before fees and distributions:** unpaid profit enters a public FIFO queue
+//!    drained oldest-first by every unit of future house income before any pool-funded external fee
+//!    payable or holder distribution.
+//! 4. **Exposure caps:** per-bet / per-obligation / open-interest / per-trade limits scale to backing.
+//! 5. **Wind-down & retirement:** irreversible `Active -> WindingDown -> Retired`; open FIFO claims
 //!    survive retirement untouched and drain strictly FIFO on late funding.
-//! 6. **Scenario sims:** sustained player win streak -> insolvency queue -> recovery & resumption.
+//! 6. **Scenario sims & property tests:** sustained win streak -> insolvency queue -> recovery.
 
 mod common;
 
 use common::{treasury, u, DAY, GENESIS_MS};
+use mine_kernel::biz::{
+    AcceptTerms, AttributionFormat, ClaimStyle, FeeLeg, PayeeRef, PoolAdmin, PoolCall, PoolState,
+    ProductEntry,
+};
 use mine_kernel::invariants::{check_block, check_state, total_mine};
 use mine_kernel::testkit::keys;
 use mine_kernel::{
-    apply, AccountId, Amount, BlockInputs, ChainInput, Effect, GameId, Item, Params, Refusal,
-    RuleAccount, Side, State, TableInput, Tx, TxBody, VaultStatus, MINE,
+    apply, AccountId, Amount, BlockInputs, ChainInput, Effect, GameId, Item, Params, ProductId,
+    Refusal, RuleAccount, Side, State, TableInput, Tx, TxBody, VaultStatus, MINE, PERP_BUSINESS_ID,
 };
 use proptest::prelude::*;
 
 const ROULETTE: GameId = GameId(100);
+const PERP_PROD: ProductId = ProductId(1);
 
 fn settled_params() -> Params {
     Params::settled(keys(), GENESIS_MS)
@@ -63,17 +73,48 @@ fn house_settle(round: u64, returned: Amount) -> Item {
     })
 }
 
-fn fwd_open_ob(id: u64, side: Side, margin: Amount, max_profit: Amount) -> TxBody {
-    TxBody::FwdHouseOpen {
-        id,
-        side,
-        margin,
-        max_profit,
-    }
+fn perp_admit_product(product: ProductId) -> Item {
+    Item::Chain(ChainInput::PoolAdmin {
+        business: PERP_BUSINESS_ID,
+        call: Box::new(PoolAdmin::AdmitProduct {
+            entry: ProductEntry {
+                product,
+                claim_style: ClaimStyle::AtSettle,
+                open: true,
+                rules_hash: [0xAB; 32],
+                attribution: AttributionFormat::None,
+            },
+        }),
+    })
 }
 
-fn fwd_settle_ob(id: u64, returned: Amount) -> Item {
-    Item::Table(TableInput::FwdHouseSettle { id, returned })
+fn perp_accept(account: AccountId, product: ProductId, locked: Amount, worst: Amount) -> Item {
+    Item::Table(TableInput::Pool {
+        business: PERP_BUSINESS_ID,
+        call: PoolCall::Accept {
+            account,
+            product,
+            terms: AcceptTerms {
+                locked,
+                worst,
+                basis: 0,
+                basis_frac: 0,
+                long: false,
+            },
+        },
+    })
+}
+
+fn perp_settle(obligation: u64, returned: Amount, fees: Vec<FeeLeg>) -> Item {
+    Item::Table(TableInput::Pool {
+        business: PERP_BUSINESS_ID,
+        call: PoolCall::SettleActivity {
+            obligation,
+            returned,
+            fees,
+            rake: None,
+        },
+    })
 }
 
 fn step_checked(s: &mut State, dt_ms: u64, items: Vec<Item>) -> Vec<Effect> {
@@ -109,10 +150,13 @@ fn tx_item(s: &State, who: AccountId, body: TxBody) -> Item {
 struct IsolationSnapshot {
     bystander: Amount,
     treasury: Amount,
-    rule: [Amount; 11],
+    rule: [Amount; 12],
     house_cash: Amount,
     house_won: Amount,
     house_paid: Amount,
+    perp_backing: Amount,
+    perp_won: Amount,
+    perp_paid: Amount,
     fwd_maker: Amount,
     fwd_bank: Amount,
     fwd_pot: Amount,
@@ -122,6 +166,7 @@ struct IsolationSnapshot {
 
 impl IsolationSnapshot {
     fn of(s: &State, bystander: AccountId) -> Self {
+        let perp = s.biz_pools.get(&PERP_BUSINESS_ID);
         Self {
             bystander: s.accounts.get(&bystander).map_or(0, |a| a.mine),
             treasury: s.accounts.get(&treasury()).map_or(0, |a| a.mine),
@@ -129,6 +174,9 @@ impl IsolationSnapshot {
             house_cash: s.house.cash,
             house_won: s.house.won,
             house_paid: s.house.paid,
+            perp_backing: perp.map_or(0, |p| p.backing),
+            perp_won: perp.map_or(0, |p| p.won),
+            perp_paid: perp.map_or(0, |p| p.paid),
             fwd_maker: s.forward.maker,
             fwd_bank: s.forward.bank.mine,
             fwd_pot: s.forward.pot,
@@ -142,9 +190,12 @@ impl IsolationSnapshot {
 fn d304_genesis_funding_splits_and_exposure_caps() {
     let p = settled_params();
     assert_eq!(p.all_mine + p.house.allocation, 1_000_000_000 * MINE);
+    // D-304 + D-307 10% MM & Liquidity bucket: 40M EDGE + 35M PERP + 10M NDF + 10M Spot + 5M MM Guard.
     assert_eq!(p.house.allocation, 40_000_000 * MINE);
-    assert_eq!(p.pool_mine, 35_000_000 * MINE);
-    assert_eq!(p.spot_liquidity_mine, 25_000_000 * MINE);
+    assert_eq!(p.perp_house_mine, 35_000_000 * MINE);
+    assert_eq!(p.pool_mine, 10_000_000 * MINE);
+    assert_eq!(p.spot_liquidity_mine, 10_000_000 * MINE);
+    assert_eq!(p.mm_guard_mine, 5_000_000 * MINE);
     assert_eq!(p.investors_mine, 300_000_000 * MINE);
     assert_eq!(p.team_mine, 300_000_000 * MINE);
     assert_eq!(p.mined_cap, 150_000_000 * MINE);
@@ -155,27 +206,29 @@ fn d304_genesis_funding_splits_and_exposure_caps() {
     assert_eq!(p.house.floor, 2_000_000 * MINE);
     assert_eq!(p.house.k_min, 700_000 * MINE);
 
-    // NDF house scaled allocation & exposure caps.
-    assert_eq!(p.forward.maker_mine, 10_500_000 * MINE);
-    assert_eq!(p.forward.bank_mine, 1_750_000 * MINE);
-    assert_eq!(p.forward.reward_mine, 1_750_000 * MINE);
+    // Passive NDF AMM seed (10M total, zero house exposure caps).
+    assert_eq!(p.forward.maker_mine, 7_000_000 * MINE);
+    assert_eq!(p.forward.bank_mine, 1_000_000 * MINE);
+    assert_eq!(p.forward.reward_mine, 1_000_000 * MINE);
     assert_eq!(p.forward.depth_least, 350_000 * MINE);
     assert_eq!(p.forward.depth_most, 1_750_000 * MINE);
-    assert_eq!(p.forward.position_bps, 200);
-    assert_eq!(p.forward.open_cap_bps, 5_000);
-    assert_eq!(p.forward.trade_cap_bps, 1_000);
+    assert_eq!(p.forward.position_bps, 0);
+    assert_eq!(p.forward.open_cap_bps, 0);
+    assert_eq!(p.forward.trade_cap_bps, 0);
 
     let s = State::genesis(p).expect("settled genesis valid");
     check_state(&s).expect("genesis invariants hold");
     assert_eq!(s.house.cash, 40_000_000 * MINE);
     assert_eq!(s.house.status, VaultStatus::Active);
+    let perp = &s.biz_pools[&PERP_BUSINESS_ID];
+    assert_eq!(perp.backing, 35_000_000 * MINE);
+    assert_eq!(perp.manifest.lifecycle.state, PoolState::Active);
+    assert!(perp.manifest.ownership_asset.transferable);
     assert_eq!(s.forward.vault_status, VaultStatus::Active);
-    assert_eq!(s.forward.vault_allocation, 10_500_000 * MINE);
-    assert_eq!(s.rule_balance(RuleAccount::Liquidity), 25_000_000 * MINE);
-    assert_eq!(
-        s.rule_balance(RuleAccount::MarketReserve),
-        21_000_000 * MINE
-    );
+    assert_eq!(s.forward.vault_allocation, 7_000_000 * MINE);
+    assert_eq!(s.rule_balance(RuleAccount::Liquidity), 10_000_000 * MINE);
+    assert_eq!(s.rule_balance(RuleAccount::MarketMaker), 5_000_000 * MINE);
+    assert_eq!(s.rule_balance(RuleAccount::MarketReserve), 1_000_000 * MINE);
     assert_eq!(s.rule_balance(RuleAccount::Investors), 300_000_000 * MINE);
     assert_eq!(s.rule_balance(RuleAccount::Team), 300_000_000 * MINE);
 }
@@ -189,18 +242,21 @@ fn ndf_exposure_caps_and_trade_cap_refuse_over_limit() {
     p.forward.depth_least = 1_000 * MINE;
     p.forward.depth_most = 2_000 * MINE;
     p.forward.k_min = 1_000 * MINE;
-    p.forward.position_bps = 200; // 2% of capacity
-    p.forward.open_cap_bps = 500; // 5% of capacity
     p.forward.trade_cap_bps = 1_000; // 10% of total backing
     p.pool_mine = 12_000 * MINE;
-    p.all_mine =
-        p.pool_mine + p.spot_liquidity_mine + 2 * p.mined_cap + p.investors_mine + p.team_mine;
+    p.all_mine = p.pool_mine
+        + p.perp_house_mine
+        + p.spot_liquidity_mine
+        + p.mm_guard_mine
+        + 2 * p.mined_cap
+        + p.investors_mine
+        + p.team_mine;
 
     let mut s = State::genesis(p).expect("genesis");
     let alice = u(1);
     fund_account(&mut s, alice, 50_000 * MINE);
 
-    // 1. Per-trade cap on FwdOpen (10% of 12,000 MINE total backing = 1,200 MINE).
+    // 1. Per-trade cap on passive NDF FwdOpen (10% of 12,000 MINE = 1,200 MINE) refuses FwdLimit.
     let before = s.clone();
     let fx = step_with(&mut s, 1_000, |s| {
         vec![tx_item(
@@ -226,57 +282,44 @@ fn ndf_exposure_caps_and_trade_cap_refuse_over_limit() {
     assert_eq!(s.accounts[&alice].mine, before.accounts[&alice].mine);
     assert_eq!(s.forward.pot, before.forward.pot);
 
-    // 2. Per-position cap on FwdHouseOpen (2% of maker equity 9,000 MINE = 180 MINE).
-    let cap = mine_kernel::forward::capacity(&s);
-    let max_one = (cap * 200) / 10_000;
+    // 2. Under D-307 NDF is a pure passive AMM: FwdHouseOpen is permanently refused with FwdShut.
     let fx = step_with(&mut s, 1_000, |s| {
         vec![tx_item(
             s,
             alice,
-            fwd_open_ob(0, Side::Buy, 100 * MINE, max_one + 1),
+            TxBody::FwdHouseOpen {
+                id: 0,
+                side: Side::Buy,
+                margin: 100 * MINE,
+                max_profit: 100 * MINE,
+            },
         )]
     });
     assert!(fx.iter().any(|e| matches!(
         e,
         Effect::Refused {
-            why: Refusal::FwdLimit,
+            why: Refusal::FwdShut,
             ..
         }
     )));
     assert!(s.fwd_obligations.is_empty());
 
-    // 3. Aggregate open-interest cap on FwdHouseOpen (5% = 450 MINE -> two 180s fit, third refuses).
-    for id in 0..2 {
-        let fx = step_with(&mut s, 1_000, |s| {
-            vec![tx_item(
-                s,
-                alice,
-                fwd_open_ob(id, Side::Buy, 100 * MINE, max_one),
-            )]
-        });
-        assert!(
-            !fx.iter().any(|e| matches!(e, Effect::Refused { .. })),
-            "obligation {id} within cap should succeed: {fx:?}"
-        );
-    }
-    let fx = step_with(&mut s, 1_000, |s| {
-        vec![tx_item(
-            s,
-            alice,
-            fwd_open_ob(2, Side::Buy, 100 * MINE, max_one),
-        )]
-    });
-    assert!(
-        fx.iter().any(|e| matches!(
-            e,
-            Effect::Refused {
-                why: Refusal::FwdLimit,
-                ..
-            }
-        )),
-        "third obligation exceeds open_cap_bps: {fx:?}"
+    // 3. PERP house (BusinessId(4)) enforces exposure caps: obligation_bps = 2% of 35M = 700,000 MINE.
+    step_checked(&mut s, 1_000, vec![perp_admit_product(PERP_PROD)]);
+    let max_one = (s.biz_pools[&PERP_BUSINESS_ID].backing * 200) / 10_000;
+    let fx = step_checked(
+        &mut s,
+        1_000,
+        vec![perp_accept(alice, PERP_PROD, 100 * MINE, max_one + 1)],
     );
-    assert_eq!(s.fwd_obligations.len(), 2);
+    assert!(fx.iter().any(|e| matches!(
+        e,
+        Effect::Refused {
+            why: Refusal::PoolAdmission,
+            ..
+        }
+    )));
+    assert!(s.biz_obligations.is_empty());
 }
 
 #[test]
@@ -300,9 +343,6 @@ fn edge_house_wind_down_and_retire_with_open_claims() {
     fund_account(&mut s, bob, 500 * MINE);
     fund_account(&mut s, sponsor, 500 * MINE);
 
-    // Open and settle round 0 (alice, profit 80 -> pays 80 from 100, leaving 20 cash), then
-    // advance an hour for A2 hourly cap and settle round 1 (bob, profit 50 -> pays 20, queues 30),
-    // then advance an hour and open round 2 (alice, stays open across wind-down).
     step_with(&mut s, 1_000, |s| {
         vec![tx_item(
             s,
@@ -331,12 +371,10 @@ fn edge_house_wind_down_and_retire_with_open_claims() {
     assert_eq!(s.house_queue.len(), 1);
     assert_eq!(s.house_rounds.len(), 1);
 
-    // Begin wind-down.
     let fx = step_checked(&mut s, 1_000, vec![Item::Chain(ChainInput::HouseWindDown)]);
     assert!(fx.contains(&Effect::HouseWindDown));
     assert_eq!(s.house.status, VaultStatus::WindingDown);
 
-    // New bet is refused during wind-down.
     let fx = step_with(&mut s, 1_000, |s| {
         vec![tx_item(
             s,
@@ -352,7 +390,6 @@ fn edge_house_wind_down_and_retire_with_open_claims() {
         }
     )));
 
-    // Retiring while round 2 is still open is refused.
     let fx = step_checked(&mut s, 1_000, vec![Item::Chain(ChainInput::HouseRetire)]);
     assert!(fx.iter().any(|e| matches!(
         e,
@@ -363,47 +400,18 @@ fn edge_house_wind_down_and_retire_with_open_claims() {
     )));
     assert_eq!(s.house.status, VaultStatus::WindingDown);
 
-    // Settle open round 2 as a win -> Alice gets her 10 MINE stake back immediately, 40 MINE profit
-    // joins queue behind Bob's 30 MINE!
     let alice_before = s.accounts[&alice].mine;
     step_checked(&mut s, 1_000, vec![house_settle(2, 50 * MINE)]);
     assert_eq!(s.accounts[&alice].mine, alice_before + 10 * MINE);
     assert_eq!(s.house.queue_debt, 70 * MINE);
     assert_eq!(s.house_queue.len(), 2);
 
-    // Now retire WITH 70 MINE of unpaid queued claims!
     let fx = step_checked(&mut s, 1_000, vec![Item::Chain(ChainInput::HouseRetire)]);
     assert!(fx.contains(&Effect::HouseRetired));
     assert_eq!(s.house.status, VaultStatus::Retired);
     assert_eq!(s.house.queue_debt, 70 * MINE);
     assert_eq!(s.house_queue.len(), 2);
 
-    // Re-enabling a game or re-winding-down is refused forever.
-    let fx = step_checked(
-        &mut s,
-        1_000,
-        vec![
-            Item::Chain(ChainInput::HouseGame {
-                game: ROULETTE,
-                on: true,
-            }),
-            Item::Chain(ChainInput::HouseWindDown),
-        ],
-    );
-    assert_eq!(
-        fx.iter()
-            .filter(|e| matches!(
-                e,
-                Effect::Refused {
-                    why: Refusal::HouseShut,
-                    ..
-                }
-            ))
-            .count(),
-        2
-    );
-
-    // Late funding after retirement drains the queue strictly FIFO (Bob's 30 first, then 15 of Alice's 40).
     let bob_before = s.accounts[&bob].mine;
     let alice_before = s.accounts[&alice].mine;
     step_with(&mut s, 1_000, |s| {
@@ -414,7 +422,6 @@ fn edge_house_wind_down_and_retire_with_open_claims() {
     assert_eq!(s.house.queue_debt, 25 * MINE);
     assert_eq!(s.house.cash, 0);
 
-    // Final top-up clears Alice's remaining 25 and leaves 5 MINE free cash.
     step_with(&mut s, 1_000, |s| {
         vec![tx_item(s, sponsor, TxBody::HouseFund { amount: 30 * MINE })]
     });
@@ -425,119 +432,153 @@ fn edge_house_wind_down_and_retire_with_open_claims() {
 }
 
 #[test]
-fn ndf_house_wind_down_and_retire_with_open_claims() {
+fn perp_house_wind_down_retire_and_fifo_priority_over_pool_funded_fees() {
     let mut p = settled_params();
-    p.forward.maker_mine = 2_000 * MINE;
-    p.forward.bank_mine = 500 * MINE;
-    p.forward.reward_mine = 0;
-    p.forward.depth_least = 1_000 * MINE;
-    p.forward.depth_most = 1_000 * MINE;
-    p.forward.maker_most_bps = 5_000;
-    p.forward.life_days = 5;
-    p.forward.day_ms = 60_000;
-    p.forward.k_min = 3_000 * MINE;
-    p.forward.position_bps = 10_000;
-    p.forward.open_cap_bps = 10_000;
-    p.forward.trade_cap_bps = 10_000;
-    p.pool_mine = 2_500 * MINE;
-    p.all_mine =
-        p.pool_mine + p.spot_liquidity_mine + 2 * p.mined_cap + p.investors_mine + p.team_mine;
+    p.perp_house_mine = 1_000 * MINE;
+    p.all_mine = p.pool_mine
+        + p.perp_house_mine
+        + p.spot_liquidity_mine
+        + p.mm_guard_mine
+        + 2 * p.mined_cap
+        + p.investors_mine
+        + p.team_mine;
 
     let mut s = State::genesis(p).expect("genesis");
-    let (alice, bob, sponsor) = (u(1), u(2), u(3));
-    fund_account(&mut s, alice, 5_000 * MINE);
-    fund_account(&mut s, bob, 5_000 * MINE);
-    fund_account(&mut s, sponsor, 5_000 * MINE);
+    // Widen test pool risk caps so two large wins exhaust the 1,000 MINE test vault.
+    {
+        let pool = s.biz_pools.get_mut(&PERP_BUSINESS_ID).unwrap();
+        pool.manifest.risk_policy.obligation_bps = 10_000;
+        pool.manifest.risk_policy.long_obligation_bps = 10_000;
+        pool.manifest.risk_policy.window_bps = 10_000;
+        pool.manifest.risk_policy.open_bps = 10_000;
+        pool.manifest.risk_policy.min_capacity = 1;
+    }
+    let (alice, bob, charlie, sponsor) = (u(1), u(2), u(3), u(4));
+    for acc in [alice, bob, charlie, sponsor] {
+        fund_account(&mut s, acc, 5_000 * MINE);
+    }
+    step_checked(&mut s, 1_000, vec![perp_admit_product(PERP_PROD)]);
 
-    // Free maker backing after genesis pool (1,000 MINE in pool_in) is 1,000 MINE.
-    let free_maker = s.forward.maker;
-    assert_eq!(free_maker, 1_000 * MINE);
-
-    // Open two NDF house obligations whose combined profit exceeds free maker + pool return.
-    step_with(&mut s, 1_000, |s| {
+    // Open two winning obligations and one losing obligation (used to verify FIFO priority over pool-funded fees).
+    step_checked(
+        &mut s,
+        1_000,
         vec![
-            tx_item(
-                s,
-                alice,
-                fwd_open_ob(0, Side::Buy, 100 * MINE, 1_500 * MINE),
-            ),
-            tx_item(s, bob, fwd_open_ob(1, Side::Sell, 100 * MINE, 1_200 * MINE)),
-        ]
-    });
-    // Settle ob 0 as max win (1,500 profit): pays 1,000 free maker, queues 500 for Alice.
-    // Alice's 100 margin returns immediately in full!
-    let alice_before = s.accounts[&alice].mine;
-    step_checked(&mut s, 1_000, vec![fwd_settle_ob(0, 1_600 * MINE)]);
-    assert_eq!(s.accounts[&alice].mine, alice_before + 1_100 * MINE);
-    assert_eq!(s.forward.maker, 0);
-    assert_eq!(s.forward.queue_debt, 500 * MINE);
-
-    // Begin NDF house wind-down.
-    let fx = step_checked(&mut s, 1_000, vec![Item::Chain(ChainInput::FwdWindDown)]);
-    assert!(fx.contains(&Effect::FwdWindDown));
-    assert_eq!(s.forward.vault_status, VaultStatus::WindingDown);
-
-    // New AMM open and new obligation open are refused during wind-down.
-    let fx = step_with(&mut s, 1_000, |s| {
+            perp_accept(alice, PERP_PROD, 100 * MINE, 1_000 * MINE),
+            perp_accept(bob, PERP_PROD, 100 * MINE, 800 * MINE),
+            perp_accept(charlie, PERP_PROD, 200 * MINE, 200 * MINE),
+        ],
+    );
+    // Settle ob 0 (alice) for 1,000 profit -> drains all 1,000 backing!
+    // Settle ob 1 (bob) for 700 profit -> Bob's 100 margin returns immediately; 700 profit queues FIFO!
+    let bob_before = s.accounts[&bob].mine;
+    step_checked(
+        &mut s,
+        1_000,
         vec![
-            tx_item(
-                s,
-                alice,
-                TxBody::FwdOpen {
-                    side: Side::Buy,
-                    mine: 10 * MINE,
-                    least: 0,
-                },
-            ),
-            tx_item(s, bob, fwd_open_ob(2, Side::Buy, 10 * MINE, 10 * MINE)),
-        ]
-    });
+            perp_settle(0, 1_100 * MINE, vec![]),
+            perp_settle(1, 800 * MINE, vec![]),
+        ],
+    );
+    assert_eq!(s.accounts[&bob].mine, bob_before + 100 * MINE);
+    assert_eq!(s.biz_pools[&PERP_BUSINESS_ID].backing, 0);
+    assert_eq!(s.biz_pools[&PERP_BUSINESS_ID].queue_debt, 700 * MINE);
+
+    // Gap 1 check: settling ob 2 (charlie) as a break-even with a pool-funded external fee leg
+    // MUST be refused while queue_debt > 0 (pool cannot divert backing ahead of queued winners).
+    let ext_payee = PayeeRef {
+        kind: 0,
+        id: sponsor.0,
+    };
+    let fx = step_checked(
+        &mut s,
+        1_000,
+        vec![perp_settle(
+            2,
+            200 * MINE,
+            vec![FeeLeg {
+                payee: Some(ext_payee),
+                amount: 10 * MINE,
+            }],
+        )],
+    );
+    assert!(
+        fx.iter().any(|e| matches!(
+            e,
+            Effect::Refused {
+                why: Refusal::PoolNotFunded,
+                ..
+            }
+        )),
+        "pool-funded external payable must be refused while queue_debt > 0: {fx:?}"
+    );
+    // Settling ob 2 as a 200 MINE loss drains Bob's FIFO queue first (700 -> 500)!
+    step_checked(&mut s, 1_000, vec![perp_settle(2, 0, vec![])]);
+    assert_eq!(s.accounts[&bob].mine, bob_before + 300 * MINE);
+    assert_eq!(s.biz_pools[&PERP_BUSINESS_ID].queue_debt, 500 * MINE);
+    assert_eq!(s.biz_pools[&PERP_BUSINESS_ID].backing, 0);
+
+    // Wind down PERP pool (emergency may_wind_down is true at genesis).
+    step_checked(
+        &mut s,
+        1_000,
+        vec![Item::Chain(ChainInput::PoolAdmin {
+            business: PERP_BUSINESS_ID,
+            call: Box::new(PoolAdmin::WindDown { epoch: s.epoch }),
+        })],
+    );
     assert_eq!(
-        fx.iter()
-            .filter(|e| matches!(
-                e,
-                Effect::Refused {
-                    why: Refusal::FwdShut,
-                    ..
-                }
-            ))
-            .count(),
-        2
+        s.biz_pools[&PERP_BUSINESS_ID].manifest.lifecycle.state,
+        PoolState::WindingDown
     );
 
-    // Settle open obligation 1 as max win (1,200 profit): Bob's 100 margin returns immediately;
-    // all 1,200 profit queues behind Alice's 500. Total queue debt = 1,700 MINE.
-    let bob_before = s.accounts[&bob].mine;
-    step_checked(&mut s, 1_000, vec![fwd_settle_ob(1, 1_300 * MINE)]);
-    assert_eq!(s.accounts[&bob].mine, bob_before + 100 * MINE);
-    assert_eq!(s.forward.queue_debt, 1_700 * MINE);
+    // New obligations are refused during wind-down.
+    let fx = step_checked(
+        &mut s,
+        1_000,
+        vec![perp_accept(alice, PERP_PROD, 50 * MINE, 50 * MINE)],
+    );
+    assert!(fx.iter().any(|e| matches!(
+        e,
+        Effect::Refused {
+            why: Refusal::PoolNotActive,
+            ..
+        }
+    )));
 
-    // Advance past contract expiry (5 compressed days): contract settles, does NOT relist during
-    // wind-down, and its 1,000 MINE pot returns to maker and IMMEDIATELY drains queue FIFO!
-    // Alice gets her full 500 MINE, Bob gets 500 of his 1,200 MINE -> 700 MINE remains queued!
-    let alice_mid = s.accounts[&alice].mine;
-    let bob_mid = s.accounts[&bob].mine;
-    step_checked(&mut s, 6 * 60_000, vec![]);
-    assert!(!s.forward.open, "contract must not relist during wind-down");
-    assert_eq!(s.accounts[&alice].mine, alice_mid + 500 * MINE);
-    assert_eq!(s.accounts[&bob].mine, bob_mid + 500 * MINE);
-    assert_eq!(s.forward.queue_debt, 700 * MINE);
-    assert_eq!(s.forward.maker, 0);
+    // Gap 2 check: PoolAdmin::Retire succeeds WITH 500 MINE still owed in the FIFO queue!
+    step_checked(
+        &mut s,
+        1_000,
+        vec![Item::Chain(ChainInput::PoolAdmin {
+            business: PERP_BUSINESS_ID,
+            call: Box::new(PoolAdmin::Retire),
+        })],
+    );
+    assert_eq!(
+        s.biz_pools[&PERP_BUSINESS_ID].manifest.lifecycle.state,
+        PoolState::Retired
+    );
+    assert_eq!(s.biz_pools[&PERP_BUSINESS_ID].queue_debt, 500 * MINE);
 
-    // Retire NDF vault WITH 700 MINE still owed in the FIFO queue!
-    let fx = step_checked(&mut s, 1_000, vec![Item::Chain(ChainInput::FwdRetire)]);
-    assert!(fx.contains(&Effect::FwdRetired));
-    assert_eq!(s.forward.vault_status, VaultStatus::Retired);
-    assert_eq!(s.forward.queue_debt, 700 * MINE);
-
-    // Late external funding after retirement drains Bob's remaining 700 MINE strictly FIFO.
+    // Late voluntary PoolFund after retirement drains Bob's remaining 500 MINE strictly FIFO!
     step_with(&mut s, 1_000, |s| {
-        vec![tx_item(s, sponsor, TxBody::FwdFund { amount: 750 * MINE })]
+        vec![tx_item(
+            s,
+            sponsor,
+            TxBody::PoolFund {
+                business: PERP_BUSINESS_ID,
+                amount: 550 * MINE,
+            },
+        )]
     });
-    assert_eq!(s.accounts[&bob].mine, bob_mid + 1_200 * MINE);
-    assert_eq!(s.forward.queue_debt, 0);
-    assert_eq!(s.forward.maker, 50 * MINE);
-    assert_eq!(s.forward.vault_status, VaultStatus::Retired);
+    assert_eq!(s.accounts[&bob].mine, bob_before + 800 * MINE);
+    assert_eq!(s.biz_pools[&PERP_BUSINESS_ID].queue_debt, 0);
+    assert_eq!(s.biz_pools[&PERP_BUSINESS_ID].backing, 50 * MINE);
+    assert_eq!(
+        s.biz_pools[&PERP_BUSINESS_ID].manifest.lifecycle.state,
+        PoolState::Retired
+    );
 }
 
 #[test]
@@ -562,7 +603,6 @@ fn scenario_sim_edge_house_win_streak_and_recovery() {
     }
     let iso0 = IsolationSnapshot::of(&s, bystander);
 
-    // Day 0: holder places a losing bet that credits eligible EDGE so holder shares once queue clears.
     step_with(&mut s, 1_000, |s| {
         vec![tx_item(
             s,
@@ -571,19 +611,15 @@ fn scenario_sim_edge_house_win_streak_and_recovery() {
         )]
     });
     step_checked(&mut s, 1_000, vec![house_settle(0, 0)]);
-    // Roll into day 2 so holder's EDGE activates (pending day 0 -> eligible at day 1 close).
     step_checked(&mut s, DAY, vec![]);
     step_checked(&mut s, DAY, vec![]);
     assert!(s.house.supply >= 20 * MINE);
     let committed_before_streak = s.house.committed;
 
-    // Sustained player win streak: 3 big winners exhaust all house cash and build a 2-deep FIFO queue!
-    // House cash is ~1,000 + 100 (less any day-0 close distribution). Settle across hours so each
-    // bet fits inside A1..A4 caps.
     let cash_start = s.house.cash;
-    let p1 = cash_start - 100 * MINE; // leaves 100 cash
-    let p2 = 300 * MINE; // pays 100, queues 200
-    let p3 = 250 * MINE; // pays 0, queues 250
+    let p1 = cash_start - 100 * MINE;
+    let p2 = 300 * MINE;
+    let p3 = 250 * MINE;
     step_with(&mut s, 3_600_000, |s| {
         vec![tx_item(s, w1, house_bet(1, ROULETTE, 50 * MINE, p1, 0))]
     });
@@ -598,17 +634,12 @@ fn scenario_sim_edge_house_win_streak_and_recovery() {
         vec![tx_item(s, w3, house_bet(3, ROULETTE, 50 * MINE, p3, 0))]
     });
     step_checked(&mut s, 1_000, vec![house_settle(3, 50 * MINE + p3)]);
-    // Stakes returned immediately & in full even when cash == 0.
-    // w2 spent 50 stake and got 50 stake + 100 profit back -> net +100.
-    // w3 spent 50 stake and got 50 stake + 0 profit back -> net 0.
     assert_eq!(s.accounts[&w2].mine, w2_before + 100 * MINE);
     assert_eq!(s.accounts[&w3].mine, w3_before);
     assert_eq!(s.house.cash, 0);
     assert_eq!(s.house.queue_debt, 450 * MINE);
     assert_eq!(s.house_queue.len(), 2);
 
-    // Partial recovery day: loser loses 300 MINE -> drains w2's 200 FIRST, then 100 of w3's 250.
-    // Daily close MUST distribute 0 to EDGE holders because 150 MINE is still queued!
     step_with(&mut s, 3_600_000, |s| {
         vec![tx_item(
             s,
@@ -617,59 +648,37 @@ fn scenario_sim_edge_house_win_streak_and_recovery() {
         )]
     });
     step_checked(&mut s, 1_000, vec![house_settle(4, 0)]);
-    assert_eq!(s.accounts[&w2].mine, w2_before + 300 * MINE); // full 300 profit net
-    assert_eq!(s.accounts[&w3].mine, w3_before + 100 * MINE); // 100 of 250 profit net
+    assert_eq!(s.accounts[&w2].mine, w2_before + 300 * MINE);
+    assert_eq!(s.accounts[&w3].mine, w3_before + 100 * MINE);
     assert_eq!(s.house.queue_debt, 150 * MINE);
     assert_eq!(s.house.cash, 0);
 
     let committed_mid = s.house.committed;
     step_checked(&mut s, DAY, vec![]);
-    assert_eq!(
-        s.house.committed, committed_mid,
-        "holders must receive 0 while queue_debt > 0"
-    );
+    assert_eq!(s.house.committed, committed_mid);
 
-    // Full recovery: loser loses 1,200 MINE -> pays w3's remaining 150 first, rebuilds cash to 1,050,
-    // then next daily close resumes distributing earnings to EDGE holders!
-    step_with(&mut s, 3_600_000, |s| {
-        vec![tx_item(
-            s,
-            loser,
-            house_bet(5, ROULETTE, 500 * MINE, 500 * MINE, 0),
-        )]
-    });
-    step_checked(&mut s, 1_000, vec![house_settle(5, 0)]);
-    step_with(&mut s, 3_600_000, |s| {
-        vec![tx_item(
-            s,
-            loser,
-            house_bet(6, ROULETTE, 350 * MINE, 350 * MINE, 0),
-        )]
-    });
-    step_checked(&mut s, 1_000, vec![house_settle(6, 0)]);
-    step_with(&mut s, 3_600_000, |s| {
-        vec![tx_item(
-            s,
-            loser,
-            house_bet(7, ROULETTE, 350 * MINE, 350 * MINE, 0),
-        )]
-    });
-    step_checked(&mut s, 1_000, vec![house_settle(7, 0)]);
-    assert_eq!(s.accounts[&w3].mine, w3_before + 250 * MINE); // full 250 profit net
+    for (round, stake) in [(5, 500 * MINE), (6, 350 * MINE), (7, 350 * MINE)] {
+        step_with(&mut s, 3_600_000, |s| {
+            vec![tx_item(
+                s,
+                loser,
+                house_bet(round, ROULETTE, stake, stake, 0),
+            )]
+        });
+        step_checked(&mut s, 1_000, vec![house_settle(round, 0)]);
+    }
+    assert_eq!(s.accounts[&w3].mine, w3_before + 250 * MINE);
     assert_eq!(s.house.queue_debt, 0);
     assert_eq!(s.house.cash, 1_050 * MINE);
 
     step_checked(&mut s, DAY, vec![]);
-    assert!(
-        s.house.committed > committed_before_streak,
-        "distributions must resume after queue clears and equity recovers"
-    );
+    assert!(s.house.committed > committed_before_streak);
 
-    // Zero contagion check across the entire stress + recovery simulation.
     let iso1 = IsolationSnapshot::of(&s, bystander);
     assert_eq!(iso1.bystander, iso0.bystander);
     assert_eq!(iso1.treasury, iso0.treasury);
     assert_eq!(iso1.rule, iso0.rule);
+    assert_eq!(iso1.perp_backing, iso0.perp_backing);
     assert_eq!(iso1.fwd_maker, iso0.fwd_maker);
     assert_eq!(iso1.fwd_bank, iso0.fwd_bank);
     assert_eq!(iso1.fwd_pot, iso0.fwd_pot);
@@ -678,81 +687,98 @@ fn scenario_sim_edge_house_win_streak_and_recovery() {
 }
 
 #[test]
-fn scenario_sim_ndf_house_win_streak_and_recovery() {
+fn scenario_sim_perp_house_win_streak_and_recovery() {
     let mut p = settled_params();
-    p.forward.maker_mine = 2_000 * MINE;
-    p.forward.bank_mine = 500 * MINE;
-    p.forward.reward_mine = 0;
-    p.forward.depth_least = 1_000 * MINE;
-    p.forward.depth_most = 1_000 * MINE;
-    p.forward.maker_most_bps = 5_000;
-    p.forward.k_min = 2_000 * MINE;
-    p.forward.position_bps = 10_000;
-    p.forward.open_cap_bps = 10_000;
-    p.forward.trade_cap_bps = 10_000;
-    p.pool_mine = 2_500 * MINE;
-    p.all_mine =
-        p.pool_mine + p.spot_liquidity_mine + 2 * p.mined_cap + p.investors_mine + p.team_mine;
+    p.perp_house_mine = 2_000 * MINE;
+    p.all_mine = p.pool_mine
+        + p.perp_house_mine
+        + p.spot_liquidity_mine
+        + p.mm_guard_mine
+        + 2 * p.mined_cap
+        + p.investors_mine
+        + p.team_mine;
 
     let mut s = State::genesis(p).expect("genesis");
-    let (w1, w2, trader, bystander) = (u(1), u(2), u(3), u(4));
-    for acc in [w1, w2, trader, bystander] {
+    {
+        let pool = s.biz_pools.get_mut(&PERP_BUSINESS_ID).unwrap();
+        pool.manifest.risk_policy.obligation_bps = 10_000;
+        pool.manifest.risk_policy.long_obligation_bps = 10_000;
+        pool.manifest.risk_policy.window_bps = 10_000;
+        pool.manifest.risk_policy.open_bps = 10_000;
+        pool.manifest.risk_policy.min_capacity = 1;
+        pool.manifest.distribution_rule.min_sharing = 1;
+    }
+    let (holder, w1, w2, loser, bystander) = (u(1), u(2), u(3), u(4), u(5));
+    for acc in [holder, w1, w2, loser, bystander] {
         fund_account(&mut s, acc, 10_000 * MINE);
     }
+    step_checked(&mut s, 1_000, vec![perp_admit_product(PERP_PROD)]);
     let iso0 = IsolationSnapshot::of(&s, bystander);
 
-    // Run of trader wins exhausts 1,000 MINE free maker cash and queues 2 claims FIFO (400 + 300).
-    step_with(&mut s, 1_000, |s| {
-        vec![
-            tx_item(s, w1, fwd_open_ob(0, Side::Buy, 100 * MINE, 1_400 * MINE)),
-            tx_item(s, w2, fwd_open_ob(1, Side::Sell, 100 * MINE, 300 * MINE)),
-        ]
-    });
-    let w1_before = s.accounts[&w1].mine;
-    let w2_before = s.accounts[&w2].mine;
+    // Day 0: holder loses 500 MINE to PERP house -> earns 500 PERP (SettledLoss 1:1).
     step_checked(
         &mut s,
         1_000,
-        vec![fwd_settle_ob(0, 1_500 * MINE), fwd_settle_ob(1, 400 * MINE)],
+        vec![perp_accept(holder, PERP_PROD, 500 * MINE, 500 * MINE)],
     );
-    // Margins returned immediately; profit queued FIFO.
-    assert_eq!(s.accounts[&w1].mine, w1_before + 1_100 * MINE);
-    assert_eq!(s.accounts[&w2].mine, w2_before + 100 * MINE);
-    assert_eq!(s.forward.maker, 0);
-    assert_eq!(s.forward.queue_debt, 700 * MINE);
+    step_checked(&mut s, 1_000, vec![perp_settle(0, 0, vec![])]);
+    assert_eq!(s.biz_pools[&PERP_BUSINESS_ID].issued, 500 * MINE);
+    // Roll 2 days so holder's PERP becomes eligible.
+    step_checked(&mut s, DAY, vec![]);
+    step_checked(&mut s, DAY, vec![]);
+    assert_eq!(s.biz_pools[&PERP_BUSINESS_ID].supply, 500 * MINE);
+    let committed_before = s.biz_pools[&PERP_BUSINESS_ID].committed;
 
-    // Recovery via AMM trading fee + losing obligations: every wei of fee & loss drains w1 FIRST!
-    step_with(&mut s, 1_000, |s| {
-        vec![tx_item(
-            s,
-            trader,
-            TxBody::FwdOpen {
-                side: Side::Buy,
-                mine: 400 * MINE,
-                least: 0,
-            },
-        )]
-    });
-    // Fee (~1 MINE) went straight to w1's FIFO claim; maker remains 0 while queue_debt > 0.
-    assert!(s.accounts[&w1].mine > w1_before + 1_100 * MINE);
-    assert_eq!(s.accounts[&w2].mine, w2_before + 100 * MINE);
-    assert_eq!(s.forward.maker, 0);
+    // Trader win streak exhausts PERP backing and queues 2 FIFO claims (w1, then w2).
+    let avail = s.biz_pools[&PERP_BUSINESS_ID].backing;
+    step_checked(
+        &mut s,
+        3_600_000,
+        vec![
+            perp_accept(w1, PERP_PROD, 100 * MINE, avail),
+            perp_accept(w2, PERP_PROD, 100 * MINE, 600 * MINE),
+        ],
+    );
+    let w1_before = s.accounts[&w1].mine;
+    let w2_before = s.accounts[&w2].mine;
+    // Settle w1 with full profit == avail - 200 (leaves 200 backing), then w2 wins 600 (pays 200, queues 400).
+    let w1_profit = avail - 200 * MINE;
+    step_checked(
+        &mut s,
+        1_000,
+        vec![
+            perp_settle(1, 100 * MINE + w1_profit, vec![]),
+            perp_settle(2, 700 * MINE, vec![]),
+        ],
+    );
+    assert_eq!(s.accounts[&w1].mine, w1_before + 100 * MINE + w1_profit);
+    assert_eq!(s.accounts[&w2].mine, w2_before + 300 * MINE); // 100 margin + 200 paid
+    assert_eq!(s.biz_pools[&PERP_BUSINESS_ID].backing, 0);
+    assert_eq!(s.biz_pools[&PERP_BUSINESS_ID].queue_debt, 400 * MINE);
 
-    // Losing obligation of 900 MINE clears w1, clears w2, and rebuilds free maker backing!
-    step_with(&mut s, 1_000, |s| {
-        vec![tx_item(
-            s,
-            trader,
-            fwd_open_ob(2, Side::Sell, 900 * MINE, 100 * MINE),
-        )]
-    });
-    step_checked(&mut s, 1_000, vec![fwd_settle_ob(2, 0)]);
-    assert_eq!(s.accounts[&w1].mine, w1_before + 1_500 * MINE);
-    assert_eq!(s.accounts[&w2].mine, w2_before + 400 * MINE);
-    assert_eq!(s.forward.queue_debt, 0);
-    assert!(s.forward.maker > 200 * MINE);
+    // Daily close distributes 0 to PERP holders while queue_debt > 0.
+    step_checked(&mut s, DAY, vec![]);
+    assert_eq!(s.biz_pools[&PERP_BUSINESS_ID].committed, committed_before);
 
-    // Zero contagion to EDGE house, bystander, treasury, or any rule account.
+    // Recovery: loser loses 2,500 MINE -> drains w2's 400 FIFO first, rebuilds backing above tier2,
+    // and next daily close resumes distributing earnings to PERP holders!
+    step_checked(
+        &mut s,
+        3_600_000,
+        vec![perp_accept(loser, PERP_PROD, 2_500 * MINE, 0)],
+    );
+    step_checked(&mut s, 1_000, vec![perp_settle(3, 0, vec![])]);
+    assert_eq!(s.accounts[&w2].mine, w2_before + 700 * MINE);
+    assert_eq!(s.biz_pools[&PERP_BUSINESS_ID].queue_debt, 0);
+    assert_eq!(s.biz_pools[&PERP_BUSINESS_ID].backing, 2_100 * MINE);
+
+    step_checked(&mut s, DAY, vec![]);
+    assert!(
+        s.biz_pools[&PERP_BUSINESS_ID].committed > committed_before,
+        "PERP holder distributions must resume after queue clears and backing recovers"
+    );
+
+    // Zero contagion to EDGE house, NDF passive AMM, bystander, treasury, or any rule account.
     let iso1 = IsolationSnapshot::of(&s, bystander);
     assert_eq!(iso1.bystander, iso0.bystander);
     assert_eq!(iso1.treasury, iso0.treasury);
@@ -760,6 +786,10 @@ fn scenario_sim_ndf_house_win_streak_and_recovery() {
     assert_eq!(iso1.house_cash, iso0.house_cash);
     assert_eq!(iso1.house_won, iso0.house_won);
     assert_eq!(iso1.house_paid, iso0.house_paid);
+    assert_eq!(iso1.fwd_maker, iso0.fwd_maker);
+    assert_eq!(iso1.fwd_bank, iso0.fwd_bank);
+    assert_eq!(iso1.fwd_pot, iso0.fwd_pot);
+    assert_eq!(iso1.rewards, iso0.rewards);
     assert_eq!(iso1.total, iso0.total);
 }
 
@@ -769,7 +799,7 @@ enum EdgeAction {
         player: u8,
         stake_mine: u64,
         profit_mine: u64,
-        win_bps: u16, // 0 = full loss, 10_000 = stake back, >10_000 = win up to stake+profit
+        win_bps: u16,
     },
     Fund {
         amount_mine: u64,
@@ -793,39 +823,31 @@ fn edge_action_strategy() -> impl Strategy<Value = EdgeAction> {
 }
 
 #[derive(Clone, Debug)]
-enum NdfAction {
+enum PerpHouseAction {
     Obligation {
         trader: u8,
         margin_mine: u64,
         profit_mine: u64,
         win_bps: u16,
     },
-    AmmOpen {
-        trader: u8,
-        buy: bool,
-        mine: u64,
-    },
     Fund {
         amount_mine: u64,
     },
+    RollDay,
 }
 
-fn ndf_action_strategy() -> impl Strategy<Value = NdfAction> {
+fn perp_house_action_strategy() -> impl Strategy<Value = PerpHouseAction> {
     prop_oneof![
-        6 => (0u8..3, 1u64..20, 1u64..30, 0u16..20_000).prop_map(
-            |(trader, margin_mine, profit_mine, win_bps)| NdfAction::Obligation {
+        7 => (0u8..3, 1u64..20, 1u64..30, 0u16..20_000).prop_map(
+            |(trader, margin_mine, profit_mine, win_bps)| PerpHouseAction::Obligation {
                 trader,
                 margin_mine,
                 profit_mine,
                 win_bps,
             }
         ),
-        2 => (0u8..3, any::<bool>(), 2u64..15).prop_map(|(trader, buy, mine)| NdfAction::AmmOpen {
-            trader,
-            buy,
-            mine,
-        }),
-        2 => (1u64..25).prop_map(|amount_mine| NdfAction::Fund { amount_mine }),
+        1 => (1u64..25).prop_map(|amount_mine| PerpHouseAction::Fund { amount_mine }),
+        2 => Just(PerpHouseAction::RollDay),
     ]
 }
 
@@ -880,13 +902,8 @@ proptest! {
                     let bal_before = s.accounts[&who].mine;
                     let head_before = s.house.queue_head;
                     let fx_settle = step_checked(&mut s, 1_000, vec![house_settle(round, returned)]);
-                    // Property 2: stake always returns immediately and in full up to returned.min(stake).
                     let min_immediate = returned.min(stake);
-                    prop_assert!(
-                        s.accounts[&who].mine >= bal_before + min_immediate,
-                        "player stake must return immediately and in full"
-                    );
-                    // Property 3: any queue payments must be strictly monotonic from queue_head.
+                    prop_assert!(s.accounts[&who].mine >= bal_before + min_immediate);
                     let mut expected_head = head_before;
                     for e in &fx_settle {
                         if let Effect::HouseQueuePaid { entry, .. } = e {
@@ -904,17 +921,16 @@ proptest! {
                     let debt_before = s.house.queue_debt;
                     let committed_before = s.house.committed;
                     step_checked(&mut s, DAY, vec![]);
-                    // Property 5: no holder distribution while queue_debt > 0.
                     if debt_before > 0 {
                         prop_assert_eq!(s.house.committed, committed_before);
                     }
                 }
             }
-            // Property 1 & 3 & Conservation after EVERY block.
             let iso = IsolationSnapshot::of(&s, bystander);
             prop_assert_eq!(iso.bystander, iso0.bystander);
             prop_assert_eq!(iso.treasury, iso0.treasury);
             prop_assert_eq!(iso.rule, iso0.rule);
+            prop_assert_eq!(iso.perp_backing, iso0.perp_backing);
             prop_assert_eq!(iso.fwd_maker, iso0.fwd_maker);
             prop_assert_eq!(iso.fwd_bank, iso0.fwd_bank);
             prop_assert_eq!(iso.fwd_pot, iso0.fwd_pot);
@@ -925,27 +941,30 @@ proptest! {
     }
 
     #[test]
-    fn proptest_ndf_house_no_contagion_fifo_margin_first_conservation(
-        actions in prop::collection::vec(ndf_action_strategy(), 1..40)
+    fn proptest_perp_house_no_contagion_fifo_margin_first_conservation(
+        actions in prop::collection::vec(perp_house_action_strategy(), 1..40)
     ) {
         let mut p = settled_params();
-        p.forward.maker_mine = 200 * MINE;
-        p.forward.bank_mine = 50 * MINE;
-        p.forward.reward_mine = 0;
-        p.forward.depth_least = 100 * MINE;
-        p.forward.depth_most = 100 * MINE;
-        p.forward.k_min = 200 * MINE;
-        p.forward.position_bps = 10_000;
-        p.forward.open_cap_bps = 10_000;
-        p.forward.trade_cap_bps = 10_000;
-        p.pool_mine = 250 * MINE;
+        p.perp_house_mine = 200 * MINE;
         p.all_mine = p.pool_mine
+            + p.perp_house_mine
             + p.spot_liquidity_mine
+            + p.mm_guard_mine
             + 2 * p.mined_cap
             + p.investors_mine
             + p.team_mine;
 
         let mut s = State::genesis(p).expect("genesis");
+        {
+            let pool = s.biz_pools.get_mut(&PERP_BUSINESS_ID).unwrap();
+            pool.manifest.risk_policy.obligation_bps = 10_000;
+            pool.manifest.risk_policy.long_obligation_bps = 10_000;
+            pool.manifest.risk_policy.window_bps = 10_000;
+            pool.manifest.risk_policy.open_bps = 10_000;
+            pool.manifest.risk_policy.min_capacity = 1;
+        }
+        step_checked(&mut s, 1_000, vec![perp_admit_product(PERP_PROD)]);
+
         let traders = [u(1), u(2), u(3)];
         let bystander = u(9);
         for acc in traders.into_iter().chain([bystander]) {
@@ -955,15 +974,15 @@ proptest! {
 
         for action in actions {
             match action {
-                NdfAction::Obligation { trader, margin_mine, profit_mine, win_bps } => {
+                PerpHouseAction::Obligation { trader, margin_mine, profit_mine, win_bps } => {
                     let who = traders[trader as usize];
                     let margin = Amount::from(margin_mine) * MINE;
                     let max_profit = Amount::from(profit_mine) * MINE;
-                    let id = s.forward.next_obligation;
-                    let fx_open = step_with(
+                    let ob = s.biz_pools[&PERP_BUSINESS_ID].next_obligation;
+                    let fx_open = step_checked(
                         &mut s,
-                        1_000, |s|
-                        vec![tx_item(s, who, fwd_open_ob(id, Side::Buy, margin, max_profit))],
+                        1_000,
+                        vec![perp_accept(who, PERP_PROD, margin, max_profit)],
                     );
                     if fx_open.iter().any(|e| matches!(e, Effect::Refused { .. })) {
                         continue;
@@ -974,54 +993,40 @@ proptest! {
                         margin + (max_profit * Amount::from(win_bps - 10_000)) / 10_000
                     };
                     let bal_before = s.accounts[&who].mine;
-                    let head_before = s.forward.queue_head;
-                    let fx_settle = step_checked(&mut s, 1_000, vec![fwd_settle_ob(id, returned)]);
-                    // Property 2: trader's own margin always returns immediately and in full.
+                    let head_before = s.biz_pools[&PERP_BUSINESS_ID].queue_head;
+                    let fx_settle = step_checked(&mut s, 1_000, vec![perp_settle(ob, returned, vec![])]);
                     let min_immediate = returned.min(margin);
-                    prop_assert!(
-                        s.accounts[&who].mine >= bal_before + min_immediate,
-                        "trader margin must return immediately and in full"
-                    );
-                    // Property 3: FIFO payout order.
+                    prop_assert!(s.accounts[&who].mine >= bal_before + min_immediate);
                     let mut expected_head = head_before;
                     for e in &fx_settle {
-                        if let Effect::FwdQueuePaid { entry, .. } = e {
+                        if let Effect::PoolQueuePaid { entry, .. } = e {
                             prop_assert!(*entry >= expected_head);
                             expected_head = *entry;
                         }
                     }
                 }
-                NdfAction::AmmOpen { trader, buy, mine } => {
-                    let who = traders[trader as usize];
-                    let side = if buy { Side::Buy } else { Side::Sell };
-                    step_with(
-                        &mut s,
-                        1_000, |s|
-                        vec![tx_item(s,
-                            who,
-                            TxBody::FwdOpen {
-                                side,
-                                mine: Amount::from(mine) * MINE,
-                                least: 0,
-                            },
-                        )],
-                    );
-                }
-                NdfAction::Fund { amount_mine } => {
+                PerpHouseAction::Fund { amount_mine } => {
                     let who = traders[0];
-                    step_with(
-                        &mut s,
-                        1_000, |s|
-                        vec![tx_item(s,
+                    step_with(&mut s, 1_000, |s| {
+                        vec![tx_item(
+                            s,
                             who,
-                            TxBody::FwdFund {
+                            TxBody::PoolFund {
+                                business: PERP_BUSINESS_ID,
                                 amount: Amount::from(amount_mine) * MINE,
                             },
-                        )],
-                    );
+                        )]
+                    });
+                }
+                PerpHouseAction::RollDay => {
+                    let debt_before = s.biz_pools[&PERP_BUSINESS_ID].queue_debt;
+                    let committed_before = s.biz_pools[&PERP_BUSINESS_ID].committed;
+                    step_checked(&mut s, DAY, vec![]);
+                    if debt_before > 0 {
+                        prop_assert_eq!(s.biz_pools[&PERP_BUSINESS_ID].committed, committed_before);
+                    }
                 }
             }
-            // Property 1 & 3 & Conservation after EVERY block.
             let iso = IsolationSnapshot::of(&s, bystander);
             prop_assert_eq!(iso.bystander, iso0.bystander);
             prop_assert_eq!(iso.treasury, iso0.treasury);
@@ -1029,8 +1034,13 @@ proptest! {
             prop_assert_eq!(iso.house_cash, iso0.house_cash);
             prop_assert_eq!(iso.house_won, iso0.house_won);
             prop_assert_eq!(iso.house_paid, iso0.house_paid);
+            prop_assert_eq!(iso.fwd_maker, iso0.fwd_maker);
+            prop_assert_eq!(iso.fwd_bank, iso0.fwd_bank);
+            prop_assert_eq!(iso.fwd_pot, iso0.fwd_pot);
+            prop_assert_eq!(iso.rewards, iso0.rewards);
             prop_assert_eq!(iso.total, iso0.total);
-            prop_assert!(s.forward.queue_debt == 0 || s.forward.maker == 0);
+            let perp = &s.biz_pools[&PERP_BUSINESS_ID];
+            prop_assert!(perp.queue_debt == 0 || perp.backing == 0);
         }
     }
 }

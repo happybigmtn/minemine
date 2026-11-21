@@ -941,7 +941,7 @@ pub struct State {
     /// Mining shares of hours not yet final, by epoch and account.
     pub shares: Map<(u64, AccountId), Share>,
     /// The balances of the rule-bound accounts, by `RuleAccount::index`.
-    pub rule: [Amount; 11],
+    pub rule: [Amount; 12],
     /// Mining.
     pub mining: Mining,
     /// The prologue's latches.
@@ -1068,6 +1068,8 @@ pub struct State {
     pub spot_limits: Map<(crate::types::SpotAsset, AccountId), crate::spot::SpotLimit>,
     /// Spot swap orders queued in the block being applied. Empty between blocks.
     pub spot_batch: Vec<crate::spot::SpotOrder>,
+    /// Rule-bound market-maker rebalancing guard state (`mm_guard.rs`, D-307; leaf `kG`).
+    pub mm_guard: crate::mm_guard::MmGuardState,
 }
 
 impl State {
@@ -1090,12 +1092,14 @@ impl State {
             return Err("the project's named keys must all differ");
         }
         let supply = Supply {
-            // The NDF/TRADE house pool, the spot AMM liquidity, the EDGE house bank's allocation,
-            // the investors' share and the team's share are issued at genesis (D-304 revised:
-            // 35M + 25M + 40M + 300M + 300M = 700M). The public's 300M share is not a balance: it
-            // is the mining schedule's 150M cap and the treasury's equal credit (`mined_cap`).
+            // D-304 + D-307 genesis issued: 10M NDF passive AMM + 35M PERP house + 10M spot seeds
+            // + 5M MM guard + 40M EDGE house + 300M investors + 300M team = 700M. The public's
+            // 300M share is not a balance: it is the mining schedule's 150M cap + 150M treasury
+            // equal credit.
             genesis: params.pool_mine
+                + params.perp_house_mine
                 + params.spot_liquidity_mine
+                + params.mm_guard_mine
                 + params.house.allocation
                 + params.investors_mine
                 + params.team_mine,
@@ -1115,7 +1119,7 @@ impl State {
             supply,
             accounts,
             shares: Map::new(),
-            rule: [0; 11],
+            rule: [0; 12],
             mining: Mining::default(),
             opened: Opened::default(),
             budgets: DayBudgets::default(),
@@ -1191,11 +1195,14 @@ impl State {
             spot_lp: Map::new(),
             spot_limits: Map::new(),
             spot_batch: Vec::new(),
+            mm_guard: crate::mm_guard::MmGuardState::default(),
             params,
         };
         crate::forward::genesis(&mut state);
         crate::house::genesis(&mut state);
+        crate::perp::genesis(&mut state);
         state.rule_add(RuleAccount::Liquidity, state.params.spot_liquidity_mine);
+        state.rule_add(RuleAccount::MarketMaker, state.params.mm_guard_mine);
         state.rule_add(RuleAccount::Investors, state.params.investors_mine);
         state.rule_add(RuleAccount::Team, state.params.team_mine);
         Ok(state)

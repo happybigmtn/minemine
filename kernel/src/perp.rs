@@ -15,19 +15,183 @@
 //! liquidation and expiry drains, and keeps the `starved` count the admission-stop rule reads.
 
 use crate::biz::{
-    self, AcceptTerms, AttributionFormat, ClaimStyle, FeeLeg, IssuanceBasis, IssuanceTiming,
-    PayeeRef, PoolManifest, ProductEntry, ShareRule,
+    self, AcceptTerms, AssetKind, AttributionFormat, Cadence, ClaimStyle, CompartmentId,
+    CustodyEntry, CustodyMap, DistributionRule, EligibilityRule, EmergencyRights, FeeLeg,
+    IssuanceBasis, IssuanceRule, IssuanceTiming, Lifecycle, OwnershipAsset, PayeeRef,
+    PoolAuthority, PoolLedger, PoolManifest, PoolState, ProductEntry, ProductRegistry, Rate,
+    RegistryRule, RevenueSource, RiskPolicy, ShareRule, TierEdge,
 };
 use crate::effect::{Effect, Refusal};
+use crate::input::Authority;
 use crate::num::{add, checked_mul_div, mul_div, part, sub, Amount, BPS};
 use crate::state::State;
-use crate::types::{AccountId, BusinessId, ProductId};
+use crate::types::{AccountId, Asset, BusinessId, ProductId, SpotAsset};
 use crate::underlier::{
-    admission_passed, underlier_state, AdmissionRecord, DailySample, FillSide, HeadQuote,
-    LiabilityBound, ListingState, Mark, MarkTransform, NdfManifest, NdfObservation, SampleSource,
-    StaleLiqPolicy, Stat, UnderlierSpec, UnderlierState, NDF_UNDERLIER_ID,
+    admission_passed, spot_underlier_id, spot_underlier_state, underlier_state, AdmissionRecord,
+    DailySample, FillSide, HeadQuote, LiabilityBound, ListingState, Mark, MarkTransform,
+    NdfManifest, NdfObservation, SampleSource, StaleLiqPolicy, Stat, UnderlierSpec, UnderlierState,
+    NDF_UNDERLIER_ID,
 };
 use std::collections::VecDeque;
+
+/// Canonical business pool id for the PERP bankruptcy-remote house vault (D-307).
+pub const PERP_BUSINESS_ID: BusinessId = crate::types::PERP_BUSINESS_ID;
+
+/// Which passive AMM underlier a PERP listing prices against (D-307).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PerpUnderlier {
+    /// The passive MINE/USDC NDF AMM (`forward.rs`).
+    #[default]
+    Ndf,
+    /// A delivered drop-token/MINE spot AMM (`spot.rs`: EDGE, RAKE, MYTH, or PERP against MINE).
+    Spot(SpotAsset),
+}
+
+/// Initializes the canonical PERP bankruptcy-remote house pool (`PERP_BUSINESS_ID = BusinessId(4)`)
+/// at genesis with `s.params.perp_house_mine` (35,000,000 MINE under D-307).
+///
+/// Properties:
+/// - Sole trading house under D-307 (NDF and SPOT are pure passive AMMs).
+/// - Transferable ownership asset (`PERP`), enabling the `PERP/MINE` spot pool.
+/// - `IssuanceTiming::AtSettle` + `IssuanceBasis::SettledLoss` (1:1 PERP issued to losers:
+///   losing to the house makes you an owner).
+/// - Daily closes with tiered principal protection (`0% < 10M`, `50% < 35M`, `100% >= 35M`,
+///   protected floor `2M`, scaled down proportionally in small test fixtures).
+pub(crate) fn genesis(s: &mut State) {
+    let backing = s.params.perp_house_mine;
+    if backing == 0 {
+        return;
+    }
+    let full = 35_000_000 * crate::MINE;
+    let (floor, tier2, tier3, min_capacity) = if backing >= full {
+        (
+            2_000_000 * crate::MINE,
+            10_000_000 * crate::MINE,
+            backing,
+            250_000 * crate::MINE,
+        )
+    } else {
+        let floor = (backing / 10).max(1);
+        let tier2 = (backing / 3).max(floor + 1);
+        let tier3 = backing.max(tier2 + 1);
+        let min_cap = (backing / 100).max(1);
+        (floor, tier2, tier3, min_cap)
+    };
+    let products = vec![
+        ProductId(1),
+        ProductId(2),
+        ProductId(3),
+        ProductId(4),
+        ProductId(5),
+    ];
+    let mut revenue_sources = vec![RevenueSource::Grant];
+    for &product in &products {
+        revenue_sources.push(RevenueSource::ObligationFees { product });
+        revenue_sources.push(RevenueSource::ObligationNet { product });
+    }
+    let manifest = PoolManifest {
+        business_id: PERP_BUSINESS_ID,
+        policy_version: 1,
+        keep_versions: 1,
+        revenue_sources,
+        custody_accounts: CustodyMap {
+            entries: vec![
+                CustodyEntry {
+                    compartment: CompartmentId::Vault,
+                    asset: Asset::Mine,
+                    owner: None,
+                },
+                CustodyEntry {
+                    compartment: CompartmentId::Claims,
+                    asset: Asset::Mine,
+                    owner: None,
+                },
+                CustodyEntry {
+                    compartment: CompartmentId::Distribution,
+                    asset: Asset::Mine,
+                    owner: None,
+                },
+                CustodyEntry {
+                    compartment: CompartmentId::Escrow,
+                    asset: Asset::Mine,
+                    owner: None,
+                },
+                CustodyEntry {
+                    compartment: CompartmentId::Payable,
+                    asset: Asset::Mine,
+                    owner: Some(s.params.keys.treasury),
+                },
+            ],
+        },
+        ownership_asset: OwnershipAsset {
+            kind: AssetKind::EconomicOnly,
+            transferable: true,
+        },
+        issuance_rule: IssuanceRule {
+            timing: IssuanceTiming::AtSettle,
+            basis: IssuanceBasis::SettledLoss,
+            rate: Rate { num: 1, den: 1 },
+            curve: None,
+        },
+        eligibility_rule: EligibilityRule {
+            delay_closes: 1,
+            staking_required: false,
+        },
+        distribution_rule: DistributionRule {
+            floor,
+            share: ShareRule::Tiered(vec![
+                TierEdge {
+                    from: 0,
+                    rate: Rate { num: 0, den: 1 },
+                },
+                TierEdge {
+                    from: tier2,
+                    rate: Rate { num: 1, den: 2 },
+                },
+                TierEdge {
+                    from: tier3,
+                    rate: Rate { num: 1, den: 1 },
+                },
+            ]),
+            cadence: Cadence::Daily,
+            min_sharing: 1_000 * crate::MINE,
+        },
+        risk_policy: RiskPolicy {
+            obligation_bps: 200,
+            long_obligation_bps: 200,
+            window_bps: 1_000,
+            open_bps: 5_000,
+            window_ms: 3_600_000,
+            min_capacity,
+        },
+        product_registry: ProductRegistry {
+            rule: RegistryRule::Allowlist(products),
+            products: Vec::new(),
+        },
+        lifecycle: Lifecycle {
+            state: PoolState::Active,
+            proposed_ms: s.time_ms,
+            qualified_ms: s.time_ms,
+            activated_ms: s.time_ms,
+        },
+        authority: PoolAuthority {
+            admin: Authority::AccountKey,
+            funder: s.params.keys.treasury,
+            notice_epochs: s.params.day_epochs.min(24),
+            emergency: EmergencyRights {
+                may_pause_obligations: true,
+                may_wind_down: true,
+            },
+        },
+    };
+    let ledger = PoolLedger {
+        manifest,
+        backing,
+        allocation: backing,
+        ..PoolLedger::default()
+    };
+    s.biz_pools.insert(PERP_BUSINESS_ID, ledger);
+}
 
 /// D-224 launch bounds enforced at listing admission and re-admission.
 /// P4: ±45 bps live band ceiling or median-7 daily-close fallback.
@@ -81,7 +245,12 @@ fn d224_share_ok(share: &ShareRule) -> bool {
 
 /// Checks every D-224 (as amended) launch bound against the listing manifest, product rules,
 /// and hosting pool manifest before admission or re-admission.
-fn d224_bounds_ok(manifest: &NdfManifest, rules: &PerpRules, pool: &PoolManifest) -> bool {
+fn d224_bounds_ok(
+    source: PerpUnderlier,
+    manifest: &NdfManifest,
+    rules: &PerpRules,
+    pool: &PoolManifest,
+) -> bool {
     let transform_ok = match manifest.transform {
         MarkTransform::BandedLive { band_bps } => band_bps > 0 && band_bps <= D224_MAX_BAND_BPS,
         MarkTransform::WindowedStat {
@@ -101,6 +270,12 @@ fn d224_bounds_ok(manifest: &NdfManifest, rules: &PerpRules, pool: &PoolManifest
             && max_win > 0
             && max_win <= D224_MAX_WIN
     );
+    let cutoff_ok = match source {
+        PerpUnderlier::Ndf => {
+            manifest.expiry_admission_cutoff >= D224_MIN_CUTOFF_DAYS && rules.force_close_at_cutoff
+        }
+        PerpUnderlier::Spot(_) => true,
+    };
     let risk = &pool.risk_policy;
     let dist = &pool.distribution_rule;
     transform_ok
@@ -111,8 +286,7 @@ fn d224_bounds_ok(manifest: &NdfManifest, rules: &PerpRules, pool: &PoolManifest
         && manifest.max_leverage <= D224_MAX_LEVERAGE
         && rules.admission_stop_trigger >= D224_MIN_STOP_TRIGGER
         && rules.min_position_margin >= D224_MIN_MARGIN
-        && manifest.expiry_admission_cutoff >= D224_MIN_CUTOFF_DAYS
-        && rules.force_close_at_cutoff
+        && cutoff_ok
         && dist.floor >= D224_MIN_FLOOR
         && d224_share_ok(&dist.share)
         && risk.min_capacity >= D224_MIN_CAPACITY
@@ -227,9 +401,10 @@ pub struct PerpRules {
 pub struct PerpMarket {
     /// The business pool the listing lives in — every market names the same one.
     pub business: BusinessId,
-    /// The underlier adapter id (`NDF_UNDERLIER_ID`); the launch listing's `ProductId` equals
-    /// it, and later listings bind the same underlier under their own product ids.
+    /// The underlier adapter id (`NDF_UNDERLIER_ID` or `spot_underlier_id(asset)`).
     pub underlier: u32,
+    /// Which passive AMM underlier this listing reads (`Ndf` or `Spot(asset)`; D-307).
+    pub source: PerpUnderlier,
     /// The listing manifest the admission record was computed from — every field [OPEN].
     pub manifest: NdfManifest,
     /// The record the listing was admitted under — frozen; positions pin
@@ -377,12 +552,36 @@ pub enum PerpCall {
         /// `ProductEntry` for provenance; the kernel does no hashing of its own.
         rules_hash: [u8; 32],
     },
+    /// Admit a leveraged SPOT-underlier listing (D-307): references an active delivered SPOT
+    /// pair (`EDGE/MINE`, `RAKE/MINE`, `MYTH/MINE`, `PERP/MINE`), perpetual (`contract = 0`).
+    AdmitSpotListing {
+        /// The business pool (canonically `PERP_BUSINESS_ID`).
+        business: BusinessId,
+        /// The product id the listing takes.
+        product: ProductId,
+        /// The delivered spot asset paired with MINE.
+        asset: SpotAsset,
+        /// The listing manifest — every value explicit.
+        manifest: NdfManifest,
+        /// The product-layer rules.
+        rules: PerpRules,
+        /// Authority provenance hash stored on `ProductEntry`.
+        rules_hash: [u8; 32],
+    },
     /// Re-admit a degraded listing: a fresh `admission_passed` over a fresh record, exactly
     /// as for initial admission (§6.5).
     Readmit {
         /// The listing.
         product: ProductId,
     },
+}
+
+/// Builds the `UnderlierSpec` matching `mkt.source` (`Ndf` or `Spot(asset)`).
+fn spec_of(mkt: &PerpMarket, s: &State) -> UnderlierSpec {
+    match mkt.source {
+        PerpUnderlier::Ndf => UnderlierSpec::ndf(&mkt.manifest, s),
+        PerpUnderlier::Spot(asset) => UnderlierSpec::spot(asset, &mkt.manifest, s),
+    }
 }
 
 // ===============================================================================================
@@ -439,6 +638,45 @@ fn head_window_of(manifest: &NdfManifest) -> usize {
 /// `mkt.samples`/`mkt.head_quotes`/`mkt.seen` instead of an in-memory tracker. A restart
 /// loses nothing — the leaf is the tracker.
 fn merge_windows(s: &State, mkt: &mut PerpMarket, head_fx: &[Effect]) {
+    if let PerpUnderlier::Spot(asset) = mkt.source {
+        let live_price = s
+            .spot_pools
+            .get(&asset)
+            .filter(|p| p.active)
+            .and_then(crate::spot::spot_price);
+        if let Some(price) = live_price {
+            if !mkt.seen {
+                mkt.seen = true;
+                mkt.samples.push(DailySample {
+                    day: s.day,
+                    price,
+                    height: s.height,
+                    gap_filled: false,
+                });
+            } else if mkt.samples.last().is_none_or(|last| last.day < s.day) {
+                mkt.samples.push(DailySample {
+                    day: s.day,
+                    price,
+                    height: s.height,
+                    gap_filled: false,
+                });
+                while mkt.samples.len() > 30 {
+                    mkt.samples.remove(0);
+                }
+            }
+            let head_window = head_window_of(&mkt.manifest);
+            if head_window > 0 {
+                mkt.head_quotes.push(HeadQuote {
+                    height: s.height,
+                    price,
+                });
+                while mkt.head_quotes.len() > head_window {
+                    mkt.head_quotes.remove(0);
+                }
+            }
+        }
+        return;
+    }
     let events = head_forward_effects(head_fx);
     let f = &s.forward;
     // `Observer::observe`'s `samples` maintenance, verbatim over the leaf's VecDeque-shaped
@@ -537,6 +775,56 @@ fn merge_windows(s: &State, mkt: &mut PerpMarket, head_fx: &[Effect]) {
 /// same authoritative set `Observer::observe` produces, minus its in-memory `latest`
 /// (§4.1's table: every forward row, the standing `Settled` records, the derived reads).
 fn observation_of(s: &State, mkt: &PerpMarket, events: Vec<Effect>) -> NdfObservation {
+    if let PerpUnderlier::Spot(asset) = mkt.source {
+        let pool = s.spot_pools.get(&asset);
+        let live_price = pool.filter(|p| p.active).and_then(crate::spot::spot_price);
+        let live = live_price.is_some();
+        let reference = mkt
+            .samples
+            .last()
+            .map(|d| d.price)
+            .or(live_price)
+            .unwrap_or(0);
+        return NdfObservation {
+            height: s.height,
+            contract: 0,
+            open: live,
+            day: s.day,
+            opened_day: 0,
+            started: live,
+            floor: 0,
+            set: 0,
+            listed: reference,
+            pool_buy: 0,
+            pool_sell: 0,
+            pot: 0,
+            sets: 0,
+            pool_in: pool.map_or(0, |p| p.mine_reserve),
+            owed: 0,
+            day_units: 0,
+            day_mine: 0,
+            prices: mkt.samples.iter().map(|d| d.price).collect(),
+            samples: mkt.samples.clone(),
+            head_quotes: mkt.head_quotes.clone(),
+            last_price: 0,
+            last_floor: 0,
+            last_set: 0,
+            depth_due: 0,
+            depth_slice: 0,
+            step_due: false,
+            step_days: 0,
+            steps: 0,
+            doubled: false,
+            bank: crate::state::FwdBank::default(),
+            ending_done: false,
+            settled: Vec::new(),
+            events: Vec::new(),
+            live,
+            live_price,
+            reference,
+            underlier: spot_underlier_state(s, asset),
+        };
+    }
     let f = &s.forward;
     let live = s.forward_live();
     NdfObservation {
@@ -851,7 +1139,7 @@ fn terminate(
     let accrued = accrued_of(mkt, &pos, ob.locked, s.height);
     let returned = settle_return(conv, ob.locked, ob.worst, accrued, &pos, exit);
     let fees = fee_legs(conv, mkt, ob.locked, ob.worst, returned);
-    let spec = UnderlierSpec::ndf(&mkt.manifest, s);
+    let spec = spec_of(mkt, s);
     let settled_basis = match exit_spread_mode {
         ExitSpread::Charged => add(ob.basis, exit_spread(&spec, pos.notional)),
         ExitSpread::None => ob.basis,
@@ -984,11 +1272,11 @@ fn open(
     if !issuance_ok(s, &mkt) {
         return Err(Refusal::PerpShut);
     }
-    let spec = UnderlierSpec::ndf(&mkt.manifest, s);
+    let spec = spec_of(&mkt, s);
     // New positions bind the contract that is live now — a stale pointer means the market's
     // clock has not rolled yet and the listing is not `Active` here either. Continuous G3
     // depth must also hold at open time.
-    if mkt.live_contract != s.forward.contract
+    if (mkt.source == PerpUnderlier::Ndf && mkt.live_contract != s.forward.contract)
         || !spec.accepts_new_positions(s)
         || !crate::underlier::g3_depth(&spec, s)
     {
@@ -1089,7 +1377,7 @@ fn close(
     if conv_of(&mkt).is_none() || mkt.rules.issuance.is_none() {
         return Err(Refusal::PerpShut);
     }
-    let spec = UnderlierSpec::ndf(&mkt.manifest, s);
+    let spec = spec_of(&mkt, s);
     let obs = observation_of(s, &mkt, Vec::new());
     let mark = spec.risk_mark(&obs, s.height);
     let (exit, exit_spread_mode) = if spec.contract_settled(&obs, pos.contract) {
@@ -1163,7 +1451,7 @@ fn restructure(
     if matches!(plan, Restructure::Increase { .. }) && !mkt.rules.allow_increase {
         return Err(Refusal::PerpShut);
     }
-    let spec = UnderlierSpec::ndf(&mkt.manifest, s);
+    let spec = spec_of(&mkt, s);
     let obs = observation_of(s, &mkt, Vec::new());
     if spec.contract_settled(&obs, pos.contract) {
         return Err(Refusal::PerpShut);
@@ -1171,7 +1459,7 @@ fn restructure(
     // Issue 05: restructuring re-accepts an obligation and cannot bypass a degraded,
     // admission-stopped, below-depth, stale-contract, or past-cutoff listing.
     if mkt.state != ListingState::Active
-        || mkt.live_contract != s.forward.contract
+        || (mkt.source == PerpUnderlier::Ndf && mkt.live_contract != s.forward.contract)
         || !spec.accepts_new_positions(s)
         || !crate::underlier::g3_depth(&spec, s)
     {
@@ -1441,6 +1729,25 @@ pub(crate) fn admin(
             s,
             *business,
             *product,
+            PerpUnderlier::Ndf,
+            manifest,
+            rules,
+            *rules_hash,
+            item,
+            fx,
+        ),
+        PerpCall::AdmitSpotListing {
+            business,
+            product,
+            asset,
+            manifest,
+            rules,
+            rules_hash,
+        } => admit(
+            s,
+            *business,
+            *product,
+            PerpUnderlier::Spot(*asset),
             manifest,
             rules,
             *rules_hash,
@@ -1451,13 +1758,15 @@ pub(crate) fn admin(
     }
 }
 
-/// A listing's admission (§7.2): every gate of `check_admission` must pass; the pool's
-/// `AdmitProduct` registers the entry and the market leaf is written — all or nothing.
+/// A listing's admission (§7.2, extended in D-307 for SPOT underliers): every gate of
+/// `check_admission` must pass; the pool's `AdmitProduct` registers the entry and the market leaf
+/// is written — all or nothing.
 #[allow(clippy::too_many_arguments)]
 fn admit(
     s: &mut State,
     business: BusinessId,
     product: ProductId,
+    source: PerpUnderlier,
     manifest: &NdfManifest,
     rules: &PerpRules,
     rules_hash: [u8; 32],
@@ -1496,10 +1805,17 @@ fn admit(
     }
     // D-224 (as amended): enforce launch bounds on the listing manifest, product rules, and
     // hosting pool manifest at admission rather than leaving them to fixtures alone.
-    if !d224_bounds_ok(manifest, rules, &pool.manifest) {
+    if !d224_bounds_ok(source, manifest, rules, &pool.manifest) {
         return Err(Refusal::PoolAdmission);
     }
-    let spec = UnderlierSpec::ndf(manifest, s);
+    let spec = match source {
+        PerpUnderlier::Ndf => UnderlierSpec::ndf(manifest, s),
+        PerpUnderlier::Spot(asset) => UnderlierSpec::spot(asset, manifest, s),
+    };
+    let underlier = match source {
+        PerpUnderlier::Ndf => NDF_UNDERLIER_ID,
+        PerpUnderlier::Spot(asset) => spot_underlier_id(asset),
+    };
     // G8: `committed` is the sum of other listings' `market_budget` on this pool.
     let committed: Amount = s
         .perp_markets
@@ -1527,7 +1843,8 @@ fn admit(
     )?;
     let mut mkt = PerpMarket {
         business,
-        underlier: NDF_UNDERLIER_ID,
+        underlier,
+        source,
         manifest: *manifest,
         record: spec.admission,
         rules: *rules,
@@ -1575,11 +1892,11 @@ fn readmit(
     if conv_of(&mkt).is_none() || !issuance_ok(s, &mkt) {
         return Err(Refusal::PoolAdmission);
     }
-    let spec = UnderlierSpec::ndf(&mkt.manifest, s);
+    let spec = spec_of(&mkt, s);
     let Some(pool) = s.biz_pools.get(&mkt.business) else {
         return Err(Refusal::NoSuchPool);
     };
-    if !d224_bounds_ok(&mkt.manifest, &mkt.rules, &pool.manifest) {
+    if !d224_bounds_ok(mkt.source, &mkt.manifest, &mkt.rules, &pool.manifest) {
         return Err(Refusal::PoolAdmission);
     }
     let committed: Amount = s
@@ -1592,7 +1909,8 @@ fn readmit(
     }
     // Roll the pointer the same rule the clock keeps (§7.4): only while no bound positions
     // remain, and only onto the underlier's own current contract.
-    if underlier_state(s) == UnderlierState::Open
+    if mkt.source == PerpUnderlier::Ndf
+        && underlier_state(s) == UnderlierState::Open
         && mkt.live_contract != s.forward.contract
         && !s
             .perp_open
@@ -1629,7 +1947,7 @@ pub(crate) fn clock(s: &mut State, fx: &mut Vec<Effect>) {
     for product in products {
         let mut mkt = s.perp_markets.get(&product).cloned().unwrap();
         merge_windows(s, &mut mkt, &head_fx);
-        let spec = UnderlierSpec::ndf(&mkt.manifest, s);
+        let spec = spec_of(&mkt, s);
         let events = head_forward_effects(&head_fx);
         let obs = observation_of(s, &mkt, events);
         let mark = spec.risk_mark(&obs, s.height);
@@ -1637,7 +1955,8 @@ pub(crate) fn clock(s: &mut State, fx: &mut Vec<Effect>) {
             mkt.last_mark = mark;
         }
         // §7.4: `live_contract` moves forward only while no bound positions remain.
-        if obs.underlier == UnderlierState::Open
+        if mkt.source == PerpUnderlier::Ndf
+            && obs.underlier == UnderlierState::Open
             && mkt.live_contract != obs.contract
             && !s
                 .perp_open

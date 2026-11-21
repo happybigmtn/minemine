@@ -37,6 +37,7 @@ pub mod keys;
 mod ledger;
 mod market;
 mod mining;
+pub mod mm_guard;
 pub mod num;
 pub mod owners;
 pub mod params;
@@ -62,6 +63,7 @@ pub use input::{
 };
 pub use keys::{Authoriser, KeyRing, Prompted, SessionKey};
 pub use mining::FIRST_CHECK_MINUTES;
+pub use mm_guard::{MmGuardParams, MmGuardState, MmVenue, MmVenueState};
 pub use num::Amount;
 pub use owners::{OwnerChange, OwnerSet, Pending};
 pub use params::{
@@ -74,7 +76,7 @@ pub use state::{
     Settled, SharedRound, Stake, State,
 };
 pub use types::{
-    AccountId, Asset, BusinessId, GameId, Lobby, Owner, Payee, PlaceHolder, ProductId,
-    RuleAccount, Side, SpotAsset, SpotSide, TableId, TableKind,
+    AccountId, Asset, BusinessId, GameId, Lobby, Owner, Payee, PlaceHolder, ProductId, RuleAccount,
+    Side, SpotAsset, SpotSide, TableId, TableKind, PERP_BUSINESS_ID,
 };
 pub use vault::{Settlement, Vault, VaultSnapshot, VaultStatus};

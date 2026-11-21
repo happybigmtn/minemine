@@ -269,7 +269,9 @@ pub(crate) fn price(s: &State, body: &TxBody) -> Result<(u8, Cost), Refusal> {
         } => {
             let spend = match side {
                 crate::types::SpotSide::SellMine => *amount,
-                crate::types::SpotSide::SellToken => crate::spot::tokens_in_mine(s, *asset, *amount),
+                crate::types::SpotSide::SellToken => {
+                    crate::spot::tokens_in_mine(s, *asset, *amount)
+                }
             };
             (TRADE, Cost::spend(spend))
         }

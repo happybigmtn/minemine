@@ -201,19 +201,16 @@ fn genesis_is_the_first_block_of_the_design() {
         (s.pool.mine, s.pool.embers, s.bank.embers, s.incentives),
         (0, 0, 0, 0)
     );
-    assert_eq!(
-        s.rule_balance(mine_kernel::RuleAccount::MarketReserve),
-        21 * m
-    );
-    // The maker's 10.5 million: 350,000 in the pot as the first pool's sets, the rest held.
+    assert_eq!(s.rule_balance(mine_kernel::RuleAccount::MarketReserve), m);
+    // The maker's 7 million: 350,000 in the pot as the first pool's sets, the rest held.
     let f = &s.forward;
     assert_eq!(
         (f.maker + f.pot, f.pot, f.bank.mine, s.rewards),
         (
-            10_500_000 * mine_kernel::MINE,
+            7_000_000 * mine_kernel::MINE,
             350_000 * mine_kernel::MINE,
-            1_750_000 * mine_kernel::MINE,
-            1_750_000 * mine_kernel::MINE,
+            1_000_000 * mine_kernel::MINE,
+            1_000_000 * mine_kernel::MINE,
         )
     );
     assert!(s.accounts.values().all(|a| a.mine == 0 && a.embers == 0));

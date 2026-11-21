@@ -79,17 +79,27 @@ pub struct GameId(pub u32);
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct BusinessId(pub u32);
 
+/// Canonical business pool id for the PERP bankruptcy-remote house vault (D-307).
+/// Active at genesis with 35,000,000 MINE backing and transferable PERP ownership units.
+pub const PERP_BUSINESS_ID: BusinessId = BusinessId(4);
+
 /// A product's number inside a business pool's registry (spec §1.8).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ProductId(pub u32);
 
-/// A drop token traded spot against MINE (`docs/build/TRADE-SPOT-MARKETS.md`).
+/// A drop token traded spot against MINE (`docs/build/TRADE-SPOT-MARKETS.md`, D-307).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum SpotAsset {
     /// EDGE (Drop 02 house shares, `house_edge`).
     Edge,
-    /// A business pool's ownership token (e.g. RAKE = `BusinessId(2)`, MYTH = `BusinessId(3)`).
+    /// A business pool's ownership token (RAKE = `BusinessId(2)`, MYTH = `BusinessId(3)`,
+    /// PERP = `BusinessId(4)`).
     Biz(BusinessId),
+}
+
+impl SpotAsset {
+    /// Canonical PERP house ownership token paired with MINE (`PERP/MINE`, D-307).
+    pub const PERP: SpotAsset = SpotAsset::Biz(PERP_BUSINESS_ID);
 }
 
 /// Direction of a spot market swap or limit order against MINE.
@@ -160,8 +170,8 @@ pub enum RuleAccount {
     Bots,
     /// The market's reserve, stored for the crossing.
     MarketReserve,
-    /// The protocol's spot AMM liquidity: 2.5% (25M MINE) at genesis seeding EDGE/MINE,
-    /// RAKE/MINE and MYTH/MINE (D-304 revised), plus what remains of the pool after crossing.
+    /// The protocol's spot AMM liquidity: 1.0% (10M MINE) at genesis seeding EDGE/MINE,
+    /// RAKE/MINE, MYTH/MINE and PERP/MINE (D-307), plus what remains of the pool after crossing.
     Liquidity,
     /// The investors' share of the first block: 30% (300M) of all MINE (D-304 revised). No rule
     /// spends it yet; on this network nothing can.
@@ -169,11 +179,15 @@ pub enum RuleAccount {
     /// The team's share of the first block: 30% (300M) of all MINE (D-304 revised). The
     /// tournaments' house bots are funded from it; no rule spends it yet.
     Team,
+    /// The rule-bound market-maker rebalancing guard: 0.5% (5M MINE) at genesis from the 10%
+    /// market-making and liquidity bucket (D-307). May only trade counter-trend against SPOT or
+    /// NDF pools within published deviation thresholds and per-window budget caps.
+    MarketMaker,
 }
 
 impl RuleAccount {
     /// Every rule-bound account, in the order their balances are stored.
-    pub const ALL: [RuleAccount; 11] = [
+    pub const ALL: [RuleAccount; 12] = [
         RuleAccount::Places,
         RuleAccount::PlacesStore,
         RuleAccount::Bench,
@@ -185,6 +199,7 @@ impl RuleAccount {
         RuleAccount::Liquidity,
         RuleAccount::Investors,
         RuleAccount::Team,
+        RuleAccount::MarketMaker,
     ];
 
     /// This account's position in `ALL`.
@@ -201,6 +216,7 @@ impl RuleAccount {
             RuleAccount::Liquidity => 8,
             RuleAccount::Investors => 9,
             RuleAccount::Team => 10,
+            RuleAccount::MarketMaker => 11,
         }
     }
 }

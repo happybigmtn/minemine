@@ -156,8 +156,8 @@ pub(crate) fn tokens_in_mine(s: &State, asset: SpotAsset, tokens: Amount) -> Amo
     }
 }
 
-/// Total dormant tokens of `asset` currently escrowed across its spot pool, resting limits, and
-/// in-flight batch orders.
+/// Total dormant tokens of `asset` currently escrowed across its spot pool, resting limits,
+/// in-flight batch orders, and the rule-bound MM guard's dormant inventory.
 pub fn escrowed_tokens(s: &State, asset: SpotAsset) -> Amount {
     let mut total = s.spot_pools.get(&asset).map_or(0, |p| p.token_reserve);
     for ((a, _), lim) in &s.spot_limits {
@@ -172,6 +172,9 @@ pub fn escrowed_tokens(s: &State, asset: SpotAsset) -> Amount {
         {
             total = add(total, o.amount);
         }
+    }
+    if let Some(&mm_tok) = s.mm_guard.spot_inventory.get(&asset) {
+        total = add(total, mm_tok);
     }
     total
 }
@@ -770,6 +773,83 @@ pub fn quote_swap(
             let (h, l) = split_mine_fee(gross, pool.fee_bps, pool.holder_fee_bps);
             let net_out = gross.checked_sub(add(h, l))?;
             Some((net_out, h, l))
+        }
+    }
+}
+
+/// Immediate counter-trend rebalancing trade executed by the rule-bound MM guard (`mm_guard.rs`).
+///
+/// - `SellMine`: debits `amount` MINE from `RuleAccount::MarketMaker`, swaps against `pool`,
+///   routes holder/LP fees identically to normal swaps, and stores acquired tokens in dormant
+///   `mm_guard.spot_inventory[asset]` (preserving active `supply` and `k` monotonicity). Returns
+///   `(mine_spent, tokens_acquired)`.
+/// - `SellToken`: sells `amount` dormant tokens from `mm_guard.spot_inventory[asset]` into `pool`,
+///   credits net MINE back to `RuleAccount::MarketMaker`, and routes holder/LP fees. Returns
+///   `(gross_mine_notional, tokens_sold)`.
+pub(crate) fn mm_rebalance(
+    s: &mut State,
+    asset: SpotAsset,
+    side: SpotSide,
+    amount: Amount,
+    fx: &mut Vec<Effect>,
+) -> Result<(Amount, Amount), Refusal> {
+    if amount == 0 {
+        return Err(Refusal::MmGuardBound);
+    }
+    let pool = s
+        .spot_pools
+        .get(&asset)
+        .copied()
+        .ok_or(Refusal::MmGuardBound)?;
+    let Some((out, holder_fee, lp_fee)) = quote_swap(&pool, side, amount) else {
+        return Err(Refusal::MmGuardBound);
+    };
+    if out == 0 {
+        return Err(Refusal::MmGuardBound);
+    }
+    match side {
+        SpotSide::SellMine => {
+            if s.rule_balance(crate::types::RuleAccount::MarketMaker) < amount
+                || out >= pool.token_reserve
+            {
+                return Err(Refusal::MmGuardBound);
+            }
+            let net_in = sub(amount, add(holder_fee, lp_fee));
+            s.rule_sub(crate::types::RuleAccount::MarketMaker, amount);
+            let p = s
+                .spot_pools
+                .get_mut(&asset)
+                .expect("spot pool verified present above");
+            p.mine_reserve = add(add(p.mine_reserve, net_in), lp_fee);
+            p.token_reserve = sub(p.token_reserve, out);
+            p.fees_to_holders = add(p.fees_to_holders, holder_fee);
+            let prev = s.mm_guard.spot_inventory.get(&asset).copied().unwrap_or(0);
+            s.mm_guard.spot_inventory.insert(asset, add(prev, out));
+            credit_holder_fee(s, asset, holder_fee, fx);
+            Ok((amount, out))
+        }
+        SpotSide::SellToken => {
+            let held = s.mm_guard.spot_inventory.get(&asset).copied().unwrap_or(0);
+            let gross = add(out, add(holder_fee, lp_fee));
+            if amount > held || gross >= pool.mine_reserve {
+                return Err(Refusal::MmGuardBound);
+            }
+            let remaining = held - amount;
+            if remaining == 0 {
+                s.mm_guard.spot_inventory.remove(&asset);
+            } else {
+                s.mm_guard.spot_inventory.insert(asset, remaining);
+            }
+            let p = s
+                .spot_pools
+                .get_mut(&asset)
+                .expect("spot pool verified present above");
+            p.token_reserve = add(p.token_reserve, amount);
+            p.mine_reserve = add(sub(p.mine_reserve, gross), lp_fee);
+            p.fees_to_holders = add(p.fees_to_holders, holder_fee);
+            s.rule_add(crate::types::RuleAccount::MarketMaker, out);
+            credit_holder_fee(s, asset, holder_fee, fx);
+            Ok((gross, amount))
         }
     }
 }

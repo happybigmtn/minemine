@@ -1803,7 +1803,12 @@ fn settle(
     let revenue = add(escrow_left, vault_fees);
     {
         let p = s.biz_pools.get(&b).unwrap();
-        if pool_funded > add(p.backing, revenue) {
+        // Bankruptcy-remote income waterfall (D-305/D-307): FIFO queued claims have strict
+        // priority over pool-funded external fee payables. Any revenue entering backing drains
+        // `queue_debt` first; only backing remaining after `queue_debt` is clear can cover
+        // `pool_funded` external payables.
+        let free_after_queue = add(p.backing, revenue).saturating_sub(p.queue_debt);
+        if pool_funded > free_after_queue {
             return Err(Refusal::PoolNotFunded);
         }
     }
@@ -1861,15 +1866,15 @@ fn settle(
             .insert((b, ob.product, charged_window), wb.saturating_sub(ob.worst));
     }
     s.credit_winnings(ob.account, stake_back);
-    // The forfeited margin lands in backing before the fee legs draw on it, so a payable is
-    // only ever backed by money the pool actually holds; the draw is exact — coverage was
-    // proven above — never saturating.
+    // Forfeited margin + vault fees land in backing and drain the FIFO queue IMMEDIATELY before
+    // any pool-funded external payable leg can draw on backing (D-305/D-307; C6, F3).
     {
         let p = s.biz_pools.get_mut(&b).unwrap();
         p.won = add(p.won, revenue);
         p.backing = add(p.backing, revenue);
         p.period_won = add(p.period_won, revenue);
     }
+    harvest(s, b, fx);
     let mut escrow_left = margin;
     let mut pool_fee_cost = 0u128;
     for leg in fees {
@@ -1890,9 +1895,6 @@ fn settle(
     let p = s.biz_pools.get_mut(&b).unwrap();
     p.period_lost = add(p.period_lost, uprofit);
     p.period_lost = add(p.period_lost, pool_fee_cost);
-    // Forfeited escrow just landed in backing: drain it into the FIFO queue now, as every
-    // other revenue path does — `queue_debt > 0` never stands beside `backing > 0` (C6, F3).
-    harvest(s, b, fx);
     // The win: funded, paid, or queued, stake's profit part only (`house::settle`).
     let mut claim_no = None;
     let mut queued_no = None;
@@ -2355,10 +2357,9 @@ pub fn fund(
     if p.manifest.authority.funder != who {
         return Err(Refusal::NotAllowed);
     }
-    if matches!(
-        p.manifest.lifecycle.state,
-        PoolState::Proposed | PoolState::Retired
-    ) {
+    // Bankruptcy-remote retirement (D-305/D-307): funding stays open in `Retired` so unpaid FIFO
+    // claims preserved across retirement can always be drained strictly oldest-first.
+    if p.manifest.lifecycle.state == PoolState::Proposed {
         return Err(Refusal::PoolNotActive);
     }
     if amount == 0 {
@@ -2747,10 +2748,9 @@ pub fn admin(
             let Some(p) = s.biz_pools.get(&b) else {
                 return Err(Refusal::NoSuchPool);
             };
-            if matches!(
-                p.manifest.lifecycle.state,
-                PoolState::Proposed | PoolState::Retired
-            ) {
+            // Bankruptcy-remote retirement (D-305/D-307): grants stay open in `Retired` so late
+            // funding drains preserved FIFO claims oldest-first.
+            if p.manifest.lifecycle.state == PoolState::Proposed {
                 return Err(Refusal::PoolNotActive);
             }
             if amount == 0 {
@@ -2796,8 +2796,10 @@ pub fn admin(
             let Some(p) = s.biz_pools.get(&b) else {
                 return Err(Refusal::NoSuchPool);
             };
+            // Bankruptcy-remote retirement (D-305/D-307): allowed once all open obligations have
+            // settled, even with unpaid FIFO claims in `biz_queue`. Claims survive retirement
+            // untouched and drain strictly FIFO whenever funding arrives.
             if p.manifest.lifecycle.state != PoolState::WindingDown
-                || p.queue_debt > 0
                 || s.biz_obligations.keys().any(|(bb, _)| *bb == b)
             {
                 return Err(Refusal::PoolNotActive);

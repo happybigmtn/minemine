@@ -143,7 +143,12 @@ fn leaves_that_differ(before: &State, after: &State) -> BTreeSet<Key> {
     if before.hearth != after.hearth {
         keys.insert(Key::Hearth);
     }
-    differing(&before.spot_pools, &after.spot_pools, Key::SpotPool, &mut keys);
+    differing(
+        &before.spot_pools,
+        &after.spot_pools,
+        Key::SpotPool,
+        &mut keys,
+    );
     differing(
         &before.spot_lp,
         &after.spot_lp,
@@ -156,6 +161,9 @@ fn leaves_that_differ(before: &State, after: &State) -> BTreeSet<Key> {
         |(a, id)| Key::SpotLimit(a, id),
         &mut keys,
     );
+    if before.mm_guard != after.mm_guard {
+        keys.insert(Key::MmGuard);
+    }
     // Everything not kept by key: the two states with their keyed collections made equal.
     let mut rest = after.clone();
     rest.accounts = before.accounts.clone();
@@ -187,6 +195,7 @@ fn leaves_that_differ(before: &State, after: &State) -> BTreeSet<Key> {
     rest.spot_pools = before.spot_pools.clone();
     rest.spot_lp = before.spot_lp.clone();
     rest.spot_limits = before.spot_limits.clone();
+    rest.mm_guard = before.mm_guard.clone();
     if rest != *before {
         keys.insert(Key::Globals);
     }
