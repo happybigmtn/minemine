@@ -36,9 +36,7 @@ fn local_poker(validators: usize) -> Local {
 fn poker_sim() -> Option<(Sim, mine_node::exec::Chain)> {
     // PS09 release guard: `POKER_HU` is excluded from `mine_table::games::catalogue()` in
     // release-derived builds until full graduation. Skip when absent.
-    if mine_table::games::game(POKER_HU).is_none() {
-        return None;
-    }
+    mine_table::games::game(POKER_HU)?;
     let local = local_poker(4);
     let mut genesis = local.genesis();
     for tier in &mut genesis.table_rules.tiers {
@@ -394,9 +392,9 @@ fn drive_localnet_hand(
                         }
                     }
                     _ => {
-                        for i in 0..2 {
+                        for (i, device) in devices.iter_mut().enumerate().take(2) {
                             if posts(&phase, i) {
-                                if let Some(c) = post_for(&mut devices[i], table, i, &view) {
+                                if let Some(c) = post_for(device, table, i, &view) {
                                     pending.push((i, c));
                                 }
                             }
