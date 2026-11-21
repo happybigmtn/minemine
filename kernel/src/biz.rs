@@ -1223,6 +1223,7 @@ fn rate_issue(a: &mut HolderAccount, num: u128, den: u128, basis: Amount, frac: 
 /// `CumulativeCurve` the units are the curve's increment over the account's cumulative basis.
 /// `rule`/`delay` are the terms the obligation (or revenue receipt's policy) pinned.
 /// Returns the whole units issued.
+#[allow(clippy::too_many_arguments)]
 fn issue(
     s: &mut State,
     b: BusinessId,
@@ -1524,6 +1525,7 @@ fn harvest(s: &mut State, b: BusinessId, fx: &mut Vec<Effect>) {
 
 /// `settle_activity` (spec §4.1): the obligation is removed, escrow released stake-first, fees
 /// routed, the win paid/funded/queued, the receipt written in the same transition.
+#[allow(clippy::too_many_arguments)]
 fn settle(
     s: &mut State,
     b: BusinessId,
