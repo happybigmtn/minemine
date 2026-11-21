@@ -10,9 +10,9 @@
 use std::collections::BTreeMap;
 
 use crate::effect::{Effect, Refusal};
-use crate::num::{add, cmp_products, part, Amount};
+use crate::num::{add, cmp_products, mul_div, part, Amount};
 use crate::state::{DayTally, State};
-use crate::types::{AccountId, Asset, Payee, TableId, TableKind};
+use crate::types::{AccountId, Asset, Payee, RuleAccount, TableId, TableKind};
 
 /// An invariant that does not hold.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -678,6 +678,27 @@ pub fn check_state(s: &State) -> Result<(), Breach> {
     );
     if landed_or_mined > p.mined_cap || s.supply.treasury_credit != s.supply.mined {
         return Err(Breach::Schedule);
+    }
+    // D-304 revised lockstep vesting: investors and team vest in exact lockstep with checked
+    // public mining (`floor(total * supply.mined / mined_cap)`). Neither group may ever vest
+    // ahead of the public curve (zero insider lead), and whenever a group's genesis share is
+    // intact its vested balance equals the curve target exactly (zero rounding drift).
+    if p.mined_cap > 0 {
+        let inv_target = mul_div(p.investors_mine, s.supply.mined, p.mined_cap);
+        let team_target = mul_div(p.team_mine, s.supply.mined, p.mined_cap);
+        let inv_vested = s.rule_balance(RuleAccount::InvestorsVested);
+        let team_vested = s.rule_balance(RuleAccount::TeamVested);
+        let inv_total = add(s.rule_balance(RuleAccount::Investors), inv_vested);
+        let team_total = add(s.rule_balance(RuleAccount::Team), team_vested);
+        if inv_vested > inv_target
+            || team_vested > team_target
+            || inv_total > p.investors_mine
+            || team_total > p.team_mine
+            || (inv_total == p.investors_mine && inv_vested != inv_target)
+            || (team_total == p.team_mine && team_vested != team_target)
+        {
+            return Err(Breach::Schedule);
+        }
     }
     // 3. Provisional shares: what the supply counts as unchecked, owed and waiting is exactly
     // what the hours not yet final hold; an account's count of open hours is exact; it has in

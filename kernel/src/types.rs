@@ -145,17 +145,25 @@ pub enum RuleAccount {
     /// The protocol's spot AMM liquidity: 2.5% (25M MINE) at genesis seeding EDGE/MINE,
     /// RAKE/MINE and MYTH/MINE (D-304 revised), plus what remains of the pool after crossing.
     Liquidity,
-    /// The investors' share of the first block: 30% (300M) of all MINE (D-304 revised). No rule
-    /// spends it yet; on this network nothing can.
+    /// The investors' unvested share of the first block: 30% (300M) of all MINE at genesis
+    /// (D-304 revised). Vests into `RuleAccount::InvestorsVested` in exact lockstep with checked
+    /// public mining (`floor(investors_mine * supply.mined / mined_cap)`).
     Investors,
-    /// The team's share of the first block: 30% (300M) of all MINE (D-304 revised). The
-    /// tournaments' house bots are funded from it; no rule spends it yet.
+    /// The team's unvested share of the first block: 30% (300M) of all MINE at genesis
+    /// (D-304 revised). Vests into `RuleAccount::TeamVested` in exact lockstep with checked
+    /// public mining (`floor(team_mine * supply.mined / mined_cap)`).
     Team,
+    /// The investors' vested share: credited from `RuleAccount::Investors` as each mining epoch
+    /// finalises, matching the public mining curve (`floor(investors_mine * mined / mined_cap)`).
+    InvestorsVested,
+    /// The team's vested share: credited from `RuleAccount::Team` as each mining epoch finalises,
+    /// matching the public mining curve (`floor(team_mine * mined / mined_cap)`).
+    TeamVested,
 }
 
 impl RuleAccount {
     /// Every rule-bound account, in the order their balances are stored.
-    pub const ALL: [RuleAccount; 11] = [
+    pub const ALL: [RuleAccount; 13] = [
         RuleAccount::Places,
         RuleAccount::PlacesStore,
         RuleAccount::Bench,
@@ -167,6 +175,8 @@ impl RuleAccount {
         RuleAccount::Liquidity,
         RuleAccount::Investors,
         RuleAccount::Team,
+        RuleAccount::InvestorsVested,
+        RuleAccount::TeamVested,
     ];
 
     /// This account's position in `ALL`.
@@ -183,6 +193,8 @@ impl RuleAccount {
             RuleAccount::Liquidity => 8,
             RuleAccount::Investors => 9,
             RuleAccount::Team => 10,
+            RuleAccount::InvestorsVested => 11,
+            RuleAccount::TeamVested => 12,
         }
     }
 }

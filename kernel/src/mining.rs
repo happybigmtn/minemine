@@ -385,6 +385,7 @@ fn finalize(s: &mut State, epoch: u64, passed: Option<&[AccountId]>, effects: &m
     if sum.minted > 0 {
         s.supply.mined = add(s.supply.mined, sum.minted);
         builders = credit_treasury(s, sum.minted);
+        vest_lockstep(s, epoch, effects);
         if !s.mining.fleet_stopped && !s.params.keys.fleet.is_empty() {
             // Under 5% of an epoch's valid shares for 30 days running, and the fleet stops for good.
             if (sum.fleet_shares as u128) * 10_000
@@ -541,4 +542,59 @@ fn credit_treasury(s: &mut State, amount: Amount) -> Amount {
     let treasury = s.params.keys.treasury;
     s.credit(treasury, left);
     left
+}
+
+/// Vests the investors' and team's genesis shares in exact lockstep with checked public mining
+/// (`supply.mined / mined_cap`, D-304 revised).
+///
+/// Computes `target = floor(total * supply.mined / mined_cap)` from cumulative checked mining and
+/// credits the delta from the unvested rule-bound account (`Investors` / `Team`) into its vested
+/// counterpart (`InvestorsVested` / `TeamVested`). Computing from cumulative `mined` carries every
+/// integer remainder automatically with zero rounding drift so both groups reach their exact
+/// genesis allocation at `mined_cap`. The 10% market-making & liquidity bucket is unvested working
+/// capital from genesis and is untouched here.
+fn vest_lockstep(s: &mut State, epoch: u64, effects: &mut Vec<Effect>) {
+    let cap = s.params.mined_cap;
+    if cap == 0 {
+        return;
+    }
+    let mined = s.supply.mined;
+    let mut investors = 0;
+    let mut team = 0;
+    for (total, locked, vested, out) in [
+        (
+            s.params.investors_mine,
+            RuleAccount::Investors,
+            RuleAccount::InvestorsVested,
+            &mut investors,
+        ),
+        (
+            s.params.team_mine,
+            RuleAccount::Team,
+            RuleAccount::TeamVested,
+            &mut team,
+        ),
+    ] {
+        if total == 0 {
+            continue;
+        }
+        let target = mul_div(total, mined, cap);
+        let already = s.rule_balance(vested);
+        let delta = target.saturating_sub(already);
+        if delta > 0 {
+            let move_amt = delta.min(s.rule_balance(locked));
+            if move_amt > 0 {
+                s.rule_sub(locked, move_amt);
+                s.rule_add(vested, move_amt);
+                *out = move_amt;
+            }
+        }
+    }
+    if investors > 0 || team > 0 {
+        effects.push(Effect::Vested {
+            epoch,
+            investors,
+            team,
+        });
+    }
 }

@@ -224,6 +224,15 @@ pub enum Effect {
         /// Shares counted.
         shares: u64,
     },
+    /// Investors and team vested in lockstep with a finalised mining epoch (D-304 revised).
+    Vested {
+        /// The finalised mining epoch that drove this vesting step.
+        epoch: u64,
+        /// MINE moved from `RuleAccount::Investors` to `RuleAccount::InvestorsVested`.
+        investors: Amount,
+        /// MINE moved from `RuleAccount::Team` to `RuleAccount::TeamVested`.
+        team: Amount,
+    },
     /// A minute's shares landed.
     MinuteLanded {
         /// The epoch.

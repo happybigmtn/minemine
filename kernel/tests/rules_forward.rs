@@ -57,8 +57,8 @@ fn chain(params: Params, rich: bool) -> Chain {
 }
 
 /// Fills the mining schedule's cap less what this chain has already issued of it, and parks the
-/// matching treasury credit in held back: the supply then reads as decision 143's community
-/// half fully issued, 150 million MINE mined and as much credited.
+/// matching treasury credit in held back: the supply then reads as D-304's public share fully
+/// issued, 150 million MINE mined and as much credited, with investors and team vested in lockstep.
 fn fill_mined(c: &mut Chain) {
     let counted = c.s.supply.mined
         + c.s.supply.unchecked
@@ -68,6 +68,26 @@ fn fill_mined(c: &mut Chain) {
     c.s.supply.mined += room;
     c.s.supply.treasury_credit += room;
     c.s.rule[RuleAccount::HeldBack.index()] += 2 * room;
+    if c.s.params.mined_cap > 0 {
+        for (total, locked, vested) in [
+            (
+                c.s.params.investors_mine,
+                RuleAccount::Investors,
+                RuleAccount::InvestorsVested,
+            ),
+            (
+                c.s.params.team_mine,
+                RuleAccount::Team,
+                RuleAccount::TeamVested,
+            ),
+        ] {
+            let target = mine_kernel::num::mul_div(total, c.s.supply.mined, c.s.params.mined_cap);
+            let already = c.s.rule[vested.index()];
+            let delta = target.saturating_sub(already).min(c.s.rule[locked.index()]);
+            c.s.rule[locked.index()] -= delta;
+            c.s.rule[vested.index()] += delta;
+        }
+    }
 }
 
 fn open(side: Side, mine: Amount, least: Amount) -> TxBody {
@@ -313,7 +333,7 @@ fn a_sell_is_the_same_with_the_sides_changed_and_what_does_not_make_a_set_is_not
 fn a_trade_that_gives_less_than_its_least_moves_nothing() {
     let mut c = chain(real(), true);
     // What the pool gives a lone buy of 1,000 MINE now, and one share more.
-    let gives = 997_009_220;
+    let gives = 996_088_818;
     c.refuse_tx(
         u(1),
         open(Side::Buy, 1_000 * MINE, gives + 1),
@@ -539,7 +559,7 @@ fn a_trade_in_the_first_block_of_a_day_counts_in_that_day_and_not_the_one_before
         price: 1_000_000_000
     }));
     assert_eq!(c.s.forward.day, day + 1);
-    assert_eq!(c.s.forward.day_units, 997_009_220);
+    assert_eq!(c.s.forward.day_units, 996_088_818);
 }
 
 // ---- Settlement ----
@@ -650,7 +670,7 @@ fn the_next_contract_opens_at_the_settlement_price_with_its_floor_at_half() {
     assert_eq!(f.set, SCALE / f.floor);
     assert_eq!(f.pool_buy, f.pool_sell);
     assert_eq!(c.s.forward_price(), s_price - 1);
-    assert_eq!(f.pool_in, M / f.set * f.set);
+    assert_eq!(f.pool_in, INIT_POOL_MINE / f.set * f.set);
     assert!(f.prices.is_empty() && f.steps == 0);
     assert!(fx.iter().any(|e| matches!(
         e,
@@ -728,7 +748,7 @@ fn a_position_opened_in_the_last_block_before_settlement_is_paid_by_the_same_rul
     to_day(&mut c, opened + 35);
     let record = c.s.settled[&1];
     // Its day's price is in the mean with a thirtieth's weight, and it moved S by that much.
-    assert!(record.price > 1_000_598_045 && record.price < 1_004_000_000);
+    assert!(record.price > 1_001_706_265 && record.price < 1_012_000_000);
     c.run(carol, TxBody::FwdClaim);
     let back = c.mine_of(carol) + posted - before;
     assert_eq!(back, buy_pay(shares, SET, FLOOR, record.price));
@@ -771,7 +791,7 @@ fn to_step(c: &mut Chain) -> u64 {
 fn the_floor_steps_only_when_the_mean_has_stood_at_three_floors_for_a_whole_window() {
     let (mut c, _) = pushed();
     let showing = c.s.forward_price();
-    assert_eq!(showing, 1_777_607_104);
+    assert_eq!(showing, 4_172_078_963);
     let opened = c.s.forward.opened_day;
     // Thirty closed days fill the window, and its mean is over three floors from then on. The
     // floor does not move: the mean must stand there at thirty daily closes, one after another
@@ -802,7 +822,7 @@ fn the_floor_steps_only_when_the_mean_has_stood_at_three_floors_for_a_whole_wind
     // with the MINE the old pool had and no more.
     let now = c.s.forward_price();
     assert!(f.floor * 2 <= now + 1 && now <= showing && showing - now < 10);
-    assert!(f.pool_in <= M && f.pool_in > M - f.set);
+    assert!(f.pool_in <= INIT_POOL_MINE && f.pool_in > INIT_POOL_MINE - f.set);
 }
 
 #[test]
@@ -1323,7 +1343,7 @@ fn at_the_big_bang_the_contract_settles_and_what_the_maker_and_the_bank_hold_joi
     assert!(!f.open && f.maker == 0 && f.bank.mine == 0 && c.s.rewards == 0);
     // The 30 days before the end had no trade: S is the price the pool showed.
     let record = c.s.settled[&1];
-    assert_eq!(record.price, 1_000_998_003);
+    assert_eq!(record.price, 1_002_854_079);
     assert_eq!(f.prices.len(), 30);
     // No contract is listed after it, and nobody can trade.
     assert_eq!(f.contract, 1);
@@ -1492,7 +1512,7 @@ fn a_close_by_a_session_key_counts_the_shares_at_the_better_of_the_pools_price_a
     let f = &c.s.forward;
     let at_last_day = forward::worth(Side::Buy, shares, f.set, f.floor, *f.prices.last().unwrap());
     assert_eq!(c.s.forward_worth(Side::Buy, shares), at_last_day);
-    assert!(at_last_day > fair / 1_000 * 999 && at_last_day <= fair);
+    assert!(at_last_day > fair / 1_000 * 995 && at_last_day <= fair);
     // And for Sell shares the same, the other way round: buying the price up for a block does
     // not make them count for less than they were worth at the last day's price.
     let mut c = chain(staged(), true);

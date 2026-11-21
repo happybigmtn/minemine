@@ -1000,7 +1000,8 @@ fn no_bet_returns_more_than_a_thousand_times_and_a_long_shot_is_held_to_half_a_p
 
 #[test]
 fn a2_is_also_summed_across_the_whole_casino() {
-    // K 1,750,000: each table's hour and the casino's hour are 175,000 each.
+    // K 700,000 (D-304 revised 0.4x): each table's hour and the casino's hour are 70,000 each,
+    // and A1 per book is 14,000.
     let mut c = house();
     let at = |round, game, max_profit| TxBody::HouseBet { hand: None,
         round,
@@ -1018,31 +1019,31 @@ fn a2_is_also_summed_across_the_whole_casino() {
     let books: Vec<(AccountId, TxBody)> = (0..4)
         .map(|i| {
             let game = [ROULETTE, CRAPS][i as usize / 2];
-            (u(1 + i as u8), at(i, game, 35_000 * MINE))
+            (u(1 + i as u8), at(i, game, 14_000 * MINE))
         })
         .collect();
     let items = c.txs(&books);
     c.ok(items);
-    // 140,000 accepted in the hour across two tables: each table has 105,000 of room left,
-    // but the casino only 35,000.
-    assert_eq!(c.s.house.hour_profit, 140_000 * MINE);
+    // 56,000 accepted in the hour across two tables: each table has 42,000 of room left,
+    // but the casino only 14,000.
+    assert_eq!(c.s.house.hour_profit, 56_000 * MINE);
     assert_eq!(
-        house::admission(&c.s, GameId(102), 35_000 * MINE, 35_000 * MINE, false),
+        house::admission(&c.s, GameId(102), 14_000 * MINE, 14_000 * MINE, false),
         None
     );
     assert_eq!(
-        house::admission(&c.s, GameId(102), 35_000 * MINE, 35_000 * MINE + 1, false),
+        house::admission(&c.s, GameId(102), 14_000 * MINE, 14_000 * MINE + 1, false),
         Some(2)
     );
-    assert_eq!(house::headroom(&c.s, GameId(102), false), 35_000 * MINE);
+    assert_eq!(house::headroom(&c.s, GameId(102), false), 14_000 * MINE);
     // A new hour starts the casino's count again.
     c.after(3_600_000, vec![]);
     assert_eq!(
-        house::admission(&c.s, GameId(102), 35_000 * MINE, 175_000 * MINE, false),
+        house::admission(&c.s, GameId(102), 14_000 * MINE, 70_000 * MINE, false),
         None
     );
     assert_eq!(
-        house::admission(&c.s, GameId(102), 35_000 * MINE, 175_000 * MINE + 1, false),
+        house::admission(&c.s, GameId(102), 14_000 * MINE, 70_000 * MINE + 1, false),
         Some(2)
     );
 }

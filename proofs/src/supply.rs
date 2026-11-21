@@ -104,7 +104,7 @@ fn tx(signer: AccountId, body: TxBody) -> Vec<Item> {
 #[kani::proof]
 #[kani::stub(mine_kernel::num::mul_div, crate::model::ratio)]
 #[kani::stub(mine_kernel::num::checked_mul_div, crate::model::checked_ratio)]
-#[kani::unwind(11)]
+#[kani::unwind(14)]
 fn supply_is_conserved_by_an_empty_block() {
     let mut s = small();
     let held = any_mine();
@@ -118,7 +118,7 @@ fn supply_is_conserved_by_an_empty_block() {
 #[kani::proof]
 #[kani::stub(mine_kernel::num::mul_div, crate::model::ratio)]
 #[kani::stub(mine_kernel::num::checked_mul_div, crate::model::checked_ratio)]
-#[kani::unwind(11)]
+#[kani::unwind(14)]
 fn supply_is_conserved_by_a_transfer() {
     let mut s = small();
     let held = any_mine();
@@ -146,7 +146,7 @@ fn supply_is_conserved_by_a_transfer() {
 #[kani::proof]
 #[kani::stub(mine_kernel::num::mul_div, crate::model::ratio)]
 #[kani::stub(mine_kernel::num::checked_mul_div, crate::model::checked_ratio)]
-#[kani::unwind(11)]
+#[kani::unwind(14)]
 fn supply_is_conserved_by_a_transfer_between_two_accounts_or_to_a_third() {
     let mut s = small();
     let held = any_mine();
@@ -177,7 +177,7 @@ fn supply_is_conserved_by_a_transfer_between_two_accounts_or_to_a_third() {
 #[kani::proof]
 #[kani::stub(mine_kernel::num::mul_div, crate::model::ratio)]
 #[kani::stub(mine_kernel::num::checked_mul_div, crate::model::checked_ratio)]
-#[kani::unwind(11)]
+#[kani::unwind(14)]
 fn supply_is_conserved_by_an_invite() {
     let mut s = small();
     holder(&mut s, 1);
@@ -192,7 +192,7 @@ fn supply_is_conserved_by_an_invite() {
 #[kani::proof]
 #[kani::stub(mine_kernel::num::mul_div, crate::model::ratio)]
 #[kani::stub(mine_kernel::num::checked_mul_div, crate::model::checked_ratio)]
-#[kani::unwind(11)]
+#[kani::unwind(14)]
 fn supply_is_conserved_by_a_stake() {
     let mut s = small();
     s.opened.staking = true;
@@ -227,7 +227,7 @@ fn supply_is_conserved_by_a_stake() {
 #[kani::proof]
 #[kani::stub(mine_kernel::num::mul_div, crate::model::ratio)]
 #[kani::stub(mine_kernel::num::checked_mul_div, crate::model::checked_ratio)]
-#[kani::unwind(11)]
+#[kani::unwind(14)]
 fn supply_is_conserved_by_entering_a_lobby() {
     let mut s = small();
     s.opened.tables_day = 1;
@@ -275,7 +275,7 @@ fn supply_is_conserved_by_entering_a_lobby() {
 #[kani::proof]
 #[kani::stub(mine_kernel::num::mul_div, crate::model::ratio)]
 #[kani::stub(mine_kernel::num::checked_mul_div, crate::model::checked_ratio)]
-#[kani::unwind(11)]
+#[kani::unwind(14)]
 fn supply_is_conserved_by_a_minute_landing() {
     let mut s = small();
     let (checked, debt) = (any_mine(), any_mine());
@@ -307,7 +307,7 @@ fn supply_is_conserved_by_a_minute_landing() {
 #[kani::proof]
 #[kani::stub(mine_kernel::num::mul_div, crate::model::ratio)]
 #[kani::stub(mine_kernel::num::checked_mul_div, crate::model::checked_ratio)]
-#[kani::unwind(11)]
+#[kani::unwind(14)]
 fn supply_is_conserved_by_a_voided_hour() {
     let mut s = small();
     let (landed, withheld) = (any_mine(), any_mine());
@@ -358,7 +358,7 @@ fn supply_is_conserved_by_a_voided_hour() {
 #[kani::proof]
 #[kani::stub(mine_kernel::num::mul_div, crate::model::ratio)]
 #[kani::stub(mine_kernel::num::checked_mul_div, crate::model::checked_ratio)]
-#[kani::unwind(11)]
+#[kani::unwind(14)]
 fn supply_is_conserved_by_a_table_paid() {
     let mut s = small();
     holder(&mut s, 1);
@@ -448,7 +448,7 @@ fn ring(s: &mut State) -> AccountId {
 #[kani::proof]
 #[kani::stub(mine_kernel::num::mul_div, crate::model::ratio)]
 #[kani::stub(mine_kernel::num::checked_mul_div, crate::model::checked_ratio)]
-#[kani::unwind(11)]
+#[kani::unwind(14)]
 fn supply_is_conserved_by_a_session_keys_transfer() {
     let mut s = small();
     holder(&mut s, 1);
@@ -478,7 +478,7 @@ fn supply_is_conserved_by_a_session_keys_transfer() {
 #[kani::proof]
 #[kani::stub(mine_kernel::num::mul_div, crate::model::ratio)]
 #[kani::stub(mine_kernel::num::checked_mul_div, crate::model::checked_ratio)]
-#[kani::unwind(11)]
+#[kani::unwind(14)]
 fn supply_is_conserved_by_authorising_and_revoking_a_session_key() {
     let mut s = small();
     holder(&mut s, 1);

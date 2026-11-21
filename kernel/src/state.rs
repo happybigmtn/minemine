@@ -894,7 +894,7 @@ pub struct State {
     /// Mining shares of hours not yet final, by epoch and account.
     pub shares: Map<(u64, AccountId), Share>,
     /// The balances of the rule-bound accounts, by `RuleAccount::index`.
-    pub rule: [Amount; 11],
+    pub rule: [Amount; 13],
     /// Mining.
     pub mining: Mining,
     /// The prologue's latches.
@@ -1047,7 +1047,7 @@ impl State {
             supply,
             accounts,
             shares: Map::new(),
-            rule: [0; 11],
+            rule: [0; 13],
             mining: Mining::default(),
             opened: Opened::default(),
             budgets: DayBudgets::default(),

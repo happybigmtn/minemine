@@ -107,11 +107,13 @@ pub struct Params {
     /// (D-304 revised: 2.5%, 25 million MINE). Credited at genesis to `RuleAccount::Liquidity`,
     /// rule-bound and visible on chain.
     pub spot_liquidity_mine: Amount,
-    /// The investors' share of all MINE at the first block: 30%, 300 million (D-304 revised). It
-    /// sits in a rule-bound account that no rule spends.
+    /// The investors' share of all MINE at the first block: 30%, 300 million (D-304 revised). Starts
+    /// unvested in `RuleAccount::Investors` and vests into `RuleAccount::InvestorsVested` in exact
+    /// lockstep with checked public mining (`floor(investors_mine * supply.mined / mined_cap)`).
     pub investors_mine: Amount,
-    /// The team's share of all MINE at the first block: 30%, 300 million (D-304 revised). The
-    /// tournaments' house bots are funded from it; no rule spends it yet.
+    /// The team's share of all MINE at the first block: 30%, 300 million (D-304 revised). Starts
+    /// unvested in `RuleAccount::Team` and vests into `RuleAccount::TeamVested` in exact lockstep
+    /// with checked public mining (`floor(team_mine * supply.mined / mined_cap)`).
     pub team_mine: Amount,
     /// The most that work can ever mine: 150 million, half of the public's 300 million
     /// (D-304 revised). The treasury's equal credit has the same bound.
