@@ -83,6 +83,24 @@ pub struct BusinessId(pub u32);
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ProductId(pub u32);
 
+/// A drop token traded spot against MINE (`docs/build/TRADE-SPOT-MARKETS.md`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SpotAsset {
+    /// EDGE (Drop 02 house shares, `house_edge`).
+    Edge,
+    /// A business pool's ownership token (e.g. RAKE = `BusinessId(2)`, MYTH = `BusinessId(3)`).
+    Biz(BusinessId),
+}
+
+/// Direction of a spot market swap or limit order against MINE.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SpotSide {
+    /// Sell ordinary MINE to buy the drop token.
+    SellMine,
+    /// Sell eligible drop tokens to receive ordinary MINE.
+    SellToken,
+}
+
 /// Where a buy-in waits before it is seated: a tier's public lobby (`room` is zero) or a private
 /// room at that tier.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]

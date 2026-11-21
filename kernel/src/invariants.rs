@@ -84,6 +84,8 @@ pub enum Breach {
     House(&'static str),
     /// A business pool (docs/build/BUSINESS-POOL.md; `biz.rs`): which of C1–C10 does not hold.
     Biz(&'static str),
+    /// Drop-token spot markets (docs/build/TRADE-SPOT-MARKETS.md; `spot.rs`): which of S1–S7 does not hold.
+    Spot(&'static str),
 }
 
 /// All MINE the state holds, wherever it is.
@@ -155,6 +157,22 @@ pub fn total_mine(s: &State) -> Amount {
     }
     for o in s.biz_obligations.values() {
         total = add(total, o.locked);
+    }
+    // Drop-token spot pools: AMM MINE reserves, resting MINE limit orders, and in-flight MINE batch orders.
+    for pool in s.spot_pools.values() {
+        total = add(total, pool.mine_reserve);
+    }
+    for lim in s.spot_limits.values() {
+        if lim.side == crate::types::SpotSide::SellMine {
+            total = add(total, lim.amount);
+        }
+    }
+    for o in &s.spot_batch {
+        if o.side == crate::types::SpotSide::SellMine
+            && !matches!(o.owner, crate::spot::SpotOrderOwner::Limit(_))
+        {
+            total = add(total, o.amount);
+        }
     }
     add(
         add(total, add(s.pool.mine, s.bank.mine)),
@@ -264,10 +282,11 @@ fn check_house(s: &State) -> Result<(), Breach> {
         return bad("holders claimed more than was committed");
     }
     let pending = s.house_pending.values().fold(0, |a: Amount, b| add(a, *b));
-    if add(bank.supply, pending) != bank.issued
+    let spot_edge = crate::spot::escrowed_tokens(s, crate::types::SpotAsset::Edge);
+    if add(add(bank.supply, pending), spot_edge) != bank.issued
         || s.house_pending.keys().any(|day| day + 1 < bank.closed)
     {
-        return bad("EDGE issued is not the eligible supply and what is pending");
+        return bad("EDGE issued is not the eligible supply, pending, and spot custody");
     }
     check_pools(s)?;
     check_hearth(s)
@@ -394,7 +413,11 @@ fn check_biz(s: &State) -> Result<(), Breach> {
             }
             buckets = add(buckets, *units);
         }
-        if !pending.is_empty() || add(eligible, buckets) != p.issued || eligible != p.supply {
+        let spot_biz = crate::spot::escrowed_tokens(s, crate::types::SpotAsset::Biz(*b));
+        if !pending.is_empty()
+            || add(add(eligible, buckets), spot_biz) != p.issued
+            || eligible != p.supply
+        {
             return bad("units issued are not the eligible supply and what is pending");
         }
         // C10: `(committed − claimed)·SCALE == Σ accrued·SCALE + Σ accrued_frac + carry`.
@@ -846,7 +869,56 @@ pub fn check_state(s: &State) -> Result<(), Breach> {
             return Err(Breach::Batch);
         }
     }
+    check_spot(s)?;
     check_keys(s)
+}
+
+/// Drop-token spot market invariants S1–S7 (`spot.rs`).
+fn check_spot(s: &State) -> Result<(), Breach> {
+    if !s.spot_batch.is_empty() {
+        return Err(Breach::Spot("spot batch was not cleared at block end"));
+    }
+    let mut lp_sums: BTreeMap<crate::types::SpotAsset, u128> = BTreeMap::new();
+    for ((asset, _), shares) in &s.spot_lp {
+        if *shares == 0 || !s.spot_pools.contains_key(asset) {
+            return Err(Breach::Spot("zero or orphan LP share entry"));
+        }
+        let sum = lp_sums.entry(*asset).or_insert(0);
+        *sum = add(*sum, *shares);
+    }
+    for (asset, pool) in &s.spot_pools {
+        if pool.fee_bps > crate::spot::MAX_FEE_BPS || pool.holder_fee_bps > pool.fee_bps {
+            return Err(Breach::Spot("spot pool fee schedule out of bounds"));
+        }
+        if let crate::types::SpotAsset::Biz(b) = asset {
+            let Some(biz_pool) = s.biz_pools.get(b) else {
+                return Err(Breach::Spot("spot pool references missing business pool"));
+            };
+            if !biz_pool.manifest.ownership_asset.transferable {
+                return Err(Breach::Spot(
+                    "spot pool exists for non-transferable business pool",
+                ));
+            }
+        }
+        if lp_sums.get(asset).copied().unwrap_or(0) != pool.lp_supply {
+            return Err(Breach::Spot("spot LP supply does not match holder shares"));
+        }
+        // Two-asset custody invariant: either empty (both reserves 0 and lp_supply 0) or seeded
+        // with BOTH real MINE and real drop tokens (no MINE-only or token-only pool).
+        let both_zero = pool.mine_reserve == 0 && pool.token_reserve == 0;
+        let both_positive = pool.mine_reserve > 0 && pool.token_reserve > 0;
+        if (pool.lp_supply == 0 && !both_zero) || (pool.lp_supply > 0 && !both_positive) {
+            return Err(Breach::Spot(
+                "spot pool reserves must hold both assets when seeded or both zero when empty",
+            ));
+        }
+    }
+    for ((asset, _), lim) in &s.spot_limits {
+        if lim.amount == 0 || lim.min_out == 0 || !s.spot_pools.contains_key(asset) {
+            return Err(Breach::Spot("invalid or orphan spot limit order"));
+        }
+    }
+    Ok(())
 }
 
 /// Session keys: what holds of one state.
@@ -1680,6 +1752,30 @@ pub fn check_block(before: &State, after: &State, effects: &[Effect]) -> Result<
             && (now.leaving < was.leaving || now.leave_day < was.leave_day)
         {
             return Err(Breach::Lock(*id));
+        }
+    }
+
+    // Spot markets (S4): without liquidity removal on an asset, `mine_reserve * token_reserve`
+    // never decreases across a block, and `fees_to_holders` is monotone non-decreasing.
+    for (asset, was) in &before.spot_pools {
+        let Some(now) = after.spot_pools.get(asset) else {
+            return Err(Breach::Spot("a spot pool vanished"));
+        };
+        if now.fees_to_holders < was.fees_to_holders {
+            return Err(Breach::Spot("cumulative spot holder fees fell"));
+        }
+        let removed = effects.iter().any(|e| {
+            matches!(e, Effect::SpotLiquidityRemoved { asset: a, .. } if a == asset)
+        });
+        if !removed
+            && cmp_products(
+                now.mine_reserve,
+                now.token_reserve,
+                was.mine_reserve,
+                was.token_reserve,
+            ) == core::cmp::Ordering::Less
+        {
+            return Err(Breach::Spot("spot pool constant product k fell"));
         }
     }
     Ok(())

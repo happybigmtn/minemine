@@ -245,6 +245,34 @@ pub(crate) fn price(s: &State, body: &TxBody) -> Result<(u8, Cost), Refusal> {
             (PLAY, Cost::FREE)
         }
         TxBody::PoolFund { amount, .. } => (TRADE, Cost::spend(*amount)),
+        TxBody::SpotAddLiquidity {
+            asset,
+            mine_amount,
+            token_amount,
+            ..
+        } => {
+            let tok_val = crate::spot::tokens_in_mine(s, *asset, *token_amount);
+            (TRADE, Cost::spend(mine_amount.saturating_add(tok_val)))
+        }
+        TxBody::SpotRemoveLiquidity { .. } | TxBody::SpotCancelLimit { .. } => (TRADE, Cost::FREE),
+        TxBody::SpotSwap {
+            asset,
+            side,
+            amount,
+            ..
+        }
+        | TxBody::SpotSetLimit {
+            asset,
+            side,
+            amount,
+            ..
+        } => {
+            let spend = match side {
+                crate::types::SpotSide::SellMine => *amount,
+                crate::types::SpotSide::SellToken => crate::spot::tokens_in_mine(s, *asset, *amount),
+            };
+            (TRADE, Cost::spend(spend))
+        }
         TxBody::Transfer {
             asset: Asset::Mine,
             amount,

@@ -4,7 +4,8 @@
 use crate::num::Amount;
 use crate::state::Instructions;
 use crate::types::{
-    AccountId, Asset, BusinessId, GameId, Lobby, Owner, PlaceHolder, Side, TableId,
+    AccountId, Asset, BusinessId, GameId, Lobby, Owner, PlaceHolder, Side, SpotAsset, SpotSide,
+    TableId,
 };
 
 /// Which key the node found a transaction signed by. The kernel checks no signature: the node
@@ -335,6 +336,55 @@ pub enum TxBody {
         /// Worst-case profit above margin, frozen and reserved up front.
         max_profit: Amount,
     },
+    /// Deposit MINE and eligible drop tokens into a spot pool (`spot.rs`).
+    SpotAddLiquidity {
+        /// The drop token paired with MINE.
+        asset: SpotAsset,
+        /// Maximum ordinary MINE to deposit.
+        mine_amount: Amount,
+        /// Maximum eligible drop-token units to deposit.
+        token_amount: Amount,
+        /// Minimum LP redemption shares to accept.
+        min_lp: u128,
+    },
+    /// Burn LP redemption shares to withdraw pro-rata MINE and drop tokens (`spot.rs`).
+    SpotRemoveLiquidity {
+        /// The drop token paired with MINE.
+        asset: SpotAsset,
+        /// LP shares to burn.
+        lp_shares: u128,
+        /// Minimum MINE to receive.
+        min_mine: Amount,
+        /// Minimum drop-token units to receive.
+        min_token: Amount,
+    },
+    /// Queue a spot swap in this block's uniform-price batch (`spot.rs`).
+    SpotSwap {
+        /// The drop token paired with MINE.
+        asset: SpotAsset,
+        /// Whether selling MINE or selling the drop token.
+        side: SpotSide,
+        /// Exact input amount to sell.
+        amount: Amount,
+        /// Minimum net output accepted; if unmet, the swap refunds whole.
+        min_out: Amount,
+    },
+    /// Leave a resting limit order on a spot pool (`spot.rs`).
+    SpotSetLimit {
+        /// The drop token paired with MINE.
+        asset: SpotAsset,
+        /// Whether selling MINE or selling the drop token.
+        side: SpotSide,
+        /// Exact input amount escrowed.
+        amount: Amount,
+        /// Minimum net output accepted when triggered.
+        min_out: Amount,
+    },
+    /// Cancel a resting limit order on a spot pool and return its escrowed funds whole (`spot.rs`).
+    SpotCancelLimit {
+        /// The drop token paired with MINE.
+        asset: SpotAsset,
+    },
 }
 
 /// What the table layer asks of the kernel. It can name a lobby, a seat key and a table, and it can
@@ -601,6 +651,16 @@ pub enum ChainInput {
     /// Irreversibly retire the NDF house (`WindingDown -> Retired`) once no contract or
     /// house obligation remains open. Allowed even with unpaid queued claims.
     FwdRetire,
+    /// Open a drop-token spot market paired with ordinary MINE (`docs/build/TRADE-SPOT-MARKETS.md`).
+    /// Studio cut is hardcoded to 0; `holder_fee_bps <= fee_bps <= spot::MAX_FEE_BPS`.
+    SpotCreatePool {
+        /// The drop token traded against MINE.
+        asset: SpotAsset,
+        /// Total swap fee in basis points.
+        fee_bps: u32,
+        /// Share of `fee_bps` routed in MINE to the drop's holders (remainder stays for LPs).
+        holder_fee_bps: u32,
+    },
 }
 
 /// The parameters that can change on notice, and nothing else can (GDD 10.6). The swap fee is not

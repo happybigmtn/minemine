@@ -7,7 +7,7 @@ use crate::keys::{self, Cost, Counted};
 use crate::num::{add, Amount};
 use crate::state::{Instructions, Notice, State};
 use crate::types::{AccountId, Asset, Lobby, Owner, PlaceHolder, RuleAccount, TableId};
-use crate::{day, forward, instruct, market, mining, owners, staking, tables};
+use crate::{day, forward, instruct, market, mining, owners, spot, staking, tables};
 
 /// Applies one block to a state and returns the new state with what the block did.
 ///
@@ -123,6 +123,12 @@ pub enum Key {
     BizWindow(crate::types::BusinessId, crate::types::ProductId, u64),
     /// A match's rake sums and records, in `State::biz_matches`.
     BizMatch(crate::types::BusinessId, crate::types::ProductId, u64),
+    /// A drop-token spot pool, in `State::spot_pools`.
+    SpotPool(crate::types::SpotAsset),
+    /// An account's LP shares in a spot pool, in `State::spot_lp`.
+    SpotLp(crate::types::SpotAsset, AccountId),
+    /// A resting limit order on a spot pool, in `State::spot_limits`.
+    SpotLimit(crate::types::SpotAsset, AccountId),
     /// Everything else: the clock, the supply, the rule-bound accounts, the parameters, the
     /// latches, the pool, the bank, the day's sums, the ladder, the notices and the sets. The
     /// height is among them, so every block that is not refused whole changes this leaf.
@@ -173,6 +179,9 @@ pub fn apply_tracked(s: &mut State, inputs: &BlockInputs) -> (Vec<Effect>, Vec<K
     s.biz_receipts.record();
     s.biz_windows.record();
     s.biz_matches.record();
+    s.spot_pools.record();
+    s.spot_lp.record();
+    s.spot_limits.record();
     let house_was = s.house;
     let hearth_was = s.hearth;
     let forward_was = (s.forward.clone(), s.rewards);
@@ -301,6 +310,19 @@ pub fn apply_tracked(s: &mut State, inputs: &BlockInputs) -> (Vec<Effect>, Vec<K
             .changed()
             .into_iter()
             .map(|(b, p, m)| Key::BizMatch(b, p, m)),
+    );
+    changed.extend(s.spot_pools.changed().into_iter().map(Key::SpotPool));
+    changed.extend(
+        s.spot_lp
+            .changed()
+            .into_iter()
+            .map(|(a, id)| Key::SpotLp(a, id)),
+    );
+    changed.extend(
+        s.spot_limits
+            .changed()
+            .into_iter()
+            .map(|(a, id)| Key::SpotLimit(a, id)),
     );
     if hearth_was != s.hearth {
         changed.push(Key::Hearth);
@@ -431,6 +453,7 @@ pub(crate) fn step(s: &mut State, inputs: &BlockInputs) -> Vec<Effect> {
     }
     // 8. Every swap of the block, at one price.
     market::clear(s, &mut fx);
+    spot::clear(s, &mut fx);
     fx
 }
 
@@ -929,6 +952,31 @@ fn carry_out(s: &mut State, tx: &Tx, signed: Signed, fx: &mut Vec<Effect>) -> Re
         TxBody::PoolPayPayable { business, payee } => {
             crate::biz::pay_payable(s, *business, *payee, fx)
         }
+        TxBody::SpotAddLiquidity {
+            asset,
+            mine_amount,
+            token_amount,
+            min_lp,
+        } => spot::add_liquidity(s, who, *asset, *mine_amount, *token_amount, *min_lp, fx),
+        TxBody::SpotRemoveLiquidity {
+            asset,
+            lp_shares,
+            min_mine,
+            min_token,
+        } => spot::remove_liquidity(s, who, *asset, *lp_shares, *min_mine, *min_token, fx),
+        TxBody::SpotSwap {
+            asset,
+            side,
+            amount,
+            min_out,
+        } => spot::swap(s, who, *asset, *side, *amount, *min_out),
+        TxBody::SpotSetLimit {
+            asset,
+            side,
+            amount,
+            min_out,
+        } => spot::set_limit(s, who, *asset, *side, *amount, *min_out),
+        TxBody::SpotCancelLimit { asset } => spot::cancel_limit(s, who, *asset),
     }
 }
 
@@ -1162,6 +1210,11 @@ fn chain(
         ChainInput::PoolAdmin { business, call } => {
             crate::biz::admin(s, *business, item, call.as_ref().clone(), fx)?
         }
+        ChainInput::SpotCreatePool {
+            asset,
+            fee_bps,
+            holder_fee_bps,
+        } => spot::create_pool(s, *asset, *fee_bps, *holder_fee_bps, fx)?,
     }
     Ok(())
 }

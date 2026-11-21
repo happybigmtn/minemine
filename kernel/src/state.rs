@@ -385,8 +385,9 @@ pub struct Exposure {
     pub hour_profit: Amount,
 }
 
-/// An account's EDGE (GDD decision 144; EDGE-1 sections 3.1, 3.2, 3.10). Not money, never
-/// transferable. Units finalized on day f join the eligible supply at the close of day f + 1.
+/// An account's EDGE (GDD decision 144; EDGE-1 sections 3.1, 3.2, 3.10). Units finalized on
+/// day f join the eligible supply at the close of day f + 1. Pending units are never transferable;
+/// eligible units may move into/out of dormant spot-pool custody (`spot.rs`).
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct EdgeAccount {
     /// Units issued and not yet eligible, by the day they were finalized.
@@ -1050,6 +1051,14 @@ pub struct State {
     pub biz_windows: Map<(BusinessId, ProductId, u64), Amount>,
     /// Rake attribution running sums and records, by pool, product and match (RAKE §5.3).
     pub biz_matches: Map<(BusinessId, ProductId, u64), crate::biz::MatchRake>,
+    /// Drop-token spot AMM pools, by asset (`spot.rs`).
+    pub spot_pools: Map<crate::types::SpotAsset, crate::spot::SpotPool>,
+    /// Spot LP redemption shares, by asset and account (`spot.rs`).
+    pub spot_lp: Map<(crate::types::SpotAsset, AccountId), u128>,
+    /// Resting spot limit orders, by asset and account (`spot.rs`).
+    pub spot_limits: Map<(crate::types::SpotAsset, AccountId), crate::spot::SpotLimit>,
+    /// Spot swap orders queued in the block being applied. Empty between blocks.
+    pub spot_batch: Vec<crate::spot::SpotOrder>,
 }
 
 impl State {
@@ -1166,6 +1175,10 @@ impl State {
             biz_receipts: Map::new(),
             biz_windows: Map::new(),
             biz_matches: Map::new(),
+            spot_pools: Map::new(),
+            spot_lp: Map::new(),
+            spot_limits: Map::new(),
+            spot_batch: Vec::new(),
             params,
         };
         crate::forward::genesis(&mut state);

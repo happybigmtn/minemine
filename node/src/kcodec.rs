@@ -536,6 +536,58 @@ pub fn tx_body(w: &mut Writer, body: &TxBody) {
             w.u128(*margin);
             w.u128(*max_profit);
         }
+        TxBody::SpotAddLiquidity {
+            asset: a,
+            mine_amount,
+            token_amount,
+            min_lp,
+        } => {
+            w.u8(38);
+            spot_asset(w, *a);
+            w.u128(*mine_amount);
+            w.u128(*token_amount);
+            w.u128(*min_lp);
+        }
+        TxBody::SpotRemoveLiquidity {
+            asset: a,
+            lp_shares,
+            min_mine,
+            min_token,
+        } => {
+            w.u8(39);
+            spot_asset(w, *a);
+            w.u128(*lp_shares);
+            w.u128(*min_mine);
+            w.u128(*min_token);
+        }
+        TxBody::SpotSwap {
+            asset: a,
+            side: s,
+            amount,
+            min_out,
+        } => {
+            w.u8(40);
+            spot_asset(w, *a);
+            spot_side(w, *s);
+            w.u128(*amount);
+            w.u128(*min_out);
+        }
+        TxBody::SpotSetLimit {
+            asset: a,
+            side: s,
+            amount,
+            min_out,
+        } => {
+            w.u8(41);
+            spot_asset(w, *a);
+            spot_side(w, *s);
+            w.u128(*amount);
+            w.u128(*min_out);
+        }
+        TxBody::SpotCancelLimit { asset: a } => {
+            w.u8(42);
+            spot_asset(w, *a);
+        }
     }
 }
 
@@ -972,6 +1024,33 @@ pub fn read_tx_body(r: &mut Reader<'_>) -> Option<TxBody> {
             side: read_side(r)?,
             margin: r.u128()?,
             max_profit: r.u128()?,
+        },
+        38 => TxBody::SpotAddLiquidity {
+            asset: read_spot_asset(r)?,
+            mine_amount: r.u128()?,
+            token_amount: r.u128()?,
+            min_lp: r.u128()?,
+        },
+        39 => TxBody::SpotRemoveLiquidity {
+            asset: read_spot_asset(r)?,
+            lp_shares: r.u128()?,
+            min_mine: r.u128()?,
+            min_token: r.u128()?,
+        },
+        40 => TxBody::SpotSwap {
+            asset: read_spot_asset(r)?,
+            side: read_spot_side(r)?,
+            amount: r.u128()?,
+            min_out: r.u128()?,
+        },
+        41 => TxBody::SpotSetLimit {
+            asset: read_spot_asset(r)?,
+            side: read_spot_side(r)?,
+            amount: r.u128()?,
+            min_out: r.u128()?,
+        },
+        42 => TxBody::SpotCancelLimit {
+            asset: read_spot_asset(r)?,
         },
         _ => return None,
     })
@@ -1509,6 +1588,12 @@ pub fn globals(s: &State) -> Vec<u8> {
         biz_receipts: _,
         biz_windows: _,
         biz_matches: _,
+        // Every `spot_*` collection is a leaf of its own (`spot_pool`, `amount_leaf`, `spot_limit`),
+        // and `spot_batch` is transient within a block.
+        spot_pools: _,
+        spot_lp: _,
+        spot_limits: _,
+        spot_batch: _,
     } = s;
     let mut w = Writer::default();
     w.u64(*height);
@@ -3402,4 +3487,108 @@ pub fn read_pool_admin(r: &mut Reader<'_>) -> Option<PoolAdmin> {
         },
         _ => return None,
     })
+}
+
+// ---- Drop-token spot markets (docs/build/TRADE-SPOT-MARKETS.md; `mine_kernel::spot`) ----
+
+/// A spot asset's bytes (`SpotAsset`).
+pub fn spot_asset(w: &mut Writer, a: mine_kernel::SpotAsset) {
+    match a {
+        mine_kernel::SpotAsset::Edge => w.u8(0),
+        mine_kernel::SpotAsset::Biz(b) => {
+            w.u8(1);
+            w.u32(b.0);
+        }
+    }
+}
+
+/// A spot asset from its bytes.
+pub fn read_spot_asset(r: &mut Reader<'_>) -> Option<mine_kernel::SpotAsset> {
+    match r.u8()? {
+        0 => Some(mine_kernel::SpotAsset::Edge),
+        1 => Some(mine_kernel::SpotAsset::Biz(BusinessId(r.u32()?))),
+        _ => None,
+    }
+}
+
+/// A spot swap side's bytes (`SpotSide`).
+pub fn spot_side(w: &mut Writer, s: mine_kernel::SpotSide) {
+    w.u8(match s {
+        mine_kernel::SpotSide::SellMine => 0,
+        mine_kernel::SpotSide::SellToken => 1,
+    });
+}
+
+/// A spot swap side from its bytes.
+pub fn read_spot_side(r: &mut Reader<'_>) -> Option<mine_kernel::SpotSide> {
+    match r.u8()? {
+        0 => Some(mine_kernel::SpotSide::SellMine),
+        1 => Some(mine_kernel::SpotSide::SellToken),
+        _ => None,
+    }
+}
+
+/// A spot pool's leaf (`State::spot_pools`).
+pub fn spot_pool(p: &mine_kernel::spot::SpotPool) -> Vec<u8> {
+    let mine_kernel::spot::SpotPool {
+        mine_reserve,
+        token_reserve,
+        lp_supply,
+        fee_bps,
+        holder_fee_bps,
+        fees_to_holders,
+        active,
+    } = *p;
+    let mut w = Writer::default();
+    w.u128(mine_reserve);
+    w.u128(token_reserve);
+    w.u128(lp_supply);
+    w.u32(fee_bps);
+    w.u32(holder_fee_bps);
+    w.u128(fees_to_holders);
+    w.bool(active);
+    w.0
+}
+
+/// A spot pool from its leaf.
+pub fn read_spot_pool(leaf: &[u8]) -> Option<mine_kernel::spot::SpotPool> {
+    let mut r = Reader::new(leaf);
+    let p = mine_kernel::spot::SpotPool {
+        mine_reserve: r.u128()?,
+        token_reserve: r.u128()?,
+        lp_supply: r.u128()?,
+        fee_bps: r.u32()?,
+        holder_fee_bps: r.u32()?,
+        fees_to_holders: r.u128()?,
+        active: r.bool()?,
+    };
+    r.done().then_some(p)
+}
+
+/// A spot resting limit order's leaf (`State::spot_limits`).
+pub fn spot_limit(l: &mine_kernel::spot::SpotLimit) -> Vec<u8> {
+    let mine_kernel::spot::SpotLimit {
+        side,
+        amount,
+        min_out,
+        price_key,
+    } = *l;
+    let mut w = Writer::default();
+    spot_side(&mut w, side);
+    w.u128(amount);
+    w.u128(min_out);
+    w.u128(price_key);
+    w.0
+}
+
+/// A spot resting limit order from its leaf.
+pub fn read_spot_limit(leaf: &[u8]) -> Option<mine_kernel::spot::SpotLimit> {
+    let mut r = Reader::new(leaf);
+    let l = mine_kernel::spot::SpotLimit {
+        side: read_spot_side(&mut r)?,
+        amount: r.u128()?,
+        min_out: r.u128()?,
+        price_key: r.u128()?,
+    };
+    r.done().then_some(l)
 }
