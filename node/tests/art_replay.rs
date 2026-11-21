@@ -2,14 +2,14 @@
 //! and snapshot/restart/replay state-root identity for curated ART releases and tokens.
 
 use mine_kernel::art::{
-    art_pool_manifest, ArtAdmin, ArtRelease, ArtReleaseSpec, ArtToken, ART_BUSINESS_ID,
-    CURVE_RATIONAL_SIGMOID, DEFAULT_ARTIST_BURN_BPS, DEFAULT_ARTIST_MINT_BPS,
-    DEFAULT_ARTIST_SECONDARY_BPS, DEFAULT_BURN_FEE_BPS, DEFAULT_MINT_FEE_BPS,
-    DEFAULT_SECONDARY_FEE_BPS, RELEASE1_MAX_ACTIVE, RELEASE1_MAX_MINTS, SIGMOID_HILL_N,
-    SIGMOID_MIDPOINT_RELEASE1,
+    art_pool_manifest, derive_beacon_entropy, derive_token_seed, ArtAdmin, ArtRelease,
+    ArtReleaseSpec, ArtToken, ART_BUSINESS_ID, CURVE_RATIONAL_SIGMOID, DEFAULT_ARTIST_BURN_BPS,
+    DEFAULT_ARTIST_MINT_BPS, DEFAULT_ARTIST_SECONDARY_BPS, DEFAULT_BURN_FEE_BPS,
+    DEFAULT_MINT_FEE_BPS, DEFAULT_SECONDARY_FEE_BPS, RELEASE1_MAX_ACTIVE, RELEASE1_MAX_MINTS,
+    SIGMOID_HILL_N, SIGMOID_MIDPOINT_RELEASE1,
 };
 use mine_kernel::biz::{GatesEvidence, PayeeRef, PoolAdmin};
-use mine_kernel::{AccountId, ChainInput, State, TxBody, MINE};
+use mine_kernel::{AccountId, Beacon, ChainInput, State, TxBody, MINE};
 use mine_node::codec::{Reader, Writer};
 use mine_node::exec::{art_release_key, art_token_key};
 use mine_node::kcodec;
@@ -391,13 +391,25 @@ fn restart_snapshot_and_phase0_replay_produce_identical_state_root() {
         ),
     ];
 
-    // Path A: Full continuous replay from genesis.
+    // Path A: Full continuous replay from genesis, landing a chain beacon on block 2.
+    let landed_beacon = [0xBE; 32];
+    let beacon_for = |height: u64| {
+        if height == 2 {
+            Some(Beacon {
+                epoch: 0,
+                value: landed_beacon,
+            })
+        } else {
+            None
+        }
+    };
     let mut continuous = k.clone();
     for (idx, (time_ms, seed, items)) in blocks.iter().enumerate() {
+        let height = (idx + 1) as u64;
         let inputs = mine_kernel::BlockInputs {
-            height: (idx + 1) as u64,
+            height,
             time_ms: *time_ms,
-            beacon: None,
+            beacon: beacon_for(height),
             seed: *seed,
             items: items.clone(),
         };
@@ -408,10 +420,11 @@ fn restart_snapshot_and_phase0_replay_produce_identical_state_root() {
     // Path B: Mid-stream snapshot -> serialize via KernelBytes -> restore -> replay remaining blocks.
     let mut split = k.clone();
     for (idx, (time_ms, seed, items)) in blocks[..3].iter().enumerate() {
+        let height = (idx + 1) as u64;
         let inputs = mine_kernel::BlockInputs {
-            height: (idx + 1) as u64,
+            height,
             time_ms: *time_ms,
-            beacon: None,
+            beacon: beacon_for(height),
             seed: *seed,
             items: items.clone(),
         };
@@ -421,11 +434,13 @@ fn restart_snapshot_and_phase0_replay_produce_identical_state_root() {
     let snap = split.to_bytes();
     let mut restored = State::from_bytes(params.clone(), &snap).expect("snapshot restores");
     assert_eq!(restored, split);
+    assert_eq!(restored.last_beacon, landed_beacon);
     for (idx, (time_ms, seed, items)) in blocks[3..].iter().enumerate() {
+        let height = (idx + 4) as u64;
         let inputs = mine_kernel::BlockInputs {
-            height: (idx + 4) as u64,
+            height,
             time_ms: *time_ms,
-            beacon: None,
+            beacon: beacon_for(height),
             seed: *seed,
             items: items.clone(),
         };
@@ -433,8 +448,13 @@ fn restart_snapshot_and_phase0_replay_produce_identical_state_root() {
         restored = next;
     }
 
-    // Verify exact kernel state identity AND Chain Merkle state-root identity!
+    // Verify exact kernel state identity, beacon-derived token seed, AND Chain Merkle root identity!
     assert_eq!(restored, continuous);
+    assert_eq!(continuous.last_beacon, landed_beacon);
+    assert_eq!(
+        continuous.art_tokens[&(1, 1)].seed,
+        derive_token_seed(&derive_beacon_entropy(&landed_beacon, &[2; 32]), 1, 1)
+    );
     chain.kernel = continuous.clone();
     let root_a = chain.rebuilt_root();
     let bytes_a = chain.state_bytes();

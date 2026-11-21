@@ -1028,6 +1028,10 @@ pub struct State {
     pub spot_limits: Map<(crate::types::SpotAsset, AccountId), crate::spot::SpotLimit>,
     /// Spot swap orders queued in the block being applied. Empty between blocks.
     pub spot_batch: Vec<crate::spot::SpotOrder>,
+    /// Latest accepted unbiasable VDF chain beacon (`Beacon::value`, updated by `market::beacon`).
+    /// Sourced from the same hourly VDF beacon MINE uses (`docs/build/MINING.md` §5), never a
+    /// producer-biasable block hash; mixed into ART edition seed derivation (`art::clear`).
+    pub last_beacon: [u8; 32],
 }
 
 impl State {
@@ -1153,6 +1157,7 @@ impl State {
             spot_lp: Map::new(),
             spot_limits: Map::new(),
             spot_batch: Vec::new(),
+            last_beacon: [0; 32],
             params,
         };
         crate::forward::genesis(&mut state);

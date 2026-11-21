@@ -1571,6 +1571,7 @@ pub fn globals(s: &State) -> Vec<u8> {
         spot_lp: _,
         spot_limits: _,
         spot_batch,
+        last_beacon,
     } = s;
     let mut w = Writer::default();
     w.u64(*height);
@@ -1716,6 +1717,7 @@ pub fn globals(s: &State) -> Vec<u8> {
     w.u32(params.rake_stakers_bps);
     w.u64(params.credit_keep_ppb);
     w.u32(params.boost_extra_bps);
+    w.fixed(last_beacon);
     w.0
 }
 
@@ -1957,6 +1959,7 @@ pub fn read_globals(s: &mut State, leaf: &[u8]) -> bool {
         s.params.rake_stakers_bps = r.u32()?;
         s.params.credit_keep_ppb = r.u64()?;
         s.params.boost_extra_bps = r.u32()?;
+        s.last_beacon = r.arr()?;
         r.done().then_some(())
     }
     go(s, &mut Reader::new(leaf)).is_some()

@@ -1012,6 +1012,9 @@ fn mutations() -> Vec<Mutation> {
                 },
             );
         },
+        last_beacon => |s| {
+            s.last_beacon[0] ^= 1;
+        },
     } not leaves: waiting_sell_embers, waiting_sell_mine, born, batch, art_mint_batch, art_burn_batch, art_buy_batch, spot_batch));
     all.extend(fields!(ArtRelease {
         release_id => |s| art_rel(s).release_id += 1,

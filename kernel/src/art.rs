@@ -145,7 +145,8 @@ pub struct ArtToken {
     pub serial: u32,
     /// Current owner (or final burner when `burned == true`).
     pub owner: AccountId,
-    /// Immutable 256-bit artwork seed bound to consensus `BlockInputs::seed`.
+    /// Immutable 256-bit artwork seed derived from the unbiasable chain beacon (`State::last_beacon`,
+    /// mixed with consensus `BlockInputs::seed` via [`derive_beacon_entropy`]).
     pub seed: [u8; 32],
     /// Block height at which this edition was minted.
     pub mint_height: u64,
@@ -544,50 +545,158 @@ pub fn validate_release(r: &ArtRelease) -> Result<(), Refusal> {
     Ok(())
 }
 
-/// Deterministic, dependency-free 256-bit token seed derivation from consensus `BlockInputs::seed`,
-/// `release_id`, and `serial`. Uses 4 rounds of 64-bit ARX mixing so every input bit avalanches
-/// across all 32 output bytes without introducing any external hash crate into `mine-kernel`.
-pub fn derive_token_seed(block_seed: &[u8; 32], release_id: u32, serial: u32) -> [u8; 32] {
+/// Mix the unbiasable VDF chain beacon (`State::last_beacon`, the same beacon MINE uses via
+/// `BlockInputs::beacon` -> `market::beacon`) with the consensus threshold-signature view draw
+/// (`BlockInputs::seed`) into 256-bit domain-separated entropy for ART edition seed derivation
+/// and tie-breaking.
+///
+/// Neither input reads any producer-biasable block hash: `chain_beacon` is verified by
+/// Wesolowski VDF proof (`docs/build/MINING.md` §5) and `view_seed` is the parent consensus
+/// view's BLS12-381 threshold signature draw (`exec::bank_draw`).
+pub fn derive_beacon_entropy(chain_beacon: &[u8; 32], view_seed: &[u8; 32]) -> [u8; 32] {
     let mut v = [
         u64::from_le_bytes([
-            block_seed[0],
-            block_seed[1],
-            block_seed[2],
-            block_seed[3],
-            block_seed[4],
-            block_seed[5],
-            block_seed[6],
-            block_seed[7],
+            chain_beacon[0],
+            chain_beacon[1],
+            chain_beacon[2],
+            chain_beacon[3],
+            chain_beacon[4],
+            chain_beacon[5],
+            chain_beacon[6],
+            chain_beacon[7],
+        ]) ^ 0x5253_4f43_4245_4143, // "RSOCBEAC"
+        u64::from_le_bytes([
+            chain_beacon[8],
+            chain_beacon[9],
+            chain_beacon[10],
+            chain_beacon[11],
+            chain_beacon[12],
+            chain_beacon[13],
+            chain_beacon[14],
+            chain_beacon[15],
+        ]) ^ u64::from_le_bytes([
+            view_seed[0],
+            view_seed[1],
+            view_seed[2],
+            view_seed[3],
+            view_seed[4],
+            view_seed[5],
+            view_seed[6],
+            view_seed[7],
+        ]),
+        u64::from_le_bytes([
+            chain_beacon[16],
+            chain_beacon[17],
+            chain_beacon[18],
+            chain_beacon[19],
+            chain_beacon[20],
+            chain_beacon[21],
+            chain_beacon[22],
+            chain_beacon[23],
+        ]) ^ u64::from_le_bytes([
+            view_seed[8],
+            view_seed[9],
+            view_seed[10],
+            view_seed[11],
+            view_seed[12],
+            view_seed[13],
+            view_seed[14],
+            view_seed[15],
+        ]),
+        u64::from_le_bytes([
+            chain_beacon[24],
+            chain_beacon[25],
+            chain_beacon[26],
+            chain_beacon[27],
+            chain_beacon[28],
+            chain_beacon[29],
+            chain_beacon[30],
+            chain_beacon[31],
+        ]) ^ u64::from_le_bytes([
+            view_seed[16],
+            view_seed[17],
+            view_seed[18],
+            view_seed[19],
+            view_seed[20],
+            view_seed[21],
+            view_seed[22],
+            view_seed[23],
+        ]),
+    ];
+    let tail = u64::from_le_bytes([
+        view_seed[24],
+        view_seed[25],
+        view_seed[26],
+        view_seed[27],
+        view_seed[28],
+        view_seed[29],
+        view_seed[30],
+        view_seed[31],
+    ]);
+    v[0] ^= tail ^ 0x9e37_79b9_7f4a_7c15;
+    for round in 0..4u64 {
+        v[0] = v[0].wrapping_add(v[1]).wrapping_add(round);
+        v[3] = (v[3] ^ v[0]).rotate_left(32);
+        v[2] = v[2].wrapping_add(v[3]);
+        v[1] = (v[1] ^ v[2]).rotate_left(24);
+        v[0] = v[0].wrapping_add(v[1]);
+        v[3] = (v[3] ^ v[0]).rotate_left(16);
+        v[2] = v[2].wrapping_add(v[3]);
+        v[1] = (v[1] ^ v[2]).rotate_left(63);
+        v.rotate_left(1);
+    }
+    let mut out = [0u8; 32];
+    for (i, word) in v.iter().enumerate() {
+        out[i * 8..(i + 1) * 8].copy_from_slice(&word.to_le_bytes());
+    }
+    out
+}
+
+/// Deterministic, dependency-free 256-bit token seed derivation from chain-beacon-sourced entropy
+/// ([`derive_beacon_entropy`]), `release_id`, and `serial`. Uses 4 rounds of 64-bit ARX mixing so
+/// every input bit avalanches across all 32 output bytes without introducing any external hash
+/// crate into `mine-kernel`.
+pub fn derive_token_seed(beacon_entropy: &[u8; 32], release_id: u32, serial: u32) -> [u8; 32] {
+    let mut v = [
+        u64::from_le_bytes([
+            beacon_entropy[0],
+            beacon_entropy[1],
+            beacon_entropy[2],
+            beacon_entropy[3],
+            beacon_entropy[4],
+            beacon_entropy[5],
+            beacon_entropy[6],
+            beacon_entropy[7],
         ]) ^ 0x5253_4f43_4152_5431, // "RSOCART1"
         u64::from_le_bytes([
-            block_seed[8],
-            block_seed[9],
-            block_seed[10],
-            block_seed[11],
-            block_seed[12],
-            block_seed[13],
-            block_seed[14],
-            block_seed[15],
+            beacon_entropy[8],
+            beacon_entropy[9],
+            beacon_entropy[10],
+            beacon_entropy[11],
+            beacon_entropy[12],
+            beacon_entropy[13],
+            beacon_entropy[14],
+            beacon_entropy[15],
         ]) ^ (u64::from(release_id) | (u64::from(serial) << 32)),
         u64::from_le_bytes([
-            block_seed[16],
-            block_seed[17],
-            block_seed[18],
-            block_seed[19],
-            block_seed[20],
-            block_seed[21],
-            block_seed[22],
-            block_seed[23],
+            beacon_entropy[16],
+            beacon_entropy[17],
+            beacon_entropy[18],
+            beacon_entropy[19],
+            beacon_entropy[20],
+            beacon_entropy[21],
+            beacon_entropy[22],
+            beacon_entropy[23],
         ]) ^ 0x9e37_79b9_7f4a_7c15,
         u64::from_le_bytes([
-            block_seed[24],
-            block_seed[25],
-            block_seed[26],
-            block_seed[27],
-            block_seed[28],
-            block_seed[29],
-            block_seed[30],
-            block_seed[31],
+            beacon_entropy[24],
+            beacon_entropy[25],
+            beacon_entropy[26],
+            beacon_entropy[27],
+            beacon_entropy[28],
+            beacon_entropy[29],
+            beacon_entropy[30],
+            beacon_entropy[31],
         ]) ^ ((u64::from(serial).wrapping_mul(0xbf58_476d_1ce4_e5b9))
             ^ (u64::from(release_id).wrapping_mul(0x94d0_49bb_1331_11eb))),
     ];

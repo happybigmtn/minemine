@@ -495,8 +495,11 @@ pub(crate) fn step(s: &mut State, inputs: &BlockInputs) -> Vec<Effect> {
     market::clear(s, &mut fx);
     // 9. Every drop-token spot swap of the block, at one price per pool.
     spot::clear(s, &mut fx);
-    // 10. Every curated ART burn, mint, and secondary P2P buy of the block, cleared uniformly once per block.
-    crate::art::clear(s, &inputs.seed, &mut fx);
+    // 10. Every curated ART burn, mint, and secondary P2P buy of the block, cleared uniformly once
+    //     per block using entropy sourced from the unbiasable chain beacon (`State::last_beacon`)
+    //     mixed with the consensus view draw (`BlockInputs::seed`), never a block hash.
+    let art_entropy = crate::art::derive_beacon_entropy(&s.last_beacon, &inputs.seed);
+    crate::art::clear(s, &art_entropy, &mut fx);
     fx
 }
 

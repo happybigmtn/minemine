@@ -5,8 +5,8 @@ mod common;
 
 use common::*;
 use mine_kernel::art::{
-    self, art_pool_manifest, derive_token_seed, fee_split, owners_overlap, price_at,
-    quote_burn_one, quote_mint_one, reserve_at, validate_release, ArtAdmin, ArtRelease,
+    self, art_pool_manifest, derive_beacon_entropy, derive_token_seed, fee_split, owners_overlap,
+    price_at, quote_burn_one, quote_mint_one, reserve_at, validate_release, ArtAdmin, ArtRelease,
     ArtReleaseSpec, ART_BUSINESS_ID, ASK_COOLDOWN_BLOCKS, CURVE_EXPONENTIAL, CURVE_LINEAR,
     CURVE_RATIONAL_SIGMOID, DEFAULT_ARTIST_BURN_BPS, DEFAULT_ARTIST_MINT_BPS,
     DEFAULT_ARTIST_SECONDARY_BPS, DEFAULT_BURN_FEE_BPS, DEFAULT_MINT_FEE_BPS,
@@ -17,8 +17,8 @@ use mine_kernel::biz::{GatesEvidence, IssuanceTiming, PayeeRef, PoolAdmin, PoolS
 use mine_kernel::invariants::{check_art, check_state};
 use mine_kernel::keys::{ART, EVERY_SCOPE, PLAY, TRADE};
 use mine_kernel::{
-    apply_tracked, AccountId, Amount, Authority, BlockInputs, ChainInput, Effect, Item, Key,
-    KeyGrant, Owner, Refusal, Tx, TxBody, MINE,
+    apply_tracked, AccountId, Amount, Asset, Authority, Beacon, BlockInputs, ChainInput, Effect,
+    Item, Key, KeyGrant, Owner, Refusal, Tx, TxBody, MINE,
 };
 
 const GATES: GatesEvidence = GatesEvidence {
@@ -642,10 +642,12 @@ fn concurrent_batch_mint_and_burn_are_order_independent_and_anti_mev() {
         .collect();
     assert_eq!(minted_prices.len(), 2);
     assert_eq!(minted_prices[0], minted_prices[1]);
-    // Consensus seed binding: every token got a unique seed derived from `BlockInputs::seed`.
+    // Chain-beacon-sourced seed binding: every token got a unique seed derived from
+    // `derive_beacon_entropy(&s.last_beacon, &BlockInputs::seed)`.
+    let expected_entropy = derive_beacon_entropy(&c1.s.last_beacon, &seed);
     assert_eq!(
         c1.s.art_tokens[&(1, 3)].seed,
-        derive_token_seed(&seed, 1, 3)
+        derive_token_seed(&expected_entropy, 1, 3)
     );
     assert_ne!(c1.s.art_tokens[&(1, 3)].seed, c1.s.art_tokens[&(1, 4)].seed);
 }
@@ -1434,4 +1436,156 @@ fn check_art_a8_does_not_false_breach_on_at_accept_timing() {
     assert_eq!(c.s.biz_pools[&ART_BUSINESS_ID].issued, 0);
     check_art(&c.s).expect("A8 holds without false breach under AtAccept timing");
     check_state(&c.s).expect("global state invariants hold");
+}
+
+#[test]
+fn art_mint_seed_derives_from_unbiasable_chain_beacon() {
+    let mut c_a = setup_art_chain(1);
+    let artist = u(9);
+    let spec = release1_spec(artist, CURVE_RATIONAL_SIGMOID, MINE, 0);
+    c_a.ok(vec![art_admin(ArtAdmin::AdmitRelease {
+        spec: Box::new(spec),
+    })]);
+    // Clone identical pre-mint chains so every parameter, height, timestamp, and balance matches.
+    let mut c_b = c_a.clone();
+    let mut c_extra_tx = c_a.clone();
+
+    let beacon_a = [0xAA; 32];
+    let beacon_b = [0xBB; 32];
+    let view_seed = [0x42; 32];
+    let epoch = c_a.s.epoch;
+
+    let mint_tx = |c: &Chain| {
+        tx_item(
+            c,
+            u(1),
+            0,
+            TxBody::ArtMint {
+                release: 1,
+                count: 1,
+                max_cost: 200 * MINE,
+            },
+        )
+    };
+
+    // 1. Land chain beacon A and mint serial #1 in the same block.
+    let fx_a = c_a.apply(&BlockInputs {
+        height: c_a.s.height + 1,
+        time_ms: c_a.s.time_ms,
+        beacon: Some(Beacon {
+            epoch,
+            value: beacon_a,
+        }),
+        seed: view_seed,
+        items: vec![mint_tx(&c_a)],
+    });
+    assert!(
+        !fx_a
+            .iter()
+            .any(|e| matches!(e, Effect::BeaconRefused(_) | Effect::Refused { .. })),
+        "valid chain beacon and ART mint must succeed: {fx_a:?}"
+    );
+    assert_eq!(c_a.s.last_beacon, beacon_a);
+    let expected_a1 = derive_token_seed(&derive_beacon_entropy(&beacon_a, &view_seed), 1, 1);
+    assert_eq!(c_a.s.art_tokens[&(1, 1)].seed, expected_a1);
+    assert_ne!(
+        c_a.s.art_tokens[&(1, 1)].seed,
+        derive_token_seed(&view_seed, 1, 1),
+        "token seed must mix the landed chain beacon, not rely on view_seed alone"
+    );
+
+    // 2. Identical block inputs with a different chain beacon B produce a distinct token seed.
+    let fx_b = c_b.apply(&BlockInputs {
+        height: c_b.s.height + 1,
+        time_ms: c_b.s.time_ms,
+        beacon: Some(Beacon {
+            epoch,
+            value: beacon_b,
+        }),
+        seed: view_seed,
+        items: vec![mint_tx(&c_b)],
+    });
+    assert!(!fx_b
+        .iter()
+        .any(|e| matches!(e, Effect::BeaconRefused(_) | Effect::Refused { .. })));
+    assert_eq!(c_b.s.last_beacon, beacon_b);
+    let expected_b1 = derive_token_seed(&derive_beacon_entropy(&beacon_b, &view_seed), 1, 1);
+    assert_eq!(c_b.s.art_tokens[&(1, 1)].seed, expected_b1);
+    assert_ne!(
+        c_a.s.art_tokens[&(1, 1)].seed,
+        c_b.s.art_tokens[&(1, 1)].seed,
+        "changing only the chain beacon must change the derived ART token seed"
+    );
+
+    // 3. Producer block-content grinding (adding an extra non-ART tx that would alter a block hash)
+    //    cannot alter the beacon-derived ART token seed.
+    let fx_extra = c_extra_tx.apply(&BlockInputs {
+        height: c_extra_tx.s.height + 1,
+        time_ms: c_extra_tx.s.time_ms,
+        beacon: Some(Beacon {
+            epoch,
+            value: beacon_a,
+        }),
+        seed: view_seed,
+        items: vec![
+            tx_item(
+                &c_extra_tx,
+                u(2),
+                0,
+                TxBody::Transfer {
+                    to: u(3),
+                    asset: Asset::Mine,
+                    amount: MINE,
+                    tag: 77,
+                },
+            ),
+            mint_tx(&c_extra_tx),
+        ],
+    });
+    assert!(!fx_extra
+        .iter()
+        .any(|e| matches!(e, Effect::BeaconRefused(_) | Effect::Refused { .. })));
+    assert_eq!(
+        c_extra_tx.s.art_tokens[&(1, 1)].seed,
+        expected_a1,
+        "unrelated block transactions must not bias ART token seeds"
+    );
+
+    // 4. Subsequent block with `beacon: None` persists `last_beacon == beacon_a`, and a refused
+    //    future beacon cannot overwrite `last_beacon` or perturb ART seed derivation.
+    let next_view_seed = [0x43; 32];
+    let fx_bad = c_a.apply(&BlockInputs {
+        height: c_a.s.height + 1,
+        time_ms: c_a.s.time_ms,
+        beacon: Some(Beacon {
+            epoch: epoch + 99,
+            value: [0xEE; 32],
+        }),
+        seed: next_view_seed,
+        items: vec![tx_item(
+            &c_a,
+            u(1),
+            0,
+            TxBody::ArtMint {
+                release: 1,
+                count: 1,
+                max_cost: 200 * MINE,
+            },
+        )],
+    });
+    assert!(
+        fx_bad
+            .iter()
+            .any(|e| matches!(e, Effect::BeaconRefused(Refusal::BadBeacon))),
+        "future beacon must be refused: {fx_bad:?}"
+    );
+    assert_eq!(
+        c_a.s.last_beacon, beacon_a,
+        "refused beacon must not overwrite last_beacon"
+    );
+    let expected_a2 = derive_token_seed(&derive_beacon_entropy(&beacon_a, &next_view_seed), 1, 2);
+    assert_eq!(c_a.s.art_tokens[&(1, 2)].seed, expected_a2);
+
+    check_art(&c_a.s).expect("ART invariants hold after beacon-sourced mints");
+    check_state(&c_a.s).expect("global state invariants hold");
 }
