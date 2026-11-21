@@ -44,6 +44,7 @@ pub mod params;
 pub mod payout;
 pub mod perp;
 pub mod rules;
+pub mod spot;
 mod staking;
 pub mod state;
 pub mod store;
@@ -74,6 +75,6 @@ pub use state::{
     SharedRound, Stake, State,
 };
 pub use types::{
-    AccountId, Asset, BusinessId, GameId, Lobby, Owner, Payee, PlaceHolder, ProductId, RuleAccount,
-    Side, TableId, TableKind,
+    AccountId, Asset, BusinessId, GameId, Lobby, Owner, Payee, PlaceHolder, ProductId,
+    RuleAccount, Side, SpotAsset, SpotSide, TableId, TableKind,
 };

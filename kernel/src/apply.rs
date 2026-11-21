@@ -7,7 +7,7 @@ use crate::keys::{self, Cost, Counted};
 use crate::num::{add, Amount};
 use crate::state::{Instructions, Notice, State};
 use crate::types::{AccountId, Asset, Lobby, Owner, PlaceHolder, RuleAccount, TableId};
-use crate::{day, forward, instruct, market, mining, owners, staking, tables};
+use crate::{day, forward, instruct, market, mining, owners, spot, staking, tables};
 
 /// Applies one block to a state and returns the new state with what the block did.
 ///
@@ -129,6 +129,12 @@ pub enum Key {
     ArtRelease(u32),
     /// A serialized ART edition leaf, in `State::art_tokens`.
     ArtToken(u32, u32),
+    /// A drop-token spot pool, in `State::spot_pools`.
+    SpotPool(crate::types::SpotAsset),
+    /// An account's LP shares in a spot pool, in `State::spot_lp`.
+    SpotLp(crate::types::SpotAsset, AccountId),
+    /// A resting limit order on a spot pool, in `State::spot_limits`.
+    SpotLimit(crate::types::SpotAsset, AccountId),
     /// Everything else: the clock, the supply, the rule-bound accounts, the parameters, the
     /// latches, the pool, the bank, the day's sums, the ladder, the notices and the sets. The
     /// height is among them, so every block that is not refused whole changes this leaf.
@@ -182,6 +188,9 @@ pub fn apply_tracked(s: &mut State, inputs: &BlockInputs) -> (Vec<Effect>, Vec<K
     s.biz_matches.record();
     s.art_releases.record();
     s.art_tokens.record();
+    s.spot_pools.record();
+    s.spot_lp.record();
+    s.spot_limits.record();
     let house_was = s.house;
     let hearth_was = s.hearth;
     let forward_was = (s.forward.clone(), s.rewards);
@@ -327,6 +336,19 @@ pub fn apply_tracked(s: &mut State, inputs: &BlockInputs) -> (Vec<Effect>, Vec<K
             .into_iter()
             .map(|(r, ser)| Key::ArtToken(r, ser)),
     );
+    changed.extend(s.spot_pools.changed().into_iter().map(Key::SpotPool));
+    changed.extend(
+        s.spot_lp
+            .changed()
+            .into_iter()
+            .map(|(a, id)| Key::SpotLp(a, id)),
+    );
+    changed.extend(
+        s.spot_limits
+            .changed()
+            .into_iter()
+            .map(|(a, id)| Key::SpotLimit(a, id)),
+    );
     // A block refused whole changes nothing. Any other block moves the height.
     if !matches!(effects.as_slice(), [Effect::BlockRefused(_)]) {
         changed.push(Key::Globals);
@@ -471,7 +493,9 @@ pub(crate) fn step(s: &mut State, inputs: &BlockInputs) -> Vec<Effect> {
     }
     // 8. Every swap of the block, at one price.
     market::clear(s, &mut fx);
-    // 9. Every curated ART burn, mint, and secondary P2P buy of the block, cleared uniformly once per block.
+    // 9. Every drop-token spot swap of the block, at one price per pool.
+    spot::clear(s, &mut fx);
+    // 10. Every curated ART burn, mint, and secondary P2P buy of the block, cleared uniformly once per block.
     crate::art::clear(s, &inputs.seed, &mut fx);
     fx
 }
@@ -1000,6 +1024,31 @@ fn carry_out(
             serial,
             max_price,
         } => crate::art::buy(s, who, *release, *serial, *max_price),
+        TxBody::SpotAddLiquidity {
+            asset,
+            mine_amount,
+            token_amount,
+            min_lp,
+        } => spot::add_liquidity(s, who, *asset, *mine_amount, *token_amount, *min_lp, fx),
+        TxBody::SpotRemoveLiquidity {
+            asset,
+            lp_shares,
+            min_mine,
+            min_token,
+        } => spot::remove_liquidity(s, who, *asset, *lp_shares, *min_mine, *min_token, fx),
+        TxBody::SpotSwap {
+            asset,
+            side,
+            amount,
+            min_out,
+        } => spot::swap(s, who, *asset, *side, *amount, *min_out),
+        TxBody::SpotSetLimit {
+            asset,
+            side,
+            amount,
+            min_out,
+        } => spot::set_limit(s, who, *asset, *side, *amount, *min_out),
+        TxBody::SpotCancelLimit { asset } => spot::cancel_limit(s, who, *asset),
     }
 }
 
@@ -1232,6 +1281,11 @@ fn chain(
         // battery must pass before the pool's `AdmitProduct` and the market leaf land.
         ChainInput::Perp { call } => crate::perp::admin(s, item, call.as_ref(), fx)?,
         ChainInput::ArtAdmin { call } => crate::art::admin(s, call, fx)?,
+        ChainInput::SpotCreatePool {
+            asset,
+            fee_bps,
+            holder_fee_bps,
+        } => spot::create_pool(s, *asset, *fee_bps, *holder_fee_bps, fx)?,
     }
     Ok(())
 }

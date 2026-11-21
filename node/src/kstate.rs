@@ -264,6 +264,23 @@ impl KernelBytes for State {
             w.u32(*ser);
             w.bytes(&kcodec::art_token(tok));
         }
+        w.count(self.spot_pools.len());
+        for (a, p) in &self.spot_pools {
+            kcodec::spot_asset(&mut w, *a);
+            w.bytes(&kcodec::spot_pool(p));
+        }
+        w.count(self.spot_lp.len());
+        for ((a, id), v) in &self.spot_lp {
+            kcodec::spot_asset(&mut w, *a);
+            w.fixed(&id.0);
+            w.u128(*v);
+        }
+        w.count(self.spot_limits.len());
+        for ((a, id), l) in &self.spot_limits {
+            kcodec::spot_asset(&mut w, *a);
+            w.fixed(&id.0);
+            w.bytes(&kcodec::spot_limit(l));
+        }
         w.0
     }
 
@@ -507,6 +524,20 @@ impl KernelBytes for State {
         for _ in 0..r.count_of(12)? {
             s.art_tokens
                 .insert((r.u32()?, r.u32()?), kcodec::read_art_token(r.bytes()?)?);
+        }
+        for _ in 0..r.count_of(5)? {
+            let asset = kcodec::read_spot_asset(&mut r)?;
+            s.spot_pools
+                .insert(asset, kcodec::read_spot_pool(r.bytes()?)?);
+        }
+        for _ in 0..r.count_of(49)? {
+            let asset = kcodec::read_spot_asset(&mut r)?;
+            s.spot_lp.insert((asset, AccountId(r.arr()?)), r.u128()?);
+        }
+        for _ in 0..r.count_of(37)? {
+            let asset = kcodec::read_spot_asset(&mut r)?;
+            s.spot_limits
+                .insert((asset, AccountId(r.arr()?)), kcodec::read_spot_limit(r.bytes()?)?);
         }
         r.done().then_some(s)
     }

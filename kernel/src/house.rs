@@ -41,7 +41,7 @@
 //!   account, and what got away is owed, never more than the key earned honestly before.
 
 use crate::effect::{Effect, Refusal, Returned};
-use crate::num::{add, div_rem_wide, mul_div, mul_wide, part, Amount};
+use crate::num::{add, div_rem_wide, mul_div, mul_wide, part, sub, Amount};
 use crate::params::HouseParams;
 use crate::state::{EdgeAccount, Exposure, HouseBank, HouseRound, Queued, SharedRound, State};
 use crate::types::{AccountId, GameId};
@@ -1030,4 +1030,59 @@ pub fn edge_of(s: &State, who: &AccountId) -> EdgeAccount {
         .get(who)
         .map(|a| settled(a, s.house.index, &s.house_closes))
         .unwrap_or_default()
+}
+
+/// Settles `who` against the current reward index and locks `amount` eligible EDGE into dormant
+/// spot custody (leaving active `house.supply` so idle pool inventory never dilutes active holders).
+/// Pending EDGE is never touched.
+pub(crate) fn lock_edge_to_spot(
+    s: &mut State,
+    who: AccountId,
+    amount: Amount,
+) -> Result<(), Refusal> {
+    if amount == 0 {
+        return Err(Refusal::ZeroAmount);
+    }
+    let Some(raw) = s.house_edge.get(&who) else {
+        return Err(Refusal::Insufficient);
+    };
+    let mut a = settled(raw, s.house.index, &s.house_closes);
+    if a.eligible < amount {
+        return Err(Refusal::Insufficient);
+    }
+    a.eligible -= amount;
+    s.house.supply = sub(s.house.supply, amount);
+    s.house_edge.insert(who, a);
+    Ok(())
+}
+
+/// Settles `who` at the current reward index and returns `amount` dormant EDGE units from spot
+/// custody back into `who`'s eligible balance and active `house.supply`.
+pub(crate) fn unlock_edge_from_spot(s: &mut State, who: AccountId, amount: Amount) {
+    if amount == 0 {
+        return;
+    }
+    let mut a = s
+        .house_edge
+        .get(&who)
+        .map(|raw| settled(raw, s.house.index, &s.house_closes))
+        .unwrap_or(EdgeAccount {
+            checkpoint: s.house.index,
+            ..EdgeAccount::default()
+        });
+    a.eligible = add(a.eligible, amount);
+    s.house.supply = add(s.house.supply, amount);
+    s.house_edge.insert(who, a);
+}
+
+/// Credits MINE swap fees from the EDGE/MINE spot pool directly to the house's daily revenue
+/// (paying queued winners first, then flowing through the daily close to EDGE holders; 0% studio cut).
+pub(crate) fn credit_spot_fee(s: &mut State, fee: Amount, fx: &mut Vec<Effect>) {
+    if fee == 0 {
+        return;
+    }
+    s.house.cash = add(s.house.cash, fee);
+    s.house.won = add(s.house.won, fee);
+    s.house.day_won = add(s.house.day_won, fee);
+    harvest(s, fx);
 }

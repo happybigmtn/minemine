@@ -31,9 +31,11 @@ use mine_kernel::{
     Account, AccountId, ArtRelease, ArtToken, Asset, Authoriser, BusinessId, Change, DayTally,
     EdgeAccount, EmberRule, Exposure, Forward, FwdBank, GameId, Hearth, HouseBank, HouseRound,
     Instructions, JackpotPool, KeyRing, Lobby, Payee, PlaceHolder, PoolEnd, PoolTerms, Position,
-    ProductId, Queued, RuleAccount, SessionKey, Settled, SharedRound, Stake, State, TableId,
+    ProductId, Queued, RuleAccount, SessionKey, Settled, SharedRound, SpotAsset, SpotSide, Stake,
+    State, TableId,
     TableKind, MINE,
 };
+use mine_kernel::spot::{SpotLimit, SpotPool};
 use mine_node::{exec::Chain, kstate::KernelBytes, local::Local};
 
 type Mutation = (&'static str, Box<dyn Fn(&mut State)>);
@@ -982,7 +984,35 @@ fn mutations() -> Vec<Mutation> {
             tok.serial = 2;
             s.art_tokens.insert((1, 2), tok);
         },
-    } not leaves: waiting_sell_embers, waiting_sell_mine, born, batch, art_mint_batch, art_burn_batch, art_buy_batch));
+        spot_pools => |s| {
+            s.spot_pools.insert(
+                SpotAsset::Edge,
+                SpotPool {
+                    mine_reserve: 100,
+                    token_reserve: 50,
+                    lp_supply: 70,
+                    fee_bps: 30,
+                    holder_fee_bps: 20,
+                    fees_to_holders: 5,
+                    active: true,
+                },
+            );
+        },
+        spot_lp => |s| {
+            s.spot_lp.insert((SpotAsset::Edge, a(1)), 70);
+        },
+        spot_limits => |s| {
+            s.spot_limits.insert(
+                (SpotAsset::Biz(BIZ), a(2)),
+                SpotLimit {
+                    side: SpotSide::SellMine,
+                    amount: 10,
+                    min_out: 5,
+                    price_key: 2_000_000_000,
+                },
+            );
+        },
+    } not leaves: waiting_sell_embers, waiting_sell_mine, born, batch, art_mint_batch, art_burn_batch, art_buy_batch, spot_batch));
     all.extend(fields!(ArtRelease {
         release_id => |s| art_rel(s).release_id += 1,
         artist => |s| art_rel(s).artist = a(12),
