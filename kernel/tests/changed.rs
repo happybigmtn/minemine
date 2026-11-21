@@ -66,6 +66,18 @@ fn leaves_that_differ(before: &State, after: &State) -> BTreeSet<Key> {
         &mut keys,
     );
     differing(&before.settled, &after.settled, Key::Settled, &mut keys);
+    differing(
+        &before.fwd_queue,
+        &after.fwd_queue,
+        Key::FwdQueue,
+        &mut keys,
+    );
+    differing(
+        &before.fwd_obligations,
+        &after.fwd_obligations,
+        Key::FwdObligation,
+        &mut keys,
+    );
     // The forward and the rewards not yet paid are one leaf of their own.
     if (&before.forward, before.rewards) != (&after.forward, after.rewards) {
         keys.insert(Key::Forward);
@@ -144,6 +156,8 @@ fn leaves_that_differ(before: &State, after: &State) -> BTreeSet<Key> {
     rest.revenue.played_closed = before.revenue.played_closed.clone();
     rest.positions = before.positions.clone();
     rest.settled = before.settled.clone();
+    rest.fwd_queue = before.fwd_queue.clone();
+    rest.fwd_obligations = before.fwd_obligations.clone();
     rest.forward = before.forward.clone();
     rest.rewards = before.rewards;
     rest.house = before.house;

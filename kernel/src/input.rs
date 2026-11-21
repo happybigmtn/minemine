@@ -311,6 +311,30 @@ pub enum TxBody {
         /// The payee reference whose accrued balance is drained.
         payee: crate::biz::PayeeRef,
     },
+    /// Voluntary ordinary MINE contribution into the EDGE house backing (`vault::Vault::fund`).
+    /// Pays any queued claims in strict FIFO order first; works even during wind-down or retirement.
+    HouseFund {
+        /// How much ordinary MINE to contribute.
+        amount: Amount,
+    },
+    /// Voluntary ordinary MINE contribution into the NDF house backing (`vault::Vault::fund`).
+    /// Pays any queued NDF claims in strict FIFO order first; works even during wind-down or retirement.
+    FwdFund {
+        /// How much ordinary MINE to contribute.
+        amount: Amount,
+    },
+    /// Open a house-backed NDF obligation: locks `margin` in escrow and reserves `max_profit`
+    /// up front against the NDF house vault's exposure caps (`docs/build/BANKRUPTCY-REMOTE.md`).
+    FwdHouseOpen {
+        /// Obligation number, at least `Forward::next_obligation`.
+        id: u64,
+        /// Direction of the position.
+        side: Side,
+        /// Isolated margin locked from the signer's ordinary MINE.
+        margin: Amount,
+        /// Worst-case profit above margin, frozen and reserved up front.
+        max_profit: Amount,
+    },
 }
 
 /// What the table layer asks of the kernel. It can name a lobby, a seat key and a table, and it can
@@ -435,6 +459,15 @@ pub enum TableInput {
         /// What it asks.
         call: crate::biz::PoolCall,
     },
+    /// Settle an open house-backed NDF obligation (`docs/build/BANKRUPTCY-REMOTE.md`).
+    /// Returns `returned.min(margin)` immediately; losses drain the FIFO queue and unpaid profit
+    /// queues FIFO.
+    FwdHouseSettle {
+        /// The obligation number.
+        id: u64,
+        /// Gross return to the trader, margin included (at most `margin + max_profit`).
+        returned: Amount,
+    },
 }
 
 /// The house layer's draw for a settling book's jackpot pool (`jackpot.rs`), from the round's
@@ -556,6 +589,18 @@ pub enum ChainInput {
         /// What it asks.
         call: Box<crate::biz::PoolAdmin>,
     },
+    /// Irreversibly begin winding down the EDGE house (`Active -> WindingDown`): stops all new
+    /// books while allowing open rounds to settle and queued claims to drain FIFO.
+    HouseWindDown,
+    /// Irreversibly retire the EDGE house (`WindingDown -> Retired`) once all open rounds have
+    /// settled. Allowed even with unpaid queued claims, which stay payable FIFO.
+    HouseRetire,
+    /// Irreversibly begin winding down the NDF house (`Active -> WindingDown`): stops new opens
+    /// and bank/depth risk while closes, claims, settlements, and FIFO queue drains keep running.
+    FwdWindDown,
+    /// Irreversibly retire the NDF house (`WindingDown -> Retired`) once no contract or
+    /// house obligation remains open. Allowed even with unpaid queued claims.
+    FwdRetire,
 }
 
 /// The parameters that can change on notice, and nothing else can (GDD 10.6). The swap fee is not

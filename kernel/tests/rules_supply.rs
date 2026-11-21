@@ -84,34 +84,65 @@ fn the_treasury_is_credited_one_for_one_with_mine_mined_by_work_and_with_nothing
     assert_eq!(c.s.supply.treasury_credit, 15_000 * MINE);
 }
 
-// ---- The settled split (GDD 9.1, decision 143) ----
+// ---- The settled split (GDD 9.1, D-304 revised) ----
 //
 // The tests above run the Ember's chain (`common::settled`), whose supply predates the split.
-// These run `Params::settled`, the forward's chain, whose genesis carries the owner's split:
-// 10% LP, 10% house, 30% community, 30% investors, 20% team.
+// These run `Params::settled`, the forward's chain, whose genesis carries the owner's D-304
+// revised split: 30% investors (300M), 30% team (300M), 30% public (150M mined + 150M treasury
+// equal credit), 10% market making and liquidity (40M EDGE house, 35M NDF/TRADE house, 25M spot
+// AMM liquidity).
 
-/// The whole supply the split is of: `all_mine` beside the house's genesis allocation.
+/// The whole supply the split is of: `all_mine` beside the EDGE house's genesis allocation.
 fn whole(p: &Params) -> u128 {
     p.all_mine + p.house.allocation
 }
 
 #[test]
-fn the_settled_supply_is_one_billion_in_the_five_shares_of_decision_143() {
+fn the_settled_supply_is_one_billion_in_the_shares_of_d304_revised() {
     let p = Params::settled(mine_kernel::testkit::keys(), GENESIS_MS);
     assert_eq!(whole(&p), 1_000 * MILLION);
-    // LP: the first block's pool, the Trade page's (the maker's, the bank's, the rewards' and
-    // the market's reserve). House: the casino's allocation. Community: the mining schedule's
-    // whole, mined by work and the treasury's equal credit. Investors and team: rule-bound
-    // shares no rule spends.
-    assert_eq!(p.pool_mine, 100 * MILLION);
-    assert_eq!(p.house.allocation, 100 * MILLION);
-    assert_eq!(2 * p.mined_cap, 300 * MILLION);
-    assert_eq!(p.investors_mine, 300 * MILLION);
-    assert_eq!(p.team_mine, 200 * MILLION);
+    // Market making and liquidity (10% = 100M): EDGE house 40M, NDF/TRADE house 35M (maker, bank,
+    // rewards and market reserve), spot AMM liquidity 25M.
+    assert_eq!(p.house.allocation, 40 * MILLION);
+    assert_eq!(p.pool_mine, 35 * MILLION);
+    assert_eq!(p.spot_liquidity_mine, 25 * MILLION);
     assert_eq!(
-        p.pool_mine + p.house.allocation + 2 * p.mined_cap + p.investors_mine + p.team_mine,
+        p.house.allocation + p.pool_mine + p.spot_liquidity_mine,
+        100 * MILLION
+    );
+    // Public (30% = 300M): 150M mined by work + 150M treasury equal credit.
+    assert_eq!(p.mined_cap, 150 * MILLION);
+    assert_eq!(2 * p.mined_cap, 300 * MILLION);
+    // Investors (30% = 300M) and Team (30% = 300M): rule-bound shares no rule spends yet.
+    assert_eq!(p.investors_mine, 300 * MILLION);
+    assert_eq!(p.team_mine, 300 * MILLION);
+    assert_eq!(
+        p.pool_mine
+            + p.spot_liquidity_mine
+            + p.house.allocation
+            + 2 * p.mined_cap
+            + p.investors_mine
+            + p.team_mine,
         whole(&p)
     );
+    // Rescaled EDGE house parameters (0.4x of the old 100M allocation).
+    assert_eq!(p.house.tier2_from, 13_333_334 * MINE);
+    assert_eq!(p.house.tier3_from, 40 * MILLION);
+    assert_eq!(p.house.floor, 2 * MILLION);
+    assert_eq!(p.house.k_min, 700_000 * MINE);
+    // Rescaled forward parameters (0.35x of the old 100M Trade pool).
+    assert_eq!(p.forward.maker_mine, 10_500_000 * MINE);
+    assert_eq!(p.forward.bank_mine, 1_750_000 * MINE);
+    assert_eq!(p.forward.reward_mine, 1_750_000 * MINE);
+    assert_eq!(p.forward.depth_least, 350_000 * MINE);
+    assert_eq!(p.forward.depth_most, 1_750_000 * MINE);
+    // Genesis rejects any perturbation to the supply parts.
+    let mut bad = p.clone();
+    bad.spot_liquidity_mine += 1;
+    assert!(bad.check().is_err());
+    let mut bad = p.clone();
+    bad.team_mine -= 1;
+    assert!(bad.check().is_err());
 }
 
 #[test]
@@ -120,38 +151,38 @@ fn the_genesis_state_holds_each_share_at_its_percentage_and_conserves() {
     let s = State::genesis(p.clone()).unwrap();
     check_state(&s).unwrap();
     let whole = whole(&p);
-    // The five classes, as balances at the first block. The community's share is not yet a
-    // balance: it is what the schedule and the treasury's credit can still issue.
-    let lp = s.forward.maker
+    // The buckets at the first block. The public's 30% is not yet a balance: it is what the
+    // mining schedule and the treasury's equal credit can still issue.
+    let ndf_house = s.forward.maker
         + s.forward.pot
         + s.forward.bank.mine
         + s.rewards
         + s.rule_balance(RuleAccount::MarketReserve);
-    let classes = [
-        ("LP", lp),
-        ("house", s.house.cash),
-        ("community", 2 * p.mined_cap),
-        ("investors", s.rule_balance(RuleAccount::Investors)),
-        ("team", s.rule_balance(RuleAccount::Team)),
+    let spot_amm = s.rule_balance(RuleAccount::Liquidity);
+    let edge_house = s.house.cash;
+    assert_eq!(edge_house, 40 * MILLION);
+    assert_eq!(ndf_house, 35 * MILLION);
+    assert_eq!(spot_amm, 25 * MILLION);
+    let mm_and_liq = edge_house + ndf_house + spot_amm;
+    let buckets = [
+        ("mm_and_liq", mm_and_liq, 10u128),
+        ("public", 2 * p.mined_cap, 30),
+        ("investors", s.rule_balance(RuleAccount::Investors), 30),
+        ("team", s.rule_balance(RuleAccount::Team), 30),
     ];
     let mut sum = 0;
-    for (name, held) in classes {
+    for (name, held, pct) in buckets {
         sum += held;
-        // Exactly the percentage of the whole: a tenth, a tenth, three tenths, three tenths,
-        // a fifth.
-        assert_eq!(held * 100, whole * match name {
-            "LP" | "house" => 10,
-            "community" | "investors" => 30,
-            _ => 20,
-        });
+        assert_eq!(held * 100, whole * pct, "bucket {name}");
     }
     assert_eq!(sum, whole);
     // Conservation at the first block: what is held is what was issued, and what was issued
-    // plus what the community's share can still mint is the whole supply.
+    // plus what the public's share can still mint is the whole supply.
     assert_eq!(total_mine(&s), issued_mine(&s));
+    assert_eq!(issued_mine(&s), 700 * MILLION);
     assert_eq!(issued_mine(&s) + 2 * p.mined_cap, whole);
-    // Nobody can spend the investors' or the team's share: they are balances of rule-bound
-    // accounts, which no key signs for.
+    // Nobody can spend the investors', team's or spot liquidity shares: they are balances of
+    // rule-bound accounts, which no key signs for.
     assert!(s.accounts.values().all(|a| a.mine == 0));
 }
 

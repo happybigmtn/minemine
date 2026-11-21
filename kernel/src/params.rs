@@ -99,10 +99,13 @@ pub struct Params {
     /// requires the pool's tenth, what work can mine, the treasury's equal credit, the
     /// investors' and the team's shares to add up to exactly this.
     pub all_mine: Amount,
-    /// The first block's share for the Trade page's pool (the LP share of decision 143): 100
-    /// million MINE. With the forward it is the maker's, the bank's, the rewards' and the
-    /// market's reserve (`forward::genesis`); with the Ember, the pool's.
+    /// The first block's share for the NDF/TRADE house backing (D-304 revised: 3.5%, 35 million
+    /// MINE). With the forward it is the maker's, the bank's, the rewards' and the market's
+    /// reserve (`forward::genesis`); with the Ember (legacy tests), the pool's 100 million.
     pub pool_mine: Amount,
+    /// The first block's share for spot AMM liquidity seeding EDGE/MINE, RAKE/MINE and MYTH/MINE
+    /// (D-304 revised: 2.5%, 25 million MINE). Credited at genesis to `RuleAccount::Liquidity`.
+    pub spot_liquidity_mine: Amount,
     /// The investors' share of all MINE at the first block: 30%, 300 million (decision 143). It
     /// sits in a rule-bound account that no rule spends.
     pub investors_mine: Amount,
@@ -404,14 +407,15 @@ pub struct HouseParams {
 }
 
 impl HouseParams {
-    /// The settled house mode.
+    /// The settled house mode, rescaled for the 40M EDGE house backing from D-304's 10%
+    /// market-making and liquidity bucket (`docs/build/BANKRUPTCY-REMOTE.md`).
     pub fn settled() -> HouseParams {
         HouseParams {
-            allocation: 100_000_000 * MINE,
-            tier2_from: 33_333_334 * MINE,
-            tier3_from: 100_000_000 * MINE,
-            floor: 5_000_000 * MINE,
-            k_min: 1_750_000 * MINE,
+            allocation: 40_000_000 * MINE,
+            tier2_from: 13_333_334 * MINE,
+            tier3_from: 40_000_000 * MINE,
+            floor: 2_000_000 * MINE,
+            k_min: 700_000 * MINE,
             book_bps: 200,
             long_book_bps: 50,
             casino_hour_bps: 1_000,
@@ -514,22 +518,34 @@ pub struct ForwardParams {
     /// that block's draw (`BlockInputs::seed`). No transaction lands its trade, none can leave
     /// it out, and no leader can move it to another block.
     pub bank_blocks: u64,
+    /// Bankruptcy-remote per-obligation worst-case profit cap in bps of NDF vault capacity (200 = 2%).
+    /// Zero disables this cap.
+    pub position_bps: u32,
+    /// Bankruptcy-remote aggregate reserved-exposure cap in bps of NDF vault capacity (5,000 = 50%).
+    /// Zero disables this cap.
+    pub open_cap_bps: u32,
+    /// Bankruptcy-remote per-trade cap on `FwdOpen` in bps of total NDF house backing
+    /// (`maker + pool_in + bank.mine`, 1,000 = 10%). Zero disables this cap.
+    pub trade_cap_bps: u32,
+    /// Minimum capacity floor `K_min` for the NDF house vault so recovery flow can drain a queue.
+    pub k_min: Amount,
 }
 
 impl ForwardParams {
-    /// The forward as GDD 9.5 sets it, on the real clock: a UTC day, one contract to the Big
-    /// Bang, the bank once an hour.
+    /// The forward as GDD 9.5 + D-304/D-305 sets it, on the real clock: funded from the 35M
+    /// NDF/TRADE house bucket (10.5M maker, 1.75M bank, 1.75M rewards, 21M market reserve;
+    /// 0.35x of the legacy 100M Trade pool) with scaled depth and bankruptcy-remote exposure caps.
     pub fn settled() -> ForwardParams {
         ForwardParams {
-            maker_mine: 30_000_000 * MINE,
-            bank_mine: 5_000_000 * MINE,
-            reward_mine: 5_000_000 * MINE,
+            maker_mine: 10_500_000 * MINE,
+            bank_mine: 1_750_000 * MINE,
+            reward_mine: 1_750_000 * MINE,
             open_price: 1_000_000_000,
             step_floors: 3,
             window_days: 30,
             depth_bps: 200,
-            depth_least: 1_000_000 * MINE,
-            depth_most: 5_000_000 * MINE,
+            depth_least: 350_000 * MINE,
+            depth_most: 1_750_000 * MINE,
             depth_days: 30,
             maker_most_bps: 4_000,
             bank_calm_bps: 20,
@@ -545,6 +561,10 @@ impl ForwardParams {
             day_ms: 86_400_000,
             life_days: 0,
             bank_blocks: 18_000,
+            position_bps: 200,
+            open_cap_bps: 5_000,
+            trade_cap_bps: 1_000,
+            k_min: 250_000 * MINE,
         }
     }
 
@@ -592,6 +612,8 @@ impl Params {
             // old one, 100 million in the pool, 450 million mined and 450 million of treasury
             // credit, and no investors' or team's share.
             all_mine: 1_000_000_000 * MINE,
+            pool_mine: 100_000_000 * MINE,
+            spot_liquidity_mine: 0,
             mined_cap: 450_000_000 * MINE,
             halving_epochs: 15_000,
             investors_mine: 0,
@@ -600,18 +622,20 @@ impl Params {
         }
     }
 
-    /// The parameters as `GDD.md` settles them (version 0.9.1): the forward on MINE's launch
-    /// price, and no Ember (decision 97).
+    /// The parameters as `GDD.md` + D-304/D-305 settles them: 30% investors (300M), 30% team
+    /// (300M), 30% public (150M mined + 150M treasury equal credit), 10% market making and
+    /// liquidity (40M EDGE house, 35M NDF house, 25M Spot AMM liquidity).
     pub fn settled(keys: ProjectKeys, genesis_ms: u64) -> Params {
         Params {
             keys,
             genesis_ms,
             epoch_ms: 3_600_000,
             day_epochs: 24,
-            all_mine: 900_000_000 * MINE,
-            pool_mine: 100_000_000 * MINE,
+            all_mine: 960_000_000 * MINE,
+            pool_mine: 35_000_000 * MINE,
+            spot_liquidity_mine: 25_000_000 * MINE,
             investors_mine: 300_000_000 * MINE,
-            team_mine: 200_000_000 * MINE,
+            team_mine: 300_000_000 * MINE,
             mined_cap: 150_000_000 * MINE,
             epoch_pool: 15_000 * MINE,
             halving_epochs: 5_000,
@@ -805,6 +829,9 @@ impl Params {
                 || f.bank_busy_bps > 10_000
                 || f.bank_own_calm_bps > 10_000
                 || f.bank_own_busy_bps > 10_000
+                || f.position_bps > 10_000
+                || f.open_cap_bps > 10_000
+                || f.trade_cap_bps > 10_000
             {
                 return Err(
                     "the forward's opening price, its periods or its bank are out of range",
@@ -816,7 +843,8 @@ impl Params {
         // equal credit. The house's allocation is outside `all_mine`, as it always was.
         let parts = self
             .pool_mine
-            .checked_add(self.mined_cap)
+            .checked_add(self.spot_liquidity_mine)
+            .and_then(|v| v.checked_add(self.mined_cap))
             .and_then(|v| v.checked_add(self.mined_cap))
             .and_then(|v| v.checked_add(self.investors_mine))
             .and_then(|v| v.checked_add(self.team_mine));
