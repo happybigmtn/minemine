@@ -1000,9 +1000,9 @@ fn no_bet_returns_more_than_a_thousand_times_and_a_long_shot_is_held_to_half_a_p
 
 #[test]
 fn a2_is_also_summed_across_the_whole_casino() {
-    // K 700,000 (D-304 revised 0.4x): each table's hour and the casino's hour are 70,000 each,
-    // and A1 per book is 14,000.
-    let mut c = house();
+    // K 700,000 (K_min under D-304 revised 0.4x): each table's hour and the casino's hour are
+    // 70,000 each, and A1 per book is 14,000.
+    let mut c = house_of(500_000 * MINE);
     let at = |round, game, max_profit| TxBody::HouseBet { hand: None,
         round,
         game,
