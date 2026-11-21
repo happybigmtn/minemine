@@ -536,8 +536,10 @@ impl KernelBytes for State {
         }
         for _ in 0..r.count_of(37)? {
             let asset = kcodec::read_spot_asset(&mut r)?;
-            s.spot_limits
-                .insert((asset, AccountId(r.arr()?)), kcodec::read_spot_limit(r.bytes()?)?);
+            s.spot_limits.insert(
+                (asset, AccountId(r.arr()?)),
+                kcodec::read_spot_limit(r.bytes()?)?,
+            );
         }
         r.done().then_some(s)
     }

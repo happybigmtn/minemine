@@ -1937,9 +1937,9 @@ pub fn check_block(before: &State, after: &State, effects: &[Effect]) -> Result<
         if now.fees_to_holders < was.fees_to_holders {
             return Err(Breach::Spot("cumulative spot holder fees fell"));
         }
-        let removed = effects.iter().any(|e| {
-            matches!(e, Effect::SpotLiquidityRemoved { asset: a, .. } if a == asset)
-        });
+        let removed = effects
+            .iter()
+            .any(|e| matches!(e, Effect::SpotLiquidityRemoved { asset: a, .. } if a == asset));
         if !removed
             && cmp_products(
                 now.mine_reserve,

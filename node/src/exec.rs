@@ -561,10 +561,7 @@ fn kernel_leaf(k: &Kernel, key: &KernelKey) -> Option<Vec<u8>> {
             .get(&(*release_id, *serial))
             .map(kcodec::art_token),
         KernelKey::SpotPool(a) => k.spot_pools.get(a).map(kcodec::spot_pool),
-        KernelKey::SpotLp(a, id) => k
-            .spot_lp
-            .get(&(*a, *id))
-            .map(|v| kcodec::amount_leaf(*v)),
+        KernelKey::SpotLp(a, id) => k.spot_lp.get(&(*a, *id)).map(|v| kcodec::amount_leaf(*v)),
         KernelKey::SpotLimit(a, id) => k.spot_limits.get(&(*a, *id)).map(kcodec::spot_limit),
         KernelKey::Globals => Some(kcodec::globals(k)),
     }

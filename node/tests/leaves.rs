@@ -10,6 +10,7 @@
 //! The list cannot fall behind the kernel. Each struct of the kernel's state is taken apart
 //! here with every field named and no `..`, so a field the kernel gains does not compile until
 //! it is given a change below, or is named as not a leaf with the reason.
+use mine_kernel::spot::{SpotLimit, SpotPool};
 use mine_kernel::{
     biz::{
         AssetKind, AttributionFormat, Cadence, ClaimStyle, CompartmentId, CustodyEntry, CustodyMap,
@@ -32,10 +33,8 @@ use mine_kernel::{
     EdgeAccount, EmberRule, Exposure, Forward, FwdBank, GameId, Hearth, HouseBank, HouseRound,
     Instructions, JackpotPool, KeyRing, Lobby, Payee, PlaceHolder, PoolEnd, PoolTerms, Position,
     ProductId, Queued, RuleAccount, SessionKey, Settled, SharedRound, SpotAsset, SpotSide, Stake,
-    State, TableId,
-    TableKind, MINE,
+    State, TableId, TableKind, MINE,
 };
-use mine_kernel::spot::{SpotLimit, SpotPool};
 use mine_node::{exec::Chain, kstate::KernelBytes, local::Local};
 
 type Mutation = (&'static str, Box<dyn Fn(&mut State)>);

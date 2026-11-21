@@ -75,6 +75,6 @@ pub use state::{
     SharedRound, Stake, State,
 };
 pub use types::{
-    AccountId, Asset, BusinessId, GameId, Lobby, Owner, Payee, PlaceHolder, ProductId,
-    RuleAccount, Side, SpotAsset, SpotSide, TableId, TableKind,
+    AccountId, Asset, BusinessId, GameId, Lobby, Owner, Payee, PlaceHolder, ProductId, RuleAccount,
+    Side, SpotAsset, SpotSide, TableId, TableKind,
 };

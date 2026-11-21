@@ -143,7 +143,12 @@ fn leaves_that_differ(before: &State, after: &State) -> BTreeSet<Key> {
         |(r, s)| Key::ArtToken(r, s),
         &mut keys,
     );
-    differing(&before.spot_pools, &after.spot_pools, Key::SpotPool, &mut keys);
+    differing(
+        &before.spot_pools,
+        &after.spot_pools,
+        Key::SpotPool,
+        &mut keys,
+    );
     differing(
         &before.spot_lp,
         &after.spot_lp,
