@@ -183,22 +183,19 @@ fn the_generator_reaches_every_rule() {
 
 #[test]
 fn genesis_is_the_first_block_of_the_design() {
-    // GDD 9.1, decision 143: of the one billion, 100 million LP (the first block's reserve:
-    // 60 million kept for the crossing, 30 million the forward's maker, 5 million its bank,
-    // 5 million rewards in MINE), 100 million the house bank's genesis allocation, 300
-    // million investors' and 200 million the team's, the last two rule-bound. The community's
-    // 300 million — 150 million mined by work and the treasury's equal credit — is not yet
-    // issued. No Ember exists (decision 97).
+    // GDD 9.1, D-304 revised: of the one billion, 100 million market making & liquidity (40M EDGE
+    // house, 35M NDF/TRADE house: 10.5M maker, 1.75M bank, 1.75M rewards, 21M market reserve; and
+    // 25M spot AMM liquidity in RuleAccount::Liquidity), 300 million investors' and 300 million
+    // team's, all rule-bound. The public's 300 million — 150 million mined by work and the
+    // treasury's equal credit — is not yet issued. No Ember exists (decision 97).
     let m = 1_000_000 * mine_kernel::MINE;
     let s = State::genesis(settled()).unwrap();
     check_state(&s).unwrap();
     assert_eq!(total_mine(&s), 700 * m);
-    assert_eq!(s.house.cash, 100 * m);
-    assert_eq!(
-        s.rule_balance(mine_kernel::RuleAccount::Investors),
-        300 * m
-    );
-    assert_eq!(s.rule_balance(mine_kernel::RuleAccount::Team), 200 * m);
+    assert_eq!(s.house.cash, 40 * m);
+    assert_eq!(s.rule_balance(mine_kernel::RuleAccount::Liquidity), 25 * m);
+    assert_eq!(s.rule_balance(mine_kernel::RuleAccount::Investors), 300 * m);
+    assert_eq!(s.rule_balance(mine_kernel::RuleAccount::Team), 300 * m);
     assert_eq!(total_embers(&s), 0);
     assert_eq!(
         (s.pool.mine, s.pool.embers, s.bank.embers, s.incentives),
@@ -206,13 +203,18 @@ fn genesis_is_the_first_block_of_the_design() {
     );
     assert_eq!(
         s.rule_balance(mine_kernel::RuleAccount::MarketReserve),
-        60 * m
+        21 * m
     );
-    // The maker's 30 million: 1 million in the pot as the first pool's sets, the rest held.
+    // The maker's 10.5 million: 350,000 in the pot as the first pool's sets, the rest held.
     let f = &s.forward;
     assert_eq!(
         (f.maker + f.pot, f.pot, f.bank.mine, s.rewards),
-        (30 * m, m, 5 * m, 5 * m)
+        (
+            10_500_000 * mine_kernel::MINE,
+            350_000 * mine_kernel::MINE,
+            1_750_000 * mine_kernel::MINE,
+            1_750_000 * mine_kernel::MINE,
+        )
     );
     assert!(s.accounts.values().all(|a| a.mine == 0 && a.embers == 0));
 }
@@ -221,7 +223,7 @@ fn genesis_is_the_first_block_of_the_design() {
 fn genesis_with_the_ember_is_the_first_block_of_versions_before_0_9() {
     let s = State::genesis(Params::with_ember(mine_kernel::testkit::keys(), 1_000_000)).unwrap();
     check_state(&s).unwrap();
-    assert_eq!(total_mine(&s), 200_000_000 * mine_kernel::MINE);
+    assert_eq!(total_mine(&s), 140_000_000 * mine_kernel::MINE);
     assert_eq!(s.pool.mine, 100_000_000 * mine_kernel::MINE);
     assert_eq!(total_embers(&s), 200_000 * mine_kernel::EMBER);
     assert_eq!(

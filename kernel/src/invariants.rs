@@ -658,11 +658,15 @@ pub fn check_state(s: &State) -> Result<(), Breach> {
     }
     check_house(s)?;
     check_biz(s)?;
-    // 1. Never more than all MINE: `all_mine` beside the house's allocation is one billion
-    // (GDD 9.1, decision 143).
+    // 1. Never more than all MINE: `all_mine` beside the EDGE house's allocation is one billion
+    // (GDD 9.1, D-304 revised).
     if issued > p.all_mine + p.house.allocation
         || s.supply.genesis
-            != p.pool_mine + p.house.allocation + p.investors_mine + p.team_mine
+            != p.pool_mine
+                + p.spot_liquidity_mine
+                + p.house.allocation
+                + p.investors_mine
+                + p.team_mine
     {
         return Err(Breach::Supply { held, issued });
     }

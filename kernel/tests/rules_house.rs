@@ -89,11 +89,12 @@ fn closed(effects: &[Effect]) -> Vec<Effect> {
 #[test]
 fn the_house_holds_its_genesis_allocation() {
     let c = Chain::new(Params::settled(mine_kernel::testkit::keys(), GENESIS_MS));
-    assert_eq!(c.s.house.cash, 100_000_000 * MINE);
-    assert_eq!(house::equity(&c.s), 100_000_000 * MINE);
+    assert_eq!(c.s.house.cash, 40_000_000 * MINE);
+    assert_eq!(house::equity(&c.s), 40_000_000 * MINE);
     assert_eq!(house::tier(&c.s, house::equity(&c.s)), 3);
-    // The genesis shares: the LP pool's 100 million, the house's, the investors' 300 million
-    // and the team's 200 million (decision 143).
+    // The genesis shares: the NDF/TRADE pool's 35 million, the spot AMM liquidity's 25 million,
+    // the EDGE house's 40 million, the investors' 300 million and the team's 300 million (D-304
+    // revised).
     assert_eq!(c.s.supply.genesis, 700_000_000 * MINE);
 }
 
@@ -226,13 +227,13 @@ fn admission_refuses_a_whole_book_over_a1_to_a4() {
     let mut p = settled();
     p.house.allocation = 0;
     let c = house_with(p);
-    assert_eq!(house::capacity(&c.s), 1_750_000 * MINE);
+    assert_eq!(house::capacity(&c.s), 700_000 * MINE);
     assert_eq!(
-        house::admission(&c.s, CRAPS, 35_000 * MINE, 35_000 * MINE, false),
+        house::admission(&c.s, CRAPS, 14_000 * MINE, 14_000 * MINE, false),
         None
     );
     assert_eq!(
-        house::admission(&c.s, CRAPS, 35_000 * MINE + 1, 35_000 * MINE + 1, false),
+        house::admission(&c.s, CRAPS, 14_000 * MINE + 1, 14_000 * MINE + 1, false),
         Some(1)
     );
 }
@@ -314,7 +315,7 @@ fn edge_is_issued_win_or_lose_and_is_eligible_after_the_next_close() {
 #[test]
 fn the_tiers_split_earnings_piecewise_and_exactly() {
     let c = house();
-    let (t2, t3) = (33_333_334 * MINE, 100_000_000 * MINE);
+    let (t2, t3) = (13_333_334 * MINE, 40_000_000 * MINE);
     // Wholly in a tier.
     assert_eq!(house::split(&c.s, 0, 1_000), (1_000, 0));
     assert_eq!(house::split(&c.s, t2, 1_001), (500, 501));
@@ -583,7 +584,7 @@ fn a_close_splits_from_the_equity_the_day_began_with() {
     // CASINO-GRILL review, the tiers' split: a day's earnings are split from the house's equity
     // before them, so they are not counted twice. A house at T3 - 70 that earns 70 fills itself
     // half the way to T3: 35 to the house, 35 to the stakers, and it ends in tier 2 at T3 - 35.
-    let (t2, t3) = (33_333_334 * MINE, 100_000_000 * MINE);
+    let (t2, t3) = (13_333_334 * MINE, 40_000_000 * MINE);
     assert_eq!(
         close_from(t3 - 70 * MINE, 70 * MINE),
         (35 * MINE, 35 * MINE, t3 - 35 * MINE)
@@ -616,8 +617,8 @@ fn no_staker_share_leaves_the_house_below_its_floor() {
     // A house in tier 2 whose floor is 80 MINE under its cash earns 100: half, 50, is the
     // stakers', and the gate pays only the 20 the house holds above its floor.
     let mut p = settled();
-    p.house.allocation = 40_000_000 * MINE;
-    p.house.floor = 40_000_000 * MINE + 80 * MINE;
+    p.house.allocation = 20_000_000 * MINE;
+    p.house.floor = 20_000_000 * MINE + 80 * MINE;
     let mut c = house_with(p);
     c.run(u(2), bet(0, ROULETTE, 100 * MINE, MINE, 0));
     c.ok(vec![settle(0, 0)]);
@@ -962,7 +963,7 @@ fn a_gap_never_returns_a_round_whose_outcome_this_block_settles() {
 
 #[test]
 fn no_bet_returns_more_than_a_thousand_times_and_a_long_shot_is_held_to_half_a_percent() {
-    let mut c = house();
+    let mut c = house_of(500_000 * MINE);
     // 999 to 1 at most: a 1,000-times return.
     c.refuse_tx(
         u(1),
@@ -970,8 +971,8 @@ fn no_bet_returns_more_than_a_thousand_times_and_a_long_shot_is_held_to_half_a_p
         Refusal::HouseStake,
     );
     c.run(u(1), bet(0, ROULETTE, MINE, 999 * MINE, 0));
-    // K is 1,750,000 (K_min): A1 is 35,000, and 8,750 for a book with a bet above 100 times.
-    assert_eq!(house::capacity(&c.s), 1_750_000 * MINE);
+    // K is 700,000 (K_min): A1 is 14,000, and 3,500 for a book with a bet above 100 times.
+    assert_eq!(house::capacity(&c.s), 700_000 * MINE);
     let long = |round, max_profit| TxBody::HouseBet { hand: None,
         round,
         game: ROULETTE,
@@ -985,14 +986,14 @@ fn no_bet_returns_more_than_a_thousand_times_and_a_long_shot_is_held_to_half_a_p
         returns: Vec::new(),
         feed: 0,
     };
-    c.refuse_tx(u(2), long(1, 8_750 * MINE + 1), Refusal::HouseLimit);
-    c.run(u(2), long(1, 8_750 * MINE));
+    c.refuse_tx(u(2), long(1, 3_500 * MINE + 1), Refusal::HouseLimit);
+    c.run(u(2), long(1, 3_500 * MINE));
     assert_eq!(
-        house::admission(&c.s, CRAPS, 8_751 * MINE, 8_751 * MINE, false),
+        house::admission(&c.s, CRAPS, 3_501 * MINE, 3_501 * MINE, false),
         None
     );
     assert_eq!(
-        house::admission(&c.s, CRAPS, 8_751 * MINE, 8_751 * MINE, true),
+        house::admission(&c.s, CRAPS, 3_501 * MINE, 3_501 * MINE, true),
         Some(1)
     );
 }

@@ -142,13 +142,14 @@ pub enum RuleAccount {
     Bots,
     /// The market's reserve, stored for the crossing.
     MarketReserve,
-    /// The protocol's liquidity after the last batch: what is left of the Ember pool's MINE, and the bank's.
+    /// The protocol's spot AMM liquidity: 2.5% (25M MINE) at genesis seeding EDGE/MINE,
+    /// RAKE/MINE and MYTH/MINE (D-304 revised), plus what remains of the pool after crossing.
     Liquidity,
-    /// The investors' share of the first block: 30% of all MINE (GDD decision 143). No rule
+    /// The investors' share of the first block: 30% (300M) of all MINE (D-304 revised). No rule
     /// spends it yet; on this network nothing can.
     Investors,
-    /// The team's share of the first block: 20% of all MINE (GDD decision 143). The
-    /// tournaments' house bots are to be funded from it; no rule spends it yet.
+    /// The team's share of the first block: 30% (300M) of all MINE (D-304 revised). The
+    /// tournaments' house bots are funded from it; no rule spends it yet.
     Team,
 }
 

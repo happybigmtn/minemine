@@ -478,7 +478,8 @@ fn guarded(
 }
 
 /// Makes the first contract at genesis: the maker's pool at the opening price, with the floor at
-/// half. The rest of the first block's MINE is kept for the crossing in the market's reserve.
+/// half. Funded from `pool_mine` (35M MINE, the NDF/TRADE house bucket under D-304 revised); what
+/// remains after the maker, the bank and the rewards sits in `RuleAccount::MarketReserve`.
 pub(crate) fn genesis(s: &mut State) {
     let p = s.params.forward;
     if !p.on() {

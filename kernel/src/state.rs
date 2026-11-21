@@ -1022,11 +1022,12 @@ impl State {
             return Err("the project's named keys must all differ");
         }
         let supply = Supply {
-            // The house bank's allocation, the investors' share and the team's share are issued
-            // at genesis (GDD decisions 143 and 144). The community's share is not a balance:
-            // it is the mining schedule's and the treasury's equal credit, issued as work is
-            // done (`mined_cap`).
+            // The NDF/TRADE house pool, the spot AMM liquidity, the EDGE house bank's allocation,
+            // the investors' share and the team's share are issued at genesis (D-304 revised:
+            // 35M + 25M + 40M + 300M + 300M = 700M). The public's 300M share is not a balance: it
+            // is the mining schedule's 150M cap and the treasury's equal credit (`mined_cap`).
             genesis: params.pool_mine
+                + params.spot_liquidity_mine
                 + params.house.allocation
                 + params.investors_mine
                 + params.team_mine,
@@ -1117,6 +1118,7 @@ impl State {
         };
         crate::forward::genesis(&mut state);
         crate::house::genesis(&mut state);
+        state.rule_add(RuleAccount::Liquidity, state.params.spot_liquidity_mine);
         state.rule_add(RuleAccount::Investors, state.params.investors_mine);
         state.rule_add(RuleAccount::Team, state.params.team_mine);
         Ok(state)

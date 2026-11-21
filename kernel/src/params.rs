@@ -91,26 +91,30 @@ pub struct Params {
     /// Mining epochs in a day: 24. Frozen.
     pub day_epochs: u64,
 
-    // ---- Supply and mining (GDD 9.1; frozen by 10.6) ----
-    /// All MINE the first block's pool, the mining schedule, the treasury's equal credit and the
-    /// named rule-bound shares can issue: 900 million (GDD 9.1, "Where all MINE comes from"; the
-    /// owner's "something like 1b in total"). The house bank's genesis allocation is outside it
-    /// (`HouseParams::allocation`), and the two make the one billion of decision 143. Genesis
-    /// requires the pool's tenth, what work can mine, the treasury's equal credit, the
-    /// investors' and the team's shares to add up to exactly this.
+    // ---- Supply and mining (GDD 9.1; frozen by 10.6; D-304 revised) ----
+    /// All MINE outside the EDGE house's genesis allocation: 960 million (D-304 revised: 30%
+    /// investors, 30% team, 30% public, 10% market making & liquidity split into 40M EDGE house,
+    /// 35M NDF/TRADE house, 25M spot AMM liquidity). Beside `HouseParams::allocation` (40M), the
+    /// two make exactly one billion. Genesis requires the NDF pool, the spot AMM liquidity, what
+    /// work can mine, the treasury's equal credit, the investors' and the team's shares to add up
+    /// to exactly this.
     pub all_mine: Amount,
-    /// The first block's share for the Trade page's pool (the LP share of decision 143): 100
-    /// million MINE. With the forward it is the maker's, the bank's, the rewards' and the
-    /// market's reserve (`forward::genesis`); with the Ember, the pool's.
+    /// The first block's share for the NDF/TRADE house backing (D-304 revised: 3.5%, 35 million
+    /// MINE). With the forward it is the maker's, the bank's, the rewards' and the market's
+    /// reserve (`forward::genesis`); with the Ember (legacy tests), the pool's 100 million.
     pub pool_mine: Amount,
-    /// The investors' share of all MINE at the first block: 30%, 300 million (decision 143). It
+    /// The first block's share for spot AMM liquidity seeding EDGE/MINE, RAKE/MINE and MYTH/MINE
+    /// (D-304 revised: 2.5%, 25 million MINE). Credited at genesis to `RuleAccount::Liquidity`,
+    /// rule-bound and visible on chain.
+    pub spot_liquidity_mine: Amount,
+    /// The investors' share of all MINE at the first block: 30%, 300 million (D-304 revised). It
     /// sits in a rule-bound account that no rule spends.
     pub investors_mine: Amount,
-    /// The team's share of all MINE at the first block: 20%, 200 million (decision 143). The
+    /// The team's share of all MINE at the first block: 30%, 300 million (D-304 revised). The
     /// tournaments' house bots are funded from it; no rule spends it yet.
     pub team_mine: Amount,
-    /// The most that work can ever mine: 150 million, half of the community's 300 million
-    /// (decision 143). The treasury's credit has the same bound.
+    /// The most that work can ever mine: 150 million, half of the public's 300 million
+    /// (D-304 revised). The treasury's equal credit has the same bound.
     pub mined_cap: Amount,
     /// The miners' pool of the first era's epochs: 15,000 MINE.
     pub epoch_pool: Amount,
@@ -361,30 +365,32 @@ pub struct Params {
 /// MINE's 1,000,000,000 [H].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HouseParams {
-    /// The house bank's genesis allocation: 10% of all MINE, 100,000,000 MINE (the owner,
-    /// 2026-11-14). It is held back from the treasury's credit, one part in 4.5 of each.
+    /// The EDGE house bank's genesis allocation: 4% of all MINE, 40,000,000 MINE (D-304 revised:
+    /// funded from the 10% market-making and liquidity bucket).
     pub allocation: Amount,
     /// Below this equity the house keeps all its earnings (tier 1): a third of the allocation,
-    /// 33,333,334 MINE.
+    /// 13,333,334 MINE.
     pub tier2_from: Amount,
     /// From this equity it pays all its earnings to EDGE holders (tier 3); between the two it
-    /// splits them evenly (tier 2): the allocation, 100,000,000 MINE.
+    /// splits them evenly (tier 2): the allocation, 40,000,000 MINE.
     pub tier3_from: Amount,
-    /// The protected floor K0, the achieved floor A at stage 1 (no buffer): 5,000,000 MINE [H],
-    /// sized to the casino demand forecast (`docs/build/HOUSE-API.md`, "Sizing"): 285 days of
-    /// the forecast's C and 428 of its daily spread. No holders' share is paid that would leave
-    /// the house below A + R.
+    /// The protected floor K0, the achieved floor A at stage 1 (no buffer): 2,000,000 MINE [H]
+    /// (5% of the 40M allocation), sized to the casino demand forecast (`docs/build/HOUSE-API.md`,
+    /// "Sizing"): 114 days of the forecast's C and 171 of its daily spread. No holders' share is
+    /// paid that would leave the house below A + R.
     pub floor: Amount,
-    /// The least capacity K: 1,750,000 MINE [H], at which A1 still admits a straight-up of the
-    /// top buy-in, 1,000 MINE (35,000 of profit), whatever the house's equity.
+    /// The least capacity K: 700,000 MINE [H] (1.75% of the 40M allocation, scaled proportionally
+    /// from the old 1,750,000 of 100M), at which A1 (2% of K) admits 14,000 MINE of profit (a
+    /// straight-up of 400 MINE), whatever the house's equity.
     pub k_min: Amount,
-    /// A1: a book's maximum profit at most this share of K, in basis points: 200.
+    /// A1: a book's maximum profit at most this share of K, in basis points: 200 (800,000 MINE at
+    /// genesis equity of 40M).
     pub book_bps: u32,
     /// A1 for a book holding any bet whose top return is above 100 times its stake: 50, 0.5%
-    /// of K (`docs/build/CASINO-SPEC.md`, Revision 3, "Limits").
+    /// of K (200,000 MINE at genesis equity; `docs/build/CASINO-SPEC.md`, Revision 3, "Limits").
     pub long_book_bps: u32,
     /// A2 summed across all tables: the whole casino's maximum profit accepted in an hour at
-    /// most this share of K: 1,000.
+    /// most this share of K: 1,000 (4,000,000 MINE at genesis equity).
     pub casino_hour_bps: u32,
     /// A2: maximum profit accepted at a table in an hour at most this share of K: 1,000.
     pub table_hour_bps: u32,
@@ -404,14 +410,15 @@ pub struct HouseParams {
 }
 
 impl HouseParams {
-    /// The settled house mode.
+    /// The settled house mode (D-304 revised: 40M EDGE house backing, rescaled proportionally
+    /// from the old 100M allocation).
     pub fn settled() -> HouseParams {
         HouseParams {
-            allocation: 100_000_000 * MINE,
-            tier2_from: 33_333_334 * MINE,
-            tier3_from: 100_000_000 * MINE,
-            floor: 5_000_000 * MINE,
-            k_min: 1_750_000 * MINE,
+            allocation: 40_000_000 * MINE,
+            tier2_from: 13_333_334 * MINE,
+            tier3_from: 40_000_000 * MINE,
+            floor: 2_000_000 * MINE,
+            k_min: 700_000 * MINE,
             book_bps: 200,
             long_book_bps: 50,
             casino_hour_bps: 1_000,
@@ -438,13 +445,13 @@ impl HouseParams {
 /// exists on the chain. A unit of notional is 10^-9 USDC (`forward::SCALE`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ForwardParams {
-    /// The maker's MINE at the first block: 30 million (decision 111) [H]. Zero switches the
-    /// forward off, which is how the chain of versions 0.3 to 0.8 (the Ember's) is still built
-    /// by its tests.
+    /// The maker's MINE at the first block: 10.5 million (D-304 revised: 0.35x of 30M, from the
+    /// 35M NDF/TRADE house bucket) [H]. Zero switches the forward off, which is how the chain of
+    /// versions 0.3 to 0.8 (the Ember's) is still built by its tests.
     pub maker_mine: Amount,
-    /// The bank's MINE at the first block: 5 million (decision 112) [H].
+    /// The bank's MINE at the first block: 1.75 million (D-304 revised: 0.35x of 5M) [H].
     pub bank_mine: Amount,
-    /// The MINE to be paid as rewards: 5 million (decision 116) [H].
+    /// The MINE to be paid as rewards: 1.75 million (D-304 revised: 0.35x of 5M) [H].
     pub reward_mine: Amount,
     /// The price the first contract opens at: 0.001 USDC a MINE, 10^9 units (decision 108) [H].
     /// The floor is half of it.
@@ -458,9 +465,9 @@ pub struct ForwardParams {
     /// The MINE of sets the maker keeps in the pool, in basis points of all MINE mined by
     /// work: 200 (decision 110) [H].
     pub depth_bps: u32,
-    /// Never under this: 1 million MINE [H].
+    /// Never under this: 350,000 MINE (D-304 revised: 0.35x of 1M) [H].
     pub depth_least: Amount,
-    /// Never over this: 5 million MINE [H].
+    /// Never over this: 1.75 million MINE (D-304 revised: 0.35x of 5M) [H].
     pub depth_most: Amount,
     /// The depth is brought up every this many of the forward's days: 30 [H].
     pub depth_days: u32,
@@ -517,19 +524,20 @@ pub struct ForwardParams {
 }
 
 impl ForwardParams {
-    /// The forward as GDD 9.5 sets it, on the real clock: a UTC day, one contract to the Big
-    /// Bang, the bank once an hour.
+    /// The forward as GDD 9.5 and D-304 revised set it, on the real clock: a UTC day, one contract
+    /// to the Big Bang, the bank once an hour. Funded from the 35M NDF/TRADE house bucket (0.35x
+    /// of the old 100M Trade pool: 10.5M maker, 1.75M bank, 1.75M rewards, 21M market reserve).
     pub fn settled() -> ForwardParams {
         ForwardParams {
-            maker_mine: 30_000_000 * MINE,
-            bank_mine: 5_000_000 * MINE,
-            reward_mine: 5_000_000 * MINE,
+            maker_mine: 10_500_000 * MINE,
+            bank_mine: 1_750_000 * MINE,
+            reward_mine: 1_750_000 * MINE,
             open_price: 1_000_000_000,
             step_floors: 3,
             window_days: 30,
             depth_bps: 200,
-            depth_least: 1_000_000 * MINE,
-            depth_most: 5_000_000 * MINE,
+            depth_least: 350_000 * MINE,
+            depth_most: 1_750_000 * MINE,
             depth_days: 30,
             maker_most_bps: 4_000,
             bank_calm_bps: 20,
@@ -588,10 +596,12 @@ impl Params {
             bank_embers: 20_000 * EMBER,
             incentive_embers: 80_000 * EMBER,
             forward: ForwardParams::off(),
-            // The chain of versions 0.3 to 0.8 predates decision 143's split: its supply is the
-            // old one, 100 million in the pool, 450 million mined and 450 million of treasury
-            // credit, and no investors' or team's share.
+            // The chain of versions 0.3 to 0.8 predates decision 143's and D-304's splits: its
+            // supply is the old one, 100 million in the pool, 450 million mined and 450 million of
+            // treasury credit, and no spot liquidity, investors' or team's share.
             all_mine: 1_000_000_000 * MINE,
+            pool_mine: 100_000_000 * MINE,
+            spot_liquidity_mine: 0,
             mined_cap: 450_000_000 * MINE,
             halving_epochs: 15_000,
             investors_mine: 0,
@@ -600,18 +610,20 @@ impl Params {
         }
     }
 
-    /// The parameters as `GDD.md` settles them (version 0.9.1): the forward on MINE's launch
-    /// price, and no Ember (decision 97).
+    /// The parameters as `GDD.md` and D-304 revised settle them: 30% investors (300M), 30% team
+    /// (300M), 30% public (150M mined + 150M treasury equal credit), 10% market making and
+    /// liquidity (40M EDGE house, 35M NDF/TRADE house, 25M spot AMM liquidity); no Ember.
     pub fn settled(keys: ProjectKeys, genesis_ms: u64) -> Params {
         Params {
             keys,
             genesis_ms,
             epoch_ms: 3_600_000,
             day_epochs: 24,
-            all_mine: 900_000_000 * MINE,
-            pool_mine: 100_000_000 * MINE,
+            all_mine: 960_000_000 * MINE,
+            pool_mine: 35_000_000 * MINE,
+            spot_liquidity_mine: 25_000_000 * MINE,
             investors_mine: 300_000_000 * MINE,
-            team_mine: 200_000_000 * MINE,
+            team_mine: 300_000_000 * MINE,
             mined_cap: 150_000_000 * MINE,
             epoch_pool: 15_000 * MINE,
             halving_epochs: 5_000,
@@ -811,20 +823,28 @@ impl Params {
                 );
             }
         }
-        // GDD 9.1 and decision 143: all MINE is the first block's shares (the LP pool's, the
-        // house's, the investors', the team's) beside what work can mine and the treasury's
-        // equal credit. The house's allocation is outside `all_mine`, as it always was.
+        // GDD 9.1 and D-304 revised: all MINE is the first block's shares (the NDF/TRADE pool,
+        // the spot AMM liquidity, the EDGE house, the investors', the team's) beside what work can
+        // mine and the treasury's equal credit. The EDGE house's allocation stays outside
+        // `all_mine` so tests may scale the house alone, and `all_mine + house.allocation` is one
+        // billion on the settled parameters.
         let parts = self
             .pool_mine
-            .checked_add(self.mined_cap)
+            .checked_add(self.spot_liquidity_mine)
+            .and_then(|v| v.checked_add(self.mined_cap))
             .and_then(|v| v.checked_add(self.mined_cap))
             .and_then(|v| v.checked_add(self.investors_mine))
             .and_then(|v| v.checked_add(self.team_mine));
-        if parts.is_none_or(|all| all > u128::MAX / 4) {
+        if parts.is_none_or(|all| all > u128::MAX / 4)
+            || self
+                .all_mine
+                .checked_add(self.house.allocation)
+                .is_none_or(|whole| whole > u128::MAX / 4)
+        {
             return Err("all MINE must leave room for sums");
         }
         if parts != Some(self.all_mine) {
-            return Err("the pool, the mined part, the treasury's equal part, the investors' and the team's shares must be all MINE");
+            return Err("the pool, the spot liquidity, the mined part, the treasury's equal part, the investors' and the team's shares must be all MINE");
         }
         // The schedule's whole sum, twice the first pool times the era, must not pass the cap.
         let schedule = self

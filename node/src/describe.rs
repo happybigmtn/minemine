@@ -20,6 +20,7 @@ fn key(a: &AccountId) -> Json {
 pub fn frozen(p: &Params) -> Json {
     Json::obj([
         ("poolMine", amount(p.pool_mine)),
+        ("spotLiquidityMine", amount(p.spot_liquidity_mine)),
         ("minedCap", amount(p.mined_cap)),
         ("epochPool", amount(p.epoch_pool)),
         ("halvingEpochs", Json::from(p.halving_epochs.to_string())),
