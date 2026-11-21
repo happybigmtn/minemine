@@ -25,8 +25,9 @@ use mine_node::{
     types::{key_of, Block, Call, Digest, Scheme, Tx, CONSENSUS_NAMESPACE},
 };
 use std::{
+    collections::BTreeSet,
     net::{Ipv4Addr, SocketAddr, TcpListener},
-    sync::{Arc, Mutex},
+    sync::{atomic::Ordering, Arc, Mutex},
     thread,
     time::{Duration, Instant},
 };
@@ -468,6 +469,207 @@ fn what_an_account_and_a_connection_may_ask_is_a_rule() {
     );
 }
 
+/// Drives simulated 200 ms chain blocks for a heat played through `hub` without relaxing any
+/// protocol window or assertion:
+/// - Once a live table is seated, waits for `hub.counters.streamed` to deliver the published block
+///   to all `subscribers` so the gateway's per-connection channels cannot accumulate a multi-block
+///   backlog under concurrent CI load.
+/// - On the closing block of a `Stage::Opening` or `Stage::Reveal` window, gives light-client
+///   threads up to 5 s of wall time to finish BLS/Merkle verification and land their in-flight
+///   `Open` / `Reveal` transactions inside the exact on-chain window (still closing and triggering
+///   `Event::Missed` if any agent genuinely fails to respond).
+fn drive_heat(
+    mut sim: Sim,
+    hub: Arc<Hub>,
+    signers: Vec<Scheme>,
+    mut inbox: mpsc::UnboundedReceiver<Msg>,
+    stop: Arc<Mutex<bool>>,
+    subscribers: usize,
+    skip_every_third_cert: bool,
+) -> Sim {
+    const BLOCK_STEP_MS: u64 = 200;
+    const WALL_TICK: Duration = Duration::from_millis(40);
+    const POLL_STEP: Duration = Duration::from_millis(10);
+    const STREAM_CATCHUP_LIMIT: Duration = Duration::from_secs(2);
+    const WINDOW_CATCHUP_LIMIT: Duration = Duration::from_secs(5);
+
+    fn drain_inbox(inbox: &mut mpsc::UnboundedReceiver<Msg>, out: &mut Vec<Tx>) {
+        while let Ok(Msg::Tx { bytes, .. }) = inbox.try_recv() {
+            out.extend(Tx::decode(&bytes));
+        }
+    }
+
+    let mut blocks = 0u64;
+    let mut opened_in_round: Option<(u64, u32, BTreeSet<usize>)> = None;
+    let mut sealed_signers: BTreeSet<[u8; 32]> = BTreeSet::new();
+    let mut revealed_signers: BTreeSet<[u8; 32]> = BTreeSet::new();
+
+    while !*stop.lock().unwrap() {
+        thread::sleep(WALL_TICK);
+        let mut txs = Vec::new();
+        drain_inbox(&mut inbox, &mut txs);
+
+        let next_clock = sim.chain.tables.clock + BLOCK_STEP_MS as i64;
+        let next_height = sim.chain.head.height + 1;
+        let window_blocks = sim.chain.tables.rules.window_blocks;
+        if let Some(table) = sim
+            .chain
+            .tables
+            .tables()
+            .find(|t| !matches!(t.stage, mine_table::Stage::Done | mine_table::Stage::Broken))
+        {
+            match table.stage {
+                mine_table::Stage::Opening {
+                    round,
+                    until,
+                    closed,
+                } if next_clock >= until && next_height >= closed + window_blocks => {
+                    let needed = table.seats.iter().filter(|s| !s.house).count();
+                    let deadline = Instant::now() + WINDOW_CATCHUP_LIMIT;
+                    while !*stop.lock().unwrap() && Instant::now() < deadline {
+                        let mut have = opened_in_round
+                            .as_ref()
+                            .filter(|(t, r, _)| *t == table.id && *r == round)
+                            .map(|(_, _, seats)| seats.clone())
+                            .unwrap_or_default();
+                        for tx in &txs {
+                            let Call::Play(mine_table::PlayCall::Open {
+                                table: tid,
+                                round: r,
+                                ..
+                            }) = &tx.call
+                            else {
+                                continue;
+                            };
+                            if *tid != table.id || *r != round {
+                                continue;
+                            }
+                            if let Some(seat) = table.seat_of(&mine_kernel::AccountId(tx.signer)) {
+                                have.insert(seat);
+                            }
+                        }
+                        if have.len() >= needed {
+                            break;
+                        }
+                        thread::sleep(POLL_STEP);
+                        drain_inbox(&mut inbox, &mut txs);
+                    }
+                }
+                mine_table::Stage::Reveal { until, closed, .. }
+                    if !sealed_signers.is_empty()
+                        && next_clock >= until
+                        && next_height >= closed + window_blocks =>
+                {
+                    let deadline = Instant::now() + WINDOW_CATCHUP_LIMIT;
+                    while !*stop.lock().unwrap() && Instant::now() < deadline {
+                        let mut have = revealed_signers.clone();
+                        for tx in &txs {
+                            let Call::Play(mine_table::PlayCall::Act {
+                                table: tid, action, ..
+                            }) = &tx.call
+                            else {
+                                continue;
+                            };
+                            if *tid == table.id
+                                && sealed_signers.contains(&tx.signer)
+                                && Json::parse(action).ok().and_then(|j| {
+                                    j.get("t").and_then(Json::as_str).map(|s| s == "reveal")
+                                }) == Some(true)
+                            {
+                                have.insert(tx.signer);
+                            }
+                        }
+                        if have.len() >= sealed_signers.len() {
+                            break;
+                        }
+                        thread::sleep(POLL_STEP);
+                        drain_inbox(&mut inbox, &mut txs);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let outcome: Outcome = sim.block(BLOCK_STEP_MS, txs);
+        let block = sim.last.clone().unwrap();
+        for (tx, rcpt) in block.txs.iter().zip(&outcome.receipts) {
+            if !rcpt.ok {
+                continue;
+            }
+            let Call::Play(mine_table::PlayCall::Act { action, .. }) = &tx.call else {
+                continue;
+            };
+            if let Ok(json) = Json::parse(action) {
+                match json.get("t").and_then(Json::as_str) {
+                    Some("seal") => {
+                        sealed_signers.insert(tx.signer);
+                    }
+                    Some("reveal") => {
+                        revealed_signers.insert(tx.signer);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for note in &outcome.notes {
+            if let mine_node::exec::Note::Table(mine_table::Event::Opened { table, round, seat }) =
+                note
+            {
+                match &mut opened_in_round {
+                    Some((t, r, seats)) if *t == *table && *r == *round => {
+                        seats.insert(*seat);
+                    }
+                    slot => {
+                        let mut seats = BTreeSet::new();
+                        seats.insert(*seat);
+                        *slot = Some((*table, *round, seats));
+                    }
+                }
+            }
+        }
+        let keeping_seals = sim.chain.tables.tables().any(|t| {
+            matches!(
+                t.stage,
+                mine_table::Stage::Play | mine_table::Stage::Reveal { .. }
+            )
+        });
+        if !keeping_seals {
+            sealed_signers.clear();
+            revealed_signers.clear();
+        }
+
+        blocks += 1;
+        // Optionally skip every third block's own certificate, as a block does that is final
+        // through its child.
+        let certificate = (!skip_every_third_cert || !blocks.is_multiple_of(3))
+            .then(|| certify(&signers, 3, &block));
+        let streamed_before = hub.counters.streamed.load(Ordering::Relaxed);
+        let live_table = sim
+            .chain
+            .tables
+            .tables()
+            .any(|t| !matches!(t.stage, mine_table::Stage::Done | mine_table::Stage::Broken));
+        hub.publish(Published {
+            digest: block.digest(),
+            certificate,
+            block: Arc::new(block),
+            chain: Arc::new(sim.chain.clone()),
+            outcome: Arc::new(outcome),
+        });
+        if live_table {
+            let target = streamed_before + subscribers as u64;
+            let deadline = Instant::now() + STREAM_CATCHUP_LIMIT;
+            while !*stop.lock().unwrap()
+                && hub.counters.streamed.load(Ordering::Relaxed) < target
+                && Instant::now() < deadline
+            {
+                thread::sleep(Duration::from_millis(2));
+            }
+        }
+    }
+    sim
+}
+
 /// Eight agents play a whole heat of the tier's rotation (Roulette with lanterns) through a real
 /// socket to a gateway. One is a light client and seals its moves; the others take only the
 /// gateway's word, so they seal nothing and the table plays their idle moves. The chain
@@ -478,9 +680,9 @@ fn agents_play_a_heat_through_the_gateway_and_one_of_them_checks_everything() {
     let local = local(4);
     let genesis = Arc::new(local.genesis());
     let signers = signers(&local);
-    let mut sim = Sim::new(local.clone());
+    let sim = Sim::new(local.clone());
     let hub = Hub::new(sim.chain.clone());
-    let (sender, mut inbox) = mpsc::unbounded_channel::<Msg>();
+    let (sender, inbox) = mpsc::unbounded_channel::<Msg>();
     hub.connect(Mailbox(sender));
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let addr: SocketAddr = listener.local_addr().unwrap();
@@ -489,30 +691,7 @@ fn agents_play_a_heat_through_the_gateway_and_one_of_them_checks_everything() {
     let stop = Arc::new(Mutex::new(false));
     let driver = {
         let (hub, stop) = (hub.clone(), stop.clone());
-        thread::spawn(move || {
-            let mut blocks = 0u64;
-            while !*stop.lock().unwrap() {
-                thread::sleep(Duration::from_millis(40));
-                let mut txs = Vec::new();
-                while let Ok(Msg::Tx { bytes, .. }) = inbox.try_recv() {
-                    txs.extend(Tx::decode(&bytes));
-                }
-                let outcome: Outcome = sim.block(200, txs);
-                let block = sim.last.clone().unwrap();
-                blocks += 1;
-                // Every third block goes out with no certificate of its own, as a block does
-                // that is final through its child.
-                let certificate = (!blocks.is_multiple_of(3)).then(|| certify(&signers, 3, &block));
-                hub.publish(Published {
-                    digest: block.digest(),
-                    block: Arc::new(block),
-                    certificate,
-                    chain: Arc::new(sim.chain.clone()),
-                    outcome: Arc::new(outcome),
-                });
-            }
-            sim
-        })
+        thread::spawn(move || drive_heat(sim, hub, signers, inbox, stop, 8, true))
     };
 
     let began = Instant::now();
@@ -757,37 +936,19 @@ fn a_heat_of(game: mine_kernel::GameId) -> Vec<mine_gateway::agent::HeatReport> 
     let local = local(4);
     let genesis = Arc::new(local.genesis());
     let signers = signers(&local);
-    let mut sim = Sim::new(local.clone());
+    let sim = Sim::new(local.clone());
     let hub = Hub::new(sim.chain.clone());
-    let (sender, mut inbox) = mpsc::unbounded_channel::<Msg>();
+    let (sender, inbox) = mpsc::unbounded_channel::<Msg>();
     hub.connect(Mailbox(sender));
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let addr: SocketAddr = listener.local_addr().unwrap();
     hub.serve(listener);
+    let n = mine_table::games::game(game).unwrap().seats.1.min(8);
     let stop = Arc::new(Mutex::new(false));
     let driver = {
         let (hub, stop) = (hub.clone(), stop.clone());
-        thread::spawn(move || {
-            while !*stop.lock().unwrap() {
-                thread::sleep(Duration::from_millis(40));
-                let mut txs = Vec::new();
-                while let Ok(Msg::Tx { bytes, .. }) = inbox.try_recv() {
-                    txs.extend(Tx::decode(&bytes));
-                }
-                let outcome: Outcome = sim.block(200, txs);
-                let block = sim.last.clone().unwrap();
-                hub.publish(Published {
-                    digest: block.digest(),
-                    certificate: Some(certify(&signers, 3, &block)),
-                    block: Arc::new(block),
-                    chain: Arc::new(sim.chain.clone()),
-                    outcome: Arc::new(outcome),
-                });
-            }
-            sim
-        })
+        thread::spawn(move || drive_heat(sim, hub, signers, inbox, stop, n, false))
     };
-    let n = mine_table::games::game(game).unwrap().seats.1.min(8);
     let agents: Vec<_> = (0..n)
         .map(|i| {
             let (genesis, local) = (genesis.clone(), local.clone());
