@@ -101,7 +101,8 @@ fn a_share_that_has_just_landed_is_bet_and_traded_before_its_hour_is_checked() {
     // Account 1 has had 250 MINE checked; in the hour the chain is in, its first minute lands,
     // unchecked, and it spends its whole balance at once: 250 checked and 250 unchecked.
     let epoch = c.s.epoch;
-    let start = c.time_of(epoch / 24, epoch % 24);
+    let day_epochs = c.s.params.day_epochs;
+    let start = c.time_of(epoch / day_epochs, epoch % day_epochs);
     let fx = c.at(start + 60_000, None, vec![landing(epoch, 0, &[u(1)])]);
     assert_clean(&fx);
     assert_eq!(c.mine_of(u(1)), 500 * MINE);
@@ -116,9 +117,10 @@ fn a_share_that_has_just_landed_is_bet_and_traded_before_its_hour_is_checked() {
 #[test]
 fn unchecked_mine_is_spent_only_as_far_as_the_account_has_had_mine_checked() {
     let mut c = mined();
-    // Account 1 has had 250 MINE checked. Four minutes land in this hour: 1,000 MINE unchecked.
+    // Account 1 has had 250 MINE checked. Four minutes land in this epoch: 1,000 MINE unchecked.
     let epoch = c.s.epoch;
-    let start = c.time_of(epoch / 24, epoch % 24);
+    let day_epochs = c.s.params.day_epochs;
+    let start = c.time_of(epoch / day_epochs, epoch % day_epochs);
     for minute in 0..4u8 {
         let fx = c.at(
             start + (minute as u64 + 1) * 60_000,
@@ -142,7 +144,8 @@ fn unchecked_mine_is_spent_only_as_far_as_the_account_has_had_mine_checked() {
 fn a_void_takes_back_what_is_left_and_what_got_away_is_owed_never_more_than_was_checked() {
     let mut c = mined();
     let epoch = c.s.epoch;
-    let start = c.time_of(epoch / 24, epoch % 24);
+    let day_epochs = c.s.params.day_epochs;
+    let start = c.time_of(epoch / day_epochs, epoch % day_epochs);
     for minute in 0..4u8 {
         c.at(
             start + (minute as u64 + 1) * 60_000,
@@ -152,9 +155,10 @@ fn a_void_takes_back_what_is_left_and_what_got_away_is_owed_never_more_than_was_
     }
     // It sends away all it may: its 250 checked MINE and 250 of the 1,000 unchecked.
     assert_eq!(c.run(u(1), transfer(u(6), 500 * MINE)), vec![]);
-    // The hour's check fails: the 750 still here are taken back, and 250 are owed.
+    // The epoch's check fails: the 750 still here are taken back, and 250 are owed.
     let total = held(&c, u(1)) + held(&c, u(6));
-    c.goto((epoch + 3) / 24, (epoch + 3) % 24, vec![]);
+    let fin = epoch + c.s.params.credit_after_epochs;
+    c.goto(fin / day_epochs, fin % day_epochs, vec![]);
     let fx = c.ok(vec![Item::Check(mine_kernel::HourCheck {
         epoch,
         passed: vec![],

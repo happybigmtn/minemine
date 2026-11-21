@@ -76,6 +76,7 @@ fn a_come_alone_comes_down_by_itself_and_gives_its_exposure_and_hour_back() {
     let local = local();
     let mut genesis = local.genesis();
     // Keep the timeout in its acceptance hour so this really checks the A2 refund.
+    genesis.params.house.hour_ms = 60_000;
     genesis.params.epoch_ms = 60_000;
     genesis.params.genesis_ms = local.start_ms - 5 * genesis.params.epoch_ms;
     let chain = genesis.build().expect("the longer-hour genesis builds");
@@ -83,7 +84,7 @@ fn a_come_alone_comes_down_by_itself_and_gives_its_exposure_and_hour_back() {
     sim.check_root = true;
     let opened_hour = mine_kernel::house::hour_at(
         sim.chain.kernel.params.genesis_ms,
-        sim.chain.kernel.params.epoch_ms,
+        sim.chain.kernel.params.house.hour_ms,
         sim.time_ms,
     );
     let player = sim.local.player_key(0);
@@ -120,7 +121,11 @@ fn a_come_alone_comes_down_by_itself_and_gives_its_exposure_and_hour_back() {
     assert_eq!((rec.id, rec.returns.clone()), (id, vec![stake]));
     let state = &sim.chain.kernel;
     assert_eq!(
-        mine_kernel::house::hour_at(state.params.genesis_ms, state.params.epoch_ms, state.time_ms),
+        mine_kernel::house::hour_at(
+            state.params.genesis_ms,
+            state.params.house.hour_ms,
+            state.time_ms
+        ),
         opened_hour,
         "the fixture must exercise a same-hour refund",
     );
@@ -136,6 +141,7 @@ fn a_come_alone_comes_down_by_itself_and_gives_its_exposure_and_hour_back() {
 fn an_old_hours_come_refund_does_not_release_a_new_books_risk() {
     let local = local();
     let mut genesis = local.genesis();
+    genesis.params.house.hour_ms = 10_000;
     genesis.params.epoch_ms = 10_000;
     genesis.params.genesis_ms = local.start_ms - 5 * genesis.params.epoch_ms;
     let chain = genesis.build().expect("the shorter-hour genesis builds");
@@ -171,8 +177,11 @@ fn an_old_hours_come_refund_does_not_release_a_new_books_risk() {
     assert!(out.receipts[0].ok, "{}", out.receipts[0].why);
     let new_id = sim.chain.kernel.house.next_round - 1;
     let state = &sim.chain.kernel;
-    let new_hour =
-        mine_kernel::house::hour_at(state.params.genesis_ms, state.params.epoch_ms, state.time_ms);
+    let new_hour = mine_kernel::house::hour_at(
+        state.params.genesis_ms,
+        state.params.house.hour_ms,
+        state.time_ms,
+    );
     assert!(new_hour > old_hour, "the second book must be in a later hour");
     assert_eq!(state.house.hour, new_hour);
     assert_eq!(state.house.hour_profit, 3 * stake);
@@ -185,7 +194,11 @@ fn an_old_hours_come_refund_does_not_release_a_new_books_risk() {
     }
     let state = &sim.chain.kernel;
     assert_eq!(
-        mine_kernel::house::hour_at(state.params.genesis_ms, state.params.epoch_ms, state.time_ms),
+        mine_kernel::house::hour_at(
+            state.params.genesis_ms,
+            state.params.house.hour_ms,
+            state.time_ms
+        ),
         new_hour,
         "the old refund must be observed in the new book's hour",
     );

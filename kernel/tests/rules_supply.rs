@@ -158,11 +158,11 @@ fn the_genesis_state_holds_each_share_at_its_percentage_and_conserves() {
 #[test]
 fn the_schedule_is_resized_to_fit_inside_the_communitys_thirty_percent() {
     let p = Params::settled(mine_kernel::testkit::keys(), GENESIS_MS);
-    // 15,000 MINE an epoch as before, halving every 5,000 epochs: the whole sum is the
-    // community's mined half, 150 million, and never passes it.
-    assert_eq!(p.minute_pool(0) * 60, 15_000 * MINE);
-    assert_eq!(p.minute_pool(4_999) * 60, 15_000 * MINE);
-    assert_eq!(p.minute_pool(5_000) * 60, 7_500 * MINE);
+    // 5,000 MINE per 20-minute epoch (250 MINE/min), halving every 15,000 epochs (5,000 hours):
+    // the whole sum is the community's mined half, 150 million, and never passes it.
+    assert_eq!(p.minute_pool(0) * u128::from(p.minutes), 5_000 * MINE);
+    assert_eq!(p.minute_pool(14_999) * u128::from(p.minutes), 5_000 * MINE);
+    assert_eq!(p.minute_pool(15_000) * u128::from(p.minutes), 2_500 * MINE);
     // The schedule's whole, twice the first pool times the era, is exactly the cap.
     assert_eq!(2 * p.epoch_pool * p.halving_epochs as u128, p.mined_cap);
 }

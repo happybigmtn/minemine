@@ -1,9 +1,9 @@
-//! Kernel-level verification for the 10-minute (and 20-minute) mining epoch proposal
-//! (`docs/build/MINE-EPOCH-STUDY.md`).
-//!
-//! Branch-only prototype tests (D-224): proves emission conservation, EDGE casino A2
-//! 1-hour invariance, newcomer FirstCheck + epoch-0 finality unlock, claim-and-run debt
-//! saturation, general-lane allowance parity, and transition-epoch cap accounting.
+//! Kernel-level verification for the 20-minute default mining epoch rollout (D-303) and the
+//! ready 10-minute profile (`docs/build/MINE-EPOCH-STUDY.md`):
+//! proves emission & 150M cap conservation, EDGE casino A2 1-hour invariance, newcomer
+//! FirstCheck + epoch-0 finality unlock, daily `fleet_stop_days` retirement under diurnal
+//! swings, void-demotion debt-recycling hardening (`short > 0`), general-lane allowance parity,
+//! and transition-epoch cap accounting.
 
 mod common;
 
@@ -27,10 +27,20 @@ fn block(s: &State, time_ms: u64, items: Vec<Item>) -> (State, Vec<Effect>) {
 }
 
 #[test]
-fn ten_and_twenty_min_profiles_preserve_exact_emission_and_time_bounds() {
-    let p60 = Params::settled(keys(), GENESIS_MS);
-    let p20 = Params::settled_20min(keys(), GENESIS_MS);
+fn twenty_min_default_and_ten_min_profiles_preserve_exact_emission_and_time_bounds() {
+    let p60 = Params::settled_hourly(keys(), GENESIS_MS);
+    let p20 = Params::settled(keys(), GENESIS_MS);
+    let p20_explicit = Params::settled_20min(keys(), GENESIS_MS);
     let p10 = Params::settled_10min(keys(), GENESIS_MS);
+
+    // Active default `Params::settled()` IS the 20-minute profile (D-303).
+    assert_eq!(p20, p20_explicit);
+    assert_eq!(p20.epoch_ms, 1_200_000);
+    assert_eq!(p20.minutes, 20);
+    assert_eq!(p20.day_epochs, 72);
+    assert_eq!(p20.epoch_pool, 5_000 * MINE);
+    assert_eq!(p20.halving_epochs, 15_000);
+    assert_eq!(p20.credit_after_epochs, 2);
 
     for p in [&p60, &p20, &p10] {
         assert_eq!(p.check(), Ok(()));
@@ -41,8 +51,8 @@ fn ten_and_twenty_min_profiles_preserve_exact_emission_and_time_bounds() {
         assert_eq!(p.halving_epochs * p.epoch_ms, 5_000 * HOUR);
         assert_eq!(2 * p.epoch_pool * p.halving_epochs as Amount, p.mined_cap);
         assert_eq!(p.mined_cap, 150_000_000 * MINE);
-        // 30-day fleet stop, 4-year backstop, 1-hour EDGE casino A2 window.
-        assert_eq!(p.fleet_stop_epochs as u64 * p.epoch_ms, 30 * 86_400_000);
+        // 30-day daily fleet stop, 4-year backstop, 1-hour EDGE casino A2 window.
+        assert_eq!(p.fleet_stop_days, 30);
         assert_eq!(p.backstop_epoch * p.epoch_ms, 4 * 365 * 86_400_000);
         assert_eq!(p.house.hour_ms, HOUR);
     }
@@ -273,68 +283,71 @@ fn newcomer_unlocks_full_epoch_spendability_in_20_min_under_10min_epochs() {
 }
 
 #[test]
-fn claim_and_run_debt_saturates_after_10_cycles_at_10min_vs_60_at_hourly() {
-    let p = Params::settled_10min(keys(), GENESIS_MS);
-    let mut s = State::genesis(p).expect("10-min genesis builds");
-    let cheater = u(1);
-    let sink = u(2);
+fn void_with_short_demotes_account_and_caps_claim_and_run_to_one_share() {
+    for p in [
+        Params::settled(keys(), GENESIS_MS),
+        Params::settled_10min(keys(), GENESIS_MS),
+    ] {
+        let epoch_ms = p.epoch_ms;
+        let minutes = p.minutes;
+        let mut s = State::genesis(p).expect("genesis builds");
+        let cheater = u(1);
+        let sink = u(2);
 
-    // 1 honest minute + FirstCheck => checked = 250 MINE (solo miner for clean arithmetic).
-    let (next, _) = block(
-        &s,
-        GENESIS_MS + MINUTE + 5_000,
-        vec![Item::Minute(MinuteShares {
-            epoch: 0,
-            minute: 0,
-            accounts: vec![cheater],
-        })],
-    );
-    s = next;
-    let (next, _) = block(
-        &s,
-        GENESIS_MS + MINUTE + 6_000,
-        vec![Item::FirstCheck(FirstCheck { account: cheater })],
-    );
-    s = next;
-    let s_unit = 250 * MINE;
-    // Let epoch 0 void (cheater transfers 250 MINE to sink, fails check -> debt = 250 MINE).
-    let (next, _) = block(
-        &s,
-        GENESIS_MS + 2 * MINUTE,
-        vec![Item::Tx(Tx {
-            signer: cheater,
-            nonce: 0,
-            body: TxBody::Transfer {
-                to: sink,
-                asset: mine_kernel::Asset::Mine,
-                amount: s_unit,
-                tag: 0,
-            },
-        })],
-    );
-    s = next;
-    let (next, _) = block(
-        &s,
-        GENESIS_MS + 20 * MINUTE,
-        vec![Item::Check(HourCheck {
-            epoch: 0,
-            passed: vec![],
-        })],
-    );
-    s = next;
-    assert_eq!(s.accounts[&cheater].debt, s_unit);
-    assert_eq!(s.accounts[&cheater].checked, s_unit);
+        // 1 honest minute + FirstCheck => checked = 250 MINE (solo miner for clean arithmetic).
+        let (next, _) = block(
+            &s,
+            GENESIS_MS + MINUTE + 5_000,
+            vec![Item::Minute(MinuteShares {
+                epoch: 0,
+                minute: 0,
+                accounts: vec![cheater],
+            })],
+        );
+        s = next;
+        let (next, _) = block(
+            &s,
+            GENESIS_MS + MINUTE + 6_000,
+            vec![Item::FirstCheck(FirstCheck { account: cheater })],
+        );
+        s = next;
+        let s_unit = 250 * MINE;
 
-    // Repeat single-epoch claim-and-run cycles: each cycle claims all 10 minutes of epoch `e`,
-    // pays existing debt from the first `d` minutes, lands the rest, transfers `s_unit` to sink,
-    // and voids at `e + 2`. After 10 total steals (debt = 10 * s_unit = 2,500 MINE), a 10-min
-    // epoch can no longer land a single fresh share.
-    let mut nonce = 1u64;
-    let mut cycles_stolen = 1u64; // epoch 0 already stole 1*s_unit
-    let mut epoch = 2u64;
-    while s.accounts[&cheater].debt < 10 * s_unit {
-        for m in 0..10u8 {
-            let t = GENESIS_MS + epoch * 10 * MINUTE + (m as u64 + 1) * MINUTE + 5_000;
+        // Transfer 250 MINE to sink and let epoch 0 void -> short = 250 MINE > 0!
+        let (next, _) = block(
+            &s,
+            GENESIS_MS + 2 * MINUTE,
+            vec![Item::Tx(Tx {
+                signer: cheater,
+                nonce: 0,
+                body: TxBody::Transfer {
+                    to: sink,
+                    asset: mine_kernel::Asset::Mine,
+                    amount: s_unit,
+                    tag: 0,
+                },
+            })],
+        );
+        s = next;
+        let (next, _) = block(
+            &s,
+            GENESIS_MS + 2 * epoch_ms,
+            vec![Item::Check(HourCheck {
+                epoch: 0,
+                passed: vec![],
+            })],
+        );
+        s = next;
+        assert_eq!(s.accounts[&cheater].debt, s_unit);
+        // Demoted back to waiting mode on void with short > 0!
+        assert_eq!(s.accounts[&cheater].checked, 0);
+        assert_eq!(s.accounts[&sink].mine, s_unit);
+        mine_kernel::invariants::check_state(&s).expect("invariants hold after void-demotion");
+
+        // Next epoch: cheater claims minutes, tries FirstCheck (REFUSED!), and gets 0 provisional MINE.
+        let epoch = 2u64;
+        for m in 0..minutes as u8 {
+            let t = GENESIS_MS + epoch * epoch_ms + (m as u64 + 1) * MINUTE + 5_000;
             let (next, _) = block(
                 &s,
                 t,
@@ -345,74 +358,244 @@ fn claim_and_run_debt_saturates_after_10_cycles_at_10min_vs_60_at_hourly() {
                 })],
             );
             s = next;
+            if m == 0 {
+                let (after_fc, fx_fc) = block(
+                    &s,
+                    t + 1_000,
+                    vec![Item::FirstCheck(FirstCheck { account: cheater })],
+                );
+                assert!(fx_fc.iter().any(|e| matches!(
+                    e,
+                    Effect::Refused {
+                        why: Refusal::BadFirstCheck,
+                        ..
+                    }
+                )));
+                s = after_fc;
+            }
         }
-        assert!(s.accounts[&cheater].mine >= s_unit);
-        let (next, fx) = block(
-            &s,
-            GENESIS_MS + (epoch + 1) * 10 * MINUTE + 10_000,
-            vec![Item::Tx(Tx {
-                signer: cheater,
-                nonce,
-                body: TxBody::Transfer {
-                    to: sink,
-                    asset: mine_kernel::Asset::Mine,
-                    amount: s_unit,
-                    tag: 0,
-                },
-            })],
+        // Zero MINE landed provisionally; all minutes sit in waiting until a full check passes.
+        assert_eq!(s.accounts[&cheater].mine, 0);
+        assert_eq!(s.accounts[&cheater].fresh, 0);
+        assert_eq!(
+            s.shares[&(epoch, cheater)].waiting,
+            minutes as u128 * s_unit
         );
-        assert!(!fx.iter().any(|e| matches!(e, Effect::Refused { .. })));
-        nonce += 1;
-        cycles_stolen += 1;
-        s = next;
+        mine_kernel::invariants::check_state(&s).expect("invariants hold while demoted");
 
-        // Void epoch `epoch` at `epoch + 2`.
+        // Passing a full epoch check pays the 1s debt first, credits the rest, and restores checked.
         let (next, _) = block(
             &s,
-            GENESIS_MS + (epoch + 2) * 10 * MINUTE,
+            GENESIS_MS + (epoch + 2) * epoch_ms,
             vec![Item::Check(HourCheck {
                 epoch,
-                passed: vec![],
+                passed: vec![cheater],
             })],
         );
         s = next;
-        epoch += 2;
+        assert_eq!(s.accounts[&cheater].debt, 0);
+        assert_eq!(s.supply.owed, 0);
+        assert_eq!(s.accounts[&cheater].mine, (minutes as u128 - 1) * s_unit);
+        assert_eq!(s.accounts[&cheater].checked, minutes as u128 * s_unit);
+        mine_kernel::invariants::check_state(&s).expect("invariants hold after recovery");
     }
+}
 
-    assert_eq!(cycles_stolen, 10);
-    assert_eq!(s.accounts[&cheater].debt, 10 * s_unit);
-    assert_eq!(s.accounts[&sink].mine, 10 * s_unit);
+#[test]
+fn honest_void_without_shortfall_preserves_checked_allowance() {
+    let p = Params::settled(keys(), GENESIS_MS);
+    let epoch_ms = p.epoch_ms;
+    let mut s = State::genesis(p).expect("20-min genesis builds");
+    let alice = u(1);
 
-    // Next 10-min epoch: all 10 claimed minutes are withheld against debt; 0 MINE lands!
-    for m in 0..10u8 {
-        let t = GENESIS_MS + epoch * 10 * MINUTE + (m as u64 + 1) * MINUTE + 5_000;
+    // Alice passes epoch 0 honestly (checked = 250 MINE).
+    let (next, _) = block(
+        &s,
+        GENESIS_MS + 2 * epoch_ms,
+        vec![Item::Mining(mine_kernel::MiningClose {
+            epoch: 0,
+            shares: vec![mine_kernel::MinerShare {
+                account: alice,
+                minutes: 1,
+            }],
+        })],
+    );
+    s = next;
+    assert_eq!(s.accounts[&alice].checked, 250 * MINE);
+
+    // Epoch 2: Alice mines 1 minute, does NOT spend it, then her phone dies (void with short == 0).
+    let (next, _) = block(
+        &s,
+        GENESIS_MS + 2 * epoch_ms + MINUTE + 5_000,
+        vec![Item::Minute(MinuteShares {
+            epoch: 2,
+            minute: 0,
+            accounts: vec![alice],
+        })],
+    );
+    s = next;
+    let (next, _) = block(
+        &s,
+        GENESIS_MS + 4 * epoch_ms,
+        vec![Item::Check(HourCheck {
+            epoch: 2,
+            passed: vec![],
+        })],
+    );
+    s = next;
+    // Honest void (short == 0) leaves debt == 0 and preserves checked untouched!
+    assert_eq!(s.accounts[&alice].debt, 0);
+    assert_eq!(s.accounts[&alice].checked, 250 * MINE);
+    mine_kernel::invariants::check_state(&s).expect("invariants hold");
+}
+
+#[test]
+fn fleet_stop_days_triggers_on_daily_aggregate_even_with_diurnal_epoch_spikes() {
+    let mut p = Params::settled(keys(), GENESIS_MS);
+    p.fleet_stop_days = 2;
+    let epoch_ms = p.epoch_ms;
+    let day_epochs = p.day_epochs;
+    let fleet0 = p.keys.fleet[0];
+    let miner = u(1);
+    let mut s = State::genesis(p).expect("20-min genesis builds");
+
+    // Simulate 2 consecutive days where epoch 0 of each day has a diurnal spike where the fleet
+    // holds 100% of shares (well above 5%!) while later epochs of the same day bring the daily
+    // aggregate below 5% (1 fleet share out of 21 total = 4.76%).
+    // Under the old per-epoch counter, that single diurnal spike would reset the streak to 0!
+    // Under daily aggregation (`fleet_stop_days`), the daily total < 5% triggers cleanly.
+    for day in 0..2u64 {
+        let base_ep = day * day_epochs;
+        // Epoch `base_ep`: fleet mines 1 minute alone (100% of that epoch!).
         let (next, _) = block(
             &s,
-            t,
-            vec![Item::Minute(MinuteShares {
-                epoch,
-                minute: m,
-                accounts: vec![cheater],
+            GENESIS_MS + (base_ep + 2) * epoch_ms,
+            vec![Item::Mining(mine_kernel::MiningClose {
+                epoch: base_ep,
+                shares: vec![mine_kernel::MinerShare {
+                    account: fleet0,
+                    minutes: 1,
+                }],
             })],
         );
         s = next;
+        // Epoch `base_ep + 1`: outside miner mines all 20 minutes -> daily total = 1 / 21 = 4.76% < 5%.
+        let (next, _) = block(
+            &s,
+            GENESIS_MS + (base_ep + 3) * epoch_ms,
+            vec![Item::Mining(mine_kernel::MiningClose {
+                epoch: base_ep + 1,
+                shares: vec![mine_kernel::MinerShare {
+                    account: miner,
+                    minutes: (1u64 << 20) - 1,
+                }],
+            })],
+        );
+        s = next;
+        // Roll into next day: day::roll evaluates the daily aggregate!
+        let (next, fx) = block(&s, GENESIS_MS + (day + 1) * day_epochs * epoch_ms, vec![]);
+        s = next;
+        if day == 0 {
+            assert_eq!(s.mining.fleet_low_days, 1);
+            assert!(!s.mining.fleet_stopped);
+        } else {
+            assert_eq!(s.mining.fleet_low_days, 2);
+            assert!(s.mining.fleet_stopped);
+            assert!(fx.contains(&Effect::FleetStopped));
+        }
     }
-    assert_eq!(s.accounts[&cheater].mine, 0);
+}
+
+#[test]
+fn edge_casino_a2_stays_one_wall_clock_hour_under_twenty_min_default() {
+    let p = Params::settled(keys(), GENESIS_MS);
+    let mut s = State::genesis(p).expect("20-min genesis builds");
+    s.opened.tables_day = 1;
+    let alice = u(1);
+
+    // Fund Alice via epoch 0 (5,000 MINE), finalized at t = 40 min (epoch 2, still hour 0).
+    let (next, fx) = block(
+        &s,
+        GENESIS_MS + 40 * MINUTE,
+        vec![Item::Mining(mine_kernel::MiningClose {
+            epoch: 0,
+            shares: vec![mine_kernel::MinerShare {
+                account: alice,
+                minutes: (1u64 << 20) - 1,
+            }],
+        })],
+    );
+    assert!(!fx.iter().any(|e| matches!(e, Effect::Refused { .. })));
+    s = next;
+    assert_eq!(s.accounts[&alice].mine, 5_000 * MINE);
+
+    // Admit a book at t = 45 min (epoch 2, hour 0).
+    let (s1, fx1) = block(
+        &s,
+        GENESIS_MS + 45 * MINUTE,
+        vec![Item::Tx(Tx {
+            signer: alice,
+            nonce: 0,
+            body: TxBody::HouseBet {
+                round: 1,
+                game: GameId(100),
+                stake: 1_000 * MINE,
+                most_stake: 1_000 * MINE,
+                max_profit: 35_000 * MINE,
+                cost: 50 * MINE,
+                cost_frac: 0,
+                long: false,
+                shared: None,
+                returns: Vec::new(),
+                feed: 0,
+                hand: None,
+            },
+        })],
+    );
+    assert!(!fx1.iter().any(|e| matches!(e, Effect::Refused { .. })));
+
+    // At t = 55 min (epoch 2, hour 0), A2 still holds 35,000 used; at t = 65 min (epoch 3, hour 1), it resets.
+    let cap_a2 = mine_kernel::num::part(house::capacity(&s1), s1.params.house.casino_hour_bps);
+    assert_eq!(
+        house::admission(
+            &s1,
+            GameId(101),
+            1_000 * MINE,
+            cap_a2 - 34_000 * MINE,
+            false
+        ),
+        Some(2)
+    );
+    let (s2, _) = block(&s1, GENESIS_MS + 65 * MINUTE, vec![]);
+    assert_eq!(s2.epoch, 3);
+    assert_eq!(
+        house::admission(
+            &s2,
+            GameId(101),
+            1_000 * MINE,
+            cap_a2 - 34_000 * MINE,
+            false
+        ),
+        None
+    );
 }
 
 #[test]
 fn general_allowance_preserves_hourly_rate_and_stake_cap_threshold() {
-    let p60 = Params::settled(keys(), GENESIS_MS);
+    let p60 = Params::settled_hourly(keys(), GENESIS_MS);
+    let p20 = Params::settled(keys(), GENESIS_MS);
     let p10 = Params::settled_10min(keys(), GENESIS_MS);
     let mut s60 = State::genesis(p60).unwrap();
+    let mut s20 = State::genesis(p20).unwrap();
     let mut s10 = State::genesis(p10).unwrap();
 
-    // Base allowance: 60/hr vs 10/10min (60/hr).
+    // Base allowance: 60/hr vs 20/20min (60/hr) vs 10/10min (60/hr).
     assert_eq!(s60.allowance_of(&u(1)), 60);
+    assert_eq!(s20.allowance_of(&u(1)) * 3, 60);
     assert_eq!(s10.allowance_of(&u(1)) * 6, 60);
 
-    // At 5,400 MINE staked: max allowance 600/hr vs 100/10min (600/hr).
-    for s in [&mut s60, &mut s10] {
+    // At 5,400 MINE staked: max allowance 600/hr across all three profiles.
+    for s in [&mut s60, &mut s20, &mut s10] {
         s.accounts.insert(
             u(1),
             mine_kernel::Account {
@@ -423,25 +606,36 @@ fn general_allowance_preserves_hourly_rate_and_stake_cap_threshold() {
         );
     }
     assert_eq!(s60.allowance_of(&u(1)), 600);
+    assert_eq!(s20.allowance_of(&u(1)) * 3, 600);
     assert_eq!(s10.allowance_of(&u(1)) * 6, 600);
 }
 
 #[test]
 fn live_migration_transition_epoch_preserves_day_era_and_cap_continuity() {
-    let p60 = Params::settled(keys(), GENESIS_MS);
+    let p60 = Params::settled_hourly(keys(), GENESIS_MS);
+    let p20 = Params::settled(keys(), GENESIS_MS);
     let p10 = Params::settled_10min(keys(), GENESIS_MS);
     // Suppose a live hourly chain cuts over at UTC day boundary H_cut = 719 (end of day 29, 30 days in).
     let h_cut = 30 * 24 - 1; // 719
     let t_cut = GENESIS_MS + (h_cut + 1) * HOUR;
-    let e0_v2 = (h_cut + 1) * 6; // 4,320
+    let e0_20 = (h_cut + 1) * 3; // 2,160
+    let e0_10 = (h_cut + 1) * 6; // 4,320
 
-    assert_eq!(p10.epoch_at(t_cut), e0_v2);
-    assert_eq!(p60.day_of(h_cut + 1), p10.day_of(e0_v2));
-    assert_eq!(p60.era_of(h_cut + 1), p10.era_of(e0_v2));
-    assert_eq!(p60.minute_pool(h_cut + 1), p10.minute_pool(e0_v2));
-    // Exact remaining cap conservation: minted in V1 (epochs 0..=h_cut) + max remaining in V2 (e0_v2..inf) == mined_cap.
+    assert_eq!(p20.epoch_at(t_cut), e0_20);
+    assert_eq!(p60.day_of(h_cut + 1), p20.day_of(e0_20));
+    assert_eq!(p60.era_of(h_cut + 1), p20.era_of(e0_20));
+    assert_eq!(p60.minute_pool(h_cut + 1), p20.minute_pool(e0_20));
+
+    assert_eq!(p10.epoch_at(t_cut), e0_10);
+    assert_eq!(p60.day_of(h_cut + 1), p10.day_of(e0_10));
+    assert_eq!(p60.era_of(h_cut + 1), p10.era_of(e0_10));
+    assert_eq!(p60.minute_pool(h_cut + 1), p10.minute_pool(e0_10));
+    // Exact remaining cap conservation: minted in V1 (epochs 0..=h_cut) + max remaining in V2 (e0..inf) == mined_cap.
     let v1_max = (h_cut + 1) as Amount * p60.epoch_pool;
-    let v2_era0_rem = (p10.halving_epochs - e0_v2) as Amount * p10.epoch_pool;
+    let v2_era0_rem = (p10.halving_epochs - e0_10) as Amount * p10.epoch_pool;
     let v2_later_eras = p10.epoch_pool * p10.halving_epochs as Amount; // sum_{k>=1} 2^-k * era0 = era0
     assert_eq!(v1_max + v2_era0_rem + v2_later_eras, p60.mined_cap);
+    let v20_era0_rem = (p20.halving_epochs - e0_20) as Amount * p20.epoch_pool;
+    let v20_later_eras = p20.epoch_pool * p20.halving_epochs as Amount;
+    assert_eq!(v1_max + v20_era0_rem + v20_later_eras, p60.mined_cap);
 }

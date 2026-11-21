@@ -1348,7 +1348,9 @@ fn mutations() -> Vec<Mutation> {
         next_epoch => |s| s.mining.next_epoch += 1,
         landed => |s| s.mining.landed[0].1 |= 2,
         pending => |s| s.mining.pending += 1,
-        fleet_low_epochs => |s| s.mining.fleet_low_epochs += 1,
+        fleet_low_days => |s| s.mining.fleet_low_days += 1,
+        shares_today => |s| s.mining.shares_today += 1,
+        fleet_shares_today => |s| s.mining.fleet_shares_today += 1,
         fleet_stopped => |s| s.mining.fleet_stopped = true,
     }));
     all.extend(fields!(Opened {

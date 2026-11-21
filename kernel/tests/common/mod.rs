@@ -478,9 +478,14 @@ impl Chain {
     /// fleet mines goes to the faucet's account and the bot pool 2 : 1, which is what opens both.
     /// On the settled parameters tables open in the twelfth epoch and the faucet in the fourteenth.
     pub fn open_tables(&mut self) {
+        let all = if self.s.params.minutes >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << self.s.params.minutes) - 1
+        };
         let mut epochs = 0;
         while self.s.opened.tables_day == 0 || !self.s.opened.faucet {
-            self.mine(&[(fleet(0), ALL_MINUTES)]);
+            self.mine(&[(fleet(0), all)]);
             epochs += 1;
             assert!(epochs < 1_000, "tables never opened");
         }

@@ -331,20 +331,28 @@ fn the_projects_other_keys_mine_nothing() {
 }
 
 #[test]
-fn the_fleet_stops_for_good_after_its_share_was_under_five_percent_for_the_stated_epochs_running() {
+fn the_fleet_stops_for_good_after_its_share_was_under_five_percent_for_the_stated_days_running() {
     let mut p = settled();
-    p.fleet_stop_epochs = 2;
+    p.fleet_stop_days = 2;
     let mut c = Chain::new(p);
-    // One fleet minute in sixty-one shares is under 5%: one low epoch.
+    // Day 0: one fleet minute in sixty-one shares is under 5%; roll to day 1 -> one low day.
     c.mine(&[(u(1), ALL_MINUTES), (fleet(0), minutes(0, 1))]);
-    assert_eq!(c.s.mining.fleet_low_epochs, 1);
-    // Three in sixty-three is under 5% too (4.76%), but four in sixty-four is not (6.25%): the run is broken.
-    c.mine(&[(u(1), ALL_MINUTES), (fleet(0), minutes(0, 4))]);
-    assert_eq!(c.s.mining.fleet_low_epochs, 0);
-    let effects = c.mine(&[(u(1), ALL_MINUTES), (fleet(0), minutes(0, 3))]);
-    assert_eq!(c.s.mining.fleet_low_epochs, 1);
+    let effects = c.goto(1, 0, vec![]);
     assert!(!effects.contains(&Effect::FleetStopped));
-    let effects = c.mine(&[(u(1), ALL_MINUTES)]);
+    assert_eq!(c.s.mining.fleet_low_days, 1);
+    // Day 1: four fleet minutes in sixty-four shares (6.25% >= 5%) resets the streak on day roll.
+    c.mine(&[(u(1), ALL_MINUTES), (fleet(0), minutes(0, 4))]);
+    let effects = c.goto(2, 0, vec![]);
+    assert!(!effects.contains(&Effect::FleetStopped));
+    assert_eq!(c.s.mining.fleet_low_days, 0);
+    // Day 2: three in sixty-three is under 5% (4.76%) -> low day 1.
+    c.mine(&[(u(1), ALL_MINUTES), (fleet(0), minutes(0, 3))]);
+    let effects = c.goto(3, 0, vec![]);
+    assert_eq!(c.s.mining.fleet_low_days, 1);
+    assert!(!effects.contains(&Effect::FleetStopped));
+    // Day 3: zero fleet shares -> low day 2 == fleet_stop_days -> fleet stops for good.
+    c.mine(&[(u(1), ALL_MINUTES)]);
+    let effects = c.goto(4, 0, vec![]);
     assert!(effects.contains(&Effect::FleetStopped));
     assert!(c.s.mining.fleet_stopped);
     // From here on a fleet share counts for nothing, alone or beside others.

@@ -370,7 +370,7 @@ fn a_shared_round_mixed_over_two_hours_gives_back_the_current_hours_growth() {
     // the new hour only.
     c.after(3_600_000, vec![]);
     assert_ne!(
-        house::hour_at(c.s.params.genesis_ms, c.s.params.epoch_ms, c.s.time_ms),
+        house::hour_at(c.s.params.genesis_ms, c.s.params.house.hour_ms, c.s.time_ms),
         hour
     );
     c.run(u(2), join(1, 10 * MINE, 350 * MINE, [360 * MINE, 0, 0]));
@@ -407,7 +407,7 @@ fn a_shared_round_given_back_in_a_later_hour_leaves_only_a_dead_count() {
     assert!(effects
         .iter()
         .any(|e| matches!(e, Effect::HouseReturned { round: 0, .. })));
-    let now = house::hour_at(c.s.params.genesis_ms, c.s.params.epoch_ms, c.s.time_ms);
+    let now = house::hour_at(c.s.params.genesis_ms, c.s.params.house.hour_ms, c.s.time_ms);
     assert!(now > hour + 1);
     assert!(c.s.house_rounds.is_empty());
     assert!(c.s.house_shared.is_empty());

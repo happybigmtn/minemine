@@ -633,8 +633,8 @@ pub fn ring_json(leaf: Option<&[u8]>) -> Option<Json> {
     ]))
 }
 
-/// The genesis time, the house's limits, the hour's length (`epochMs`) and the day's length
-/// (`epochMs x dayEpochs`) from a checked description's parameters.
+/// The genesis time, the house's limits, the A2 hour's length (`house.hourMs`, falling back to
+/// `epochMs`) and the day's length (`epochMs x dayEpochs`) from a checked description's parameters.
 fn casino_rules(params: &Json) -> Option<(u64, mine_kernel::HouseParams, u64, u64)> {
     let num = |j: &Json, k: &str| -> Option<u128> {
         let v = j.get(k)?;

@@ -47,8 +47,8 @@ fn build_sim(
     let keys = genesis.params.keys.clone();
     let mut p = match epoch_minutes {
         10 => Params::settled_10min(keys, local.start_ms - 5 * 600_000),
-        20 => Params::settled_20min(keys, local.start_ms - 5 * 1_200_000),
-        60 => Params::settled(keys, local.start_ms - 5 * 3_600_000),
+        20 => Params::settled(keys, local.start_ms - 5 * 1_200_000),
+        60 => Params::settled_hourly(keys, local.start_ms - 5 * 3_600_000),
         other => panic!("unsupported profile {other}"),
     };
     // Preserve Local's staged forward alignment; clear hourly bootstrap items since
@@ -58,8 +58,8 @@ fn build_sim(
     genesis.bootstrap.clear();
     let mut n = match epoch_minutes {
         10 => NodeRules::settled_10min(),
-        20 => NodeRules::settled_20min(),
-        60 => NodeRules::settled(),
+        20 => NodeRules::settled(),
+        60 => NodeRules::settled_hourly(),
         _ => unreachable!(),
     };
     n.checks = checks;
@@ -204,6 +204,136 @@ fn ten_min_epoch_full_lifecycle_with_checks_2_and_verified_state_roots() {
         assert_eq!(sim.chain.kernel.accounts[&id].mine, expected_each_miner);
     }
     // Cheater (who didn't answer) was voided and holds 0 mined MINE.
+    let cheater_id = AccountId(key_of(&keys[3].public_key()));
+    assert_eq!(
+        sim.chain
+            .kernel
+            .accounts
+            .get(&cheater_id)
+            .map_or(0, |a| a.mine),
+        0
+    );
+}
+
+#[test]
+fn twenty_min_default_full_lifecycle_with_checks_2_and_verified_state_roots() {
+    let mut sim = build_sim(20, 20, 2, TEST_PIECE, TEST_BEACON);
+    sim.check_root = true;
+
+    let keys: Vec<_> = (0..4).map(|i| sim.local.player_key(i)).collect();
+    let clock = Clock::of(&sim.chain.kernel.params);
+    assert_eq!(clock.minutes, 20);
+    assert_eq!(clock.credit_after, 2);
+    assert_eq!(sim.chain.config.node.checks, 2);
+    assert_eq!(sim.chain.config.node.proving_ms, 10 * MINUTE_MS);
+    assert_eq!(sim.chain.config.node.answers_per_block, 24);
+    assert_eq!(sim.chain.kernel.params.house.hour_ms, 3_600_000);
+    assert_eq!(sim.chain.kernel.params.fleet_stop_days, 30);
+
+    let chain_id = sim.chain.config.chain_id;
+    sim.block(1_000, Vec::new());
+    let ep0 = clock.hour_at(sim.time_ms);
+
+    let mut works: Vec<HourWork> = keys.iter().map(|_| HourWork::new(ep0)).collect();
+    // Mine all 20 minutes of settled epoch ep0 (3 honest miners + 1 cheater who skips minute 19).
+    for m in 0..20u64 {
+        let minute = ep0 * 20 + m;
+        let cur = clock.minute_at(sim.time_ms);
+        if cur < minute {
+            let dt = clock.end_of(minute - 1) + 5_000 - sim.time_ms;
+            sim.block(dt, Vec::new());
+        }
+        let opened: Opened = sim.chain.mining.opened[&minute];
+        let mut calls = Vec::new();
+        for (idx, key) in keys.iter().enumerate() {
+            let acct = key_of(&key.public_key());
+            let input = piece::input(&chain_id, &opened.seed, &opened.beacon, minute, &acct);
+            let commitment = if idx == 3 && m == 19 {
+                [0xBBu8; 32]
+            } else {
+                let res = piece::work(&input, TEST_PIECE);
+                works[idx].record(m as u8, res);
+                minute::commitment(&res)
+            };
+            calls.push((key, Call::Claim { minute, commitment }));
+        }
+        let txs = sim.sign(calls);
+        let out = sim.block(200, txs);
+        assert!(out.receipts.iter().all(|r| r.ok));
+    }
+
+    // Close minute 19 (+5s grace): beacon becomes due at 20m05s.
+    let dt = clock.end_of(ep0 * 20 + 19) + 5_000 - sim.time_ms;
+    sim.block(dt, Vec::new());
+    let due = sim
+        .chain
+        .mining
+        .due(&chain_id)
+        .expect("beacon due at 20m05s");
+    assert_eq!(due.hour, ep0);
+
+    let made = beacon::compute(&due.seed, TEST_BEACON, 1 << 16);
+    let btx = sim.sign(vec![(
+        &keys[0],
+        Call::Beacon {
+            hour: due.hour,
+            output: Box::new(made.y),
+            proof: Box::new(made.proof),
+        },
+    )]);
+    assert!(sim.block(90_000, btx).receipts[0].ok);
+
+    // Honest miners 0..3 answer their lot of 2 minutes.
+    let mut answer_calls = Vec::new();
+    for (idx, key) in keys[0..3].iter().enumerate() {
+        let acct = key_of(&key.public_key());
+        let lot = sim
+            .chain
+            .mining
+            .lot_of(&sim.chain.config.node, ep0, &acct)
+            .expect("lot drawn");
+        assert_eq!(
+            lot.len(),
+            2,
+            "20-min settled default picks exactly 2 checks"
+        );
+        let proven = works[idx]
+            .prove_lot(&lot, |m_in_ep| {
+                let minute = ep0 * 20 + m_in_ep as u64;
+                let opened = sim.chain.mining.opened[&minute];
+                let input = piece::input(&chain_id, &opened.seed, &opened.beacon, minute, &acct);
+                piece::work_with_proof(&input, TEST_PIECE, 1 << 16)
+            })
+            .expect("honest miner proves lot");
+        answer_calls.push((
+            key,
+            Call::Answer {
+                hour: ep0,
+                account: acct,
+                proven,
+            },
+        ));
+    }
+    let ans_txs = sim.sign(answer_calls);
+    assert!(sim.block(10_000, ans_txs).receipts.iter().all(|r| r.ok));
+
+    // At ep0 + 2 (40 min from epoch start, 20 min after epoch end), ep0 finalizes!
+    let fin_t = sim.chain.kernel.params.genesis_ms + (ep0 + 2) * 20 * MINUTE_MS;
+    let out = sim.block(fin_t - sim.time_ms, Vec::new());
+    let expected_each_miner = 20 * (250 * MINE / 4); // 1,250 MINE each
+    assert!(out.notes.iter().any(|n| matches!(
+        n,
+        Note::Kernel(Effect::Mined {
+            epoch,
+            miners,
+            ..
+        }) if *epoch == ep0 && *miners == 3 * expected_each_miner
+    )));
+    for key in &keys[0..3] {
+        let id = AccountId(key_of(&key.public_key()));
+        assert_eq!(sim.chain.kernel.accounts[&id].checked, expected_each_miner);
+        assert_eq!(sim.chain.kernel.accounts[&id].mine, expected_each_miner);
+    }
     let cheater_id = AccountId(key_of(&keys[3].public_key()));
     assert_eq!(
         sim.chain

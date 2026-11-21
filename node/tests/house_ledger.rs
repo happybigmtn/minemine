@@ -150,7 +150,8 @@ fn the_ledger_counts_every_settlement_and_close_from_the_kernel() {
     // The day closes: it becomes a row, with the kernel's close of it.
     let (won, lost) = (t.won, t.lost);
     let committed = sim.chain.kernel.house.committed;
-    sim.block(24 * HOUR_MS, vec![]);
+    let day_ms = sim.chain.kernel.params.day_epochs * sim.chain.kernel.params.epoch_ms;
+    sim.block(day_ms, vec![]);
     let k = &sim.chain.kernel;
     let l = sim.chain.houses.ledger();
     assert_eq!(l.today().day, day + 1);
@@ -191,7 +192,8 @@ fn the_ledger_counts_every_settlement_and_close_from_the_kernel() {
     }
     assert_eq!(row.eligible, k.house.supply);
     // Days with no book add no row.
-    sim.block(24 * HOUR_MS, vec![]);
+    let day_ms = sim.chain.kernel.params.day_epochs * sim.chain.kernel.params.epoch_ms;
+    sim.block(day_ms, vec![]);
     let l = sim.chain.houses.ledger();
     assert_eq!(l.closes().rows.len(), 1);
     for w in &who {

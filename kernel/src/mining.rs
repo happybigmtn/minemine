@@ -117,7 +117,10 @@ fn land(s: &mut State, epoch: u64, minute: u8, accounts: &[AccountId], effects: 
             continue;
         }
         let fleet = s.params.keys.fleet.contains(id);
-        let proven = !fleet && s.accounts.get(id).is_some_and(|a| a.checked > 0);
+        let proven = !fleet
+            && s.accounts
+                .get(id)
+                .is_some_and(|a| a.checked > 0 && a.debt == 0);
         let mut share = s.shares.get(&(epoch, *id)).copied().unwrap_or_default();
         share.minutes += 1;
         if !proven {
@@ -193,7 +196,9 @@ pub(crate) fn first_check(
     let id = f.account;
     if !counts(s, &id)
         || s.params.keys.fleet.contains(&id)
-        || s.accounts.get(&id).is_some_and(|a| a.checked > 0)
+        || s.accounts
+            .get(&id)
+            .is_some_and(|a| a.checked > 0 || a.debt > 0)
     {
         return Err(Refusal::BadFirstCheck);
     }
@@ -386,18 +391,11 @@ fn finalize(s: &mut State, epoch: u64, passed: Option<&[AccountId]>, effects: &m
         s.supply.mined = add(s.supply.mined, sum.minted);
         builders = credit_treasury(s, sum.minted);
         if !s.mining.fleet_stopped && !s.params.keys.fleet.is_empty() {
-            // Under 5% of an epoch's valid shares for 30 days running, and the fleet stops for good.
-            if (sum.fleet_shares as u128) * 10_000
-                < (sum.shares as u128) * s.params.fleet_stop_bps as u128
-            {
-                s.mining.fleet_low_epochs += 1;
-                if s.mining.fleet_low_epochs >= s.params.fleet_stop_epochs {
-                    s.mining.fleet_stopped = true;
-                    effects.push(Effect::FleetStopped);
-                }
-            } else {
-                s.mining.fleet_low_epochs = 0;
-            }
+            // Accumulate daily valid shares; `day::roll` evaluates the < 5% retirement rule
+            // once per UTC day for `fleet_stop_days` consecutive days (D-303).
+            s.mining.shares_today = s.mining.shares_today.saturating_add(sum.shares);
+            s.mining.fleet_shares_today =
+                s.mining.fleet_shares_today.saturating_add(sum.fleet_shares);
         }
     }
     effects.push(Effect::Mined {
@@ -463,22 +461,25 @@ fn settle(
             account.in_play -= account.in_play.min(share.landed - here);
             // What a first check counted is not counted again.
             account.checked = add(account.checked, sub(all, share.first));
-            if share.waiting > 0 {
-                s.credit_mined(id, share.waiting);
-            }
-            // What waited and what landed and is still here are checked now: an instruction
-            // acts on them once, when the hour is final.
-            let arrived = add(share.waiting, here);
+            let credited = if share.waiting > 0 {
+                s.credit_mined(id, share.waiting)
+            } else {
+                0
+            };
+            // What waited (after any debt payment) and what landed and is still here are checked
+            // now: an instruction acts on them once, when the hour is final.
+            let arrived = add(credited, here);
             if arrived > 0 {
                 instruct::mine_arrived(s, id, arrived, true, effects);
             }
         }
     } else if share.minutes > 0 {
         // Void: what landed is taken back from the account's MINE, its unchecked part first;
-        // the rest is owed, and its later shares and winnings pay it. What a first check counted
-        // as checked (`share.first`) stays counted, as every earlier pass does: the first check
-        // proved its minute whole, so the allowance it gives (decision 75) stands for work done,
-        // although the MINE it landed is taken back with the hour.
+        // the rest is owed, and its later shares and winnings pay it. When an account spent
+        // unchecked MINE and failed to prove (`short > 0`), it is demoted back to waiting mode
+        // (`checked` dropped to what remains in play from any other open epoch, i.e. 0 once none
+        // remain) until a full epoch check passes and clears its debt (D-303). An honest miner
+        // whose epoch voids with `short == 0` keeps its checked allowance untouched.
         sum.voided += 1;
         if share.landed > 0 || share.withheld > 0 {
             let account = s.account(id);
@@ -490,6 +491,9 @@ fn settle(
             account.in_play -= account.in_play.min(share.landed - from_fresh);
             // What was kept back against an older debt was not earned: the debt stands.
             account.debt = add(account.debt, add(short, share.withheld));
+            if short > 0 {
+                account.checked = account.in_play;
+            }
             s.supply.owed = add(s.supply.owed, short);
             sum.taken = add(sum.taken, share.landed - short);
             sum.owed = add(sum.owed, short);

@@ -496,7 +496,8 @@ fn the_underlier_maps_open_between_and_terminal() {
     let mut c = chain(staged(8, 5));
     // Incubation ends on the backstop inside the second contract's run: past the
     // first's expiry (`opened_day + 8`), before the second's (`opened_day + 16`).
-    c.s.params.backstop_epoch = c.s.forward.opened_day + 12;
+    let epochs_per_fwd_day = (c.s.params.forward.day_ms / c.s.params.epoch_ms).max(1);
+    c.s.params.backstop_epoch = (c.s.forward.opened_day + 12) * epochs_per_fwd_day;
     let spec = UnderlierSpec::ndf(&manifest(MarkTransform::Identity), &c.s);
     let mut obs = Observer::for_listing(&spec);
 

@@ -766,8 +766,14 @@ pub struct Mining {
     pub landed: Vec<(u64, u64)>,
     /// Shares that wait for their check without having landed, in all.
     pub pending: Amount,
-    /// Epochs running in which the fleet's share was under its line.
-    pub fleet_low_epochs: u32,
+    /// Consecutive mined days in which the fleet's share of the day's valid shares was under its
+    /// line (`Params::fleet_stop_bps`). Evaluated once per day in `day::roll` so shorter mining
+    /// epochs never suppress retirement (D-303).
+    pub fleet_low_days: u32,
+    /// Valid mining shares finalized today across all accounts, for the daily fleet-stop check.
+    pub shares_today: u64,
+    /// Valid mining shares finalized today by the fleet's named accounts.
+    pub fleet_shares_today: u64,
     /// Whether the fleet has stopped for good.
     pub fleet_stopped: bool,
 }

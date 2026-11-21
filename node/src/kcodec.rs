@@ -1078,9 +1078,12 @@ fn market_from(r: &mut Reader<'_>) -> Option<Market> {
     for _ in 0..RULE_ACCOUNTS {
         r.u128()?;
     }
-    // Mining: the next epoch, the fleet's two figures, the landed minutes, what is pending.
+    // Mining: the next epoch, the fleet's daily figures (`fleet_low_days`, `shares_today`,
+    // `fleet_shares_today`, `fleet_stopped`), the landed minutes, what is pending.
     r.u64()?;
     r.u32()?;
+    r.u64()?;
+    r.u64()?;
     r.bool()?;
     for _ in 0..r.count_of(16)? {
         r.u64()?;
@@ -1422,11 +1425,15 @@ pub fn globals(s: &State) -> Vec<u8> {
         next_epoch,
         landed,
         pending,
-        fleet_low_epochs,
+        fleet_low_days,
+        shares_today,
+        fleet_shares_today,
         fleet_stopped,
     } = mining;
     w.u64(*next_epoch);
-    w.u32(*fleet_low_epochs);
+    w.u32(*fleet_low_days);
+    w.u64(*shares_today);
+    w.u64(*fleet_shares_today);
     w.bool(*fleet_stopped);
     w.count(landed.len());
     for (epoch, minutes) in landed {
@@ -1688,7 +1695,9 @@ pub fn read_globals(s: &mut State, leaf: &[u8]) -> bool {
             *v = r.u128()?;
         }
         s.mining.next_epoch = r.u64()?;
-        s.mining.fleet_low_epochs = r.u32()?;
+        s.mining.fleet_low_days = r.u32()?;
+        s.mining.shares_today = r.u64()?;
+        s.mining.fleet_shares_today = r.u64()?;
         s.mining.fleet_stopped = r.bool()?;
         s.mining.landed.clear();
         for _ in 0..r.count_of(16)? {
