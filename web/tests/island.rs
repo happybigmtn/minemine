@@ -84,8 +84,8 @@ fn a_buy_and_a_close_are_in_by_proven_state_and_receive_what_the_page_quoted() {
     let mut t = Trader::new();
     let block = t.next(Vec::new(), |_| {});
     assert_eq!(field(&block, &["faults"]).as_arr().unwrap().len(), 0);
-    // The forward of GDD 9.5, proven: it opens at 0.001 USDC a MINE with its floor at half,
-    // and a million MINE of sets in the pool.
+    // The forward of GDD 9.5 / D-304, proven: it opens at 0.001 USDC a MINE with its floor at
+    // half, and 350,000 MINE of sets in the pool (0.35× of the 100M Trade pool).
     let f = t.world.sim.chain.kernel.forward.clone();
     assert_eq!(
         amount(&block, &["island", "forward", "price"]),
@@ -98,8 +98,17 @@ fn a_buy_and_a_close_are_in_by_proven_state_and_receive_what_the_page_quoted() {
     );
     assert_eq!(
         amount(&block, &["island", "forward", "poolIn"]),
-        1_000_000 * MINE
+        350_000 * MINE
     );
+    assert_eq!(
+        field(&block, &["island", "forward", "vaultStatus"]).as_str(),
+        Some("active")
+    );
+    assert_eq!(
+        amount(&block, &["island", "forward", "reservedExposure"]),
+        350_000 * MINE
+    );
+    assert_eq!(amount(&block, &["island", "forward", "queueDebt"]), 0);
     assert_eq!(
         field(&block, &["island", "forward", "contract"]).as_int(),
         Some(1)
