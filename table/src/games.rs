@@ -6,13 +6,13 @@
 //! every game with the hash of its crate's source, so an agent can check that what it read is
 //! what the validators run.
 use mine_core::heat::over_phase;
+#[cfg(all(feature = "toy", debug_assertions, poker_dev_profile))]
+use mine_core::hex;
 use mine_core::{
     keccak256, paid_places, payout_for, rank_by, Action, CashOut, GameModule, Hash, Heat,
     HeatConfig, HeatEvent, HeatStatus, Json, Refusal as GameRefusal, Rng, Seat, SeatInit,
     SeedSource,
 };
-#[cfg(all(feature = "toy", debug_assertions, poker_dev_profile))]
-use mine_core::hex;
 use mine_kernel::GameId;
 use mine_poker::PokerHu;
 #[cfg(all(feature = "toy", debug_assertions, poker_dev_profile))]

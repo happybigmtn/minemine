@@ -26,7 +26,8 @@ fn house_for(players: u8) -> Chain {
 
 /// Reach's top island (x1,000) as the house layer quotes it: C = 2/100 of the stake.
 fn island_1000(round: u64, stake: Amount) -> TxBody {
-    TxBody::HouseBet { hand: None,
+    TxBody::HouseBet {
+        hand: None,
         round,
         game: REACH,
         stake,
@@ -100,8 +101,16 @@ fn a_take_cancels_only_the_takers_edge_of_the_day() {
     }
     let three = c.s.house_edge[&u(3)].clone();
     c.run(u(1), TxBody::HearthTake);
-    assert_eq!(c.s.house_edge[&u(3)], three, "another account's EDGE is untouched");
-    assert_eq!(c.s.house.issued, stake / 50, "only the taker's day was cancelled");
+    assert_eq!(
+        c.s.house_edge[&u(3)],
+        three,
+        "another account's EDGE is untouched"
+    );
+    assert_eq!(
+        c.s.house.issued,
+        stake / 50,
+        "only the taker's day was cancelled"
+    );
 }
 
 /// Finding 2. A2 counted a book's maximum profit at acceptance and never gave it back, so books
@@ -120,7 +129,8 @@ fn books_that_come_back_whole_give_the_hours_limit_back() {
     let mut c = Chain::new(p);
     c.open_tables();
     c.fund(&[(u(1), 1), (u(2), 1)]);
-    let come = |round: u64| TxBody::HouseBet { hand: None,
+    let come = |round: u64| TxBody::HouseBet {
+        hand: None,
         round,
         game: CRAPS,
         stake: 6 * MINE,
@@ -151,10 +161,14 @@ fn books_that_come_back_whole_give_the_hours_limit_back() {
         })]);
     }
     assert_eq!(c.mine_of(u(1)), start, "the five books cost nothing");
-    assert_eq!(c.s.house.hour_profit, 0, "and hold nothing of the hour's limit");
+    assert_eq!(
+        c.s.house.hour_profit, 0,
+        "and hold nothing of the hour's limit"
+    );
     assert!(!c.s.house_tables.contains_key(&CRAPS));
     // Another player, another game, a book of 11 MINE of maximum profit: admitted.
-    let red = TxBody::HouseBet { hand: None,
+    let red = TxBody::HouseBet {
+        hand: None,
         round: 5,
         game: ROULETTE,
         stake: 11 * MINE,
@@ -167,7 +181,10 @@ fn books_that_come_back_whole_give_the_hours_limit_back() {
         returns: Vec::new(),
         feed: 0,
     };
-    assert_eq!(house::admission(&c.s, ROULETTE, 11 * MINE, 11 * MINE, false), None);
+    assert_eq!(
+        house::admission(&c.s, ROULETTE, 11 * MINE, 11 * MINE, false),
+        None
+    );
     let fx = c.run(u(2), red);
     assert_clean(&fx);
     assert_eq!(c.s.house.hour_profit, 11 * MINE);
@@ -189,7 +206,8 @@ fn a_settled_book_keeps_its_count_and_a_returned_one_gives_it_back() {
     })]);
     assert_eq!(c.s.house.hour_profit, 999 * MINE);
     // A book charged C that comes back at exactly its stake (a push) keeps counting too.
-    let push = TxBody::HouseBet { hand: None,
+    let push = TxBody::HouseBet {
+        hand: None,
         round: 1,
         game: ROULETTE,
         stake: MINE,
@@ -230,5 +248,9 @@ fn a_book_of_an_earlier_hour_gives_nothing_back_to_this_one() {
     // Returned by the house layer, or by the sweep once it is past its limit: either way.
     c.block(vec![Item::Table(TableInput::HouseReturn { round: 0 })]);
     assert!(!c.s.house_rounds.contains_key(&0));
-    assert_eq!(c.s.house.hour_profit, 999 * MINE, "the new hour keeps its own count");
+    assert_eq!(
+        c.s.house.hour_profit,
+        999 * MINE,
+        "the new hour keeps its own count"
+    );
 }

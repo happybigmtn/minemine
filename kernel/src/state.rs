@@ -271,6 +271,8 @@ pub struct HouseBank {
     /// The maximum profit accepted at every table together in that hour: A2 summed across the
     /// casino (`docs/build/CASINO-SPEC.md`, Revision 3, "Limits").
     pub hour_profit: Amount,
+    /// Bankruptcy-remote lifecycle state (`Active -> WindingDown -> Retired`; D-305).
+    pub status: crate::vault::VaultStatus,
 }
 
 /// An open house book: the account's stake locked, and what the house may have to pay.
@@ -383,8 +385,9 @@ pub struct Exposure {
     pub hour_profit: Amount,
 }
 
-/// An account's EDGE (GDD decision 144; EDGE-1 sections 3.1, 3.2, 3.10). Not money, never
-/// transferable. Units finalized on day f join the eligible supply at the close of day f + 1.
+/// An account's EDGE (GDD decision 144; EDGE-1 sections 3.1, 3.2, 3.10). Units finalized on
+/// day f join the eligible supply at the close of day f + 1. Pending units are never transferable;
+/// eligible units may move into/out of dormant spot-pool custody (`spot.rs`).
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct EdgeAccount {
     /// Units issued and not yet eligible, by the day they were finalized.
@@ -638,6 +641,26 @@ pub struct FwdBank {
     pub traded: u64,
 }
 
+/// An open house-backed NDF obligation (`docs/build/BANKRUPTCY-REMOTE.md`; D-305): the trader's
+/// isolated margin is locked in escrow, and `max_profit` is reserved up front against the NDF
+/// house vault's capacity. At settlement the player's own margin returns first; only profit above
+/// margin draws on NDF house backing or queues FIFO.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FwdObligation {
+    /// The trader who posted the margin.
+    pub account: AccountId,
+    /// Direction of the position.
+    pub side: crate::types::Side,
+    /// Contract number the obligation opened under.
+    pub contract: u32,
+    /// Principal locked in escrow (always returned first up to `returned.min(margin)`).
+    pub margin: Amount,
+    /// Worst-case profit above `margin`, frozen and reserved at open.
+    pub max_profit: Amount,
+    /// Block timestamp when the obligation opened.
+    pub opened_ms: u64,
+}
+
 /// The forward on MINE's launch price: the open contract, its pot, the maker's pool and the
 /// day's sums (GDD 9.5; `forward.rs`).
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
@@ -695,7 +718,7 @@ pub struct Forward {
     pub step_due: bool,
     /// How many times the floor has stepped in this contract.
     pub steps: u32,
-    /// The maker's MINE outside the pot.
+    /// The maker's MINE outside the pot (ring-fenced NDF house vault liquid backing).
     pub maker: Amount,
     /// The bank.
     pub bank: FwdBank,
@@ -711,6 +734,30 @@ pub struct Forward {
     pub last_floor: Amount,
     /// The MINE of its set at settlement.
     pub last_set: Amount,
+    /// Bankruptcy-remote NDF house lifecycle status (`Active -> WindingDown -> Retired`).
+    pub vault_status: crate::vault::VaultStatus,
+    /// Initial maker allocation plus any voluntary external `FwdFund` grants.
+    pub vault_allocation: Amount,
+    /// Cumulative house income credited to the NDF vault (fees, forfeited margin, bank drain at end).
+    pub vault_income: Amount,
+    /// Cumulative profit paid to winning NDF house obligations (immediately or via FIFO queue).
+    pub vault_paid: Amount,
+    /// Cumulative surplus distributed or swept out of `maker` after the queue was clear.
+    pub vault_distributed: Amount,
+    /// Cumulative MINE moved from `maker` into `pot` (`deepen`).
+    pub maker_to_pot: Amount,
+    /// Cumulative MINE returned from `pot` to `maker` (`maker_pairs`, `step_floor`, `settle`, dust).
+    pub maker_from_pot: Amount,
+    /// Total unpaid profit waiting in `State::fwd_queue` (liability, not cash).
+    pub queue_debt: Amount,
+    /// Oldest live entry in `State::fwd_queue`.
+    pub queue_head: u64,
+    /// Next entry number to assign in `State::fwd_queue`.
+    pub queue_tail: u64,
+    /// Worst-case profit reserved up front across open `State::fwd_obligations`.
+    pub open_profit: Amount,
+    /// Next obligation number in `State::fwd_obligations`.
+    pub next_obligation: u64,
 }
 
 /// What exists and what was destroyed. The supply invariant is stated on these.
@@ -894,7 +941,7 @@ pub struct State {
     /// Mining shares of hours not yet final, by epoch and account.
     pub shares: Map<(u64, AccountId), Share>,
     /// The balances of the rule-bound accounts, by `RuleAccount::index`.
-    pub rule: [Amount; 13],
+    pub rule: [Amount; 14],
     /// Mining.
     pub mining: Mining,
     /// The prologue's latches.
@@ -950,6 +997,10 @@ pub struct State {
     pub positions: Map<AccountId, Position>,
     /// Contracts that have settled and still have positions to pay, by contract.
     pub settled: Map<u32, Settled>,
+    /// Public FIFO claims queue for unpaid NDF house profits, oldest entry first.
+    pub fwd_queue: Map<u64, Queued>,
+    /// Open house-backed NDF obligations with locked margin and reserved worst-case profit.
+    pub fwd_obligations: Map<u64, FwdObligation>,
     /// MINE not yet paid out as rewards (GDD 9.5, "Rewards in MINE"; decision 116).
     pub rewards: Amount,
     /// The house bank.
@@ -998,8 +1049,27 @@ pub struct State {
     pub biz_receipts: Map<crate::biz::ReceiptKey, crate::biz::Receipt>,
     /// Worst case admitted per product per window, by pool, product and window.
     pub biz_windows: Map<(BusinessId, ProductId, u64), Amount>,
+    /// The PERP product's listings, keyed by their product id — one `PerpMarket` per
+    /// `biz_products` entry the product admitted (`docs/build/PERP-PRODUCT.md` §3.1).
+    pub perp_markets: Map<ProductId, crate::perp::PerpMarket>,
+    /// The PERP product's positions, keyed by the same `(business, obligation)` as the pool's
+    /// `biz_obligations` leaf they are bound to (PERP-PRODUCT §3.2).
+    pub perp_positions: Map<(BusinessId, u64), crate::perp::PerpPosition>,
+    /// The PERP liquidation index: `(market, contract, side bit, boundary, obligation) → ()`,
+    /// ordered so the clock's mark-driven scan is bounded (PERP-PRODUCT §3.3).
+    pub perp_open: Map<crate::perp::OpenKey, ()>,
     /// Rake attribution running sums and records, by pool, product and match (RAKE §5.3).
     pub biz_matches: Map<(BusinessId, ProductId, u64), crate::biz::MatchRake>,
+    /// Drop-token spot AMM pools, by asset (`spot.rs`).
+    pub spot_pools: Map<crate::types::SpotAsset, crate::spot::SpotPool>,
+    /// Spot LP redemption shares, by asset and account (`spot.rs`).
+    pub spot_lp: Map<(crate::types::SpotAsset, AccountId), u128>,
+    /// Resting spot limit orders, by asset and account (`spot.rs`).
+    pub spot_limits: Map<(crate::types::SpotAsset, AccountId), crate::spot::SpotLimit>,
+    /// Spot swap orders queued in the block being applied. Empty between blocks.
+    pub spot_batch: Vec<crate::spot::SpotOrder>,
+    /// Rule-bound market-maker rebalancing guard state (`mm_guard.rs`, D-307; leaf `kG`).
+    pub mm_guard: crate::mm_guard::MmGuardState,
 }
 
 impl State {
@@ -1022,12 +1092,14 @@ impl State {
             return Err("the project's named keys must all differ");
         }
         let supply = Supply {
-            // The NDF/TRADE house pool, the spot AMM liquidity, the EDGE house bank's allocation,
-            // the investors' share and the team's share are issued at genesis (D-304 revised:
-            // 35M + 25M + 40M + 300M + 300M = 700M). The public's 300M share is not a balance: it
-            // is the mining schedule's 150M cap and the treasury's equal credit (`mined_cap`).
+            // D-304 + D-307 genesis issued: 10M NDF passive AMM + 35M PERP house + 10M spot seeds
+            // + 5M MM guard + 40M EDGE house + 300M investors + 300M team = 700M. The public's
+            // 300M share is not a balance: it is the mining schedule's 150M cap + 150M treasury
+            // equal credit.
             genesis: params.pool_mine
+                + params.perp_house_mine
                 + params.spot_liquidity_mine
+                + params.mm_guard_mine
                 + params.house.allocation
                 + params.investors_mine
                 + params.team_mine,
@@ -1047,7 +1119,7 @@ impl State {
             supply,
             accounts,
             shares: Map::new(),
-            rule: [0; 13],
+            rule: [0; 14],
             mining: Mining::default(),
             opened: Opened::default(),
             budgets: DayBudgets::default(),
@@ -1089,6 +1161,8 @@ impl State {
             forward: Forward::default(),
             positions: Map::new(),
             settled: Map::new(),
+            fwd_queue: Map::new(),
+            fwd_obligations: Map::new(),
             rewards: 0,
             house: HouseBank::default(),
             house_rounds: Map::new(),
@@ -1113,12 +1187,22 @@ impl State {
             biz_payables: Map::new(),
             biz_receipts: Map::new(),
             biz_windows: Map::new(),
+            perp_markets: Map::new(),
+            perp_positions: Map::new(),
+            perp_open: Map::new(),
             biz_matches: Map::new(),
+            spot_pools: Map::new(),
+            spot_lp: Map::new(),
+            spot_limits: Map::new(),
+            spot_batch: Vec::new(),
+            mm_guard: crate::mm_guard::MmGuardState::default(),
             params,
         };
         crate::forward::genesis(&mut state);
         crate::house::genesis(&mut state);
+        crate::perp::genesis(&mut state);
         state.rule_add(RuleAccount::Liquidity, state.params.spot_liquidity_mine);
+        state.rule_add(RuleAccount::MarketMaker, state.params.mm_guard_mine);
         state.rule_add(RuleAccount::Investors, state.params.investors_mine);
         state.rule_add(RuleAccount::Team, state.params.team_mine);
         Ok(state)

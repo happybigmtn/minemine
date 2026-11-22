@@ -7,7 +7,7 @@ use crate::keys::{self, Cost, Counted};
 use crate::num::{add, Amount};
 use crate::state::{Instructions, Notice, State};
 use crate::types::{AccountId, Asset, Lobby, Owner, PlaceHolder, RuleAccount, TableId};
-use crate::{day, forward, instruct, market, mining, owners, staking, tables};
+use crate::{day, forward, instruct, market, mining, owners, spot, staking, tables};
 
 /// Applies one block to a state and returns the new state with what the block did.
 ///
@@ -71,6 +71,10 @@ pub enum Key {
     Position(AccountId),
     /// A settled contract of the forward that still has positions to pay, in `State::settled`.
     Settled(u32),
+    /// A queued NDF house winner, in `State::fwd_queue`.
+    FwdQueue(u64),
+    /// An open NDF house obligation, in `State::fwd_obligations`.
+    FwdObligation(u64),
     /// The house bank, `State::house`.
     HouseBank,
     /// An open house book, in `State::house_rounds`.
@@ -117,8 +121,22 @@ pub enum Key {
     BizReceipt(crate::biz::ReceiptKey),
     /// A product's window bucket, in `State::biz_windows`.
     BizWindow(crate::types::BusinessId, crate::types::ProductId, u64),
+    /// A PERP listing's rules and aggregates, in `State::perp_markets`.
+    PerpMarket(crate::types::ProductId),
+    /// A PERP position's product leaf, in `State::perp_positions`.
+    PerpPosition(crate::types::BusinessId, u64),
+    /// A PERP position's liquidation index row, in `State::perp_open`.
+    PerpOpen(crate::types::ProductId, u32, u8, crate::num::Amount, u64),
     /// A match's rake sums and records, in `State::biz_matches`.
     BizMatch(crate::types::BusinessId, crate::types::ProductId, u64),
+    /// A drop-token spot pool, in `State::spot_pools`.
+    SpotPool(crate::types::SpotAsset),
+    /// An account's LP shares in a spot pool, in `State::spot_lp`.
+    SpotLp(crate::types::SpotAsset, AccountId),
+    /// A resting limit order on a spot pool, in `State::spot_limits`.
+    SpotLimit(crate::types::SpotAsset, AccountId),
+    /// The rule-bound market-maker rebalancing guard, `State::mm_guard` (leaf `kG`).
+    MmGuard,
     /// Everything else: the clock, the supply, the rule-bound accounts, the parameters, the
     /// latches, the pool, the bank, the day's sums, the ladder, the notices and the sets. The
     /// height is among them, so every block that is not refused whole changes this leaf.
@@ -145,6 +163,8 @@ pub fn apply_tracked(s: &mut State, inputs: &BlockInputs) -> (Vec<Effect>, Vec<K
     s.revenue.played_closed.record();
     s.positions.record();
     s.settled.record();
+    s.fwd_queue.record();
+    s.fwd_obligations.record();
     s.house_rounds.record();
     s.house_shared.record();
     s.house_queue.record();
@@ -166,10 +186,17 @@ pub fn apply_tracked(s: &mut State, inputs: &BlockInputs) -> (Vec<Effect>, Vec<K
     s.biz_payables.record();
     s.biz_receipts.record();
     s.biz_windows.record();
+    s.perp_markets.record();
+    s.perp_positions.record();
+    s.perp_open.record();
     s.biz_matches.record();
+    s.spot_pools.record();
+    s.spot_lp.record();
+    s.spot_limits.record();
     let house_was = s.house;
     let hearth_was = s.hearth;
     let forward_was = (s.forward.clone(), s.rewards);
+    let mm_guard_was = s.mm_guard.clone();
     let effects = apply_in_place(s, inputs);
     let mut changed: Vec<Key> = Vec::new();
     changed.extend(s.accounts.changed().into_iter().map(Key::Account));
@@ -209,6 +236,13 @@ pub fn apply_tracked(s: &mut State, inputs: &BlockInputs) -> (Vec<Effect>, Vec<K
     }
     changed.extend(s.positions.changed().into_iter().map(Key::Position));
     changed.extend(s.settled.changed().into_iter().map(Key::Settled));
+    changed.extend(s.fwd_queue.changed().into_iter().map(Key::FwdQueue));
+    changed.extend(
+        s.fwd_obligations
+            .changed()
+            .into_iter()
+            .map(Key::FwdObligation),
+    );
     if house_was != s.house {
         changed.push(Key::HouseBank);
     }
@@ -283,14 +317,43 @@ pub fn apply_tracked(s: &mut State, inputs: &BlockInputs) -> (Vec<Effect>, Vec<K
             .into_iter()
             .map(|(b, p, w)| Key::BizWindow(b, p, w)),
     );
+    changed.extend(s.perp_markets.changed().into_iter().map(Key::PerpMarket));
+    changed.extend(
+        s.perp_positions
+            .changed()
+            .into_iter()
+            .map(|(b, n)| Key::PerpPosition(b, n)),
+    );
+    changed.extend(
+        s.perp_open
+            .changed()
+            .into_iter()
+            .map(|(m, c, sb, bound, n)| Key::PerpOpen(m, c, sb, bound, n)),
+    );
     changed.extend(
         s.biz_matches
             .changed()
             .into_iter()
             .map(|(b, p, m)| Key::BizMatch(b, p, m)),
     );
+    changed.extend(s.spot_pools.changed().into_iter().map(Key::SpotPool));
+    changed.extend(
+        s.spot_lp
+            .changed()
+            .into_iter()
+            .map(|(a, id)| Key::SpotLp(a, id)),
+    );
+    changed.extend(
+        s.spot_limits
+            .changed()
+            .into_iter()
+            .map(|(a, id)| Key::SpotLimit(a, id)),
+    );
     if hearth_was != s.hearth {
         changed.push(Key::Hearth);
+    }
+    if mm_guard_was != s.mm_guard {
+        changed.push(Key::MmGuard);
     }
     // A block refused whole changes nothing. Any other block moves the height.
     if !matches!(effects.as_slice(), [Effect::BlockRefused(_)]) {
@@ -361,15 +424,37 @@ pub(crate) fn step(s: &mut State, inputs: &BlockInputs) -> Vec<Effect> {
             fx.push(Effect::BeaconRefused(why));
         }
     }
+    // Rule-bound MM rebalancing guard (D-307): runs after the forward's clock/end/beacon and
+    // BEFORE `perp::clock` so manipulative moves on SPOT or NDF pools are damped before PERP
+    // liquidation boundaries are evaluated.
+    crate::mm_guard::clock(s, &mut fx);
+    // The PERP product's head segment (PERP-PRODUCT §7.1): after the forward's clock, its end
+    // and the bank's trade — so the mark it takes is one no item of the block could move —
+    // and before the block's items, so a fill prices at the head mark the clock left.
+    crate::perp::clock(s, &mut fx);
     // 5. The block's items, in the block's order.
     let mut lanes = Lanes::default();
     for (i, item) in inputs.items.iter().enumerate() {
         let done = match item {
-            Item::Tx(tx) => transact(s, tx, Signed::Account, tx.signer, &mut lanes, &mut fx),
-            Item::Session { key, tx } => transact_for(s, *key, tx, &mut lanes, &mut fx),
-            Item::Owner { by, home, tx } => {
-                transact(s, tx, Signed::Owner(*by), *home, &mut lanes, &mut fx)
-            }
+            Item::Tx(tx) => transact(
+                s,
+                tx,
+                Signed::Account,
+                tx.signer,
+                &mut lanes,
+                i as u32,
+                &mut fx,
+            ),
+            Item::Session { key, tx } => transact_for(s, *key, tx, &mut lanes, i as u32, &mut fx),
+            Item::Owner { by, home, tx } => transact(
+                s,
+                tx,
+                Signed::Owner(*by),
+                *home,
+                &mut lanes,
+                i as u32,
+                &mut fx,
+            ),
             Item::Table(input) => table(s, input, i as u32, &mut fx),
             Item::Mining(close) => {
                 if lanes.mining >= s.params.mining_lane {
@@ -418,6 +503,7 @@ pub(crate) fn step(s: &mut State, inputs: &BlockInputs) -> Vec<Effect> {
     }
     // 8. Every swap of the block, at one price.
     market::clear(s, &mut fx);
+    spot::clear(s, &mut fx);
     fx
 }
 
@@ -516,6 +602,7 @@ fn transact(
     signed: Signed,
     home: AccountId,
     lanes: &mut Lanes,
+    item: u32,
     fx: &mut Vec<Effect>,
 ) -> Result<(), Refusal> {
     let who = tx.signer;
@@ -578,7 +665,7 @@ fn transact(
     if matches!(by, Owner::Passkey(_)) && !owners::may_prompt(s, &who, &tx.body) {
         return Err(Refusal::NeedsKey);
     }
-    carry_out(s, tx, signed, fx)
+    carry_out(s, tx, signed, item, fx)
 }
 
 /// One transaction signed by a session key of the account it acts for (`keys.rs`).
@@ -594,6 +681,7 @@ fn transact_for(
     key: AccountId,
     tx: &Tx,
     lanes: &mut Lanes,
+    item: u32,
     fx: &mut Vec<Effect>,
 ) -> Result<(), Refusal> {
     let who = tx.signer;
@@ -682,7 +770,7 @@ fn transact_for(
         return Err(Refusal::OutOfScope);
     }
     check_key(s, who, key, cost)?;
-    carry_out(s, tx, Signed::Session(key), fx)?;
+    carry_out(s, tx, Signed::Session(key), item, fx)?;
     // Counted only once the transaction's own rule has carried it out: a refusal moved nothing.
     count_key(s, who, key, cost)
 }
@@ -813,7 +901,13 @@ fn session_key(
 }
 
 /// A transaction's own rule, for the account it acts for.
-fn carry_out(s: &mut State, tx: &Tx, signed: Signed, fx: &mut Vec<Effect>) -> Result<(), Refusal> {
+fn carry_out(
+    s: &mut State,
+    tx: &Tx,
+    signed: Signed,
+    item: u32,
+    fx: &mut Vec<Effect>,
+) -> Result<(), Refusal> {
     let who = tx.signer;
     match &tx.body {
         TxBody::Transfer {
@@ -858,6 +952,7 @@ fn carry_out(s: &mut State, tx: &Tx, signed: Signed, fx: &mut Vec<Effect>) -> Re
             },
         ),
         TxBody::HouseClaim => crate::house::claim(s, who, fx),
+        TxBody::HouseFund { amount } => crate::house::fund(s, who, *amount, fx),
         TxBody::HearthGive { amount } => crate::hearth::give(s, who, *amount, fx),
         TxBody::HearthTake => crate::hearth::take(s, who, fx),
         TxBody::HearthLeave { amount } => crate::hearth::leave(s, who, *amount, fx),
@@ -884,9 +979,7 @@ fn carry_out(s: &mut State, tx: &Tx, signed: Signed, fx: &mut Vec<Effect>) -> Re
             then_stake,
         } => market::set_waiting(s, who, *sell, *amount, *min_out, *then_stake),
         TxBody::CancelWaiting => market::cancel_waiting(s, who),
-        TxBody::FwdOpen { side, mine, least } => {
-            forward::trade(s, who, *side, *mine, *least, fx)
-        }
+        TxBody::FwdOpen { side, mine, least } => forward::trade(s, who, *side, *mine, *least, fx),
         TxBody::FwdClose {
             side,
             shares,
@@ -894,6 +987,13 @@ fn carry_out(s: &mut State, tx: &Tx, signed: Signed, fx: &mut Vec<Effect>) -> Re
         } => forward::close_shares(s, who, *side, *shares, *least, fx),
         TxBody::FwdClaim => forward::claim(s, who, fx),
         TxBody::FwdPayOut { account } => forward::claim(s, *account, fx),
+        TxBody::FwdFund { amount } => forward::fund(s, who, *amount, fx),
+        TxBody::FwdHouseOpen {
+            id,
+            side,
+            margin,
+            max_profit,
+        } => forward::house_open(s, who, *id, *side, *margin, *max_profit),
         TxBody::Instruct(i) => instruct::set(s, who, *i),
         TxBody::Authorise { by, grant } => keys::authorise(s, who, signed, *by, grant),
         TxBody::RevokeKey { by, key } => keys::revoke(s, who, signed, *by, *key),
@@ -906,12 +1006,38 @@ fn carry_out(s: &mut State, tx: &Tx, signed: Signed, fx: &mut Vec<Effect>) -> Re
         TxBody::PoolCollect { business, claim } => {
             crate::biz::collect(s, *business, who, *claim, fx)
         }
-        TxBody::PoolFund { business, amount } => {
-            crate::biz::fund(s, *business, who, *amount, fx)
-        }
+        TxBody::PoolFund { business, amount } => crate::biz::fund(s, *business, who, *amount, fx),
+        // The PERP product's user verbs (PERP-PRODUCT §4.2): the verb's own gates run before
+        // any pool call, so a refusal leaves every leaf as it stood.
+        TxBody::Perp { call } => crate::perp::tx(s, who, call, item, fx),
         TxBody::PoolPayPayable { business, payee } => {
             crate::biz::pay_payable(s, *business, *payee, fx)
         }
+        TxBody::SpotAddLiquidity {
+            asset,
+            mine_amount,
+            token_amount,
+            min_lp,
+        } => spot::add_liquidity(s, who, *asset, *mine_amount, *token_amount, *min_lp, fx),
+        TxBody::SpotRemoveLiquidity {
+            asset,
+            lp_shares,
+            min_mine,
+            min_token,
+        } => spot::remove_liquidity(s, who, *asset, *lp_shares, *min_mine, *min_token, fx),
+        TxBody::SpotSwap {
+            asset,
+            side,
+            amount,
+            min_out,
+        } => spot::swap(s, who, *asset, *side, *amount, *min_out),
+        TxBody::SpotSetLimit {
+            asset,
+            side,
+            amount,
+            min_out,
+        } => spot::set_limit(s, who, *asset, *side, *amount, *min_out),
+        TxBody::SpotCancelLimit { asset } => spot::cancel_limit(s, who, *asset),
     }
 }
 
@@ -1075,6 +1201,7 @@ fn table(
         TableInput::Pool { business, call } => {
             crate::biz::call(s, *business, item, call.clone(), fx)
         }
+        TableInput::FwdHouseSettle { id, returned } => forward::house_settle(s, *id, *returned, fx),
     }
 }
 
@@ -1136,9 +1263,24 @@ fn chain(
             s.suspended.remove(game);
         }
         ChainInput::HouseGame { game, on } => crate::house::switch(s, *game, *on)?,
+        ChainInput::HouseWindDown => crate::house::wind_down(s, fx)?,
+        ChainInput::HouseRetire => crate::house::retire(s, fx)?,
+        ChainInput::FwdWindDown => forward::wind_down(s, fx)?,
+        ChainInput::FwdRetire => forward::retire(s, fx)?,
         ChainInput::Notice { change, epoch } => announce(s, *change, *epoch)?,
         ChainInput::PoolAdmin { business, call } => {
             crate::biz::admin(s, *business, item, call.as_ref().clone(), fx)?
+        }
+        ChainInput::SpotCreatePool {
+            asset,
+            fee_bps,
+            holder_fee_bps,
+        } => spot::create_pool(s, *asset, *fee_bps, *holder_fee_bps, fx)?,
+        // The PERP product's authority surface (PERP-PRODUCT §7.2): the underlier's admission
+        // battery must pass before the pool's `AdmitProduct` and the market leaf land.
+        ChainInput::Perp { call } => crate::perp::admin(s, item, call.as_ref(), fx)?,
+        ChainInput::MmRebalance { venue, max_mine } => {
+            crate::mm_guard::rebalance(s, *venue, *max_mine, fx)?
         }
     }
     Ok(())

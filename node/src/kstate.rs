@@ -102,6 +102,16 @@ impl KernelBytes for State {
             w.u32(*contract);
             w.bytes(&kcodec::settled(x));
         }
+        w.count(self.fwd_queue.len());
+        for (entry, q) in &self.fwd_queue {
+            w.u64(*entry);
+            w.bytes(&kcodec::house_queued(q));
+        }
+        w.count(self.fwd_obligations.len());
+        for (id, o) in &self.fwd_obligations {
+            w.u64(*id);
+            w.bytes(&kcodec::fwd_obligation(o));
+        }
         w.bytes(&kcodec::house_bank(&self.house));
         w.count(self.house_rounds.len());
         for (id, x) in &self.house_rounds {
@@ -225,6 +235,27 @@ impl KernelBytes for State {
             w.u64(*n);
             w.u128(*v);
         }
+        // The PERP product (`docs/build/PERP-PRODUCT.md` §3): its listings, positions and
+        // the liquidation index, each keyed collection in the order `State` declares it.
+        w.count(self.perp_markets.len());
+        for (p, m) in &self.perp_markets {
+            w.u32(p.0);
+            w.bytes(&kcodec::perp_market(m));
+        }
+        w.count(self.perp_positions.len());
+        for ((b, n), x) in &self.perp_positions {
+            w.u32(b.0);
+            w.u64(*n);
+            w.bytes(&kcodec::perp_position(x));
+        }
+        w.count(self.perp_open.len());
+        for (key, _) in &self.perp_open {
+            w.u32(key.0 .0);
+            w.u32(key.1);
+            w.u8(key.2);
+            w.u128(key.3);
+            w.u64(key.4);
+        }
         w.count(self.biz_matches.len());
         for ((b, p, n), m) in &self.biz_matches {
             w.u32(b.0);
@@ -232,6 +263,24 @@ impl KernelBytes for State {
             w.u64(*n);
             w.bytes(&kcodec::biz_match(m));
         }
+        w.count(self.spot_pools.len());
+        for (a, p) in &self.spot_pools {
+            kcodec::spot_asset(&mut w, *a);
+            w.bytes(&kcodec::spot_pool(p));
+        }
+        w.count(self.spot_lp.len());
+        for ((a, id), v) in &self.spot_lp {
+            kcodec::spot_asset(&mut w, *a);
+            w.fixed(&id.0);
+            w.u128(*v);
+        }
+        w.count(self.spot_limits.len());
+        for ((a, id), l) in &self.spot_limits {
+            kcodec::spot_asset(&mut w, *a);
+            w.fixed(&id.0);
+            w.bytes(&kcodec::spot_limit(l));
+        }
+        w.bytes(&kcodec::mm_guard(&self.mm_guard));
         w.0
     }
 
@@ -307,6 +356,14 @@ impl KernelBytes for State {
             s.settled
                 .insert(r.u32()?, kcodec::read_settled(r.bytes()?)?);
         }
+        for _ in 0..r.count_of(12)? {
+            s.fwd_queue
+                .insert(r.u64()?, kcodec::read_house_queued(r.bytes()?)?);
+        }
+        for _ in 0..r.count_of(12)? {
+            s.fwd_obligations
+                .insert(r.u64()?, kcodec::read_fwd_obligation(r.bytes()?)?);
+        }
         s.house = kcodec::read_house_bank(r.bytes()?)?;
         for _ in 0..r.count_of(12)? {
             s.house_rounds
@@ -347,6 +404,7 @@ impl KernelBytes for State {
                 .insert(AccountId(r.arr()?), kcodec::read_day_tally(r.bytes()?)?);
         }
         s.hearth = kcodec::read_hearth(r.bytes()?)?;
+        s.biz_pools = Map::new();
         for _ in 0..r.count_of(8)? {
             s.biz_pools.insert(
                 mine_kernel::BusinessId(r.u32()?),
@@ -434,6 +492,30 @@ impl KernelBytes for State {
                 r.u128()?,
             );
         }
+        for _ in 0..r.count_of(8)? {
+            s.perp_markets.insert(
+                mine_kernel::ProductId(r.u32()?),
+                kcodec::read_perp_market(r.bytes()?)?,
+            );
+        }
+        for _ in 0..r.count_of(16)? {
+            s.perp_positions.insert(
+                (mine_kernel::BusinessId(r.u32()?), r.u64()?),
+                kcodec::read_perp_position(r.bytes()?)?,
+            );
+        }
+        for _ in 0..r.count_of(32)? {
+            s.perp_open.insert(
+                (
+                    mine_kernel::ProductId(r.u32()?),
+                    r.u32()?,
+                    r.u8()?,
+                    r.u128()?,
+                    r.u64()?,
+                ),
+                (),
+            );
+        }
         for _ in 0..r.count_of(12)? {
             s.biz_matches.insert(
                 (
@@ -444,6 +526,23 @@ impl KernelBytes for State {
                 kcodec::read_biz_match(r.bytes()?)?,
             );
         }
+        for _ in 0..r.count_of(5)? {
+            let asset = kcodec::read_spot_asset(&mut r)?;
+            s.spot_pools
+                .insert(asset, kcodec::read_spot_pool(r.bytes()?)?);
+        }
+        for _ in 0..r.count_of(49)? {
+            let asset = kcodec::read_spot_asset(&mut r)?;
+            s.spot_lp.insert((asset, AccountId(r.arr()?)), r.u128()?);
+        }
+        for _ in 0..r.count_of(37)? {
+            let asset = kcodec::read_spot_asset(&mut r)?;
+            s.spot_limits.insert(
+                (asset, AccountId(r.arr()?)),
+                kcodec::read_spot_limit(r.bytes()?)?,
+            );
+        }
+        s.mm_guard = kcodec::read_mm_guard(r.bytes()?)?;
         r.done().then_some(s)
     }
 }

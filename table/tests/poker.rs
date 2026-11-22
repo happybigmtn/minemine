@@ -266,9 +266,9 @@ fn play_hand(
                         }
                     }
                     _ => {
-                        for i in 0..2 {
+                        for (i, player) in players.iter_mut().enumerate().take(2) {
                             if posts(&phase, i) {
-                                sends.extend(post_for(&mut players[i], table, i, &view));
+                                sends.extend(post_for(player, table, i, &view));
                             }
                         }
                     }

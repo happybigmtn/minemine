@@ -236,12 +236,64 @@ pub(crate) fn price(s: &State, body: &TxBody) -> Result<(u8, Cost), Refusal> {
             (TRADE, Cost::spend(s.forward_worth(*side, *shares)))
         }
         TxBody::FwdClaim | TxBody::FwdPayOut { .. } => (TRADE, Cost::FREE),
+        TxBody::FwdHouseOpen { margin, .. } => (TRADE, Cost::spend(*margin)),
+        TxBody::HouseFund { amount } => (PLAY, Cost::spend(*amount)),
+        TxBody::FwdFund { amount } => (TRADE, Cost::spend(*amount)),
         // A business pool's claim or collect only brings the account's own accrued MINE into
         // its balance, as a house claim does; a fund pays the account's MINE into the pool.
-        TxBody::PoolClaim { .. }
-        | TxBody::PoolCollect { .. }
-        | TxBody::PoolPayPayable { .. } => (PLAY, Cost::FREE),
+        TxBody::PoolClaim { .. } | TxBody::PoolCollect { .. } | TxBody::PoolPayPayable { .. } => {
+            (PLAY, Cost::FREE)
+        }
         TxBody::PoolFund { amount, .. } => (TRADE, Cost::spend(*amount)),
+        TxBody::SpotAddLiquidity {
+            asset,
+            mine_amount,
+            token_amount,
+            ..
+        } => {
+            let tok_val = crate::spot::tokens_in_mine(s, *asset, *token_amount);
+            (TRADE, Cost::spend(mine_amount.saturating_add(tok_val)))
+        }
+        TxBody::SpotRemoveLiquidity { .. } | TxBody::SpotCancelLimit { .. } => (TRADE, Cost::FREE),
+        TxBody::SpotSwap {
+            asset,
+            side,
+            amount,
+            ..
+        }
+        | TxBody::SpotSetLimit {
+            asset,
+            side,
+            amount,
+            ..
+        } => {
+            let spend = match side {
+                crate::types::SpotSide::SellMine => *amount,
+                crate::types::SpotSide::SellToken => {
+                    crate::spot::tokens_in_mine(s, *asset, *amount)
+                }
+            };
+            (TRADE, Cost::spend(spend))
+        }
+        // A PERP position verb (PERP-PRODUCT §4.2): an open or increase commits the account's
+        // MINE as margin and counts it; a close or reduce can give the escrowed MINE to the
+        // pool on a loss, so it counts what the obligation still locks — the same convention
+        // `FwdClose` uses for the shares' worth.
+        TxBody::Perp { call } => (
+            TRADE,
+            Cost::spend(match call {
+                crate::perp::PerpUserCall::Open { margin, .. } => *margin,
+                crate::perp::PerpUserCall::Increase { add_margin, .. } => *add_margin,
+                crate::perp::PerpUserCall::Reduce {
+                    obligation,
+                    keep_margin,
+                    ..
+                } => obligation_locked(s, *obligation).saturating_sub(*keep_margin),
+                crate::perp::PerpUserCall::Close { obligation, .. } => {
+                    obligation_locked(s, *obligation)
+                }
+            }),
+        ),
         TxBody::Transfer {
             asset: Asset::Mine,
             amount,
@@ -266,6 +318,22 @@ pub(crate) fn price(s: &State, body: &TxBody) -> Result<(u8, Cost), Refusal> {
         | TxBody::ExtendLock { .. }
         | TxBody::Instruct(_) => return Err(Refusal::OutOfScope),
     })
+}
+
+/// The MINE a PERP obligation still locks, for the key-budget price of a close or reduce:
+/// the obligation's own `locked` on the PERP pool, or zero when no PERP position carries
+/// `obligation`. Never matches an obligation number belonging to another business pool.
+fn obligation_locked(s: &State, obligation: u64) -> Amount {
+    let Some(business) = s.perp_markets.values().next().map(|m| m.business) else {
+        return 0;
+    };
+    if !s.perp_positions.contains_key(&(business, obligation)) {
+        return 0;
+    }
+    s.biz_obligations
+        .get(&(business, obligation))
+        .map(|ob| ob.locked)
+        .unwrap_or(0)
 }
 
 /// What a sale into the market counts for against the day's limit: MINE at its amount, Embers

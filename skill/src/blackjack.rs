@@ -206,8 +206,18 @@ pub fn parse_choice(key: Option<&str>) -> Option<Choice> {
     let key = key?;
     let (play, token) = match key.split_once('-') {
         Some((p, t)) => {
-            let ok = matches!(t, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "10");
-            (p, Some(if ok { t.parse::<i64>().ok()? } else { return None }))
+            let ok = matches!(
+                t,
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "10"
+            );
+            (
+                p,
+                Some(if ok {
+                    t.parse::<i64>().ok()?
+                } else {
+                    return None;
+                }),
+            )
         }
         None => (key, None),
     };
@@ -1016,7 +1026,9 @@ fn lists_json(lists: &[Vec<i64>]) -> Json {
 /// hand's token) each once, none twice, every one from 1 to `hands`.
 fn tokens_whole(o: &Options, tokens: &[i64], played: &[i64], bet: i64) -> bool {
     let in_range = |t: i64| (1..=o.hands).contains(&t);
-    if !played.iter().all(|&t| t != 0 && in_range(t.saturating_abs()))
+    if !played
+        .iter()
+        .all(|&t| t != 0 && in_range(t.saturating_abs()))
         || !tokens.iter().all(|&t| in_range(t))
         || !tokens.windows(2).all(|w| w[0] < w[1])
     {
@@ -1224,13 +1236,16 @@ pub fn house(s: &State, seat: Seat, rng: &mut Rng) -> Vec<Action> {
             &["hit", "stand"]
         };
         let play = options[rng.int(options.len() as u64) as usize];
-        let token = placing
-            .then(|| s.tokens[seat][rng.int(s.tokens[seat].len() as u64) as usize]);
+        let token = placing.then(|| s.tokens[seat][rng.int(s.tokens[seat].len() as u64) as usize]);
         return vec![Action::new(&choice_key(play, token))];
     }
     let t = total(&s.hands[seat]).0;
     let up = s.dealer.first().map_or(0, |&c| pips(c));
-    let play = if natural || !hits(t, up) { "stand" } else { "hit" };
+    let play = if natural || !hits(t, up) {
+        "stand"
+    } else {
+        "hit"
+    };
     let token = if placing {
         token_for(&s.tokens[seat], strength(t, is_natural(&s.hands[seat]), up))
     } else {

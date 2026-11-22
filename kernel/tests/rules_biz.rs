@@ -10,8 +10,8 @@ use common::*;
 use mine_kernel::biz::{self, *};
 use mine_kernel::house;
 use mine_kernel::{
-    Amount, Asset, Authority, BusinessId, ChainInput, Effect, GameId, Item, MINE, ProductId,
-    Refusal, TableInput, TxBody,
+    Amount, Asset, Authority, BusinessId, ChainInput, Effect, GameId, Item, ProductId, Refusal,
+    TableInput, TxBody, MINE,
 };
 
 const B: BusinessId = BusinessId(7);
@@ -98,7 +98,13 @@ fn pool(b: BusinessId, call: PoolCall) -> Item {
     Item::Table(TableInput::Pool { business: b, call })
 }
 
-fn accept(b: BusinessId, account: mine_kernel::AccountId, locked: Amount, worst: Amount, basis: Amount) -> Item {
+fn accept(
+    b: BusinessId,
+    account: mine_kernel::AccountId,
+    locked: Amount,
+    worst: Amount,
+    basis: Amount,
+) -> Item {
     pool(
         b,
         PoolCall::Accept {
@@ -164,7 +170,13 @@ fn up(c: &mut Chain, b: BusinessId, funder: mine_kernel::AccountId, fund: Amount
 }
 
 /// `up` with a manifest of the test's own.
-fn up_with(c: &mut Chain, b: BusinessId, funder: mine_kernel::AccountId, fund: Amount, m: PoolManifest) {
+fn up_with(
+    c: &mut Chain,
+    b: BusinessId,
+    funder: mine_kernel::AccountId,
+    fund: Amount,
+    m: PoolManifest,
+) {
     // The accounts tests escrow from need a balance: a minute each is 250 MINE.
     let need: Vec<(mine_kernel::AccountId, u32)> = [u(1), u(2), u(3), u(4)]
         .into_iter()
@@ -185,7 +197,13 @@ fn up_with(c: &mut Chain, b: BusinessId, funder: mine_kernel::AccountId, fund: A
     c.ok(vec![admin(b, PoolAdmin::Propose { manifest: m })]);
     c.ok(vec![admin(b, PoolAdmin::Qualify { gates: GATES })]);
     if fund > 0 {
-        c.run(funder, TxBody::PoolFund { business: b, amount: fund });
+        c.run(
+            funder,
+            TxBody::PoolFund {
+                business: b,
+                amount: fund,
+            },
+        );
     }
     c.ok(vec![admin(b, PoolAdmin::Activate)]);
     assert_eq!(ledger(c, b).manifest.lifecycle.state, PoolState::Active);
@@ -201,8 +219,19 @@ fn pool_conservation_after_every_item() {
     // item lands under the invariant checks `Chain::apply` runs.
     c.ok(vec![accept(B, u(2), 10 * MINE, 400 * MINE, 10 * MINE)]);
     c.ok(vec![settle_ob(B, 1, 10 * MINE + 400 * MINE)]);
-    c.ok(vec![pool(B, PoolCall::RecordRevenue { receipt: receipt(B, 42, 100 * MINE, 1) })]);
-    c.run(u(9), TxBody::PoolFund { business: B, amount: 100 * MINE });
+    c.ok(vec![pool(
+        B,
+        PoolCall::RecordRevenue {
+            receipt: receipt(B, 42, 100 * MINE, 1),
+        },
+    )]);
+    c.run(
+        u(9),
+        TxBody::PoolFund {
+            business: B,
+            amount: 100 * MINE,
+        },
+    );
     c.ok(vec![settle_ob(B, 0, 50 * MINE)]);
     // Closes and a claim.
     c.ok(vec![close(B, 0)]);
@@ -231,10 +260,15 @@ fn two_pools_do_not_share_money() {
     c.ok(vec![accept(B, u(1), 50 * MINE, 500 * MINE, 0)]);
     let effects = c.ok(vec![settle_ob(B, 0, 50 * MINE + 500 * MINE)]);
     // The win pays from pool B alone; pool B2 never felt it.
-    assert!(effects.iter().any(|e| matches!(e, Effect::PoolSettled { business, .. } if *business == B)));
+    assert!(effects
+        .iter()
+        .any(|e| matches!(e, Effect::PoolSettled { business, .. } if *business == B)));
     assert_eq!(ledger(&c, B).paid, 500 * MINE);
     let q = ledger(&c, B2);
-    assert_eq!((q.won, q.paid, q.escrow_open, q.exposure_open), (0, 0, 0, 0));
+    assert_eq!(
+        (q.won, q.paid, q.escrow_open, q.exposure_open),
+        (0, 0, 0, 0)
+    );
     assert_eq!(q.backing, 40_000 * MINE);
     assert_eq!(q.allocation, 40_000 * MINE);
 }
@@ -262,7 +296,10 @@ fn record_revenue_is_idempotent() {
     assert_eq!(ledger(&c, B).won, 30 * MINE);
     // The identical presentation is a no-op: accepted, nothing booked twice, no effect.
     let effects = c.ok(vec![pool(B, PoolCall::RecordRevenue { receipt: r })]);
-    assert_eq!(count(&effects, |e| matches!(e, Effect::PoolRevenue { .. })), 0);
+    assert_eq!(
+        count(&effects, |e| matches!(e, Effect::PoolRevenue { .. })),
+        0
+    );
     assert_eq!(ledger(&c, B).won, 30 * MINE);
 }
 
@@ -270,7 +307,12 @@ fn record_revenue_is_idempotent() {
 fn two_indexers_one_fill() {
     let mut c = Chain::settled();
     up(&mut c, B, u(9), 1_000 * MINE);
-    c.ok(vec![pool(B, PoolCall::RecordRevenue { receipt: receipt(B, 9, 30 * MINE, 1) })]);
+    c.ok(vec![pool(
+        B,
+        PoolCall::RecordRevenue {
+            receipt: receipt(B, 9, 30 * MINE, 1),
+        },
+    )]);
     // A second indexer reports the same activity a different amount: refused, and the stored
     // receipt stands.
     let mut other = receipt(B, 9, 31 * MINE, 1);
@@ -331,14 +373,30 @@ fn stale_policy_receipt_refused() {
     // Amend to policy version 2, effective at once (`keep_versions` stays 0).
     let mut m2 = manifest(B, u(9));
     m2.policy_version = 2;
-    c.ok(vec![admin(B, PoolAdmin::Amend { manifest: m2, epoch: c.s.epoch })]);
+    c.ok(vec![admin(
+        B,
+        PoolAdmin::Amend {
+            manifest: m2,
+            epoch: c.s.epoch,
+        },
+    )]);
     c.block(vec![]); // `due` lands the amendment at the block's top.
     assert_eq!(ledger(&c, B).manifest.policy_version, 2);
     c.refuse_item(
-        pool(B, PoolCall::RecordRevenue { receipt: receipt(B, 5, 10 * MINE, 1) }),
+        pool(
+            B,
+            PoolCall::RecordRevenue {
+                receipt: receipt(B, 5, 10 * MINE, 1),
+            },
+        ),
         Refusal::StalePolicy,
     );
-    c.ok(vec![pool(B, PoolCall::RecordRevenue { receipt: receipt(B, 5, 10 * MINE, 2) })]);
+    c.ok(vec![pool(
+        B,
+        PoolCall::RecordRevenue {
+            receipt: receipt(B, 5, 10 * MINE, 2),
+        },
+    )]);
 }
 
 #[test]
@@ -349,10 +407,20 @@ fn remainder_conservation() {
     c.ok(vec![accept(B, u(1), MINE, 0, 3)]);
     c.ok(vec![settle_ob(B, 0, MINE)]);
     c.ok(vec![close(B, 0)]);
-    c.ok(vec![pool(B, PoolCall::RecordRevenue { receipt: receipt(B, 6, 10 * MINE, 1) })]);
+    c.ok(vec![pool(
+        B,
+        PoolCall::RecordRevenue {
+            receipt: receipt(B, 6, 10 * MINE, 1),
+        },
+    )]);
     let effects = c.ok(vec![close(B, 1)]);
     let closed = the(&effects, |e| match e {
-        Effect::PoolClosed { shared, step, supply, .. } => Some((*shared, *step, *supply)),
+        Effect::PoolClosed {
+            shared,
+            step,
+            supply,
+            ..
+        } => Some((*shared, *step, *supply)),
         _ => None,
     });
     assert_eq!(closed.0, 5 * MINE);
@@ -381,11 +449,21 @@ fn remainder_conservation_across_supply_changes() {
     c.ok(vec![accept(B, u(1), MINE, 0, 3)]);
     c.ok(vec![settle_ob(B, 0, MINE)]);
     c.ok(vec![close(B, 0)]);
-    c.ok(vec![pool(B, PoolCall::RecordRevenue { receipt: receipt(B, 6, 7 * MINE, 1) })]);
+    c.ok(vec![pool(
+        B,
+        PoolCall::RecordRevenue {
+            receipt: receipt(B, 6, 7 * MINE, 1),
+        },
+    )]);
     c.ok(vec![close(B, 1)]);
     c.ok(vec![accept(B, u(2), MINE, 0, 1)]);
     c.ok(vec![settle_ob(B, 1, MINE)]);
-    c.ok(vec![pool(B, PoolCall::RecordRevenue { receipt: receipt(B, 7, 11 * MINE, 1) })]);
+    c.ok(vec![pool(
+        B,
+        PoolCall::RecordRevenue {
+            receipt: receipt(B, 7, 11 * MINE, 1),
+        },
+    )]);
     c.ok(vec![close(B, 2)]);
     c.ok(vec![close(B, 3)]);
     let p = ledger(&c, B);
@@ -401,7 +479,10 @@ fn remainder_conservation_across_supply_changes() {
     }
     assert!(p.claimed <= p.committed);
     assert_eq!(p.committed, (7 * MINE + 11 * MINE) / 2);
-    assert_eq!((p.committed - p.claimed - accrued) * house::SCALE, fracs + p.carry);
+    assert_eq!(
+        (p.committed - p.claimed - accrued) * house::SCALE,
+        fracs + p.carry
+    );
 }
 
 #[test]
@@ -416,9 +497,19 @@ fn no_retroactive_distribution() {
     // close 1's supply.
     c.ok(vec![accept(B, u(2), MINE, 0, 3)]);
     c.ok(vec![settle_ob(B, 1, MINE)]);
-    c.ok(vec![pool(B, PoolCall::RecordRevenue { receipt: receipt(B, 6, 10 * MINE, 1) })]);
+    c.ok(vec![pool(
+        B,
+        PoolCall::RecordRevenue {
+            receipt: receipt(B, 6, 10 * MINE, 1),
+        },
+    )]);
     c.ok(vec![close(B, 1)]);
-    c.ok(vec![pool(B, PoolCall::RecordRevenue { receipt: receipt(B, 7, 10 * MINE, 1) })]);
+    c.ok(vec![pool(
+        B,
+        PoolCall::RecordRevenue {
+            receipt: receipt(B, 7, 10 * MINE, 1),
+        },
+    )]);
     c.ok(vec![close(B, 2)]);
     // The first close committed 5 MINE over supply 3: u(1) accrues all of it. u(2)'s units were
     // pending then; only the second close's step (5 MINE over supply 6) is theirs.
@@ -440,7 +531,13 @@ fn eligibility_boundary() {
     c.ok(vec![admin(B, PoolAdmin::Propose { manifest: m })]);
     c.ok(vec![admin(B, PoolAdmin::Qualify { gates: GATES })]);
     c.fund(&[(u(1), 1), (u(9), 59)]);
-    c.run(u(9), TxBody::PoolFund { business: B, amount: 1_000 * MINE });
+    c.run(
+        u(9),
+        TxBody::PoolFund {
+            business: B,
+            amount: 1_000 * MINE,
+        },
+    );
     c.ok(vec![admin(B, PoolAdmin::Activate)]);
     c.ok(vec![accept(B, u(1), MINE, 0, 7)]);
     c.ok(vec![settle_ob(B, 0, MINE)]);
@@ -464,7 +561,13 @@ fn min_sharing_gate() {
     c.ok(vec![admin(B, PoolAdmin::Propose { manifest: m })]);
     c.ok(vec![admin(B, PoolAdmin::Qualify { gates: GATES })]);
     c.fund(&[(u(1), 1), (u(2), 1), (u(9), 58)]);
-    c.run(u(9), TxBody::PoolFund { business: B, amount: 1_000 * MINE });
+    c.run(
+        u(9),
+        TxBody::PoolFund {
+            business: B,
+            amount: 1_000 * MINE,
+        },
+    );
     c.ok(vec![admin(B, PoolAdmin::Activate)]);
     c.ok(vec![accept(B, u(1), MINE, 0, 10)]);
     c.ok(vec![settle_ob(B, 0, MINE)]);
@@ -474,7 +577,12 @@ fn min_sharing_gate() {
     c.ok(vec![settle_ob(B, 1, MINE)]);
     // Earnings land, but supply 10 is under `min_sharing`: the share stays in backing and the
     // index does not move.
-    c.ok(vec![pool(B, PoolCall::RecordRevenue { receipt: receipt(B, 6, 8 * MINE, 1) })]);
+    c.ok(vec![pool(
+        B,
+        PoolCall::RecordRevenue {
+            receipt: receipt(B, 6, 8 * MINE, 1),
+        },
+    )]);
     let effects = c.ok(vec![close(B, 1)]);
     let shared = the(&effects, |e| match e {
         Effect::PoolClosed { shared, .. } => Some(*shared),
@@ -484,7 +592,12 @@ fn min_sharing_gate() {
     assert_eq!(ledger(&c, B).index, 0);
     assert_eq!(ledger(&c, B).committed, 0);
     // Once eligible supply passes the gate the next close's earnings share normally.
-    c.ok(vec![pool(B, PoolCall::RecordRevenue { receipt: receipt(B, 7, 8 * MINE, 1) })]);
+    c.ok(vec![pool(
+        B,
+        PoolCall::RecordRevenue {
+            receipt: receipt(B, 7, 8 * MINE, 1),
+        },
+    )]);
     c.ok(vec![close(B, 2)]);
     assert!(ledger(&c, B).index > 0);
     assert_eq!(ledger(&c, B).committed, 4 * MINE);
@@ -513,9 +626,21 @@ fn admission_gates_hold() {
     c.ok(vec![admin(B, PoolAdmin::Qualify { gates: GATES })]);
     // K below `min_capacity`: the pool cannot activate at all.
     c.fund(&[(u(1), 1), (u(9), 59)]);
-    c.run(u(9), TxBody::PoolFund { business: B, amount: 90 * MINE });
+    c.run(
+        u(9),
+        TxBody::PoolFund {
+            business: B,
+            amount: 90 * MINE,
+        },
+    );
     c.refuse_item(admin(B, PoolAdmin::Activate), Refusal::PoolNotFunded);
-    c.run(u(9), TxBody::PoolFund { business: B, amount: 10 * MINE });
+    c.run(
+        u(9),
+        TxBody::PoolFund {
+            business: B,
+            amount: 10 * MINE,
+        },
+    );
     c.ok(vec![admin(B, PoolAdmin::Activate)]);
     // K = 100 MINE. A1: one obligation's whole case over half of it refuses.
     c.refuse_item(accept(B, u(1), 60 * MINE, 0, 0), Refusal::PoolAdmission);
@@ -536,14 +661,19 @@ fn refusal_atomicity() {
     c.ok(vec![accept(B, u(1), 50 * MINE, 200 * MINE, 0)]);
     // A settle that cannot add up refuses and leaves every leaf as it was — `refuse_item`
     // compares the whole state but the height.
-    c.refuse_item(settle_ob(B, 0, 50 * MINE + 201 * MINE), Refusal::SplitDoesNotAddUp);
     c.refuse_item(
-        accept(B, u(1), 0, 2_000 * MINE, 0),
-        Refusal::PoolAdmission,
+        settle_ob(B, 0, 50 * MINE + 201 * MINE),
+        Refusal::SplitDoesNotAddUp,
     );
+    c.refuse_item(accept(B, u(1), 0, 2_000 * MINE, 0), Refusal::PoolAdmission);
     // A receipt naming a policy version ahead of the live one refuses the same way.
     c.refuse_item(
-        pool(B, PoolCall::RecordRevenue { receipt: receipt(B, 3, MINE, 2) }),
+        pool(
+            B,
+            PoolCall::RecordRevenue {
+                receipt: receipt(B, 3, MINE, 2),
+            },
+        ),
         Refusal::StalePolicy,
     );
 }
@@ -576,11 +706,19 @@ fn fifo_debt_priority() {
     assert_eq!(ledger(&c, B).queue_debt, 80 * MINE);
     // New money pays the head first, in full, then the next in part.
     c.fund(&[(u(9), 60)]);
-    let effects = c.run(u(9), TxBody::PoolFund { business: B, amount: 70 * MINE });
+    let effects = c.run(
+        u(9),
+        TxBody::PoolFund {
+            business: B,
+            amount: 70 * MINE,
+        },
+    );
     let paid: Vec<(mine_kernel::AccountId, Amount)> = effects
         .iter()
         .filter_map(|e| match e {
-            Effect::PoolQueuePaid { account, amount, .. } => Some((*account, *amount)),
+            Effect::PoolQueuePaid {
+                account, amount, ..
+            } => Some((*account, *amount)),
             _ => None,
         })
         .collect();
@@ -594,21 +732,34 @@ fn pause_stops_only_admissions() {
     up(&mut c, B, u(9), 1_000 * MINE);
     c.ok(vec![accept(B, u(1), 50 * MINE, 200 * MINE, 10 * MINE)]);
     c.ok(vec![admin(B, PoolAdmin::SetAdmission { open: false })]);
-    assert_eq!(ledger(&c, B).manifest.lifecycle.state, PoolState::AdmissionPaused);
+    assert_eq!(
+        ledger(&c, B).manifest.lifecycle.state,
+        PoolState::AdmissionPaused
+    );
     c.refuse_item(accept(B, u(1), MINE, MINE, 0), Refusal::PoolNotActive);
     // Settlements, closes and claims still run.
     c.ok(vec![settle_ob(B, 0, 50 * MINE)]);
     c.ok(vec![close(B, 0)]);
     // A standalone receipt needs the active state (spec §6.2).
     c.refuse_item(
-        pool(B, PoolCall::RecordRevenue { receipt: receipt(B, 6, 10 * MINE, 1) }),
+        pool(
+            B,
+            PoolCall::RecordRevenue {
+                receipt: receipt(B, 6, 10 * MINE, 1),
+            },
+        ),
         Refusal::PoolNotActive,
     );
     c.ok(vec![admin(B, PoolAdmin::SetAdmission { open: true })]);
     // Back active: obligations admit again, and the rest of the flow runs.
     c.ok(vec![accept(B, u(1), 50 * MINE, 0, 10 * MINE)]);
     c.ok(vec![settle_ob(B, 1, 0)]);
-    c.ok(vec![pool(B, PoolCall::RecordRevenue { receipt: receipt(B, 6, 10 * MINE, 1) })]);
+    c.ok(vec![pool(
+        B,
+        PoolCall::RecordRevenue {
+            receipt: receipt(B, 6, 10 * MINE, 1),
+        },
+    )]);
     c.ok(vec![close(B, 1)]);
     c.run(u(1), TxBody::PoolClaim { business: B });
     c.ok(vec![accept(B, u(1), MINE, MINE, 0)]);
@@ -621,7 +772,10 @@ fn wind_down_retires() {
     c.ok(vec![accept(B, u(1), 50 * MINE, 200 * MINE, 0)]);
     // The announced epoch is now and the rights allow it: winding down lands at once.
     c.ok(vec![admin(B, PoolAdmin::WindDown { epoch: c.s.epoch })]);
-    assert_eq!(ledger(&c, B).manifest.lifecycle.state, PoolState::WindingDown);
+    assert_eq!(
+        ledger(&c, B).manifest.lifecycle.state,
+        PoolState::WindingDown
+    );
     c.refuse_item(accept(B, u(1), MINE, MINE, 0), Refusal::PoolNotActive);
     // Open obligations still settle; the pool retires only when they are gone.
     c.refuse_item(admin(B, PoolAdmin::Retire), Refusal::PoolNotActive);
@@ -630,7 +784,12 @@ fn wind_down_retires() {
     assert_eq!(ledger(&c, B).manifest.lifecycle.state, PoolState::Retired);
     c.refuse_item(settle_ob(B, 0, 0), Refusal::PoolNotActive);
     c.refuse_item(
-        pool(B, PoolCall::RecordRevenue { receipt: receipt(B, 8, MINE, 1) }),
+        pool(
+            B,
+            PoolCall::RecordRevenue {
+                receipt: receipt(B, 8, MINE, 1),
+            },
+        ),
         Refusal::PoolNotActive,
     );
 }
@@ -644,7 +803,13 @@ fn authority_cannot_rewrite() {
     let mut m2 = manifest(B, u(9));
     m2.policy_version = 2;
     m2.risk_policy.obligation_bps = 1_000;
-    c.ok(vec![admin(B, PoolAdmin::Amend { manifest: m2, epoch: c.s.epoch })]);
+    c.ok(vec![admin(
+        B,
+        PoolAdmin::Amend {
+            manifest: m2,
+            epoch: c.s.epoch,
+        },
+    )]);
     c.block(vec![]);
     assert_eq!(ledger(&c, B).manifest.policy_version, 2);
     let ob = c.s.biz_obligations.get(&(B, 0)).copied().unwrap();
@@ -662,23 +827,51 @@ fn notice_bounds() {
     c.ok(vec![admin(B, PoolAdmin::Propose { manifest: m })]);
     c.ok(vec![admin(B, PoolAdmin::Qualify { gates: GATES })]);
     c.fund(&[(u(9), 60)]);
-    c.run(u(9), TxBody::PoolFund { business: B, amount: 1_000 * MINE });
+    c.run(
+        u(9),
+        TxBody::PoolFund {
+            business: B,
+            amount: 1_000 * MINE,
+        },
+    );
     c.ok(vec![admin(B, PoolAdmin::Activate)]);
     let mut m2 = manifest(B, u(9));
     m2.authority.notice_epochs = 2;
     m2.authority.emergency.may_wind_down = false;
     m2.policy_version = 2;
     c.refuse_item(
-        admin(B, PoolAdmin::Amend { manifest: m2.clone(), epoch: c.s.epoch + 1 }),
+        admin(
+            B,
+            PoolAdmin::Amend {
+                manifest: m2.clone(),
+                epoch: c.s.epoch + 1,
+            },
+        ),
         Refusal::BadAnnouncement,
     );
     c.refuse_item(
-        admin(B, PoolAdmin::WindDown { epoch: c.s.epoch + 1 }),
+        admin(
+            B,
+            PoolAdmin::WindDown {
+                epoch: c.s.epoch + 1,
+            },
+        ),
         Refusal::BadAnnouncement,
     );
     // At the bound both are taken.
-    c.ok(vec![admin(B, PoolAdmin::Amend { manifest: m2, epoch: c.s.epoch + 2 })]);
-    c.ok(vec![admin(B, PoolAdmin::WindDown { epoch: c.s.epoch + 2 })]);
+    c.ok(vec![admin(
+        B,
+        PoolAdmin::Amend {
+            manifest: m2,
+            epoch: c.s.epoch + 2,
+        },
+    )]);
+    c.ok(vec![admin(
+        B,
+        PoolAdmin::WindDown {
+            epoch: c.s.epoch + 2,
+        },
+    )]);
 }
 
 #[test]
@@ -691,7 +884,12 @@ fn deterministic_settlement() {
     let items = vec![
         settle_ob(B, 0, 90 * MINE),
         settle_ob(B, 1, 10 * MINE),
-        pool(B, PoolCall::RecordRevenue { receipt: receipt(B, 6, 9 * MINE, 1) }),
+        pool(
+            B,
+            PoolCall::RecordRevenue {
+                receipt: receipt(B, 6, 9 * MINE, 1),
+            },
+        ),
         close(B, 0),
     ];
     let a = c.ok(items.clone());
@@ -706,7 +904,12 @@ fn receipt_binds_product_rules() {
     up(&mut c, B, u(9), 1_000 * MINE);
     // A pool that was never proposed has no registry to check against.
     c.refuse_item(
-        pool(B2, PoolCall::RecordRevenue { receipt: receipt(B2, 1, MINE, 1) }),
+        pool(
+            B2,
+            PoolCall::RecordRevenue {
+                receipt: receipt(B2, 1, MINE, 1),
+            },
+        ),
         Refusal::NoSuchPool,
     );
     c.ok(vec![accept(B, u(1), 50 * MINE, 200 * MINE, 0)]);
@@ -719,7 +922,9 @@ fn receipt_binds_product_rules() {
     );
     // A receipt whose kind names a different product than its key refuses.
     let mut r = receipt(B, 7, MINE, 1);
-    r.kind = RevenueSource::ObligationNet { product: ProductId(9) };
+    r.kind = RevenueSource::ObligationNet {
+        product: ProductId(9),
+    };
     c.refuse_item(
         pool(B, PoolCall::RecordRevenue { receipt: r }),
         Refusal::NoSuchProduct,
@@ -727,17 +932,32 @@ fn receipt_binds_product_rules() {
     // A receipt for an activity whose obligation still stands is not terminal: the settlement
     // writes that receipt itself (spec §3.2.1).
     c.refuse_item(
-        pool(B, PoolCall::RecordRevenue { receipt: receipt(B, 0, MINE, 1) }),
+        pool(
+            B,
+            PoolCall::RecordRevenue {
+                receipt: receipt(B, 0, MINE, 1),
+            },
+        ),
         Refusal::NotAllowed,
     );
     // A settled activity's receipt is already written: a conflicting re-presentation refuses.
     c.ok(vec![settle_ob(B, 0, 50 * MINE)]);
     c.refuse_item(
-        pool(B, PoolCall::RecordRevenue { receipt: receipt(B, 0, MINE, 1) }),
+        pool(
+            B,
+            PoolCall::RecordRevenue {
+                receipt: receipt(B, 0, MINE, 1),
+            },
+        ),
         Refusal::ConflictingReceipt,
     );
     // A fresh standalone receipt lands, its MINE drawn from the account it names.
-    c.ok(vec![pool(B, PoolCall::RecordRevenue { receipt: receipt(B, 5, 25 * MINE, 1) })]);
+    c.ok(vec![pool(
+        B,
+        PoolCall::RecordRevenue {
+            receipt: receipt(B, 5, 25 * MINE, 1),
+        },
+    )]);
     assert_eq!(ledger(&c, B).won, 25 * MINE);
 }
 
@@ -763,16 +983,31 @@ fn biz_index_matches_house() {
     }
     let mut m = manifest(B, u(9));
     m.distribution_rule.share = ShareRule::Tiered(vec![
-        TierEdge { from: 0, rate: Rate { num: 0, den: 1 } },
-        TierEdge { from: 33_334 * MINE, rate: Rate { num: 1, den: 2 } },
-        TierEdge { from: 100_000 * MINE, rate: Rate { num: 1, den: 1 } },
+        TierEdge {
+            from: 0,
+            rate: Rate { num: 0, den: 1 },
+        },
+        TierEdge {
+            from: 33_334 * MINE,
+            rate: Rate { num: 1, den: 2 },
+        },
+        TierEdge {
+            from: 100_000 * MINE,
+            rate: Rate { num: 1, den: 1 },
+        },
     ]);
     m.distribution_rule.min_sharing = house::MIN_SHARING;
     m.distribution_rule.floor = 0;
     m.risk_policy.min_capacity = MINE;
     c.ok(vec![admin(B, PoolAdmin::Propose { manifest: m })]);
     c.ok(vec![admin(B, PoolAdmin::Qualify { gates: GATES })]);
-    c.run(u(9), TxBody::PoolFund { business: B, amount: 100_000 * MINE });
+    c.run(
+        u(9),
+        TxBody::PoolFund {
+            business: B,
+            amount: 100_000 * MINE,
+        },
+    );
     c.ok(vec![admin(B, PoolAdmin::Activate)]);
 
     // Periods track chain days exactly: catch the pool's close counter up to the day the
@@ -785,23 +1020,30 @@ fn biz_index_matches_house() {
     for i in 0..3u64 {
         let (who, stake, returned) = (u(1 + i as u8), 10 * MINE, i as u128 * 7 * MINE);
         // The house book and the pool obligation carry identical numbers.
-        c.run(who, TxBody::HouseBet {
-            hand: None,
-            round: i,
-            game: GameId(100),
-            stake,
-            most_stake: stake,
-            max_profit: 50 * MINE,
-            cost,
-            cost_frac: 0,
-            long: false,
-            shared: None,
-            returns: Vec::new(),
-            feed: 0,
-        });
+        c.run(
+            who,
+            TxBody::HouseBet {
+                hand: None,
+                round: i,
+                game: GameId(100),
+                stake,
+                most_stake: stake,
+                max_profit: 50 * MINE,
+                cost,
+                cost_frac: 0,
+                long: false,
+                shared: None,
+                returns: Vec::new(),
+                feed: 0,
+            },
+        );
         c.ok(vec![accept(B, who, stake, 50 * MINE, cost)]);
         c.ok(vec![
-            Item::Table(TableInput::HouseSettle { round: i, returned, jackpot: None }),
+            Item::Table(TableInput::HouseSettle {
+                round: i,
+                returned,
+                jackpot: None,
+            }),
             settle_ob(B, i, returned),
         ]);
         // The first block of the next day closes both: the house's by the day roll, the pool's
@@ -815,7 +1057,10 @@ fn biz_index_matches_house() {
         assert_eq!(q.carry, h.carry, "carry diverged at close {day}");
         assert_eq!(q.supply, h.supply, "supply diverged at close {day}");
         assert_eq!(q.issued, h.issued, "issued diverged at close {day}");
-        assert_eq!(q.committed, h.committed, "committed diverged at close {day}");
+        assert_eq!(
+            q.committed, h.committed,
+            "committed diverged at close {day}"
+        );
     }
     for n in 1..=3u8 {
         let e = house::edge_of(&c.s, &u(n));
@@ -835,8 +1080,14 @@ fn biz_index_matches_house() {
 // admission so each test declares its own products and formats.
 
 const P2: ProductId = ProductId(1);
-const PAYEE: PayeeRef = PayeeRef { kind: 0, id: [9; 32] };
-const PAYEE_SINK: PayeeRef = PayeeRef { kind: 1, id: [8; 32] };
+const PAYEE: PayeeRef = PayeeRef {
+    kind: 0,
+    id: [9; 32],
+};
+const PAYEE_SINK: PayeeRef = PayeeRef {
+    kind: 1,
+    id: [8; 32],
+};
 
 /// The RAKE-shaped manifest: `rate` is the fixture's K2, every schedule value a test sets.
 fn rake_manifest(b: BusinessId, funder: mine_kernel::AccountId) -> PoolManifest {
@@ -973,7 +1224,12 @@ fn to(payee: PayeeRef, amount: Amount) -> FeeLeg {
 }
 
 /// An `ObligationFees` receipt: the receipt-mode attribution of §5.4.
-fn fee_receipt(b: BusinessId, activity: u64, amount: Amount, account: mine_kernel::AccountId) -> Receipt {
+fn fee_receipt(
+    b: BusinessId,
+    activity: u64,
+    amount: Amount,
+    account: mine_kernel::AccountId,
+) -> Receipt {
     Receipt {
         key: ReceiptKey {
             business: b,
@@ -991,7 +1247,10 @@ fn fee_receipt(b: BusinessId, activity: u64, amount: Amount, account: mine_kerne
 }
 
 fn match_of(c: &Chain, b: BusinessId, product: ProductId, id: u64) -> MatchRake {
-    c.s.biz_matches.get(&(b, product, id)).cloned().unwrap_or_default()
+    c.s.biz_matches
+        .get(&(b, product, id))
+        .cloned()
+        .unwrap_or_default()
 }
 
 #[test]
@@ -1009,9 +1268,27 @@ fn rake_attribution_sums_exactly() {
     // Each participant settles its own obligation inside the same match; the fee legs route a
     // payable destination and the vault, every leg escrow-covered or a declared payee.
     let effects = c.ok(vec![
-        settle_r(B, 0, 4, vec![to(PAYEE, attributed[0])], Some(rake_report(42, attributed[0], 6))),
-        settle_r(B, 1, 4, vec![to(PAYEE, attributed[1])], Some(rake_report(42, attributed[1], 6))),
-        settle_r(B, 2, 4, vec![vault(attributed[2])], Some(rake_report(42, attributed[2], 6))),
+        settle_r(
+            B,
+            0,
+            4,
+            vec![to(PAYEE, attributed[0])],
+            Some(rake_report(42, attributed[0], 6)),
+        ),
+        settle_r(
+            B,
+            1,
+            4,
+            vec![to(PAYEE, attributed[1])],
+            Some(rake_report(42, attributed[1], 6)),
+        ),
+        settle_r(
+            B,
+            2,
+            4,
+            vec![vault(attributed[2])],
+            Some(rake_report(42, attributed[2], 6)),
+        ),
     ]);
     assert_eq!(
         count(&effects, |e| matches!(e, Effect::PoolAttributed { .. })),
@@ -1051,9 +1328,27 @@ fn side_pots_attributed() {
         accept_on(B, u(3), P, 10, 0),
     ]);
     c.ok(vec![
-        settle_r(B, 0, 3, vec![vault(attributed[0])], Some(rake_report(7, attributed[0], 7))),
-        settle_r(B, 1, 3, vec![vault(attributed[1])], Some(rake_report(7, attributed[1], 7))),
-        settle_r(B, 2, 3, vec![vault(attributed[2])], Some(rake_report(7, attributed[2], 7))),
+        settle_r(
+            B,
+            0,
+            3,
+            vec![vault(attributed[0])],
+            Some(rake_report(7, attributed[0], 7)),
+        ),
+        settle_r(
+            B,
+            1,
+            3,
+            vec![vault(attributed[1])],
+            Some(rake_report(7, attributed[1], 7)),
+        ),
+        settle_r(
+            B,
+            2,
+            3,
+            vec![vault(attributed[2])],
+            Some(rake_report(7, attributed[2], 7)),
+        ),
     ]);
     let m = match_of(&c, B, P, 7);
     assert_eq!((m.charged, m.attributed, m.fees), (7, 7, 7));
@@ -1083,9 +1378,27 @@ fn apportion_dust_deterministic() {
     }
     let attributed = apportion(4, &[2, 2, 1]);
     let items = vec![
-        settle_r(B, 0, 3, vec![vault(attributed[0])], Some(rake_report(3, attributed[0], 4))),
-        settle_r(B, 1, 3, vec![vault(attributed[1])], Some(rake_report(3, attributed[1], 4))),
-        settle_r(B, 2, 3, vec![vault(attributed[2])], Some(rake_report(3, attributed[2], 4))),
+        settle_r(
+            B,
+            0,
+            3,
+            vec![vault(attributed[0])],
+            Some(rake_report(3, attributed[0], 4)),
+        ),
+        settle_r(
+            B,
+            1,
+            3,
+            vec![vault(attributed[1])],
+            Some(rake_report(3, attributed[1], 4)),
+        ),
+        settle_r(
+            B,
+            2,
+            3,
+            vec![vault(attributed[2])],
+            Some(rake_report(3, attributed[2], 4)),
+        ),
     ];
     a.ok(items.clone());
     b.ok(items);
@@ -1098,11 +1411,10 @@ fn refunded_entry_earns_nothing() {
     let mut c = Chain::settled();
     up_rake(&mut c, B, u(9), 1_000 * MINE);
     c.ok(vec![accept_on(B, u(1), P, 10, 0)]);
-    let effects = c.ok(vec![pool(
-        B,
-        PoolCall::RefundObligation { obligation: 0 },
-    )]);
-    assert!(effects.iter().any(|e| matches!(e, Effect::PoolRefunded { .. })));
+    let effects = c.ok(vec![pool(B, PoolCall::RefundObligation { obligation: 0 })]);
+    assert!(effects
+        .iter()
+        .any(|e| matches!(e, Effect::PoolRefunded { .. })));
     assert!(c.s.biz_matches.is_empty());
     assert_eq!(ledger(&c, B).issued, 0);
     c.refuse_item(settle_r(B, 0, 10, vec![], None), Refusal::ObligationSettled);
@@ -1120,13 +1432,7 @@ fn unmatched_and_dead_hand_earn_nothing() {
     c.ok(vec![settle_r(B, 0, 10, vec![], None)]);
     assert!(c.s.biz_matches.is_empty());
     // A dead hand: a zero report — `charged == 0`, no legs, no units.
-    c.ok(vec![settle_r(
-        B,
-        1,
-        10,
-        vec![],
-        Some(rake_report(9, 0, 0)),
-    )]);
+    c.ok(vec![settle_r(B, 1, 10, vec![], Some(rake_report(9, 0, 0)))]);
     let m = match_of(&c, B, P, 9);
     assert_eq!((m.charged, m.attributed, m.fees), (0, 0, 0));
     assert_eq!(m.records[0].attributed, 0);
@@ -1139,13 +1445,7 @@ fn waived_fee_earns_nothing() {
     up_rake(&mut c, B, u(9), 1_000 * MINE);
     c.ok(vec![accept_on(B, u(1), P, 10, 0)]);
     // A waived fee: the match's charge stands but this participant's attributed share is 0.
-    c.ok(vec![settle_r(
-        B,
-        0,
-        10,
-        vec![],
-        Some(rake_report(5, 0, 6)),
-    )]);
+    c.ok(vec![settle_r(B, 0, 10, vec![], Some(rake_report(5, 0, 6)))]);
     let m = match_of(&c, B, P, 5);
     assert_eq!((m.charged, m.attributed), (6, 0));
     assert_eq!(ledger(&c, B).issued, 0);
@@ -1232,7 +1532,9 @@ fn no_self_funded_loop() {
     assert_eq!(p.issued, 1, "only escrow-funded participation issues");
     let m = match_of(&c, B, P, 3);
     assert_eq!((m.charged, m.attributed, m.fees), (1, 1, 1));
-    assert!(effects.iter().any(|e| matches!(e, Effect::PoolAttributed { .. })));
+    assert!(effects
+        .iter()
+        .any(|e| matches!(e, Effect::PoolAttributed { .. })));
 
     // Permissionless drain (D-224 K8): an unrelated third party (u(5)) pushes the accrued
     // payable to its frozen custody owner u(9) without admin authority.
@@ -1432,7 +1734,10 @@ fn legacy_tables_unchanged() {
                 && *pl == 4 * MINE / 100 && *st == 4 * MINE / 100
     )));
     assert_eq!(c.s.supply.burned, burned + 8 * MINE / 100);
-    assert_eq!(c.rule(mine_kernel::RuleAccount::Places), places + 4 * MINE / 100);
+    assert_eq!(
+        c.rule(mine_kernel::RuleAccount::Places),
+        places + 4 * MINE / 100
+    );
     assert_eq!(c.s.revenue.mine_today, 4 * MINE / 100);
     let after = (
         c.s.biz_pools.clone(),
@@ -1461,18 +1766,32 @@ fn rake_settlements_keep_the_rate_at_accept_after_an_amendment() {
     let mut m = rake_manifest(B, u(9));
     m.issuance_rule.rate = Rate { num: 1, den: 3 };
     up_with(&mut c, B, u(9), 1_000 * MINE, m);
-    c.ok(vec![accept_on(B, u(1), P, 10, 0), accept_on(B, u(1), P, 10, 0)]);
+    c.ok(vec![
+        accept_on(B, u(1), P, 10, 0),
+        accept_on(B, u(1), P, 10, 0),
+    ]);
     let mut next = ledger(&c, B).manifest.clone();
     next.policy_version += 1;
     next.issuance_rule.rate = Rate { num: 1, den: 2 };
-    c.ok(vec![admin(B, PoolAdmin::Amend { manifest: next, epoch: c.s.epoch })]);
+    c.ok(vec![admin(
+        B,
+        PoolAdmin::Amend {
+            manifest: next,
+            epoch: c.s.epoch,
+        },
+    )]);
     c.block(vec![]);
     assert_eq!(ledger(&c, B).manifest.policy_version, 2);
     c.ok(vec![accept_on(B, u(1), P, 10, 0)]);
     // Interleave rates: 2/3, then 1/2, then the remaining 1/3. Only the last settles a whole unit.
     for (id, attributed, issued) in [(0, 2, 0), (2, 1, 0), (1, 1, 1)] {
-        c.ok(vec![settle_r(B, id, 10 - attributed, vec![vault(attributed)],
-            Some(rake_report(id + 1, attributed, attributed)))]);
+        c.ok(vec![settle_r(
+            B,
+            id,
+            10 - attributed,
+            vec![vault(attributed)],
+            Some(rake_report(id + 1, attributed, attributed)),
+        )]);
         assert_eq!(ledger(&c, B).issued, issued);
     }
     assert_eq!(holder(&c, B, u(1)).cum_basis, 4);
@@ -1482,8 +1801,17 @@ fn rake_settlements_keep_the_rate_at_accept_after_an_amendment() {
 fn funded_match_fees_can_back_a_later_seats_share() {
     let mut c = Chain::settled();
     up_rake(&mut c, B, u(9), 1_000 * MINE);
-    c.ok(vec![accept_on(B, u(1), P, 10, 0), accept_on(B, u(2), P, 10, 0)]);
-    c.ok(vec![settle_r(B, 0, 6, vec![vault(4)], Some(rake_report(1, 1, 4)))]);
+    c.ok(vec![
+        accept_on(B, u(1), P, 10, 0),
+        accept_on(B, u(2), P, 10, 0),
+    ]);
+    c.ok(vec![settle_r(
+        B,
+        0,
+        6,
+        vec![vault(4)],
+        Some(rake_report(1, 1, 4)),
+    )]);
     let m = match_of(&c, B, P, 1);
     assert_eq!((m.attributed, m.fees, ledger(&c, B).issued), (1, 4, 1));
     c.ok(vec![settle_r(B, 1, 10, vec![], Some(rake_report(1, 3, 4)))]);
@@ -1514,13 +1842,12 @@ fn issuance_cumulative_exact() {
     let p = ledger(&c, B);
     assert_eq!(p.issued, 2, "floor(7/3)");
     assert_eq!(holder(&c, B, u(1)).cum_basis, 7);
-    let pending: Amount = c
-        .s
-        .biz_pending
-        .iter()
-        .filter(|((bb, _), _)| *bb == B)
-        .map(|(_, u)| *u)
-        .sum();
+    let pending: Amount =
+        c.s.biz_pending
+            .iter()
+            .filter(|((bb, _), _)| *bb == B)
+            .map(|(_, u)| *u)
+            .sum();
     assert_eq!(pending, 2);
 }
 
@@ -1586,12 +1913,18 @@ fn receipt_binds_and_dedupes() {
     c.ok(vec![pool(B, PoolCall::RecordRevenue { receipt: fr })]);
     let won = ledger(&c, B).won;
     let effects = c.ok(vec![pool(B, PoolCall::RecordRevenue { receipt: fr })]);
-    assert_eq!(count(&effects, |e| matches!(e, Effect::PoolRevenue { .. })), 0);
+    assert_eq!(
+        count(&effects, |e| matches!(e, Effect::PoolRevenue { .. })),
+        0
+    );
     assert_eq!(ledger(&c, B).won, won);
     c.refuse_item(
-        pool(B, PoolCall::RecordRevenue {
-            receipt: fee_receipt(B, 50, 9, u(2)),
-        }),
+        pool(
+            B,
+            PoolCall::RecordRevenue {
+                receipt: fee_receipt(B, 50, 9, u(2)),
+            },
+        ),
         Refusal::ConflictingReceipt,
     );
     // Replaying the same `TableInput::Pool` items does not settle or issue twice.
@@ -1677,7 +2010,13 @@ fn attribution_never_from_time() {
     // time passing, funding, grants, closes and accepts (AtSettle issues nothing at accept)
     // all leave both exactly as they were.
     c.after(MINUTE, vec![]);
-    c.run(u(9), TxBody::PoolFund { business: B, amount: MINE });
+    c.run(
+        u(9),
+        TxBody::PoolFund {
+            business: B,
+            amount: MINE,
+        },
+    );
     c.ok(vec![admin(B, PoolAdmin::Grant { amount: MINE })]);
     c.ok(vec![accept_on(B, u(2), P, 10, 0)]);
     c.ok(vec![close(B, 0)]);
@@ -1703,15 +2042,9 @@ fn legacy_ledgers_unconverted() {
     let mut c = Chain::settled();
     up_rake(&mut c, B, u(9), 1_000 * MINE);
     let legacy = |c: &Chain| {
-        c.s
-            .accounts
+        c.s.accounts
             .iter()
-            .map(|(a, x)| {
-                (
-                    *a,
-                    (x.credits, x.rake_paid, x.play_weeks, x.week_heats),
-                )
-            })
+            .map(|(a, x)| (*a, (x.credits, x.rake_paid, x.play_weeks, x.week_heats)))
             .collect::<Vec<_>>()
     };
     let before = legacy(&c);
@@ -1724,11 +2057,20 @@ fn legacy_ledgers_unconverted() {
         accept_on(B, u(2), P, 10, 0),
     ]);
     c.ok(vec![
-        settle_r(B, 0, 6, vec![vault(2), to(PAYEE, 2)], Some(rake_report(1, 4, 4))),
+        settle_r(
+            B,
+            0,
+            6,
+            vec![vault(2), to(PAYEE, 2)],
+            Some(rake_report(1, 4, 4)),
+        ),
         settle_r(B, 1, 10, vec![], Some(rake_report(2, 0, 0))),
-        pool(B, PoolCall::RecordRevenue {
-            receipt: fee_receipt(B, 50, 8, u(2)),
-        }),
+        pool(
+            B,
+            PoolCall::RecordRevenue {
+                receipt: fee_receipt(B, 50, 8, u(2)),
+            },
+        ),
     ]);
     c.ok(vec![close(B, 0), close(B, 1), close(B, 2)]);
     if holder(&c, B, u(1)).accrued > 0 {
@@ -1768,15 +2110,30 @@ fn invariants_hold_under_rake() {
     // Mixed legs, two matches across two products, a refund, closes, a claim, the drain. Match
     // 11's legs total its charged 8 and its attributed shares its charged 8, exactly.
     c.ok(vec![
-        settle_r(B, 0, 6, vec![vault(2), to(PAYEE, 2)], Some(rake_report(11, 4, 8))),
-        settle_r(B, 1, 6, vec![to(PAYEE_SINK, 4)], Some(rake_report(11, 4, 8))),
+        settle_r(
+            B,
+            0,
+            6,
+            vec![vault(2), to(PAYEE, 2)],
+            Some(rake_report(11, 4, 8)),
+        ),
+        settle_r(
+            B,
+            1,
+            6,
+            vec![to(PAYEE_SINK, 4)],
+            Some(rake_report(11, 4, 8)),
+        ),
         settle_r(B, 2, 7, vec![vault(3)], Some(rake_report(12, 3, 3))),
         pool(B, PoolCall::RefundObligation { obligation: 3 }),
     ]);
     c.ok(vec![
-        pool(B, PoolCall::RecordRevenue {
-            receipt: fee_receipt(B, 60, 6, u(2)),
-        }),
+        pool(
+            B,
+            PoolCall::RecordRevenue {
+                receipt: fee_receipt(B, 60, 6, u(2)),
+            },
+        ),
         close(B, 0),
         close(B, 1),
     ]);
@@ -1833,11 +2190,26 @@ fn payable_drains_to_owner() {
             1 => entries[1].owner = Some(u(8)),
             _ => entries[1].owner = None,
         }
-        c.refuse_item(admin(B, PoolAdmin::Amend { manifest: proposed, epoch }), Refusal::PoolAdmission);
+        c.refuse_item(
+            admin(
+                B,
+                PoolAdmin::Amend {
+                    manifest: proposed,
+                    epoch,
+                },
+            ),
+            Refusal::PoolAdmission,
+        );
         assert!(ledger(&c, B).pending_amend.is_none());
     }
     // A new policy version with unchanged custody can still take effect.
-    c.ok(vec![admin(B, PoolAdmin::Amend { manifest: next, epoch })]);
+    c.ok(vec![admin(
+        B,
+        PoolAdmin::Amend {
+            manifest: next,
+            epoch,
+        },
+    )]);
     c.block(vec![]);
     assert_eq!(ledger(&c, B).manifest.policy_version, 2);
     let before = c.mine_of(u(9));
@@ -1870,7 +2242,10 @@ fn payable_drains_to_owner() {
         admin(
             B,
             PoolAdmin::PayPayable {
-                payee: PayeeRef { kind: 9, id: [0; 32] },
+                payee: PayeeRef {
+                    kind: 9,
+                    id: [0; 32],
+                },
             },
         ),
         Refusal::ZeroAmount,
@@ -1923,7 +2298,11 @@ fn hold_bridges_to_obligation() {
         },
     )]);
     assert!(!c.s.holds.contains_key(&(LOWEST, u(1))));
-    assert_eq!(c.mine_of(u(1)), held, "the hold's escrow moved, nothing was debited twice");
+    assert_eq!(
+        c.mine_of(u(1)),
+        held,
+        "the hold's escrow moved, nothing was debited twice"
+    );
     let ob = c.s.biz_obligations.get(&(B, 0)).copied().unwrap();
     assert_eq!((ob.account, ob.locked, ob.product), (u(1), MINE, P));
     assert_eq!(ledger(&c, B).escrow_open, MINE);

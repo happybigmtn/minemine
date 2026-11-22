@@ -20,7 +20,9 @@ fn key(a: &AccountId) -> Json {
 pub fn frozen(p: &Params) -> Json {
     Json::obj([
         ("poolMine", amount(p.pool_mine)),
+        ("perpHouseMine", amount(p.perp_house_mine)),
         ("spotLiquidityMine", amount(p.spot_liquidity_mine)),
+        ("mmGuardMine", amount(p.mm_guard_mine)),
         ("minedCap", amount(p.mined_cap)),
         ("epochPool", amount(p.epoch_pool)),
         ("halvingEpochs", Json::from(p.halving_epochs.to_string())),
@@ -79,6 +81,10 @@ pub fn forward(p: &Params) -> Json {
         ("dayMs", n(f.day_ms)),
         ("lifeDays", n(f.life_days)),
         ("bankBlocks", n(f.bank_blocks)),
+        ("positionBps", Json::from(f.position_bps)),
+        ("openCapBps", Json::from(f.open_cap_bps)),
+        ("tradeCapBps", Json::from(f.trade_cap_bps)),
+        ("kMin", amount(f.k_min)),
         // The whole supply a price is quoted against (GDD 9.1, decision 143): `all_mine` beside
         // the house's genesis allocation.
         ("allMine", amount(p.all_mine + p.house.allocation)),
@@ -100,6 +106,31 @@ pub fn params(p: &Params) -> Json {
         ("investorsMine", amount(p.investors_mine)),
         ("teamMine", amount(p.team_mine)),
         ("forward", forward(p)),
+        (
+            "mmGuard",
+            Json::obj([
+                ("enabled", Json::Bool(p.mm_guard.enabled)),
+                (
+                    "windowBlocks",
+                    Json::from(p.mm_guard.window_blocks.to_string()),
+                ),
+                ("thresholdBps", Json::from(p.mm_guard.threshold_bps)),
+                (
+                    "liqClusterThresholdBps",
+                    Json::from(p.mm_guard.liq_cluster_threshold_bps),
+                ),
+                (
+                    "liqClusterBandBps",
+                    Json::from(p.mm_guard.liq_cluster_band_bps),
+                ),
+                ("windowBudgetMine", amount(p.mm_guard.window_budget_mine)),
+                ("maxTradeMine", amount(p.mm_guard.max_trade_mine)),
+                (
+                    "cooldownBlocks",
+                    Json::from(p.mm_guard.cooldown_blocks.to_string()),
+                ),
+            ]),
+        ),
         (
             "house",
             Json::obj([
@@ -502,6 +533,9 @@ pub fn schema() -> Json {
                     "26 houseClaim; the MINE the reward index has accrued to the account's EDGE; general lane",
                     "27 hearthGive amount:u128; ordinary MINE given to the Hearth; general lane",
                     "28 hearthTake; while the account is down against the house on the day, takes min(the expected cost it paid today, its net loss today) less what it took today, at most what the Hearth holds; general lane",
+                    "35 houseFund amount:u128; voluntary ordinary MINE backing for the EDGE house vault, draining queued claims FIFO; general lane",
+                    "36 fwdFund amount:u128; voluntary ordinary MINE backing for the NDF house vault, draining queued claims FIFO; general lane",
+                    "37 fwdHouseOpen id:u64 side:u8 margin:u128 maxProfit:u128; opens a capped-exposure house-backed NDF obligation; general lane",
                 ]
                 .into_iter()
                 .map(Json::from)
@@ -520,8 +554,11 @@ pub fn schema() -> Json {
                     "kk+account:32 -> version:u8 (1) authoriser:u8 (0: the owner the account is named by; 2: its written owners, which follow as count:u8 owners, then waiting:u8 (0 nothing, 1 add owner, 2 remove owner, 3 grant key:32 scope:u8 limit:u128 tips:u128 expires:u64) and, if something waits, lands:u64 by:owner) floor:u64 promptedDay:u64 promptedSpent:u128 promptedTipped:u128 spareEpoch:u64 spare:u32 keys:count*(key:32 scope:u8 limit:u128 tips:u128 expires:u64 nonce:u64 day:u64 spent:u128 tipped:u128 generalEpoch:u64 general:u32 prompted:bool)",
                     "kw+account:32 -> a waiting swap",
                     "kr+kind:u8+account:32 -> a day's rake by account",
+                    "kG -> the rule-bound MM rebalancing guard: window windowUsed totalActions totalVolumeMine ndfBuy ndfSell spotInventory venues",
                     "kg -> the kernel's globals",
-                    "kb -> the house: cash retained allocation won paid queueDebt:u128 queueHead queueTail:u64 openProfit:u128 nextRound:u64 dayWon dayLost:u128 closed:u64 eligibleEdge issuedEdge index carry committed claimed:u128 games:u32 hour:u64 hourProfit:u128 (the whole casino's A2)",
+                    "kb -> the house: cash retained allocation won paid queueDebt:u128 queueHead queueTail:u64 openProfit:u128 nextRound:u64 dayWon dayLost:u128 closed:u64 eligibleEdge issuedEdge index carry committed claimed:u128 games:u32 hour:u64 hourProfit:u128 status:u8",
+                    "kQ+entry:u64 -> a waiting NDF house winner: account:32 owed:u128 round:u64",
+                    "kO+id:u64 -> an open NDF house obligation: account:32 side:u8 contract:u32 margin:u128 maxProfit:u128 openedMs:u64",
                     "kq+round:u64 -> an open casino book's money: account:32 game:u32 stake mostStake maxProfit cost costFrac:u128 openedMs:u64 decided:bool shared:(0 | 1 id:u64) long:bool feed:u128, then for a book that joined a hand 1 hand:u64",
                     "ky+game:u32 -> a casino game's jackpot pool, apart from the house: feedBps reserveBps:u16 ceiling start:u128 end:(0 draw | 1 roll game:u32) balance reserve fed rolledIn won ended:u128 wins:u64 last:count*(account:32 fed:u128); a book feeding delta to it wins it with chance delta / (ceiling - balance)",
                     "kv+account:32 -> an account's casino day: day:u64 staked returned cost costFrac taken:u128; a leaf of another day than kb's closed counts as zero",

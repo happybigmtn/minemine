@@ -186,9 +186,9 @@ impl Brute {
 
     /// `dealer_must_draw` and `dealer_draw`, then `settle`.
     fn dealer(&mut self, s: &Shoe, hands: &[Hand], dealer: Vec<u8>) -> Pair {
-        let needs = hands.iter().any(|h| {
-            score(&h.cards).0 <= 21 && !natural(&h.cards, h.from_split)
-        });
+        let needs = hands
+            .iter()
+            .any(|h| score(&h.cards).0 <= 21 && !natural(&h.cards, h.from_split));
         if needs && score(&dealer).0 < 17 {
             let mut sum = Pair {
                 net: V::ZERO,

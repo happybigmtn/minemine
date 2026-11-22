@@ -361,6 +361,8 @@ fn kernel_key(key: &KernelKey) -> Vec<u8> {
         KernelKey::Forward => forward_key(),
         KernelKey::Position(id) => key2(b"kp", &id.0),
         KernelKey::Settled(contract) => key2(b"kz", &contract.to_be_bytes()),
+        KernelKey::FwdQueue(entry) => fwd_queue_key(*entry),
+        KernelKey::FwdObligation(id) => fwd_obligation_key(*id),
         KernelKey::HouseBank => house_bank_key(),
         KernelKey::HouseRound(id) => house_round_key(*id),
         KernelKey::HouseShared(id) => house_shared_key(*id),
@@ -396,13 +398,51 @@ fn kernel_key(key: &KernelKey) -> Vec<u8> {
             rest.extend_from_slice(&w.to_be_bytes());
             biz_key(*b, b'w', &rest)
         }
+        KernelKey::PerpMarket(p) => perp_key(b'm', &p.0.to_be_bytes()),
+        KernelKey::PerpPosition(b, n) => {
+            let mut rest = b.0.to_be_bytes().to_vec();
+            rest.extend_from_slice(&n.to_be_bytes());
+            perp_key(b'p', &rest)
+        }
+        KernelKey::PerpOpen(m, c, sb, bound, n) => {
+            let mut rest = m.0.to_be_bytes().to_vec();
+            rest.extend_from_slice(&c.to_be_bytes());
+            rest.push(*sb);
+            rest.extend_from_slice(&bound.to_be_bytes());
+            rest.extend_from_slice(&n.to_be_bytes());
+            perp_key(b'i', &rest)
+        }
         KernelKey::BizMatch(b, p, m) => {
             let mut rest = p.0.to_be_bytes().to_vec();
             rest.extend_from_slice(&m.to_be_bytes());
             biz_key(*b, b'm', &rest)
         }
+        KernelKey::SpotPool(a) => spot_key(*a, b'p', &[]),
+        KernelKey::SpotLp(a, id) => spot_key(*a, b'l', &id.0),
+        KernelKey::SpotLimit(a, id) => spot_key(*a, b'o', &id.0),
+        KernelKey::MmGuard => mm_guard_key(),
         KernelKey::Globals => b"kg".to_vec(),
     }
+}
+
+/// The key of a drop-token spot market leaf: `kS`, a 5-byte asset tag (`0` + four zero bytes for
+/// `Edge`, `1` + big-endian `BusinessId` for `Biz`), a kind byte (`p` pool, `l` LP shares, `o`
+/// resting limit order), and the leaf's own key.
+pub fn spot_key(asset: mine_kernel::SpotAsset, kind: u8, rest: &[u8]) -> Vec<u8> {
+    let mut k = b"kS".to_vec();
+    match asset {
+        mine_kernel::SpotAsset::Edge => {
+            k.push(0);
+            k.extend_from_slice(&[0u8; 4]);
+        }
+        mine_kernel::SpotAsset::Biz(b) => {
+            k.push(1);
+            k.extend_from_slice(&b.0.to_be_bytes());
+        }
+    }
+    k.push(kind);
+    k.extend_from_slice(rest);
+    k
 }
 
 /// The key of a business pool's leaf: `kl`, the pool's id, a kind byte, and the leaf's own key
@@ -410,6 +450,15 @@ fn kernel_key(key: &KernelKey) -> Vec<u8> {
 pub fn biz_key(business: mine_kernel::BusinessId, kind: u8, rest: &[u8]) -> Vec<u8> {
     let mut k = b"kl".to_vec();
     k.extend_from_slice(&business.0.to_be_bytes());
+    k.push(kind);
+    k.extend_from_slice(rest);
+    k
+}
+
+/// The key of a PERP product leaf: `ku`, a kind byte and the leaf's own key — the product's
+/// own namespace, never the pool's `kl` (PERP-PRODUCT §3, `docs/build/NODE.md`).
+pub fn perp_key(kind: u8, rest: &[u8]) -> Vec<u8> {
+    let mut k = b"ku".to_vec();
     k.push(kind);
     k.extend_from_slice(rest);
     k
@@ -439,6 +488,8 @@ fn kernel_leaf(k: &Kernel, key: &KernelKey) -> Option<Vec<u8>> {
         KernelKey::Forward => k.params.forward.on().then(|| kcodec::forward(k)),
         KernelKey::Position(id) => k.positions.get(id).map(kcodec::position),
         KernelKey::Settled(contract) => k.settled.get(contract).map(kcodec::settled),
+        KernelKey::FwdQueue(entry) => k.fwd_queue.get(entry).map(kcodec::house_queued),
+        KernelKey::FwdObligation(id) => k.fwd_obligations.get(id).map(kcodec::fwd_obligation),
         KernelKey::HouseBank => Some(kcodec::house_bank(&k.house)),
         KernelKey::HouseRound(id) => k.house_rounds.get(id).map(kcodec::house_round),
         KernelKey::HouseShared(id) => k.house_shared.get(id).map(kcodec::house_shared),
@@ -456,21 +507,17 @@ fn kernel_leaf(k: &Kernel, key: &KernelKey) -> Option<Vec<u8>> {
         }
         KernelKey::BizQueue(b, n) => k.biz_queue.get(&(*b, *n)).map(kcodec::biz_queued),
         KernelKey::BizClaim(b, n) => k.biz_claims.get(&(*b, *n)).map(kcodec::biz_funded),
-        KernelKey::BizAccount(b, id) => {
-            k.biz_accounts.get(&(*b, *id)).map(kcodec::biz_holder)
-        }
-        KernelKey::BizPending(b, p) => {
-            k.biz_pending.get(&(*b, *p)).map(|v| kcodec::amount_leaf(*v))
-        }
-        KernelKey::BizClose(b, p) => {
-            k.biz_closes.get(&(*b, *p)).map(|v| kcodec::amount_leaf(*v))
-        }
-        KernelKey::BizProduct(b, p) => {
-            k.biz_products.get(&(*b, *p)).map(kcodec::biz_product)
-        }
-        KernelKey::BizExposure(b, p) => {
-            k.biz_exposure.get(&(*b, *p)).map(|v| kcodec::amount_leaf(*v))
-        }
+        KernelKey::BizAccount(b, id) => k.biz_accounts.get(&(*b, *id)).map(kcodec::biz_holder),
+        KernelKey::BizPending(b, p) => k
+            .biz_pending
+            .get(&(*b, *p))
+            .map(|v| kcodec::amount_leaf(*v)),
+        KernelKey::BizClose(b, p) => k.biz_closes.get(&(*b, *p)).map(|v| kcodec::amount_leaf(*v)),
+        KernelKey::BizProduct(b, p) => k.biz_products.get(&(*b, *p)).map(kcodec::biz_product),
+        KernelKey::BizExposure(b, p) => k
+            .biz_exposure
+            .get(&(*b, *p))
+            .map(|v| kcodec::amount_leaf(*v)),
         KernelKey::BizPayable(b, y) => k
             .biz_payables
             .get(&(*b, *y))
@@ -480,11 +527,24 @@ fn kernel_leaf(k: &Kernel, key: &KernelKey) -> Option<Vec<u8>> {
             .biz_windows
             .get(&(*b, *p, *w))
             .map(|v| kcodec::amount_leaf(*v)),
-        KernelKey::BizMatch(b, p, m) => {
-            k.biz_matches.get(&(*b, *p, *m)).map(kcodec::biz_match)
-        }
+        KernelKey::PerpMarket(p) => k.perp_markets.get(p).map(kcodec::perp_market),
+        KernelKey::PerpPosition(b, n) => k.perp_positions.get(&(*b, *n)).map(kcodec::perp_position),
+        KernelKey::PerpOpen(m, c, sb, bound, n) => k
+            .perp_open
+            .get(&(*m, *c, *sb, *bound, *n))
+            .map(kcodec::perp_open),
+        KernelKey::BizMatch(b, p, m) => k.biz_matches.get(&(*b, *p, *m)).map(kcodec::biz_match),
+        KernelKey::SpotPool(a) => k.spot_pools.get(a).map(kcodec::spot_pool),
+        KernelKey::SpotLp(a, id) => k.spot_lp.get(&(*a, *id)).map(|v| kcodec::amount_leaf(*v)),
+        KernelKey::SpotLimit(a, id) => k.spot_limits.get(&(*a, *id)).map(kcodec::spot_limit),
+        KernelKey::MmGuard => Some(kcodec::mm_guard(&k.mm_guard)),
         KernelKey::Globals => Some(kcodec::globals(k)),
     }
+}
+
+/// The key of the rule-bound MM rebalancing guard's leaf (`State::mm_guard`, D-307).
+pub fn mm_guard_key() -> Vec<u8> {
+    b"kG".to_vec()
 }
 
 /// The key of the house bank's leaf (`docs/build/HOUSE-API.md`).
@@ -562,6 +622,16 @@ pub fn position_key(account: &Key) -> Vec<u8> {
 /// The key of a settled contract's leaf.
 pub fn settled_key(contract: u32) -> Vec<u8> {
     key2(b"kz", &contract.to_be_bytes())
+}
+
+/// The key of a waiting NDF house winner's leaf, by its FIFO queue entry.
+pub fn fwd_queue_key(entry: u64) -> Vec<u8> {
+    key2(b"kQ", &entry.to_be_bytes())
+}
+
+/// The key of an open NDF house obligation's leaf, by its obligation id.
+pub fn fwd_obligation_key(id: u64) -> Vec<u8> {
+    key2(b"kO", &id.to_be_bytes())
 }
 
 /// The draw the kernel is handed with a block (`BlockInputs::seed`), from which the forward's
@@ -684,6 +754,29 @@ fn chain_input(w: &mut Writer, input: &ChainInput) {
             w.u32(business.0);
             kcodec::pool_admin(w, call);
         }
+        ChainInput::HouseWindDown => w.u8(7),
+        ChainInput::HouseRetire => w.u8(8),
+        ChainInput::FwdWindDown => w.u8(9),
+        ChainInput::FwdRetire => w.u8(10),
+        ChainInput::SpotCreatePool {
+            asset,
+            fee_bps,
+            holder_fee_bps,
+        } => {
+            w.u8(11);
+            kcodec::spot_asset(w, *asset);
+            w.u32(*fee_bps);
+            w.u32(*holder_fee_bps);
+        }
+        ChainInput::Perp { call } => {
+            w.u8(12);
+            kcodec::perp_call(w, call);
+        }
+        ChainInput::MmRebalance { venue, max_mine } => {
+            w.u8(13);
+            kcodec::mm_venue(w, *venue);
+            w.u128(*max_mine);
+        }
     }
 }
 
@@ -720,6 +813,22 @@ fn read_chain_input(r: &mut Reader<'_>) -> Option<ChainInput> {
         6 => ChainInput::PoolAdmin {
             business: mine_kernel::BusinessId(r.u32()?),
             call: Box::new(kcodec::read_pool_admin(r)?),
+        },
+        7 => ChainInput::HouseWindDown,
+        8 => ChainInput::HouseRetire,
+        9 => ChainInput::FwdWindDown,
+        10 => ChainInput::FwdRetire,
+        11 => ChainInput::SpotCreatePool {
+            asset: kcodec::read_spot_asset(r)?,
+            fee_bps: r.u32()?,
+            holder_fee_bps: r.u32()?,
+        },
+        12 => ChainInput::Perp {
+            call: Box::new(kcodec::read_perp_call(r)?),
+        },
+        13 => ChainInput::MmRebalance {
+            venue: kcodec::read_mm_venue(r)?,
+            max_mine: r.u128()?,
         },
         _ => return None,
     })
@@ -984,33 +1093,29 @@ impl Chain {
             (
                 Call::Kernel(_) | Call::Enter { .. } | Call::AddOwner { .. } | Call::HouseBet(_),
                 Some(key),
-            ) => self
-                .kernel
-                .keys
-                .get(&AccountId(*signer))
-                .map_or(0, |ring| {
-                    let key = AccountId(*key);
-                    match ring.get(&key) {
-                        Some(live) => live.nonce,
-                        // A grant whose height has come but that is not written into the ring
-                        // yet is written there, at the floor, by the key's first counted
-                        // transaction (`owners::settle`); as `key_may` honours it, so must
-                        // this, or the nonce it gives is refused.
-                        None => match ring.due_grant(self.head.height + 1) {
-                            Some(grant)
-                                if grant.key == key
-                                    && ring.has_room(
-                                        &key,
-                                        self.head.height + 1,
-                                        self.kernel.params.keys_most as usize,
-                                    ) =>
-                            {
-                                ring.floor
-                            }
-                            _ => 0,
-                        },
-                    }
-                }),
+            ) => self.kernel.keys.get(&AccountId(*signer)).map_or(0, |ring| {
+                let key = AccountId(*key);
+                match ring.get(&key) {
+                    Some(live) => live.nonce,
+                    // A grant whose height has come but that is not written into the ring
+                    // yet is written there, at the floor, by the key's first counted
+                    // transaction (`owners::settle`); as `key_may` honours it, so must
+                    // this, or the nonce it gives is refused.
+                    None => match ring.due_grant(self.head.height + 1) {
+                        Some(grant)
+                            if grant.key == key
+                                && ring.has_room(
+                                    &key,
+                                    self.head.height + 1,
+                                    self.kernel.params.keys_most as usize,
+                                ) =>
+                        {
+                            ring.floor
+                        }
+                        _ => 0,
+                    },
+                }
+            }),
             _ => self.registry.nonce_of(signer),
         }
     }
@@ -1377,11 +1482,12 @@ impl Chain {
                 .iter()
                 .map(|(b, p)| (biz_key(*b, b'l', &[]), kcodec::biz_pool(p))),
         );
-        out.extend(
-            k.biz_obligations
-                .iter()
-                .map(|((b, n), o)| (biz_key(*b, b'o', &n.to_be_bytes()), kcodec::biz_obligation(o))),
-        );
+        out.extend(k.biz_obligations.iter().map(|((b, n), o)| {
+            (
+                biz_key(*b, b'o', &n.to_be_bytes()),
+                kcodec::biz_obligation(o),
+            )
+        }));
         out.extend(
             k.biz_queue
                 .iter()
@@ -1407,16 +1513,18 @@ impl Chain {
                 .iter()
                 .map(|((b, p), v)| (biz_key(*b, b'd', &p.to_be_bytes()), kcodec::amount_leaf(*v))),
         );
-        out.extend(
-            k.biz_products
-                .iter()
-                .map(|((b, p), e)| (biz_key(*b, b'p', &p.0.to_be_bytes()), kcodec::biz_product(e))),
-        );
-        out.extend(
-            k.biz_exposure
-                .iter()
-                .map(|((b, p), v)| (biz_key(*b, b'x', &p.0.to_be_bytes()), kcodec::amount_leaf(*v))),
-        );
+        out.extend(k.biz_products.iter().map(|((b, p), e)| {
+            (
+                biz_key(*b, b'p', &p.0.to_be_bytes()),
+                kcodec::biz_product(e),
+            )
+        }));
+        out.extend(k.biz_exposure.iter().map(|((b, p), v)| {
+            (
+                biz_key(*b, b'x', &p.0.to_be_bytes()),
+                kcodec::amount_leaf(*v),
+            )
+        }));
         out.extend(k.biz_payables.iter().map(|((b, y), v)| {
             let mut rest = vec![y.kind];
             rest.extend_from_slice(&y.id);
@@ -1432,11 +1540,45 @@ impl Chain {
             rest.extend_from_slice(&w.to_be_bytes());
             (biz_key(*b, b'w', &rest), kcodec::amount_leaf(*v))
         }));
+        out.extend(
+            k.perp_markets
+                .iter()
+                .map(|(p, m)| (perp_key(b'm', &p.0.to_be_bytes()), kcodec::perp_market(m))),
+        );
+        out.extend(k.perp_positions.iter().map(|((b, n), x)| {
+            let mut rest = b.0.to_be_bytes().to_vec();
+            rest.extend_from_slice(&n.to_be_bytes());
+            (perp_key(b'p', &rest), kcodec::perp_position(x))
+        }));
+        out.extend(k.perp_open.iter().map(|(key, v)| {
+            let mut rest = key.0 .0.to_be_bytes().to_vec();
+            rest.extend_from_slice(&key.1.to_be_bytes());
+            rest.push(key.2);
+            rest.extend_from_slice(&key.3.to_be_bytes());
+            rest.extend_from_slice(&key.4.to_be_bytes());
+            (perp_key(b'i', &rest), kcodec::perp_open(v))
+        }));
         out.extend(k.biz_matches.iter().map(|((b, p, n), m)| {
             let mut rest = p.0.to_be_bytes().to_vec();
             rest.extend_from_slice(&n.to_be_bytes());
             (biz_key(*b, b'm', &rest), kcodec::biz_match(m))
         }));
+        out.extend(
+            k.spot_pools
+                .iter()
+                .map(|(a, p)| (spot_key(*a, b'p', &[]), kcodec::spot_pool(p))),
+        );
+        out.extend(
+            k.spot_lp
+                .iter()
+                .map(|((a, id), v)| (spot_key(*a, b'l', &id.0), kcodec::amount_leaf(*v))),
+        );
+        out.extend(
+            k.spot_limits
+                .iter()
+                .map(|((a, id), l)| (spot_key(*a, b'o', &id.0), kcodec::spot_limit(l))),
+        );
+        out.push((mm_guard_key(), kcodec::mm_guard(&k.mm_guard)));
         for key in self.houses.leaf_keys() {
             if let Some(value) = self.houses.leaf(&key) {
                 out.push((house_key(&key), value));
@@ -1454,6 +1596,16 @@ impl Chain {
             k.settled
                 .iter()
                 .map(|(c, x)| (settled_key(*c), kcodec::settled(x))),
+        );
+        out.extend(
+            k.fwd_queue
+                .iter()
+                .map(|(e, q)| (fwd_queue_key(*e), kcodec::house_queued(q))),
+        );
+        out.extend(
+            k.fwd_obligations
+                .iter()
+                .map(|(id, o)| (fwd_obligation_key(*id), kcodec::fwd_obligation(o))),
         );
         for key in self.tables.leaf_keys() {
             if let Some(value) = self.tables.leaf(&key) {
@@ -1523,6 +1675,14 @@ impl Chain {
                 .settled
                 .get(&u32::from_be_bytes(rest.try_into().ok()?))
                 .map(kcodec::settled),
+            [b'k', b'Q', rest @ ..] => k
+                .fwd_queue
+                .get(&u64::from_be_bytes(rest.try_into().ok()?))
+                .map(kcodec::house_queued),
+            [b'k', b'O', rest @ ..] => k
+                .fwd_obligations
+                .get(&u64::from_be_bytes(rest.try_into().ok()?))
+                .map(kcodec::fwd_obligation),
             [b'k', b'k', rest @ ..] => k.keys.get(&account(rest)?).map(kcodec::keys),
             [b'k', b'r', kind, rest @ ..] => {
                 let r = &k.revenue;
@@ -1534,6 +1694,7 @@ impl Chain {
                 map.get(&account(rest)?).map(|v| v.to_be_bytes().to_vec())
             }
             [b'k', b'g'] => Some(kcodec::globals(k)),
+            [b'k', b'G'] => Some(kcodec::mm_guard(&k.mm_guard)),
             [b'k', b'b'] => Some(kcodec::house_bank(&k.house)),
             [b'k', b'q', rest @ ..] => k
                 .house_rounds
@@ -1601,22 +1762,27 @@ impl Chain {
                         .map(|v| kcodec::amount_leaf(*v)),
                     b'p' if tail.len() == 4 => k
                         .biz_products
-                        .get(&(b, mine_kernel::ProductId(u32::from_be_bytes(
-                            tail.try_into().ok()?,
-                        ))))
+                        .get(&(
+                            b,
+                            mine_kernel::ProductId(u32::from_be_bytes(tail.try_into().ok()?)),
+                        ))
                         .map(kcodec::biz_product),
                     b'x' if tail.len() == 4 => k
                         .biz_exposure
-                        .get(&(b, mine_kernel::ProductId(u32::from_be_bytes(
-                            tail.try_into().ok()?,
-                        ))))
+                        .get(&(
+                            b,
+                            mine_kernel::ProductId(u32::from_be_bytes(tail.try_into().ok()?)),
+                        ))
                         .map(|v| kcodec::amount_leaf(*v)),
                     b'y' if tail.len() == 33 => k
                         .biz_payables
-                        .get(&(b, mine_kernel::biz::PayeeRef {
-                            kind: tail[0],
-                            id: tail[1..].try_into().ok()?,
-                        }))
+                        .get(&(
+                            b,
+                            mine_kernel::biz::PayeeRef {
+                                kind: tail[0],
+                                id: tail[1..].try_into().ok()?,
+                            },
+                        ))
                         .map(|v| kcodec::amount_leaf(*v)),
                     b'r' if tail.len() == 12 => k
                         .biz_receipts
@@ -1632,9 +1798,7 @@ impl Chain {
                         .biz_windows
                         .get(&(
                             b,
-                            mine_kernel::ProductId(u32::from_be_bytes(
-                                tail[..4].try_into().ok()?,
-                            )),
+                            mine_kernel::ProductId(u32::from_be_bytes(tail[..4].try_into().ok()?)),
                             u64::from_be_bytes(tail[4..].try_into().ok()?),
                         ))
                         .map(|v| kcodec::amount_leaf(*v)),
@@ -1642,15 +1806,63 @@ impl Chain {
                         .biz_matches
                         .get(&(
                             b,
-                            mine_kernel::ProductId(u32::from_be_bytes(
-                                tail[..4].try_into().ok()?,
-                            )),
+                            mine_kernel::ProductId(u32::from_be_bytes(tail[..4].try_into().ok()?)),
                             u64::from_be_bytes(tail[4..].try_into().ok()?),
                         ))
                         .map(kcodec::biz_match),
                     _ => None,
                 }
             }
+            [b'k', b'S', rest @ ..] if rest.len() >= 6 => {
+                let asset = match rest[0] {
+                    0 if rest[1..5] == [0; 4] => mine_kernel::SpotAsset::Edge,
+                    1 => mine_kernel::SpotAsset::Biz(mine_kernel::BusinessId(u32::from_be_bytes(
+                        rest[1..5].try_into().ok()?,
+                    ))),
+                    _ => return None,
+                };
+                let tail = &rest[6..];
+                match rest[5] {
+                    b'p' if tail.is_empty() => k.spot_pools.get(&asset).map(kcodec::spot_pool),
+                    b'l' if tail.len() == 32 => k
+                        .spot_lp
+                        .get(&(asset, account(tail)?))
+                        .map(|v| kcodec::amount_leaf(*v)),
+                    b'o' if tail.len() == 32 => k
+                        .spot_limits
+                        .get(&(asset, account(tail)?))
+                        .map(kcodec::spot_limit),
+                    _ => None,
+                }
+            }
+            [b'k', b'u', kind, rest @ ..] => match (kind, rest.len()) {
+                (b'm', 4) => k
+                    .perp_markets
+                    .get(&mine_kernel::ProductId(u32::from_be_bytes(
+                        rest.try_into().ok()?,
+                    )))
+                    .map(kcodec::perp_market),
+                (b'p', 12) => k
+                    .perp_positions
+                    .get(&(
+                        mine_kernel::BusinessId(u32::from_be_bytes(rest[..4].try_into().ok()?)),
+                        u64::from_be_bytes(rest[4..].try_into().ok()?),
+                    ))
+                    .map(kcodec::perp_position),
+                (b'i', 33) => {
+                    let bound = u128::from_be_bytes(rest[9..25].try_into().ok()?);
+                    k.perp_open
+                        .get(&(
+                            mine_kernel::ProductId(u32::from_be_bytes(rest[..4].try_into().ok()?)),
+                            u32::from_be_bytes(rest[4..8].try_into().ok()?),
+                            rest[8],
+                            bound,
+                            u64::from_be_bytes(rest[25..].try_into().ok()?),
+                        ))
+                        .map(kcodec::perp_open)
+                }
+                _ => None,
+            },
             [b'B', rest @ ..] => self.houses.leaf(rest),
             [b'T', rest @ ..] => self.tables.leaf(rest),
             [b'R'] => Some(self.registry.encode()),

@@ -41,10 +41,11 @@
 //!   account, and what got away is owed, never more than the key earned honestly before.
 
 use crate::effect::{Effect, Refusal, Returned};
-use crate::num::{add, div_rem_wide, mul_div, mul_wide, part, Amount};
+use crate::num::{add, div_rem_wide, mul_div, mul_wide, part, sub, Amount};
 use crate::params::HouseParams;
-use crate::state::{EdgeAccount, Exposure, HouseBank, HouseRound, Queued, SharedRound, State};
+use crate::state::{EdgeAccount, Exposure, HouseBank, HouseRound, SharedRound, State};
 use crate::types::{AccountId, GameId};
+use crate::vault::{Vault, VaultSnapshot, VaultStatus};
 
 /// 10^18: the scale of the reward index and of every sub-unit remainder.
 pub const SCALE: u128 = 1_000_000_000_000_000_000;
@@ -71,17 +72,112 @@ pub fn game_bit(game: GameId) -> Option<u32> {
 
 /// Whether a casino game takes books now.
 pub fn is_on(s: &State, game: GameId) -> bool {
-    game_bit(game).is_some_and(|b| s.house.games & b != 0)
+    s.house.status.is_active() && game_bit(game).is_some_and(|b| s.house.games & b != 0)
 }
 
-/// The team switches a casino game on or off.
+/// Views the EDGE house bank through the shared bankruptcy-remote [`Vault`] interface.
+pub fn as_vault(bank: &HouseBank) -> Vault {
+    Vault {
+        allocation: bank.allocation,
+        backing: bank.cash,
+        income: bank.won,
+        paid: bank.paid,
+        distributed: bank.committed,
+        reserved: bank.open_profit,
+        queue_debt: bank.queue_debt,
+        queue_head: bank.queue_head,
+        queue_tail: bank.queue_tail,
+        status: bank.status,
+    }
+}
+
+/// Writes a mutated [`Vault`] back into the EDGE house bank.
+fn sync_vault(bank: &mut HouseBank, v: Vault) {
+    bank.allocation = v.allocation;
+    bank.cash = v.backing;
+    bank.won = v.income;
+    bank.paid = v.paid;
+    bank.committed = v.distributed;
+    bank.open_profit = v.reserved;
+    bank.queue_debt = v.queue_debt;
+    bank.queue_head = v.queue_head;
+    bank.queue_tail = v.queue_tail;
+    bank.status = v.status;
+}
+
+/// Read-only bankruptcy-remote telemetry snapshot of the EDGE house.
+pub fn vault_snapshot(s: &State) -> VaultSnapshot {
+    as_vault(&s.house).snapshot(&s.house_queue)
+}
+
+/// The team switches a casino game on or off. Re-enabling a game is refused once the house has
+/// begun winding down or retired.
 pub(crate) fn switch(s: &mut State, game: GameId, on: bool) -> Result<(), Refusal> {
     let bit = game_bit(game).ok_or(Refusal::HouseShut)?;
     if on {
+        if !s.house.status.is_active() {
+            return Err(Refusal::HouseShut);
+        }
         s.house.games |= bit;
     } else {
         s.house.games &= !bit;
     }
+    Ok(())
+}
+
+/// Irreversibly enters `WindingDown` (`Active -> WindingDown`): stops all new books while open
+/// rounds still settle and queued claims continue to drain in strict FIFO order.
+pub(crate) fn wind_down(s: &mut State, fx: &mut Vec<Effect>) -> Result<(), Refusal> {
+    let mut v = as_vault(&s.house);
+    v.wind_down(Refusal::HouseShut)?;
+    sync_vault(&mut s.house, v);
+    fx.push(Effect::HouseWindDown);
+    Ok(())
+}
+
+/// Irreversibly enters `Retired` (`WindingDown -> Retired`) once all open books have settled.
+/// Allowed even when `queue_debt > 0`; queued claims stay permanently recorded and payable FIFO.
+pub(crate) fn retire(s: &mut State, fx: &mut Vec<Effect>) -> Result<(), Refusal> {
+    let mut v = as_vault(&s.house);
+    v.retire(s.house_rounds.is_empty(), Refusal::HouseShut)?;
+    sync_vault(&mut s.house, v);
+    fx.push(Effect::HouseRetired);
+    Ok(())
+}
+
+/// Voluntary ordinary MINE contribution into the EDGE house backing: pays queued claims in strict
+/// FIFO order first, then grows free house cash. Works in `Active`, `WindingDown`, and `Retired`.
+pub(crate) fn fund(
+    s: &mut State,
+    who: AccountId,
+    amount: Amount,
+    fx: &mut Vec<Effect>,
+) -> Result<(), Refusal> {
+    if amount == 0 {
+        return Err(Refusal::ZeroAmount);
+    }
+    if s.is_service_key(&who) {
+        return Err(Refusal::NotAllowed);
+    }
+    s.debit(who, amount)?;
+    let mut v = as_vault(&s.house);
+    let mut payouts = Vec::new();
+    v.fund(amount, &mut s.house_queue, |entry, account, paid| {
+        payouts.push((entry, account, paid));
+    });
+    sync_vault(&mut s.house, v);
+    for (entry, account, paid) in payouts {
+        s.credit_winnings(account, paid);
+        fx.push(Effect::HouseQueuePaid {
+            entry,
+            account,
+            amount: paid,
+        });
+    }
+    fx.push(Effect::HouseFunded {
+        account: who,
+        amount,
+    });
     Ok(())
 }
 
@@ -91,6 +187,7 @@ pub(crate) fn genesis(s: &mut State) {
     s.house.cash = a;
     s.house.allocation = a;
     s.house.games = s.params.house.games;
+    s.house.status = VaultStatus::Active;
 }
 
 /// House equity E: house cash less queue debt, at least zero (a negative E is in the first tier).
@@ -518,32 +615,21 @@ fn close_exposure(s: &mut State, round: &HouseRound) {
 }
 
 /// House cash grew: the queue is paid from it first, oldest entry first, the head in part if
-/// need be (EDGE-1 section 3.5).
+/// need be (EDGE-1 section 3.5; delegated to [`crate::vault::Vault::harvest`]).
 fn harvest(s: &mut State, fx: &mut Vec<Effect>) {
-    while s.house.queue_debt > 0 && s.house.cash > 0 {
-        let entry = s.house.queue_head;
-        let Some(mut q) = s.house_queue.get(&entry).copied() else {
-            // Unreachable: the debt is the entries' sum (`invariants.rs`).
-            s.house.queue_head += 1;
-            continue;
-        };
-        let pay = q.owed.min(s.house.cash);
-        s.house.cash -= pay;
-        s.house.paid = add(s.house.paid, pay);
-        s.house.queue_debt -= pay;
-        q.owed -= pay;
-        s.credit_winnings(q.account, pay);
+    let mut v = as_vault(&s.house);
+    let mut payouts = Vec::new();
+    v.harvest(&mut s.house_queue, |entry, account, pay| {
+        payouts.push((entry, account, pay));
+    });
+    sync_vault(&mut s.house, v);
+    for (entry, account, pay) in payouts {
+        s.credit_winnings(account, pay);
         fx.push(Effect::HouseQueuePaid {
             entry,
-            account: q.account,
+            account,
             amount: pay,
         });
-        if q.owed == 0 {
-            s.house_queue.remove(&entry);
-            s.house.queue_head += 1;
-        } else {
-            s.house_queue.insert(entry, q);
-        }
     }
 }
 
@@ -588,40 +674,38 @@ pub(crate) fn settle(
         give_hour_back(s, round.game, hour, round.max_profit);
     }
     let who = round.account;
-    // Principal first, from the locked stake. What a book pays is winnings, as a table's
-    // split is: a debt for a voided hour is paid from it first (decision 68).
-    s.credit_winnings(who, returned.min(round.stake));
-    let (mut paid, mut queued) = (0, 0);
-    if returned < round.stake {
-        let won = round.stake - returned;
-        s.house.cash = add(s.house.cash, won);
-        s.house.won = add(s.house.won, won);
-        s.house.day_won = add(s.house.day_won, won);
-        harvest(s, fx);
-    } else {
-        let profit = returned - round.stake;
-        s.house.day_lost = add(s.house.day_lost, profit);
-        if s.house.queue_debt == 0 {
-            paid = profit.min(s.house.cash);
-            s.house.cash -= paid;
-            s.house.paid = add(s.house.paid, paid);
-            s.credit_winnings(who, paid);
-        }
-        queued = profit - paid;
-        if queued > 0 {
-            let entry = s.house.queue_tail;
-            s.house.queue_tail += 1;
-            s.house.queue_debt = add(s.house.queue_debt, queued);
-            s.house_queue.insert(
-                entry,
-                Queued {
-                    account: who,
-                    owed: queued,
-                    round: id,
-                },
-            );
-        }
+    // Principal first, from the locked stake; profit from house backing or strict FIFO queue
+    // (`vault::Vault::settle_stake_first`). What a book pays is winnings, so a debt for a voided
+    // hour is paid from it first (decision 68).
+    let mut v = as_vault(&s.house);
+    let mut queue_payouts = Vec::new();
+    let settled = v.settle_stake_first(
+        who,
+        id,
+        round.stake,
+        returned,
+        &mut s.house_queue,
+        |entry, account, pay| queue_payouts.push((entry, account, pay)),
+    );
+    sync_vault(&mut s.house, v);
+    s.credit_winnings(who, settled.stake_returned);
+    if settled.house_won > 0 {
+        s.house.day_won = add(s.house.day_won, settled.house_won);
+    } else if returned > round.stake {
+        s.house.day_lost = add(s.house.day_lost, returned - round.stake);
     }
+    for (entry, account, pay) in queue_payouts {
+        s.credit_winnings(account, pay);
+        fx.push(Effect::HouseQueuePaid {
+            entry,
+            account,
+            amount: pay,
+        });
+    }
+    if settled.profit_paid > 0 {
+        s.credit_winnings(who, settled.profit_paid);
+    }
+    let (paid, queued) = (settled.profit_paid, settled.profit_queued);
     let edge = issue(s, who, round.cost, round.cost_frac);
     crate::hearth::count(s, who, round.stake, returned, round.cost, round.cost_frac);
     let jackpot = judged.map_or(0, |j| crate::jackpot::feed(s, id, &round, j, fx));
@@ -942,7 +1026,7 @@ fn close(s: &mut State, day: u64, first: bool, fx: &mut Vec<Effect>) {
     // the house earned nothing on still shares.
     crate::hearth::share(s, day, fx);
     let (mut house, mut stakers, mut holders, mut retained, mut step) = (earnings, 0, 0, 0, 0);
-    if s.house.queue_debt == 0 && earnings > 0 {
+    if as_vault(&s.house).may_distribute() && earnings > 0 {
         // The tiers fill the house from the equity the day began with: `equity` already holds
         // the day's earnings, and splitting from it would count them twice and pay out house
         // capital as if the house stood in a higher tier (CASINO-GRILL review). The floor's gate
@@ -1005,7 +1089,9 @@ pub(crate) fn claim(s: &mut State, who: AccountId, fx: &mut Vec<Effect>) -> Resu
     // What the index committed, less what was claimed, is the most any account can be paid: an
     // accrual past it (`accrue` saturating at `u128::MAX`) is reachable only through an index no
     // honest close produces, and pays what is left rather than panicking on `claimed > committed`.
-    let amount = a.accrued.min(s.house.committed.saturating_sub(s.house.claimed));
+    let amount = a
+        .accrued
+        .min(s.house.committed.saturating_sub(s.house.claimed));
     // A refused claim changes nothing, not even the account's checkpoint.
     if amount == 0 {
         return Err(Refusal::ZeroAmount);
@@ -1028,4 +1114,59 @@ pub fn edge_of(s: &State, who: &AccountId) -> EdgeAccount {
         .get(who)
         .map(|a| settled(a, s.house.index, &s.house_closes))
         .unwrap_or_default()
+}
+
+/// Settles `who` against the current reward index and locks `amount` eligible EDGE into dormant
+/// spot custody (leaving active `house.supply` so idle pool inventory never dilutes active holders).
+/// Pending EDGE is never touched.
+pub(crate) fn lock_edge_to_spot(
+    s: &mut State,
+    who: AccountId,
+    amount: Amount,
+) -> Result<(), Refusal> {
+    if amount == 0 {
+        return Err(Refusal::ZeroAmount);
+    }
+    let Some(raw) = s.house_edge.get(&who) else {
+        return Err(Refusal::Insufficient);
+    };
+    let mut a = settled(raw, s.house.index, &s.house_closes);
+    if a.eligible < amount {
+        return Err(Refusal::Insufficient);
+    }
+    a.eligible -= amount;
+    s.house.supply = sub(s.house.supply, amount);
+    s.house_edge.insert(who, a);
+    Ok(())
+}
+
+/// Settles `who` at the current reward index and returns `amount` dormant EDGE units from spot
+/// custody back into `who`'s eligible balance and active `house.supply`.
+pub(crate) fn unlock_edge_from_spot(s: &mut State, who: AccountId, amount: Amount) {
+    if amount == 0 {
+        return;
+    }
+    let mut a = s
+        .house_edge
+        .get(&who)
+        .map(|raw| settled(raw, s.house.index, &s.house_closes))
+        .unwrap_or(EdgeAccount {
+            checkpoint: s.house.index,
+            ..EdgeAccount::default()
+        });
+    a.eligible = add(a.eligible, amount);
+    s.house.supply = add(s.house.supply, amount);
+    s.house_edge.insert(who, a);
+}
+
+/// Credits MINE swap fees from the EDGE/MINE spot pool directly to the house's daily revenue
+/// (paying queued winners first, then flowing through the daily close to EDGE holders; 0% studio cut).
+pub(crate) fn credit_spot_fee(s: &mut State, fee: Amount, fx: &mut Vec<Effect>) {
+    if fee == 0 {
+        return;
+    }
+    s.house.cash = add(s.house.cash, fee);
+    s.house.won = add(s.house.won, fee);
+    s.house.day_won = add(s.house.day_won, fee);
+    harvest(s, fx);
 }

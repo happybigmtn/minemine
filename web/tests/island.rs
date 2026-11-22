@@ -84,8 +84,8 @@ fn a_buy_and_a_close_are_in_by_proven_state_and_receive_what_the_page_quoted() {
     let mut t = Trader::new();
     let block = t.next(Vec::new(), |_| {});
     assert_eq!(field(&block, &["faults"]).as_arr().unwrap().len(), 0);
-    // The forward of GDD 9.5, proven: it opens at 0.001 USDC a MINE with its floor at half,
-    // and a million MINE of sets in the pool.
+    // The forward of GDD 9.5 / D-304, proven: it opens at 0.001 USDC a MINE with its floor at
+    // half, and 350,000 MINE of sets in the pool (0.35× of the 100M Trade pool).
     let f = t.world.sim.chain.kernel.forward.clone();
     assert_eq!(
         amount(&block, &["island", "forward", "price"]),
@@ -98,8 +98,17 @@ fn a_buy_and_a_close_are_in_by_proven_state_and_receive_what_the_page_quoted() {
     );
     assert_eq!(
         amount(&block, &["island", "forward", "poolIn"]),
-        1_000_000 * MINE
+        350_000 * MINE
     );
+    assert_eq!(
+        field(&block, &["island", "forward", "vaultStatus"]).as_str(),
+        Some("active")
+    );
+    assert_eq!(
+        amount(&block, &["island", "forward", "reservedExposure"]),
+        350_000 * MINE
+    );
+    assert_eq!(amount(&block, &["island", "forward", "queueDebt"]), 0);
     assert_eq!(
         field(&block, &["island", "forward", "contract"]).as_int(),
         Some(1)
@@ -402,7 +411,9 @@ fn a_buy_in_waiting_for_a_seat_or_refused_still_leaves_the_market_proven() {
     assert_eq!(field(verdict, &["proven"]).as_bool(), Some(true));
     // The market was proven in that same block, and the buy-in is done waiting.
     assert!(
-        field(&block, &["island", "forward", "price"]).as_str().is_some(),
+        field(&block, &["island", "forward", "price"])
+            .as_str()
+            .is_some(),
         "{block:?}"
     );
     assert_eq!(t.page.0.watch().len(), 5);
@@ -415,12 +426,18 @@ fn a_buy_in_waiting_for_a_seat_or_refused_still_leaves_the_market_proven() {
     assert_eq!(field(verdict, &["ok"]).as_bool(), Some(true));
     assert_eq!(field(verdict, &["proven"]).as_bool(), Some(true));
     let watch = t.page.0.watch();
-    assert_eq!(watch.len(), 7, "account, hold, counters, and the market's four");
+    assert_eq!(
+        watch.len(),
+        7,
+        "account, hold, counters, and the market's four"
+    );
     assert!(watch.contains(&forward_key()) && watch.contains(&globals_key()));
     for _ in 0..3 {
         let block = t.next(Vec::new(), |_| {});
         assert!(
-            field(&block, &["island", "forward", "price"]).as_str().is_some(),
+            field(&block, &["island", "forward", "price"])
+                .as_str()
+                .is_some(),
             "{block:?}"
         );
     }

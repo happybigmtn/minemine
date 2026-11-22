@@ -409,8 +409,15 @@ impl Page {
                 None => Default::default(),
                 Some(b) => kcodec::read_house_exposure(b).ok_or("not an exposure leaf")?,
             };
-            let mut j =
-                limits_of(GameId(game), &params, &house, table, genesis_ms, epoch_ms, time_ms);
+            let mut j = limits_of(
+                GameId(game),
+                &params,
+                &house,
+                table,
+                genesis_ms,
+                epoch_ms,
+                time_ms,
+            );
             if let Json::Obj(ref mut m) = j {
                 m.insert("status".into(), Json::from("proven"));
                 m.insert("height".into(), Json::Int(h1 as i64));

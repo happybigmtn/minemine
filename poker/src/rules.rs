@@ -25,7 +25,7 @@ pub fn eval5(cards: [u8; 5]) -> Rank {
         ranks[(c / 4) as usize] += 1;
         suits[(c % 4) as usize] += 1;
     }
-    let flush = suits.iter().any(|&n| n == 5);
+    let flush = suits.contains(&5);
     // Straights: five distinct ranks in a row, ace low or high.
     let mut distinct: Vec<u32> = (0..13)
         .filter(|&r| ranks[r] > 0)

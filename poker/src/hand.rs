@@ -807,11 +807,11 @@ impl PokerHu {
                 .map_err(bad)?;
             s.tokens.insert((seat, pos), t);
             if let (Some(t0), Some(t1)) = (s.tokens.get(&(0, pos)), s.tokens.get(&(1, pos))) {
-                if s.revealed.get(&pos).is_none() {
+                if let std::collections::btree_map::Entry::Vacant(e) = s.revealed.entry(pos) {
                     let m = group::sub(&deck_[pos as usize].v, &group::add(t0, t1));
                     let card =
                         deck::card_index(&m).ok_or_else(|| bad("the decoded point is no card"))?;
-                    s.revealed.insert(pos, card);
+                    e.insert(card);
                 }
             }
         }
@@ -974,7 +974,7 @@ impl HandState {
             .filter_map(|p| self.revealed.get(&p).copied())
             .collect();
         let mut rank = [None; SEATS];
-        for seat in 0..SEATS {
+        for (seat, slot) in rank.iter_mut().enumerate() {
             if self.mucked[seat] {
                 continue;
             }
@@ -986,7 +986,7 @@ impl HandState {
                 let mut cards = [0u8; 7];
                 cards[..2].copy_from_slice(&holes);
                 cards[2..].copy_from_slice(&board);
-                rank[seat] = Some(crate::rules::eval7(cards));
+                *slot = Some(crate::rules::eval7(cards));
             }
         }
         self.terminal = Some(Terminal {

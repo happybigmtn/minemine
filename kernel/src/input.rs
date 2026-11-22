@@ -4,7 +4,8 @@
 use crate::num::Amount;
 use crate::state::Instructions;
 use crate::types::{
-    AccountId, Asset, BusinessId, GameId, Lobby, Owner, PlaceHolder, Side, TableId,
+    AccountId, Asset, BusinessId, GameId, Lobby, Owner, PlaceHolder, Side, SpotAsset, SpotSide,
+    TableId,
 };
 
 /// Which key the node found a transaction signed by. The kernel checks no signature: the node
@@ -303,6 +304,14 @@ pub enum TxBody {
         /// How much.
         amount: Amount,
     },
+    /// A PERP position verb (`docs/build/PERP-PRODUCT.md` §2): open, increase, reduce or
+    /// close a leveraged position on one of the product's listings. The margin it commits is
+    /// escrowed by the listing's business pool; every price the verb consumes is the
+    /// underlier's own mark or fixing. General lane.
+    Perp {
+        /// What it asks.
+        call: crate::perp::PerpUserCall,
+    },
     /// Permissionlessly push an accrued business-pool payable to its frozen custody owner
     /// (`docs/build/RAKE.md` D4, D-224 K8; `FwdPayOut` pattern).
     PoolPayPayable {
@@ -310,6 +319,79 @@ pub enum TxBody {
         business: BusinessId,
         /// The payee reference whose accrued balance is drained.
         payee: crate::biz::PayeeRef,
+    },
+    /// Voluntary ordinary MINE contribution into the EDGE house backing (`vault::Vault::fund`).
+    /// Pays any queued claims in strict FIFO order first; works even during wind-down or retirement.
+    HouseFund {
+        /// How much ordinary MINE to contribute.
+        amount: Amount,
+    },
+    /// Voluntary ordinary MINE contribution into the NDF house backing (`vault::Vault::fund`).
+    /// Pays any queued NDF claims in strict FIFO order first; works even during wind-down or retirement.
+    FwdFund {
+        /// How much ordinary MINE to contribute.
+        amount: Amount,
+    },
+    /// Open a house-backed NDF obligation: locks `margin` in escrow and reserves `max_profit`
+    /// up front against the NDF house vault's exposure caps (`docs/build/BANKRUPTCY-REMOTE.md`).
+    FwdHouseOpen {
+        /// Obligation number, at least `Forward::next_obligation`.
+        id: u64,
+        /// Direction of the position.
+        side: Side,
+        /// Isolated margin locked from the signer's ordinary MINE.
+        margin: Amount,
+        /// Worst-case profit above margin, frozen and reserved up front.
+        max_profit: Amount,
+    },
+    /// Deposit MINE and eligible drop tokens into a spot pool (`spot.rs`).
+    SpotAddLiquidity {
+        /// The drop token paired with MINE.
+        asset: SpotAsset,
+        /// Maximum ordinary MINE to deposit.
+        mine_amount: Amount,
+        /// Maximum eligible drop-token units to deposit.
+        token_amount: Amount,
+        /// Minimum LP redemption shares to accept.
+        min_lp: u128,
+    },
+    /// Burn LP redemption shares to withdraw pro-rata MINE and drop tokens (`spot.rs`).
+    SpotRemoveLiquidity {
+        /// The drop token paired with MINE.
+        asset: SpotAsset,
+        /// LP shares to burn.
+        lp_shares: u128,
+        /// Minimum MINE to receive.
+        min_mine: Amount,
+        /// Minimum drop-token units to receive.
+        min_token: Amount,
+    },
+    /// Queue a spot swap in this block's uniform-price batch (`spot.rs`).
+    SpotSwap {
+        /// The drop token paired with MINE.
+        asset: SpotAsset,
+        /// Whether selling MINE or selling the drop token.
+        side: SpotSide,
+        /// Exact input amount to sell.
+        amount: Amount,
+        /// Minimum net output accepted; if unmet, the swap refunds whole.
+        min_out: Amount,
+    },
+    /// Leave a resting limit order on a spot pool (`spot.rs`).
+    SpotSetLimit {
+        /// The drop token paired with MINE.
+        asset: SpotAsset,
+        /// Whether selling MINE or selling the drop token.
+        side: SpotSide,
+        /// Exact input amount escrowed.
+        amount: Amount,
+        /// Minimum net output accepted when triggered.
+        min_out: Amount,
+    },
+    /// Cancel a resting limit order on a spot pool and return its escrowed funds whole (`spot.rs`).
+    SpotCancelLimit {
+        /// The drop token paired with MINE.
+        asset: SpotAsset,
     },
 }
 
@@ -435,6 +517,15 @@ pub enum TableInput {
         /// What it asks.
         call: crate::biz::PoolCall,
     },
+    /// Settle an open house-backed NDF obligation (`docs/build/BANKRUPTCY-REMOTE.md`).
+    /// Returns `returned.min(margin)` immediately; losses drain the FIFO queue and unpaid profit
+    /// queues FIFO.
+    FwdHouseSettle {
+        /// The obligation number.
+        id: u64,
+        /// Gross return to the trader, margin included (at most `margin + max_profit`).
+        returned: Amount,
+    },
 }
 
 /// The house layer's draw for a settling book's jackpot pool (`jackpot.rs`), from the round's
@@ -555,6 +646,45 @@ pub enum ChainInput {
         business: BusinessId,
         /// What it asks.
         call: Box<crate::biz::PoolAdmin>,
+    },
+    /// Irreversibly begin winding down the EDGE house (`Active -> WindingDown`): stops all new
+    /// books while allowing open rounds to settle and queued claims to drain FIFO.
+    HouseWindDown,
+    /// Irreversibly retire the EDGE house (`WindingDown -> Retired`) once all open rounds have
+    /// settled. Allowed even with unpaid queued claims, which stay payable FIFO.
+    HouseRetire,
+    /// Irreversibly begin winding down the NDF house (`Active -> WindingDown`): stops new opens
+    /// and bank/depth risk while closes, claims, settlements, and FIFO queue drains keep running.
+    FwdWindDown,
+    /// Irreversibly retire the NDF house (`WindingDown -> Retired`) once no contract or
+    /// house obligation remains open. Allowed even with unpaid queued claims.
+    FwdRetire,
+    /// Open a drop-token spot market paired with ordinary MINE (`docs/build/TRADE-SPOT-MARKETS.md`).
+    /// Studio cut is hardcoded to 0; `holder_fee_bps <= fee_bps <= spot::MAX_FEE_BPS`.
+    SpotCreatePool {
+        /// The drop token traded against MINE.
+        asset: SpotAsset,
+        /// Total swap fee in basis points.
+        fee_bps: u32,
+        /// Share of `fee_bps` routed in MINE to the drop's holders (remainder stays for LPs).
+        holder_fee_bps: u32,
+    },
+    /// The PERP product's authority surface (`docs/build/PERP-PRODUCT.md` §7.2): admit a
+    /// leveraged listing through the underlier's admission battery, or re-admit a degraded
+    /// one. The kernel checks the gates; who raised the item is not kernel-checkable, as for
+    /// `PoolAdmin`.
+    Perp {
+        /// What it asks.
+        call: Box<crate::perp::PerpCall>,
+    },
+    /// Rule-bound market-maker rebalancing trade on a SPOT or NDF passive AMM (`mm_guard.rs`, D-307).
+    /// Enforces published deviation thresholds, counter-trend direction, cooldown, per-trade cap,
+    /// and per-window budget cap.
+    MmRebalance {
+        /// The passive AMM venue to rebalance.
+        venue: crate::mm_guard::MmVenue,
+        /// Maximum MINE to deploy in this rebalancing step (clamped to published caps).
+        max_mine: Amount,
     },
 }
 

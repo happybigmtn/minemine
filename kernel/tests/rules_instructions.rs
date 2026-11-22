@@ -190,7 +190,13 @@ fn of_a_mining_share_the_parts_set_are_staked_and_swapped_because_it_arrives_as_
     // What the account already held is not touched: only what arrived is divided.
     assert_eq!(c.mine_of(u(1)), 1_250 * MINE);
     assert_eq!(c.staked_of(u(1)), 500 * MINE);
-    assert_eq!(count(&effects, |e| matches!(e, Effect::BatchCleared { cleared: 1, .. })), 1);
+    assert_eq!(
+        count(&effects, |e| matches!(
+            e,
+            Effect::BatchCleared { cleared: 1, .. }
+        )),
+        1
+    );
     assert!(c.embers_of(u(1)) > 0);
     // It costs no transaction: the nonce is where the one instruction left it.
     assert_eq!(c.nonce_of(u(1)), 1);

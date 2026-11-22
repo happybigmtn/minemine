@@ -487,7 +487,11 @@ pub(crate) fn settle_pot(
         stakers,
     } = divide(pool, rake, split, p.dust_per_seat)?;
     let taken = add(add(burned, places), stakers);
-    if rake_by_seat.iter().try_fold(0u128, |s, r| s.checked_add(*r)) != Some(taken) {
+    if rake_by_seat
+        .iter()
+        .try_fold(0u128, |s, r| s.checked_add(*r))
+        != Some(taken)
+    {
         return Err(Refusal::SplitDoesNotAddUp);
     }
     let table = match s.tables.remove(&id) {

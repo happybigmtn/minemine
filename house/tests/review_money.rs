@@ -64,7 +64,11 @@ fn a_come_alone_comes_down_by_itself_after_a_short_wait() {
         };
         assert_eq!(returns, vec![stake]);
         assert_eq!(*outcome.last().unwrap(), SETTLE);
-        assert_eq!(g.settle(&bets, &outcome), Some(vec![stake]), "the record replays");
+        assert_eq!(
+            g.settle(&bets, &outcome),
+            Some(vec![stake]),
+            "the record replays"
+        );
     }
 }
 
@@ -217,7 +221,14 @@ fn a_catalogue_whose_struck_top_passes_the_cap_is_refused() {
     }];
     assert_eq!(round::quote_by(&Overcast, &long), Err("house/top-return"));
     // Its calm bet is unaffected.
-    assert!(round::quote_by(&Overcast, &[Bet { kind: 0, amount: MINE }]).is_ok());
+    assert!(round::quote_by(
+        &Overcast,
+        &[Bet {
+            kind: 0,
+            amount: MINE
+        }]
+    )
+    .is_ok());
     // Every game of this build passes.
     for g in mine_house::games::REGISTRY.0 {
         assert_eq!(rules::lightning_ok(*g), Ok(()), "{}", g.name());

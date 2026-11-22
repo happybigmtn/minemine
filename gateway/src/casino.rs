@@ -185,9 +185,7 @@ impl Casino {
             .unwrap()
             .iter()
             .filter(|e| {
-                game.map_or(true, |g| {
-                    e.get("game").and_then(Json::as_int) == Some(i64::from(g.0))
-                })
+                game.is_none_or(|g| e.get("game").and_then(Json::as_int) == Some(i64::from(g.0)))
             })
             .take(64)
             .cloned()
@@ -317,6 +315,10 @@ impl Casino {
             }
             limits
         });
+        let next_to_pay = k
+            .house_queue
+            .get(&head)
+            .map_or(Json::Null, |q| mine_house::view::queued(head, q, head));
         Json::obj([
             ("t", Json::from("house")),
             ("height", num(k.height)),
@@ -329,6 +331,7 @@ impl Casino {
             ("timeMs", num(k.time_ms)),
             ("queue", Json::Arr(queue.collect())),
             ("queued", num(k.house_queue.len())),
+            ("nextToPay", next_to_pay),
             ("games", Json::Arr(games.collect())),
             (
                 "closes",

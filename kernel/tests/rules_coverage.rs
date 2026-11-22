@@ -26,6 +26,8 @@ fn covered_by(why: Refusal) -> (&'static str, &'static str) {
     const HOUSE: &str = "rules_house.rs";
     const JACKPOT: &str = "rules_jackpot.rs";
     const BIZ: &str = "rules_biz.rs";
+    const SPOT: &str = "rules_spot.rs";
+    const PERP: &str = "rules_perp.rs";
     match why {
         Refusal::WrongHeight => (ACCOUNTS, "a_block_with_the_wrong_height_is_refused_whole"),
         Refusal::TimeWentBack => (ACCOUNTS, "a_block_whose_time_went_back_is_refused_whole"),
@@ -124,6 +126,10 @@ fn covered_by(why: Refusal) -> (&'static str, &'static str) {
         Refusal::FwdFault => (
             FORWARD,
             "a_sum_that_would_go_below_nothing_refuses_its_transaction_and_undoes_it_and_no_validator_stops",
+        ),
+        Refusal::FwdLimit => (
+            "bankruptcy_remote.rs",
+            "ndf_exposure_caps_and_trade_cap_refuse_over_limit",
         ),
         Refusal::GameSuspended => (
             TABLES,
@@ -254,12 +260,23 @@ fn covered_by(why: Refusal) -> (&'static str, &'static str) {
         Refusal::ObligationSettled => (BIZ, "settle_is_terminal"),
         Refusal::ConflictingReceipt => (BIZ, "two_indexers_one_fill"),
         Refusal::StalePolicy => (BIZ, "stale_policy_receipt_refused"),
+        Refusal::SpotPoolExists => (SPOT, "spot_pool_creation_gates_and_duplicates"),
+        Refusal::SpotSlippage => (SPOT, "spot_lp_slippage_and_removal_bounds"),
+        Refusal::PerpShut => (
+            PERP,
+            "a_stale_mark_stops_new_opens_and_follows_the_declared_policy",
+        ),
+        Refusal::PerpTerms => (PERP, "margin_sufficiency_refuses_undermargined_opens"),
+        Refusal::MmGuardBound => (
+            "trade_split.rs",
+            "mm_guard_respects_thresholds_cooldown_and_window_budget_caps",
+        ),
     }
 }
 
 /// Every refusal. `covered_by` keeps this honest: a variant missing here is still a compile error
 /// there, and the count below is checked against the kernel's own source.
-const ALL: [Refusal; 80] = [
+const ALL: [Refusal; 86] = [
     Refusal::WrongHeight,
     Refusal::TimeWentBack,
     Refusal::NoAccount,
@@ -290,6 +307,7 @@ const ALL: [Refusal; 80] = [
     Refusal::FwdUnmet,
     Refusal::FwdNoPosition,
     Refusal::FwdFault,
+    Refusal::FwdLimit,
     Refusal::SplitDoesNotAddUp,
     Refusal::StakingShut,
     Refusal::BadTerm,
@@ -340,6 +358,11 @@ const ALL: [Refusal; 80] = [
     Refusal::ObligationSettled,
     Refusal::ConflictingReceipt,
     Refusal::StalePolicy,
+    Refusal::SpotPoolExists,
+    Refusal::SpotSlippage,
+    Refusal::PerpShut,
+    Refusal::PerpTerms,
+    Refusal::MmGuardBound,
 ];
 
 /// The text of one test function in a test file: from its `fn` line to the next line that is a

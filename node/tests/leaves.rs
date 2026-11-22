@@ -10,24 +10,30 @@
 //! The list cannot fall behind the kernel. Each struct of the kernel's state is taken apart
 //! here with every field named and no `..`, so a field the kernel gains does not compile until
 //! it is given a change below, or is named as not a leaf with the reason.
+use mine_kernel::spot::{SpotLimit, SpotPool};
 use mine_kernel::{
     biz::{
-        AssetKind, AttributionFormat, Cadence, ClaimStyle, CompartmentId, CustodyEntry,
-        CustodyMap, DistributionRule, EligibilityRule, EmergencyRights, FundedClaim,
-        GatesEvidence, HolderAccount, IssuanceBasis, IssuanceCurve, IssuanceRule,
-        IssuanceTiming, IssueRem, Lifecycle, MatchRake, Obligation, OwnershipAsset, PayeeRef,
-        PoolAuthority, PoolLedger, PoolManifest, PoolQueued, PoolState, ProductEntry,
-        ProductRegistry, RakeAttribution, Rate, Receipt, ReceiptKey, RegistryRule,
-        RevenueSource, RiskPolicy, ShareRule, TierEdge,
+        AssetKind, AttributionFormat, Cadence, ClaimStyle, CompartmentId, CustodyEntry, CustodyMap,
+        DistributionRule, EligibilityRule, EmergencyRights, FundedClaim, GatesEvidence,
+        HolderAccount, IssuanceBasis, IssuanceCurve, IssuanceRule, IssuanceTiming, IssueRem,
+        Lifecycle, MatchRake, Obligation, OwnershipAsset, PayeeRef, PoolAuthority, PoolLedger,
+        PoolManifest, PoolQueued, PoolState, ProductEntry, ProductRegistry, RakeAttribution, Rate,
+        Receipt, ReceiptKey, RegistryRule, RevenueSource, RiskPolicy, ShareRule, TierEdge,
     },
+    perp::{PayoutConvention, PerpIssuance, PerpMarket, PerpPosition, PerpRules, PerpUnderlier},
     state::{
         Bank, DayBudgets, Ending, Hold, Ladder, LaneUse, Mining, Notice, Opened, Pool, Revenue,
         Seat, Session, Share, Supply, Table, Waiting,
     },
+    underlier::{
+        AdmissionRecord, DailySample, FillSide, GapSamples, HeadQuote, LiabilityBound,
+        ListingState, Mark, MarkTransform, NdfManifest, StaleLiqPolicy,
+    },
     Account, AccountId, Asset, Authoriser, BusinessId, Change, DayTally, EdgeAccount, EmberRule,
-    Exposure, Forward, FwdBank, GameId, Hearth, HouseBank, HouseRound, Instructions, JackpotPool,
-    KeyRing, Lobby, Payee, PlaceHolder, PoolEnd, PoolTerms, Position, ProductId, Queued,
-    RuleAccount, SessionKey, Settled, SharedRound, Stake, State, TableId, TableKind, MINE,
+    Exposure, Forward, FwdBank, FwdObligation, GameId, Hearth, HouseBank, HouseRound, Instructions,
+    JackpotPool, KeyRing, Lobby, MmGuardState, MmVenue, MmVenueState, Payee, PlaceHolder, PoolEnd,
+    PoolTerms, Position, ProductId, Queued, RuleAccount, SessionKey, Settled, SharedRound, Side,
+    SpotAsset, SpotSide, Stake, State, TableId, TableKind, VaultStatus, MINE,
 };
 use mine_node::{exec::Chain, kstate::KernelBytes, local::Local};
 
@@ -57,8 +63,15 @@ fn a(n: u8) -> AccountId {
 const LOBBY: Lobby = Lobby { tier: 1, room: 0 };
 const BIZ: BusinessId = BusinessId(7);
 const PROD: ProductId = ProductId(3);
-const PAYEE: PayeeRef = PayeeRef { kind: 1, id: [9; 32] };
-const RKEY: ReceiptKey = ReceiptKey { business: BIZ, product: PROD, activity: 5 };
+const PAYEE: PayeeRef = PayeeRef {
+    kind: 1,
+    id: [9; 32],
+};
+const RKEY: ReceiptKey = ReceiptKey {
+    business: BIZ,
+    product: PROD,
+    activity: 5,
+};
 
 fn account(s: &mut State) -> &mut Account {
     s.accounts.get_mut(&a(1)).unwrap()
@@ -359,6 +372,25 @@ fn populated() -> Chain {
         },
     );
     s.forward.prices.push(1_000_000_000);
+    s.fwd_queue.insert(
+        2,
+        Queued {
+            account: a(22),
+            owed: 11,
+            round: 3,
+        },
+    );
+    s.fwd_obligations.insert(
+        4,
+        FwdObligation {
+            account: a(23),
+            side: Side::Buy,
+            contract: 1,
+            margin: 5 * MINE,
+            max_profit: 10 * MINE,
+            opened_ms: 99,
+        },
+    );
     s.biz_pools.insert(
         BIZ,
         PoolLedger {
@@ -393,11 +425,19 @@ fn populated() -> Chain {
     );
     s.biz_queue.insert(
         (BIZ, 0),
-        PoolQueued { account: a(2), owed: 3, obligation: 5 },
+        PoolQueued {
+            account: a(2),
+            owed: 3,
+            obligation: 5,
+        },
     );
     s.biz_claims.insert(
         (BIZ, 0),
-        FundedClaim { account: a(3), owed: 4, obligation: 6 },
+        FundedClaim {
+            account: a(3),
+            owed: 4,
+            obligation: 6,
+        },
     );
     s.biz_accounts.insert(
         (BIZ, a(1)),
@@ -466,7 +506,133 @@ fn populated() -> Chain {
         },
     );
     s.biz_windows.insert((BIZ, PROD, 0), 10);
+    s.perp_markets.insert(PROD, perp_market());
+    s.perp_positions.insert(
+        (BIZ, 5),
+        PerpPosition {
+            market: PROD,
+            contract: 1,
+            side: FillSide::Long,
+            entry: 1_000_000_000,
+            notional: 10 * MINE,
+            leverage: 5,
+            boundary: 900_000_000,
+            opened: 2,
+            rules_version: 1,
+            accrued: 3,
+            settling: false,
+        },
+    );
+    s.perp_open.insert((PROD, 1, 0, 900_000_000, 5), ());
+    s.mm_guard.window = 2;
+    s.mm_guard.window_used = 100;
+    s.mm_guard.total_actions = 3;
+    s.mm_guard.total_volume_mine = 500;
+    s.mm_guard.ndf_buy = 7;
+    s.mm_guard.ndf_sell = 9;
+    s.mm_guard.spot_inventory.insert(SpotAsset::Edge, 42);
+    s.mm_guard.venues.insert(
+        MmVenue::Ndf,
+        MmVenueState {
+            anchor_price: 1_000_000_000,
+            anchor_window: 2,
+            last_rebalance_height: 11,
+            actions: 3,
+            volume_mine: 500,
+        },
+    );
     chain
+}
+
+/// The listing the populated PERP market's leaf holds — every economic value explicit, as a
+/// fixture: the payout convention is the linear arm selected by hand, never a default.
+fn perp_market() -> PerpMarket {
+    PerpMarket {
+        business: BIZ,
+        underlier: 1,
+        source: PerpUnderlier::Ndf,
+        manifest: ndf_manifest(),
+        record: AdmissionRecord {
+            admitted_at: 1,
+            admitted_contract: 1,
+            min_depth: MINE,
+            gate_bps: 500,
+            min_manip_cost: 2 * MINE,
+            manip_cost_estimate: 3 * MINE,
+            worst_mark_gap_bps: 1_000,
+            liquidation_buffer_bps: 500,
+            admitted_leverage: 5,
+        },
+        rules: PerpRules {
+            payout: Some(PayoutConvention::LinearReturn),
+            issuance: Some(PerpIssuance {
+                timing: IssuanceTiming::AtSettle,
+                basis: IssuanceBasis::CumulativeCurve,
+            }),
+            min_position_margin: MINE,
+            admission_stop_trigger: 25,
+            hold_bps: 0,
+            vault_bps: 0,
+            payee_bps: 0,
+            payee: None,
+            allow_increase: false,
+            force_close_at_cutoff: true,
+        },
+        state: ListingState::Active,
+        live_contract: 1,
+        last_mark: Some(Mark {
+            price: 1_000_000_000,
+            height: 1,
+        }),
+        seen: true,
+        samples: vec![DailySample {
+            day: 0,
+            price: 1_000_000_000,
+            height: 1,
+            gap_filled: false,
+        }],
+        head_quotes: vec![HeadQuote {
+            height: 1,
+            price: 1_000_000_000,
+        }],
+        oi_long: 10 * MINE,
+        oi_short: 0,
+        worst_sum: 2 * MINE,
+        positions: 1,
+        starved: 0,
+        admission_stopped: false,
+    }
+}
+
+/// The NDF listing manifest the fixture market carries — every field a fixture value.
+fn ndf_manifest() -> NdfManifest {
+    NdfManifest {
+        first_contract: 1,
+        max_obs_age_blocks: 100,
+        gap_samples: GapSamples::CountAsObserved,
+        transform: MarkTransform::Identity,
+        stale_liq_policy: StaleLiqPolicy::SuspendLiquidation,
+        max_liquidations_per_block: 4,
+        entry_bps: 10,
+        exit_bps: 10,
+        max_slippage_bps: 100,
+        expiry_admission_cutoff: 2,
+        max_liability: 1_000 * MINE,
+        liability_bound: LiabilityBound::ProportionalMaxWin {
+            max_move_bps: 4_000,
+            max_win: MINE,
+        },
+        market_budget: 100 * MINE,
+        aggregate_budget: 1_000 * MINE,
+        max_leverage: 5,
+        max_position_margin: 10 * MINE,
+        max_position_notional: 100 * MINE,
+        min_depth: MINE,
+        gate_bps: 500,
+        min_manip_cost: 2 * MINE,
+        worst_mark_gap_bps: 1_000,
+        liquidation_buffer_bps: 500,
+    }
 }
 
 /// Synthetic legacy leaf, not a deployed snapshot. Keep its bytes stable for old committed roots.
@@ -477,15 +643,21 @@ fn legacy_obligation_leaf_round_trips_byte_for_byte() {
     assert_eq!(ob.account, a(1));
     assert_eq!((ob.product, ob.policy_version), (ProductId(2), 3));
     assert_eq!((ob.locked, ob.worst, ob.basis, ob.basis_frac), (4, 5, 6, 7));
-    assert_eq!(ob.issuance_rule, IssuanceRule {
-        timing: IssuanceTiming::AtSettle,
-        basis: IssuanceBasis::ExpectedCost,
-        rate: Rate { num: 8, den: 9 },
-        curve: None,
-    });
+    assert_eq!(
+        ob.issuance_rule,
+        IssuanceRule {
+            timing: IssuanceTiming::AtSettle,
+            basis: IssuanceBasis::ExpectedCost,
+            rate: Rate { num: 8, den: 9 },
+            curve: None,
+        }
+    );
     assert_eq!((ob.delay_closes, ob.window, ob.activity), (10, 11, 12));
     assert_eq!(ob.fee_permitted, None);
-    assert_eq!(mine_node::kcodec::biz_obligation(&ob).as_slice(), bytes.as_slice());
+    assert_eq!(
+        mine_node::kcodec::biz_obligation(&ob).as_slice(),
+        bytes.as_slice()
+    );
 }
 
 #[test]
@@ -547,8 +719,14 @@ fn biz_manifest() -> PoolManifest {
         distribution_rule: DistributionRule {
             floor: MINE,
             share: ShareRule::Tiered(vec![
-                TierEdge { from: 0, rate: Rate { num: 1, den: 4 } },
-                TierEdge { from: 10 * MINE, rate: Rate { num: 1, den: 2 } },
+                TierEdge {
+                    from: 0,
+                    rate: Rate { num: 1, den: 4 },
+                },
+                TierEdge {
+                    from: 10 * MINE,
+                    rate: Rate { num: 1, den: 2 },
+                },
             ]),
             cadence: Cadence::Manual,
             min_sharing: 1,
@@ -609,6 +787,18 @@ fn biz_receipt(s: &mut State) -> &mut Receipt {
 
 fn biz_product(s: &mut State) -> &mut ProductEntry {
     s.biz_products.get_mut(&(BIZ, PROD)).unwrap()
+}
+
+fn perp_mkt(s: &mut State) -> &mut PerpMarket {
+    s.perp_markets.get_mut(&PROD).unwrap()
+}
+
+fn perp_pos(s: &mut State) -> &mut PerpPosition {
+    s.perp_positions.get_mut(&(BIZ, 5)).unwrap()
+}
+
+fn perp_rules(s: &mut State) -> &mut PerpRules {
+    &mut perp_mkt(s).rules
 }
 
 fn biz_match(s: &mut State) -> &mut MatchRake {
@@ -683,6 +873,12 @@ fn mutations() -> Vec<Mutation> {
         settled => |s| {
             s.settled.remove(&7);
         },
+        fwd_queue => |s| {
+            s.fwd_queue.remove(&2);
+        },
+        fwd_obligations => |s| {
+            s.fwd_obligations.remove(&4);
+        },
         rewards => |s| s.rewards += 1,
         house => |s| s.house.cash += 1,
         house_rounds => |s| {
@@ -755,11 +951,72 @@ fn mutations() -> Vec<Mutation> {
         biz_windows => |s| {
             s.biz_windows.insert((BIZ, PROD, 1), 9);
         },
+        perp_markets => |s| {
+            s.perp_markets.remove(&PROD);
+        },
+        perp_positions => |s| {
+            s.perp_positions.remove(&(BIZ, 5));
+        },
+        perp_open => |s| {
+            s.perp_open.remove(&(PROD, 1, 0, 900_000_000, 5));
+        },
         biz_matches => |s| {
             let m = biz_match(s).clone();
             s.biz_matches.insert((BIZ, ProductId(9), 7), m);
         },
-    } not leaves: waiting_sell_embers, waiting_sell_mine, born, batch));
+        spot_pools => |s| {
+            s.spot_pools.insert(
+                SpotAsset::Edge,
+                SpotPool {
+                    mine_reserve: 100,
+                    token_reserve: 50,
+                    lp_supply: 70,
+                    fee_bps: 30,
+                    holder_fee_bps: 20,
+                    fees_to_holders: 5,
+                    active: true,
+                },
+            );
+        },
+        spot_lp => |s| {
+            s.spot_lp.insert((SpotAsset::Edge, a(1)), 70);
+        },
+        spot_limits => |s| {
+            s.spot_limits.insert(
+                (SpotAsset::Biz(BIZ), a(2)),
+                SpotLimit {
+                    side: SpotSide::SellMine,
+                    amount: 10,
+                    min_out: 5,
+                    price_key: 2_000_000_000,
+                },
+            );
+        },
+        mm_guard => |s| {
+            s.mm_guard.total_actions += 1;
+        },
+    } not leaves: waiting_sell_embers, waiting_sell_mine, born, batch, spot_batch));
+    all.extend(fields!(MmGuardState {
+        window => |s| s.mm_guard.window += 1,
+        window_used => |s| s.mm_guard.window_used += 1,
+        total_actions => |s| s.mm_guard.total_actions += 1,
+        total_volume_mine => |s| s.mm_guard.total_volume_mine += 1,
+        ndf_buy => |s| s.mm_guard.ndf_buy += 1,
+        ndf_sell => |s| s.mm_guard.ndf_sell += 1,
+        spot_inventory => |s| {
+            s.mm_guard.spot_inventory.insert(SpotAsset::PERP, 99);
+        },
+        venues => |s| {
+            s.mm_guard.venues.get_mut(&MmVenue::Ndf).unwrap().actions += 1;
+        },
+    }));
+    all.extend(fields!(MmVenueState {
+        anchor_price => |s| s.mm_guard.venues.get_mut(&MmVenue::Ndf).unwrap().anchor_price += 1,
+        anchor_window => |s| s.mm_guard.venues.get_mut(&MmVenue::Ndf).unwrap().anchor_window += 1,
+        last_rebalance_height => |s| s.mm_guard.venues.get_mut(&MmVenue::Ndf).unwrap().last_rebalance_height += 1,
+        actions => |s| s.mm_guard.venues.get_mut(&MmVenue::Ndf).unwrap().actions += 1,
+        volume_mine => |s| s.mm_guard.venues.get_mut(&MmVenue::Ndf).unwrap().volume_mine += 1,
+    }));
     all.extend(fields!(PoolLedger {
         manifest => |s| biz_ledger(s).manifest.keep_versions += 1,
         escrow_open => |s| biz_ledger(s).escrow_open += 1,
@@ -972,6 +1229,55 @@ fn mutations() -> Vec<Mutation> {
         height => |s| biz_attribution(s).height += 1,
         item => |s| biz_attribution(s).item += 1,
     }));
+    all.extend(fields!(PerpMarket {
+        business => |s| perp_mkt(s).business = BusinessId(9),
+        underlier => |s| perp_mkt(s).underlier += 1,
+        source => |s| perp_mkt(s).source = PerpUnderlier::Spot(SpotAsset::Edge),
+        manifest => |s| perp_mkt(s).manifest.max_liquidations_per_block += 1,
+        record => |s| perp_mkt(s).record.admitted_at += 1,
+        rules => |s| perp_rules(s).min_position_margin += 1,
+        state => |s| perp_mkt(s).state = ListingState::Degraded,
+        live_contract => |s| perp_mkt(s).live_contract += 1,
+        last_mark => |s| perp_mkt(s).last_mark = None,
+        seen => |s| perp_mkt(s).seen = false,
+        samples => |s| {
+            perp_mkt(s).samples.pop();
+        },
+        head_quotes => |s| {
+            perp_mkt(s).head_quotes.pop();
+        },
+        oi_long => |s| perp_mkt(s).oi_long += 1,
+        oi_short => |s| perp_mkt(s).oi_short += 1,
+        worst_sum => |s| perp_mkt(s).worst_sum += 1,
+        positions => |s| perp_mkt(s).positions += 1,
+        starved => |s| perp_mkt(s).starved += 1,
+        admission_stopped => |s| perp_mkt(s).admission_stopped = true,
+    }));
+    all.extend(fields!(PerpRules {
+        payout => |s| perp_rules(s).payout = None,
+        issuance => |s| perp_rules(s).issuance = None,
+        min_position_margin => |s| perp_rules(s).min_position_margin += 1,
+        admission_stop_trigger => |s| perp_rules(s).admission_stop_trigger += 1,
+        hold_bps => |s| perp_rules(s).hold_bps = 1,
+        vault_bps => |s| perp_rules(s).vault_bps = 1,
+        payee_bps => |s| perp_rules(s).payee_bps = 1,
+        payee => |s| perp_rules(s).payee = Some(PAYEE),
+        allow_increase => |s| perp_rules(s).allow_increase = true,
+        force_close_at_cutoff => |s| perp_rules(s).force_close_at_cutoff = false,
+    }));
+    all.extend(fields!(PerpPosition {
+        market => |s| perp_pos(s).market = ProductId(9),
+        contract => |s| perp_pos(s).contract += 1,
+        side => |s| perp_pos(s).side = FillSide::Short,
+        entry => |s| perp_pos(s).entry += 1,
+        notional => |s| perp_pos(s).notional += 1,
+        leverage => |s| perp_pos(s).leverage += 1,
+        boundary => |s| perp_pos(s).boundary += 1,
+        opened => |s| perp_pos(s).opened += 1,
+        rules_version => |s| perp_pos(s).rules_version += 1,
+        accrued => |s| perp_pos(s).accrued += 1,
+        settling => |s| perp_pos(s).settling = true,
+    }));
     all.extend(fields!(HouseBank {
         cash => |s| s.house.cash += 1,
         retained => |s| s.house.retained += 1,
@@ -995,6 +1301,7 @@ fn mutations() -> Vec<Mutation> {
         games => |s| s.house.games ^= 4,
         hour => |s| s.house.hour += 1,
         hour_profit => |s| s.house.hour_profit += 1,
+        status => |s| s.house.status = VaultStatus::WindingDown,
     }));
     all.extend(fields!(HouseRound {
         account => |s| house_round(s).account = a(30),
@@ -1112,6 +1419,26 @@ fn mutations() -> Vec<Mutation> {
         last_price => |s| s.forward.last_price += 1,
         last_floor => |s| s.forward.last_floor += 1,
         last_set => |s| s.forward.last_set += 1,
+        vault_status => |s| s.forward.vault_status = VaultStatus::WindingDown,
+        vault_allocation => |s| s.forward.vault_allocation += 1,
+        vault_income => |s| s.forward.vault_income += 1,
+        vault_paid => |s| s.forward.vault_paid += 1,
+        vault_distributed => |s| s.forward.vault_distributed += 1,
+        maker_to_pot => |s| s.forward.maker_to_pot += 1,
+        maker_from_pot => |s| s.forward.maker_from_pot += 1,
+        queue_debt => |s| s.forward.queue_debt += 1,
+        queue_head => |s| s.forward.queue_head += 1,
+        queue_tail => |s| s.forward.queue_tail += 1,
+        open_profit => |s| s.forward.open_profit += 1,
+        next_obligation => |s| s.forward.next_obligation += 1,
+    }));
+    all.extend(fields!(FwdObligation {
+        account => |s| s.fwd_obligations.get_mut(&4).unwrap().account = a(24),
+        side => |s| s.fwd_obligations.get_mut(&4).unwrap().side = Side::Sell,
+        contract => |s| s.fwd_obligations.get_mut(&4).unwrap().contract += 1,
+        margin => |s| s.fwd_obligations.get_mut(&4).unwrap().margin += 1,
+        max_profit => |s| s.fwd_obligations.get_mut(&4).unwrap().max_profit += 1,
+        opened_ms => |s| s.fwd_obligations.get_mut(&4).unwrap().opened_ms += 1,
     }));
     all.extend(fields!(FwdBank {
         mine => |s| s.forward.bank.mine += 1,

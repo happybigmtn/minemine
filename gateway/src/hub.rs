@@ -745,6 +745,10 @@ impl Hub {
                 };
                 Some(self.trades.answer(&chain.kernel, who))
             }
+            // Passive NDF AMM & legacy vault read, plus D-307 PERP house and MM rebalancing guard.
+            "forwardHouse" => Some(self.trades.forward_house(&chain.kernel)),
+            "perpHouse" => Some(self.trades.perp_house(&chain.kernel)),
+            "mmGuard" => Some(self.trades.mm_guard(&chain.kernel)),
             // The casino (`casino`): figures with the keys of the leaves that prove them.
             "house" => Some(self.casino.answer(&chain)),
             "jackpot" => {

@@ -45,7 +45,7 @@ fn chain(params: Params) -> Chain {
     let players: Vec<(AccountId, u32)> = (1..=8).map(|n| (u(n), 1)).collect();
     c.fund(&players);
     for n in 1..=4 {
-        c.s.rule[RuleAccount::MarketReserve.index()] -= M;
+        c.s.rule[RuleAccount::Investors.index()] -= M;
         c.s.accounts.get_mut(&u(n)).unwrap().mine += M;
     }
     c

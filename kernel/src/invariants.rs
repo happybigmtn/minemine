@@ -84,6 +84,16 @@ pub enum Breach {
     House(&'static str),
     /// A business pool (docs/build/BUSINESS-POOL.md; `biz.rs`): which of C1–C10 does not hold.
     Biz(&'static str),
+    /// Drop-token spot markets (docs/build/TRADE-SPOT-MARKETS.md; `spot.rs`): which of S1–S7 does not hold.
+    Spot(&'static str),
+    /// A PERP product invariant (PERP-PRODUCT §5.5/§6.6): the market aggregates are not their
+    /// position leaves', a position is missing its obligation or its index row (or the
+    /// reverse), the exposure join does not hold, or an index row disagrees with its
+    /// position.
+    Perp(&'static str),
+    /// The rule-bound market-maker rebalancing guard (`mm_guard.rs`, D-307): budget cap,
+    /// inventory, or dual-side invariant broken.
+    MmGuard(&'static str),
 }
 
 /// All MINE the state holds, wherever it is.
@@ -126,6 +136,9 @@ pub fn total_mine(s: &State) -> Amount {
     for record in s.settled.values() {
         total = add(total, record.pot);
     }
+    for ob in s.fwd_obligations.values() {
+        total = add(total, ob.margin);
+    }
     // House cash, every open book's locked stake, and what the index committed to holders and
     // they have not yet claimed.
     total = add(total, s.house.cash);
@@ -153,6 +166,22 @@ pub fn total_mine(s: &State) -> Amount {
     for o in s.biz_obligations.values() {
         total = add(total, o.locked);
     }
+    // Drop-token spot pools: AMM MINE reserves, resting MINE limit orders, and in-flight MINE batch orders.
+    for pool in s.spot_pools.values() {
+        total = add(total, pool.mine_reserve);
+    }
+    for lim in s.spot_limits.values() {
+        if lim.side == crate::types::SpotSide::SellMine {
+            total = add(total, lim.amount);
+        }
+    }
+    for o in &s.spot_batch {
+        if o.side == crate::types::SpotSide::SellMine
+            && !matches!(o.owner, crate::spot::SpotOrderOwner::Limit(_))
+        {
+            total = add(total, o.amount);
+        }
+    }
     add(
         add(total, add(s.pool.mine, s.bank.mine)),
         add(s.revenue.mine_today, s.revenue.mine_closed),
@@ -174,19 +203,6 @@ pub fn total_mine(s: &State) -> Amount {
 fn check_house(s: &State) -> Result<(), Breach> {
     let bank = &s.house;
     let bad = |what: &'static str| Err(Breach::House(what));
-    if add(add(bank.cash, bank.paid), bank.committed) != add(bank.allocation, bank.won) {
-        return bad("house cash moved other than by books, the queue and the index");
-    }
-    let mut debt: Amount = 0;
-    for (entry, q) in &s.house_queue {
-        if *entry < bank.queue_head || *entry >= bank.queue_tail || q.owed == 0 {
-            return bad("a queue entry is out of its order or owed nothing");
-        }
-        debt = add(debt, q.owed);
-    }
-    if debt != bank.queue_debt || (debt > 0 && bank.cash > 0) {
-        return bad("the queue's debt is not its entries', or cash waits beside it");
-    }
     let mut open: Amount = 0;
     let mut tables: BTreeMap<crate::types::GameId, Amount> = BTreeMap::new();
     let now = crate::house::hour_at(s.params.genesis_ms, s.params.epoch_ms, s.time_ms);
@@ -247,8 +263,11 @@ fn check_house(s: &State) -> Result<(), Breach> {
     if !books.is_empty() {
         return bad("a book names a shared round that is not open");
     }
-    if open != bank.open_profit {
-        return bad("open exposure is not the open books'");
+    crate::house::as_vault(bank)
+        .check_invariants(&s.house_queue, open)
+        .map_err(Breach::House)?;
+    if bank.status == crate::vault::VaultStatus::Retired && !s.house_rounds.is_empty() {
+        return bad("a retired house still has open rounds");
     }
     if shared_hour > 0 && (bank.hour != now || bank.hour_profit < shared_hour) {
         return bad("the casino's hour charge omits open shared rounds");
@@ -271,10 +290,11 @@ fn check_house(s: &State) -> Result<(), Breach> {
         return bad("holders claimed more than was committed");
     }
     let pending = s.house_pending.values().fold(0, |a: Amount, b| add(a, *b));
-    if add(bank.supply, pending) != bank.issued
+    let spot_edge = crate::spot::escrowed_tokens(s, crate::types::SpotAsset::Edge);
+    if add(add(bank.supply, pending), spot_edge) != bank.issued
         || s.house_pending.keys().any(|day| day + 1 < bank.closed)
     {
-        return bad("EDGE issued is not the eligible supply and what is pending");
+        return bad("EDGE issued is not the eligible supply, pending, and spot custody");
     }
     check_pools(s)?;
     check_hearth(s)
@@ -401,7 +421,11 @@ fn check_biz(s: &State) -> Result<(), Breach> {
             }
             buckets = add(buckets, *units);
         }
-        if !pending.is_empty() || add(eligible, buckets) != p.issued || eligible != p.supply {
+        let spot_biz = crate::spot::escrowed_tokens(s, crate::types::SpotAsset::Biz(*b));
+        if !pending.is_empty()
+            || add(add(eligible, buckets), spot_biz) != p.issued
+            || eligible != p.supply
+        {
             return bad("units issued are not the eligible supply and what is pending");
         }
         // C10: `(committed − claimed)·SCALE == Σ accrued·SCALE + Σ accrued_frac + carry`.
@@ -427,11 +451,15 @@ fn check_biz(s: &State) -> Result<(), Breach> {
             return Err(Breach::Biz("a match names a pool that is not there"));
         }
         if m.attributed > m.fees || m.fees > m.charged {
-            return Err(Breach::Biz("a match's attribution exceeds funded fees or fees exceed charged rake"));
+            return Err(Breach::Biz(
+                "a match's attribution exceeds funded fees or fees exceed charged rake",
+            ));
         }
         let sum = m.records.iter().fold(0u128, |a, r| add(a, r.attributed));
         if sum != m.attributed {
-            return Err(Breach::Biz("a match's records do not sum to its attributed total"));
+            return Err(Breach::Biz(
+                "a match's records do not sum to its attributed total",
+            ));
         }
     }
     Ok(())
@@ -507,11 +535,40 @@ fn check_forward(s: &State) -> Result<(), Breach> {
     let f = &s.forward;
     let bad = |what: &'static str| Err(Breach::Forward(what));
     if !s.params.forward.on() {
-        return if f.contract == 0 && s.positions.is_empty() && s.settled.is_empty() {
+        return if f.contract == 0
+            && s.positions.is_empty()
+            && s.settled.is_empty()
+            && s.fwd_queue.is_empty()
+            && s.fwd_obligations.is_empty()
+        {
             Ok(())
         } else {
             bad("a forward exists where the chain has none")
         };
+    }
+    // NDF house maker vault conservation: maker cash, winner payouts, surplus sweeps, and capital
+    // deployed to the pot equal genesis+funding allocation, income, and capital returned from pot.
+    if add(
+        add(f.maker, f.vault_paid),
+        add(f.vault_distributed, f.maker_to_pot),
+    ) != add(add(f.vault_allocation, f.vault_income), f.maker_from_pot)
+    {
+        return bad("maker backing moved outside the vault rules");
+    }
+    // D-307: NDF is a pure passive AMM with zero house obligations or queue debt (PERP is the sole
+    // trading house).
+    if !s.fwd_obligations.is_empty()
+        || !s.fwd_queue.is_empty()
+        || f.queue_debt != 0
+        || f.open_profit != 0
+    {
+        return bad("NDF passive AMM cannot hold house obligations or queue debt");
+    }
+    crate::forward::as_vault(f)
+        .check_queue_and_status(&s.fwd_queue, 0)
+        .map_err(Breach::Forward)?;
+    if f.vault_status == crate::vault::VaultStatus::Retired && f.open {
+        return bad("a retired forward vault still holds an open contract");
     }
     if f.contract == 0 || f.floor == 0 || f.set != set_of(f.floor) || f.set == 0 {
         return bad("the contract has no floor, or its set is not its floor's");
@@ -520,16 +577,25 @@ fn check_forward(s: &State) -> Result<(), Breach> {
     if sets_mine.and_then(|mine| mine.checked_add(f.owed)) != Some(f.pot) {
         return bad("the pot is not the sets outstanding and what is owed");
     }
-    let buy = add(add(f.held_buy, f.pool_buy), add(f.kept_buy, f.bank.buy));
-    let sell = add(add(f.held_sell, f.pool_sell), add(f.kept_sell, f.bank.sell));
+    let buy = add(
+        add(f.held_buy, f.pool_buy),
+        add(add(f.kept_buy, f.bank.buy), s.mm_guard.ndf_buy),
+    );
+    let sell = add(
+        add(f.held_sell, f.pool_sell),
+        add(add(f.kept_sell, f.bank.sell), s.mm_guard.ndf_sell),
+    );
     if buy != f.sets || sell != f.sets {
         return bad("a set does not have one Buy share and one Sell share");
     }
     if (f.pool_buy == 0) != (f.pool_sell == 0) {
         return bad("the pool has one empty side");
     }
-    if (f.kept_buy > 0 && f.kept_sell > 0) || (f.bank.buy > 0 && f.bank.sell > 0) {
-        return bad("the maker or the bank holds a set as shares");
+    if (f.kept_buy > 0 && f.kept_sell > 0)
+        || (f.bank.buy > 0 && f.bank.sell > 0)
+        || (s.mm_guard.ndf_buy > 0 && s.mm_guard.ndf_sell > 0)
+    {
+        return bad("the maker, bank, or MM guard holds a set as shares");
     }
     if !f.open && (f.sets != 0 || f.pot != 0) {
         return bad("a contract that is not open holds MINE");
@@ -648,6 +714,95 @@ fn on_ladder(s: &State, tier: u8, buy_in: Amount) -> bool {
     (0..=s.ladder.moves).any(|moves| opening / crate::state::ladder_divisor(moves) == buy_in)
 }
 
+/// The PERP product's invariants (PERP-PRODUCT §5.5/§6.6): every market's `oi_*`, `worst_sum`
+/// and `positions` are exactly its open positions' sums; every position is its pool's
+/// obligation and its index row (and the reverse); and the per-market `worst_sum` is the
+/// pool's `biz_exposure` for the product.
+fn check_perp(s: &State) -> Result<(), Breach> {
+    let bad = |what: &'static str| Err(Breach::Perp(what));
+    for (product, mkt) in &s.perp_markets {
+        let (mut oi_long, mut oi_short, mut worst, mut n) =
+            (0 as Amount, 0 as Amount, 0 as Amount, 0u32);
+        for ((b, obligation), pos) in &s.perp_positions {
+            if pos.market != *product {
+                continue;
+            }
+            if *b != mkt.business {
+                return bad("a position sits on a pool its market does not name");
+            }
+            let Some(ob) = s.biz_obligations.get(&(*b, *obligation)) else {
+                return bad("a position has no obligation");
+            };
+            if ob.product != *product {
+                return bad("an obligation and its position disagree on the listing");
+            }
+            match pos.side {
+                crate::underlier::FillSide::Long => oi_long = add(oi_long, pos.notional),
+                crate::underlier::FillSide::Short => oi_short = add(oi_short, pos.notional),
+            }
+            worst = add(worst, ob.worst);
+            n += 1;
+            let row = (
+                *product,
+                pos.contract,
+                match pos.side {
+                    crate::underlier::FillSide::Long => 0,
+                    crate::underlier::FillSide::Short => 1,
+                },
+                pos.boundary,
+                *obligation,
+            );
+            if !s.perp_open.contains_key(&row) {
+                return bad("a position is missing its index row");
+            }
+        }
+        if oi_long != mkt.oi_long || oi_short != mkt.oi_short {
+            return bad("the market's open interest is not its positions'");
+        }
+        if worst != mkt.worst_sum || n != mkt.positions {
+            return bad("the market's worst or count is not its positions'");
+        }
+        if s.biz_exposure
+            .get(&(mkt.business, *product))
+            .copied()
+            .unwrap_or(0)
+            != mkt.worst_sum
+        {
+            return bad("the market's worst is not the pool's exposure for it");
+        }
+    }
+    // The reverse joins: every index row has a position that agrees, and every obligation on
+    // a PERP listing's product has its product leaf.
+    for ((market, contract, sb, boundary, obligation), _) in &s.perp_open {
+        let Some(mkt) = s.perp_markets.get(market) else {
+            return bad("an index row sits on a market the state does not have");
+        };
+        let Some(pos) = s.perp_positions.get(&(mkt.business, *obligation)) else {
+            return bad("an index row has no position");
+        };
+        let side = match sb {
+            0 => crate::underlier::FillSide::Long,
+            1 => crate::underlier::FillSide::Short,
+            _ => return bad("an index row's side bit is not a side"),
+        };
+        if pos.market != *market
+            || pos.contract != *contract
+            || pos.side != side
+            || pos.boundary != *boundary
+        {
+            return bad("an index row and its position disagree");
+        }
+    }
+    for ((b, obligation), ob) in &s.biz_obligations {
+        if s.perp_markets.contains_key(&ob.product)
+            && !s.perp_positions.contains_key(&(*b, *obligation))
+        {
+            return bad("a PERP obligation has no product leaf");
+        }
+    }
+    Ok(())
+}
+
 /// The invariants that hold of a single state.
 pub fn check_state(s: &State) -> Result<(), Breach> {
     let p = &s.params;
@@ -658,12 +813,15 @@ pub fn check_state(s: &State) -> Result<(), Breach> {
     }
     check_house(s)?;
     check_biz(s)?;
+    check_perp(s)?;
     // 1. Never more than all MINE: `all_mine` beside the EDGE house's allocation is one billion
-    // (GDD 9.1, D-304 revised).
+    // (GDD 9.1, D-304 revised + D-307).
     if issued > p.all_mine + p.house.allocation
         || s.supply.genesis
             != p.pool_mine
+                + p.perp_house_mine
                 + p.spot_liquidity_mine
+                + p.mm_guard_mine
                 + p.house.allocation
                 + p.investors_mine
                 + p.team_mine
@@ -817,8 +975,7 @@ pub fn check_state(s: &State) -> Result<(), Breach> {
     }
     // 11. No empty stakes.
     for (id, stake) in &s.stakes {
-        if stake.staked == 0 && stake.leaving == 0
-        {
+        if stake.staked == 0 && stake.leaving == 0 {
             return Err(Breach::Stake(*id));
         }
     }
@@ -842,7 +999,77 @@ pub fn check_state(s: &State) -> Result<(), Breach> {
             return Err(Breach::Batch);
         }
     }
+    check_spot(s)?;
+    check_mm_guard(s)?;
     check_keys(s)
+}
+
+/// Rule-bound market-maker rebalancing guard invariants (`mm_guard.rs`, D-307).
+fn check_mm_guard(s: &State) -> Result<(), Breach> {
+    let g = &s.mm_guard;
+    let p = &s.params.mm_guard;
+    if p.enabled {
+        if g.window_used > p.window_budget_mine {
+            return Err(Breach::MmGuard("MM guard exceeded per-window budget cap"));
+        }
+    } else if g.window_used > 0 || g.total_actions > 0 {
+        return Err(Breach::MmGuard("MM guard acted while disabled"));
+    }
+    if g.ndf_buy > 0 && g.ndf_sell > 0 {
+        return Err(Breach::MmGuard("MM guard holds opposing NDF shares"));
+    }
+    if g.spot_inventory.values().any(|&v| v == 0) {
+        return Err(Breach::MmGuard("MM guard has zero spot inventory entry"));
+    }
+    Ok(())
+}
+
+/// Drop-token spot market invariants S1–S7 (`spot.rs`).
+fn check_spot(s: &State) -> Result<(), Breach> {
+    if !s.spot_batch.is_empty() {
+        return Err(Breach::Spot("spot batch was not cleared at block end"));
+    }
+    let mut lp_sums: BTreeMap<crate::types::SpotAsset, u128> = BTreeMap::new();
+    for ((asset, _), shares) in &s.spot_lp {
+        if *shares == 0 || !s.spot_pools.contains_key(asset) {
+            return Err(Breach::Spot("zero or orphan LP share entry"));
+        }
+        let sum = lp_sums.entry(*asset).or_insert(0);
+        *sum = add(*sum, *shares);
+    }
+    for (asset, pool) in &s.spot_pools {
+        if pool.fee_bps > crate::spot::MAX_FEE_BPS || pool.holder_fee_bps > pool.fee_bps {
+            return Err(Breach::Spot("spot pool fee schedule out of bounds"));
+        }
+        if let crate::types::SpotAsset::Biz(b) = asset {
+            let Some(biz_pool) = s.biz_pools.get(b) else {
+                return Err(Breach::Spot("spot pool references missing business pool"));
+            };
+            if !biz_pool.manifest.ownership_asset.transferable {
+                return Err(Breach::Spot(
+                    "spot pool exists for non-transferable business pool",
+                ));
+            }
+        }
+        if lp_sums.get(asset).copied().unwrap_or(0) != pool.lp_supply {
+            return Err(Breach::Spot("spot LP supply does not match holder shares"));
+        }
+        // Two-asset custody invariant: either empty (both reserves 0 and lp_supply 0) or seeded
+        // with BOTH real MINE and real drop tokens (no MINE-only or token-only pool).
+        let both_zero = pool.mine_reserve == 0 && pool.token_reserve == 0;
+        let both_positive = pool.mine_reserve > 0 && pool.token_reserve > 0;
+        if (pool.lp_supply == 0 && !both_zero) || (pool.lp_supply > 0 && !both_positive) {
+            return Err(Breach::Spot(
+                "spot pool reserves must hold both assets when seeded or both zero when empty",
+            ));
+        }
+    }
+    for ((asset, _), lim) in &s.spot_limits {
+        if lim.amount == 0 || lim.min_out == 0 || !s.spot_pools.contains_key(asset) {
+            return Err(Breach::Spot("invalid or orphan spot limit order"));
+        }
+    }
+    Ok(())
 }
 
 /// Session keys: what holds of one state.
@@ -1060,11 +1287,10 @@ pub fn check_block(before: &State, after: &State, effects: &[Effect]) -> Result<
                 // The per-seat ledger accounts for the rake on the pot; `dust` is division
                 // remainder, not seat rake, and `settle_pot` checks it out of the ledger.
                 let ledger = rake_by_seat.len() == seats
-                    && rake_by_seat.iter().try_fold(0u128, |s, r| s.checked_add(*r))
-                        == Some(add(
-                            add(part(*pot, p.rake_burn_bps), *places),
-                            *stakers,
-                        ));
+                    && rake_by_seat
+                        .iter()
+                        .try_fold(0u128, |s, r| s.checked_add(*r))
+                        == Some(add(add(part(*pot, p.rake_burn_bps), *places), *stakers));
                 if *pot > *pool
                     || !exact
                     || !rake
@@ -1096,7 +1322,10 @@ pub fn check_block(before: &State, after: &State, effects: &[Effect]) -> Result<
                     .get(round)
                     .filter(|_| !raised.contains_key(round));
                 let day = days.entry(*account).or_insert_with(|| {
-                    Some(crate::hearth::tally_on(before.house_days.get(account), after.day))
+                    Some(crate::hearth::tally_on(
+                        before.house_days.get(account),
+                        after.day,
+                    ))
                 });
                 *day = match (day.take(), known) {
                     (Some(t), Some(r)) => Some(crate::hearth::counted(
@@ -1144,7 +1373,9 @@ pub fn check_block(before: &State, after: &State, effects: &[Effect]) -> Result<
             } => {
                 // It cancels no more EDGE than it hands back.
                 if edge > amount {
-                    return Err(Breach::House("a take from the Hearth cancelled more EDGE than it took"));
+                    return Err(Breach::House(
+                        "a take from the Hearth cancelled more EDGE than it took",
+                    ));
                 }
                 // A take is at most what the account's day allowed at the take: down on the day,
                 // and at most min(C, loss - C) less what it had taken, with every book the block
@@ -1152,7 +1383,10 @@ pub fn check_block(before: &State, after: &State, effects: &[Effect]) -> Result<
                 // in this very block leaves no record to count its C from: the rule itself bounds
                 // that take, and the check is skipped.
                 let day = days.entry(*account).or_insert_with(|| {
-                    Some(crate::hearth::tally_on(before.house_days.get(account), after.day))
+                    Some(crate::hearth::tally_on(
+                        before.house_days.get(account),
+                        after.day,
+                    ))
                 });
                 if let Some(t) = day {
                     if *amount > crate::hearth::due(t) {
@@ -1201,6 +1435,27 @@ pub fn check_block(before: &State, after: &State, effects: &[Effect]) -> Result<
                     || before.house_rounds.get(round).is_some_and(|r| r.decided)
                 {
                     return Err(Breach::House("a returned round is still open"));
+                }
+            }
+            Effect::FwdHouseSettled {
+                id,
+                margin,
+                max_profit,
+                returned,
+                paid,
+                queued,
+                ..
+            } => {
+                let was = before.fwd_obligations.get(id);
+                let frozen = was.is_none_or(|o| o.margin == *margin && o.max_profit == *max_profit);
+                if *returned > add(*margin, *max_profit)
+                    || add(*paid, *queued) != returned.saturating_sub(*margin)
+                    || after.fwd_obligations.contains_key(id)
+                    || !frozen
+                {
+                    return Err(Breach::Forward(
+                        "a forward obligation paid other than its settlement",
+                    ));
                 }
             }
             Effect::Instructed {
@@ -1463,16 +1718,93 @@ pub fn check_block(before: &State, after: &State, effects: &[Effect]) -> Result<
             }
         }
     }
-    // R never decreases, the index never falls, and the queue's head never goes back.
+    // R never decreases, the index never falls, status is irreversible, and the queue's head
+    // never goes back. Allocation grows only by explicit HouseFunded effects.
+    let house_funded = effects.iter().fold(0, |sum: Amount, e| match e {
+        Effect::HouseFunded { amount, .. } => add(sum, *amount),
+        _ => sum,
+    });
     if after.house.retained < before.house.retained
         || after.house.index < before.house.index
         || after.house.queue_head < before.house.queue_head
+        || after.house.queue_tail < before.house.queue_tail
         || after.house.next_round < before.house.next_round
-        || after.house.allocation != before.house.allocation
+        || after.house.status < before.house.status
+        || after.house.allocation != add(before.house.allocation, house_funded)
     {
         return Err(Breach::House(
-            "retained capital, the index or the queue went back",
+            "retained capital, the index, status or the queue went back",
         ));
+    }
+    // No reset can erase a queued EDGE house claim: a claim shrinks only by explicit QueuePaid.
+    for (entry, was) in &before.house_queue {
+        let paid = effects.iter().fold(0, |sum: Amount, e| match e {
+            Effect::HouseQueuePaid {
+                entry: e_id,
+                amount,
+                ..
+            } if e_id == entry => add(sum, *amount),
+            _ => sum,
+        });
+        let now_owed = after.house_queue.get(entry).map_or(0, |q| q.owed);
+        if add(now_owed, paid) != was.owed
+            || after
+                .house_queue
+                .get(entry)
+                .is_some_and(|q| q.account != was.account || q.round != was.round)
+        {
+            return Err(Breach::House("a queued claim was altered or erased unpaid"));
+        }
+    }
+    // NDF house vault monotonicity, obligation immutability, and no-erasure of queued claims.
+    let fwd_funded = effects.iter().fold(0, |sum: Amount, e| match e {
+        Effect::FwdFunded { amount, .. } => add(sum, *amount),
+        _ => sum,
+    });
+    if f1.vault_status < f0.vault_status
+        || f1.queue_head < f0.queue_head
+        || f1.queue_tail < f0.queue_tail
+        || f1.next_obligation < f0.next_obligation
+        || f1.vault_allocation != add(f0.vault_allocation, fwd_funded)
+    {
+        return Err(Breach::Forward(
+            "forward vault counters or status went back",
+        ));
+    }
+    for (id, was) in &before.fwd_obligations {
+        match after.fwd_obligations.get(id) {
+            Some(same) if same == was => {}
+            Some(_) => return Err(Breach::Forward("an open forward obligation changed")),
+            None => {
+                let accounted = effects
+                    .iter()
+                    .any(|e| matches!(e, Effect::FwdHouseSettled { id: e_id, .. } if e_id == id));
+                if !accounted {
+                    return Err(Breach::Forward("a forward obligation vanished unsettled"));
+                }
+            }
+        }
+    }
+    for (entry, was) in &before.fwd_queue {
+        let paid = effects.iter().fold(0, |sum: Amount, e| match e {
+            Effect::FwdQueuePaid {
+                entry: e_id,
+                amount,
+                ..
+            } if e_id == entry => add(sum, *amount),
+            _ => sum,
+        });
+        let now_owed = after.fwd_queue.get(entry).map_or(0, |q| q.owed);
+        if add(now_owed, paid) != was.owed
+            || after
+                .fwd_queue
+                .get(entry)
+                .is_some_and(|q| q.account != was.account || q.round != was.round)
+        {
+            return Err(Breach::Forward(
+                "a queued forward claim was altered or erased unpaid",
+            ));
+        }
     }
 
     // Business pools. A ledger's monotone counters never go back; an obligation leaves only by
@@ -1535,7 +1867,9 @@ pub fn check_block(before: &State, after: &State, effects: &[Effect]) -> Result<
                 .enumerate()
                 .any(|(i, r)| now.records.get(i) != Some(r))
         {
-            return Err(Breach::Biz("a match's sums went back or a record was rewritten"));
+            return Err(Breach::Biz(
+                "a match's sums went back or a record was rewritten",
+            ));
         }
     }
 
@@ -1569,6 +1903,30 @@ pub fn check_block(before: &State, after: &State, effects: &[Effect]) -> Result<
             && (now.leaving < was.leaving || now.leave_day < was.leave_day)
         {
             return Err(Breach::Lock(*id));
+        }
+    }
+
+    // Spot markets (S4): without liquidity removal on an asset, `mine_reserve * token_reserve`
+    // never decreases across a block, and `fees_to_holders` is monotone non-decreasing.
+    for (asset, was) in &before.spot_pools {
+        let Some(now) = after.spot_pools.get(asset) else {
+            return Err(Breach::Spot("a spot pool vanished"));
+        };
+        if now.fees_to_holders < was.fees_to_holders {
+            return Err(Breach::Spot("cumulative spot holder fees fell"));
+        }
+        let removed = effects
+            .iter()
+            .any(|e| matches!(e, Effect::SpotLiquidityRemoved { asset: a, .. } if a == asset));
+        if !removed
+            && cmp_products(
+                now.mine_reserve,
+                now.token_reserve,
+                was.mine_reserve,
+                was.token_reserve,
+            ) == core::cmp::Ordering::Less
+        {
+            return Err(Breach::Spot("spot pool constant product k fell"));
         }
     }
     Ok(())

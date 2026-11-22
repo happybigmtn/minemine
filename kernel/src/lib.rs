@@ -37,19 +37,23 @@ pub mod keys;
 mod ledger;
 mod market;
 mod mining;
+pub mod mm_guard;
 pub mod num;
 pub mod owners;
 pub mod params;
 pub mod payout;
+pub mod perp;
 pub mod rules;
+pub mod spot;
 mod staking;
 pub mod state;
 pub mod store;
 mod tables;
-pub mod underlier;
 #[cfg(feature = "testkit")]
 pub mod testkit;
 pub mod types;
+pub mod underlier;
+pub mod vault;
 
 pub use apply::{apply, apply_in_place, apply_tracked, Key};
 pub use effect::{Effect, Refusal, Returned};
@@ -59,6 +63,7 @@ pub use input::{
 };
 pub use keys::{Authoriser, KeyRing, Prompted, SessionKey};
 pub use mining::FIRST_CHECK_MINUTES;
+pub use mm_guard::{MmGuardParams, MmGuardState, MmVenue, MmVenueState};
 pub use num::Amount;
 pub use owners::{OwnerChange, OwnerSet, Pending};
 pub use params::{
@@ -66,11 +71,12 @@ pub use params::{
 };
 pub use staking::weight;
 pub use state::{
-    Account, DayTally, EdgeAccount, EmberRule, Exposure, Forward, FwdBank, Hearth, HouseBank,
-    HouseRound, Instructions, JackpotPool, PoolEnd, PoolTerms, Position, Queued, Settled,
-    SharedRound, Stake, State,
+    Account, DayTally, EdgeAccount, EmberRule, Exposure, Forward, FwdBank, FwdObligation, Hearth,
+    HouseBank, HouseRound, Instructions, JackpotPool, PoolEnd, PoolTerms, Position, Queued,
+    Settled, SharedRound, Stake, State,
 };
 pub use types::{
-    AccountId, Asset, BusinessId, GameId, Lobby, Owner, Payee, PlaceHolder, ProductId,
-    RuleAccount, Side, TableId, TableKind,
+    AccountId, Asset, BusinessId, GameId, Lobby, Owner, Payee, PlaceHolder, ProductId, RuleAccount,
+    Side, SpotAsset, SpotSide, TableId, TableKind, PERP_BUSINESS_ID,
 };
+pub use vault::{Settlement, Vault, VaultSnapshot, VaultStatus};

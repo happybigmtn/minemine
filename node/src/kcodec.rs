@@ -6,9 +6,10 @@
 use crate::codec::{Reader, Writer};
 use mine_kernel::{
     state::{Hold, LaneUse, Notice, Seat, Session, Share, Table, Waiting},
-    Account, AccountId, Asset, Authoriser, Authority, Change, EmberRule, Forward, FwdBank, GameId,
-    Instructions, KeyGrant, KeyRing, Lobby, Owner, OwnerChange, OwnerSet, Payee, Pending,
-    PlaceHolder, Position, Prompted, SessionKey, Settled, Side, Stake, State, TableKind, TxBody,
+    Account, AccountId, Asset, Authoriser, Authority, Change, EmberRule, Forward, FwdBank,
+    FwdObligation, GameId, Instructions, KeyGrant, KeyRing, Lobby, Owner, OwnerChange, OwnerSet,
+    Payee, Pending, PlaceHolder, Position, Prompted, SessionKey, Settled, Side, Stake, State,
+    TableKind, TxBody, VaultStatus,
 };
 
 /// The version of the leaf that holds an account's session keys. A leaf that begins with
@@ -510,10 +511,86 @@ pub fn tx_body(w: &mut Writer, body: &TxBody) {
             w.u32(business.0);
             w.u128(*amount);
         }
+        TxBody::Perp { call } => {
+            w.u8(33);
+            perp_user_call(w, call);
+        }
         TxBody::PoolPayPayable { business, payee } => {
             w.u8(34);
             w.u32(business.0);
             payee_ref(w, payee);
+        }
+        TxBody::HouseFund { amount } => {
+            w.u8(35);
+            w.u128(*amount);
+        }
+        TxBody::FwdFund { amount } => {
+            w.u8(36);
+            w.u128(*amount);
+        }
+        TxBody::FwdHouseOpen {
+            id,
+            side: s,
+            margin,
+            max_profit,
+        } => {
+            w.u8(37);
+            w.u64(*id);
+            side(w, *s);
+            w.u128(*margin);
+            w.u128(*max_profit);
+        }
+        TxBody::SpotAddLiquidity {
+            asset: a,
+            mine_amount,
+            token_amount,
+            min_lp,
+        } => {
+            w.u8(38);
+            spot_asset(w, *a);
+            w.u128(*mine_amount);
+            w.u128(*token_amount);
+            w.u128(*min_lp);
+        }
+        TxBody::SpotRemoveLiquidity {
+            asset: a,
+            lp_shares,
+            min_mine,
+            min_token,
+        } => {
+            w.u8(39);
+            spot_asset(w, *a);
+            w.u128(*lp_shares);
+            w.u128(*min_mine);
+            w.u128(*min_token);
+        }
+        TxBody::SpotSwap {
+            asset: a,
+            side: s,
+            amount,
+            min_out,
+        } => {
+            w.u8(40);
+            spot_asset(w, *a);
+            spot_side(w, *s);
+            w.u128(*amount);
+            w.u128(*min_out);
+        }
+        TxBody::SpotSetLimit {
+            asset: a,
+            side: s,
+            amount,
+            min_out,
+        } => {
+            w.u8(41);
+            spot_asset(w, *a);
+            spot_side(w, *s);
+            w.u128(*amount);
+            w.u128(*min_out);
+        }
+        TxBody::SpotCancelLimit { asset: a } => {
+            w.u8(42);
+            spot_asset(w, *a);
         }
     }
 }
@@ -570,6 +647,18 @@ pub fn forward(s: &State) -> Vec<u8> {
         last_price,
         last_floor,
         last_set,
+        vault_status,
+        vault_allocation,
+        vault_income,
+        vault_paid,
+        vault_distributed,
+        maker_to_pot,
+        maker_from_pot,
+        queue_debt,
+        queue_head,
+        queue_tail,
+        open_profit,
+        next_obligation,
     } = &s.forward;
     let mut w = Writer::default();
     w.u32(*contract);
@@ -614,6 +703,23 @@ pub fn forward(s: &State) -> Vec<u8> {
     w.u128(*depth_slice);
     w.u32(*step_days);
     w.bool(*step_due);
+    // Bankruptcy-remote NDF house vault state (D-305), at the leaf's end.
+    w.u8(vault_status.as_u8());
+    for v in [
+        vault_allocation,
+        vault_income,
+        vault_paid,
+        vault_distributed,
+        maker_to_pot,
+        maker_from_pot,
+        queue_debt,
+        open_profit,
+    ] {
+        w.u128(*v);
+    }
+    w.u64(*queue_head);
+    w.u64(*queue_tail);
+    w.u64(*next_obligation);
     w.0
 }
 
@@ -642,13 +748,43 @@ pub fn read_forward(leaf: &[u8]) -> Option<(Forward, u128)> {
     }
     let (last_price, last_floor, last_set) = (r.u128()?, r.u128()?, r.u128()?);
     let rewards = r.u128()?;
+    let started = r.bool()?;
+    let listed = r.u128()?;
+    let depth_due = r.u128()?;
+    let depth_slice = r.u128()?;
+    let step_days = r.u32()?;
+    let step_due = r.bool()?;
+    let vault_status = VaultStatus::from_u8(r.u8()?)?;
+    let vault_allocation = r.u128()?;
+    let vault_income = r.u128()?;
+    let vault_paid = r.u128()?;
+    let vault_distributed = r.u128()?;
+    let maker_to_pot = r.u128()?;
+    let maker_from_pot = r.u128()?;
+    let queue_debt = r.u128()?;
+    let open_profit = r.u128()?;
+    let queue_head = r.u64()?;
+    let queue_tail = r.u64()?;
+    let next_obligation = r.u64()?;
     let f = Forward {
-        started: r.bool()?,
-        listed: r.u128()?,
-        depth_due: r.u128()?,
-        depth_slice: r.u128()?,
-        step_days: r.u32()?,
-        step_due: r.bool()?,
+        started,
+        listed,
+        depth_due,
+        depth_slice,
+        step_days,
+        step_due,
+        vault_status,
+        vault_allocation,
+        vault_income,
+        vault_paid,
+        vault_distributed,
+        maker_to_pot,
+        maker_from_pot,
+        queue_debt,
+        queue_head,
+        queue_tail,
+        open_profit,
+        next_obligation,
         contract,
         open,
         opened_day,
@@ -677,6 +813,40 @@ pub fn read_forward(leaf: &[u8]) -> Option<(Forward, u128)> {
         last_set,
     };
     r.done().then_some((f, rewards))
+}
+
+/// An open NDF house obligation: its leaf.
+pub fn fwd_obligation(o: &FwdObligation) -> Vec<u8> {
+    let FwdObligation {
+        account,
+        side: s,
+        contract,
+        margin,
+        max_profit,
+        opened_ms,
+    } = o;
+    let mut w = Writer::default();
+    w.fixed(&account.0);
+    side(&mut w, *s);
+    w.u32(*contract);
+    w.u128(*margin);
+    w.u128(*max_profit);
+    w.u64(*opened_ms);
+    w.0
+}
+
+/// An open NDF house obligation, from its leaf.
+pub fn read_fwd_obligation(leaf: &[u8]) -> Option<FwdObligation> {
+    let mut r = Reader::new(leaf);
+    let o = FwdObligation {
+        account: AccountId(r.arr()?),
+        side: read_side(&mut r)?,
+        contract: r.u32()?,
+        margin: r.u128()?,
+        max_profit: r.u128()?,
+        opened_ms: r.u64()?,
+    };
+    r.done().then_some(o)
 }
 
 /// An account's shares of the forward: its leaf.
@@ -847,9 +1017,47 @@ pub fn read_tx_body(r: &mut Reader<'_>) -> Option<TxBody> {
             business: mine_kernel::BusinessId(r.u32()?),
             amount: r.u128()?,
         },
+        33 => TxBody::Perp {
+            call: read_perp_user_call(r)?,
+        },
         34 => TxBody::PoolPayPayable {
             business: mine_kernel::BusinessId(r.u32()?),
             payee: read_payee_ref(r)?,
+        },
+        35 => TxBody::HouseFund { amount: r.u128()? },
+        36 => TxBody::FwdFund { amount: r.u128()? },
+        37 => TxBody::FwdHouseOpen {
+            id: r.u64()?,
+            side: read_side(r)?,
+            margin: r.u128()?,
+            max_profit: r.u128()?,
+        },
+        38 => TxBody::SpotAddLiquidity {
+            asset: read_spot_asset(r)?,
+            mine_amount: r.u128()?,
+            token_amount: r.u128()?,
+            min_lp: r.u128()?,
+        },
+        39 => TxBody::SpotRemoveLiquidity {
+            asset: read_spot_asset(r)?,
+            lp_shares: r.u128()?,
+            min_mine: r.u128()?,
+            min_token: r.u128()?,
+        },
+        40 => TxBody::SpotSwap {
+            asset: read_spot_asset(r)?,
+            side: read_spot_side(r)?,
+            amount: r.u128()?,
+            min_out: r.u128()?,
+        },
+        41 => TxBody::SpotSetLimit {
+            asset: read_spot_asset(r)?,
+            side: read_spot_side(r)?,
+            amount: r.u128()?,
+            min_out: r.u128()?,
+        },
+        42 => TxBody::SpotCancelLimit {
+            asset: read_spot_asset(r)?,
         },
         _ => return None,
     })
@@ -1125,7 +1333,7 @@ fn market_from(r: &mut Reader<'_>) -> Option<Market> {
 }
 
 /// How many rule-bound accounts the globals leaf carries a balance for (`State::rule`).
-const RULE_ACCOUNTS: usize = 13;
+const RULE_ACCOUNTS: usize = 14;
 
 /// A stake's leaf.
 pub fn stake(s: &Stake) -> Vec<u8> {
@@ -1354,6 +1562,8 @@ pub fn globals(s: &State) -> Vec<u8> {
         forward: _,
         positions: _,
         settled: _,
+        fwd_queue: _,
+        fwd_obligations: _,
         rewards: _,
         // The house and each of its collections are leaves of their own (`house_bank`,
         // `house_round`, `house_queued`, `house_exposure`, `edge_account`, `house_pending`,
@@ -1384,7 +1594,18 @@ pub fn globals(s: &State) -> Vec<u8> {
         biz_payables: _,
         biz_receipts: _,
         biz_windows: _,
+        perp_markets: _,
+        perp_positions: _,
+        perp_open: _,
         biz_matches: _,
+        // Every `spot_*` collection is a leaf of its own (`spot_pool`, `amount_leaf`, `spot_limit`),
+        // and `spot_batch` is transient within a block.
+        spot_pools: _,
+        spot_lp: _,
+        spot_limits: _,
+        spot_batch: _,
+        // The rule-bound MM guard is a leaf of its own (`mm_guard`, key `kG`).
+        mm_guard: _,
     } = s;
     let mut w = Writer::default();
     w.u64(*height);
@@ -1800,6 +2021,7 @@ pub fn house_bank(b: &mine_kernel::HouseBank) -> Vec<u8> {
     w.u32(b.games);
     w.u64(b.hour);
     w.u128(b.hour_profit);
+    w.u8(b.status.as_u8());
     w.0
 }
 
@@ -1829,6 +2051,7 @@ pub fn read_house_bank(bytes: &[u8]) -> Option<mine_kernel::HouseBank> {
         games: r.u32()?,
         hour: r.u64()?,
         hour_profit: r.u128()?,
+        status: VaultStatus::from_u8(r.u8()?)?,
     };
     r.done().then_some(b)
 }
@@ -2179,9 +2402,9 @@ use mine_kernel::biz::{
     DistributionRule, EligibilityRule, EmergencyRights, FeeLeg, FundedClaim, GatesEvidence,
     HolderAccount, IssuanceBasis, IssuanceCurve, IssuanceRule, IssuanceTiming, IssueRem, Lifecycle,
     MatchRake, Obligation, OwnershipAsset, PayeeRef, PoolAdmin, PoolAuthority, PoolCall,
-    PoolLedger, PoolManifest, PoolQueued, PoolState, ProductEntry, ProductRegistry, RakeAttribution,
-    RakeReport, Rate, Receipt, ReceiptKey, RegistryRule, RevenueSource, RiskPolicy, ShareRule,
-    TierEdge,
+    PoolLedger, PoolManifest, PoolQueued, PoolState, ProductEntry, ProductRegistry,
+    RakeAttribution, RakeReport, Rate, Receipt, ReceiptKey, RegistryRule, RevenueSource,
+    RiskPolicy, ShareRule, TierEdge,
 };
 use mine_kernel::{BusinessId, ProductId};
 
@@ -3276,4 +3499,875 @@ pub fn read_pool_admin(r: &mut Reader<'_>) -> Option<PoolAdmin> {
         },
         _ => return None,
     })
+}
+
+// ---- Drop-token spot markets (docs/build/TRADE-SPOT-MARKETS.md; `mine_kernel::spot`) ----
+
+/// A spot asset's bytes (`SpotAsset`).
+pub fn spot_asset(w: &mut Writer, a: mine_kernel::SpotAsset) {
+    match a {
+        mine_kernel::SpotAsset::Edge => w.u8(0),
+        mine_kernel::SpotAsset::Biz(b) => {
+            w.u8(1);
+            w.u32(b.0);
+        }
+    }
+}
+
+// ===============================================================================================
+// PERP (docs/build/PERP-PRODUCT.md): the `ku` leaves and the product's call payloads.
+// ===============================================================================================
+
+use mine_kernel::perp::{
+    PayoutConvention, PerpCall, PerpIssuance, PerpMarket, PerpPosition, PerpRules, PerpUnderlier,
+    PerpUserCall,
+};
+use mine_kernel::underlier::{
+    AdmissionRecord, DailySample, FillSide, GapSamples, HeadQuote, LiabilityBound, ListingState,
+    Mark, MarkTransform, NdfManifest, SampleSource, StaleLiqPolicy, Stat,
+};
+
+fn fill_side(w: &mut Writer, s: &FillSide) {
+    w.u8(match s {
+        FillSide::Long => 0,
+        FillSide::Short => 1,
+    });
+}
+
+fn read_fill_side(r: &mut Reader<'_>) -> Option<FillSide> {
+    match r.u8()? {
+        0 => Some(FillSide::Long),
+        1 => Some(FillSide::Short),
+        _ => None,
+    }
+}
+
+fn listing_state(w: &mut Writer, s: &ListingState) {
+    w.u8(match s {
+        ListingState::Active => 0,
+        ListingState::Degraded => 1,
+        ListingState::Settled => 2,
+        ListingState::Terminated => 3,
+        ListingState::Void => 4,
+    });
+}
+
+fn read_listing_state(r: &mut Reader<'_>) -> Option<ListingState> {
+    Some(match r.u8()? {
+        0 => ListingState::Active,
+        1 => ListingState::Degraded,
+        2 => ListingState::Settled,
+        3 => ListingState::Terminated,
+        4 => ListingState::Void,
+        _ => return None,
+    })
+}
+
+fn liability_bound(w: &mut Writer, b: &LiabilityBound) {
+    match b {
+        LiabilityBound::MaxWinPerPosition(cap) => {
+            w.u8(0);
+            w.u128(*cap);
+        }
+        LiabilityBound::MaxOpenInterest(cap) => {
+            w.u8(1);
+            w.u128(*cap);
+        }
+        LiabilityBound::BoundedPayout => w.u8(2),
+        LiabilityBound::ProportionalMaxWin {
+            max_move_bps,
+            max_win,
+        } => {
+            w.u8(3);
+            w.u32(*max_move_bps);
+            w.u128(*max_win);
+        }
+    }
+}
+
+/// A spot asset from its bytes.
+pub fn read_spot_asset(r: &mut Reader<'_>) -> Option<mine_kernel::SpotAsset> {
+    match r.u8()? {
+        0 => Some(mine_kernel::SpotAsset::Edge),
+        1 => Some(mine_kernel::SpotAsset::Biz(BusinessId(r.u32()?))),
+        _ => None,
+    }
+}
+
+/// A spot swap side's bytes (`SpotSide`).
+pub fn spot_side(w: &mut Writer, s: mine_kernel::SpotSide) {
+    w.u8(match s {
+        mine_kernel::SpotSide::SellMine => 0,
+        mine_kernel::SpotSide::SellToken => 1,
+    });
+}
+
+/// A spot swap side from its bytes.
+pub fn read_spot_side(r: &mut Reader<'_>) -> Option<mine_kernel::SpotSide> {
+    match r.u8()? {
+        0 => Some(mine_kernel::SpotSide::SellMine),
+        1 => Some(mine_kernel::SpotSide::SellToken),
+        _ => None,
+    }
+}
+
+/// A spot pool's leaf (`State::spot_pools`).
+pub fn spot_pool(p: &mine_kernel::spot::SpotPool) -> Vec<u8> {
+    let mine_kernel::spot::SpotPool {
+        mine_reserve,
+        token_reserve,
+        lp_supply,
+        fee_bps,
+        holder_fee_bps,
+        fees_to_holders,
+        active,
+    } = *p;
+    let mut w = Writer::default();
+    w.u128(mine_reserve);
+    w.u128(token_reserve);
+    w.u128(lp_supply);
+    w.u32(fee_bps);
+    w.u32(holder_fee_bps);
+    w.u128(fees_to_holders);
+    w.bool(active);
+    w.0
+}
+
+/// A spot pool from its leaf.
+pub fn read_spot_pool(leaf: &[u8]) -> Option<mine_kernel::spot::SpotPool> {
+    let mut r = Reader::new(leaf);
+    let p = mine_kernel::spot::SpotPool {
+        mine_reserve: r.u128()?,
+        token_reserve: r.u128()?,
+        lp_supply: r.u128()?,
+        fee_bps: r.u32()?,
+        holder_fee_bps: r.u32()?,
+        fees_to_holders: r.u128()?,
+        active: r.bool()?,
+    };
+    r.done().then_some(p)
+}
+
+fn read_liability_bound(r: &mut Reader<'_>) -> Option<LiabilityBound> {
+    Some(match r.u8()? {
+        0 => LiabilityBound::MaxWinPerPosition(r.u128()?),
+        1 => LiabilityBound::MaxOpenInterest(r.u128()?),
+        2 => LiabilityBound::BoundedPayout,
+        3 => LiabilityBound::ProportionalMaxWin {
+            max_move_bps: r.u32()?,
+            max_win: r.u128()?,
+        },
+        _ => return None,
+    })
+}
+
+fn mark_transform(w: &mut Writer, t: &MarkTransform) {
+    match t {
+        MarkTransform::Identity => w.u8(0),
+        MarkTransform::Reference => w.u8(1),
+        MarkTransform::BandedLive { band_bps } => {
+            w.u8(2);
+            w.u32(*band_bps);
+        }
+        MarkTransform::WindowedStat {
+            source,
+            window,
+            stat,
+        } => {
+            w.u8(3);
+            w.u8(match source {
+                SampleSource::DailyCloses => 0,
+                SampleSource::HeadPrices => 1,
+            });
+            w.u32(*window);
+            w.u8(match stat {
+                Stat::Mean => 0,
+                Stat::Median => 1,
+            });
+        }
+    }
+}
+
+fn read_mark_transform(r: &mut Reader<'_>) -> Option<MarkTransform> {
+    Some(match r.u8()? {
+        0 => MarkTransform::Identity,
+        1 => MarkTransform::Reference,
+        2 => MarkTransform::BandedLive { band_bps: r.u32()? },
+        3 => MarkTransform::WindowedStat {
+            source: match r.u8()? {
+                0 => SampleSource::DailyCloses,
+                1 => SampleSource::HeadPrices,
+                _ => return None,
+            },
+            window: r.u32()?,
+            stat: match r.u8()? {
+                0 => Stat::Mean,
+                1 => Stat::Median,
+                _ => return None,
+            },
+        },
+        _ => return None,
+    })
+}
+
+fn ndf_manifest(w: &mut Writer, m: &NdfManifest) {
+    w.u32(m.first_contract);
+    w.u64(m.max_obs_age_blocks);
+    w.u8(match m.gap_samples {
+        GapSamples::CountAsObserved => 0,
+        GapSamples::Exclude => 1,
+    });
+    mark_transform(w, &m.transform);
+    w.u8(match m.stale_liq_policy {
+        StaleLiqPolicy::LiquidateAtLastMark => 0,
+        StaleLiqPolicy::SuspendLiquidation => 1,
+    });
+    w.u32(m.max_liquidations_per_block);
+    w.u32(m.entry_bps);
+    w.u32(m.exit_bps);
+    w.u32(m.max_slippage_bps);
+    w.u64(m.expiry_admission_cutoff);
+    w.u128(m.max_liability);
+    liability_bound(w, &m.liability_bound);
+    w.u128(m.market_budget);
+    w.u128(m.aggregate_budget);
+    w.u32(m.max_leverage);
+    w.u128(m.max_position_margin);
+    w.u128(m.max_position_notional);
+    w.u128(m.min_depth);
+    w.u32(m.gate_bps);
+    w.u128(m.min_manip_cost);
+    w.u32(m.worst_mark_gap_bps);
+    w.u32(m.liquidation_buffer_bps);
+}
+
+fn read_ndf_manifest(r: &mut Reader<'_>) -> Option<NdfManifest> {
+    Some(NdfManifest {
+        first_contract: r.u32()?,
+        max_obs_age_blocks: r.u64()?,
+        gap_samples: match r.u8()? {
+            0 => GapSamples::CountAsObserved,
+            1 => GapSamples::Exclude,
+            _ => return None,
+        },
+        transform: read_mark_transform(r)?,
+        stale_liq_policy: match r.u8()? {
+            0 => StaleLiqPolicy::LiquidateAtLastMark,
+            1 => StaleLiqPolicy::SuspendLiquidation,
+            _ => return None,
+        },
+        max_liquidations_per_block: r.u32()?,
+        entry_bps: r.u32()?,
+        exit_bps: r.u32()?,
+        max_slippage_bps: r.u32()?,
+        expiry_admission_cutoff: r.u64()?,
+        max_liability: r.u128()?,
+        liability_bound: read_liability_bound(r)?,
+        market_budget: r.u128()?,
+        aggregate_budget: r.u128()?,
+        max_leverage: r.u32()?,
+        max_position_margin: r.u128()?,
+        max_position_notional: r.u128()?,
+        min_depth: r.u128()?,
+        gate_bps: r.u32()?,
+        min_manip_cost: r.u128()?,
+        worst_mark_gap_bps: r.u32()?,
+        liquidation_buffer_bps: r.u32()?,
+    })
+}
+
+fn admission_record(w: &mut Writer, a: &AdmissionRecord) {
+    w.u64(a.admitted_at);
+    w.u32(a.admitted_contract);
+    w.u128(a.min_depth);
+    w.u32(a.gate_bps);
+    w.u128(a.min_manip_cost);
+    w.u128(a.manip_cost_estimate);
+    w.u32(a.worst_mark_gap_bps);
+    w.u32(a.liquidation_buffer_bps);
+    w.u32(a.admitted_leverage);
+}
+
+fn read_admission_record(r: &mut Reader<'_>) -> Option<AdmissionRecord> {
+    Some(AdmissionRecord {
+        admitted_at: r.u64()?,
+        admitted_contract: r.u32()?,
+        min_depth: r.u128()?,
+        gate_bps: r.u32()?,
+        min_manip_cost: r.u128()?,
+        manip_cost_estimate: r.u128()?,
+        worst_mark_gap_bps: r.u32()?,
+        liquidation_buffer_bps: r.u32()?,
+        admitted_leverage: r.u32()?,
+    })
+}
+
+fn daily_sample(w: &mut Writer, d: &DailySample) {
+    w.u64(d.day);
+    w.u128(d.price);
+    w.u64(d.height);
+    w.u8(u8::from(d.gap_filled));
+}
+
+fn read_daily_sample(r: &mut Reader<'_>) -> Option<DailySample> {
+    Some(DailySample {
+        day: r.u64()?,
+        price: r.u128()?,
+        height: r.u64()?,
+        gap_filled: r.bool()?,
+    })
+}
+
+fn head_quote(w: &mut Writer, q: &HeadQuote) {
+    w.u64(q.height);
+    w.u128(q.price);
+}
+
+fn read_head_quote(r: &mut Reader<'_>) -> Option<HeadQuote> {
+    Some(HeadQuote {
+        height: r.u64()?,
+        price: r.u128()?,
+    })
+}
+
+fn payout_convention(w: &mut Writer, p: &Option<PayoutConvention>) {
+    match p {
+        None => w.u8(0),
+        Some(PayoutConvention::LinearReturn) => w.u8(1),
+    }
+}
+
+fn read_payout_convention(r: &mut Reader<'_>) -> Option<Option<PayoutConvention>> {
+    Some(match r.u8()? {
+        0 => None,
+        1 => Some(PayoutConvention::LinearReturn),
+        _ => return None,
+    })
+}
+
+fn issuance_timing(w: &mut Writer, t: &IssuanceTiming) {
+    w.u8(match t {
+        IssuanceTiming::AtAccept => 0,
+        IssuanceTiming::AtSettle => 1,
+        IssuanceTiming::AtPeriodClose => 2,
+    })
+}
+
+fn read_issuance_timing(r: &mut Reader<'_>) -> Option<IssuanceTiming> {
+    Some(match r.u8()? {
+        0 => IssuanceTiming::AtAccept,
+        1 => IssuanceTiming::AtSettle,
+        2 => IssuanceTiming::AtPeriodClose,
+        _ => return None,
+    })
+}
+
+fn issuance_basis(w: &mut Writer, b: &IssuanceBasis) {
+    w.u8(match b {
+        IssuanceBasis::ExpectedCost => 0,
+        IssuanceBasis::SettledLoss => 1,
+        IssuanceBasis::AttributedRevenue => 2,
+        IssuanceBasis::CumulativeCurve => 3,
+    })
+}
+
+fn read_issuance_basis(r: &mut Reader<'_>) -> Option<IssuanceBasis> {
+    Some(match r.u8()? {
+        0 => IssuanceBasis::ExpectedCost,
+        1 => IssuanceBasis::SettledLoss,
+        2 => IssuanceBasis::AttributedRevenue,
+        3 => IssuanceBasis::CumulativeCurve,
+        _ => return None,
+    })
+}
+
+fn perp_issuance(w: &mut Writer, p: &Option<PerpIssuance>) {
+    match p {
+        None => w.u8(0),
+        Some(i) => {
+            w.u8(1);
+            issuance_timing(w, &i.timing);
+            issuance_basis(w, &i.basis);
+        }
+    }
+}
+
+fn read_perp_issuance(r: &mut Reader<'_>) -> Option<Option<PerpIssuance>> {
+    Some(match r.u8()? {
+        0 => None,
+        1 => Some(PerpIssuance {
+            timing: read_issuance_timing(r)?,
+            basis: read_issuance_basis(r)?,
+        }),
+        _ => return None,
+    })
+}
+
+fn perp_rules(w: &mut Writer, p: &PerpRules) {
+    payout_convention(w, &p.payout);
+    perp_issuance(w, &p.issuance);
+    w.u128(p.min_position_margin);
+    w.u32(p.admission_stop_trigger);
+    w.u32(p.hold_bps);
+    w.u32(p.vault_bps);
+    w.u32(p.payee_bps);
+    match &p.payee {
+        None => w.u8(0),
+        Some(y) => {
+            w.u8(1);
+            payee_ref(w, y);
+        }
+    }
+    w.u8(u8::from(p.allow_increase));
+    w.u8(u8::from(p.force_close_at_cutoff));
+}
+
+fn read_perp_rules(r: &mut Reader<'_>) -> Option<PerpRules> {
+    Some(PerpRules {
+        payout: read_payout_convention(r)?,
+        issuance: read_perp_issuance(r)?,
+        min_position_margin: r.u128()?,
+        admission_stop_trigger: r.u32()?,
+        hold_bps: r.u32()?,
+        vault_bps: r.u32()?,
+        payee_bps: r.u32()?,
+        payee: match r.u8()? {
+            0 => None,
+            1 => Some(read_payee_ref(r)?),
+            _ => return None,
+        },
+        allow_increase: r.bool()?,
+        force_close_at_cutoff: r.bool()?,
+    })
+}
+
+fn mark(w: &mut Writer, m: &Mark) {
+    w.u128(m.price);
+    w.u64(m.height);
+}
+
+fn read_mark(r: &mut Reader<'_>) -> Option<Mark> {
+    Some(Mark {
+        price: r.u128()?,
+        height: r.u64()?,
+    })
+}
+
+fn perp_underlier(w: &mut Writer, src: PerpUnderlier) {
+    match src {
+        PerpUnderlier::Ndf => w.u8(0),
+        PerpUnderlier::Spot(asset) => {
+            w.u8(1);
+            spot_asset(w, asset);
+        }
+    }
+}
+
+fn read_perp_underlier(r: &mut Reader<'_>) -> Option<PerpUnderlier> {
+    Some(match r.u8()? {
+        0 => PerpUnderlier::Ndf,
+        1 => PerpUnderlier::Spot(read_spot_asset(r)?),
+        _ => return None,
+    })
+}
+
+/// A PERP listing's leaf (`State::perp_markets`): the manifest, the admission record it
+/// stands under, the product-layer rules, and the persisted observation windows.
+pub fn perp_market(m: &PerpMarket) -> Vec<u8> {
+    let mut w = Writer::default();
+    w.u32(m.business.0);
+    w.u32(m.underlier);
+    perp_underlier(&mut w, m.source);
+    ndf_manifest(&mut w, &m.manifest);
+    admission_record(&mut w, &m.record);
+    perp_rules(&mut w, &m.rules);
+    listing_state(&mut w, &m.state);
+    w.u32(m.live_contract);
+    match &m.last_mark {
+        None => w.u8(0),
+        Some(last) => {
+            w.u8(1);
+            mark(&mut w, last);
+        }
+    }
+    w.u8(u8::from(m.seen));
+    w.count(m.samples.len());
+    for d in &m.samples {
+        daily_sample(&mut w, d);
+    }
+    w.count(m.head_quotes.len());
+    for q in &m.head_quotes {
+        head_quote(&mut w, q);
+    }
+    w.u128(m.oi_long);
+    w.u128(m.oi_short);
+    w.u128(m.worst_sum);
+    w.u32(m.positions);
+    w.u32(m.starved);
+    w.u8(u8::from(m.admission_stopped));
+    w.0
+}
+
+/// The PERP listing its leaf holds.
+pub fn read_perp_market(bytes: &[u8]) -> Option<PerpMarket> {
+    let mut r = Reader::new(bytes);
+    let business = BusinessId(r.u32()?);
+    let underlier = r.u32()?;
+    let source = read_perp_underlier(&mut r)?;
+    let manifest = read_ndf_manifest(&mut r)?;
+    let record = read_admission_record(&mut r)?;
+    let rules = read_perp_rules(&mut r)?;
+    let state = read_listing_state(&mut r)?;
+    let live_contract = r.u32()?;
+    let last_mark = match r.u8()? {
+        0 => None,
+        1 => Some(read_mark(&mut r)?),
+        _ => return None,
+    };
+    let seen = r.bool()?;
+    let mut samples = Vec::new();
+    for _ in 0..r.count_of(32)? {
+        samples.push(read_daily_sample(&mut r)?);
+    }
+    let mut head_quotes = Vec::new();
+    for _ in 0..r.count_of(32)? {
+        head_quotes.push(read_head_quote(&mut r)?);
+    }
+    let m = PerpMarket {
+        business,
+        underlier,
+        source,
+        manifest,
+        record,
+        rules,
+        state,
+        live_contract,
+        last_mark,
+        seen,
+        samples,
+        head_quotes,
+        oi_long: r.u128()?,
+        oi_short: r.u128()?,
+        worst_sum: r.u128()?,
+        positions: r.u32()?,
+        starved: r.u32()?,
+        admission_stopped: match r.u8()? {
+            0 => false,
+            1 => true,
+            _ => return None,
+        },
+    };
+    r.done().then_some(m)
+}
+
+/// A PERP position's leaf (`State::perp_positions`).
+pub fn perp_position(p: &PerpPosition) -> Vec<u8> {
+    let mut w = Writer::default();
+    w.u32(p.market.0);
+    w.u32(p.contract);
+    fill_side(&mut w, &p.side);
+    w.u128(p.entry);
+    w.u128(p.notional);
+    w.u32(p.leverage);
+    w.u128(p.boundary);
+    w.u64(p.opened);
+    w.u32(p.rules_version);
+    w.u128(p.accrued);
+    w.u8(u8::from(p.settling));
+    w.0
+}
+
+/// The PERP position its leaf holds.
+pub fn read_perp_position(bytes: &[u8]) -> Option<PerpPosition> {
+    let mut r = Reader::new(bytes);
+    let p = PerpPosition {
+        market: ProductId(r.u32()?),
+        contract: r.u32()?,
+        side: read_fill_side(&mut r)?,
+        entry: r.u128()?,
+        notional: r.u128()?,
+        leverage: r.u32()?,
+        boundary: r.u128()?,
+        opened: r.u64()?,
+        rules_version: r.u32()?,
+        accrued: r.u128()?,
+        settling: r.bool()?,
+    };
+    r.done().then_some(p)
+}
+
+/// A spot resting limit order's leaf (`State::spot_limits`).
+pub fn spot_limit(l: &mine_kernel::spot::SpotLimit) -> Vec<u8> {
+    let mine_kernel::spot::SpotLimit {
+        side,
+        amount,
+        min_out,
+        price_key,
+    } = *l;
+    let mut w = Writer::default();
+    spot_side(&mut w, side);
+    w.u128(amount);
+    w.u128(min_out);
+    w.u128(price_key);
+    w.0
+}
+
+/// A spot resting limit order from its leaf.
+pub fn read_spot_limit(leaf: &[u8]) -> Option<mine_kernel::spot::SpotLimit> {
+    let mut r = Reader::new(leaf);
+    let l = mine_kernel::spot::SpotLimit {
+        side: read_spot_side(&mut r)?,
+        amount: r.u128()?,
+        min_out: r.u128()?,
+        price_key: r.u128()?,
+    };
+    r.done().then_some(l)
+}
+
+/// An index row's leaf (`State::perp_open`): presence alone is the row's value.
+pub fn perp_open(_: &()) -> Vec<u8> {
+    Vec::new()
+}
+
+/// A `TxBody::Perp` call's bytes (`perp::PerpUserCall`).
+pub fn perp_user_call(w: &mut Writer, call: &PerpUserCall) {
+    match call {
+        PerpUserCall::Open {
+            market,
+            side,
+            margin,
+            leverage,
+            expect,
+        } => {
+            w.u8(0);
+            w.u32(market.0);
+            fill_side(w, side);
+            w.u128(*margin);
+            w.u32(*leverage);
+            match expect {
+                None => w.u8(0),
+                Some(e) => {
+                    w.u8(1);
+                    w.u128(*e);
+                }
+            }
+        }
+        PerpUserCall::Increase {
+            obligation,
+            add_margin,
+            add_notional,
+        } => {
+            w.u8(1);
+            w.u64(*obligation);
+            w.u128(*add_margin);
+            w.u128(*add_notional);
+        }
+        PerpUserCall::Reduce {
+            obligation,
+            keep_margin,
+            keep_notional,
+        } => {
+            w.u8(2);
+            w.u64(*obligation);
+            w.u128(*keep_margin);
+            w.u128(*keep_notional);
+        }
+        PerpUserCall::Close { obligation, expect } => {
+            w.u8(3);
+            w.u64(*obligation);
+            match expect {
+                None => w.u8(0),
+                Some(e) => {
+                    w.u8(1);
+                    w.u128(*e);
+                }
+            }
+        }
+    }
+}
+
+/// The `PerpUserCall` its bytes hold.
+pub fn read_perp_user_call(r: &mut Reader<'_>) -> Option<PerpUserCall> {
+    Some(match r.u8()? {
+        0 => PerpUserCall::Open {
+            market: ProductId(r.u32()?),
+            side: read_fill_side(r)?,
+            margin: r.u128()?,
+            leverage: r.u32()?,
+            expect: match r.u8()? {
+                0 => None,
+                1 => Some(r.u128()?),
+                _ => return None,
+            },
+        },
+        1 => PerpUserCall::Increase {
+            obligation: r.u64()?,
+            add_margin: r.u128()?,
+            add_notional: r.u128()?,
+        },
+        2 => PerpUserCall::Reduce {
+            obligation: r.u64()?,
+            keep_margin: r.u128()?,
+            keep_notional: r.u128()?,
+        },
+        3 => PerpUserCall::Close {
+            obligation: r.u64()?,
+            expect: match r.u8()? {
+                0 => None,
+                1 => Some(r.u128()?),
+                _ => return None,
+            },
+        },
+        _ => return None,
+    })
+}
+
+/// A `ChainInput::Perp` call's bytes (`perp::PerpCall`).
+pub fn perp_call(w: &mut Writer, call: &PerpCall) {
+    match call {
+        PerpCall::AdmitListing {
+            business,
+            product,
+            manifest,
+            rules,
+            rules_hash,
+        } => {
+            w.u8(0);
+            w.u32(business.0);
+            w.u32(product.0);
+            ndf_manifest(w, manifest);
+            perp_rules(w, rules);
+            w.fixed(rules_hash);
+        }
+        PerpCall::Readmit { product } => {
+            w.u8(1);
+            w.u32(product.0);
+        }
+        PerpCall::AdmitSpotListing {
+            business,
+            product,
+            asset,
+            manifest,
+            rules,
+            rules_hash,
+        } => {
+            w.u8(2);
+            w.u32(business.0);
+            w.u32(product.0);
+            spot_asset(w, *asset);
+            ndf_manifest(w, manifest);
+            perp_rules(w, rules);
+            w.fixed(rules_hash);
+        }
+    }
+}
+
+/// The `PerpCall` its bytes hold.
+pub fn read_perp_call(r: &mut Reader<'_>) -> Option<PerpCall> {
+    Some(match r.u8()? {
+        0 => PerpCall::AdmitListing {
+            business: BusinessId(r.u32()?),
+            product: ProductId(r.u32()?),
+            manifest: read_ndf_manifest(r)?,
+            rules: read_perp_rules(r)?,
+            rules_hash: r.arr()?,
+        },
+        1 => PerpCall::Readmit {
+            product: ProductId(r.u32()?),
+        },
+        2 => PerpCall::AdmitSpotListing {
+            business: BusinessId(r.u32()?),
+            product: ProductId(r.u32()?),
+            asset: read_spot_asset(r)?,
+            manifest: read_ndf_manifest(r)?,
+            rules: read_perp_rules(r)?,
+            rules_hash: r.arr()?,
+        },
+        _ => return None,
+    })
+}
+
+/// An MM rebalancing guard venue (`mm_guard::MmVenue`).
+pub fn mm_venue(w: &mut Writer, venue: mine_kernel::MmVenue) {
+    match venue {
+        mine_kernel::MmVenue::Ndf => w.u8(0),
+        mine_kernel::MmVenue::Spot(asset) => {
+            w.u8(1);
+            spot_asset(w, asset);
+        }
+    }
+}
+
+/// The `MmVenue` its bytes hold.
+pub fn read_mm_venue(r: &mut Reader<'_>) -> Option<mine_kernel::MmVenue> {
+    Some(match r.u8()? {
+        0 => mine_kernel::MmVenue::Ndf,
+        1 => mine_kernel::MmVenue::Spot(read_spot_asset(r)?),
+        _ => return None,
+    })
+}
+
+/// The MM rebalancing guard leaf (`State::mm_guard`, key `kG`).
+pub fn mm_guard(g: &mine_kernel::MmGuardState) -> Vec<u8> {
+    let mut w = Writer::default();
+    w.u64(g.window);
+    w.u128(g.window_used);
+    w.u64(g.total_actions);
+    w.u128(g.total_volume_mine);
+    w.u128(g.ndf_buy);
+    w.u128(g.ndf_sell);
+    w.count(g.spot_inventory.len());
+    for (asset, amount) in &g.spot_inventory {
+        spot_asset(&mut w, *asset);
+        w.u128(*amount);
+    }
+    w.count(g.venues.len());
+    for (venue, vs) in &g.venues {
+        mm_venue(&mut w, *venue);
+        w.u128(vs.anchor_price);
+        w.u64(vs.anchor_window);
+        w.u64(vs.last_rebalance_height);
+        w.u64(vs.actions);
+        w.u128(vs.volume_mine);
+    }
+    w.0
+}
+
+/// The `MmGuardState` its `kG` leaf holds.
+pub fn read_mm_guard(bytes: &[u8]) -> Option<mine_kernel::MmGuardState> {
+    let mut r = Reader::new(bytes);
+    let window = r.u64()?;
+    let window_used = r.u128()?;
+    let total_actions = r.u64()?;
+    let total_volume_mine = r.u128()?;
+    let ndf_buy = r.u128()?;
+    let ndf_sell = r.u128()?;
+    let mut spot_inventory = mine_kernel::store::Map::new();
+    for _ in 0..r.count_of(17)? {
+        let asset = read_spot_asset(&mut r)?;
+        spot_inventory.insert(asset, r.u128()?);
+    }
+    let mut venues = mine_kernel::store::Map::new();
+    for _ in 0..r.count_of(57)? {
+        let venue = read_mm_venue(&mut r)?;
+        let vs = mine_kernel::MmVenueState {
+            anchor_price: r.u128()?,
+            anchor_window: r.u64()?,
+            last_rebalance_height: r.u64()?,
+            actions: r.u64()?,
+            volume_mine: r.u128()?,
+        };
+        venues.insert(venue, vs);
+    }
+    let g = mine_kernel::MmGuardState {
+        window,
+        window_used,
+        total_actions,
+        total_volume_mine,
+        ndf_buy,
+        ndf_sell,
+        spot_inventory,
+        venues,
+    };
+    r.done().then_some(g)
 }

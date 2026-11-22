@@ -66,6 +66,18 @@ fn leaves_that_differ(before: &State, after: &State) -> BTreeSet<Key> {
         &mut keys,
     );
     differing(&before.settled, &after.settled, Key::Settled, &mut keys);
+    differing(
+        &before.fwd_queue,
+        &after.fwd_queue,
+        Key::FwdQueue,
+        &mut keys,
+    );
+    differing(
+        &before.fwd_obligations,
+        &after.fwd_obligations,
+        Key::FwdObligation,
+        &mut keys,
+    );
     // The forward and the rewards not yet paid are one leaf of their own.
     if (&before.forward, before.rewards) != (&after.forward, after.rewards) {
         keys.insert(Key::Forward);
@@ -131,6 +143,27 @@ fn leaves_that_differ(before: &State, after: &State) -> BTreeSet<Key> {
     if before.hearth != after.hearth {
         keys.insert(Key::Hearth);
     }
+    differing(
+        &before.spot_pools,
+        &after.spot_pools,
+        Key::SpotPool,
+        &mut keys,
+    );
+    differing(
+        &before.spot_lp,
+        &after.spot_lp,
+        |(a, id)| Key::SpotLp(a, id),
+        &mut keys,
+    );
+    differing(
+        &before.spot_limits,
+        &after.spot_limits,
+        |(a, id)| Key::SpotLimit(a, id),
+        &mut keys,
+    );
+    if before.mm_guard != after.mm_guard {
+        keys.insert(Key::MmGuard);
+    }
     // Everything not kept by key: the two states with their keyed collections made equal.
     let mut rest = after.clone();
     rest.accounts = before.accounts.clone();
@@ -144,6 +177,8 @@ fn leaves_that_differ(before: &State, after: &State) -> BTreeSet<Key> {
     rest.revenue.played_closed = before.revenue.played_closed.clone();
     rest.positions = before.positions.clone();
     rest.settled = before.settled.clone();
+    rest.fwd_queue = before.fwd_queue.clone();
+    rest.fwd_obligations = before.fwd_obligations.clone();
     rest.forward = before.forward.clone();
     rest.rewards = before.rewards;
     rest.house = before.house;
@@ -157,6 +192,10 @@ fn leaves_that_differ(before: &State, after: &State) -> BTreeSet<Key> {
     rest.house_pools = before.house_pools.clone();
     rest.house_days = before.house_days.clone();
     rest.hearth = before.hearth;
+    rest.spot_pools = before.spot_pools.clone();
+    rest.spot_lp = before.spot_lp.clone();
+    rest.spot_limits = before.spot_limits.clone();
+    rest.mm_guard = before.mm_guard.clone();
     if rest != *before {
         keys.insert(Key::Globals);
     }

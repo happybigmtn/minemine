@@ -44,7 +44,8 @@ fn top_tier(funds: &[(u8, u32)]) -> Chain {
 fn even(round: u64, stake: Amount) -> TxBody {
     let whole = stake / 19;
     let rest = stake % 19;
-    TxBody::HouseBet { hand: None,
+    TxBody::HouseBet {
+        hand: None,
         round,
         game: ROULETTE,
         stake,
@@ -136,7 +137,8 @@ fn a_day_of_books_that_loses_exactly_its_c_shares_nothing() {
     // always exactly C (2 MINE). Whatever the pool, it qualifies for nothing.
     let mut c = house_for(3);
     c.ok(vec![leave(&c, u(3), 200 * MINE)]);
-    let straight = |round: u64, stake: Amount, pockets: u128| TxBody::HouseBet { hand: None,
+    let straight = |round: u64, stake: Amount, pockets: u128| TxBody::HouseBet {
+        hand: None,
         round,
         game: ROULETTE,
         stake,
@@ -178,7 +180,9 @@ fn a_shallow_pool_is_shared_by_weight_and_no_one_passes_their_due() {
     let paid = |who: AccountId| {
         fx.iter()
             .find_map(|e| match e {
-                Effect::HearthShared { account, amount, .. } if *account == who => Some(*amount),
+                Effect::HearthShared {
+                    account, amount, ..
+                } if *account == who => Some(*amount),
                 _ => None,
             })
             .unwrap_or(0)
@@ -239,7 +243,9 @@ fn farming_the_light_with_hedged_pairs_loses_exactly_as_the_hearth_does() {
         seed ^= seed << 17;
         (seed % 38) as u8
     };
-    let red = [1u8, 3, 5, 7, 9, 12, 14, 16, 18, 19, 21, 23, 25, 27, 30, 32, 34, 36];
+    let red = [
+        1u8, 3, 5, 7, 9, 12, 14, 16, 18, 19, 21, 23, 25, 27, 30, 32, 34, 36,
+    ];
     for _ in 0..5 {
         for _ in 0..40 {
             let p = spin();
@@ -248,7 +254,10 @@ fn farming_the_light_with_hedged_pairs_loses_exactly_as_the_hearth_does() {
             let mut items = Vec::new();
             for pair in 0..20u8 {
                 items.push(c.tx(u(1 + 2 * pair), even(first + 2 * u64::from(pair), stake)));
-                items.push(c.tx(u(2 + 2 * pair), even(first + 1 + 2 * u64::from(pair), stake)));
+                items.push(c.tx(
+                    u(2 + 2 * pair),
+                    even(first + 1 + 2 * u64::from(pair), stake),
+                ));
             }
             c.ok(items);
             let is_red = red.contains(&p);
@@ -271,7 +280,12 @@ fn farming_the_light_with_hedged_pairs_loses_exactly_as_the_hearth_does() {
     }
     // The group ends below where it began: every share stayed inside its account's due, and a
     // due is paid only out of a loss beyond the expected cost.
-    assert!(group(&c) < start, "the group ended at {} from {}", group(&c), start);
+    assert!(
+        group(&c) < start,
+        "the group ended at {} from {}",
+        group(&c),
+        start
+    );
     // Conservation of the left pool: what was left is what was paid plus what waits.
     assert_eq!(
         c.s.hearth.left + c.s.hearth.left_paid,

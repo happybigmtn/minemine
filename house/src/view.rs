@@ -629,7 +629,13 @@ pub fn bank(b: &HouseBank, p: &HouseParams) -> Json {
         ("queueDebt", amount(b.queue_debt)),
         ("queueHead", Json::Str(b.queue_head.to_string())),
         ("queueTail", Json::Str(b.queue_tail.to_string())),
+        (
+            "queueLength",
+            Json::Str(b.queue_tail.saturating_sub(b.queue_head).to_string()),
+        ),
         ("openProfit", amount(b.open_profit)),
+        ("reserved", amount(b.open_profit)),
+        ("status", Json::Str(b.status.as_str().into())),
         ("nextRound", Json::Str(b.next_round.to_string())),
         ("dayWon", amount(b.day_won)),
         ("dayLost", amount(b.day_lost)),

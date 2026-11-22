@@ -2,7 +2,7 @@
 //! checks; nothing in the kernel reads them back.
 
 use crate::num::Amount;
-use crate::types::{AccountId, Asset, BusinessId, GameId, ProductId, Side, TableId};
+use crate::types::{AccountId, Asset, BusinessId, GameId, ProductId, Side, SpotAsset, TableId};
 
 /// Why the kernel refused something. A refusal changes nothing but, for a transaction whose nonce
 /// was right, the signer's nonce and allowance.
@@ -69,6 +69,8 @@ pub enum Refusal {
     /// A sum of the forward's did not fit or would have gone below nothing, or the step left
     /// one of its invariants broken. Everything the step changed was put back.
     FwdFault,
+    /// A forward trade or house-backed NDF obligation exceeded the NDF house's exposure caps.
+    FwdLimit,
     /// The division does not add up to the pool less the rake.
     SplitDoesNotAddUp,
     /// Staking has not opened.
@@ -182,6 +184,22 @@ pub enum Refusal {
     ConflictingReceipt,
     /// The receipt's policy version is beyond `keep_versions` stale, or one never admitted.
     StalePolicy,
+    /// A spot pool for this drop asset already exists.
+    SpotPoolExists,
+    /// A spot liquidity add or remove did not meet its minimum LP or reserve bounds.
+    SpotSlippage,
+    /// The PERP listing is not open for the item: it is degraded, settled or terminated, its
+    /// mark is absent or stale, or its bound contract is not the underlier's current one —
+    /// or the item asked a market the state does not have. Drain and settle still run.
+    PerpShut,
+    /// The PERP item's own terms are out of the listing's bounds: no leverage, margin below
+    /// the floor or past the cap, notional past the cap, an open-interest or liability budget
+    /// broken, a kept leg that cannot stand, or a quote the fill missed by more than
+    /// `max_slippage_bps`.
+    PerpTerms,
+    /// A market-maker guard rebalance violated published thresholds, cooldown, direction,
+    /// inventory, or per-window budget bounds (`mm_guard.rs`, D-307).
+    MmGuardBound,
 }
 
 /// Why a table's buy-ins went back in full.
@@ -660,6 +678,54 @@ pub enum Effect {
         /// Why.
         why: Returned,
     },
+    /// Voluntary MINE was funded into the EDGE house backing (draining queued claims FIFO first).
+    HouseFunded {
+        /// The funding account.
+        account: AccountId,
+        /// How much MINE was contributed.
+        amount: Amount,
+    },
+    /// The EDGE house irreversibly entered `WindingDown`.
+    HouseWindDown,
+    /// The EDGE house irreversibly entered `Retired`.
+    HouseRetired,
+    /// Voluntary MINE was funded into the NDF house backing (draining queued claims FIFO first).
+    FwdFunded {
+        /// The funding account.
+        account: AccountId,
+        /// How much MINE was contributed.
+        amount: Amount,
+    },
+    /// The NDF house irreversibly entered `WindingDown`.
+    FwdWindDown,
+    /// The NDF house irreversibly entered `Retired`.
+    FwdRetired,
+    /// A house-backed NDF obligation settled (margin returned first; profit paid or queued FIFO).
+    FwdHouseSettled {
+        /// The obligation number.
+        id: u64,
+        /// The trader.
+        account: AccountId,
+        /// Locked margin.
+        margin: Amount,
+        /// Frozen worst-case profit.
+        max_profit: Amount,
+        /// Gross return, margin included.
+        returned: Amount,
+        /// Profit paid immediately out of NDF house backing.
+        paid: Amount,
+        /// Unpaid profit appended to the NDF FIFO claims queue.
+        queued: Amount,
+    },
+    /// A queued NDF house winner was paid, in part or in full, from NDF house income or funding.
+    FwdQueuePaid {
+        /// The FIFO queue entry number.
+        entry: u64,
+        /// The claimant.
+        account: AccountId,
+        /// How much MINE was paid.
+        amount: Amount,
+    },
     /// The last batch ran and the Ember ceased to exist.
     LastBatch {
         /// Embers held by accounts and sold.
@@ -815,5 +881,115 @@ pub enum Effect {
         step: u128,
         /// Eligible units after the close's activation.
         supply: Amount,
+    },
+    /// A drop-token spot pool was created (`spot.rs`).
+    SpotPoolCreated {
+        /// The drop asset paired with MINE.
+        asset: SpotAsset,
+        /// Total swap fee in basis points.
+        fee_bps: u32,
+        /// Share of `fee_bps` routed in MINE to the drop's holders (0% studio cut).
+        holder_fee_bps: u32,
+    },
+    /// Liquidity was added to a spot pool (`spot.rs`).
+    SpotLiquidityAdded {
+        /// The drop asset paired with MINE.
+        asset: SpotAsset,
+        /// The depositor.
+        account: AccountId,
+        /// Ordinary MINE deposited.
+        mine: Amount,
+        /// Dormant eligible drop tokens deposited.
+        tokens: Amount,
+        /// LP redemption shares minted.
+        lp_minted: u128,
+    },
+    /// Liquidity was withdrawn from a spot pool (`spot.rs`).
+    SpotLiquidityRemoved {
+        /// The drop asset paired with MINE.
+        asset: SpotAsset,
+        /// The withdrawer.
+        account: AccountId,
+        /// Ordinary MINE returned.
+        mine: Amount,
+        /// Eligible drop tokens returned.
+        tokens: Amount,
+        /// LP redemption shares burned.
+        lp_burned: u128,
+    },
+    /// One spot pool's uniform-price batch cleared (`spot.rs`).
+    SpotBatchCleared {
+        /// The drop asset paired with MINE.
+        asset: SpotAsset,
+        /// Net MINE sold into the batch (after fees).
+        mine_in: Amount,
+        /// Drop tokens sold into the batch.
+        token_in: Amount,
+        /// Net MINE paid to sellers of drop tokens.
+        mine_out: Amount,
+        /// Drop tokens paid to buyers.
+        token_out: Amount,
+        /// MINE fees routed to the drop's holder pool (0% studio cut).
+        fee_holders: Amount,
+        /// MINE fees retained in `mine_reserve` for LPs.
+        fee_lp: Amount,
+        /// Orders cleared.
+        cleared: u32,
+        /// Orders unmet (refunded or left resting).
+        unmet: u32,
+    },
+    /// A PERP listing was admitted — its `PerpMarket` leaf written in the same transition —
+    /// or a degraded listing passed a fresh admission and is back (PERP-PRODUCT §7.2, §6.5).
+    PerpAdmitted {
+        /// The pool the listing lives in.
+        business: BusinessId,
+        /// The listing's product id.
+        product: ProductId,
+    },
+    /// A PERP position settled — by a close, a liquidation or the expiry drain — with the
+    /// pool's `SettleActivity` in the same transition (PERP-PRODUCT §4.4).
+    PerpSettled {
+        /// The pool the listing lives in.
+        business: BusinessId,
+        /// The obligation that died with the position.
+        obligation: u64,
+        /// The listing.
+        market: ProductId,
+        /// The underlier contract the position was bound to.
+        contract: u32,
+        /// Long or short.
+        side: crate::underlier::FillSide,
+        /// The entry fill the position was opened at — carried over restructures, never
+        /// repriced.
+        entry: Amount,
+        /// The price it settled at: the exit fill, the observed mark or the terminal fixing.
+        exit: Amount,
+        /// What `settle` returned to the account's account: stake plus win or less loss,
+        /// net of accrued charges.
+        returned: Amount,
+    },
+    /// The rule-bound market-maker rebalancing guard executed a counter-trend damping trade on a
+    /// passive SPOT or NDF AMM (`mm_guard.rs`, D-307). Logged on CHAIN.
+    MmGuardRebalanced {
+        /// Which passive AMM venue was rebalanced (`Ndf` or `Spot(asset)`).
+        venue: crate::mm_guard::MmVenue,
+        /// Direction: `true` if the guard pushed the price UP (bought base/NDF Buy), `false` if DOWN.
+        buy_base: bool,
+        /// MINE notional deployed (spent on buy, or gross received on sell).
+        mine_amount: Amount,
+        /// Shares (NDF) or dormant drop tokens (SPOT) moved.
+        token_amount: Amount,
+        /// Venue live price immediately before the rebalance.
+        price_before: Amount,
+        /// Venue live price immediately after the rebalance.
+        price_after: Amount,
+        /// Rolling window anchor price the guard rebalanced toward.
+        anchor_price: Amount,
+        /// Cumulative MINE guard budget consumed in the current window after this trade.
+        window_used: Amount,
+        /// Published per-window MINE guard budget cap.
+        window_budget: Amount,
+        /// Whether an open PERP liquidation cluster sat within the proximity band.
+        near_liquidation: bool,
     },
 }

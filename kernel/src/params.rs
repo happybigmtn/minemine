@@ -91,22 +91,27 @@ pub struct Params {
     /// Mining epochs in a day: 24. Frozen.
     pub day_epochs: u64,
 
-    // ---- Supply and mining (GDD 9.1; frozen by 10.6; D-304 revised) ----
-    /// All MINE outside the EDGE house's genesis allocation: 960 million (D-304 revised: 30%
+    // ---- Supply and mining (GDD 9.1; frozen by 10.6; D-304 revised + D-307) ----
+    /// All MINE outside the EDGE house's genesis allocation: 960 million (D-304 + D-307: 30%
     /// investors, 30% team, 30% public, 10% market making & liquidity split into 40M EDGE house,
-    /// 35M NDF/TRADE house, 25M spot AMM liquidity). Beside `HouseParams::allocation` (40M), the
-    /// two make exactly one billion. Genesis requires the NDF pool, the spot AMM liquidity, what
-    /// work can mine, the treasury's equal credit, the investors' and the team's shares to add up
-    /// to exactly this.
+    /// 35M PERP house, 10M NDF passive AMM, 10M spot AMM seeds, 5M MM rebalancing guard). Beside
+    /// `HouseParams::allocation` (40M), the two make exactly one billion.
     pub all_mine: Amount,
-    /// The first block's share for the NDF/TRADE house backing (D-304 revised: 3.5%, 35 million
-    /// MINE). With the forward it is the maker's, the bank's, the rewards' and the market's
-    /// reserve (`forward::genesis`); with the Ember (legacy tests), the pool's 100 million.
+    /// The first block's share for the NDF passive AMM (D-307: 1.0%, 10 million MINE). With the
+    /// forward it funds the passive maker (7M), bank (1M), rewards (1M) and `MarketReserve` (1M);
+    /// with the Ember (legacy tests), the pool's 100 million.
     pub pool_mine: Amount,
-    /// The first block's share for spot AMM liquidity seeding EDGE/MINE, RAKE/MINE and MYTH/MINE
-    /// (D-304 revised: 2.5%, 25 million MINE). Credited at genesis to `RuleAccount::Liquidity`,
+    /// The first block's share for the PERP bankruptcy-remote house vault (D-307: 3.5%, 35 million
+    /// MINE), credited at genesis to `State::biz_pools[PERP_BUSINESS_ID]`. Zero in legacy Ember
+    /// tests.
+    pub perp_house_mine: Amount,
+    /// The first block's share for spot AMM liquidity seeding EDGE/MINE, RAKE/MINE, MYTH/MINE and
+    /// PERP/MINE (D-307: 1.0%, 10 million MINE). Credited at genesis to `RuleAccount::Liquidity`,
     /// rule-bound and visible on chain.
     pub spot_liquidity_mine: Amount,
+    /// The first block's share for the rule-bound market-maker rebalancing guard (D-307: 0.5%,
+    /// 5 million MINE). Credited at genesis to `RuleAccount::MarketMaker`.
+    pub mm_guard_mine: Amount,
     /// The investors' share of all MINE at the first block: 30%, 300 million (D-304 revised). Starts
     /// unvested in `RuleAccount::Investors` and vests into `RuleAccount::InvestorsVested` in exact
     /// lockstep with checked public mining (`floor(investors_mine * supply.mined / mined_cap)`).
@@ -357,6 +362,8 @@ pub struct Params {
     /// The casino: one player against the house at the EDGE engine's payouts (GDD decision 144;
     /// `docs/build/HOUSE-API.md`; `house.rs`).
     pub house: HouseParams,
+    /// The rule-bound market-maker rebalancing guard (D-307; `mm_guard.rs`).
+    pub mm_guard: crate::mm_guard::MmGuardParams,
 }
 
 /// The parameters of house mode: the EDGE-1 economy of rsociety-company `products/edge`
@@ -412,8 +419,8 @@ pub struct HouseParams {
 }
 
 impl HouseParams {
-    /// The settled house mode (D-304 revised: 40M EDGE house backing, rescaled proportionally
-    /// from the old 100M allocation).
+    /// The settled house mode, rescaled for the 40M EDGE house backing from D-304's 10%
+    /// market-making and liquidity bucket (`docs/build/BANKRUPTCY-REMOTE.md`).
     pub fn settled() -> HouseParams {
         HouseParams {
             allocation: 40_000_000 * MINE,
@@ -523,17 +530,28 @@ pub struct ForwardParams {
     /// that block's draw (`BlockInputs::seed`). No transaction lands its trade, none can leave
     /// it out, and no leader can move it to another block.
     pub bank_blocks: u64,
+    /// Bankruptcy-remote per-obligation worst-case profit cap in bps of NDF vault capacity (200 = 2%).
+    /// Zero disables this cap.
+    pub position_bps: u32,
+    /// Bankruptcy-remote aggregate reserved-exposure cap in bps of NDF vault capacity (5,000 = 50%).
+    /// Zero disables this cap.
+    pub open_cap_bps: u32,
+    /// Bankruptcy-remote per-trade cap on `FwdOpen` in bps of total NDF house backing
+    /// (`maker + pool_in + bank.mine`, 1,000 = 10%). Zero disables this cap.
+    pub trade_cap_bps: u32,
+    /// Minimum capacity floor `K_min` for the NDF house vault so recovery flow can drain a queue.
+    pub k_min: Amount,
 }
 
 impl ForwardParams {
-    /// The forward as GDD 9.5 and D-304 revised set it, on the real clock: a UTC day, one contract
-    /// to the Big Bang, the bank once an hour. Funded from the 35M NDF/TRADE house bucket (0.35x
-    /// of the old 100M Trade pool: 10.5M maker, 1.75M bank, 1.75M rewards, 21M market reserve).
+    /// The passive NDF AMM as GDD 9.5 + D-307 sets it, on the real clock: funded from the 10M
+    /// passive NDF AMM bucket (7M maker, 1M bank, 1M rewards, 1M market reserve) with zero house
+    /// exposure or house obligations (PERP is the sole trading house).
     pub fn settled() -> ForwardParams {
         ForwardParams {
-            maker_mine: 10_500_000 * MINE,
-            bank_mine: 1_750_000 * MINE,
-            reward_mine: 1_750_000 * MINE,
+            maker_mine: 7_000_000 * MINE,
+            bank_mine: 1_000_000 * MINE,
+            reward_mine: 1_000_000 * MINE,
             open_price: 1_000_000_000,
             step_floors: 3,
             window_days: 30,
@@ -555,6 +573,10 @@ impl ForwardParams {
             day_ms: 86_400_000,
             life_days: 0,
             bank_blocks: 18_000,
+            position_bps: 0,
+            open_cap_bps: 0,
+            trade_cap_bps: 0,
+            k_min: 250_000 * MINE,
         }
     }
 
@@ -603,7 +625,10 @@ impl Params {
             // treasury credit, and no spot liquidity, investors' or team's share.
             all_mine: 1_000_000_000 * MINE,
             pool_mine: 100_000_000 * MINE,
+            perp_house_mine: 0,
             spot_liquidity_mine: 0,
+            mm_guard_mine: 0,
+            mm_guard: crate::mm_guard::MmGuardParams::off(),
             mined_cap: 450_000_000 * MINE,
             halving_epochs: 15_000,
             investors_mine: 0,
@@ -612,9 +637,10 @@ impl Params {
         }
     }
 
-    /// The parameters as `GDD.md` and D-304 revised settle them: 30% investors (300M), 30% team
+    /// The parameters as `GDD.md` + D-304/D-305/D-307 settles them: 30% investors (300M), 30% team
     /// (300M), 30% public (150M mined + 150M treasury equal credit), 10% market making and
-    /// liquidity (40M EDGE house, 35M NDF/TRADE house, 25M spot AMM liquidity); no Ember.
+    /// liquidity (40M EDGE house, 35M PERP house, 10M NDF passive AMM, 10M Spot AMM seeds, 5M MM
+    /// rebalancing guard); no Ember.
     pub fn settled(keys: ProjectKeys, genesis_ms: u64) -> Params {
         Params {
             keys,
@@ -622,8 +648,10 @@ impl Params {
             epoch_ms: 3_600_000,
             day_epochs: 24,
             all_mine: 960_000_000 * MINE,
-            pool_mine: 35_000_000 * MINE,
-            spot_liquidity_mine: 25_000_000 * MINE,
+            pool_mine: 10_000_000 * MINE,
+            perp_house_mine: 35_000_000 * MINE,
+            spot_liquidity_mine: 10_000_000 * MINE,
+            mm_guard_mine: 5_000_000 * MINE,
             investors_mine: 300_000_000 * MINE,
             team_mine: 300_000_000 * MINE,
             mined_cap: 150_000_000 * MINE,
@@ -734,6 +762,7 @@ impl Params {
             prompt_life_blocks: 7 * 432_000,
             forward: ForwardParams::settled(),
             house: HouseParams::settled(),
+            mm_guard: crate::mm_guard::MmGuardParams::settled(),
         }
     }
 
@@ -819,20 +848,26 @@ impl Params {
                 || f.bank_busy_bps > 10_000
                 || f.bank_own_calm_bps > 10_000
                 || f.bank_own_busy_bps > 10_000
+                || f.position_bps > 10_000
+                || f.open_cap_bps > 10_000
+                || f.trade_cap_bps > 10_000
             {
                 return Err(
                     "the forward's opening price, its periods or its bank are out of range",
                 );
             }
         }
-        // GDD 9.1 and D-304 revised: all MINE is the first block's shares (the NDF/TRADE pool,
-        // the spot AMM liquidity, the EDGE house, the investors', the team's) beside what work can
-        // mine and the treasury's equal credit. The EDGE house's allocation stays outside
-        // `all_mine` so tests may scale the house alone, and `all_mine + house.allocation` is one
-        // billion on the settled parameters.
+        self.mm_guard.check()?;
+        // GDD 9.1 and D-304/D-307: all MINE is the first block's shares (the NDF passive AMM,
+        // the PERP house vault, the spot AMM seeds, the MM guard, the EDGE house, the investors',
+        // the team's) beside what work can mine and the treasury's equal credit. The EDGE house's
+        // allocation stays outside `all_mine` so tests may scale the house alone, and
+        // `all_mine + house.allocation` is one billion on the settled parameters.
         let parts = self
             .pool_mine
-            .checked_add(self.spot_liquidity_mine)
+            .checked_add(self.perp_house_mine)
+            .and_then(|v| v.checked_add(self.spot_liquidity_mine))
+            .and_then(|v| v.checked_add(self.mm_guard_mine))
             .and_then(|v| v.checked_add(self.mined_cap))
             .and_then(|v| v.checked_add(self.mined_cap))
             .and_then(|v| v.checked_add(self.investors_mine))
@@ -846,7 +881,7 @@ impl Params {
             return Err("all MINE must leave room for sums");
         }
         if parts != Some(self.all_mine) {
-            return Err("the pool, the spot liquidity, the mined part, the treasury's equal part, the investors' and the team's shares must be all MINE");
+            return Err("the NDF pool, the PERP house, the spot liquidity, the MM guard, the mined part, the treasury's equal part, the investors' and the team's shares must be all MINE");
         }
         // The schedule's whole sum, twice the first pool times the era, must not pass the cap.
         let schedule = self
