@@ -564,8 +564,12 @@ impl KernelBytes for State {
                 .insert(r.u32()?, kcodec::read_art_release(r.bytes()?)?);
         }
         for _ in 0..r.count_of(12)? {
-            s.art_tokens
-                .insert((r.u32()?, r.u32()?), kcodec::read_art_token(r.bytes()?)?);
+            let key = (r.u32()?, r.u32()?);
+            let tok = kcodec::read_art_token(r.bytes()?)?;
+            if !tok.revealed && !tok.burned {
+                s.art_unrevealed.insert((tok.reveal_height, key.0, key.1));
+            }
+            s.art_tokens.insert(key, tok);
         }
         for _ in 0..r.count_of(8)? {
             s.art_release_scripts

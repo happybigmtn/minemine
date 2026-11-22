@@ -111,6 +111,21 @@ impl<K: Ord + Clone, V: Clone + PartialEq> Map<K, V> {
     #[cfg(kani)]
     fn note(&mut self, _key: &K) {}
 
+    /// Whether any key in the inclusive range `[start, end]` exists in the map, in `O(log N)`.
+    pub fn any_in_range(&self, start: &K, end: &K) -> bool {
+        if start > end {
+            return false;
+        }
+        #[cfg(not(any(kani, feature = "sorted-store")))]
+        {
+            self.inner.range(start..=end).next().is_some()
+        }
+        #[cfg(any(kani, feature = "sorted-store"))]
+        {
+            self.inner.any_in_range(start, end)
+        }
+    }
+
     /// The value of a key, to change.
     pub fn get_mut(&mut self, key: &K) -> Option<&mut V> {
         self.note(key);

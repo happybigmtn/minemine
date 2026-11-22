@@ -150,13 +150,22 @@ impl Mempool {
     /// block may carry.
     pub fn pick(&self, parent: &Chain) -> Vec<Tx> {
         let params = parent.params();
-        let (mut general, mut play, mut chain, mut mining, mut answers, mut passkeys) = (
+        let (
+            mut general,
+            mut play,
+            mut chain,
+            mut mining,
+            mut answers,
+            mut passkeys,
+            mut poker_shuffles,
+        ) = (
             params.general_lane as usize,
             params.play_lane as usize,
             CHAIN_LANE,
             parent.config.node.claims_per_block as usize,
             parent.config.node.answers_per_block as usize,
             parent.config.node.passkeys_per_block as usize,
+            parent.config.node.poker_shuffles_per_block as usize,
         );
         let mut room = |tx: &Tx| {
             let left = match tx.call.lane() {
@@ -167,11 +176,13 @@ impl Mempool {
                 Lane::Answers => &mut answers,
             };
             let checks = tx.passkey_checks();
-            if *left == 0 || checks > passkeys {
+            let shuffle = usize::from(tx.is_poker_shuffle());
+            if *left == 0 || checks > passkeys || shuffle > poker_shuffles {
                 return false;
             }
             *left -= 1;
             passkeys -= checks;
+            poker_shuffles -= shuffle;
             true
         };
         // Each account's queues, its owners' strongest first and then its session keys'.

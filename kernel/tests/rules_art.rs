@@ -72,6 +72,7 @@ fn release1_spec(
         secondary_fee_bps: DEFAULT_SECONDARY_FEE_BPS,
         artist_secondary_bps: DEFAULT_ARTIST_SECONDARY_BPS,
         open_height,
+        reveal_delay_blocks: 1,
     }
 }
 
@@ -141,6 +142,7 @@ fn bonding_curves_match_art_vertical_reference_table_bit_for_bit() {
             artist_secondary_bps: spec.artist_secondary_bps,
             open_height: 0,
             paused: false,
+            reveal_delay_blocks: art::DEFAULT_REVEAL_DELAY_BLOCKS,
         }
     };
 
@@ -270,7 +272,7 @@ fn art_refusals_cover_every_guard_atomically() {
         Refusal::ArtNoSuchToken,
     );
 
-    // Mint 2 editions (hits max_mints = 2).
+    // Mint 2 editions (hits max_mints = 2), then let them auto-reveal at height + 1.
     c.run(
         u(1),
         TxBody::ArtMint {
@@ -279,6 +281,7 @@ fn art_refusals_cover_every_guard_atomically() {
             max_cost: 3_000 * MINE,
         },
     );
+    c.ok(vec![]);
     // ArtSupplyCap past max_mints.
     c.refuse_tx(
         u(1),
@@ -655,9 +658,17 @@ fn concurrent_batch_mint_and_burn_are_order_independent_and_anti_mev() {
         .collect();
     assert_eq!(minted_prices.len(), 2);
     assert_eq!(minted_prices[0], minted_prices[1]);
-    // Chain-beacon-sourced seed binding: every token got a unique seed derived from
-    // `derive_beacon_entropy(&s.last_beacon, &BlockInputs::seed)`.
-    let expected_entropy = derive_beacon_entropy(&c1.s.last_beacon, &seed);
+    // AUD-03 Phase 1 (blind commit): newly minted serials remain unrevealed with zero seed in the
+    // commit block, then reveal on the next block using future entropy that did not exist at mint.
+    assert!(!c1.s.art_tokens[&(1, 3)].revealed);
+    assert_eq!(c1.s.art_tokens[&(1, 3)].seed, [0u8; 32]);
+    let reveal_seed = [0x99; 32];
+    let rfx1 = block_with_seed(&mut c1, reveal_seed, vec![]);
+    let rfx2 = block_with_seed(&mut c2, reveal_seed, vec![]);
+    assert_eq!(c1.s, c2.s);
+    assert_eq!(rfx1, rfx2);
+    assert!(c1.s.art_tokens[&(1, 3)].revealed);
+    let expected_entropy = derive_beacon_entropy(&c1.s.last_beacon, &reveal_seed);
     assert_eq!(
         c1.s.art_tokens[&(1, 3)].seed,
         derive_token_seed(&expected_entropy, 1, 3)
@@ -1066,6 +1077,8 @@ fn art_session_key_scope_32_and_bound_mine_refusal_a7() {
         },
     }]);
     assert!(fx.iter().any(|e| matches!(e, Effect::ArtMinted { .. })));
+    // Advance one block so serial 1 auto-reveals cleanly before asserting exact refusal effect.
+    c.ok(vec![]);
 
     // Second mint of 100 MINE exceeds remaining 50 MINE daily limit -> OverLimit!
     let fx = c.block(vec![Item::Session {
@@ -1216,6 +1229,7 @@ fn fee_split_and_quote_burn_one_invariants() {
         artist_secondary_bps: spec.artist_secondary_bps,
         open_height: 0,
         paused: false,
+        reveal_delay_blocks: art::DEFAULT_REVEAL_DELAY_BLOCKS,
     };
     assert!(quote_burn_one(&rel, 0).is_none());
     let (base, tf, af, pf, net) = quote_burn_one(&rel, 1).unwrap();
@@ -1441,6 +1455,7 @@ fn validate_release_bounds_max_active_and_unused_curve_params() {
         artist_secondary_bps: spec.artist_secondary_bps,
         open_height: 0,
         paused: false,
+        reveal_delay_blocks: art::DEFAULT_REVEAL_DELAY_BLOCKS,
     };
 
     // Unbounded max_active refused.
@@ -1521,7 +1536,20 @@ fn art_mint_seed_derives_from_unbiasable_chain_beacon() {
         )
     };
 
-    // 1. Land chain beacon A and mint serial #1 in the same block.
+    // 1. Commit mint in block h (seed stays [0; 32] until reveal_height = h + 1), then land
+    //    chain beacon A on reveal block h + 1 so serial #1 derives its seed from future entropy.
+    let commit_seed = [0x10; 32];
+    let fx_ca = c_a.apply(&BlockInputs {
+        height: c_a.s.height + 1,
+        time_ms: c_a.s.time_ms,
+        beacon: None,
+        seed: commit_seed,
+        items: vec![mint_tx(&c_a)],
+    });
+    assert!(!fx_ca.iter().any(|e| matches!(e, Effect::Refused { .. })));
+    assert!(!c_a.s.art_tokens[&(1, 1)].revealed);
+    assert_eq!(c_a.s.art_tokens[&(1, 1)].seed, [0u8; 32]);
+
     let fx_a = c_a.apply(&BlockInputs {
         height: c_a.s.height + 1,
         time_ms: c_a.s.time_ms,
@@ -1530,15 +1558,16 @@ fn art_mint_seed_derives_from_unbiasable_chain_beacon() {
             value: beacon_a,
         }),
         seed: view_seed,
-        items: vec![mint_tx(&c_a)],
+        items: vec![],
     });
     assert!(
         !fx_a
             .iter()
             .any(|e| matches!(e, Effect::BeaconRefused(_) | Effect::Refused { .. })),
-        "valid chain beacon and ART mint must succeed: {fx_a:?}"
+        "valid chain beacon and ART reveal must succeed: {fx_a:?}"
     );
     assert_eq!(c_a.s.last_beacon, beacon_a);
+    assert!(c_a.s.art_tokens[&(1, 1)].revealed);
     let expected_a1 = derive_token_seed(&derive_beacon_entropy(&beacon_a, &view_seed), 1, 1);
     assert_eq!(c_a.s.art_tokens[&(1, 1)].seed, expected_a1);
     assert_ne!(
@@ -1547,7 +1576,14 @@ fn art_mint_seed_derives_from_unbiasable_chain_beacon() {
         "token seed must mix the landed chain beacon, not rely on view_seed alone"
     );
 
-    // 2. Identical block inputs with a different chain beacon B produce a distinct token seed.
+    // 2. Identical commit + reveal with a different chain beacon B produce a distinct token seed.
+    let _ = c_b.apply(&BlockInputs {
+        height: c_b.s.height + 1,
+        time_ms: c_b.s.time_ms,
+        beacon: None,
+        seed: commit_seed,
+        items: vec![mint_tx(&c_b)],
+    });
     let fx_b = c_b.apply(&BlockInputs {
         height: c_b.s.height + 1,
         time_ms: c_b.s.time_ms,
@@ -1556,7 +1592,7 @@ fn art_mint_seed_derives_from_unbiasable_chain_beacon() {
             value: beacon_b,
         }),
         seed: view_seed,
-        items: vec![mint_tx(&c_b)],
+        items: vec![],
     });
     assert!(!fx_b
         .iter()
@@ -1572,6 +1608,13 @@ fn art_mint_seed_derives_from_unbiasable_chain_beacon() {
 
     // 3. Producer block-content grinding (adding an extra non-ART tx that would alter a block hash)
     //    cannot alter the beacon-derived ART token seed.
+    let _ = c_extra_tx.apply(&BlockInputs {
+        height: c_extra_tx.s.height + 1,
+        time_ms: c_extra_tx.s.time_ms,
+        beacon: None,
+        seed: commit_seed,
+        items: vec![mint_tx(&c_extra_tx)],
+    });
     let fx_extra = c_extra_tx.apply(&BlockInputs {
         height: c_extra_tx.s.height + 1,
         time_ms: c_extra_tx.s.time_ms,
@@ -1580,20 +1623,17 @@ fn art_mint_seed_derives_from_unbiasable_chain_beacon() {
             value: beacon_a,
         }),
         seed: view_seed,
-        items: vec![
-            tx_item(
-                &c_extra_tx,
-                u(2),
-                0,
-                TxBody::Transfer {
-                    to: u(3),
-                    asset: Asset::Mine,
-                    amount: MINE,
-                    tag: 77,
-                },
-            ),
-            mint_tx(&c_extra_tx),
-        ],
+        items: vec![tx_item(
+            &c_extra_tx,
+            u(2),
+            0,
+            TxBody::Transfer {
+                to: u(3),
+                asset: Asset::Mine,
+                amount: MINE,
+                tag: 77,
+            },
+        )],
     });
     assert!(!fx_extra
         .iter()
@@ -1604,17 +1644,13 @@ fn art_mint_seed_derives_from_unbiasable_chain_beacon() {
         "unrelated block transactions must not bias ART token seeds"
     );
 
-    // 4. Subsequent block with `beacon: None` persists `last_beacon == beacon_a`, and a refused
-    //    future beacon cannot overwrite `last_beacon` or perturb ART seed derivation.
-    let next_view_seed = [0x43; 32];
-    let fx_bad = c_a.apply(&BlockInputs {
+    // 4. Subsequent commit + reveal block with a refused future beacon persists `last_beacon == beacon_a`
+    //    and refuses the future beacon without perturbing ART seed derivation.
+    let _ = c_a.apply(&BlockInputs {
         height: c_a.s.height + 1,
         time_ms: c_a.s.time_ms,
-        beacon: Some(Beacon {
-            epoch: epoch + 99,
-            value: [0xEE; 32],
-        }),
-        seed: next_view_seed,
+        beacon: None,
+        seed: [0x11; 32],
         items: vec![tx_item(
             &c_a,
             u(1),
@@ -1625,6 +1661,17 @@ fn art_mint_seed_derives_from_unbiasable_chain_beacon() {
                 max_cost: 200 * MINE,
             },
         )],
+    });
+    let next_view_seed = [0x43; 32];
+    let fx_bad = c_a.apply(&BlockInputs {
+        height: c_a.s.height + 1,
+        time_ms: c_a.s.time_ms,
+        beacon: Some(Beacon {
+            epoch: epoch + 99,
+            value: [0xEE; 32],
+        }),
+        seed: next_view_seed,
+        items: vec![],
     });
     assert!(
         fx_bad
@@ -1641,6 +1688,184 @@ fn art_mint_seed_derives_from_unbiasable_chain_beacon() {
 
     check_art(&c_a.s).expect("ART invariants hold after beacon-sourced mints");
     check_state(&c_a.s).expect("global state invariants hold");
+}
+
+#[test]
+fn aud03_commit_reveal_blocks_same_block_sniping_and_tie_grinding() {
+    let mut c = setup_art_chain(1);
+    // 1. Default reveal_delay_blocks (spec.reveal_delay_blocks == 0) resolves to 300 blocks (~60 s).
+    let mut spec_default = release1_spec(u(9), CURVE_RATIONAL_SIGMOID, MINE, 0);
+    spec_default.reveal_delay_blocks = 0;
+    c.ok(vec![art_admin(ArtAdmin::AdmitRelease {
+        spec: Box::new(spec_default),
+    })]);
+    assert_eq!(
+        c.s.art_releases[&1].reveal_delay_blocks,
+        art::DEFAULT_REVEAL_DELAY_BLOCKS
+    );
+    assert_eq!(art::DEFAULT_REVEAL_DELAY_BLOCKS, 300);
+
+    // 2. Admit Release 2 with explicit 5-block reveal delay to test full commit-reveal lifecycle.
+    let mut spec_r2 = release1_spec(u(9), CURVE_LINEAR, MINE, 0);
+    spec_r2.release_id = 2;
+    spec_r2.reveal_delay_blocks = 5;
+    c.ok(vec![art_admin(ArtAdmin::AdmitRelease {
+        spec: Box::new(spec_r2),
+    })]);
+
+    // Mint serial 1 on Release 2 at commit height `h_commit`.
+    let commit_seed = [0xAA; 32];
+    let mint_item = tx_item(
+        &c,
+        u(1),
+        0,
+        TxBody::ArtMint {
+            release: 2,
+            count: 1,
+            max_cost: 200 * MINE,
+        },
+    );
+    let fx_commit = block_with_seed(&mut c, commit_seed, vec![mint_item]);
+    assert!(fx_commit
+        .iter()
+        .any(|e| matches!(e, Effect::ArtMinted { release_id: 2, .. })));
+    let h_commit = c.s.height;
+    let tok = c.s.art_tokens[&(2, 1)];
+    assert!(!tok.revealed, "AUD-03: mint commit must be blind");
+    assert_eq!(
+        tok.seed, [0u8; 32],
+        "AUD-03: seed must be zero until reveal"
+    );
+    assert_eq!(tok.reveal_height, h_commit + 5);
+
+    // Before reveal_height: burn, list, and transfer refuse ArtNotRevealed; ArtReveal refuses ArtRevealTooEarly.
+    c.refuse_tx(
+        u(1),
+        TxBody::ArtBurn {
+            release: 2,
+            serial: 1,
+            min_proceeds: 0,
+        },
+        Refusal::ArtNotRevealed,
+    );
+    c.refuse_tx(
+        u(1),
+        TxBody::ArtList {
+            release: 2,
+            serial: 1,
+            ask: 300 * MINE,
+        },
+        Refusal::ArtNotRevealed,
+    );
+    c.refuse_tx(
+        u(2),
+        TxBody::ArtReveal {
+            release: 2,
+            serial: 1,
+        },
+        Refusal::ArtRevealTooEarly,
+    );
+
+    // Advance to reveal_height - 1: still unrevealed.
+    while c.s.height + 1 < h_commit + 5 {
+        block_with_seed(&mut c, [0xBB; 32], vec![]);
+    }
+    assert!(!c.s.art_tokens[&(2, 1)].revealed);
+
+    // At height == h_commit + 5: head-of-block reveal_due binds seed from future block entropy!
+    let future_seed = [0xCC; 32];
+    let fx_rev = block_with_seed(&mut c, future_seed, vec![]);
+    let expected_seed =
+        derive_token_seed(&derive_beacon_entropy(&c.s.last_beacon, &future_seed), 2, 1);
+    assert!(fx_rev.contains(&Effect::ArtRevealed {
+        release_id: 2,
+        serial: 1,
+        owner: u(1),
+        seed: expected_seed,
+        reveal_height: h_commit + 5,
+    }));
+    assert!(c.s.art_tokens[&(2, 1)].revealed);
+    assert_eq!(c.s.art_tokens[&(2, 1)].seed, expected_seed);
+    assert_ne!(
+        expected_seed,
+        derive_token_seed(&derive_beacon_entropy(&c.s.last_beacon, &commit_seed), 2, 1),
+        "AUD-03: revealed seed must depend on future entropy, never commit-block entropy"
+    );
+
+    // Subsequent ArtReveal refuses ArtAlreadyRevealed.
+    c.refuse_tx(
+        u(2),
+        TxBody::ArtReveal {
+            release: 2,
+            serial: 1,
+        },
+        Refusal::ArtAlreadyRevealed,
+    );
+
+    // Once revealed, listing and burning work normally.
+    c.run(
+        u(1),
+        TxBody::ArtList {
+            release: 2,
+            serial: 1,
+            ask: 300 * MINE,
+        },
+    );
+    assert!(c.s.art_tokens[&(2, 1)].listed);
+
+    // 3. Explicit permissionless `TxBody::ArtReveal` works on a backlog > MAX_ART_REVEALS_PER_BLOCK.
+    let mut c_backlog = setup_art_chain(1);
+    let mut spec_b = release1_spec(u(9), CURVE_LINEAR, 1, 0);
+    spec_b.release_id = 3;
+    spec_b.reveal_delay_blocks = 2;
+    c_backlog.ok(vec![art_admin(ArtAdmin::AdmitRelease {
+        spec: Box::new(spec_b),
+    })]);
+    // Commit 68 editions in a single block (exceeds MAX_ART_REVEALS_PER_BLOCK = 64).
+    let mut batch_items = Vec::new();
+    let mut nonces = [0u64; 5];
+    for idx in 0..17usize {
+        let uid = (idx % 4) as u8 + 1;
+        let who = u(uid);
+        let n = c_backlog.nonce_of(who) + nonces[uid as usize];
+        nonces[uid as usize] += 1;
+        batch_items.push(Item::Tx(Tx {
+            signer: who,
+            nonce: n,
+            body: TxBody::ArtMint {
+                release: 3,
+                count: 4,
+                max_cost: 5_000,
+            },
+        }));
+    }
+    block_with_seed(&mut c_backlog, [0x01; 32], batch_items);
+    assert_eq!(c_backlog.s.art_releases[&3].next_serial, 68);
+    assert_eq!(c_backlog.s.art_unrevealed.len(), 68);
+    block_with_seed(&mut c_backlog, [0x02; 32], vec![]);
+    // At reveal_height: head auto-reveals 64, and permissionless TxBody::ArtReveal reveals #65!
+    let reveal_item = tx_item(
+        &c_backlog,
+        u(5),
+        0,
+        TxBody::ArtReveal {
+            release: 3,
+            serial: 65,
+        },
+    );
+    let fx_manual = block_with_seed(&mut c_backlog, [0x03; 32], vec![reveal_item]);
+    assert!(fx_manual.iter().any(|e| matches!(
+        e,
+        Effect::ArtRevealed {
+            release_id: 3,
+            serial: 65,
+            ..
+        }
+    )));
+    assert!(c_backlog.s.art_tokens[&(3, 65)].revealed);
+    assert_eq!(c_backlog.s.art_unrevealed.len(), 3);
+    check_art(&c_backlog.s).expect("invariants hold across backlog + manual ArtReveal");
+    check_state(&c.s).expect("global state invariants hold");
 }
 
 #[test]

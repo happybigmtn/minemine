@@ -54,6 +54,7 @@ fn sample_release() -> ArtRelease {
         artist_secondary_bps: DEFAULT_ARTIST_SECONDARY_BPS,
         open_height: 0,
         paused: false,
+        reveal_delay_blocks: 300,
     }
 }
 
@@ -72,12 +73,14 @@ fn sample_token() -> ArtToken {
         ask_price: 450,
         ask_height: 15,
         ask_fee_bps: 500,
+        revealed: true,
+        reveal_height: 310,
     }
 }
 
-/// Exact byte layout produced by `services/art-ledger/src/leaves.rs::encode_release_leaf` (186 B).
+/// Exact canonical 194-byte `ArtRelease` leaf layout (186B core + 8B `reveal_delay_blocks`).
 fn phase0_encode_release_leaf(rel: &ArtRelease) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(186);
+    let mut buf = Vec::with_capacity(194);
     buf.extend_from_slice(&rel.release_id.to_be_bytes());
     buf.extend_from_slice(&rel.artist.0);
     buf.extend_from_slice(&rel.code_hash);
@@ -99,12 +102,13 @@ fn phase0_encode_release_leaf(rel: &ArtRelease) -> Vec<u8> {
     buf.extend_from_slice(&rel.artist_secondary_bps.to_be_bytes());
     buf.extend_from_slice(&rel.open_height.to_be_bytes());
     buf.push(u8::from(rel.paused));
+    buf.extend_from_slice(&rel.reveal_delay_blocks.to_be_bytes());
     buf
 }
 
-/// Exact byte layout produced by `services/art-ledger/src/leaves.rs::encode_token_leaf` (148 B).
+/// Exact canonical 157-byte `ArtToken` leaf layout (148B core + 1B `revealed` + 8B `reveal_height`).
 fn phase0_encode_token_leaf(tok: &ArtToken) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(148);
+    let mut buf = Vec::with_capacity(157);
     buf.extend_from_slice(&tok.release_id.to_be_bytes());
     buf.extend_from_slice(&tok.serial.to_be_bytes());
     buf.extend_from_slice(&tok.owner.0);
@@ -118,6 +122,8 @@ fn phase0_encode_token_leaf(tok: &ArtToken) -> Vec<u8> {
     buf.extend_from_slice(&tok.ask_price.to_be_bytes());
     buf.extend_from_slice(&tok.ask_height.to_be_bytes());
     buf.extend_from_slice(&tok.ask_fee_bps.to_be_bytes());
+    buf.push(u8::from(tok.revealed));
+    buf.extend_from_slice(&tok.reveal_height.to_be_bytes());
     buf
 }
 
@@ -133,18 +139,18 @@ fn kcodec_ka_leaves_match_art_phase0_ledger_byte_for_byte_and_round_trip() {
         b"ka\x02\x00\x00\x00\x01\x00\x00\x00\x07"
     );
 
-    // Value bytes match services/art-ledger 186B / 148B encoding identically.
+    // Value bytes match canonical 194B / 157B encoding identically.
     let rel_bytes = kcodec::art_release(&rel);
-    assert_eq!(rel_bytes.len(), 186);
+    assert_eq!(rel_bytes.len(), 194);
     assert_eq!(rel_bytes, phase0_encode_release_leaf(&rel));
     assert_eq!(kcodec::read_art_release(&rel_bytes), Some(rel));
-    assert!(kcodec::read_art_release(&rel_bytes[..185]).is_none());
+    assert!(kcodec::read_art_release(&rel_bytes[..193]).is_none());
 
     let tok_bytes = kcodec::art_token(&tok);
-    assert_eq!(tok_bytes.len(), 148);
+    assert_eq!(tok_bytes.len(), 157);
     assert_eq!(tok_bytes, phase0_encode_token_leaf(&tok));
     assert_eq!(kcodec::read_art_token(&tok_bytes), Some(tok));
-    assert!(kcodec::read_art_token(&tok_bytes[..147]).is_none());
+    assert!(kcodec::read_art_token(&tok_bytes[..156]).is_none());
 
     // Round-trip every Art TxBody variant and ArtAdmin variant through kcodec.
     let bodies = [
@@ -177,6 +183,10 @@ fn kcodec_ka_leaves_match_art_phase0_ledger_byte_for_byte_and_round_trip() {
             serial: 2,
             max_price: 400 * MINE,
         },
+        TxBody::ArtReveal {
+            release: 1,
+            serial: 2,
+        },
     ];
     for body in &bodies {
         let mut w = Writer::default();
@@ -206,6 +216,7 @@ fn kcodec_ka_leaves_match_art_phase0_ledger_byte_for_byte_and_round_trip() {
                 secondary_fee_bps: DEFAULT_SECONDARY_FEE_BPS,
                 artist_secondary_bps: DEFAULT_ARTIST_SECONDARY_BPS,
                 open_height: 0,
+                reveal_delay_blocks: 300,
             }),
         },
         ArtAdmin::SetReleasePaused {
@@ -363,6 +374,7 @@ fn restart_snapshot_and_phase0_replay_produce_identical_state_root() {
                             secondary_fee_bps: DEFAULT_SECONDARY_FEE_BPS,
                             artist_secondary_bps: DEFAULT_ARTIST_SECONDARY_BPS,
                             open_height: 0,
+                            reveal_delay_blocks: 1,
                         }),
                     },
                 }),
@@ -561,12 +573,14 @@ fn restart_snapshot_and_phase0_replay_produce_identical_state_root() {
         restored = next;
     }
 
-    // Verify exact kernel state identity, beacon-derived token seed, AND Chain Merkle root identity!
+    // Verify exact kernel state identity, delayed-reveal beacon-derived token seed (block 3),
+    // AND Chain Merkle root identity!
     assert_eq!(restored, continuous);
     assert_eq!(continuous.last_beacon, landed_beacon);
+    assert!(continuous.art_tokens[&(1, 1)].revealed);
     assert_eq!(
         continuous.art_tokens[&(1, 1)].seed,
-        derive_token_seed(&derive_beacon_entropy(&landed_beacon, &[2; 32]), 1, 1)
+        derive_token_seed(&derive_beacon_entropy(&landed_beacon, &[3; 32]), 1, 1)
     );
     chain.kernel = continuous.clone();
     let root_a = chain.rebuilt_root();
@@ -576,11 +590,11 @@ fn restart_snapshot_and_phase0_replay_produce_identical_state_root() {
     assert_eq!(restored_chain.root(), root_a);
     assert_eq!(restored_chain.rebuilt_root(), root_a);
 
-    // Every `ka` ART leaf in `restored_chain` is directly retrievable by its Phase 0 key & matches 186B/148B bytes!
+    // Every `ka` ART leaf in `restored_chain` is directly retrievable & matches 194B/157B bytes!
     let rel_leaf = restored_chain
         .leaf(&art_release_key(1))
         .expect("ka release leaf present");
-    assert_eq!(rel_leaf.len(), 186);
+    assert_eq!(rel_leaf.len(), 194);
     assert_eq!(
         rel_leaf,
         phase0_encode_release_leaf(&continuous.art_releases[&1])
@@ -589,7 +603,7 @@ fn restart_snapshot_and_phase0_replay_produce_identical_state_root() {
         let tok_leaf = restored_chain
             .leaf(&art_token_key(1, serial))
             .expect("ka token leaf present");
-        assert_eq!(tok_leaf.len(), 148);
+        assert_eq!(tok_leaf.len(), 157);
         assert_eq!(
             tok_leaf,
             phase0_encode_token_leaf(&continuous.art_tokens[&(1, serial)])

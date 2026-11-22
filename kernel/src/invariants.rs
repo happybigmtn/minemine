@@ -494,8 +494,10 @@ pub fn check_art(s: &State) -> Result<(), Breach> {
     if !s.art_mint_batch.is_empty() || !s.art_burn_batch.is_empty() || !s.art_buy_batch.is_empty() {
         return bad("A5: an ART batch queue was not cleared at the end of the block");
     }
-    // Count live and total tokens per release while checking A3 and A4.
+    // Count live and total tokens per release while checking A3, A4, and commit-reveal (`AUD-03`).
     let mut counts: BTreeMap<u32, (u32, u32)> = BTreeMap::new();
+    let mut expected_unrevealed: std::collections::BTreeSet<(u64, u32, u32)> =
+        std::collections::BTreeSet::new();
     for (&(rel_id, serial), tok) in &s.art_tokens {
         let Some(rel) = s.art_releases.get(&rel_id) else {
             return bad("A4: an ART token names a release that does not exist");
@@ -507,14 +509,33 @@ pub fn check_art(s: &State) -> Result<(), Breach> {
         {
             return bad("A4: an ART token key disagrees with its leaf or exceeds next_serial");
         }
+        if tok.reveal_height <= tok.mint_height {
+            return bad("AUD-03: an ART token has reveal_height <= mint_height");
+        }
+        if !tok.revealed && (tok.seed != [0u8; 32] || tok.burned || tok.listed) {
+            return bad(
+                "AUD-03: an unrevealed ART token has a non-zero seed, is burned, or is listed",
+            );
+        }
         if tok.burned && (tok.listed || tok.ask_price != 0 || tok.ask_fee_bps != 0) {
             return bad("A3: a burned ART tombstone is listed or carries a nonzero ask");
+        }
+        if !tok.revealed && !tok.burned {
+            expected_unrevealed.insert((tok.reveal_height, rel_id, serial));
         }
         let entry = counts.entry(rel_id).or_insert((0, 0));
         entry.0 += 1;
         if !tok.burned {
             entry.1 += 1;
         }
+    }
+    if s.art_unrevealed.len() != expected_unrevealed.len()
+        || !s
+            .art_unrevealed
+            .iter()
+            .all(|k| expected_unrevealed.contains(k))
+    {
+        return bad("AUD-03: art_unrevealed index disagrees with unrevealed ART tokens");
     }
     for (&rel_id, rel) in &s.art_releases {
         if rel.release_id != rel_id {
@@ -633,6 +654,7 @@ fn check_art_block(before: &State, after: &State, effects: &[Effect]) -> Result<
             || now.artist_burn_bps != was.artist_burn_bps
             || now.secondary_fee_bps != was.secondary_fee_bps
             || now.artist_secondary_bps != was.artist_secondary_bps
+            || now.reveal_delay_blocks != was.reveal_delay_blocks
         {
             return bad("A2: immutable ART release terms changed or next_serial went back");
         }
@@ -643,9 +665,11 @@ fn check_art_block(before: &State, after: &State, effects: &[Effect]) -> Result<
         };
         if now.release_id != was.release_id
             || now.serial != was.serial
-            || now.seed != was.seed
             || now.mint_height != was.mint_height
             || now.mint_price != was.mint_price
+            || now.reveal_height != was.reveal_height
+            || (was.revealed && (!now.revealed || now.seed != was.seed))
+            || (!was.revealed && !now.revealed && now.seed != [0u8; 32])
         {
             return bad("A3: immutable ART token provenance changed");
         }
@@ -1328,6 +1352,13 @@ fn check_mm_guard(s: &State) -> Result<(), Breach> {
     if p.enabled {
         if g.window_used > p.window_budget_mine {
             return Err(Breach::MmGuard("MM guard exceeded per-window budget cap"));
+        }
+        for (venue, vs) in &g.venues {
+            if vs.window_used > crate::mm_guard::venue_window_budget(p, *venue) {
+                return Err(Breach::MmGuard(
+                    "MM guard exceeded per-venue window budget cap",
+                ));
+            }
         }
     } else if g.window_used > 0 || g.total_actions > 0 {
         return Err(Breach::MmGuard("MM guard acted while disabled"));

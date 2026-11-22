@@ -537,6 +537,8 @@ fn populated() -> Chain {
         MmVenueState {
             anchor_price: 1_000_000_000,
             anchor_window: 2,
+            last_anchor_height: 11,
+            window_used: 100,
             last_rebalance_height: 11,
             actions: 3,
             volume_mine: 500,
@@ -566,6 +568,7 @@ fn populated() -> Chain {
             artist_secondary_bps: 250,
             open_height: 5,
             paused: false,
+            reveal_delay_blocks: 300,
         },
     );
     s.art_tokens.insert(
@@ -584,6 +587,8 @@ fn populated() -> Chain {
             ask_price: 250 * MINE,
             ask_height: 7,
             ask_fee_bps: 500,
+            revealed: true,
+            reveal_height: 306,
         },
     );
     s.art_dependencies.insert(
@@ -1124,7 +1129,7 @@ fn mutations() -> Vec<Mutation> {
         last_beacon => |s| {
             s.last_beacon[0] ^= 1;
         },
-    } not leaves: waiting_sell_embers, waiting_sell_mine, born, batch, art_mint_batch, art_burn_batch, art_buy_batch, spot_batch));
+    } not leaves: waiting_sell_embers, waiting_sell_mine, born, batch, art_mint_batch, art_burn_batch, art_buy_batch, art_unrevealed, spot_batch));
     all.extend(fields!(MmGuardState {
         window => |s| s.mm_guard.window += 1,
         window_used => |s| s.mm_guard.window_used += 1,
@@ -1142,6 +1147,8 @@ fn mutations() -> Vec<Mutation> {
     all.extend(fields!(MmVenueState {
         anchor_price => |s| s.mm_guard.venues.get_mut(&MmVenue::Ndf).unwrap().anchor_price += 1,
         anchor_window => |s| s.mm_guard.venues.get_mut(&MmVenue::Ndf).unwrap().anchor_window += 1,
+        last_anchor_height => |s| s.mm_guard.venues.get_mut(&MmVenue::Ndf).unwrap().last_anchor_height += 1,
+        window_used => |s| s.mm_guard.venues.get_mut(&MmVenue::Ndf).unwrap().window_used += 1,
         last_rebalance_height => |s| s.mm_guard.venues.get_mut(&MmVenue::Ndf).unwrap().last_rebalance_height += 1,
         actions => |s| s.mm_guard.venues.get_mut(&MmVenue::Ndf).unwrap().actions += 1,
         volume_mine => |s| s.mm_guard.venues.get_mut(&MmVenue::Ndf).unwrap().volume_mine += 1,
@@ -1168,6 +1175,7 @@ fn mutations() -> Vec<Mutation> {
         artist_secondary_bps => |s| art_rel(s).artist_secondary_bps += 1,
         open_height => |s| art_rel(s).open_height += 1,
         paused => |s| art_rel(s).paused = !art_rel(s).paused,
+        reveal_delay_blocks => |s| art_rel(s).reveal_delay_blocks += 1,
     }));
     all.extend(fields!(ArtToken {
         release_id => |s| art_tok(s).release_id += 1,
@@ -1183,6 +1191,14 @@ fn mutations() -> Vec<Mutation> {
         ask_price => |s| art_tok(s).ask_price += 1,
         ask_height => |s| art_tok(s).ask_height += 1,
         ask_fee_bps => |s| art_tok(s).ask_fee_bps += 1,
+        revealed => |s| {
+            art_tok(s).revealed = !art_tok(s).revealed;
+            if !art_tok(s).revealed && !art_tok(s).burned {
+                let rh = art_tok(s).reveal_height;
+                s.art_unrevealed.insert((rh, 1, 1));
+            }
+        },
+        reveal_height => |s| art_tok(s).reveal_height += 1,
     }));
     all.extend(fields!(ArtDependency {
         dep_id => |s| art_dep(s).dep_id += 1,

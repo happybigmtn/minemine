@@ -38,6 +38,7 @@ fn linear_release(p0: u128, p_cap: u128, max_active: u32) -> ArtRelease {
         artist_secondary_bps: 0,
         open_height: 0,
         paused: false,
+        reveal_delay_blocks: 300,
     }
 }
 
@@ -133,6 +134,8 @@ fn art_flat_leaves_are_kani_safe_in_map() {
         ask_price: 0,
         ask_height: 0,
         ask_fee_bps: 0,
+        revealed: true,
+        reveal_height: 301,
     };
     tokens.insert((1, 1), tok);
     assert!(releases.get(&1).is_some_and(|r| r.p0 == 100));

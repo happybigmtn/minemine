@@ -534,6 +534,11 @@ pub fn perp_key(kind: u8, rest: &[u8]) -> Vec<u8> {
     k
 }
 
+/// Encode one [`KernelKey`] into its canonical state-tree leaf key bytes (`AUD-01`).
+pub fn kernel_leaf_key(key: &KernelKey) -> Vec<u8> {
+    kernel_key(key)
+}
+
 /// The bytes of one of the kernel's leaves, or none if the kernel holds nothing there.
 fn kernel_leaf(k: &Kernel, key: &KernelKey) -> Option<Vec<u8>> {
     match key {
@@ -802,6 +807,16 @@ pub fn globals_key() -> Vec<u8> {
 /// The key of a table's leaf in the table layer.
 pub fn table_key(table: u64) -> Vec<u8> {
     key2(b"Tt", &table.to_be_bytes())
+}
+
+/// Encode a [`ChainInput`] into its canonical wire bytes (`AUD-01`).
+pub fn encode_chain_input(w: &mut Writer, input: &ChainInput) {
+    chain_input(w, input);
+}
+
+/// Decode a [`ChainInput`] from its canonical wire bytes (`AUD-01`).
+pub fn decode_chain_input(r: &mut Reader<'_>) -> Option<ChainInput> {
+    read_chain_input(r)
 }
 
 fn chain_input(w: &mut Writer, input: &ChainInput) {
@@ -2394,6 +2409,8 @@ impl Chain {
             || lanes(Lane::Answers) > self.config.node.answers_per_block as usize
             || block.txs.iter().map(Tx::passkey_checks).sum::<usize>()
                 > self.config.node.passkeys_per_block as usize
+            || block.txs.iter().filter(|tx| tx.is_poker_shuffle()).count()
+                > self.config.node.poker_shuffles_per_block as usize
             || block.encode().len() > MAX_BLOCK_BYTES
         {
             return Err("a lane of the block is over its space".into());

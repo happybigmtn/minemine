@@ -252,21 +252,30 @@ fn investors_and_team_vest_in_exact_lockstep_with_checked_public_mining_to_cap()
     let mut c = Chain::new(p.clone());
 
     // At genesis: investors & team hold 300M unvested and 0 vested; market-making 10% (40M EDGE,
-    // 35M NDF, 25M Spot AMM) is working capital immediately from genesis (not vested).
+    // 35M PERP, 10M NDF, 10M Spot AMM, 5M MM Guard) is working capital immediately from genesis.
     assert_eq!(c.rule(RuleAccount::Investors), 300 * MILLION);
     assert_eq!(c.rule(RuleAccount::InvestorsVested), 0);
     assert_eq!(c.rule(RuleAccount::Team), 300 * MILLION);
     assert_eq!(c.rule(RuleAccount::TeamVested), 0);
     assert_eq!(c.s.house.cash, 40 * MILLION);
-    assert_eq!(c.rule(RuleAccount::Liquidity), 25 * MILLION);
+    assert_eq!(
+        c.s.biz_pools[&mine_kernel::PERP_BUSINESS_ID].backing,
+        35 * MILLION
+    );
+    assert_eq!(c.rule(RuleAccount::Liquidity), 10 * MILLION);
+    assert_eq!(c.rule(RuleAccount::MarketMaker), 5 * MILLION);
 
     // Epoch 0: 3 accounts share minute 0 (indivisible 250 MINE / 3 -> 3 * floor(250e18/3)).
     // Check that provisional (unchecked) minutes vest NOTHING until epoch 0 finalises.
-    c.at(GENESIS_MS + MINUTE + 1, None, vec![Item::Minute(MinuteShares {
-        epoch: 0,
-        minute: 0,
-        accounts: vec![u(1), u(2), u(3)],
-    })]);
+    c.at(
+        GENESIS_MS + MINUTE + 1,
+        None,
+        vec![Item::Minute(MinuteShares {
+            epoch: 0,
+            minute: 0,
+            accounts: vec![u(1), u(2), u(3)],
+        })],
+    );
     assert_eq!(c.rule(RuleAccount::InvestorsVested), 0);
     assert_eq!(c.rule(RuleAccount::TeamVested), 0);
 
@@ -314,17 +323,18 @@ fn investors_and_team_vest_in_exact_lockstep_with_checked_public_mining_to_cap()
     assert_eq!(c.rule(RuleAccount::InvestorsVested), expected0);
     assert_eq!(c.rule(RuleAccount::TeamVested), expected0);
 
-    // Epoch 2: full hour mined by u(1) (15,000 MINE mined -> 30,000 MINE vested each).
-    let fx2 = c.mine(&[(u(1), ALL_MINUTES)]);
-    let mined2 = mined0 + 15_000 * MINE;
+    // Epoch 2: full 20-minute epoch mined by u(1) (5,000 MINE mined -> 10,000 MINE vested each).
+    let epoch_minutes = (1u64 << p.minutes) - 1;
+    let fx2 = c.mine(&[(u(1), epoch_minutes)]);
+    let mined2 = mined0 + p.epoch_pool;
     assert_eq!(c.s.supply.mined, mined2);
     assert_eq!(c.s.supply.treasury_credit, mined2);
     assert_eq!(c.rule(RuleAccount::InvestorsVested), 2 * mined2);
     assert_eq!(c.rule(RuleAccount::TeamVested), 2 * mined2);
     assert!(fx2.contains(&Effect::Vested {
         epoch: 2,
-        investors: 30_000 * MINE,
-        team: 30_000 * MINE,
+        investors: 2 * p.epoch_pool,
+        team: 2 * p.epoch_pool,
     }));
     // Conservation holds throughout.
     assert_eq!(total_mine(&c.s), issued_mine(&c.s));
@@ -346,7 +356,13 @@ fn lockstep_vesting_has_exact_integer_carry_and_hits_exact_cap() {
     p.minutes = 60;
     p.investors_mine = 1_000 * MINE;
     p.team_mine = 1_400 * MINE;
-    p.all_mine = p.pool_mine + p.spot_liquidity_mine + 2 * p.mined_cap + p.investors_mine + p.team_mine;
+    p.all_mine = p.pool_mine
+        + p.perp_house_mine
+        + p.spot_liquidity_mine
+        + p.mm_guard_mine
+        + 2 * p.mined_cap
+        + p.investors_mine
+        + p.team_mine;
     p.check().unwrap();
 
     let mut c = Chain::new(p.clone());
@@ -370,7 +386,10 @@ fn lockstep_vesting_has_exact_integer_carry_and_hits_exact_cap() {
             })],
         );
         for e in &fx {
-            if let Effect::Vested { investors, team, .. } = *e {
+            if let Effect::Vested {
+                investors, team, ..
+            } = *e
+            {
                 inv_deltas += investors;
                 team_deltas += team;
             }
@@ -403,8 +422,13 @@ fn lockstep_vesting_has_exact_integer_carry_and_hits_exact_cap() {
     p2.daily_light = 1;
     p2.investors_mine = 128; // exact 2x ratio like 300M/150M
     p2.team_mine = 128;
-    p2.all_mine =
-        p2.pool_mine + p2.spot_liquidity_mine + 2 * p2.mined_cap + p2.investors_mine + p2.team_mine;
+    p2.all_mine = p2.pool_mine
+        + p2.perp_house_mine
+        + p2.spot_liquidity_mine
+        + p2.mm_guard_mine
+        + 2 * p2.mined_cap
+        + p2.investors_mine
+        + p2.team_mine;
     p2.check().unwrap();
     let mut c2 = Chain::new(p2.clone());
     // Mine all 6 non-zero eras (32 + 16 + 8 + 4 + 2 + 1 = 63 wei).
@@ -429,11 +453,11 @@ fn lockstep_vesting_has_exact_integer_carry_and_hits_exact_cap() {
     assert_eq!(c2.rule(RuleAccount::InvestorsVested), 126);
     assert_eq!(c2.rule(RuleAccount::TeamVested), 126);
 
-    // Exact cap test: on D-304 settled params, pre-advance to `cap - 15_000 MINE` with matching
-    // vested balances and mine one final 15,000 MINE epoch -> hits 300M / 300M / 150M exactly!
+    // Exact cap test: on D-304 settled params, pre-advance to `cap - epoch_pool` with matching
+    // vested balances and mine one final full epoch -> hits 300M / 300M / 150M exactly!
     let d304 = Params::settled(mine_kernel::testkit::keys(), GENESIS_MS);
     let mut c3 = Chain::new(d304.clone());
-    let pre = d304.mined_cap - 15_000 * MINE;
+    let pre = d304.mined_cap - d304.epoch_pool;
     c3.s.supply.mined = pre;
     c3.s.supply.treasury_credit = pre;
     c3.s.rule[RuleAccount::HeldBack.index()] += 2 * pre;
@@ -444,7 +468,8 @@ fn lockstep_vesting_has_exact_integer_carry_and_hits_exact_cap() {
     c3.s.rule[RuleAccount::TeamVested.index()] += pre_vest;
     check_state(&c3.s).unwrap();
 
-    c3.mine(&[(u(1), ALL_MINUTES)]);
+    let d304_minutes = (1u64 << d304.minutes) - 1;
+    c3.mine(&[(u(1), d304_minutes)]);
     assert_eq!(c3.s.supply.mined, 150 * MILLION);
     assert_eq!(c3.s.supply.treasury_credit, 150 * MILLION);
     assert_eq!(c3.rule(RuleAccount::InvestorsVested), 300 * MILLION);

@@ -47,7 +47,7 @@ pub enum PerpUnderlier {
     Spot(SpotAsset),
 }
 
-/// Initializes the canonical PERP bankruptcy-remote house pool (`PERP_BUSINESS_ID = BusinessId(4)`)
+/// Initializes the canonical PERP bankruptcy-remote house pool (`PERP_BUSINESS_ID = BusinessId(1)`)
 /// at genesis with `s.params.perp_house_mine` (35,000,000 MINE under D-307).
 ///
 /// Properties:

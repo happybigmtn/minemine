@@ -447,6 +447,13 @@ pub enum TxBody {
         /// The drop token paired with MINE.
         asset: SpotAsset,
     },
+    /// Permissionlessly reveal a committed ART edition once `height >= tok.reveal_height` (`AUD-03`).
+    ArtReveal {
+        /// The curated release id.
+        release: u32,
+        /// The edition serial.
+        serial: u32,
+    },
 }
 
 /// What the table layer asks of the kernel. It can name a lobby, a seat key and a table, and it can

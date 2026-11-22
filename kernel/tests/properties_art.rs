@@ -114,6 +114,7 @@ fn setup_release(curve_kind: u8, max_active: u32, max_mints: u32) -> Chain {
         secondary_fee_bps: DEFAULT_SECONDARY_FEE_BPS,
         artist_secondary_bps: DEFAULT_ARTIST_SECONDARY_BPS,
         open_height: 0,
+        reveal_delay_blocks: 1,
     };
     c.ok(vec![Item::Chain(ChainInput::ArtAdmin {
         call: ArtAdmin::AdmitRelease {
@@ -269,6 +270,8 @@ proptest! {
             c.s = after;
         }
 
+        // Advance 1 block so any tokens committed on the last random step auto-reveal before full exit.
+        c.block(vec![]);
         // Finally, unlist and burn EVERY remaining live edition and verify exact reserve == 0!
         let remaining = live_tokens(&c);
         for (serial, owner) in remaining {

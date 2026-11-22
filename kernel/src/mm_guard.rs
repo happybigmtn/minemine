@@ -45,14 +45,20 @@ pub struct MmGuardParams {
     pub liq_cluster_band_bps: u32,
     /// Hard per-window MINE budget cap across all venues (default: 250,000 MINE).
     pub window_budget_mine: Amount,
+    /// Hard per-window MINE budget cap dedicated to the NDF venue (default: 100,000 MINE; `AUD-04`).
+    pub ndf_window_budget_mine: Amount,
+    /// Hard per-window MINE budget cap dedicated to each SPOT venue (default: 37,500 MINE; `AUD-04`).
+    pub spot_window_budget_mine: Amount,
     /// Hard per-action MINE cap (default: 50,000 MINE).
     pub max_trade_mine: Amount,
-    /// Minimum blocks between consecutive guard trades on the same venue (default: 1).
+    /// Minimum blocks between consecutive guard trades on the same venue (default: 10; `AUD-04`).
     pub cooldown_blocks: u64,
+    /// Maximum EWMA anchor price step per block in basis points (default: 50 = 0.50%; `AUD-04`).
+    pub anchor_step_clamp_bps: u32,
 }
 
 impl MmGuardParams {
-    /// Settled D-307 market-maker guard bounds.
+    /// Settled D-307 + `AUD-04` market-maker guard bounds.
     pub fn settled() -> Self {
         Self {
             enabled: true,
@@ -61,8 +67,11 @@ impl MmGuardParams {
             liq_cluster_threshold_bps: 75,
             liq_cluster_band_bps: 200,
             window_budget_mine: 250_000 * MINE,
+            ndf_window_budget_mine: 100_000 * MINE,
+            spot_window_budget_mine: 37_500 * MINE,
             max_trade_mine: 50_000 * MINE,
-            cooldown_blocks: 1,
+            cooldown_blocks: 10,
+            anchor_step_clamp_bps: 50,
         }
     }
 
@@ -86,8 +95,12 @@ impl MmGuardParams {
             || self.liq_cluster_threshold_bps > self.threshold_bps
             || self.liq_cluster_band_bps > 10_000
             || self.window_budget_mine == 0
+            || self.ndf_window_budget_mine == 0
+            || self.spot_window_budget_mine == 0
             || self.max_trade_mine == 0
             || self.max_trade_mine > self.window_budget_mine
+            || self.anchor_step_clamp_bps == 0
+            || self.anchor_step_clamp_bps > 10_000
         {
             return Err("MM rebalancing guard parameters are out of range");
         }
@@ -98,10 +111,14 @@ impl MmGuardParams {
 /// Per-venue anchor and telemetry state kept inside [`MmGuardState`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct MmVenueState {
-    /// Window anchor price at the start of `anchor_window`.
+    /// Smoothed EWMA anchor price (`AUD-04`; never snaps wholesale at window boundaries).
     pub anchor_price: Amount,
-    /// Guard window index in which `anchor_price` was recorded.
+    /// Guard window index in which `anchor_price` was last updated.
     pub anchor_window: u64,
+    /// Height of the last EWMA anchor update on this venue; zero if uninitialized.
+    pub last_anchor_height: u64,
+    /// MINE budget consumed by this venue during the current guard window (`AUD-04`).
+    pub window_used: Amount,
     /// Height of the last guard rebalance on this venue; zero if none.
     pub last_rebalance_height: u64,
     /// Total guard rebalances executed on this venue.
@@ -154,28 +171,35 @@ pub fn deviation_bps(live: Amount, anchor: Amount) -> Amount {
 
 /// Whether `venue` has at least one active PERP listing whose open positions have a liquidation
 /// boundary within `band_bps` of `live_price` (or already breached by `live_price`).
+///
+/// Uses `O(log N)` ordered range queries on `State::perp_open` (`AUD-04`) instead of scanning
+/// every open position across the chain.
 pub fn near_perp_liquidation(s: &State, venue: MmVenue, live_price: Amount, band_bps: u32) -> bool {
     let target = match venue {
         MmVenue::Ndf => PerpUnderlier::Ndf,
         MmVenue::Spot(asset) => PerpUnderlier::Spot(asset),
     };
     let band = part(live_price, band_bps);
+    let long_lo = live_price.saturating_sub(band);
+    let short_hi = live_price.saturating_add(band);
     for (product, mkt) in &s.perp_markets {
         if mkt.source != target || mkt.positions == 0 {
             continue;
         }
-        for ((m, c, side_bit, boundary, _), _) in &s.perp_open {
-            if *m != *product {
-                continue;
-            }
-            if mkt.source == PerpUnderlier::Ndf && *c != mkt.live_contract {
-                continue;
-            }
-            let breached = (*side_bit == 0 && *boundary >= live_price)
-                || (*side_bit == 1 && *boundary <= live_price);
-            if breached || boundary.abs_diff(live_price) <= band {
-                return true;
-            }
+        let contract = mkt.live_contract;
+        // Long positions (side_bit == 0): breached (`boundary >= live_price`) or within band
+        // (`boundary >= live_price - band`).
+        let long_start = (*product, contract, 0u8, long_lo, 0u64);
+        let long_end = (*product, contract, 0u8, Amount::MAX, u64::MAX);
+        if s.perp_open.any_in_range(&long_start, &long_end) {
+            return true;
+        }
+        // Short positions (side_bit == 1): breached (`boundary <= live_price`) or within band
+        // (`boundary <= live_price + band`).
+        let short_start = (*product, contract, 1u8, 0 as Amount, 0u64);
+        let short_end = (*product, contract, 1u8, short_hi, u64::MAX);
+        if s.perp_open.any_in_range(&short_start, &short_end) {
+            return true;
         }
     }
     false
@@ -190,23 +214,62 @@ fn has_perp_listing(s: &State, venue: MmVenue) -> bool {
     s.perp_markets.values().any(|m| m.source == target)
 }
 
-/// Rolls the global guard window counter if `height` entered a new window.
+/// Rolls the global guard window counter and per-venue window budgets if `height` entered a new window.
 fn roll_window(s: &mut State) -> u64 {
     let wlen = s.params.mm_guard.window_blocks.max(1);
     let window = s.height / wlen;
     if s.mm_guard.window != window {
         s.mm_guard.window = window;
         s.mm_guard.window_used = 0;
+        s.mm_guard.venues.for_each_mut(|_, vs| {
+            vs.window_used = 0;
+        });
     }
     window
 }
 
-/// Ensures `venue` has a recorded anchor price for `window`, returning it.
+/// Per-venue window budget cap (`AUD-04`), bounded by the global `window_budget_mine`.
+pub fn venue_window_budget(p: &MmGuardParams, venue: MmVenue) -> Amount {
+    let cap = match venue {
+        MmVenue::Ndf => p.ndf_window_budget_mine,
+        MmVenue::Spot(_) => p.spot_window_budget_mine,
+    };
+    cap.min(p.window_budget_mine)
+}
+
+/// Smoothly updates `venue`'s EWMA anchor price without ever snapping wholesale at window
+/// boundaries (`AUD-04`).
+///
+/// - On first observation (`anchor_price == 0`), initializes the anchor to `live_price`.
+/// - On subsequent blocks (`s.height > vs.last_anchor_height`), steps `anchor_price` toward
+///   `live_price` by `min(|live - anchor| / window_blocks, anchor * anchor_step_clamp_bps / 10_000)`.
+///   A single-block manipulation right before a window boundary can move the anchor by at most
+///   `anchor_step_clamp_bps` (default 50 bps).
 fn ensure_anchor(s: &mut State, venue: MmVenue, window: u64, live_price: Amount) -> Amount {
+    let p = s.params.mm_guard;
     let mut vs = s.mm_guard.venues.get(&venue).copied().unwrap_or_default();
-    if vs.anchor_price == 0 || vs.anchor_window != window {
+    if vs.anchor_price == 0 {
         vs.anchor_price = live_price;
         vs.anchor_window = window;
+        vs.last_anchor_height = s.height;
+        s.mm_guard.venues.insert(venue, vs);
+        return vs.anchor_price;
+    }
+    if s.height > vs.last_anchor_height {
+        let diff = live_price.abs_diff(vs.anchor_price);
+        let wlen = u128::from(p.window_blocks.max(1));
+        let ewma_step = diff / wlen;
+        let max_step = checked_mul_div(vs.anchor_price, u128::from(p.anchor_step_clamp_bps), BPS)
+            .unwrap_or(0)
+            .max(1);
+        let step = ewma_step.min(max_step);
+        if live_price > vs.anchor_price {
+            vs.anchor_price = add(vs.anchor_price, step).min(live_price);
+        } else {
+            vs.anchor_price = vs.anchor_price.saturating_sub(step).max(live_price);
+        }
+        vs.anchor_window = window;
+        vs.last_anchor_height = s.height;
         s.mm_guard.venues.insert(venue, vs);
     }
     vs.anchor_price
@@ -380,7 +443,13 @@ fn execute_rebalance(
         return Err(Refusal::MmGuardBound);
     }
     let window_left = p.window_budget_mine.saturating_sub(s.mm_guard.window_used);
-    let budget = p.max_trade_mine.min(window_left).min(cap_mine);
+    let venue_cap = venue_window_budget(&p, venue);
+    let venue_left = venue_cap.saturating_sub(vs.window_used);
+    let budget = p
+        .max_trade_mine
+        .min(window_left)
+        .min(venue_left)
+        .min(cap_mine);
     if budget == 0 {
         return Err(Refusal::MmGuardBound);
     }
@@ -438,6 +507,7 @@ fn execute_rebalance(
     s.mm_guard.total_actions = s.mm_guard.total_actions.saturating_add(1);
     s.mm_guard.total_volume_mine = add(s.mm_guard.total_volume_mine, mine_amount);
     let mut vs = s.mm_guard.venues.get(&venue).copied().unwrap_or_default();
+    vs.window_used = add(vs.window_used, mine_amount);
     vs.last_rebalance_height = s.height;
     vs.actions = vs.actions.saturating_add(1);
     vs.volume_mine = add(vs.volume_mine, mine_amount);

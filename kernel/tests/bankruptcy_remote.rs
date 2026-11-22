@@ -1,7 +1,7 @@
 //! Bankruptcy-remote guarantees for BOTH houses under D-304, D-305, and D-307
 //! (`docs/build/BANKRUPTCY-REMOTE.md`, `docs/build/TRADE-SPLIT.md`):
 //! - **EDGE house** (`State::house`, 40M MINE genesis allocation)
-//! - **PERP house** (`PERP_BUSINESS_ID = BusinessId(4)`, 35M MINE genesis allocation; sole trading house)
+//! - **PERP house** (`PERP_BUSINESS_ID = BusinessId(1)`, 35M MINE genesis allocation; sole trading house)
 //! - **NDF passive AMM** (`State::forward`, 10M MINE genesis seed; zero house obligations)
 //!
 //! Guarantees verified:
@@ -150,7 +150,7 @@ fn tx_item(s: &State, who: AccountId, body: TxBody) -> Item {
 struct IsolationSnapshot {
     bystander: Amount,
     treasury: Amount,
-    rule: [Amount; 12],
+    rule: [Amount; 14],
     house_cash: Amount,
     house_won: Amount,
     house_paid: Amount,
@@ -304,7 +304,7 @@ fn ndf_exposure_caps_and_trade_cap_refuse_over_limit() {
     )));
     assert!(s.fwd_obligations.is_empty());
 
-    // 3. PERP house (BusinessId(4)) enforces exposure caps: obligation_bps = 2% of 35M = 700,000 MINE.
+    // 3. PERP house (BusinessId(1)) enforces exposure caps: obligation_bps = 2% of 35M = 700,000 MINE.
     step_checked(&mut s, 1_000, vec![perp_admit_product(PERP_PROD)]);
     let max_one = (s.biz_pools[&PERP_BUSINESS_ID].backing * 200) / 10_000;
     let fx = step_checked(
@@ -1049,4 +1049,116 @@ proptest! {
             prop_assert!(perp.queue_debt == 0 || perp.backing == 0);
         }
     }
+}
+
+#[test]
+fn aud02_perp_and_art_business_ids_are_distinct_and_bankruptcy_remote() {
+    use mine_kernel::art::{art_pool_manifest, ART_BUSINESS_ID};
+    use mine_kernel::biz::GatesEvidence;
+    use mine_kernel::types::business_ids;
+    use mine_kernel::BusinessId;
+
+    assert_eq!(PERP_BUSINESS_ID, business_ids::PERP);
+    assert_eq!(PERP_BUSINESS_ID, BusinessId(1));
+    assert_eq!(ART_BUSINESS_ID, business_ids::ART);
+    assert_eq!(ART_BUSINESS_ID, BusinessId(4));
+    assert_ne!(PERP_BUSINESS_ID, ART_BUSINESS_ID);
+
+    let mut p = settled_params();
+    let trim_perp = p.perp_house_mine - 1_000 * MINE;
+    p.perp_house_mine = 1_000 * MINE;
+    p.investors_mine += trim_perp;
+    let mut s = State::genesis(p).expect("genesis");
+    fund_account(&mut s, u(1), 50_000 * MINE);
+    fund_account(&mut s, u(2), 50_000 * MINE);
+    fund_account(&mut s, u(9), 50_000 * MINE);
+    // Widen PERP risk caps in test so two wins exhaust PERP's 1,000 MINE vault into FIFO queue.
+    {
+        let pool = s.biz_pools.get_mut(&PERP_BUSINESS_ID).unwrap();
+        pool.manifest.risk_policy.obligation_bps = 20_000;
+        pool.manifest.risk_policy.long_obligation_bps = 20_000;
+        pool.manifest.risk_policy.window_bps = 30_000;
+        pool.manifest.risk_policy.open_bps = 30_000;
+        pool.manifest.risk_policy.min_capacity = 1;
+    }
+    // Both genesis PERP house (BusinessId(1)) and admitted ART pool (BusinessId(4)) coexist.
+    assert!(s.biz_pools.contains_key(&PERP_BUSINESS_ID));
+    let art_manifest = art_pool_manifest(u(9));
+    step_checked(
+        &mut s,
+        1_000,
+        vec![
+            Item::Chain(ChainInput::PoolAdmin {
+                business: ART_BUSINESS_ID,
+                call: Box::new(PoolAdmin::Propose {
+                    manifest: art_manifest,
+                }),
+            }),
+            Item::Chain(ChainInput::PoolAdmin {
+                business: ART_BUSINESS_ID,
+                call: Box::new(PoolAdmin::Qualify {
+                    gates: GatesEvidence {
+                        solvency: [1; 32],
+                        product_risk: [2; 32],
+                        authority: [3; 32],
+                    },
+                }),
+            }),
+            Item::Chain(ChainInput::PoolAdmin {
+                business: ART_BUSINESS_ID,
+                call: Box::new(PoolAdmin::Activate),
+            }),
+        ],
+    );
+    assert!(s.biz_pools.contains_key(&PERP_BUSINESS_ID));
+    assert!(s.biz_pools.contains_key(&ART_BUSINESS_ID));
+
+    // Fund ART pool directly (from its authorized funder u(9)) and verify PERP obligations &
+    // insolvency queue leave ART untouched.
+    let fx_fund_art = step_with(&mut s, 1_000, |st| {
+        vec![tx_item(
+            st,
+            u(9),
+            TxBody::PoolFund {
+                business: ART_BUSINESS_ID,
+                amount: 10_000 * MINE,
+            },
+        )]
+    });
+    assert!(!fx_fund_art
+        .iter()
+        .any(|e| matches!(e, Effect::Refused { .. })));
+    let art_before = s.biz_pools[&ART_BUSINESS_ID].clone();
+    assert_eq!(art_before.backing, 10_000 * MINE);
+
+    // Admit a product on PERP, open two obligations, and settle into PERP FIFO insolvency queue.
+    let fx_admit = step_checked(&mut s, 1_000, vec![perp_admit_product(PERP_PROD)]);
+    assert!(!fx_admit.iter().any(|e| matches!(e, Effect::Refused { .. })));
+    let fx_open = step_checked(
+        &mut s,
+        1_000,
+        vec![
+            perp_accept(u(1), PERP_PROD, 100 * MINE, 1_000 * MINE),
+            perp_accept(u(2), PERP_PROD, 100 * MINE, 800 * MINE),
+        ],
+    );
+    assert!(!fx_open.iter().any(|e| matches!(e, Effect::Refused { .. })));
+    let fx_settle = step_checked(
+        &mut s,
+        1_000,
+        vec![
+            perp_settle(0, 1_100 * MINE, vec![]),
+            perp_settle(1, 800 * MINE, vec![]),
+        ],
+    );
+    assert!(!fx_settle
+        .iter()
+        .any(|e| matches!(e, Effect::Refused { .. })));
+    assert_eq!(s.biz_pools[&PERP_BUSINESS_ID].backing, 0);
+    assert_eq!(s.biz_pools[&PERP_BUSINESS_ID].queue_debt, 700 * MINE);
+
+    // ART pool is completely unaffected by PERP insolvency.
+    assert_eq!(s.biz_pools[&ART_BUSINESS_ID], art_before);
+    assert_eq!(s.biz_pools[&ART_BUSINESS_ID].backing, 10_000 * MINE);
+    assert_eq!(s.biz_pools[&ART_BUSINESS_ID].queue_debt, 0);
 }

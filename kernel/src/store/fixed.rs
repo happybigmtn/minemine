@@ -143,6 +143,17 @@ impl<K: Ord, V> FixedMap<K, V> {
         }
     }
 
+    /// Whether any key in the inclusive range `[start, end]` exists in the map.
+    pub fn any_in_range(&self, start: &K, end: &K) -> bool {
+        if start > end {
+            return false;
+        }
+        let idx = match self.find(start) {
+            Ok(i) | Err(i) => i,
+        };
+        idx < self.len && self.slots[idx].as_ref().is_some_and(|(k, _)| k <= end)
+    }
+
     /// Removes a key and returns what it held.
     pub fn remove(&mut self, key: &K) -> Option<V> {
         match self.find(key) {

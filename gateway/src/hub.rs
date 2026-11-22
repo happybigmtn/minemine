@@ -1037,6 +1037,7 @@ impl Hub {
                     ("artistSecondaryBps", num(rel.artist_secondary_bps)),
                     ("openHeight", num(rel.open_height)),
                     ("paused", Json::Bool(rel.paused)),
+                    ("revealDelayBlocks", num(rel.reveal_delay_blocks)),
                     ("hasOnchainScript", Json::Bool(script.is_some())),
                     ("scriptSealed", Json::Bool(script.is_some_and(|s| s.sealed))),
                     ("key", Json::from(hex(&leaf_key))),
@@ -1086,6 +1087,8 @@ impl Hub {
                     ("askPrice", Json::from(tok.ask_price.to_string())),
                     ("askHeight", num(tok.ask_height)),
                     ("askFeeBps", num(tok.ask_fee_bps)),
+                    ("revealed", Json::Bool(tok.revealed)),
+                    ("revealHeight", num(tok.reveal_height)),
                     ("codeHashBlake3", code_hash),
                     ("key", Json::from(hex(&leaf_key))),
                     (

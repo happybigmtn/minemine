@@ -1084,6 +1084,9 @@ pub struct State {
     pub art_burn_batch: Vec<crate::art::ArtBurnOrder>,
     /// Pending in-block secondary P2P ART buy bids cleared at block end. Empty between blocks.
     pub art_buy_batch: Vec<crate::art::ArtBuyOrder>,
+    /// Derived ordered index of committed, unrevealed, unburned ART editions
+    /// `(reveal_height, release_id, serial)` for bounded head-of-block auto-reveal (`AUD-03`).
+    pub art_unrevealed: Set<(u64, u32, u32)>,
     /// Drop-token spot AMM pools, by asset (`spot.rs`).
     pub spot_pools: Map<crate::types::SpotAsset, crate::spot::SpotPool>,
     /// Spot LP redemption shares, by asset and account (`spot.rs`).
@@ -1228,6 +1231,7 @@ impl State {
             art_mint_batch: Vec::new(),
             art_burn_batch: Vec::new(),
             art_buy_batch: Vec::new(),
+            art_unrevealed: Set::new(),
             spot_pools: Map::new(),
             spot_lp: Map::new(),
             spot_limits: Map::new(),

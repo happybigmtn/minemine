@@ -222,6 +222,12 @@ pub enum Refusal {
     ArtSelfMatch,
     /// The P2P buy bid `max_price` is below the token's active `ask_price`.
     ArtBidTooLow,
+    /// The ART edition has not yet passed its commit-reveal height (`AUD-03`).
+    ArtNotRevealed,
+    /// The ART edition's `reveal_height` has not been reached yet (`AUD-03`).
+    ArtRevealTooEarly,
+    /// The ART edition has already been revealed (`AUD-03`).
+    ArtAlreadyRevealed,
 }
 
 /// Why a table's buy-ins went back in full.
@@ -1064,6 +1070,19 @@ pub enum Effect {
         account: AccountId,
         /// Escrowed MINE refunded whole (`0` for burn orders).
         refunded: Amount,
+    },
+    /// A committed ART edition revealed its final seed from delayed beacon/view entropy (`AUD-03`).
+    ArtRevealed {
+        /// The release id.
+        release_id: u32,
+        /// The edition serial.
+        serial: u32,
+        /// The current owner of the edition.
+        owner: AccountId,
+        /// The permanently bound 256-bit artwork seed (BLAKE3-256).
+        seed: [u8; 32],
+        /// The block height at which reveal executed (`>= tok.reveal_height`).
+        reveal_height: u64,
     },
     /// A drop-token spot pool was created (`spot.rs`).
     SpotPoolCreated {

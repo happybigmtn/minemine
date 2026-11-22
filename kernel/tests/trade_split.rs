@@ -1,7 +1,7 @@
 //! D-307 TRADE split verification (`docs/build/TRADE-SPLIT.md`):
 //! 1. Exact 1B MINE genesis conservation across D-304 + D-307 buckets.
 //! 2. NDF is a pure passive CP-AMM + 30-day VWAP fixing (refuses house obligations).
-//! 3. PERP (`BusinessId(4)`) is the sole trading house (35M MINE genesis), issues PERP 1:1 on
+//! 3. PERP (`BusinessId(1)`) is the sole trading house (35M MINE genesis), issues PERP 1:1 on
 //!    loss, trades delivered `PERP/MINE` on SPOT, and supports both NDF and SPOT underliers.
 //! 4. Rule-bound MM rebalancing guard (`RuleAccount::MarketMaker`, 5M MINE genesis, leaf `kG`)
 //!    damps NDF and SPOT manipulation spikes near PERP liquidation clusters before `perp::clock`,
@@ -798,6 +798,189 @@ fn mm_guard_respects_thresholds_cooldown_and_window_budget_caps() {
     // 6. Verify deviation_bps helper sanity.
     assert_eq!(mm_guard::deviation_bps(1_000, 1_000), 0);
     assert_eq!(mm_guard::deviation_bps(980, 1_000), 200);
+}
+
+#[test]
+fn aud04_ewma_anchor_resists_boundary_poisoning_and_per_venue_caps_prevent_starvation() {
+    // Verify AUD-04 settled defaults.
+    let settled = mine_kernel::MmGuardParams::settled();
+    assert_eq!(settled.cooldown_blocks, 10);
+    assert_eq!(settled.ndf_window_budget_mine, 100_000 * MINE);
+    assert_eq!(settled.spot_window_budget_mine, 37_500 * MINE);
+    assert_eq!(settled.anchor_step_clamp_bps, 50);
+
+    let mut p = d307_params();
+    p.mm_guard.window_blocks = 10;
+    p.mm_guard.cooldown_blocks = 2;
+    p.mm_guard.max_trade_mine = 5_000 * MINE;
+    p.mm_guard.window_budget_mine = 12_000 * MINE;
+    p.mm_guard.ndf_window_budget_mine = 6_000 * MINE;
+    p.mm_guard.spot_window_budget_mine = 6_000 * MINE;
+    p.mm_guard.anchor_step_clamp_bps = 50;
+
+    let mut s = State::genesis(p).unwrap();
+    let (lp, attacker) = (u(1), u(2));
+    fund(&mut s, lp, 300_000 * MINE);
+    fund(&mut s, attacker, 300_000 * MINE);
+    seed_edge_spot_pool(&mut s, lp, 100_000 * MINE, 100_000 * MINE);
+    // Give attacker EDGE to manipulate SPOT price too.
+    s.house.issued += 20_000 * MINE;
+    s.house.supply += 20_000 * MINE;
+    let mut ea = s.house_edge.get(&attacker).cloned().unwrap_or_default();
+    ea.eligible += 20_000 * MINE;
+    ea.checkpoint = s.house.index;
+    s.house_edge.insert(attacker, ea);
+
+    // Initialize NDF anchor at height 1 (window 0).
+    let _ = step(
+        &mut s,
+        1_000,
+        vec![Item::Chain(ChainInput::MmRebalance {
+            venue: MmVenue::Ndf,
+            max_mine: 1_000 * MINE,
+        })],
+    );
+    let anchor_before = s.mm_guard.venues[&MmVenue::Ndf].anchor_price;
+    // Initialize SPOT anchor at height 2 (window 0).
+    let _ = step(
+        &mut s,
+        1_000,
+        vec![Item::Chain(ChainInput::MmRebalance {
+            venue: MmVenue::Spot(SpotAsset::Edge),
+            max_mine: 1_000 * MINE,
+        })],
+    );
+
+    // Advance to block 8, dump SPOT on block 8, then dump NDF on block 9 (distinct nonces!).
+    while s.height < 7 {
+        step(&mut s, 1_000, vec![]);
+    }
+    let dump_spot = tx(
+        &s,
+        attacker,
+        TxBody::SpotSwap {
+            asset: SpotAsset::Edge,
+            side: SpotSide::SellToken,
+            amount: 5_000 * MINE,
+            min_out: 1,
+        },
+    );
+    step(&mut s, 1_000, vec![dump_spot]);
+    let dump_ndf = tx(
+        &s,
+        attacker,
+        TxBody::FwdOpen {
+            side: Side::Sell,
+            mine: 80_000 * MINE,
+            least: 0,
+        },
+    );
+    step(&mut s, 1_000, vec![dump_ndf]);
+    assert_eq!(s.height, 9);
+    let manipulated_ndf = s.forward_price();
+    assert!(mm_guard::deviation_bps(manipulated_ndf, anchor_before) > 150);
+
+    // Block 10 crosses window boundary (window 0 -> window 1). Anchor MUST NOT snap to
+    // manipulated_ndf; EWMA step is clamped to <= anchor_step_clamp_bps (50 bps).
+    let fx = step(
+        &mut s,
+        1_000,
+        vec![Item::Chain(ChainInput::MmRebalance {
+            venue: MmVenue::Ndf,
+            max_mine: 5_000 * MINE,
+        })],
+    );
+    assert_eq!(s.height, 10);
+    assert_eq!(s.mm_guard.window, 1);
+    let anchor_at_boundary = s.mm_guard.venues[&MmVenue::Ndf].anchor_price;
+    assert!(
+        mm_guard::deviation_bps(anchor_at_boundary, anchor_before) <= 50,
+        "boundary EWMA anchor drifted > 50 bps: before={anchor_before} after={anchor_at_boundary}"
+    );
+    let ndf_spent1 = fx
+        .iter()
+        .find_map(|e| match e {
+            Effect::MmGuardRebalanced {
+                venue: MmVenue::Ndf,
+                mine_amount,
+                ..
+            } => Some(*mine_amount),
+            _ => None,
+        })
+        .expect("NDF guard must still damp manipulation across window boundary");
+    assert!(ndf_spent1 > 0 && ndf_spent1 <= 5_000 * MINE);
+
+    // Exhaust NDF's 6,000 MINE per-venue cap (after 2-block cooldown).
+    step(&mut s, 1_000, vec![]);
+    let fx = step(
+        &mut s,
+        1_000,
+        vec![Item::Chain(ChainInput::MmRebalance {
+            venue: MmVenue::Ndf,
+            max_mine: 5_000 * MINE,
+        })],
+    );
+    let ndf_spent2 = fx
+        .iter()
+        .find_map(|e| match e {
+            Effect::MmGuardRebalanced {
+                venue: MmVenue::Ndf,
+                mine_amount,
+                ..
+            } => Some(*mine_amount),
+            _ => None,
+        })
+        .expect("second NDF rebalance up to per-venue cap must execute");
+    assert!(ndf_spent1 + ndf_spent2 <= 6_000 * MINE);
+    assert_eq!(
+        s.mm_guard.venues[&MmVenue::Ndf].window_used,
+        ndf_spent1 + ndf_spent2
+    );
+
+    // Further NDF rebalance after cooldown is blocked because NDF hit its 6,000 MINE per-venue cap
+    // (or remaining is < min_trade).
+    step(&mut s, 1_000, vec![]);
+    let fx = step(
+        &mut s,
+        1_000,
+        vec![Item::Chain(ChainInput::MmRebalance {
+            venue: MmVenue::Ndf,
+            max_mine: 5_000 * MINE,
+        })],
+    );
+    assert!(fx.iter().any(|e| matches!(
+        e,
+        Effect::Refused {
+            why: Refusal::MmGuardBound,
+            ..
+        }
+    )));
+
+    // SPOT venue MUST remain unstarved with its own 6,000 MINE budget in the same window!
+    let fx = step(
+        &mut s,
+        1_000,
+        vec![Item::Chain(ChainInput::MmRebalance {
+            venue: MmVenue::Spot(SpotAsset::Edge),
+            max_mine: 5_000 * MINE,
+        })],
+    );
+    let spot_spent = fx
+        .iter()
+        .find_map(|e| match e {
+            Effect::MmGuardRebalanced {
+                venue: MmVenue::Spot(SpotAsset::Edge),
+                mine_amount,
+                ..
+            } => Some(*mine_amount),
+            _ => None,
+        })
+        .expect("SPOT rebalance must succeed despite NDF exhausting its per-venue cap");
+    assert!(spot_spent > 0 && spot_spent <= 5_000 * MINE);
+    assert_eq!(
+        s.mm_guard.venues[&MmVenue::Spot(SpotAsset::Edge)].window_used,
+        spot_spent
+    );
 }
 
 #[derive(Clone, Debug)]

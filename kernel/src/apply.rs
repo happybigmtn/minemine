@@ -401,9 +401,6 @@ pub fn apply_tracked(s: &mut State, inputs: &BlockInputs) -> (Vec<Effect>, Vec<K
             .into_iter()
             .map(|(a, id)| Key::SpotLimit(a, id)),
     );
-    if hearth_was != s.hearth {
-        changed.push(Key::Hearth);
-    }
     if mm_guard_was != s.mm_guard {
         changed.push(Key::MmGuard);
     }
@@ -476,6 +473,13 @@ pub(crate) fn step(s: &mut State, inputs: &BlockInputs) -> Vec<Effect> {
             fx.push(Effect::BeaconRefused(why));
         }
     }
+    // Derive this block's ART reveal/tie-break entropy from the unbiasable chain beacon
+    // (`State::last_beacon`) mixed with the consensus view draw (`BlockInputs::seed`) via BLAKE3,
+    // and automatically reveal a bounded slice of committed ART editions whose `reveal_height`
+    // has arrived (`AUD-03`). Because `reveal_height >= mint_height + 1`, this entropy did not
+    // exist when the mint committed.
+    let art_entropy = crate::art::derive_beacon_entropy(&s.last_beacon, &inputs.seed);
+    crate::art::reveal_due(s, &art_entropy, &mut fx);
     // Rule-bound MM rebalancing guard (D-307): runs after the forward's clock/end/beacon and
     // BEFORE `perp::clock` so manipulative moves on SPOT or NDF pools are damped before PERP
     // liquidation boundaries are evaluated.
@@ -493,16 +497,20 @@ pub(crate) fn step(s: &mut State, inputs: &BlockInputs) -> Vec<Effect> {
                 tx,
                 Signed::Account,
                 tx.signer,
+                &art_entropy,
                 &mut lanes,
                 i as u32,
                 &mut fx,
             ),
-            Item::Session { key, tx } => transact_for(s, *key, tx, &mut lanes, i as u32, &mut fx),
+            Item::Session { key, tx } => {
+                transact_for(s, *key, tx, &art_entropy, &mut lanes, i as u32, &mut fx)
+            }
             Item::Owner { by, home, tx } => transact(
                 s,
                 tx,
                 Signed::Owner(*by),
                 *home,
+                &art_entropy,
                 &mut lanes,
                 i as u32,
                 &mut fx,
@@ -558,9 +566,7 @@ pub(crate) fn step(s: &mut State, inputs: &BlockInputs) -> Vec<Effect> {
     // 9. Every drop-token spot swap of the block, at one price per pool.
     spot::clear(s, &mut fx);
     // 10. Every curated ART burn, mint, and secondary P2P buy of the block, cleared uniformly once
-    //     per block using entropy sourced from the unbiasable chain beacon (`State::last_beacon`)
-    //     mixed with the consensus view draw (`BlockInputs::seed`), never a block hash.
-    let art_entropy = crate::art::derive_beacon_entropy(&s.last_beacon, &inputs.seed);
+    //     per block using BLAKE3 batch-committed tie-breaks and two-phase delayed reveal (`AUD-03`).
     crate::art::clear(s, &art_entropy, &mut fx);
     fx
 }
@@ -654,11 +660,13 @@ fn changes_due(s: &mut State, fx: &mut Vec<Effect>) {
 ///
 /// A signer that is not an owner of the account changes nothing at all: anyone can name any
 /// account, and the account's nonce is its owners' sequence (`owners.rs`).
+#[allow(clippy::too_many_arguments)]
 fn transact(
     s: &mut State,
     tx: &Tx,
     signed: Signed,
     home: AccountId,
+    art_entropy: &[u8; 32],
     lanes: &mut Lanes,
     item: u32,
     fx: &mut Vec<Effect>,
@@ -723,7 +731,7 @@ fn transact(
     if matches!(by, Owner::Passkey(_)) && !owners::may_prompt(s, &who, &tx.body) {
         return Err(Refusal::NeedsKey);
     }
-    carry_out(s, tx, signed, item, fx)
+    carry_out(s, tx, signed, art_entropy, item, fx)
 }
 
 /// One transaction signed by a session key of the account it acts for (`keys.rs`).
@@ -738,6 +746,7 @@ fn transact_for(
     s: &mut State,
     key: AccountId,
     tx: &Tx,
+    art_entropy: &[u8; 32],
     lanes: &mut Lanes,
     item: u32,
     fx: &mut Vec<Effect>,
@@ -828,7 +837,7 @@ fn transact_for(
         return Err(Refusal::OutOfScope);
     }
     check_key(s, who, key, cost)?;
-    carry_out(s, tx, Signed::Session(key), item, fx)?;
+    carry_out(s, tx, Signed::Session(key), art_entropy, item, fx)?;
     // Counted only once the transaction's own rule has carried it out: a refusal moved nothing.
     count_key(s, who, key, cost)
 }
@@ -963,6 +972,7 @@ fn carry_out(
     s: &mut State,
     tx: &Tx,
     signed: Signed,
+    art_entropy: &[u8; 32],
     item: u32,
     fx: &mut Vec<Effect>,
 ) -> Result<(), Refusal> {
@@ -1122,6 +1132,9 @@ fn carry_out(
             min_out,
         } => spot::set_limit(s, who, *asset, *side, *amount, *min_out),
         TxBody::SpotCancelLimit { asset } => spot::cancel_limit(s, who, *asset),
+        TxBody::ArtReveal { release, serial } => {
+            crate::art::reveal(s, who, *release, *serial, art_entropy, fx)
+        }
     }
 }
 

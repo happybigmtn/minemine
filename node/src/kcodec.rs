@@ -647,6 +647,11 @@ pub fn tx_body(w: &mut Writer, body: &TxBody) {
             w.u8(48);
             spot_asset(w, *a);
         }
+        TxBody::ArtReveal { release, serial } => {
+            w.u8(49);
+            w.u32(*release);
+            w.u32(*serial);
+        }
     }
 }
 
@@ -1142,6 +1147,10 @@ pub fn read_tx_body(r: &mut Reader<'_>) -> Option<TxBody> {
         },
         48 => TxBody::SpotCancelLimit {
             asset: read_spot_asset(r)?,
+        },
+        49 => TxBody::ArtReveal {
+            release: r.u32()?,
+            serial: r.u32()?,
         },
         _ => return None,
     })
@@ -1696,12 +1705,13 @@ pub fn globals(s: &State) -> Vec<u8> {
         art_mint_batch,
         art_burn_batch,
         art_buy_batch,
+        art_unrevealed: _,
         // Every `spot_*` collection is a leaf of its own (`spot_pool`, `amount_leaf`, `spot_limit`),
         // and `spot_batch` is transient within a block.
         spot_pools: _,
         spot_lp: _,
         spot_limits: _,
-        spot_batch: _,
+        spot_batch,
         // The rule-bound MM guard is a leaf of its own (`mm_guard`, key `kG`).
         mm_guard: _,
         last_beacon,
@@ -4421,8 +4431,8 @@ pub fn read_mm_venue(r: &mut Reader<'_>) -> Option<mine_kernel::MmVenue> {
 // Curated ART (`docs/design/ART-VERTICAL.md`): `ka\x01`/`ka\x02` leaves and `ArtAdmin` payload.
 // ===============================================================================================
 
-/// Curated ART release leaf (`State::art_releases`, `ka\x01<release_id>`): exact 186-byte
-/// big-endian layout matching `services/art-ledger/src/leaves.rs::encode_release_leaf`.
+/// Curated ART release leaf (`State::art_releases`, `ka\x01<release_id>`): 194-byte big-endian
+/// layout (186-byte core + 8-byte `reveal_delay_blocks` for `AUD-03`).
 pub fn art_release(rel: &mine_kernel::ArtRelease) -> Vec<u8> {
     let mine_kernel::ArtRelease {
         release_id,
@@ -4446,6 +4456,7 @@ pub fn art_release(rel: &mine_kernel::ArtRelease) -> Vec<u8> {
         artist_secondary_bps,
         open_height,
         paused,
+        reveal_delay_blocks,
     } = *rel;
     let mut w = Writer::default();
     w.u32(release_id);
@@ -4469,10 +4480,11 @@ pub fn art_release(rel: &mine_kernel::ArtRelease) -> Vec<u8> {
     w.u16(artist_secondary_bps);
     w.u64(open_height);
     w.bool(paused);
+    w.u64(reveal_delay_blocks);
     w.0
 }
 
-/// The `ArtRelease` its canonical 186-byte `ka` leaf holds.
+/// The `ArtRelease` its canonical 194-byte `ka\x01` leaf holds.
 pub fn read_art_release(bytes: &[u8]) -> Option<mine_kernel::ArtRelease> {
     let mut r = Reader::new(bytes);
     let rel = mine_kernel::ArtRelease {
@@ -4497,12 +4509,13 @@ pub fn read_art_release(bytes: &[u8]) -> Option<mine_kernel::ArtRelease> {
         artist_secondary_bps: r.u16()?,
         open_height: r.u64()?,
         paused: r.bool()?,
+        reveal_delay_blocks: r.u64()?,
     };
     r.done().then_some(rel)
 }
 
-/// Curated ART token leaf (`State::art_tokens`, `ka\x02<release_id><serial>`): exact 148-byte
-/// big-endian layout matching `services/art-ledger/src/leaves.rs::encode_token_leaf`.
+/// Curated ART token leaf (`State::art_tokens`, `ka\x02<release_id><serial>`): 157-byte big-endian
+/// layout (148-byte core + 1-byte `revealed` + 8-byte `reveal_height` for `AUD-03`).
 pub fn art_token(tok: &mine_kernel::ArtToken) -> Vec<u8> {
     let mine_kernel::ArtToken {
         release_id,
@@ -4518,6 +4531,8 @@ pub fn art_token(tok: &mine_kernel::ArtToken) -> Vec<u8> {
         ask_price,
         ask_height,
         ask_fee_bps,
+        revealed,
+        reveal_height,
     } = *tok;
     let mut w = Writer::default();
     w.u32(release_id);
@@ -4533,10 +4548,12 @@ pub fn art_token(tok: &mine_kernel::ArtToken) -> Vec<u8> {
     w.u128(ask_price);
     w.u64(ask_height);
     w.u16(ask_fee_bps);
+    w.bool(revealed);
+    w.u64(reveal_height);
     w.0
 }
 
-/// The `ArtToken` its canonical 148-byte `ka` leaf holds.
+/// The `ArtToken` its canonical 157-byte `ka\x02` leaf holds.
 pub fn read_art_token(bytes: &[u8]) -> Option<mine_kernel::ArtToken> {
     let mut r = Reader::new(bytes);
     let tok = mine_kernel::ArtToken {
@@ -4553,6 +4570,8 @@ pub fn read_art_token(bytes: &[u8]) -> Option<mine_kernel::ArtToken> {
         ask_price: r.u128()?,
         ask_height: r.u64()?,
         ask_fee_bps: r.u16()?,
+        revealed: r.bool()?,
+        reveal_height: r.u64()?,
     };
     r.done().then_some(tok)
 }
@@ -4705,6 +4724,7 @@ pub fn art_admin(w: &mut Writer, call: &mine_kernel::ArtAdmin) {
             w.u16(spec.secondary_fee_bps);
             w.u16(spec.artist_secondary_bps);
             w.u64(spec.open_height);
+            w.u64(spec.reveal_delay_blocks);
         }
         mine_kernel::ArtAdmin::SetReleasePaused { release_id, paused } => {
             w.u8(1);
@@ -4798,6 +4818,7 @@ pub fn read_art_admin(r: &mut Reader<'_>) -> Option<mine_kernel::ArtAdmin> {
                 secondary_fee_bps: r.u16()?,
                 artist_secondary_bps: r.u16()?,
                 open_height: r.u64()?,
+                reveal_delay_blocks: r.u64()?,
             }),
         },
         1 => mine_kernel::ArtAdmin::SetReleasePaused {
@@ -4886,6 +4907,8 @@ pub fn mm_guard(g: &mine_kernel::MmGuardState) -> Vec<u8> {
         mm_venue(&mut w, *venue);
         w.u128(vs.anchor_price);
         w.u64(vs.anchor_window);
+        w.u64(vs.last_anchor_height);
+        w.u128(vs.window_used);
         w.u64(vs.last_rebalance_height);
         w.u64(vs.actions);
         w.u128(vs.volume_mine);
@@ -4908,11 +4931,13 @@ pub fn read_mm_guard(bytes: &[u8]) -> Option<mine_kernel::MmGuardState> {
         spot_inventory.insert(asset, r.u128()?);
     }
     let mut venues = mine_kernel::store::Map::new();
-    for _ in 0..r.count_of(57)? {
+    for _ in 0..r.count_of(81)? {
         let venue = read_mm_venue(&mut r)?;
         let vs = mine_kernel::MmVenueState {
             anchor_price: r.u128()?,
             anchor_window: r.u64()?,
+            last_anchor_height: r.u64()?,
+            window_used: r.u128()?,
             last_rebalance_height: r.u64()?,
             actions: r.u64()?,
             volume_mine: r.u128()?,

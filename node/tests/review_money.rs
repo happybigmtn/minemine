@@ -188,7 +188,10 @@ fn an_old_hours_come_refund_does_not_release_a_new_books_risk() {
         state.params.house.hour_ms,
         state.time_ms,
     );
-    assert!(new_hour > old_hour, "the second book must be in a later hour");
+    assert!(
+        new_hour > old_hour,
+        "the second book must be in a later hour"
+    );
     assert_eq!(state.house.hour, new_hour);
     assert_eq!(state.house.hour_profit, 3 * stake);
     assert!(state.house_rounds.contains_key(&old_id));

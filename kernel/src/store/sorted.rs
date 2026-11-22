@@ -114,6 +114,17 @@ impl<K: Ord, V> SortedMap<K, V> {
         }
     }
 
+    /// Whether any key in the inclusive range `[start, end]` exists in the map, in `O(log N)`.
+    pub fn any_in_range(&self, start: &K, end: &K) -> bool {
+        if start > end {
+            return false;
+        }
+        let idx = match self.find(start) {
+            Ok(i) | Err(i) => i,
+        };
+        self.entries.get(idx).is_some_and(|(k, _)| k <= end)
+    }
+
     /// Removes a key and returns what it held.
     pub fn remove(&mut self, key: &K) -> Option<V> {
         match self.find(key) {

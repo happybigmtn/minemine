@@ -3267,7 +3267,7 @@ fn p2_session_key_obligation_locked_ignores_other_pools() {
     // with daily limit 150 MINE must be able to close PERP obligation #0 without matching
     // pool 1's obligation #0.
     let mut c = fixture(500_000 * MINE);
-    let other_biz = BusinessId(1);
+    let other_biz = BusinessId(2);
     let mut other_pm = fx::pool_manifest(other_biz, u(9));
     other_pm.risk_policy.obligation_bps = 10_000;
     other_pm.risk_policy.open_bps = 10_000;
@@ -3562,7 +3562,8 @@ fn p3_d224_share_u128_max_boundary_and_post_admit_amend_bounds() {
     // 2. Post-admit `PoolAdmin::Amend`: any manifest that violates D-224 B2 or B3 is refused
     //    with `PoolAdmission` and leaves `pending_amend` empty, while a compliant amend succeeds.
     let mut c = fixture(500_000 * MINE);
-    let bad_amends: [(&str, fn(&mut PoolManifest)); 8] = [
+    type ManifestMutation = (&'static str, fn(&mut PoolManifest));
+    let bad_amends: [ManifestMutation; 8] = [
         ("B2 floor < 250K", |m| {
             m.distribution_rule.floor = 249_999 * MINE;
         }),

@@ -79,9 +79,33 @@ pub struct GameId(pub u32);
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct BusinessId(pub u32);
 
-/// Canonical business pool id for the PERP bankruptcy-remote house vault (D-307).
+/// Canonical, collision-free `BusinessId` registry (`AUD-02`, D-305 bankruptcy-remoteness).
+///
+/// Every protocol drop owns a distinct `BusinessId` so business pools, fee routing, and FIFO
+/// claims queues never collide or share balance-sheet risk:
+/// - `0 = EDGE` (reserved; lives in `house.rs`)
+/// - `1 = PERP` (sole leveraged trading house, 35M MINE genesis backing)
+/// - `2 = RAKE`
+/// - `3 = MYTH`
+/// - `4 = ART` (curated art holder pool, 0% studio cut)
+pub mod business_ids {
+    use super::BusinessId;
+
+    /// Drop 02 EDGE (reserved; implemented directly in `house.rs`).
+    pub const EDGE: BusinessId = BusinessId(0);
+    /// Drop 04 PERP sole bankruptcy-remote leveraged trading house (D-307).
+    pub const PERP: BusinessId = BusinessId(1);
+    /// Drop 03 RAKE tournament/poker pool.
+    pub const RAKE: BusinessId = BusinessId(2);
+    /// Drop 05 MYTH TCG pool.
+    pub const MYTH: BusinessId = BusinessId(3);
+    /// Drop 06 ART curated generative art holder pool (0% studio cut).
+    pub const ART: BusinessId = BusinessId(4);
+}
+
+/// Canonical business pool id for the PERP bankruptcy-remote house vault (D-307, `AUD-02`).
 /// Active at genesis with 35,000,000 MINE backing and transferable PERP ownership units.
-pub const PERP_BUSINESS_ID: BusinessId = BusinessId(4);
+pub const PERP_BUSINESS_ID: BusinessId = business_ids::PERP;
 
 /// A product's number inside a business pool's registry (spec §1.8).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -92,8 +116,8 @@ pub struct ProductId(pub u32);
 pub enum SpotAsset {
     /// EDGE (Drop 02 house shares, `house_edge`).
     Edge,
-    /// A business pool's ownership token (RAKE = `BusinessId(2)`, MYTH = `BusinessId(3)`,
-    /// PERP = `BusinessId(4)`).
+    /// A business pool's ownership token (PERP = `BusinessId(1)`, RAKE = `BusinessId(2)`,
+    /// MYTH = `BusinessId(3)`).
     Biz(BusinessId),
 }
 

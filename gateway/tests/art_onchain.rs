@@ -250,6 +250,7 @@ fn art_release1_bundle_roundtrips_onchain_through_gateway_with_merkle_proofs() {
                     secondary_fee_bps: DEFAULT_SECONDARY_FEE_BPS,
                     artist_secondary_bps: DEFAULT_ARTIST_SECONDARY_BPS,
                     open_height: 0,
+                    reveal_delay_blocks: 1,
                 }),
             },
         }),

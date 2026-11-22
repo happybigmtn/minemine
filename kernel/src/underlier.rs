@@ -360,9 +360,9 @@ pub fn underlier_state(s: &State) -> UnderlierState {
 pub fn spot_underlier_id(asset: SpotAsset) -> u32 {
     match asset {
         SpotAsset::Edge => 2,
-        SpotAsset::Biz(BusinessId(2)) => 3,
-        SpotAsset::Biz(BusinessId(3)) => 4,
-        SpotAsset::Biz(BusinessId(4)) => 5,
+        SpotAsset::Biz(crate::types::business_ids::RAKE) => 3,
+        SpotAsset::Biz(crate::types::business_ids::MYTH) => 4,
+        SpotAsset::Biz(crate::types::business_ids::PERP) => 5,
         SpotAsset::Biz(BusinessId(n)) => 100u32.saturating_add(n),
     }
 }

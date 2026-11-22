@@ -254,6 +254,7 @@ pub(crate) fn price(s: &State, body: &TxBody) -> Result<(u8, Cost), Refusal> {
         // owner-only.
         TxBody::ArtMint { max_cost, .. } => (ART, Cost::spend(*max_cost)),
         TxBody::ArtBuy { max_price, .. } => (ART, Cost::spend(*max_price)),
+        TxBody::ArtReveal { .. } => (ART, Cost::FREE),
         TxBody::ArtBurn { .. }
         | TxBody::ArtTransfer { .. }
         | TxBody::ArtList { .. }

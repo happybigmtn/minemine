@@ -26,7 +26,7 @@ use crate::state::State;
 use crate::types::{AccountId, Asset, BusinessId, Owner, ProductId};
 
 /// Canonical `BusinessId` for the ART holder pool (`0=EDGE, 1=PERP, 2=RAKE, 3=MYTH, 4=ART`).
-pub const ART_BUSINESS_ID: BusinessId = BusinessId(4);
+pub const ART_BUSINESS_ID: BusinessId = crate::types::business_ids::ART;
 
 /// Default product id registered on the ART business pool.
 pub const ART_PRODUCT_ID: ProductId = ProductId(1);
@@ -46,6 +46,14 @@ pub const MAX_RELEASE_ACTIVE: u32 = 65_536;
 
 /// Minimum blocks between creating or changing a token's P2P ask (`ART-VERTICAL.md` §4.2, MYTH M12).
 pub const ASK_COOLDOWN_BLOCKS: u64 = 100;
+
+/// Default commit-reveal delay in blocks for blind ART mints (`AUD-03`, `PRODUCTION-GOAL.md` §4:
+/// 300 blocks ≈ 60 seconds at 5 blocks/second).
+pub const DEFAULT_REVEAL_DELAY_BLOCKS: u64 = 300;
+
+/// Maximum committed ART editions automatically revealed per block in the head-of-block drain
+/// (`AUD-03`); any backlog beyond this bound can also be revealed permissionlessly via `ArtReveal`.
+pub const MAX_ART_REVEALS_PER_BLOCK: usize = 64;
 
 /// Curve family tag: `P(s) = P0 + floor((P_cap - P0) * s / (max_active - 1))`.
 pub const CURVE_LINEAR: u8 = 0;
@@ -168,11 +176,11 @@ pub struct ArtRelease {
     pub open_height: u64,
     /// Whether primary minting is currently paused.
     pub paused: bool,
+    /// Blocks between mint commit and blind seed reveal (`>= 1`, default `300` ≈ 60 s; `AUD-03`).
+    pub reveal_delay_blocks: u64,
 }
 
 /// Flat, Kani-safe serialized artwork token leaf (`State::art_tokens`, `kcodec` `ka\x02<rel><ser>`).
-///
-/// Matches `services/art-ledger/src/leaves.rs::ArtTokenLeaf` field-for-field (148 bytes big-endian).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ArtToken {
     /// Release identifier.
@@ -181,10 +189,10 @@ pub struct ArtToken {
     pub serial: u32,
     /// Current owner (or final burner when `burned == true`).
     pub owner: AccountId,
-    /// Immutable 256-bit artwork seed derived from the unbiasable chain beacon (`State::last_beacon`,
-    /// mixed with consensus `BlockInputs::seed` via [`derive_beacon_entropy`]).
+    /// Immutable 256-bit artwork seed derived via BLAKE3-256 at `reveal_height` from delayed
+    /// chain beacon + consensus view entropy (`[0; 32]` until `revealed == true`; `AUD-03`).
     pub seed: [u8; 32],
-    /// Block height at which this edition was minted.
+    /// Block height at which this edition was minted (committed).
     pub mint_height: u64,
     /// Base curve principal paid for this edition at mint.
     pub mint_price: Amount,
@@ -202,6 +210,10 @@ pub struct ArtToken {
     pub ask_height: u64,
     /// Secondary fee basis points pinned at listing (`0` when unlisted).
     pub ask_fee_bps: u16,
+    /// Whether this edition's final artwork seed has been revealed (`AUD-03`).
+    pub revealed: bool,
+    /// Earliest block height at which this edition's seed reveals (`mint_height + reveal_delay_blocks`).
+    pub reveal_height: u64,
 }
 
 /// Immutable specification supplied to `ArtAdmin::AdmitRelease`.
@@ -241,6 +253,8 @@ pub struct ArtReleaseSpec {
     pub artist_secondary_bps: u16,
     /// Block height at which minting opens.
     pub open_height: u64,
+    /// Commit-reveal delay in blocks (`0` defaults to [`DEFAULT_REVEAL_DELAY_BLOCKS`] = `300`).
+    pub reveal_delay_blocks: u64,
 }
 
 /// Immutable on-chain dependency library record (Art Blocks dependency-registry pattern;
@@ -706,6 +720,7 @@ pub fn validate_release(r: &ArtRelease) -> Result<(), Refusal> {
         || r.max_mints < r.max_active
         || r.p0 == 0
         || r.p_cap < r.p0
+        || r.reveal_delay_blocks == 0
     {
         return Err(Refusal::BadParam);
     }
@@ -762,186 +777,89 @@ pub fn validate_release(r: &ArtRelease) -> Result<(), Refusal> {
 
 /// Mix the unbiasable VDF chain beacon (`State::last_beacon`, the same beacon MINE uses via
 /// `BlockInputs::beacon` -> `market::beacon`) with the consensus threshold-signature view draw
-/// (`BlockInputs::seed`) into 256-bit domain-separated entropy for ART edition seed derivation
-/// and tie-breaking.
+/// (`BlockInputs::seed`) via domain-separated `BLAKE3-256` (`AUD-03`, `AUD-16`).
 ///
 /// Neither input reads any producer-biasable block hash: `chain_beacon` is verified by
 /// Wesolowski VDF proof (`docs/build/MINING.md` §5) and `view_seed` is the parent consensus
 /// view's BLS12-381 threshold signature draw (`exec::bank_draw`).
 pub fn derive_beacon_entropy(chain_beacon: &[u8; 32], view_seed: &[u8; 32]) -> [u8; 32] {
-    let mut v = [
-        u64::from_le_bytes([
-            chain_beacon[0],
-            chain_beacon[1],
-            chain_beacon[2],
-            chain_beacon[3],
-            chain_beacon[4],
-            chain_beacon[5],
-            chain_beacon[6],
-            chain_beacon[7],
-        ]) ^ 0x5253_4f43_4245_4143, // "RSOCBEAC"
-        u64::from_le_bytes([
-            chain_beacon[8],
-            chain_beacon[9],
-            chain_beacon[10],
-            chain_beacon[11],
-            chain_beacon[12],
-            chain_beacon[13],
-            chain_beacon[14],
-            chain_beacon[15],
-        ]) ^ u64::from_le_bytes([
-            view_seed[0],
-            view_seed[1],
-            view_seed[2],
-            view_seed[3],
-            view_seed[4],
-            view_seed[5],
-            view_seed[6],
-            view_seed[7],
-        ]),
-        u64::from_le_bytes([
-            chain_beacon[16],
-            chain_beacon[17],
-            chain_beacon[18],
-            chain_beacon[19],
-            chain_beacon[20],
-            chain_beacon[21],
-            chain_beacon[22],
-            chain_beacon[23],
-        ]) ^ u64::from_le_bytes([
-            view_seed[8],
-            view_seed[9],
-            view_seed[10],
-            view_seed[11],
-            view_seed[12],
-            view_seed[13],
-            view_seed[14],
-            view_seed[15],
-        ]),
-        u64::from_le_bytes([
-            chain_beacon[24],
-            chain_beacon[25],
-            chain_beacon[26],
-            chain_beacon[27],
-            chain_beacon[28],
-            chain_beacon[29],
-            chain_beacon[30],
-            chain_beacon[31],
-        ]) ^ u64::from_le_bytes([
-            view_seed[16],
-            view_seed[17],
-            view_seed[18],
-            view_seed[19],
-            view_seed[20],
-            view_seed[21],
-            view_seed[22],
-            view_seed[23],
-        ]),
-    ];
-    let tail = u64::from_le_bytes([
-        view_seed[24],
-        view_seed[25],
-        view_seed[26],
-        view_seed[27],
-        view_seed[28],
-        view_seed[29],
-        view_seed[30],
-        view_seed[31],
-    ]);
-    v[0] ^= tail ^ 0x9e37_79b9_7f4a_7c15;
-    for round in 0..4u64 {
-        v[0] = v[0].wrapping_add(v[1]).wrapping_add(round);
-        v[3] = (v[3] ^ v[0]).rotate_left(32);
-        v[2] = v[2].wrapping_add(v[3]);
-        v[1] = (v[1] ^ v[2]).rotate_left(24);
-        v[0] = v[0].wrapping_add(v[1]);
-        v[3] = (v[3] ^ v[0]).rotate_left(16);
-        v[2] = v[2].wrapping_add(v[3]);
-        v[1] = (v[1] ^ v[2]).rotate_left(63);
-        v.rotate_left(1);
-    }
-    let mut out = [0u8; 32];
-    for (i, word) in v.iter().enumerate() {
-        out[i * 8..(i + 1) * 8].copy_from_slice(&word.to_le_bytes());
-    }
-    out
+    let mut msg = [0u8; 18 + 32 + 32];
+    msg[..18].copy_from_slice(b"RSOC:ART:BEACON:V2");
+    msg[18..50].copy_from_slice(chain_beacon);
+    msg[50..82].copy_from_slice(view_seed);
+    crate::art_hash::blake3_256(&msg)
 }
 
-/// Deterministic, dependency-free 256-bit token seed derivation from chain-beacon-sourced entropy
-/// ([`derive_beacon_entropy`]), `release_id`, and `serial`. Uses 4 rounds of 64-bit ARX mixing so
-/// every input bit avalanches across all 32 output bytes without introducing any external hash
-/// crate into `mine-kernel`.
+/// Deterministic `BLAKE3-256` 256-bit token seed derivation from delayed chain-beacon-sourced
+/// entropy ([`derive_beacon_entropy`]), `release_id`, and `serial` (`AUD-03`, `AUD-16`).
 pub fn derive_token_seed(beacon_entropy: &[u8; 32], release_id: u32, serial: u32) -> [u8; 32] {
-    let mut v = [
-        u64::from_le_bytes([
-            beacon_entropy[0],
-            beacon_entropy[1],
-            beacon_entropy[2],
-            beacon_entropy[3],
-            beacon_entropy[4],
-            beacon_entropy[5],
-            beacon_entropy[6],
-            beacon_entropy[7],
-        ]) ^ 0x5253_4f43_4152_5431, // "RSOCART1"
-        u64::from_le_bytes([
-            beacon_entropy[8],
-            beacon_entropy[9],
-            beacon_entropy[10],
-            beacon_entropy[11],
-            beacon_entropy[12],
-            beacon_entropy[13],
-            beacon_entropy[14],
-            beacon_entropy[15],
-        ]) ^ (u64::from(release_id) | (u64::from(serial) << 32)),
-        u64::from_le_bytes([
-            beacon_entropy[16],
-            beacon_entropy[17],
-            beacon_entropy[18],
-            beacon_entropy[19],
-            beacon_entropy[20],
-            beacon_entropy[21],
-            beacon_entropy[22],
-            beacon_entropy[23],
-        ]) ^ 0x9e37_79b9_7f4a_7c15,
-        u64::from_le_bytes([
-            beacon_entropy[24],
-            beacon_entropy[25],
-            beacon_entropy[26],
-            beacon_entropy[27],
-            beacon_entropy[28],
-            beacon_entropy[29],
-            beacon_entropy[30],
-            beacon_entropy[31],
-        ]) ^ ((u64::from(serial).wrapping_mul(0xbf58_476d_1ce4_e5b9))
-            ^ (u64::from(release_id).wrapping_mul(0x94d0_49bb_1331_11eb))),
-    ];
-    for round in 0..4u64 {
-        v[0] = v[0].wrapping_add(v[1]).wrapping_add(round);
-        v[3] = (v[3] ^ v[0]).rotate_left(32);
-        v[2] = v[2].wrapping_add(v[3]);
-        v[1] = (v[1] ^ v[2]).rotate_left(24);
-        v[0] = v[0].wrapping_add(v[1]);
-        v[3] = (v[3] ^ v[0]).rotate_left(16);
-        v[2] = v[2].wrapping_add(v[3]);
-        v[1] = (v[1] ^ v[2]).rotate_left(63);
-        v.rotate_left(1);
-    }
-    let mut out = [0u8; 32];
-    for (i, word) in v.iter().enumerate() {
-        out[i * 8..(i + 1) * 8].copy_from_slice(&word.to_le_bytes());
-    }
-    out
+    let mut msg = [0u8; 16 + 32 + 4 + 4];
+    msg[..16].copy_from_slice(b"RSOC:ART:SEED:V2");
+    msg[16..48].copy_from_slice(beacon_entropy);
+    msg[48..52].copy_from_slice(&release_id.to_be_bytes());
+    msg[52..56].copy_from_slice(&serial.to_be_bytes());
+    crate::art_hash::blake3_256(&msg)
 }
 
-/// Deterministic, unpredictable tie-break key `account XOR block_seed` for order-independent clearing.
-fn tie_key(account: &AccountId, block_seed: &[u8; 32]) -> [u8; 32] {
-    let mut out = [0u8; 32];
-    let mut i = 0;
-    while i < 32 {
-        out[i] = account.0[i] ^ block_seed[i];
-        i += 1;
+/// Arrival-order-independent `BLAKE3-256` commitment over a release's in-block mint batch
+/// (`AUD-03`), mixed with `block_seed` so vanity-key grinding cannot win contested mint ties.
+fn mint_batch_commit(
+    block_seed: &[u8; 32],
+    height: u64,
+    release_id: u32,
+    orders: &[ArtMintOrder],
+) -> [u8; 32] {
+    let mut canonical: Vec<(AccountId, u8, Amount)> = orders
+        .iter()
+        .map(|o| (o.buyer, o.count, o.max_cost))
+        .collect();
+    canonical.sort();
+    let mut msg = Vec::with_capacity(20 + 32 + 8 + 4 + canonical.len() * (32 + 1 + 16));
+    msg.extend_from_slice(b"RSOC:ART:MINT_TIE:V2");
+    msg.extend_from_slice(block_seed);
+    msg.extend_from_slice(&height.to_be_bytes());
+    msg.extend_from_slice(&release_id.to_be_bytes());
+    for (buyer, count, max_cost) in canonical {
+        msg.extend_from_slice(&buyer.0);
+        msg.push(count);
+        msg.extend_from_slice(&max_cost.to_be_bytes());
     }
-    out
+    crate::art_hash::blake3_256(&msg)
+}
+
+/// Arrival-order-independent `BLAKE3-256` commitment over a token's valid in-block Vickrey bids
+/// (`AUD-03`), mixed with `block_seed` so vanity-key grinding cannot win contested P2P ties.
+fn buy_batch_commit(
+    block_seed: &[u8; 32],
+    height: u64,
+    release_id: u32,
+    serial: u32,
+    bids: &[ArtBuyOrder],
+) -> [u8; 32] {
+    let mut canonical: Vec<(AccountId, Amount)> =
+        bids.iter().map(|b| (b.buyer, b.max_price)).collect();
+    canonical.sort();
+    let mut msg = Vec::with_capacity(19 + 32 + 8 + 4 + 4 + canonical.len() * (32 + 16));
+    msg.extend_from_slice(b"RSOC:ART:BUY_TIE:V2");
+    msg.extend_from_slice(block_seed);
+    msg.extend_from_slice(&height.to_be_bytes());
+    msg.extend_from_slice(&release_id.to_be_bytes());
+    msg.extend_from_slice(&serial.to_be_bytes());
+    for (buyer, max_price) in canonical {
+        msg.extend_from_slice(&buyer.0);
+        msg.extend_from_slice(&max_price.to_be_bytes());
+    }
+    crate::art_hash::blake3_256(&msg)
+}
+
+/// Deterministic `BLAKE3-256` tie-break key derived from a batch commitment and buyer account
+/// (`AUD-03`; replaces predictable `account XOR block_seed`).
+fn tie_key(account: &AccountId, batch_commit: &[u8; 32]) -> [u8; 32] {
+    let mut msg = [0u8; 19 + 32 + 32];
+    msg[..19].copy_from_slice(b"RSOC:ART:TIE_KEY:V2");
+    msg[19..51].copy_from_slice(batch_commit);
+    msg[51..83].copy_from_slice(&account.0);
+    crate::art_hash::blake3_256(&msg)
 }
 
 /// Live owner set of `account` at `height`: written `OwnerSet::at(height)` if any, else `[Owner::Key(account.0)]`.
@@ -1167,6 +1085,11 @@ pub(crate) fn admin(s: &mut State, call: &ArtAdmin, fx: &mut Vec<Effect>) -> Res
                 artist_secondary_bps: spec.artist_secondary_bps,
                 open_height: spec.open_height,
                 paused: false,
+                reveal_delay_blocks: if spec.reveal_delay_blocks == 0 {
+                    DEFAULT_REVEAL_DELAY_BLOCKS
+                } else {
+                    spec.reveal_delay_blocks
+                },
             };
             validate_release(&release)?;
             s.art_releases.insert(spec.release_id, release);
@@ -1423,6 +1346,9 @@ pub(crate) fn burn(
     if tok.owner != who {
         return Err(Refusal::NotOwner);
     }
+    if !tok.revealed {
+        return Err(Refusal::ArtNotRevealed);
+    }
     if tok.listed {
         return Err(Refusal::ArtTokenListed);
     }
@@ -1467,6 +1393,9 @@ pub(crate) fn transfer(
     }
     if tok.owner != who {
         return Err(Refusal::NotOwner);
+    }
+    if !tok.revealed {
+        return Err(Refusal::ArtNotRevealed);
     }
     if tok.listed {
         return Err(Refusal::ArtTokenListed);
@@ -1515,6 +1444,9 @@ pub(crate) fn list(
     }
     if tok.owner != who {
         return Err(Refusal::NotOwner);
+    }
+    if !tok.revealed {
+        return Err(Refusal::ArtNotRevealed);
     }
     if tok.ask_height > 0 && height < tok.ask_height.saturating_add(ASK_COOLDOWN_BLOCKS) {
         return Err(Refusal::ArtAskCooldown);
@@ -1629,6 +1561,93 @@ pub(crate) fn buy(
     Ok(())
 }
 
+/// Permissionless reveal of a committed ART edition once `s.height >= tok.reveal_height` (`AUD-03`).
+///
+/// Derives the permanent 256-bit artwork seed via `BLAKE3-256` from `art_entropy` (sourced from a
+/// block `>= reveal_height`, which did not exist when the mint committed), marks `revealed = true`,
+/// and removes the token from `State::art_unrevealed`.
+pub(crate) fn reveal(
+    s: &mut State,
+    who: AccountId,
+    release_id: u32,
+    serial: u32,
+    art_entropy: &[u8; 32],
+    fx: &mut Vec<Effect>,
+) -> Result<(), Refusal> {
+    if s.is_service_key(&who) {
+        return Err(Refusal::NotAllowed);
+    }
+    if !s.art_releases.contains_key(&release_id) {
+        return Err(Refusal::ArtNoSuchRelease);
+    }
+    let height = s.height;
+    let tok = s
+        .art_tokens
+        .get_mut(&(release_id, serial))
+        .ok_or(Refusal::ArtNoSuchToken)?;
+    if tok.burned {
+        return Err(Refusal::ArtTokenBurned);
+    }
+    if tok.revealed {
+        return Err(Refusal::ArtAlreadyRevealed);
+    }
+    if height < tok.reveal_height {
+        return Err(Refusal::ArtRevealTooEarly);
+    }
+    let scheduled_height = tok.reveal_height;
+    let seed = derive_token_seed(art_entropy, release_id, serial);
+    let owner = tok.owner;
+    tok.seed = seed;
+    tok.revealed = true;
+    s.art_unrevealed
+        .remove(&(scheduled_height, release_id, serial));
+    fx.push(Effect::ArtRevealed {
+        release_id,
+        serial,
+        owner,
+        seed,
+        reveal_height: height,
+    });
+    Ok(())
+}
+
+/// Bounded head-of-block automatic reveal drain (`AUD-03`): reveals up to
+/// [`MAX_ART_REVEALS_PER_BLOCK`] committed ART editions whose `reveal_height <= s.height`.
+///
+/// Runs after `market::beacon` and before `inputs.items` so any edition whose reveal height has
+/// arrived becomes immediately listable and burnable in the same block, using entropy that did
+/// not exist when the edition committed.
+pub(crate) fn reveal_due(s: &mut State, art_entropy: &[u8; 32], fx: &mut Vec<Effect>) {
+    if s.art_unrevealed.is_empty() {
+        return;
+    }
+    let height = s.height;
+    let due = s
+        .art_unrevealed
+        .first_up_to(&(height, u32::MAX, u32::MAX), MAX_ART_REVEALS_PER_BLOCK);
+    for (scheduled_height, release_id, serial) in due {
+        s.art_unrevealed
+            .remove(&(scheduled_height, release_id, serial));
+        let Some(tok) = s.art_tokens.get_mut(&(release_id, serial)) else {
+            continue;
+        };
+        if tok.burned || tok.revealed || height < tok.reveal_height {
+            continue;
+        }
+        let seed = derive_token_seed(art_entropy, release_id, serial);
+        let owner = tok.owner;
+        tok.seed = seed;
+        tok.revealed = true;
+        fx.push(Effect::ArtRevealed {
+            release_id,
+            serial,
+            owner,
+            seed,
+            reveal_height: height,
+        });
+    }
+}
+
 /// Deterministic once-per-block clearing for all queued ART burns, mints, and secondary P2P buys.
 ///
 /// Runs at the end of `apply::step`, leaving `art_mint_batch`, `art_burn_batch`, and `art_buy_batch`
@@ -1683,13 +1702,13 @@ fn clear_burns(s: &mut State, burns: Vec<ArtBurnOrder>, fx: &mut Vec<Effect>) {
             }
             continue;
         }
-        // Filter out any burn whose token is no longer valid (live, owned, unlisted).
+        // Filter out any burn whose token is no longer valid (live, revealed, owned, unlisted).
         let mut live: Vec<bool> = orders
             .iter()
             .map(|o| {
                 s.art_tokens
                     .get(&(release_id, o.serial))
-                    .is_some_and(|t| !t.burned && !t.listed && t.owner == o.burner)
+                    .is_some_and(|t| t.revealed && !t.burned && !t.listed && t.owner == o.burner)
             })
             .collect();
         // Fixed-point slippage loop: dropping an unmet burn lowers M, which raises the average
@@ -1808,8 +1827,9 @@ fn clear_mints(
         by_release.entry(order.release_id).or_default().push(order);
     }
     for (release_id, mut orders) in by_release {
-        // Order-independent priority: higher per-unit max_cost first, ties broken by
-        // `buyer XOR block_seed` (unpredictable before block production), then buyer, then seq.
+        // Order-independent priority: higher per-unit max_cost first, ties broken by BLAKE3 over
+        // the canonical batch commitment + block_seed + buyer (`AUD-03`), then buyer, then seq.
+        let batch_commit = mint_batch_commit(block_seed, s.height, release_id, &orders);
         orders.sort_by(|a, b| {
             cmp_products(
                 b.max_cost,
@@ -1817,7 +1837,7 @@ fn clear_mints(
                 a.max_cost,
                 u128::from(b.count),
             )
-            .then_with(|| tie_key(&a.buyer, block_seed).cmp(&tie_key(&b.buyer, block_seed)))
+            .then_with(|| tie_key(&a.buyer, &batch_commit).cmp(&tie_key(&b.buyer, &batch_commit)))
             .then_with(|| a.buyer.cmp(&b.buyer))
             .then_with(|| a.seq.cmp(&b.seq))
         });
@@ -1955,6 +1975,7 @@ fn clear_mints(
         let mint_fee_bps = rel_copy.mint_fee_bps;
         let artist_mint_bps = rel_copy.artist_mint_bps;
         let height = s.height;
+        let reveal_height = height.saturating_add(rel_copy.reveal_delay_blocks.max(1));
         {
             let rel_mut = s.art_releases.get_mut(&release_id).unwrap();
             rel_mut.active_supply += k_total;
@@ -1980,14 +2001,14 @@ fn clear_mints(
                     rel_mut.next_serial += 1;
                     rel_mut.next_serial
                 };
-                let seed = derive_token_seed(block_seed, release_id, serial);
+                // AUD-03 Phase 1 (blind commit): seed remains [0; 32] until reveal_height >= height + 1.
                 s.art_tokens.insert(
                     (release_id, serial),
                     ArtToken {
                         release_id,
                         serial,
                         owner: o.buyer,
-                        seed,
+                        seed: [0u8; 32],
                         mint_height: height,
                         mint_price: base,
                         burned: false,
@@ -1997,8 +2018,11 @@ fn clear_mints(
                         ask_price: 0,
                         ask_height: 0,
                         ask_fee_bps: 0,
+                        revealed: false,
+                        reveal_height,
                     },
                 );
+                s.art_unrevealed.insert((reveal_height, release_id, serial));
             }
             let gross = add(order_base, order_total_fee);
             let surplus = sub(o.max_cost, gross);
@@ -2043,14 +2067,14 @@ fn clear_mints(
                         rel_mut.next_serial += 1;
                         rel_mut.next_serial
                     };
-                    let seed = derive_token_seed(block_seed, release_id, serial);
+                    // AUD-03 Phase 1 (blind commit): seed remains [0; 32] until reveal_height >= height + 1.
                     s.art_tokens.insert(
                         (release_id, serial),
                         ArtToken {
                             release_id,
                             serial,
                             owner: o.buyer,
-                            seed,
+                            seed: [0u8; 32],
                             mint_height: height,
                             mint_price: slot_price,
                             burned: false,
@@ -2060,8 +2084,11 @@ fn clear_mints(
                             ask_price: 0,
                             ask_height: 0,
                             ask_fee_bps: 0,
+                            revealed: false,
+                            reveal_height,
                         },
                     );
+                    s.art_unrevealed.insert((reveal_height, release_id, serial));
                 }
                 let (total_fee, artist_fee, pool_fee) =
                     fee_split(order_base, mint_fee_bps, artist_mint_bps).unwrap();
@@ -2168,11 +2195,15 @@ fn clear_buys(s: &mut State, buys: Vec<ArtBuyOrder>, block_seed: &[u8; 32], fx: 
             continue;
         }
         // Deterministic, arrival-order-independent ranking: highest bid first, ties broken by
-        // `buyer XOR block_seed`, then buyer key, then seq.
+        // BLAKE3 over the canonical bid-batch commitment + block_seed + buyer (`AUD-03`),
+        // then buyer key, then seq.
+        let batch_commit = buy_batch_commit(block_seed, height, release_id, serial, &valid);
         valid.sort_by(|a, b| {
             b.max_price
                 .cmp(&a.max_price)
-                .then_with(|| tie_key(&a.buyer, block_seed).cmp(&tie_key(&b.buyer, block_seed)))
+                .then_with(|| {
+                    tie_key(&a.buyer, &batch_commit).cmp(&tie_key(&b.buyer, &batch_commit))
+                })
                 .then_with(|| a.buyer.cmp(&b.buyer))
                 .then_with(|| a.seq.cmp(&b.seq))
         });

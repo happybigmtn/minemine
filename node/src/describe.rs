@@ -124,10 +124,22 @@ pub fn params(p: &Params) -> Json {
                     Json::from(p.mm_guard.liq_cluster_band_bps),
                 ),
                 ("windowBudgetMine", amount(p.mm_guard.window_budget_mine)),
+                (
+                    "ndfWindowBudgetMine",
+                    amount(p.mm_guard.ndf_window_budget_mine),
+                ),
+                (
+                    "spotWindowBudgetMine",
+                    amount(p.mm_guard.spot_window_budget_mine),
+                ),
                 ("maxTradeMine", amount(p.mm_guard.max_trade_mine)),
                 (
                     "cooldownBlocks",
                     Json::from(p.mm_guard.cooldown_blocks.to_string()),
+                ),
+                (
+                    "anchorStepClampBps",
+                    Json::from(p.mm_guard.anchor_step_clamp_bps),
                 ),
             ]),
         ),
@@ -299,6 +311,9 @@ pub struct NodeRules {
     pub answers_per_block: u32,
     /// Passkeys' signatures in one block (`Tx::passkey_checks`). A block with more is invalid.
     pub passkeys_per_block: u32,
+    /// Poker Bayer-Groth ZK shuffle verifications in one block (`Tx::is_poker_shuffle`, `AUD-06`).
+    /// Caps per-block BLS12-381 MSM execution well under the 200 ms consensus budget.
+    pub poker_shuffles_per_block: u32,
 }
 
 impl NodeRules {
@@ -323,6 +338,7 @@ impl NodeRules {
             newcomer_claims_per_minute: 500,
             answers_per_block: 24,
             passkeys_per_block: 100,
+            poker_shuffles_per_block: 4,
         }
     }
 
@@ -392,6 +408,10 @@ impl NodeRules {
             ),
             ("answersPerBlock", Json::from(self.answers_per_block)),
             ("passkeysPerBlock", Json::from(self.passkeys_per_block)),
+            (
+                "pokerShufflesPerBlock",
+                Json::from(self.poker_shuffles_per_block),
+            ),
         ])
     }
 }

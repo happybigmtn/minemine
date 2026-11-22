@@ -1632,3 +1632,47 @@ fn a_hearth_take_cancels_whole_units_and_keeps_the_exact_remainder() {
     assert_eq!(a.frac, 0);
     assert_eq!(c.s.house.issued, MINE / 10 + 1);
 }
+
+#[test]
+fn aud09_house_hour_ms_stays_60m_under_20m_mining_epochs() {
+    let mut p = Params::settled(mine_kernel::testkit::keys(), GENESIS_MS);
+    p.house.allocation = 1_000_000 * MINE;
+    let mut c = house_with(p);
+    assert_eq!(c.s.params.epoch_ms, 1_200_000);
+    assert_eq!(c.s.params.house.hour_ms, 3_600_000);
+
+    // Align cleanly to the start of the next 60-minute wall-clock hour.
+    let cur_hour = house::hour_at(c.s.params.genesis_ms, c.s.params.house.hour_ms, c.s.time_ms);
+    let hour_start = c.s.params.genesis_ms + (cur_hour + 1) * c.s.params.house.hour_ms;
+    c.at(hour_start, None, vec![]);
+    let base_epoch = c.s.epoch;
+    let initial_hour = house::hour_at(c.s.params.genesis_ms, c.s.params.house.hour_ms, c.s.time_ms);
+
+    let make_bet = |round| bet(round, ROULETTE, 50 * MINE, 100 * MINE, 0);
+    c.run(u(1), make_bet(0));
+    assert_eq!(c.s.house.hour_profit, 100 * MINE);
+
+    // Advance 20 minutes: mining epoch rolls (+1), but EDGE A2 hourly cap must NOT reset!
+    c.after(1_200_000, vec![]);
+    assert_eq!(c.s.epoch, base_epoch + 1);
+    assert_eq!(
+        house::hour_at(c.s.params.genesis_ms, c.s.params.house.hour_ms, c.s.time_ms),
+        initial_hour
+    );
+    c.run(u(1), make_bet(1));
+    assert_eq!(
+        c.s.house.hour_profit,
+        200 * MINE,
+        "A2 hourly exposure must accumulate across 20-minute mining epochs within the same wall-clock hour"
+    );
+
+    // Advance another 40 minutes (60 minutes total): mining epoch advances +3 and A2 hour rolls.
+    c.after(2_400_000, vec![]);
+    assert_eq!(c.s.epoch, base_epoch + 3);
+    assert_eq!(
+        house::hour_at(c.s.params.genesis_ms, c.s.params.house.hour_ms, c.s.time_ms),
+        initial_hour + 1
+    );
+    c.run(u(1), make_bet(2));
+    assert_eq!(c.s.house.hour_profit, 100 * MINE);
+}

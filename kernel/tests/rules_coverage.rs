@@ -283,12 +283,24 @@ fn covered_by(why: Refusal) -> (&'static str, &'static str) {
         Refusal::ArtAskCooldown => (ART, "art_refusals_cover_every_guard_atomically"),
         Refusal::ArtSelfMatch => (ART, "art_refusals_cover_every_guard_atomically"),
         Refusal::ArtBidTooLow => (ART, "art_refusals_cover_every_guard_atomically"),
+        Refusal::ArtNotRevealed => (
+            ART,
+            "aud03_commit_reveal_blocks_same_block_sniping_and_tie_grinding",
+        ),
+        Refusal::ArtRevealTooEarly => (
+            ART,
+            "aud03_commit_reveal_blocks_same_block_sniping_and_tie_grinding",
+        ),
+        Refusal::ArtAlreadyRevealed => (
+            ART,
+            "aud03_commit_reveal_blocks_same_block_sniping_and_tie_grinding",
+        ),
     }
 }
 
 /// Every refusal. `covered_by` keeps this honest: a variant missing here is still a compile error
 /// there, and the count below is checked against the kernel's own source.
-const ALL: [Refusal; 97] = [
+const ALL: [Refusal; 100] = [
     Refusal::WrongHeight,
     Refusal::TimeWentBack,
     Refusal::NoAccount,
@@ -386,6 +398,9 @@ const ALL: [Refusal; 97] = [
     Refusal::ArtAskCooldown,
     Refusal::ArtSelfMatch,
     Refusal::ArtBidTooLow,
+    Refusal::ArtNotRevealed,
+    Refusal::ArtRevealTooEarly,
+    Refusal::ArtAlreadyRevealed,
 ];
 
 /// The text of one test function in a test file: from its `fn` line to the next line that is a

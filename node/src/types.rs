@@ -853,6 +853,22 @@ impl Tx {
         usize::from(proof) + usize::from(agreed)
     }
 
+    /// Whether this transaction carries a Poker Bayer-Groth ZK shuffle action (`AUD-06`),
+    /// counted against [`crate::describe::NodeRules::poker_shuffles_per_block`].
+    pub fn is_poker_shuffle(&self) -> bool {
+        match &self.call {
+            Call::Play(PlayCall::Act { action, .. }) => mine_core::Json::parse(action)
+                .ok()
+                .and_then(|j| {
+                    j.get("kind")
+                        .and_then(mine_core::Json::as_str)
+                        .map(|k| k == "shuffle")
+                })
+                .unwrap_or(false),
+            _ => false,
+        }
+    }
+
     /// The owner whose proof the transaction carries, with the account that owner names by
     /// itself: a plain key's own bytes, a passkey's hash (`wallet::passkey_account`).
     pub fn proved(&self) -> Option<(Owner, AccountId)> {
