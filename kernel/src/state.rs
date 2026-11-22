@@ -1010,10 +1010,18 @@ pub struct State {
     pub perp_open: Map<crate::perp::OpenKey, ()>,
     /// Rake attribution running sums and records, by pool, product and match (RAKE §5.3).
     pub biz_matches: Map<(BusinessId, ProductId, u64), crate::biz::MatchRake>,
-    /// Curated ART releases (`art.rs`), by `release_id` (`kcodec` namespace `ka`).
+    /// Curated ART releases (`art.rs`), by `release_id` (`kcodec` namespace `ka\x01`).
     pub art_releases: Map<u32, crate::art::ArtRelease>,
-    /// Serialized ART editions (live and permanently burned tombstones), by `(release_id, serial)`.
+    /// Serialized ART editions (live and permanently burned tombstones), by `(release_id, serial)` (`ka\x02`).
     pub art_tokens: Map<(u32, u32), crate::art::ArtToken>,
+    /// On-chain immutable ART release script manifests & metadata, by `release_id` (`ka\x04`).
+    pub art_release_scripts: Map<u32, crate::art::ArtReleaseScript>,
+    /// Chunked on-chain ART release bundle bytes, by `(release_id, chunk_index)` (`ka\x05`).
+    pub art_release_script_chunks: Map<(u32, u32), Vec<u8>>,
+    /// On-chain immutable ART dependency registry metadata (Art Blocks pattern), by `dep_id` (`ka\x06`).
+    pub art_dependencies: Map<u32, crate::art::ArtDependency>,
+    /// Chunked on-chain ART dependency library bytes, by `(dep_id, chunk_index)` (`ka\x07`).
+    pub art_dep_chunks: Map<(u32, u32), Vec<u8>>,
     /// Pending in-block ART mint orders cleared uniformly at block end. Empty between blocks.
     pub art_mint_batch: Vec<crate::art::ArtMintOrder>,
     /// Pending in-block ART burn orders cleared uniformly at block end. Empty between blocks.
@@ -1150,6 +1158,10 @@ impl State {
             biz_matches: Map::new(),
             art_releases: Map::new(),
             art_tokens: Map::new(),
+            art_release_scripts: Map::new(),
+            art_release_script_chunks: Map::new(),
+            art_dependencies: Map::new(),
+            art_dep_chunks: Map::new(),
             art_mint_batch: Vec::new(),
             art_burn_batch: Vec::new(),
             art_buy_batch: Vec::new(),

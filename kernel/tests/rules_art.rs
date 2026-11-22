@@ -6,13 +6,17 @@ mod common;
 use common::*;
 use mine_kernel::art::{
     self, art_pool_manifest, derive_beacon_entropy, derive_token_seed, fee_split, owners_overlap,
-    price_at, quote_burn_one, quote_mint_one, reserve_at, validate_release, ArtAdmin, ArtRelease,
-    ArtReleaseSpec, ART_BUSINESS_ID, ASK_COOLDOWN_BLOCKS, CURVE_EXPONENTIAL, CURVE_LINEAR,
+    price_at, quote_burn_one, quote_mint_one, reassemble_dependency, reassemble_release_script,
+    reserve_at, validate_release, ArtAdmin, ArtDependencySpec, ArtRelease, ArtReleaseScriptSpec,
+    ArtReleaseSpec, ART_BUNDLE_FORMAT_RSARTB01, ART_BUSINESS_ID, ART_COMPRESSION_GZIP,
+    ART_COMPRESSION_NONE, ASK_COOLDOWN_BLOCKS, CURVE_EXPONENTIAL, CURVE_LINEAR,
     CURVE_RATIONAL_SIGMOID, DEFAULT_ARTIST_BURN_BPS, DEFAULT_ARTIST_MINT_BPS,
     DEFAULT_ARTIST_SECONDARY_BPS, DEFAULT_BURN_FEE_BPS, DEFAULT_MINT_FEE_BPS,
-    DEFAULT_SECONDARY_FEE_BPS, EXP_R_STEP_RELEASE1, MAX_RELEASE_ACTIVE, RELEASE1_MAX_ACTIVE,
-    RELEASE1_MAX_MINTS, SIGMOID_HILL_N, SIGMOID_MIDPOINT_RELEASE1,
+    DEFAULT_SECONDARY_FEE_BPS, EXP_R_STEP_RELEASE1, EXTERNAL_ARTIST_BURN_BPS,
+    EXTERNAL_ARTIST_MINT_BPS, EXTERNAL_ARTIST_SECONDARY_BPS, MAX_RELEASE_ACTIVE,
+    RELEASE1_MAX_ACTIVE, RELEASE1_MAX_MINTS, SIGMOID_HILL_N, SIGMOID_MIDPOINT_RELEASE1,
 };
+use mine_kernel::art_hash::{blake3_256, rsartb01_manifest_hashes, sha256, RSARTB01_MAGIC};
 use mine_kernel::biz::{GatesEvidence, IssuanceTiming, PayeeRef, PoolAdmin, PoolState};
 use mine_kernel::invariants::{check_art, check_state};
 use mine_kernel::keys::{ART, EVERY_SCOPE, PLAY, TRADE};
@@ -173,16 +177,17 @@ fn bonding_curves_match_art_vertical_reference_table_bit_for_bit() {
     assert_eq!(reserve_at(&exp, 256), Some(108_226));
     assert_eq!(reserve_at(&sig, 256), Some(158_809));
 
-    // Exact fee sum over sellout 0 -> 256 on Rational Sigmoid:
+    // Exact fee sum over sellout 0 -> 256 on Rational Sigmoid (D-382: 0% artist, 100% ART Holder Pool):
     let (mut sig_artist, mut sig_pool) = (0u128, 0u128);
     for s in 0..256 {
         let (_, tf, af, pf, _) = quote_mint_one(&sig, s).unwrap();
+        assert_eq!(af, 0, "Release 1 routes 0 to artist");
         assert_eq!(af + pf, tf);
         sig_artist += af;
         sig_pool += pf;
     }
-    assert_eq!(sig_artist, 5_429);
-    assert_eq!(sig_pool, 2_398);
+    assert_eq!(sig_artist, 0);
+    assert_eq!(sig_pool, 7_827);
 
     // 18-decimal MINE scale does not overflow on any curve:
     for kind in [CURVE_LINEAR, CURVE_EXPONENTIAL, CURVE_RATIONAL_SIGMOID] {
@@ -449,8 +454,14 @@ fn bank_run_256_to_zero_drains_reserve_to_exact_zero() {
     assert_eq!(rel.active_supply, 256);
     assert_eq!(rel.next_serial, 256);
     assert_eq!(rel.reserve, 158_809);
-    assert_eq!(mint_artist_fees, 5_429);
-    assert_eq!(mint_pool_fees, 2_398);
+    assert_eq!(
+        mint_artist_fees, 0,
+        "D-382: 0 artist fee on Release 1 mints"
+    );
+    assert_eq!(
+        mint_pool_fees, 7_827,
+        "D-382: 100% of Release 1 mint fees to ART Holder Pool"
+    );
 
     // 100% Bank-Run Exit: advance one epoch to refresh general-lane allowance, then burn all 256!
     c.after(HOUR, vec![]);
@@ -489,9 +500,11 @@ fn bank_run_256_to_zero_drains_reserve_to_exact_zero() {
         rel_end.reserve, 0,
         "A1: 100% bank-run lands on exact 0 MINE"
     );
-    // Exact totals from ART-VERTICAL.md §3.4 Path 5:
-    assert_eq!(mint_artist_fees + burn_artist_fees, 9_271);
-    assert_eq!(mint_pool_fees + burn_pool_fees, 6_383);
+    // Exact totals from ART-VERTICAL.md §3.4 Path 5 under D-382 (100% to ART Holder Pool, 0 to artist):
+    assert_eq!(mint_artist_fees + burn_artist_fees, 0);
+    assert_eq!(mint_pool_fees + burn_pool_fees, 15_654);
+    assert_eq!(c.s.biz_pools[&ART_BUSINESS_ID].payables_in, 0);
+    assert_eq!(c.s.biz_pools[&ART_BUSINESS_ID].payables_unpaid, 0);
     // Every single burned token is a permanent tombstone.
     assert!((1..=256).all(|s| c.s.art_tokens[&(1, s)].burned));
     check_art(&c.s).expect("A1-A8 hold after full bank-run");
@@ -784,8 +797,8 @@ fn secondary_p2p_vickrey_clearing_cooldown_and_shared_owner_anti_self_match() {
         seller: u(1),
         clearing_price: 400 * MINE,
         total_fee: 20 * MINE,
-        artist_fee: 10 * MINE,
-        pool_fee: 10 * MINE,
+        artist_fee: 0,
+        pool_fee: 20 * MINE,
         seller_proceeds: 380 * MINE,
     }));
     assert_eq!(c.mine_of(u(2)), u2_before - 400 * MINE);
@@ -809,12 +822,23 @@ fn secondary_p2p_vickrey_clearing_cooldown_and_shared_owner_anti_self_match() {
 fn art_business_pool_w213_carry_forward_k8_artist_royalty_and_zero_wash_dilution() {
     let mut c = setup_art_chain(art::ART_MIN_SHARING);
     let artist = u(9);
+    // Owner ruling D-382: admitting Release 1 with any non-zero artist bps is refused structurally.
+    let mut bad_rel1 = release1_spec(artist, CURVE_RATIONAL_SIGMOID, MINE, 0);
+    bad_rel1.artist_mint_bps = EXTERNAL_ARTIST_MINT_BPS;
+    c.refuse_item(
+        art_admin(ArtAdmin::AdmitRelease {
+            spec: Box::new(bad_rel1),
+        }),
+        Refusal::BadParam,
+    );
+
     let spec = release1_spec(artist, CURVE_RATIONAL_SIGMOID, MINE, 0);
     c.ok(vec![art_admin(ArtAdmin::AdmitRelease {
         spec: Box::new(spec),
     })]);
 
-    // Day 0: u(1) mints 1 edition at P(0) = 100 MINE -> 3.5 MINE artist fee, 1.5 MINE pool fee.
+    // Day 0: u(1) mints 1 edition on Release 1 at P(0) = 100 MINE -> 0 MINE artist fee, 5.0 MINE pool fee!
+    let artist_before = c.mine_of(artist);
     c.run(
         u(1),
         TxBody::ArtMint {
@@ -824,28 +848,24 @@ fn art_business_pool_w213_carry_forward_k8_artist_royalty_and_zero_wash_dilution
         },
     );
     let pool = &c.s.biz_pools[&ART_BUSINESS_ID];
-    assert_eq!(pool.won, 15 * MINE / 10);
+    assert_eq!(
+        pool.won,
+        5 * MINE,
+        "D-382: full 5% Release 1 mint fee enters ART Holder Pool"
+    );
     assert_eq!(
         pool.issued,
-        15 * MINE / 10,
+        5 * MINE,
         "A8: 1:1 issuance strictly on pool_fee"
     );
     assert_eq!(pool.supply, 0, "1-close eligibility delay");
-    assert_eq!(pool.payables_unpaid, 35 * MINE / 10);
-
-    // K8 Mechanism 1: unrelated third party u(5) drains frozen artist royalty permissionlessly!
-    let artist_before = c.mine_of(artist);
-    c.run(
-        u(5),
-        TxBody::PoolPayPayable {
-            business: ART_BUSINESS_ID,
-            payee: PayeeRef::account(artist),
-        },
+    assert_eq!(
+        pool.payables_unpaid, 0,
+        "D-382: 0 to artist account on Release 1"
     );
-    assert_eq!(c.mine_of(artist), artist_before + 35 * MINE / 10);
-    assert_eq!(c.s.biz_pools[&ART_BUSINESS_ID].payables_unpaid, 0);
+    assert_eq!(c.mine_of(artist), artist_before);
 
-    // Advance 1 chain day (Close 0): supply is still 0, so W2-13 carries Day 0's 1.5 MINE forward!
+    // Advance 1 chain day (Close 0): supply is still 0, so W2-13 carries Day 0's 5 MINE forward!
     let day_ms = c.s.params.day_epochs * c.s.params.epoch_ms;
     c.at(c.s.time_ms + day_ms, None, vec![]);
     let pool = &c.s.biz_pools[&ART_BUSINESS_ID];
@@ -853,27 +873,27 @@ fn art_business_pool_w213_carry_forward_k8_artist_royalty_and_zero_wash_dilution
     assert_eq!(pool.committed, 0, "cannot distribute while supply == 0");
     assert_eq!(
         pool.backing,
-        15 * MINE / 10,
+        5 * MINE,
         "W2-13 retains Day 0 fees in backing"
     );
     assert_eq!(
         pool.period_won,
-        15 * MINE / 10,
+        5 * MINE,
         "W2-13 carries Day 0 earnings forward"
     );
 
-    // Advance 2nd chain day (Close 1): u(1)'s 1.5 ART units activate AND receive 100% of carried fees!
+    // Advance 2nd chain day (Close 1): u(1)'s 5 ART units activate AND receive 100% of carried fees!
     c.at(c.s.time_ms + day_ms, None, vec![]);
     let pool = &c.s.biz_pools[&ART_BUSINESS_ID];
-    assert_eq!(pool.supply, 15 * MINE / 10);
+    assert_eq!(pool.supply, 5 * MINE);
     assert_eq!(
         pool.committed,
-        15 * MINE / 10,
-        "100% distributed to holders, 0% studio cut"
+        5 * MINE,
+        "100% distributed to holders, 0% studio cut, 0% founder/artist cut on Release 1"
     );
     assert_eq!(pool.backing, 0);
 
-    // u(1) claims its full 1.5 MINE distribution!
+    // u(1) claims its full 5.0 MINE distribution!
     let u1_before = c.mine_of(u(1));
     c.run(
         u(1),
@@ -881,10 +901,10 @@ fn art_business_pool_w213_carry_forward_k8_artist_royalty_and_zero_wash_dilution
             business: ART_BUSINESS_ID,
         },
     );
-    assert_eq!(c.mine_of(u(1)), u1_before + 15 * MINE / 10);
+    assert_eq!(c.mine_of(u(1)), u1_before + 5 * MINE);
 
-    // Wash-trade zero-dilution check (A8): u(2) and u(3) ping-pong a listed token at 400 MINE.
-    // Every 1 ART unit minted to u(2)/u(3) costs 1 real irrecoverable MINE deposited into ART Vault!
+    // Wash-trade zero-dilution check (A8): u(2) and u(3) ping-pong a listed Release 1 token at 400 MINE.
+    // Full 5% (20 MINE) routes to the ART Holder Pool (0 to artist); units accrue 1:1 on pool_fee!
     c.run(
         u(2),
         TxBody::ArtMint {
@@ -912,12 +932,45 @@ fn art_business_pool_w213_carry_forward_k8_artist_royalty_and_zero_wash_dilution
         },
     );
     let pool_after = &c.s.biz_pools[&ART_BUSINESS_ID];
-    assert_eq!(pool_after.won - won_before, 10 * MINE);
+    assert_eq!(pool_after.won - won_before, 20 * MINE);
     assert_eq!(
         pool_after.issued - issued_before,
-        10 * MINE,
+        20 * MINE,
         "A8: wash trade mints units strictly 1:1 with irrecoverable pool_fee paid, zero dilution"
     );
+    assert_eq!(pool_after.payables_in, 0);
+    assert_eq!(pool_after.payables_unpaid, 0);
+
+    // K8 Mechanism 1 remains available for external curated artists on Release 2+:
+    let mut rel2 = release1_spec(artist, CURVE_RATIONAL_SIGMOID, MINE, 0);
+    rel2.release_id = 2;
+    rel2.artist_mint_bps = EXTERNAL_ARTIST_MINT_BPS;
+    rel2.artist_burn_bps = EXTERNAL_ARTIST_BURN_BPS;
+    rel2.artist_secondary_bps = EXTERNAL_ARTIST_SECONDARY_BPS;
+    c.ok(vec![art_admin(ArtAdmin::AdmitRelease {
+        spec: Box::new(rel2),
+    })]);
+    c.run(
+        u(1),
+        TxBody::ArtMint {
+            release: 2,
+            count: 1,
+            max_cost: 200 * MINE,
+        },
+    );
+    assert_eq!(
+        c.s.biz_pools[&ART_BUSINESS_ID].payables_unpaid,
+        35 * MINE / 10
+    );
+    c.run(
+        u(5),
+        TxBody::PoolPayPayable {
+            business: ART_BUSINESS_ID,
+            payee: PayeeRef::account(artist),
+        },
+    );
+    assert_eq!(c.mine_of(artist), artist_before + 35 * MINE / 10);
+    assert_eq!(c.s.biz_pools[&ART_BUSINESS_ID].payables_unpaid, 0);
 }
 
 #[test]
@@ -1276,8 +1329,8 @@ fn same_block_vickrey_ask_sniping_is_blocked_both_front_and_back_run() {
         seller: u(1),
         clearing_price: 100 * MINE,
         total_fee: 5 * MINE,
-        artist_fee: 25 * MINE / 10,
-        pool_fee: 25 * MINE / 10,
+        artist_fee: 0,
+        pool_fee: 5 * MINE,
         seller_proceeds: 95 * MINE,
     }));
     assert_eq!(c.mine_of(u(2)), u2_before - 100 * MINE);
@@ -1588,4 +1641,270 @@ fn art_mint_seed_derives_from_unbiasable_chain_beacon() {
 
     check_art(&c_a.s).expect("ART invariants hold after beacon-sourced mints");
     check_state(&c_a.s).expect("global state invariants hold");
+}
+
+#[test]
+fn onchain_release_script_and_dependency_registry_roundtrip_and_immutability() {
+    let mut c = setup_art_chain(1);
+    let artist = u(9);
+
+    // Build a deterministic 2-file RSARTB01 archive for Release 1.
+    let mut archive = Vec::new();
+    archive.extend_from_slice(RSARTB01_MAGIC);
+    archive.extend_from_slice(&2u32.to_be_bytes());
+    let f1 = b"export const blake3 = () => 'ok';";
+    let f2 = b"export const renderStill = () => '4800x3600';";
+    for (name, body) in [("hash.js", f1 as &[u8]), ("engine.js", f2 as &[u8])] {
+        archive.extend_from_slice(&(name.len() as u16).to_be_bytes());
+        archive.extend_from_slice(name.as_bytes());
+        archive.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        archive.extend_from_slice(body);
+    }
+    let (code_b3, code_s2) =
+        rsartb01_manifest_hashes(&archive).expect("canonical RSARTB01 manifest hashes");
+    let stored_b3 = blake3_256(&archive);
+    let stored_s2 = sha256(&archive);
+    let mid = archive.len() / 2;
+    let (chunk0, chunk1) = archive.split_at(mid);
+
+    let mut rel1 = release1_spec(artist, CURVE_RATIONAL_SIGMOID, MINE, 0);
+    rel1.code_hash = code_b3;
+    c.ok(vec![art_admin(ArtAdmin::AdmitRelease {
+        spec: Box::new(rel1),
+    })]);
+
+    // 1. Dependency Registry: register, upload 2 chunks, refuse premature seal, seal, refuse post-seal write.
+    let dep_payload = b"/* deterministic shared lib v1.2.3 */";
+    let dep_b3 = blake3_256(dep_payload);
+    let dep_s2 = sha256(dep_payload);
+    let (dep_c0, dep_c1) = dep_payload.split_at(16);
+
+    c.ok(vec![art_admin(ArtAdmin::RegisterDependency {
+        dep: Box::new(ArtDependencySpec {
+            dep_id: 1,
+            name_version: b"shared-math@1.2.3".to_vec(),
+            compression: ART_COMPRESSION_NONE,
+            chunk_count: 2,
+            stored_bytes: dep_payload.len() as u32,
+            uncompressed_bytes: dep_payload.len() as u32,
+            stored_blake3: dep_b3,
+            stored_sha256: dep_s2,
+            uncompressed_blake3: dep_b3,
+            uncompressed_sha256: dep_s2,
+        }),
+    })]);
+    // Premature seal with missing chunks refuses.
+    c.refuse_item(
+        art_admin(ArtAdmin::SealDependency { dep_id: 1 }),
+        Refusal::BadParam,
+    );
+    // Referencing an unsealed dependency refuses.
+    c.refuse_item(
+        art_admin(ArtAdmin::RegisterReleaseScript {
+            script: Box::new(ArtReleaseScriptSpec {
+                release_id: 1,
+                bundle_format: ART_BUNDLE_FORMAT_RSARTB01,
+                compression: ART_COMPRESSION_NONE,
+                entry_point: b"engine.js".to_vec(),
+                trait_schema: b"{\"profile\":\"barelyHuman10\"}".to_vec(),
+                dependency_ids: vec![1],
+                chunk_count: 2,
+                stored_bytes: archive.len() as u32,
+                uncompressed_bytes: archive.len() as u32,
+                stored_blake3: stored_b3,
+                stored_sha256: stored_s2,
+                uncompressed_blake3: stored_b3,
+                uncompressed_sha256: stored_s2,
+                code_hash_blake3: code_b3,
+                code_hash_sha256: code_s2,
+            }),
+        }),
+        Refusal::BadParam,
+    );
+
+    c.ok(vec![
+        art_admin(ArtAdmin::UploadDependencyChunk {
+            dep_id: 1,
+            chunk_index: 0,
+            data: dep_c0.to_vec(),
+        }),
+        art_admin(ArtAdmin::UploadDependencyChunk {
+            dep_id: 1,
+            chunk_index: 1,
+            data: dep_c1.to_vec(),
+        }),
+    ]);
+    // Duplicate chunk upload refuses (write-once).
+    c.refuse_item(
+        art_admin(ArtAdmin::UploadDependencyChunk {
+            dep_id: 1,
+            chunk_index: 0,
+            data: dep_c0.to_vec(),
+        }),
+        Refusal::BadParam,
+    );
+    c.ok(vec![art_admin(ArtAdmin::SealDependency { dep_id: 1 })]);
+    assert!(c.s.art_dependencies[&1].sealed);
+    assert_eq!(
+        reassemble_dependency(&c.s, &c.s.art_dependencies[&1]).as_deref(),
+        Some(dep_payload.as_slice())
+    );
+    // Re-seal refuses permanently.
+    c.refuse_item(
+        art_admin(ArtAdmin::SealDependency { dep_id: 1 }),
+        Refusal::BadParam,
+    );
+
+    // 2. Release 1 Script: register with mismatched code_hash refuses; register with exact code_hash succeeds.
+    c.refuse_item(
+        art_admin(ArtAdmin::RegisterReleaseScript {
+            script: Box::new(ArtReleaseScriptSpec {
+                release_id: 1,
+                bundle_format: ART_BUNDLE_FORMAT_RSARTB01,
+                compression: ART_COMPRESSION_NONE,
+                entry_point: b"engine.js".to_vec(),
+                trait_schema: b"{\"profile\":\"barelyHuman10\"}".to_vec(),
+                dependency_ids: vec![1],
+                chunk_count: 2,
+                stored_bytes: archive.len() as u32,
+                uncompressed_bytes: archive.len() as u32,
+                stored_blake3: stored_b3,
+                stored_sha256: stored_s2,
+                uncompressed_blake3: stored_b3,
+                uncompressed_sha256: stored_s2,
+                code_hash_blake3: [0xFF; 32],
+                code_hash_sha256: code_s2,
+            }),
+        }),
+        Refusal::BadParam,
+    );
+
+    // Register, upload 2 chunks, and seal while checking apply_tracked changed keys!
+    let mut tracked_state = c.s.clone();
+    let next_height = tracked_state.height + 1;
+    let next_time_ms = tracked_state.time_ms;
+    let (fx_reg, changed_reg) = apply_tracked(
+        &mut tracked_state,
+        &BlockInputs {
+            height: next_height,
+            time_ms: next_time_ms,
+            beacon: None,
+            seed: [0x51; 32],
+            items: vec![
+                art_admin(ArtAdmin::RegisterReleaseScript {
+                    script: Box::new(ArtReleaseScriptSpec {
+                        release_id: 1,
+                        bundle_format: ART_BUNDLE_FORMAT_RSARTB01,
+                        compression: ART_COMPRESSION_NONE,
+                        entry_point: b"engine.js".to_vec(),
+                        trait_schema: b"{\"profile\":\"barelyHuman10\"}".to_vec(),
+                        dependency_ids: vec![1],
+                        chunk_count: 2,
+                        stored_bytes: archive.len() as u32,
+                        uncompressed_bytes: archive.len() as u32,
+                        stored_blake3: stored_b3,
+                        stored_sha256: stored_s2,
+                        uncompressed_blake3: stored_b3,
+                        uncompressed_sha256: stored_s2,
+                        code_hash_blake3: code_b3,
+                        code_hash_sha256: code_s2,
+                    }),
+                }),
+                art_admin(ArtAdmin::UploadReleaseScriptChunk {
+                    release_id: 1,
+                    chunk_index: 0,
+                    data: chunk0.to_vec(),
+                }),
+                art_admin(ArtAdmin::UploadReleaseScriptChunk {
+                    release_id: 1,
+                    chunk_index: 1,
+                    data: chunk1.to_vec(),
+                }),
+                art_admin(ArtAdmin::SealReleaseScript { release_id: 1 }),
+            ],
+        },
+    );
+    assert!(fx_reg.contains(&Effect::ArtReleaseScriptSealed {
+        release_id: 1,
+        stored_blake3: stored_b3,
+        code_hash_blake3: code_b3,
+    }));
+    assert!(changed_reg.contains(&Key::ArtReleaseScript(1)));
+    assert!(changed_reg.contains(&Key::ArtReleaseScriptChunk(1, 0)));
+    assert!(changed_reg.contains(&Key::ArtReleaseScriptChunk(1, 1)));
+    c.s = tracked_state;
+
+    assert!(c.s.art_release_scripts[&1].sealed);
+    assert_eq!(
+        reassemble_release_script(&c.s, &c.s.art_release_scripts[&1]).as_deref(),
+        Some(archive.as_slice())
+    );
+    // Post-seal re-register, chunk overwrite, or re-seal are permanently refused.
+    c.refuse_item(
+        art_admin(ArtAdmin::UploadReleaseScriptChunk {
+            release_id: 1,
+            chunk_index: 0,
+            data: chunk0.to_vec(),
+        }),
+        Refusal::BadParam,
+    );
+    c.refuse_item(
+        art_admin(ArtAdmin::SealReleaseScript { release_id: 1 }),
+        Refusal::BadParam,
+    );
+
+    // 3. Also test gzip-compressed Release 2 bundle with bad-hash refusal before valid seal.
+    let gz_bytes = b"\x1f\x8b\x08\x00fake-gzip-stream-for-kernel-hash-check";
+    let gz_b3 = blake3_256(gz_bytes);
+    let gz_s2 = sha256(gz_bytes);
+    let mut rel2 = release1_spec(artist, CURVE_LINEAR, MINE, 0);
+    rel2.release_id = 2;
+    rel2.code_hash = [0x42; 32];
+    c.ok(vec![art_admin(ArtAdmin::AdmitRelease {
+        spec: Box::new(rel2),
+    })]);
+    c.ok(vec![art_admin(ArtAdmin::RegisterReleaseScript {
+        script: Box::new(ArtReleaseScriptSpec {
+            release_id: 2,
+            bundle_format: ART_BUNDLE_FORMAT_RSARTB01,
+            compression: ART_COMPRESSION_GZIP,
+            entry_point: b"viewer.html".to_vec(),
+            trait_schema: b"{}".to_vec(),
+            dependency_ids: vec![],
+            chunk_count: 1,
+            stored_bytes: gz_bytes.len() as u32,
+            uncompressed_bytes: 1024,
+            stored_blake3: gz_b3,
+            stored_sha256: gz_s2,
+            uncompressed_blake3: [0x21; 32],
+            uncompressed_sha256: [0x22; 32],
+            code_hash_blake3: [0x42; 32],
+            code_hash_sha256: [0x43; 32],
+        }),
+    })]);
+    // Tampered chunk fails seal (stored_blake3 mismatch).
+    let mut bad_chain = c.clone();
+    let mut tampered = gz_bytes.to_vec();
+    tampered[0] ^= 0xFF;
+    bad_chain.ok(vec![art_admin(ArtAdmin::UploadReleaseScriptChunk {
+        release_id: 2,
+        chunk_index: 0,
+        data: tampered,
+    })]);
+    bad_chain.refuse_item(
+        art_admin(ArtAdmin::SealReleaseScript { release_id: 2 }),
+        Refusal::BadParam,
+    );
+    // Exact chunk seals cleanly.
+    c.ok(vec![
+        art_admin(ArtAdmin::UploadReleaseScriptChunk {
+            release_id: 2,
+            chunk_index: 0,
+            data: gz_bytes.to_vec(),
+        }),
+        art_admin(ArtAdmin::SealReleaseScript { release_id: 2 }),
+    ]);
+    assert!(c.s.art_release_scripts[&2].sealed);
+    check_art(&c.s).expect("all ART invariants green with sealed scripts and dependencies");
+    check_state(&c.s).expect("global conservation green");
 }

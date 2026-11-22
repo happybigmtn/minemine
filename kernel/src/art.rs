@@ -59,6 +59,12 @@ pub const CURVE_RATIONAL_SIGMOID: u8 = 2;
 /// Required Hill exponent (`n = 3`) for [`CURVE_RATIONAL_SIGMOID`].
 pub const SIGMOID_HILL_N: u128 = 3;
 
+/// Canonical numeric identifier for Release 1 (`Substrate Mountain`).
+///
+/// Per owner ruling D-382 (21 Nov 2026), Release 1 routes 100% of mint, burn, and secondary
+/// fees to the ART Holder Pool (`0 bps` to any founder/artist account, `0 bps` studio cut).
+pub const RELEASE1_ID: u32 = 1;
+
 /// Default Release 1 active supply cap (`N_max = 256`).
 pub const RELEASE1_MAX_ACTIVE: u32 = 256;
 
@@ -71,18 +77,48 @@ pub const EXP_R_STEP_RELEASE1: u128 = 1_009_523_809_523_809_524;
 /// Default Release 1 Rational Sigmoid midpoint (`M = 128`).
 pub const SIGMOID_MIDPOINT_RELEASE1: u128 = 128;
 
-/// Default total mint fee (`500 bps` = 5.0%: 3.5% artist + 1.5% ART pool, 0% studio).
+/// Default total mint fee (`500 bps` = 5.0%: 100% to ART Holder Pool on Release 1, 0% studio).
 pub const DEFAULT_MINT_FEE_BPS: u16 = 500;
-/// Default artist share of mint fee (`350 bps` = 3.5%).
-pub const DEFAULT_ARTIST_MINT_BPS: u16 = 350;
-/// Default total burn fee (`500 bps` = 5.0%: 2.5% artist + 2.5% ART pool, 0% studio).
+/// Default artist share of mint fee (`0 bps` per owner ruling D-382: Release 1 fees go 100% to ART holders).
+pub const DEFAULT_ARTIST_MINT_BPS: u16 = 0;
+/// Default total burn fee (`500 bps` = 5.0%: 100% to ART Holder Pool on Release 1, 0% studio).
 pub const DEFAULT_BURN_FEE_BPS: u16 = 500;
-/// Default artist share of burn fee (`250 bps` = 2.5%).
-pub const DEFAULT_ARTIST_BURN_BPS: u16 = 250;
-/// Default total secondary P2P fee (`500 bps` = 5.0%: 2.5% artist + 2.5% ART pool, 0% studio).
+/// Default artist share of burn fee (`0 bps` per owner ruling D-382: Release 1 fees go 100% to ART holders).
+pub const DEFAULT_ARTIST_BURN_BPS: u16 = 0;
+/// Default total secondary P2P fee (`500 bps` = 5.0%: 100% to ART Holder Pool on Release 1, 0% studio).
 pub const DEFAULT_SECONDARY_FEE_BPS: u16 = 500;
-/// Default artist share of secondary P2P fee (`250 bps` = 2.5%).
-pub const DEFAULT_ARTIST_SECONDARY_BPS: u16 = 250;
+/// Default artist share of secondary P2P fee (`0 bps` per owner ruling D-382: Release 1 fees go 100% to ART holders).
+pub const DEFAULT_ARTIST_SECONDARY_BPS: u16 = 0;
+
+/// Standard external-artist mint royalty for curated Release 2+ (`350 bps` = 3.5%).
+pub const EXTERNAL_ARTIST_MINT_BPS: u16 = 350;
+/// Standard external-artist burn royalty for curated Release 2+ (`250 bps` = 2.5%).
+pub const EXTERNAL_ARTIST_BURN_BPS: u16 = 250;
+/// Standard external-artist secondary P2P royalty for curated Release 2+ (`250 bps` = 2.5%).
+pub const EXTERNAL_ARTIST_SECONDARY_BPS: u16 = 250;
+
+/// Canonical multi-file on-chain ART bundle format (`RSARTB01` deterministic binary archive).
+pub const ART_BUNDLE_FORMAT_RSARTB01: u8 = 1;
+/// On-chain script/dependency compression tag: raw uncompressed bytes.
+pub const ART_COMPRESSION_NONE: u8 = 0;
+/// On-chain script/dependency compression tag: RFC 1952 deterministic gzip.
+pub const ART_COMPRESSION_GZIP: u8 = 1;
+/// On-chain script/dependency compression tag: RFC 7932 deterministic brotli.
+pub const ART_COMPRESSION_BROTLI: u8 = 2;
+/// Maximum raw byte length of a single on-chain script or dependency chunk (`32 KiB`).
+pub const MAX_ART_CHUNK_BYTES: usize = 32 * 1024;
+/// Maximum number of chunks in a single on-chain release bundle or dependency (`256` = up to `8 MiB`).
+pub const MAX_ART_CHUNKS: u32 = 256;
+/// Maximum decompressed size of an on-chain release bundle or dependency (`16 MiB`).
+pub const MAX_ART_UNCOMPRESSED_BYTES: u32 = 16 * 1024 * 1024;
+/// Maximum UTF-8 byte length of an on-chain release trait schema JSON document (`32 KiB`).
+pub const MAX_ART_TRAIT_SCHEMA_BYTES: usize = 32 * 1024;
+/// Maximum UTF-8 byte length of a release render entry point path (`128 B`).
+pub const MAX_ART_ENTRY_POINT_BYTES: usize = 128;
+/// Maximum UTF-8 byte length of an on-chain dependency `name@version` identifier (`128 B`).
+pub const MAX_ART_DEP_NAME_BYTES: usize = 128;
+/// Maximum number of on-chain dependencies referenced by a single release (`16`).
+pub const MAX_ART_DEPS_PER_RELEASE: usize = 16;
 
 /// Flat, Kani-safe curated release leaf (`State::art_releases`, `kcodec` `ka\x01<release_id>`).
 ///
@@ -207,6 +243,140 @@ pub struct ArtReleaseSpec {
     pub open_height: u64,
 }
 
+/// Immutable on-chain dependency library record (Art Blocks dependency-registry pattern;
+/// `State::art_dependencies`, `kcodec` `ka\x06<dep_id>`).
+///
+/// Chunks live in `State::art_dep_chunks[(dep_id, chunk_index)]` (`ka\x07<dep_id><idx>`).
+/// Once `sealed == true`, neither metadata nor chunks can ever change.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArtDependency {
+    /// Unique dependency identifier (`>= 1`).
+    pub dep_id: u32,
+    /// Canonical UTF-8 identifier and version (e.g. `"p5@1.9.0"`, `1..=128` bytes).
+    pub name_version: Vec<u8>,
+    /// Deterministic compression algorithm (`0 = None`, `1 = Gzip RFC 1952`, `2 = Brotli RFC 7932`).
+    pub compression: u8,
+    /// Total number of chunks (`1..=MAX_ART_CHUNKS`).
+    pub chunk_count: u32,
+    /// Exact byte length of the concatenated chunk stream.
+    pub stored_bytes: u32,
+    /// Exact byte length after deterministic decompression (`<= MAX_ART_UNCOMPRESSED_BYTES`).
+    pub uncompressed_bytes: u32,
+    /// `BLAKE3-256` digest of the concatenated chunk stream (verified on-chain at seal).
+    pub stored_blake3: [u8; 32],
+    /// `SHA-256` digest of the concatenated chunk stream (verified on-chain at seal).
+    pub stored_sha256: [u8; 32],
+    /// `BLAKE3-256` digest of the decompressed payload.
+    pub uncompressed_blake3: [u8; 32],
+    /// `SHA-256` digest of the decompressed payload.
+    pub uncompressed_sha256: [u8; 32],
+    /// Permanently `true` once every chunk has been uploaded and verified on-chain.
+    pub sealed: bool,
+}
+
+/// Immutable specification supplied to `ArtAdmin::RegisterDependency`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArtDependencySpec {
+    /// Unique dependency identifier (`>= 1`).
+    pub dep_id: u32,
+    /// Canonical UTF-8 identifier and version (e.g. `"p5@1.9.0"`).
+    pub name_version: Vec<u8>,
+    /// Compression algorithm (`ART_COMPRESSION_NONE`, `ART_COMPRESSION_GZIP`, or `ART_COMPRESSION_BROTLI`).
+    pub compression: u8,
+    /// Total number of chunks (`1..=MAX_ART_CHUNKS`).
+    pub chunk_count: u32,
+    /// Exact byte length of the concatenated chunk stream.
+    pub stored_bytes: u32,
+    /// Exact byte length after decompression.
+    pub uncompressed_bytes: u32,
+    /// Expected `BLAKE3-256` digest of the concatenated chunk stream.
+    pub stored_blake3: [u8; 32],
+    /// Expected `SHA-256` digest of the concatenated chunk stream.
+    pub stored_sha256: [u8; 32],
+    /// Expected `BLAKE3-256` digest of the decompressed payload.
+    pub uncompressed_blake3: [u8; 32],
+    /// Expected `SHA-256` digest of the decompressed payload.
+    pub uncompressed_sha256: [u8; 32],
+}
+
+/// Immutable on-chain generator script bundle record (`State::art_release_scripts`,
+/// `kcodec` `ka\x04<release_id>`).
+///
+/// Stores the bundle format, deterministic compression, render entry point, trait schema JSON,
+/// referenced on-chain dependencies, and cryptographic digests. The bundle bytes themselves live
+/// in `State::art_release_script_chunks[(release_id, chunk_index)]` (`ka\x05<rel><idx>`).
+/// Once `sealed == true`, every field and chunk is permanently immutable.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArtReleaseScript {
+    /// Release identifier matching `State::art_releases[release_id]`.
+    pub release_id: u32,
+    /// Multi-file bundle archive format (`ART_BUNDLE_FORMAT_RSARTB01 = 1`).
+    pub bundle_format: u8,
+    /// Deterministic compression algorithm (`0 = None`, `1 = Gzip RFC 1952`, `2 = Brotli RFC 7932`).
+    pub compression: u8,
+    /// UTF-8 render entry point inside the unpacked bundle (e.g. `"viewer.html"` or `"engine.js"`).
+    pub entry_point: Vec<u8>,
+    /// UTF-8 JSON trait schema (e.g. Release 1 `manifest.json::traitTables`).
+    pub trait_schema: Vec<u8>,
+    /// Strictly sorted, unique on-chain `ArtDependency::dep_id`s required by this release (empty for Release 1).
+    pub dependency_ids: Vec<u32>,
+    /// Total number of chunks (`1..=MAX_ART_CHUNKS`).
+    pub chunk_count: u32,
+    /// Exact byte length of the concatenated chunk stream.
+    pub stored_bytes: u32,
+    /// Exact byte length of the uncompressed archive (`<= MAX_ART_UNCOMPRESSED_BYTES`).
+    pub uncompressed_bytes: u32,
+    /// `BLAKE3-256` digest of the concatenated chunk stream (verified on-chain at seal).
+    pub stored_blake3: [u8; 32],
+    /// `SHA-256` digest of the concatenated chunk stream (verified on-chain at seal).
+    pub stored_sha256: [u8; 32],
+    /// `BLAKE3-256` digest of the uncompressed `RSARTB01` archive.
+    pub uncompressed_blake3: [u8; 32],
+    /// `SHA-256` digest of the uncompressed `RSARTB01` archive.
+    pub uncompressed_sha256: [u8; 32],
+    /// Canonical AR-02 manifest combined `BLAKE3-256` code hash (must equal `ArtRelease::code_hash`).
+    pub code_hash_blake3: [u8; 32],
+    /// Canonical AR-02 manifest combined `SHA-256` code hash.
+    pub code_hash_sha256: [u8; 32],
+    /// Permanently `true` once every chunk has been uploaded and verified on-chain.
+    pub sealed: bool,
+}
+
+/// Immutable specification supplied to `ArtAdmin::RegisterReleaseScript`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArtReleaseScriptSpec {
+    /// Release identifier matching an admitted `ArtRelease`.
+    pub release_id: u32,
+    /// Multi-file bundle archive format (`ART_BUNDLE_FORMAT_RSARTB01 = 1`).
+    pub bundle_format: u8,
+    /// Compression algorithm (`ART_COMPRESSION_NONE`, `ART_COMPRESSION_GZIP`, or `ART_COMPRESSION_BROTLI`).
+    pub compression: u8,
+    /// UTF-8 render entry point inside the unpacked bundle.
+    pub entry_point: Vec<u8>,
+    /// UTF-8 JSON trait schema document.
+    pub trait_schema: Vec<u8>,
+    /// Strictly sorted, unique on-chain `ArtDependency::dep_id`s (must already exist and be sealed).
+    pub dependency_ids: Vec<u32>,
+    /// Total number of chunks (`1..=MAX_ART_CHUNKS`).
+    pub chunk_count: u32,
+    /// Exact byte length of the concatenated chunk stream.
+    pub stored_bytes: u32,
+    /// Exact byte length after decompression.
+    pub uncompressed_bytes: u32,
+    /// Expected `BLAKE3-256` digest of the concatenated chunk stream.
+    pub stored_blake3: [u8; 32],
+    /// Expected `SHA-256` digest of the concatenated chunk stream.
+    pub stored_sha256: [u8; 32],
+    /// Expected `BLAKE3-256` digest of the uncompressed archive.
+    pub uncompressed_blake3: [u8; 32],
+    /// Expected `SHA-256` digest of the uncompressed archive.
+    pub uncompressed_sha256: [u8; 32],
+    /// Expected AR-02 manifest `BLAKE3-256` code hash (must equal `ArtRelease::code_hash`).
+    pub code_hash_blake3: [u8; 32],
+    /// Expected AR-02 manifest `SHA-256` code hash.
+    pub code_hash_sha256: [u8; 32],
+}
+
 /// Governance administration calls for curated ART releases (`ChainInput::ArtAdmin`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ArtAdmin {
@@ -221,6 +391,44 @@ pub enum ArtAdmin {
         release_id: u32,
         /// Whether primary minting is paused.
         paused: bool,
+    },
+    /// Register a new on-chain ART dependency library (Art Blocks dependency-registry pattern).
+    RegisterDependency {
+        /// The immutable dependency metadata.
+        dep: Box<ArtDependencySpec>,
+    },
+    /// Upload one write-once chunk of an unsealed on-chain ART dependency library.
+    UploadDependencyChunk {
+        /// The dependency id.
+        dep_id: u32,
+        /// Zero-based chunk index (`0..chunk_count`).
+        chunk_index: u32,
+        /// Chunk payload (`1..=MAX_ART_CHUNK_BYTES`).
+        data: Vec<u8>,
+    },
+    /// Cryptographically verify all uploaded chunks of an on-chain dependency and seal it permanently.
+    SealDependency {
+        /// The dependency id.
+        dep_id: u32,
+    },
+    /// Attach an on-chain generator script bundle record to an admitted ART release.
+    RegisterReleaseScript {
+        /// The immutable script metadata and digests.
+        script: Box<ArtReleaseScriptSpec>,
+    },
+    /// Upload one write-once chunk of an unsealed on-chain ART release script bundle.
+    UploadReleaseScriptChunk {
+        /// The release id.
+        release_id: u32,
+        /// Zero-based chunk index (`0..chunk_count`).
+        chunk_index: u32,
+        /// Chunk payload (`1..=MAX_ART_CHUNK_BYTES`).
+        data: Vec<u8>,
+    },
+    /// Cryptographically verify all uploaded chunks of an on-chain release script and seal it permanently.
+    SealReleaseScript {
+        /// The release id.
+        release_id: u32,
     },
 }
 
@@ -510,6 +718,13 @@ pub fn validate_release(r: &ArtRelease) -> Result<(), Refusal> {
             return Err(Refusal::BadParam);
         }
     }
+    // Owner ruling D-382 (21 Nov 2026): Release 1 routes 100% of mint, burn, and secondary
+    // fees into the ART Holder Pool (0 bps to any founder/artist account, 0 bps studio cut).
+    if r.release_id == RELEASE1_ID
+        && (r.artist_mint_bps != 0 || r.artist_burn_bps != 0 || r.artist_secondary_bps != 0)
+    {
+        return Err(Refusal::BadParam);
+    }
     match r.curve_kind {
         CURVE_LINEAR => {
             if r.param_a != 0 || r.param_b != 0 {
@@ -761,7 +976,166 @@ fn is_pending_buy(s: &State, release_id: u32, serial: u32) -> bool {
         .any(|o| o.release_id == release_id && o.serial == serial)
 }
 
-/// `ChainInput::ArtAdmin` dispatch: admit curated releases or pause/unpause primary minting.
+/// Validate static metadata bounds and digests of an [`ArtDependency`].
+pub fn validate_dependency_meta(dep: &ArtDependency) -> Result<(), Refusal> {
+    if dep.dep_id == 0
+        || dep.name_version.is_empty()
+        || dep.name_version.len() > MAX_ART_DEP_NAME_BYTES
+        || dep.compression > ART_COMPRESSION_BROTLI
+        || dep.chunk_count == 0
+        || dep.chunk_count > MAX_ART_CHUNKS
+        || dep.stored_bytes == 0
+        || u64::from(dep.stored_bytes)
+            > u64::from(dep.chunk_count).saturating_mul(MAX_ART_CHUNK_BYTES as u64)
+        || dep.uncompressed_bytes == 0
+        || dep.uncompressed_bytes > MAX_ART_UNCOMPRESSED_BYTES
+        || dep.stored_blake3 == [0; 32]
+        || dep.stored_sha256 == [0; 32]
+        || dep.uncompressed_blake3 == [0; 32]
+        || dep.uncompressed_sha256 == [0; 32]
+    {
+        return Err(Refusal::BadParam);
+    }
+    let name = core::str::from_utf8(&dep.name_version).map_err(|_| Refusal::BadParam)?;
+    if name.trim().is_empty() || name.chars().any(char::is_control) {
+        return Err(Refusal::BadParam);
+    }
+    if dep.compression == ART_COMPRESSION_NONE
+        && (dep.stored_bytes != dep.uncompressed_bytes
+            || dep.stored_blake3 != dep.uncompressed_blake3
+            || dep.stored_sha256 != dep.uncompressed_sha256)
+    {
+        return Err(Refusal::BadParam);
+    }
+    Ok(())
+}
+
+/// Validate static metadata bounds and digests of an [`ArtReleaseScript`].
+pub fn validate_release_script_meta(script: &ArtReleaseScript) -> Result<(), Refusal> {
+    if script.release_id == 0
+        || script.bundle_format != ART_BUNDLE_FORMAT_RSARTB01
+        || script.compression > ART_COMPRESSION_BROTLI
+        || script.entry_point.is_empty()
+        || script.entry_point.len() > MAX_ART_ENTRY_POINT_BYTES
+        || script.trait_schema.is_empty()
+        || script.trait_schema.len() > MAX_ART_TRAIT_SCHEMA_BYTES
+        || script.dependency_ids.len() > MAX_ART_DEPS_PER_RELEASE
+        || script.chunk_count == 0
+        || script.chunk_count > MAX_ART_CHUNKS
+        || script.stored_bytes == 0
+        || u64::from(script.stored_bytes)
+            > u64::from(script.chunk_count).saturating_mul(MAX_ART_CHUNK_BYTES as u64)
+        || script.uncompressed_bytes == 0
+        || script.uncompressed_bytes > MAX_ART_UNCOMPRESSED_BYTES
+        || script.stored_blake3 == [0; 32]
+        || script.stored_sha256 == [0; 32]
+        || script.uncompressed_blake3 == [0; 32]
+        || script.uncompressed_sha256 == [0; 32]
+        || script.code_hash_blake3 == [0; 32]
+        || script.code_hash_sha256 == [0; 32]
+    {
+        return Err(Refusal::BadParam);
+    }
+    let entry = core::str::from_utf8(&script.entry_point).map_err(|_| Refusal::BadParam)?;
+    if entry.trim().is_empty()
+        || entry.starts_with('/')
+        || entry.contains("..")
+        || entry.contains('\\')
+        || entry.chars().any(char::is_control)
+    {
+        return Err(Refusal::BadParam);
+    }
+    let _ = core::str::from_utf8(&script.trait_schema).map_err(|_| Refusal::BadParam)?;
+    for &dep_id in &script.dependency_ids {
+        if dep_id == 0 {
+            return Err(Refusal::BadParam);
+        }
+    }
+    for pair in script.dependency_ids.windows(2) {
+        if pair[0] >= pair[1] {
+            return Err(Refusal::BadParam);
+        }
+    }
+    if script.compression == ART_COMPRESSION_NONE
+        && (script.stored_bytes != script.uncompressed_bytes
+            || script.stored_blake3 != script.uncompressed_blake3
+            || script.stored_sha256 != script.uncompressed_sha256)
+    {
+        return Err(Refusal::BadParam);
+    }
+    Ok(())
+}
+
+/// Reassemble all chunks `0..dep.chunk_count` of an on-chain ART dependency, checking exact length.
+pub fn reassemble_dependency(s: &State, dep: &ArtDependency) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(dep.stored_bytes as usize);
+    for idx in 0..dep.chunk_count {
+        let chunk = s.art_dep_chunks.get(&(dep.dep_id, idx))?;
+        if chunk.is_empty() || chunk.len() > MAX_ART_CHUNK_BYTES {
+            return None;
+        }
+        out.extend_from_slice(chunk);
+        if out.len() > dep.stored_bytes as usize {
+            return None;
+        }
+    }
+    (out.len() == dep.stored_bytes as usize).then_some(out)
+}
+
+/// Reassemble all chunks `0..script.chunk_count` of an on-chain ART release script, checking exact length.
+pub fn reassemble_release_script(s: &State, script: &ArtReleaseScript) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(script.stored_bytes as usize);
+    for idx in 0..script.chunk_count {
+        let chunk = s.art_release_script_chunks.get(&(script.release_id, idx))?;
+        if chunk.is_empty() || chunk.len() > MAX_ART_CHUNK_BYTES {
+            return None;
+        }
+        out.extend_from_slice(chunk);
+        if out.len() > script.stored_bytes as usize {
+            return None;
+        }
+    }
+    (out.len() == script.stored_bytes as usize).then_some(out)
+}
+
+/// Cryptographically verify a sealed [`ArtDependency`] against its chunks on-chain.
+pub fn verify_sealed_dependency(s: &State, dep: &ArtDependency) -> bool {
+    let Some(assembled) = reassemble_dependency(s, dep) else {
+        return false;
+    };
+    crate::art_hash::blake3_256(&assembled) == dep.stored_blake3
+        && crate::art_hash::sha256(&assembled) == dep.stored_sha256
+}
+
+/// Cryptographically verify a sealed [`ArtReleaseScript`] against its chunks, dependencies, and
+/// (when uncompressed) canonical `RSARTB01` AR-02 manifest hashes on-chain.
+pub fn verify_sealed_release_script(s: &State, script: &ArtReleaseScript) -> bool {
+    for &dep_id in &script.dependency_ids {
+        if !s.art_dependencies.get(&dep_id).is_some_and(|d| d.sealed) {
+            return false;
+        }
+    }
+    let Some(assembled) = reassemble_release_script(s, script) else {
+        return false;
+    };
+    if crate::art_hash::blake3_256(&assembled) != script.stored_blake3
+        || crate::art_hash::sha256(&assembled) != script.stored_sha256
+    {
+        return false;
+    }
+    if script.compression == ART_COMPRESSION_NONE {
+        let Some((code_b3, code_s2)) = crate::art_hash::rsartb01_manifest_hashes(&assembled) else {
+            return false;
+        };
+        if code_b3 != script.code_hash_blake3 || code_s2 != script.code_hash_sha256 {
+            return false;
+        }
+    }
+    true
+}
+
+/// `ChainInput::ArtAdmin` dispatch: admit curated releases, pause/unpause primary minting,
+/// and store immutable on-chain release generator bundles and dependencies.
 pub(crate) fn admin(s: &mut State, call: &ArtAdmin, fx: &mut Vec<Effect>) -> Result<(), Refusal> {
     match call {
         ArtAdmin::AdmitRelease { spec } => {
@@ -811,6 +1185,157 @@ pub(crate) fn admin(s: &mut State, call: &ArtAdmin, fx: &mut Vec<Effect>) -> Res
             fx.push(Effect::ArtReleasePaused {
                 release_id: *release_id,
                 paused: *paused,
+            });
+            Ok(())
+        }
+        ArtAdmin::RegisterDependency { dep } => {
+            if s.art_dependencies.contains_key(&dep.dep_id) {
+                return Err(Refusal::BadParam);
+            }
+            let record = ArtDependency {
+                dep_id: dep.dep_id,
+                name_version: dep.name_version.clone(),
+                compression: dep.compression,
+                chunk_count: dep.chunk_count,
+                stored_bytes: dep.stored_bytes,
+                uncompressed_bytes: dep.uncompressed_bytes,
+                stored_blake3: dep.stored_blake3,
+                stored_sha256: dep.stored_sha256,
+                uncompressed_blake3: dep.uncompressed_blake3,
+                uncompressed_sha256: dep.uncompressed_sha256,
+                sealed: false,
+            };
+            validate_dependency_meta(&record)?;
+            s.art_dependencies.insert(dep.dep_id, record);
+            fx.push(Effect::ArtDependencyRegistered { dep_id: dep.dep_id });
+            Ok(())
+        }
+        ArtAdmin::UploadDependencyChunk {
+            dep_id,
+            chunk_index,
+            data,
+        } => {
+            let Some(dep) = s.art_dependencies.get(dep_id) else {
+                return Err(Refusal::BadParam);
+            };
+            if dep.sealed
+                || *chunk_index >= dep.chunk_count
+                || data.is_empty()
+                || data.len() > MAX_ART_CHUNK_BYTES
+                || s.art_dep_chunks.contains_key(&(*dep_id, *chunk_index))
+            {
+                return Err(Refusal::BadParam);
+            }
+            s.art_dep_chunks
+                .insert((*dep_id, *chunk_index), data.clone());
+            fx.push(Effect::ArtDependencyChunkUploaded {
+                dep_id: *dep_id,
+                chunk_index: *chunk_index,
+                bytes: data.len() as u32,
+            });
+            Ok(())
+        }
+        ArtAdmin::SealDependency { dep_id } => {
+            let Some(dep) = s.art_dependencies.get(dep_id).cloned() else {
+                return Err(Refusal::BadParam);
+            };
+            if dep.sealed || !verify_sealed_dependency(s, &dep) {
+                return Err(Refusal::BadParam);
+            }
+            let stored_blake3 = dep.stored_blake3;
+            s.art_dependencies
+                .get_mut(dep_id)
+                .expect("dependency just checked")
+                .sealed = true;
+            fx.push(Effect::ArtDependencySealed {
+                dep_id: *dep_id,
+                stored_blake3,
+            });
+            Ok(())
+        }
+        ArtAdmin::RegisterReleaseScript { script } => {
+            let Some(rel) = s.art_releases.get(&script.release_id) else {
+                return Err(Refusal::ArtNoSuchRelease);
+            };
+            if s.art_release_scripts.contains_key(&script.release_id) {
+                return Err(Refusal::BadParam);
+            }
+            if script.code_hash_blake3 != rel.code_hash {
+                return Err(Refusal::BadParam);
+            }
+            for &dep_id in &script.dependency_ids {
+                if !s.art_dependencies.get(&dep_id).is_some_and(|d| d.sealed) {
+                    return Err(Refusal::BadParam);
+                }
+            }
+            let record = ArtReleaseScript {
+                release_id: script.release_id,
+                bundle_format: script.bundle_format,
+                compression: script.compression,
+                entry_point: script.entry_point.clone(),
+                trait_schema: script.trait_schema.clone(),
+                dependency_ids: script.dependency_ids.clone(),
+                chunk_count: script.chunk_count,
+                stored_bytes: script.stored_bytes,
+                uncompressed_bytes: script.uncompressed_bytes,
+                stored_blake3: script.stored_blake3,
+                stored_sha256: script.stored_sha256,
+                uncompressed_blake3: script.uncompressed_blake3,
+                uncompressed_sha256: script.uncompressed_sha256,
+                code_hash_blake3: script.code_hash_blake3,
+                code_hash_sha256: script.code_hash_sha256,
+                sealed: false,
+            };
+            validate_release_script_meta(&record)?;
+            s.art_release_scripts.insert(script.release_id, record);
+            fx.push(Effect::ArtReleaseScriptRegistered {
+                release_id: script.release_id,
+            });
+            Ok(())
+        }
+        ArtAdmin::UploadReleaseScriptChunk {
+            release_id,
+            chunk_index,
+            data,
+        } => {
+            let Some(script) = s.art_release_scripts.get(release_id) else {
+                return Err(Refusal::ArtNoSuchRelease);
+            };
+            if script.sealed
+                || *chunk_index >= script.chunk_count
+                || data.is_empty()
+                || data.len() > MAX_ART_CHUNK_BYTES
+                || s.art_release_script_chunks
+                    .contains_key(&(*release_id, *chunk_index))
+            {
+                return Err(Refusal::BadParam);
+            }
+            s.art_release_script_chunks
+                .insert((*release_id, *chunk_index), data.clone());
+            fx.push(Effect::ArtReleaseScriptChunkUploaded {
+                release_id: *release_id,
+                chunk_index: *chunk_index,
+                bytes: data.len() as u32,
+            });
+            Ok(())
+        }
+        ArtAdmin::SealReleaseScript { release_id } => {
+            let Some(script) = s.art_release_scripts.get(release_id).cloned() else {
+                return Err(Refusal::ArtNoSuchRelease);
+            };
+            if script.sealed || !verify_sealed_release_script(s, &script) {
+                return Err(Refusal::BadParam);
+            }
+            let stored_blake3 = script.stored_blake3;
+            let code_hash_blake3 = script.code_hash_blake3;
+            s.art_release_scripts
+                .get_mut(release_id)
+                .expect("release script just checked")
+                .sealed = true;
+            fx.push(Effect::ArtReleaseScriptSealed {
+                release_id: *release_id,
+                stored_blake3,
+                code_hash_blake3,
             });
             Ok(())
         }

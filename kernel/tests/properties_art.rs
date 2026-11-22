@@ -279,6 +279,9 @@ proptest! {
         }
         prop_assert_eq!(c.s.art_releases[&1].active_supply, 0);
         prop_assert_eq!(c.s.art_releases[&1].reserve, 0);
+        // Owner ruling D-382: Release 1 routes 0 to any artist/founder account and 100% of fees to ART Holder Pool.
+        prop_assert_eq!(c.s.biz_pools[&ART_BUSINESS_ID].payables_in, 0);
+        prop_assert_eq!(c.s.biz_pools[&ART_BUSINESS_ID].payables_unpaid, 0);
         check_art(&c.s).expect("A1-A8 hold at empty reserve");
         check_state(&c.s).expect("global conservation holds");
     }

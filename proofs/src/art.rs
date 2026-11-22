@@ -32,10 +32,10 @@ fn linear_release(p0: u128, p_cap: u128, max_active: u32) -> ArtRelease {
         reserve: 0,
         mint_fee_bps: 500,
         burn_fee_bps: 500,
-        artist_mint_bps: 350,
-        artist_burn_bps: 250,
+        artist_mint_bps: 0,
+        artist_burn_bps: 0,
         secondary_fee_bps: 500,
-        artist_secondary_bps: 250,
+        artist_secondary_bps: 0,
         open_height: 0,
         paused: false,
     }

@@ -129,6 +129,14 @@ pub enum Key {
     ArtRelease(u32),
     /// A serialized ART edition leaf, in `State::art_tokens`.
     ArtToken(u32, u32),
+    /// An on-chain ART release script metadata leaf, in `State::art_release_scripts`.
+    ArtReleaseScript(u32),
+    /// One chunk of an on-chain ART release script bundle, in `State::art_release_script_chunks`.
+    ArtReleaseScriptChunk(u32, u32),
+    /// An on-chain ART dependency library leaf, in `State::art_dependencies`.
+    ArtDependency(u32),
+    /// One chunk of an on-chain ART dependency library, in `State::art_dep_chunks`.
+    ArtDependencyChunk(u32, u32),
     /// A drop-token spot pool, in `State::spot_pools`.
     SpotPool(crate::types::SpotAsset),
     /// An account's LP shares in a spot pool, in `State::spot_lp`.
@@ -188,6 +196,10 @@ pub fn apply_tracked(s: &mut State, inputs: &BlockInputs) -> (Vec<Effect>, Vec<K
     s.biz_matches.record();
     s.art_releases.record();
     s.art_tokens.record();
+    s.art_release_scripts.record();
+    s.art_release_script_chunks.record();
+    s.art_dependencies.record();
+    s.art_dep_chunks.record();
     s.spot_pools.record();
     s.spot_lp.record();
     s.spot_limits.record();
@@ -335,6 +347,30 @@ pub fn apply_tracked(s: &mut State, inputs: &BlockInputs) -> (Vec<Effect>, Vec<K
             .changed()
             .into_iter()
             .map(|(r, ser)| Key::ArtToken(r, ser)),
+    );
+    changed.extend(
+        s.art_release_scripts
+            .changed()
+            .into_iter()
+            .map(Key::ArtReleaseScript),
+    );
+    changed.extend(
+        s.art_release_script_chunks
+            .changed()
+            .into_iter()
+            .map(|(r, idx)| Key::ArtReleaseScriptChunk(r, idx)),
+    );
+    changed.extend(
+        s.art_dependencies
+            .changed()
+            .into_iter()
+            .map(Key::ArtDependency),
+    );
+    changed.extend(
+        s.art_dep_chunks
+            .changed()
+            .into_iter()
+            .map(|(d, idx)| Key::ArtDependencyChunk(d, idx)),
     );
     changed.extend(s.spot_pools.changed().into_iter().map(Key::SpotPool));
     changed.extend(

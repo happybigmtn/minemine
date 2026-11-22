@@ -886,6 +886,50 @@ pub enum Effect {
         /// Whether primary minting is paused.
         paused: bool,
     },
+    /// An on-chain ART dependency library record was registered (awaiting chunks and seal).
+    ArtDependencyRegistered {
+        /// The dependency id.
+        dep_id: u32,
+    },
+    /// One immutable chunk of an on-chain ART dependency library was stored.
+    ArtDependencyChunkUploaded {
+        /// The dependency id.
+        dep_id: u32,
+        /// Zero-based chunk index.
+        chunk_index: u32,
+        /// Byte length of this chunk.
+        bytes: u32,
+    },
+    /// An on-chain ART dependency library was verified against its BLAKE3/SHA-256 digests and sealed permanently.
+    ArtDependencySealed {
+        /// The dependency id.
+        dep_id: u32,
+        /// Verified BLAKE3-256 digest of the stored bytes.
+        stored_blake3: [u8; 32],
+    },
+    /// An on-chain ART release script record was registered for a release (awaiting chunks and seal).
+    ArtReleaseScriptRegistered {
+        /// The release id.
+        release_id: u32,
+    },
+    /// One immutable chunk of an on-chain ART release bundle was stored.
+    ArtReleaseScriptChunkUploaded {
+        /// The release id.
+        release_id: u32,
+        /// Zero-based chunk index.
+        chunk_index: u32,
+        /// Byte length of this chunk.
+        bytes: u32,
+    },
+    /// An on-chain ART release bundle was verified against its digests and sealed permanently.
+    ArtReleaseScriptSealed {
+        /// The release id.
+        release_id: u32,
+        /// Verified BLAKE3-256 digest of the stored chunk stream.
+        stored_blake3: [u8; 32],
+        /// Canonical AR-02 manifest BLAKE3-256 code hash matching `ArtRelease::code_hash`.
+        code_hash_blake3: [u8; 32],
+    },
     /// One or more ART editions minted during once-per-block uniform clearing.
     ArtMinted {
         /// The release id.

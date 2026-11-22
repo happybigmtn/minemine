@@ -545,6 +545,56 @@ pub fn check_art(s: &State) -> Result<(), Breach> {
             return bad("A2: ART active_supply or next_serial violates release bounds");
         }
     }
+    // On-chain ART dependency registry & chunk integrity.
+    for (&dep_id, dep) in &s.art_dependencies {
+        if dep.dep_id != dep_id || crate::art::validate_dependency_meta(dep).is_err() {
+            return bad("A4: an on-chain ART dependency has invalid metadata or key mismatch");
+        }
+        if dep.sealed && !crate::art::verify_sealed_dependency(s, dep) {
+            return bad("A4: a sealed on-chain ART dependency failed chunk/hash verification");
+        }
+    }
+    for (&(dep_id, chunk_idx), chunk) in &s.art_dep_chunks {
+        let Some(dep) = s.art_dependencies.get(&dep_id) else {
+            return bad("A4: an ART dependency chunk references a missing dependency");
+        };
+        if chunk_idx >= dep.chunk_count
+            || chunk.is_empty()
+            || chunk.len() > crate::art::MAX_ART_CHUNK_BYTES
+        {
+            return bad("A4: an ART dependency chunk has an out-of-range index or invalid length");
+        }
+    }
+    // On-chain ART release script & chunk integrity.
+    for (&rel_id, script) in &s.art_release_scripts {
+        let Some(rel) = s.art_releases.get(&rel_id) else {
+            return bad("A4: an ART release script references a missing release");
+        };
+        if script.release_id != rel_id
+            || script.code_hash_blake3 != rel.code_hash
+            || crate::art::validate_release_script_meta(script).is_err()
+        {
+            return bad("A4: an ART release script has invalid metadata or code_hash mismatch");
+        }
+        if script.sealed && !crate::art::verify_sealed_release_script(s, script) {
+            return bad(
+                "A4: a sealed ART release script failed chunk/hash/dependency verification",
+            );
+        }
+    }
+    for (&(rel_id, chunk_idx), chunk) in &s.art_release_script_chunks {
+        let Some(script) = s.art_release_scripts.get(&rel_id) else {
+            return bad("A4: an ART release script chunk references a missing release script");
+        };
+        if chunk_idx >= script.chunk_count
+            || chunk.is_empty()
+            || chunk.len() > crate::art::MAX_ART_CHUNK_BYTES
+        {
+            return bad(
+                "A4: an ART release script chunk has an out-of-range index or invalid length",
+            );
+        }
+    }
     // A8: When the canonical ART Business Pool (`BusinessId(4)`) is on its initial 1:1
     // AttributedRevenue policy, issued units never exceed cumulative pool_fee (`won`), and match
     // it identically whenever settlement issuance is active (`timing != AtAccept`).
@@ -613,9 +663,63 @@ fn check_art_block(before: &State, after: &State, effects: &[Effect]) -> Result<
             return bad("A3: a burned ART tombstone was revived or mutated");
         }
     }
+    for (&dep_id, was) in &before.art_dependencies {
+        let Some(now) = after.art_dependencies.get(&dep_id) else {
+            return bad("A4: an on-chain ART dependency vanished");
+        };
+        if now.dep_id != was.dep_id
+            || now.name_version != was.name_version
+            || now.compression != was.compression
+            || now.chunk_count != was.chunk_count
+            || now.stored_bytes != was.stored_bytes
+            || now.uncompressed_bytes != was.uncompressed_bytes
+            || now.stored_blake3 != was.stored_blake3
+            || now.stored_sha256 != was.stored_sha256
+            || now.uncompressed_blake3 != was.uncompressed_blake3
+            || now.uncompressed_sha256 != was.uncompressed_sha256
+            || (was.sealed && !now.sealed)
+        {
+            return bad("A4: an on-chain ART dependency was mutated or unsealed");
+        }
+    }
+    for (&key, was) in &before.art_dep_chunks {
+        if after.art_dep_chunks.get(&key) != Some(was) {
+            return bad("A4: a write-once ART dependency chunk vanished or mutated");
+        }
+    }
+    for (&rel_id, was) in &before.art_release_scripts {
+        let Some(now) = after.art_release_scripts.get(&rel_id) else {
+            return bad("A4: an on-chain ART release script vanished");
+        };
+        if now.release_id != was.release_id
+            || now.bundle_format != was.bundle_format
+            || now.compression != was.compression
+            || now.entry_point != was.entry_point
+            || now.trait_schema != was.trait_schema
+            || now.dependency_ids != was.dependency_ids
+            || now.chunk_count != was.chunk_count
+            || now.stored_bytes != was.stored_bytes
+            || now.uncompressed_bytes != was.uncompressed_bytes
+            || now.stored_blake3 != was.stored_blake3
+            || now.stored_sha256 != was.stored_sha256
+            || now.uncompressed_blake3 != was.uncompressed_blake3
+            || now.uncompressed_sha256 != was.uncompressed_sha256
+            || now.code_hash_blake3 != was.code_hash_blake3
+            || now.code_hash_sha256 != was.code_hash_sha256
+            || (was.sealed && !now.sealed)
+        {
+            return bad("A4: an on-chain ART release script was mutated or unsealed");
+        }
+    }
+    for (&key, was) in &before.art_release_script_chunks {
+        if after.art_release_script_chunks.get(&key) != Some(was) {
+            return bad("A4: a write-once ART release script chunk vanished or mutated");
+        }
+    }
     for effect in effects {
         match effect {
             Effect::ArtMinted {
+                release_id,
                 base_price,
                 total_fee,
                 artist_fee,
@@ -628,8 +732,12 @@ fn check_art_block(before: &State, after: &State, effects: &[Effect]) -> Result<
                 {
                     return bad("A6: ArtMinted fee partition or gross_cost mismatch");
                 }
+                if *release_id == crate::art::RELEASE1_ID && *artist_fee != 0 {
+                    return bad("A6: Release 1 ArtMinted routed non-zero artist_fee (D-382)");
+                }
             }
             Effect::ArtBurned {
+                release_id,
                 base_price,
                 total_fee,
                 artist_fee,
@@ -642,8 +750,12 @@ fn check_art_block(before: &State, after: &State, effects: &[Effect]) -> Result<
                 {
                     return bad("A6: ArtBurned fee partition or net_proceeds mismatch");
                 }
+                if *release_id == crate::art::RELEASE1_ID && *artist_fee != 0 {
+                    return bad("A6: Release 1 ArtBurned routed non-zero artist_fee (D-382)");
+                }
             }
             Effect::ArtSold {
+                release_id,
                 buyer,
                 seller,
                 clearing_price,
@@ -657,6 +769,9 @@ fn check_art_block(before: &State, after: &State, effects: &[Effect]) -> Result<
                     || add(*seller_proceeds, *total_fee) != *clearing_price
                 {
                     return bad("A6: ArtSold fee partition or seller_proceeds mismatch");
+                }
+                if *release_id == crate::art::RELEASE1_ID && *artist_fee != 0 {
+                    return bad("A6: Release 1 ArtSold routed non-zero artist_fee (D-382)");
                 }
                 if crate::art::owners_overlap(before, buyer, seller, after.height)
                     || crate::art::owners_overlap(after, buyer, seller, after.height)
