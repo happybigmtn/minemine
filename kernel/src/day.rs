@@ -63,6 +63,22 @@ pub(crate) fn roll(s: &mut State, passed: u64, effects: &mut Vec<Effect>) {
         }
     }
     move_ladder(s, effects);
+    // Daily fleet retirement (GDD 9.2; D-303): evaluate the fleet's share of the day's valid
+    // mining shares once per UTC day, decoupled from epoch length so shorter epochs do not
+    // suppress retirement under diurnal swings.
+    let shares = core::mem::take(&mut s.mining.shares_today);
+    let fleet_shares = core::mem::take(&mut s.mining.fleet_shares_today);
+    if !s.mining.fleet_stopped && !s.params.keys.fleet.is_empty() && shares > 0 {
+        if (fleet_shares as u128) * 10_000 < (shares as u128) * s.params.fleet_stop_bps as u128 {
+            s.mining.fleet_low_days += 1;
+            if s.params.fleet_stop_days > 0 && s.mining.fleet_low_days >= s.params.fleet_stop_days {
+                s.mining.fleet_stopped = true;
+                effects.push(Effect::FleetStopped);
+            }
+        } else {
+            s.mining.fleet_low_days = 0;
+        }
+    }
 }
 
 /// The ladder of tiers moves by formula (GDD 9.3; 10.7, invariant 16). Every `ladder_days` the

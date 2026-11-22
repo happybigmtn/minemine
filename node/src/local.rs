@@ -59,8 +59,6 @@ pub struct Local {
     pub window_ms: Option<i64>,
 }
 
-const HOUR: u64 = 3_600_000;
-
 /// A test network's own figures for mining, where it does not use the settled ones: a short
 /// hour so that a run sees hours checked, and small delays so that many scripted miners fit
 /// on one machine. `None` leaves the settled figure. It is set once for a process, before the
@@ -149,10 +147,11 @@ pub fn tune(tuning: Tuning) -> bool {
 }
 
 /// How many of a local network's players hold ordinary MINE sent by the treasury. The rest hold
-/// mined MINE. It is the kernel's base allowance of general transactions an account may send in
-/// an hour (60): the treasury's transfers are counted against its allowance like anyone's, and
-/// what it was credited in the bootstrap's own hour adds nothing to that allowance yet.
-pub const FUNDED: usize = 60;
+/// mined MINE. It matches the kernel's base allowance of general transactions an account may send
+/// in a settled 20-minute epoch (20): the treasury's transfers are counted against its allowance
+/// like anyone's, and what it was credited in the bootstrap's own epoch adds nothing to that
+/// allowance yet.
+pub const FUNDED: usize = 20;
 
 impl Local {
     /// Validator `index`'s identity key.
@@ -230,7 +229,8 @@ impl Local {
                 .collect(),
             fleet: (0..10).map(|i| self.fixed_key(9100 + i)).collect(),
         };
-        let mut p = Params::settled(keys, self.start_ms - 5 * HOUR);
+        let mut p = Params::settled(keys, 0);
+        p.genesis_ms = self.start_ms - 5 * p.epoch_ms;
         p.faucet_opens_at = 100 * MINE;
         p.tables_open_at = 50 * MINE;
         // The forward is staged on a test network (GDD 9.5, "Staged"): the settled rules on a
@@ -289,7 +289,10 @@ impl Local {
         // mined and keeps half as ordinary MINE, sends each of them ordinary MINE by a transfer,
         // inside its allowance of transactions for the hour.
         let player = |i: usize| AccountId(key_of(&self.player_key(i).public_key()));
-        let funded = self.players.min(FUNDED);
+        let funded = self
+            .players
+            .min(FUNDED)
+            .min(params.general_allowance as usize);
         let mut miners: Vec<AccountId> = (funded..self.players)
             .map(player)
             .chain(params.keys.fleet.iter().copied())

@@ -370,24 +370,26 @@ fn what_a_failed_check_cannot_take_back_is_owed_and_later_shares_pay_it() {
         }),
         (150 * MINE, 100 * MINE)
     );
-    // The 100 that got away still exist, in another account, and are owed.
+    // The 100 that got away still exist, in another account, and are owed; the void with
+    // short > 0 demoted the account back to waiting mode (D-303) so it cannot recycle debt.
     assert_eq!(c.s.accounts[&u(1)].debt, 100 * MINE);
+    assert_eq!(c.s.accounts[&u(1)].checked, 0);
     assert_eq!(c.s.supply.owed, 100 * MINE);
     assert_eq!(c.s.supply.unchecked, supply.unchecked - 250 * MINE);
     assert_eq!(c.s.supply.mined, supply.mined);
-    // Its next share pays the debt before anything lands.
+    // Its next share waits for its check instead of landing provisionally, then pays the debt
+    // first when the check passes and restores checked status.
     let next = land(&mut c, u(1), 1);
-    assert_eq!(
-        (c.mine_of(u(1)), c.unchecked_of(u(1))),
-        (150 * MINE, 150 * MINE)
-    );
-    assert_eq!(c.s.accounts[&u(1)].debt, 0);
-    assert_eq!(c.s.shares[&(next, u(1))].withheld, 100 * MINE);
+    assert_eq!((c.mine_of(u(1)), c.unchecked_of(u(1))), (0, 0));
+    assert_eq!(c.s.accounts[&u(1)].debt, 100 * MINE);
+    assert_eq!(c.s.shares[&(next, u(1))].waiting, 250 * MINE);
     to_check(&mut c, next);
     c.ok(vec![check(next, &[u(1)])]);
-    // The whole share was honest work: it is mined, and what was kept back settles the debt.
+    // The whole share was honest work: it is mined, and what pays the debt is retired.
     assert_eq!(c.s.supply.mined, supply.mined + 250 * MINE);
     assert_eq!(c.s.supply.owed, 0);
+    assert_eq!(c.s.accounts[&u(1)].debt, 0);
+    assert_eq!(c.s.accounts[&u(1)].checked, 250 * MINE);
     assert_eq!((c.mine_of(u(1)), c.unchecked_of(u(1))), (150 * MINE, 0));
 }
 
@@ -782,10 +784,11 @@ fn what_a_first_checked_account_played_before_its_hour_voids_is_taken_back_or_ow
     // The hour voids for account 1 alone; the four others pass.
     c.ok(vec![check(epoch, &[u(2), u(3), u(4), u(5)])]);
     let a = c.s.accounts[&u(1)].clone();
-    // 290 was in the account and is taken back; the 10 at the table is owed.
+    // 290 was in the account and is taken back; the 10 at the table is owed, and the void
+    // with short > 0 demotes the account back to waiting mode (`checked == 0`, D-303).
     assert_eq!((a.fresh, a.mine, a.in_play), (0, 0, 0));
     assert_eq!(a.debt, 10 * MINE);
-    assert_eq!(a.checked, 50 * MINE);
+    assert_eq!(a.checked, 0);
     // Only the four who passed were mined: nothing of account 1's 300 was created.
     assert_eq!(c.s.supply.mined, before.mined + 200 * MINE);
     assert_eq!(c.s.supply.treasury_credit, c.s.supply.mined);

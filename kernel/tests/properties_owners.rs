@@ -484,8 +484,20 @@ fn a_passkey_and_its_keys_drain(noise: &[u8]) -> (u128, Option<String>) {
         let item = Item::Mining(MiningClose { epoch, shares });
         next(state, state.time_ms.max(ready), vec![item])
     };
+    let all_minutes = if state.params.minutes >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << state.params.minutes) - 1
+    };
+    let mut epochs = 0u32;
     while state.opened.tables_day == 0 || !state.opened.faucet {
-        state = mine(&state, id(120), (1 << 60) - 1);
+        epochs += 1;
+        assert!(
+            epochs <= 500,
+            "tables/faucet never opened after {epochs} epochs (minutes={}, all_minutes={all_minutes:#x})",
+            state.params.minutes,
+        );
+        state = mine(&state, id(120), all_minutes);
     }
     state = mine(&state, who, 0xff);
     let rich = state.accounts.get(&who).map_or(0, |a| a.mine);

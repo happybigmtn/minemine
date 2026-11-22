@@ -140,7 +140,7 @@ fn an_hour_of_claims(accounts: usize, per_block: usize) {
     };
     let tx = sim.sign(vec![(&keys[0], call)]);
     let (beacon_ms, _) = timed(&mut sim, 200, tx);
-    while clock.hour_at(sim.time_ms + 600_000) < hour + 3 {
+    while clock.hour_at(sim.time_ms + 600_000) < hour + clock.credit_after {
         let calls = match sim.chain.mining.due(&sim.chain.config.chain_id) {
             None => Vec::new(),
             Some(due) => {

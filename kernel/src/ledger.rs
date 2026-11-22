@@ -51,16 +51,21 @@ impl State {
     /// Adds mined MINE whose hour's check has passed without having landed first (an account
     /// that had not passed a check, decision 71): ordinary MINE, after the debt of a voided hour,
     /// and what pays the debt is destroyed: it stands for the MINE that got away (decision 68).
-    pub(crate) fn credit_mined(&mut self, id: AccountId, amount: Amount) {
+    /// Returns what was credited after paying debt.
+    pub(crate) fn credit_mined(&mut self, id: AccountId, amount: Amount) -> Amount {
         if amount == 0 {
-            return;
+            return 0;
         }
         let epoch = self.epoch;
-        let account = self.account(id);
-        let paid = amount.min(account.debt);
-        account.debt -= paid;
-        account.receive(epoch, amount - paid);
+        let paid = {
+            let account = self.account(id);
+            let paid = amount.min(account.debt);
+            account.debt -= paid;
+            account.receive(epoch, amount - paid);
+            paid
+        };
         self.supply.owed = sub(self.supply.owed, paid);
+        amount - paid
     }
 
     /// Adds ordinary MINE paid as winnings — a table's split, a casino book's return, a

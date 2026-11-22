@@ -140,22 +140,33 @@ impl Sim {
         };
         let mut miners: Vec<AccountId> = (0..10).map(fleet).collect();
         miners.sort();
+        let all_minutes = if sim.kernel.params.minutes >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << sim.kernel.params.minutes) - 1
+        };
         let shares: Vec<MinerShare> = miners
             .iter()
             .map(|a| MinerShare {
                 account: *a,
-                minutes: (1 << 60) - 1,
+                minutes: all_minutes,
             })
             .collect();
-        // An hour is final three hours after it. Three hours of the first era are mined, of
-        // which the treasury keeps what its fixed shares leave: its transfers are in the same
-        // block, after the hours that credit it.
-        sim.time_ms += 5 * HOUR;
+        // An epoch is final `credit_after_epochs` after it. Three epochs of the first era are
+        // mined, of which the treasury keeps what its fixed shares leave: its transfers are sent
+        // inside its per-epoch allowance, advancing an epoch if more users are funded.
+        let epoch_ms = sim.kernel.params.epoch_ms;
+        let allowance = sim.kernel.params.general_allowance.max(1);
+        sim.time_ms += (sim.kernel.params.credit_after_epochs + 2) * epoch_ms;
         let p = &sim.kernel.params;
-        let kept =
-            3 * 60 * p.minute_pool(0) * (10_000 - p.treasury_shares.total() as u128) / 10_000;
+        let kept = 3
+            * u128::from(p.minutes)
+            * p.minute_pool(0)
+            * (10_000 - p.treasury_shares.total() as u128)
+            / 10_000;
         let each = (kept / users.max(1) as u128 / MINE * MINE).min(2_500 * MINE);
         assert!(each >= 100 * MINE, "the treasury can fund {users} accounts");
+        let first_batch = users.min(allowance);
         let mut items = vec![
             Item::Mining(MiningClose {
                 epoch: 0,
@@ -167,7 +178,7 @@ impl Sim {
             }),
             Item::Mining(MiningClose { epoch: 2, shares }),
         ];
-        items.extend((0..users).map(|i| {
+        items.extend((0..first_batch).map(|i| {
             Item::Tx(Tx {
                 signer: treasury(),
                 nonce: i as u64,
@@ -189,6 +200,34 @@ impl Sim {
             "the treasury's transfers were taken: {:?}",
             sim.effects
         );
+        let mut funded = first_batch;
+        while funded < users {
+            let end = (funded + allowance).min(users);
+            sim.time_ms += epoch_ms;
+            let batch: Vec<Item> = (funded..end)
+                .map(|i| {
+                    Item::Tx(Tx {
+                        signer: treasury(),
+                        nonce: i as u64,
+                        body: TxBody::Transfer {
+                            to: user(i),
+                            asset: mine_kernel::Asset::Mine,
+                            amount: each,
+                            tag: 0,
+                        },
+                    })
+                })
+                .collect();
+            sim.raw_block(batch);
+            assert!(
+                !sim.effects
+                    .iter()
+                    .any(|e| matches!(e, Effect::Refused { .. })),
+                "the treasury's transfers were taken: {:?}",
+                sim.effects
+            );
+            funded = end;
+        }
         assert!((0..users).all(|i| sim.mine_of(&user(i)) == each));
         sim
     }

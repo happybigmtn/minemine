@@ -325,7 +325,7 @@ fn edge_becomes_eligible_after_a_close_and_a_claim_lands_in_the_balance() {
     let txs = sim.sign(vec![(&player, book(ROULETTE, &[(153, 10 * MINE)]))]);
     ok(&sim.block(200, txs));
     until_settled(&mut sim);
-    let day_ms = 24 * HOUR_MS;
+    let day_ms = sim.chain.kernel.params.day_epochs * sim.chain.kernel.params.epoch_ms;
     for _ in 0..2 {
         sim.block(day_ms, vec![]);
     }

@@ -137,11 +137,11 @@ pub struct Params {
     pub credit_after_epochs: u64,
     /// The treasury's rule-bound shares [H].
     pub treasury_shares: TreasuryShares,
-    /// The fleet stops for good when its share of an epoch's valid shares has been under this many
-    /// basis points (500, 5%) for `fleet_stop_epochs` epochs running (GDD 9.2).
+    /// The fleet stops for good when its share of a day's valid shares has been under this many
+    /// basis points (500, 5%) for `fleet_stop_days` consecutive mined days (GDD 9.2; D-303).
     pub fleet_stop_bps: u32,
-    /// 720 epochs: 30 days.
-    pub fleet_stop_epochs: u32,
+    /// Consecutive mined days below `fleet_stop_bps` before the fleet stops for good: 30 days.
+    pub fleet_stop_days: u32,
     /// Of what the fleet mines, the faucet's parts against the bots' one: 2 (GDD 9.2, "2 : 1").
     pub fleet_faucet_parts: u32,
     /// The bots' part of what the fleet mines: 1.
@@ -416,6 +416,9 @@ pub struct HouseParams {
     /// whole: an hour. Books are drawn in seconds; this bounds a fault of the house layer only,
     /// and never touches a round any outcome of which exists.
     pub round_max_ms: u64,
+    /// Length of the A2 exposure window in milliseconds: one wall-clock hour (3,600,000 ms),
+    /// decoupled from `Params::epoch_ms` so shorter mining epochs never loosen hourly casino limits.
+    pub hour_ms: u64,
 }
 
 impl HouseParams {
@@ -442,6 +445,7 @@ impl HouseParams {
             // coin flip, the Adit's Equinox (109).
             games: 0b11_1111_1111,
             round_max_ms: 3_600_000,
+            hour_ms: 3_600_000,
         }
     }
 }
@@ -633,20 +637,24 @@ impl Params {
             halving_epochs: 15_000,
             investors_mine: 0,
             team_mine: 0,
-            ..Params::settled(keys, genesis_ms)
+            ..Params::settled_hourly(keys, genesis_ms)
         }
     }
 
-    /// The parameters as `GDD.md` + D-304/D-305/D-307 settles them: 30% investors (300M), 30% team
+    /// The settled parameters (D-303 + D-304 + D-305 + D-307): 20-minute mining epochs
+    /// (`epoch_ms = 1,200,000`, `minutes = 20`, `epoch_pool = 5,000 MINE`,
+    /// `halving_epochs = 15,000`, `credit_after_epochs = 2`), 30% investors (300M), 30% team
     /// (300M), 30% public (150M mined + 150M treasury equal credit), 10% market making and
     /// liquidity (40M EDGE house, 35M PERP house, 10M NDF passive AMM, 10M Spot AMM seeds, 5M MM
-    /// rebalancing guard); no Ember.
+    /// rebalancing guard), 30-day daily fleet retirement (`fleet_stop_days = 30`), 4-year backstop,
+    /// hourly general-lane allowance rate, and 1-hour EDGE casino A2 limits
+    /// (`house.hour_ms = 3,600,000`); no Ember.
     pub fn settled(keys: ProjectKeys, genesis_ms: u64) -> Params {
         Params {
             keys,
             genesis_ms,
-            epoch_ms: 3_600_000,
-            day_epochs: 24,
+            epoch_ms: 1_200_000,
+            day_epochs: 72,
             all_mine: 960_000_000 * MINE,
             pool_mine: 10_000_000 * MINE,
             perp_house_mine: 35_000_000 * MINE,
@@ -655,10 +663,10 @@ impl Params {
             investors_mine: 300_000_000 * MINE,
             team_mine: 300_000_000 * MINE,
             mined_cap: 150_000_000 * MINE,
-            epoch_pool: 15_000 * MINE,
-            halving_epochs: 5_000,
-            minutes: 60,
-            credit_after_epochs: 3,
+            epoch_pool: 5_000 * MINE,
+            halving_epochs: 15_000,
+            minutes: 20,
+            credit_after_epochs: 2,
             treasury_shares: TreasuryShares {
                 places: 2_000,
                 bench: 400,
@@ -670,7 +678,7 @@ impl Params {
                 market_reserve: 400,
             },
             fleet_stop_bps: 500,
-            fleet_stop_epochs: 720,
+            fleet_stop_days: 30,
             fleet_faucet_parts: 2,
             fleet_bots_parts: 1,
             faucet_opens_at: 144_000 * MINE,
@@ -726,7 +734,7 @@ impl Params {
             newcomer_week_heats: 3,
             inviter_active_first: true,
             inviter_cap_buy_ins: 200,
-            backstop_epoch: 35_040,
+            backstop_epoch: 105_120,
             window_days: 30,
             big_bang_min_days: 180,
             notice_short_days: 7,
@@ -735,12 +743,12 @@ impl Params {
             general_lane: 2_000,
             play_lane: 2_000,
             mining_lane: 4,
-            // The allowance, all [H] (`docs/build/KEYS.md`, "The allowance"): a base of 60 an
-            // hour for every account, one more for each 10 MINE at stake, and at most 540 more:
-            // 600 an hour for an account with 5,400 MINE or more.
-            general_allowance: 60,
-            allowance_step: 10 * MINE,
-            allowance_extra_most: 540,
+            // The allowance, scaled to 20-minute epochs (`docs/build/MINE-EPOCH-STUDY.md` §1.1):
+            // 20 base + up to 180 extra (1 per 30 MINE at stake) = 200/epoch (600/hr), reaching
+            // cap at the same 5,400 MINE.
+            general_allowance: 20,
+            allowance_step: 30 * MINE,
+            allowance_extra_most: 180,
             enters_a_minute: 6,
             leaves_in_ten_minutes: 3,
             waiting_per_block: 64,
@@ -755,7 +763,7 @@ impl Params {
             // seven days.
             owners_most: 6,
             owner_wait_blocks: 432_000,
-            // Enough to remove every other owner and cancel what waits, once an hour.
+            // Enough to remove every other owner and cancel what waits, floor >= owners_most (6).
             owner_spare_allowance: 8,
             prompt_limit_buy_ins: 10_000,
             prompt_tips_buy_ins: 2,
@@ -763,6 +771,52 @@ impl Params {
             forward: ForwardParams::settled(),
             house: HouseParams::settled(),
             mm_guard: crate::mm_guard::MmGuardParams::settled(),
+        }
+    }
+
+    /// 20-minute mining epochs: the active settled default (D-303).
+    pub fn settled_20min(keys: ProjectKeys, genesis_ms: u64) -> Params {
+        Params::settled(keys, genesis_ms)
+    }
+
+    /// Ready profile (`docs/build/MINE-EPOCH-STUDY.md`) for 10-minute mining epochs once the
+    /// proof relay ships: preserves exact 250 MINE/min pool, exact 150M `mined_cap`, exact
+    /// 5,000-hour halving eras, exact 24-hour day, 30-day daily fleet retirement, 4-year
+    /// backstop, hourly general-lane allowance rate, and 1-hour EDGE casino A2 limits.
+    pub fn settled_10min(keys: ProjectKeys, genesis_ms: u64) -> Params {
+        Params {
+            epoch_ms: 600_000,
+            day_epochs: 144,
+            epoch_pool: 2_500 * MINE,
+            halving_epochs: 30_000,
+            minutes: 10,
+            credit_after_epochs: 2,
+            fleet_stop_days: 30,
+            backstop_epoch: 210_240,
+            // 10 base + up to 90 extra = 100/epoch (600/hr), reaching cap at the same 5,400 MINE.
+            general_allowance: 10,
+            allowance_step: 60 * MINE,
+            allowance_extra_most: 90,
+            ..Params::settled(keys, genesis_ms)
+        }
+    }
+
+    /// Legacy 60-minute (hourly) profile preserved for comparative study tests and the
+    /// v0.3–v0.8 Ember rule suite (`Params::with_ember`).
+    pub fn settled_hourly(keys: ProjectKeys, genesis_ms: u64) -> Params {
+        Params {
+            epoch_ms: 3_600_000,
+            day_epochs: 24,
+            epoch_pool: 15_000 * MINE,
+            halving_epochs: 5_000,
+            minutes: 60,
+            credit_after_epochs: 3,
+            fleet_stop_days: 30,
+            backstop_epoch: 35_040,
+            general_allowance: 60,
+            allowance_step: 10 * MINE,
+            allowance_extra_most: 540,
+            ..Params::settled(keys, genesis_ms)
         }
     }
 
@@ -789,6 +843,7 @@ impl Params {
         let h = &self.house;
         if h.tier2_from > h.tier3_from
             || h.min_stake == 0
+            || h.hour_ms == 0
             || [
                 h.book_bps,
                 h.long_book_bps,

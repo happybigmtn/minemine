@@ -213,7 +213,7 @@ pub fn keys() -> ProjectKeys {
 /// passes through the prologue, the window, the last batch and the end of a lock.
 pub fn quick_params() -> Params {
     let mut p = Params::settled(keys(), 1_000_000);
-    p.halving_epochs = 24 * 20;
+    p.halving_epochs = p.day_epochs * 20;
     p.faucet_opens_at = 100 * MINE;
     p.tables_open_at = 50 * MINE;
     p.staking_after_days = 1;
@@ -221,13 +221,13 @@ pub fn quick_params() -> Params {
     p.month_days = 2;
     p.invite_from_day = 1;
     p.invite_to_day = 20;
-    p.backstop_epoch = 24 * 40;
+    p.backstop_epoch = p.day_epochs * 40;
     p.window_days = 5;
     p.big_bang_min_days = 8;
     p.incentive_days = 30;
     p.general_allowance = 40;
     p.evidence_bounty = 10 * MINE;
-    p.fleet_stop_epochs = 12;
+    p.fleet_stop_days = 5;
     // A person's day of 100 minutes among the script's few miners is thousands of MINE: the floor
     // is raised so that the ladder moves a few times inside one script.
     p.ladder_days = 12;
@@ -1100,15 +1100,21 @@ fn mining(g: &mut Script, s: &State) -> MiningClose {
     if g.below(30) == 0 {
         miners.reverse();
     }
+    let mins = s.params.minutes.clamp(1, 64);
+    let all = if mins >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << mins) - 1
+    };
     let shares = miners
         .into_iter()
         .map(|n| MinerShare {
             account: id(n),
             minutes: match g.below(4) {
-                0 => (1 << 60) - 1,
-                1 => g.word() & ((1 << 60) - 1),
-                2 => 1 << g.below(60),
-                _ => g.word() | if g.below(20) == 0 { 1 << 63 } else { 0 },
+                0 => all,
+                1 => g.word() & all,
+                2 => 1u64 << g.below(mins as usize),
+                _ => (g.word() & all) | if g.below(20) == 0 { 1 << 63 } else { 0 },
             },
         })
         .collect();
@@ -1129,6 +1135,7 @@ fn miners(g: &mut Script) -> Vec<AccountId> {
 }
 
 fn minute(g: &mut Script, s: &State) -> MinuteShares {
+    let mins = s.params.minutes.clamp(1, 64) as usize;
     MinuteShares {
         epoch: match g.below(8) {
             0 => s.epoch + 1,
@@ -1136,7 +1143,7 @@ fn minute(g: &mut Script, s: &State) -> MinuteShares {
             3 => s.mining.next_epoch,
             _ => s.epoch,
         },
-        minute: g.below(61) as u8,
+        minute: g.below(mins + 1) as u8,
         accounts: miners(g),
     }
 }
@@ -1214,7 +1221,14 @@ pub fn block(g: &mut Script, s: &State) -> BlockInputs {
         1..=8 => 200,
         9..=11 => 60_000,
         12 | 13 => s.params.epoch_ms,
-        14 => s.params.epoch_ms * if g.below(3) == 0 { 25 } else { 6 },
+        14 => {
+            s.params.epoch_ms
+                * if g.below(3) == 0 {
+                    s.params.day_epochs + 1
+                } else {
+                    (s.params.day_epochs / 4).max(1)
+                }
+        }
         _ => s.params.gap_ms + 1,
     };
     let time_ms = s.time_ms + step;

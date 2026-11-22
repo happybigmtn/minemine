@@ -148,6 +148,7 @@ pub fn params(p: &Params) -> Json {
                 ("minStake", amount(p.house.min_stake)),
                 ("games", Json::from(p.house.games)),
                 ("roundMaxMs", Json::from(p.house.round_max_ms.to_string())),
+                ("hourMs", Json::from(p.house.hour_ms.to_string())),
             ]),
         ),
         (
@@ -164,7 +165,7 @@ pub fn params(p: &Params) -> Json {
             ]),
         ),
         ("fleetStopBps", Json::from(p.fleet_stop_bps)),
-        ("fleetStopEpochs", Json::from(p.fleet_stop_epochs)),
+        ("fleetStopDays", Json::from(p.fleet_stop_days)),
         ("fleetFaucetParts", Json::from(p.fleet_faucet_parts)),
         ("fleetBotsParts", Json::from(p.fleet_bots_parts)),
         ("faucetOpensAt", amount(p.faucet_opens_at)),
@@ -301,7 +302,9 @@ pub struct NodeRules {
 }
 
 impl NodeRules {
-    /// The figures a chain starts with. All are this lane's hypotheses.
+    /// The figures a chain starts with (D-303; `docs/build/MINE-EPOCH-STUDY.md` §8):
+    /// 20-minute mining epochs with `checks = 2`, `proving_ms = 10 min`, `answers_per_block = 24`,
+    /// and unchanged 36M beacon delay.
     pub const fn settled() -> NodeRules {
         NodeRules {
             play_per_account_per_block: 16,
@@ -312,14 +315,41 @@ impl NodeRules {
             delay_steps: 200_000,
             piece_squarings: 4_950_000,
             beacon_squarings: 36_000_000,
-            checks: 3,
+            checks: 2,
             claim_grace_ms: 5_000,
-            proving_ms: 30 * 60_000,
+            proving_ms: 10 * 60_000,
             claims_per_block: 2_000,
             claims_per_minute: 10_000,
             newcomer_claims_per_minute: 500,
-            answers_per_block: 16,
+            answers_per_block: 24,
             passkeys_per_block: 100,
+        }
+    }
+
+    /// 20-minute mining epochs: the active settled default (D-303).
+    pub const fn settled_20min() -> NodeRules {
+        NodeRules::settled()
+    }
+
+    /// Ready profile (`docs/build/MINE-EPOCH-STUDY.md`) for 10-minute epochs once the proof relay
+    /// ships: `checks = 2`, `proving_ms = 5 min` (beacon ~1.5 min + 8.5 min effective window at
+    /// `credit_after_epochs = 2`), `answers_per_block = 24`, unchanged 36M beacon delay.
+    pub const fn settled_10min() -> NodeRules {
+        NodeRules {
+            checks: 2,
+            proving_ms: 5 * 60_000,
+            answers_per_block: 24,
+            ..NodeRules::settled()
+        }
+    }
+
+    /// Legacy 60-minute (hourly) profile preserved for comparative study tests.
+    pub const fn settled_hourly() -> NodeRules {
+        NodeRules {
+            checks: 3,
+            proving_ms: 30 * 60_000,
+            answers_per_block: 16,
+            ..NodeRules::settled()
         }
     }
 

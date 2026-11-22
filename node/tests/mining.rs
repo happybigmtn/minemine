@@ -635,13 +635,14 @@ fn scripted_miners_claim_are_picked_and_answer_and_one_that_did_not_work_loses_i
     let treasury = sim.chain.kernel.params.keys.treasury;
     let treasury_mine = sim.chain.kernel.accounts[&treasury].mine;
 
-    // The lot is a function of the state: three of the minutes an account claimed, all of
+    // The lot is a function of the state: `rules.checks` of the minutes an account claimed, all of
     // them if it claimed fewer. The cheat claimed two, so both are picked, and it has no
     // result that matches what it committed to for the one it did not do.
+    let checks = rules.checks as usize;
     let lot = |m: &Miner| sim.chain.mining.lot_of(&rules, hour, &m.id()).unwrap();
-    assert_eq!(lot(&old).len(), 3);
-    assert_eq!(lot(&new).len(), 2);
-    assert_eq!(lot(&cheat).len(), 2);
+    assert_eq!(lot(&old).len(), checks);
+    assert_eq!(lot(&new).len(), 2.min(checks));
+    assert_eq!(lot(&cheat).len(), 2.min(checks));
     assert_eq!(lot(&silent).len(), 1);
 
     let Call::Answer { proven, .. } = old.answer(&sim, hour) else {
@@ -682,7 +683,7 @@ fn scripted_miners_claim_are_picked_and_answer_and_one_that_did_not_work_loses_i
         SECOND,
         vec![
             (&old.key, answer(old.id(), reversed)),
-            (&old.key, answer(old.id(), proven[..2].to_vec())),
+            (&old.key, answer(old.id(), proven[..checks - 1].to_vec())),
             (&old.key, answer(old.id(), swapped)),
             (&cheat.key, answer(cheat.id(), late)),
             (&old.key, answer(nobody, Vec::new())),
@@ -704,10 +705,10 @@ fn scripted_miners_claim_are_picked_and_answer_and_one_that_did_not_work_loses_i
         .all(|(_, c)| !c.passed));
 
     // The honest answers are taken, once. Anyone may send one: the new account's is sent by
-    // another key, as a relay would. It is 1,685 bytes for three minutes.
+    // another key, as a relay would.
     let good = answer(old.id(), proven);
     let tx = sim.sign(vec![(&old.key, good.clone())]);
-    assert_eq!(tx[0].encode().len(), 105 + 8 + 32 + 4 + 3 * 513);
+    assert_eq!(tx[0].encode().len(), 105 + 8 + 32 + 4 + checks * 513);
     let relayed = new.answer(&sim, hour);
     let outcome = block(
         &mut sim,
@@ -723,10 +724,11 @@ fn scripted_miners_claim_are_picked_and_answer_and_one_that_did_not_work_loses_i
     assert_eq!(account(&sim, &old.id()).unwrap().fresh, shares[0]);
     assert_eq!(sim.chain.kernel.supply.mined, supply.mined);
 
-    // The hour is made final by the first block of the third hour after it, by execution:
+    // The hour is made final by the first block of `hour + credit_after`, by execution:
     // the kernel is handed the accounts whose answer was accepted, and nobody sends it.
     let mut outcomes = Vec::new();
-    while clock(&sim).hour_at(sim.time_ms) < hour + 3 {
+    let fin_epoch = hour + clock(&sim).credit_after;
+    while clock(&sim).hour_at(sim.time_ms) < fin_epoch {
         assert!(sim.chain.kernel.mining.next_epoch <= hour);
         // The later hours' beacons land as they fall due, or those hours would wait.
         let calls = match sim.chain.mining.due(&sim.chain.config.chain_id) {
@@ -895,7 +897,8 @@ fn a_block_built_on_a_false_list_or_a_false_verdict_is_refused_by_every_other_va
 
     // A false verdict. The leader of the block that makes the hour final holds a state in
     // which the cheat's answer was accepted. Again nothing in a block can say so.
-    while clock(&sim).hour_at(sim.time_ms + 5 * MINUTE) < hour + 3 {
+    let fin_epoch = hour + clock(&sim).credit_after;
+    while clock(&sim).hour_at(sim.time_ms + 5 * MINUTE) < fin_epoch {
         let calls = match sim.chain.mining.due(&sim.chain.config.chain_id) {
             Some(_) => vec![(&old.key, beacon_call(&sim))],
             None => Vec::new(),
@@ -1009,7 +1012,7 @@ fn a_notice_changes_a_parameter_at_its_epoch_and_no_sooner() {
     // The parameter stands until the epoch, and changes with it. The state read back from a
     // snapshot's bytes holds the notice while it waits and the new value after.
     while epoch(&sim) < at - 1 {
-        sim.block(3_600_000, Vec::new());
+        sim.block(p.epoch_ms, Vec::new());
     }
     assert_eq!(
         sim.chain.kernel.params.first_grants_a_day,
@@ -1018,7 +1021,7 @@ fn a_notice_changes_a_parameter_at_its_epoch_and_no_sooner() {
     let back = sim.chain.restore(&sim.chain.state_bytes()).unwrap();
     assert_eq!(back.kernel, sim.chain.kernel);
     assert_eq!(back.root(), sim.chain.root());
-    sim.block(3_600_000, Vec::new());
+    sim.block(p.epoch_ms, Vec::new());
     assert_eq!(sim.chain.kernel.params.first_grants_a_day, 7);
     assert!(sim.chain.kernel.notices.is_empty());
     let back = sim.chain.restore(&sim.chain.state_bytes()).unwrap();
