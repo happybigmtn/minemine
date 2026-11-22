@@ -223,18 +223,19 @@ const D224_MAX_OPEN_BPS: u32 = 5_000;
 /// 50% below 750K equity so treasury principal is rebuilt before full distributions.
 fn d224_share_ok(share: &ShareRule) -> bool {
     match share {
-        ShareRule::Flat(rate) => rate.num == 0,
+        ShareRule::Flat(rate) => rate.den > 0 && rate.num == 0,
         ShareRule::Tiered(edges) => {
             let mut has_zero_band = false;
             for edge in edges {
+                if edge.rate.den == 0 {
+                    return false;
+                }
                 if edge.from < D224_TIER2_FROM {
                     if edge.rate.num != 0 {
                         return false;
                     }
                     has_zero_band = true;
-                } else if edge.from < D224_TIER3_FROM
-                    && edge.rate.num.saturating_mul(2) > edge.rate.den
-                {
+                } else if edge.from < D224_TIER3_FROM && edge.rate.num > edge.rate.den / 2 {
                     return false;
                 }
             }
@@ -244,8 +245,8 @@ fn d224_share_ok(share: &ShareRule) -> bool {
 }
 
 /// Checks every D-224 (as amended) launch bound against the listing manifest, product rules,
-/// and hosting pool manifest before admission or re-admission.
-fn d224_bounds_ok(
+/// and hosting pool manifest before admission, re-admission, or pool amendment.
+pub(crate) fn d224_bounds_ok(
     source: PerpUnderlier,
     manifest: &NdfManifest,
     rules: &PerpRules,
@@ -1265,7 +1266,11 @@ fn open(
     let Some(conv) = conv_of(&mkt) else {
         return Err(Refusal::PerpShut);
     };
-    if !issuance_ok(s, &mkt) {
+    if !issuance_ok(s, &mkt)
+        || s.biz_pools
+            .get(&mkt.business)
+            .is_none_or(|p| !d224_bounds_ok(mkt.source, &mkt.manifest, &mkt.rules, &p.manifest))
+    {
         return Err(Refusal::PerpShut);
     }
     let spec = spec_of(&mkt, s);
@@ -1467,7 +1472,11 @@ fn restructure(
     let Some(conv) = conv_of(&mkt) else {
         return Err(Refusal::PerpShut);
     };
-    if !issuance_ok(s, &mkt) {
+    if !issuance_ok(s, &mkt)
+        || s.biz_pools
+            .get(&mkt.business)
+            .is_none_or(|p| !d224_bounds_ok(mkt.source, &mkt.manifest, &mkt.rules, &p.manifest))
+    {
         return Err(Refusal::PerpShut);
     }
     let accrued = accrued_of(&mkt, &pos, ob.locked, s.height);
@@ -1800,8 +1809,14 @@ fn admit(
         return Err(Refusal::BadParam);
     }
     // D-224 (as amended): enforce launch bounds on the listing manifest, product rules, and
-    // hosting pool manifest at admission rather than leaving them to fixtures alone.
-    if !d224_bounds_ok(source, manifest, rules, &pool.manifest) {
+    // hosting pool manifest (including any queued amendment) at admission rather than leaving
+    // them to fixtures alone.
+    if !d224_bounds_ok(source, manifest, rules, &pool.manifest)
+        || pool
+            .pending_amend
+            .as_ref()
+            .is_some_and(|(_, next)| !d224_bounds_ok(source, manifest, rules, next))
+    {
         return Err(Refusal::PoolAdmission);
     }
     let spec = match source {
@@ -1892,7 +1907,12 @@ fn readmit(
     let Some(pool) = s.biz_pools.get(&mkt.business) else {
         return Err(Refusal::NoSuchPool);
     };
-    if !d224_bounds_ok(mkt.source, &mkt.manifest, &mkt.rules, &pool.manifest) {
+    if !d224_bounds_ok(mkt.source, &mkt.manifest, &mkt.rules, &pool.manifest)
+        || pool
+            .pending_amend
+            .as_ref()
+            .is_some_and(|(_, next)| !d224_bounds_ok(mkt.source, &mkt.manifest, &mkt.rules, next))
+    {
         return Err(Refusal::PoolAdmission);
     }
     let committed: Amount = s
@@ -2130,5 +2150,61 @@ pub(crate) fn clock(s: &mut State, fx: &mut Vec<Effect>) {
             base
         };
         put_market(s, product, mkt);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::biz::{Rate, TierEdge};
+
+    fn tiered_mid(rate: Rate) -> ShareRule {
+        ShareRule::Tiered(vec![
+            TierEdge {
+                from: 0,
+                rate: Rate { num: 0, den: 1 },
+            },
+            TierEdge {
+                from: D224_TIER2_FROM,
+                rate,
+            },
+            TierEdge {
+                from: D224_TIER3_FROM,
+                rate: Rate { num: 1, den: 1 },
+            },
+        ])
+    }
+
+    #[test]
+    fn d224_share_ok_exact_at_u128_max_boundaries() {
+        // Odd denominator `u128::MAX`: `u128::MAX / 2` is strictly < 50% (allowed),
+        // while `u128::MAX / 2 + 1` and `u128::MAX` exceed 50% (must refuse without overflow).
+        assert!(d224_share_ok(&tiered_mid(Rate {
+            num: u128::MAX / 2,
+            den: u128::MAX,
+        })));
+        assert!(!d224_share_ok(&tiered_mid(Rate {
+            num: u128::MAX / 2 + 1,
+            den: u128::MAX,
+        })));
+        assert!(!d224_share_ok(&tiered_mid(Rate {
+            num: u128::MAX,
+            den: u128::MAX,
+        })));
+
+        // Even denominator `u128::MAX - 1`: exact 50% is allowed; 50% + 1 ulp is refused.
+        let even_den = u128::MAX - 1;
+        assert!(d224_share_ok(&tiered_mid(Rate {
+            num: even_den / 2,
+            den: even_den,
+        })));
+        assert!(!d224_share_ok(&tiered_mid(Rate {
+            num: even_den / 2 + 1,
+            den: even_den,
+        })));
+
+        // Zero denominator is never accepted.
+        assert!(!d224_share_ok(&ShareRule::Flat(Rate { num: 0, den: 0 })));
+        assert!(!d224_share_ok(&tiered_mid(Rate { num: 0, den: 0 })));
     }
 }

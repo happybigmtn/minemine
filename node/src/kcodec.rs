@@ -4026,11 +4026,11 @@ pub fn read_perp_market(bytes: &[u8]) -> Option<PerpMarket> {
     };
     let seen = r.bool()?;
     let mut samples = Vec::new();
-    for _ in 0..r.count_of(32)? {
+    for _ in 0..r.count_of(33)? {
         samples.push(read_daily_sample(&mut r)?);
     }
     let mut head_quotes = Vec::new();
-    for _ in 0..r.count_of(32)? {
+    for _ in 0..r.count_of(24)? {
         head_quotes.push(read_head_quote(&mut r)?);
     }
     let m = PerpMarket {
