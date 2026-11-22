@@ -540,13 +540,68 @@ pub fn tx_body(w: &mut Writer, body: &TxBody) {
             w.u128(*margin);
             w.u128(*max_profit);
         }
+        TxBody::ArtMint {
+            release,
+            count,
+            max_cost,
+        } => {
+            w.u8(38);
+            w.u32(*release);
+            w.u8(*count);
+            w.u128(*max_cost);
+        }
+        TxBody::ArtBurn {
+            release,
+            serial,
+            min_proceeds,
+        } => {
+            w.u8(39);
+            w.u32(*release);
+            w.u32(*serial);
+            w.u128(*min_proceeds);
+        }
+        TxBody::ArtTransfer {
+            release,
+            serial,
+            to,
+        } => {
+            w.u8(40);
+            w.u32(*release);
+            w.u32(*serial);
+            w.fixed(&to.0);
+        }
+        TxBody::ArtList {
+            release,
+            serial,
+            ask,
+        } => {
+            w.u8(41);
+            w.u32(*release);
+            w.u32(*serial);
+            w.u128(*ask);
+        }
+        TxBody::ArtUnlist { release, serial } => {
+            w.u8(42);
+            w.u32(*release);
+            w.u32(*serial);
+        }
+        TxBody::ArtBuy {
+            release,
+            serial,
+            max_price,
+        } => {
+            w.u8(43);
+            w.u32(*release);
+            w.u32(*serial);
+            w.u128(*max_price);
+        }
         TxBody::SpotAddLiquidity {
             asset: a,
             mine_amount,
             token_amount,
             min_lp,
         } => {
-            w.u8(38);
+            w.u8(44);
             spot_asset(w, *a);
             w.u128(*mine_amount);
             w.u128(*token_amount);
@@ -558,7 +613,7 @@ pub fn tx_body(w: &mut Writer, body: &TxBody) {
             min_mine,
             min_token,
         } => {
-            w.u8(39);
+            w.u8(45);
             spot_asset(w, *a);
             w.u128(*lp_shares);
             w.u128(*min_mine);
@@ -570,7 +625,7 @@ pub fn tx_body(w: &mut Writer, body: &TxBody) {
             amount,
             min_out,
         } => {
-            w.u8(40);
+            w.u8(46);
             spot_asset(w, *a);
             spot_side(w, *s);
             w.u128(*amount);
@@ -582,14 +637,14 @@ pub fn tx_body(w: &mut Writer, body: &TxBody) {
             amount,
             min_out,
         } => {
-            w.u8(41);
+            w.u8(47);
             spot_asset(w, *a);
             spot_side(w, *s);
             w.u128(*amount);
             w.u128(*min_out);
         }
         TxBody::SpotCancelLimit { asset: a } => {
-            w.u8(42);
+            w.u8(48);
             spot_asset(w, *a);
         }
     }
@@ -1032,31 +1087,60 @@ pub fn read_tx_body(r: &mut Reader<'_>) -> Option<TxBody> {
             margin: r.u128()?,
             max_profit: r.u128()?,
         },
-        38 => TxBody::SpotAddLiquidity {
+        38 => TxBody::ArtMint {
+            release: r.u32()?,
+            count: r.u8()?,
+            max_cost: r.u128()?,
+        },
+        39 => TxBody::ArtBurn {
+            release: r.u32()?,
+            serial: r.u32()?,
+            min_proceeds: r.u128()?,
+        },
+        40 => TxBody::ArtTransfer {
+            release: r.u32()?,
+            serial: r.u32()?,
+            to: AccountId(r.arr()?),
+        },
+        41 => TxBody::ArtList {
+            release: r.u32()?,
+            serial: r.u32()?,
+            ask: r.u128()?,
+        },
+        42 => TxBody::ArtUnlist {
+            release: r.u32()?,
+            serial: r.u32()?,
+        },
+        43 => TxBody::ArtBuy {
+            release: r.u32()?,
+            serial: r.u32()?,
+            max_price: r.u128()?,
+        },
+        44 => TxBody::SpotAddLiquidity {
             asset: read_spot_asset(r)?,
             mine_amount: r.u128()?,
             token_amount: r.u128()?,
             min_lp: r.u128()?,
         },
-        39 => TxBody::SpotRemoveLiquidity {
+        45 => TxBody::SpotRemoveLiquidity {
             asset: read_spot_asset(r)?,
             lp_shares: r.u128()?,
             min_mine: r.u128()?,
             min_token: r.u128()?,
         },
-        40 => TxBody::SpotSwap {
+        46 => TxBody::SpotSwap {
             asset: read_spot_asset(r)?,
             side: read_spot_side(r)?,
             amount: r.u128()?,
             min_out: r.u128()?,
         },
-        41 => TxBody::SpotSetLimit {
+        47 => TxBody::SpotSetLimit {
             asset: read_spot_asset(r)?,
             side: read_spot_side(r)?,
             amount: r.u128()?,
             min_out: r.u128()?,
         },
-        42 => TxBody::SpotCancelLimit {
+        48 => TxBody::SpotCancelLimit {
             asset: read_spot_asset(r)?,
         },
         _ => return None,
@@ -1598,6 +1682,17 @@ pub fn globals(s: &State) -> Vec<u8> {
         perp_positions: _,
         perp_open: _,
         biz_matches: _,
+        // Curated ART releases, tokens, on-chain scripts, and dependencies are leaves of their own
+        // (`ka\x01`, `ka\x02`, `ka\x04..=\x07`); the three in-block clearing batches are always empty between blocks.
+        art_releases: _,
+        art_tokens: _,
+        art_release_scripts: _,
+        art_release_script_chunks: _,
+        art_dependencies: _,
+        art_dep_chunks: _,
+        art_mint_batch,
+        art_burn_batch,
+        art_buy_batch,
         // Every `spot_*` collection is a leaf of its own (`spot_pool`, `amount_leaf`, `spot_limit`),
         // and `spot_batch` is transient within a block.
         spot_pools: _,
@@ -1606,6 +1701,7 @@ pub fn globals(s: &State) -> Vec<u8> {
         spot_batch: _,
         // The rule-bound MM guard is a leaf of its own (`mm_guard`, key `kG`).
         mm_guard: _,
+        last_beacon,
     } = s;
     let mut w = Writer::default();
     w.u64(*height);
@@ -1720,7 +1816,13 @@ pub fn globals(s: &State) -> Vec<u8> {
     for a in barred {
         w.fixed(&a.0);
     }
-    w.count(batch.len());
+    w.count(
+        batch.len()
+            + art_mint_batch.len()
+            + art_burn_batch.len()
+            + art_buy_batch.len()
+            + spot_batch.len(),
+    );
     let mine_kernel::state::Ladder {
         moves,
         since_day,
@@ -1745,6 +1847,7 @@ pub fn globals(s: &State) -> Vec<u8> {
     w.u32(params.rake_stakers_bps);
     w.u64(params.credit_keep_ppb);
     w.u32(params.boost_extra_bps);
+    w.fixed(last_beacon);
     w.0
 }
 
@@ -1986,6 +2089,7 @@ pub fn read_globals(s: &mut State, leaf: &[u8]) -> bool {
         s.params.rake_stakers_bps = r.u32()?;
         s.params.credit_keep_ppb = r.u64()?;
         s.params.boost_extra_bps = r.u32()?;
+        s.last_beacon = r.arr()?;
         r.done().then_some(())
     }
     go(s, &mut Reader::new(leaf)).is_some()
@@ -3513,7 +3617,6 @@ pub fn spot_asset(w: &mut Writer, a: mine_kernel::SpotAsset) {
         }
     }
 }
-
 // ===============================================================================================
 // PERP (docs/build/PERP-PRODUCT.md): the `ku` leaves and the product's call payloads.
 // ===============================================================================================
@@ -3647,7 +3750,6 @@ pub fn read_spot_pool(leaf: &[u8]) -> Option<mine_kernel::spot::SpotPool> {
     };
     r.done().then_some(p)
 }
-
 fn read_liability_bound(r: &mut Reader<'_>) -> Option<LiabilityBound> {
     Some(match r.u8()? {
         0 => LiabilityBound::MaxWinPerPosition(r.u128()?),
@@ -4123,7 +4225,6 @@ pub fn read_spot_limit(leaf: &[u8]) -> Option<mine_kernel::spot::SpotLimit> {
     };
     r.done().then_some(l)
 }
-
 /// An index row's leaf (`State::perp_open`): presence alone is the row's value.
 pub fn perp_open(_: &()) -> Vec<u8> {
     Vec::new()
@@ -4303,6 +4404,456 @@ pub fn read_mm_venue(r: &mut Reader<'_>) -> Option<mine_kernel::MmVenue> {
     Some(match r.u8()? {
         0 => mine_kernel::MmVenue::Ndf,
         1 => mine_kernel::MmVenue::Spot(read_spot_asset(r)?),
+        _ => return None,
+    })
+}
+
+// ===============================================================================================
+// Curated ART (`docs/design/ART-VERTICAL.md`): `ka\x01`/`ka\x02` leaves and `ArtAdmin` payload.
+// ===============================================================================================
+
+/// Curated ART release leaf (`State::art_releases`, `ka\x01<release_id>`): exact 186-byte
+/// big-endian layout matching `services/art-ledger/src/leaves.rs::encode_release_leaf`.
+pub fn art_release(rel: &mine_kernel::ArtRelease) -> Vec<u8> {
+    let mine_kernel::ArtRelease {
+        release_id,
+        artist,
+        code_hash,
+        curve_kind,
+        p0,
+        p_cap,
+        param_a,
+        param_b,
+        max_active,
+        max_mints,
+        active_supply,
+        next_serial,
+        reserve,
+        mint_fee_bps,
+        burn_fee_bps,
+        artist_mint_bps,
+        artist_burn_bps,
+        secondary_fee_bps,
+        artist_secondary_bps,
+        open_height,
+        paused,
+    } = *rel;
+    let mut w = Writer::default();
+    w.u32(release_id);
+    w.fixed(&artist.0);
+    w.fixed(&code_hash);
+    w.u8(curve_kind);
+    w.u128(p0);
+    w.u128(p_cap);
+    w.u128(param_a);
+    w.u128(param_b);
+    w.u32(max_active);
+    w.u32(max_mints);
+    w.u32(active_supply);
+    w.u32(next_serial);
+    w.u128(reserve);
+    w.u16(mint_fee_bps);
+    w.u16(burn_fee_bps);
+    w.u16(artist_mint_bps);
+    w.u16(artist_burn_bps);
+    w.u16(secondary_fee_bps);
+    w.u16(artist_secondary_bps);
+    w.u64(open_height);
+    w.bool(paused);
+    w.0
+}
+
+/// The `ArtRelease` its canonical 186-byte `ka` leaf holds.
+pub fn read_art_release(bytes: &[u8]) -> Option<mine_kernel::ArtRelease> {
+    let mut r = Reader::new(bytes);
+    let rel = mine_kernel::ArtRelease {
+        release_id: r.u32()?,
+        artist: AccountId(r.arr()?),
+        code_hash: r.arr()?,
+        curve_kind: r.u8()?,
+        p0: r.u128()?,
+        p_cap: r.u128()?,
+        param_a: r.u128()?,
+        param_b: r.u128()?,
+        max_active: r.u32()?,
+        max_mints: r.u32()?,
+        active_supply: r.u32()?,
+        next_serial: r.u32()?,
+        reserve: r.u128()?,
+        mint_fee_bps: r.u16()?,
+        burn_fee_bps: r.u16()?,
+        artist_mint_bps: r.u16()?,
+        artist_burn_bps: r.u16()?,
+        secondary_fee_bps: r.u16()?,
+        artist_secondary_bps: r.u16()?,
+        open_height: r.u64()?,
+        paused: r.bool()?,
+    };
+    r.done().then_some(rel)
+}
+
+/// Curated ART token leaf (`State::art_tokens`, `ka\x02<release_id><serial>`): exact 148-byte
+/// big-endian layout matching `services/art-ledger/src/leaves.rs::encode_token_leaf`.
+pub fn art_token(tok: &mine_kernel::ArtToken) -> Vec<u8> {
+    let mine_kernel::ArtToken {
+        release_id,
+        serial,
+        owner,
+        seed,
+        mint_height,
+        mint_price,
+        burned,
+        burn_height,
+        burn_payout,
+        listed,
+        ask_price,
+        ask_height,
+        ask_fee_bps,
+    } = *tok;
+    let mut w = Writer::default();
+    w.u32(release_id);
+    w.u32(serial);
+    w.fixed(&owner.0);
+    w.fixed(&seed);
+    w.u64(mint_height);
+    w.u128(mint_price);
+    w.bool(burned);
+    w.u64(burn_height);
+    w.u128(burn_payout);
+    w.bool(listed);
+    w.u128(ask_price);
+    w.u64(ask_height);
+    w.u16(ask_fee_bps);
+    w.0
+}
+
+/// The `ArtToken` its canonical 148-byte `ka` leaf holds.
+pub fn read_art_token(bytes: &[u8]) -> Option<mine_kernel::ArtToken> {
+    let mut r = Reader::new(bytes);
+    let tok = mine_kernel::ArtToken {
+        release_id: r.u32()?,
+        serial: r.u32()?,
+        owner: AccountId(r.arr()?),
+        seed: r.arr()?,
+        mint_height: r.u64()?,
+        mint_price: r.u128()?,
+        burned: r.bool()?,
+        burn_height: r.u64()?,
+        burn_payout: r.u128()?,
+        listed: r.bool()?,
+        ask_price: r.u128()?,
+        ask_height: r.u64()?,
+        ask_fee_bps: r.u16()?,
+    };
+    r.done().then_some(tok)
+}
+
+/// On-chain ART dependency leaf (`State::art_dependencies`, `ka\x06<dep_id>`).
+pub fn art_dependency(dep: &mine_kernel::ArtDependency) -> Vec<u8> {
+    let mine_kernel::ArtDependency {
+        dep_id,
+        name_version,
+        compression,
+        chunk_count,
+        stored_bytes,
+        uncompressed_bytes,
+        stored_blake3,
+        stored_sha256,
+        uncompressed_blake3,
+        uncompressed_sha256,
+        sealed,
+    } = dep;
+    let mut w = Writer::default();
+    w.u32(*dep_id);
+    w.bytes(name_version);
+    w.u8(*compression);
+    w.u32(*chunk_count);
+    w.u32(*stored_bytes);
+    w.u32(*uncompressed_bytes);
+    w.fixed(stored_blake3);
+    w.fixed(stored_sha256);
+    w.fixed(uncompressed_blake3);
+    w.fixed(uncompressed_sha256);
+    w.bool(*sealed);
+    w.0
+}
+
+/// The `ArtDependency` its `ka\x06` leaf holds.
+pub fn read_art_dependency(bytes: &[u8]) -> Option<mine_kernel::ArtDependency> {
+    let mut r = Reader::new(bytes);
+    let dep = mine_kernel::ArtDependency {
+        dep_id: r.u32()?,
+        name_version: r.bytes()?.to_vec(),
+        compression: r.u8()?,
+        chunk_count: r.u32()?,
+        stored_bytes: r.u32()?,
+        uncompressed_bytes: r.u32()?,
+        stored_blake3: r.arr()?,
+        stored_sha256: r.arr()?,
+        uncompressed_blake3: r.arr()?,
+        uncompressed_sha256: r.arr()?,
+        sealed: r.bool()?,
+    };
+    r.done().then_some(dep)
+}
+
+/// On-chain ART release script metadata leaf (`State::art_release_scripts`, `ka\x04<release_id>`).
+pub fn art_release_script(script: &mine_kernel::ArtReleaseScript) -> Vec<u8> {
+    let mine_kernel::ArtReleaseScript {
+        release_id,
+        bundle_format,
+        compression,
+        entry_point,
+        trait_schema,
+        dependency_ids,
+        chunk_count,
+        stored_bytes,
+        uncompressed_bytes,
+        stored_blake3,
+        stored_sha256,
+        uncompressed_blake3,
+        uncompressed_sha256,
+        code_hash_blake3,
+        code_hash_sha256,
+        sealed,
+    } = script;
+    let mut w = Writer::default();
+    w.u32(*release_id);
+    w.u8(*bundle_format);
+    w.u8(*compression);
+    w.bytes(entry_point);
+    w.bytes(trait_schema);
+    w.count(dependency_ids.len());
+    for &dep_id in dependency_ids {
+        w.u32(dep_id);
+    }
+    w.u32(*chunk_count);
+    w.u32(*stored_bytes);
+    w.u32(*uncompressed_bytes);
+    w.fixed(stored_blake3);
+    w.fixed(stored_sha256);
+    w.fixed(uncompressed_blake3);
+    w.fixed(uncompressed_sha256);
+    w.fixed(code_hash_blake3);
+    w.fixed(code_hash_sha256);
+    w.bool(*sealed);
+    w.0
+}
+
+/// The `ArtReleaseScript` its `ka\x04` leaf holds.
+pub fn read_art_release_script(bytes: &[u8]) -> Option<mine_kernel::ArtReleaseScript> {
+    let mut r = Reader::new(bytes);
+    let release_id = r.u32()?;
+    let bundle_format = r.u8()?;
+    let compression = r.u8()?;
+    let entry_point = r.bytes()?.to_vec();
+    let trait_schema = r.bytes()?.to_vec();
+    let dep_count = r.count_of(4)?;
+    let mut dependency_ids = Vec::with_capacity(dep_count);
+    for _ in 0..dep_count {
+        dependency_ids.push(r.u32()?);
+    }
+    let script = mine_kernel::ArtReleaseScript {
+        release_id,
+        bundle_format,
+        compression,
+        entry_point,
+        trait_schema,
+        dependency_ids,
+        chunk_count: r.u32()?,
+        stored_bytes: r.u32()?,
+        uncompressed_bytes: r.u32()?,
+        stored_blake3: r.arr()?,
+        stored_sha256: r.arr()?,
+        uncompressed_blake3: r.arr()?,
+        uncompressed_sha256: r.arr()?,
+        code_hash_blake3: r.arr()?,
+        code_hash_sha256: r.arr()?,
+        sealed: r.bool()?,
+    };
+    r.done().then_some(script)
+}
+
+/// A `ChainInput::ArtAdmin` call's bytes (`art::ArtAdmin`).
+pub fn art_admin(w: &mut Writer, call: &mine_kernel::ArtAdmin) {
+    match call {
+        mine_kernel::ArtAdmin::AdmitRelease { spec } => {
+            w.u8(0);
+            w.u32(spec.release_id);
+            w.fixed(&spec.artist.0);
+            w.fixed(&spec.code_hash);
+            w.u8(spec.curve_kind);
+            w.u128(spec.p0);
+            w.u128(spec.p_cap);
+            w.u128(spec.param_a);
+            w.u128(spec.param_b);
+            w.u32(spec.max_active);
+            w.u32(spec.max_mints);
+            w.u16(spec.mint_fee_bps);
+            w.u16(spec.burn_fee_bps);
+            w.u16(spec.artist_mint_bps);
+            w.u16(spec.artist_burn_bps);
+            w.u16(spec.secondary_fee_bps);
+            w.u16(spec.artist_secondary_bps);
+            w.u64(spec.open_height);
+        }
+        mine_kernel::ArtAdmin::SetReleasePaused { release_id, paused } => {
+            w.u8(1);
+            w.u32(*release_id);
+            w.bool(*paused);
+        }
+        mine_kernel::ArtAdmin::RegisterDependency { dep } => {
+            w.u8(2);
+            w.u32(dep.dep_id);
+            w.bytes(&dep.name_version);
+            w.u8(dep.compression);
+            w.u32(dep.chunk_count);
+            w.u32(dep.stored_bytes);
+            w.u32(dep.uncompressed_bytes);
+            w.fixed(&dep.stored_blake3);
+            w.fixed(&dep.stored_sha256);
+            w.fixed(&dep.uncompressed_blake3);
+            w.fixed(&dep.uncompressed_sha256);
+        }
+        mine_kernel::ArtAdmin::UploadDependencyChunk {
+            dep_id,
+            chunk_index,
+            data,
+        } => {
+            w.u8(3);
+            w.u32(*dep_id);
+            w.u32(*chunk_index);
+            w.bytes(data);
+        }
+        mine_kernel::ArtAdmin::SealDependency { dep_id } => {
+            w.u8(4);
+            w.u32(*dep_id);
+        }
+        mine_kernel::ArtAdmin::RegisterReleaseScript { script } => {
+            w.u8(5);
+            w.u32(script.release_id);
+            w.u8(script.bundle_format);
+            w.u8(script.compression);
+            w.bytes(&script.entry_point);
+            w.bytes(&script.trait_schema);
+            w.count(script.dependency_ids.len());
+            for &dep_id in &script.dependency_ids {
+                w.u32(dep_id);
+            }
+            w.u32(script.chunk_count);
+            w.u32(script.stored_bytes);
+            w.u32(script.uncompressed_bytes);
+            w.fixed(&script.stored_blake3);
+            w.fixed(&script.stored_sha256);
+            w.fixed(&script.uncompressed_blake3);
+            w.fixed(&script.uncompressed_sha256);
+            w.fixed(&script.code_hash_blake3);
+            w.fixed(&script.code_hash_sha256);
+        }
+        mine_kernel::ArtAdmin::UploadReleaseScriptChunk {
+            release_id,
+            chunk_index,
+            data,
+        } => {
+            w.u8(6);
+            w.u32(*release_id);
+            w.u32(*chunk_index);
+            w.bytes(data);
+        }
+        mine_kernel::ArtAdmin::SealReleaseScript { release_id } => {
+            w.u8(7);
+            w.u32(*release_id);
+        }
+    }
+}
+
+/// The `ArtAdmin` its bytes hold.
+pub fn read_art_admin(r: &mut Reader<'_>) -> Option<mine_kernel::ArtAdmin> {
+    Some(match r.u8()? {
+        0 => mine_kernel::ArtAdmin::AdmitRelease {
+            spec: Box::new(mine_kernel::ArtReleaseSpec {
+                release_id: r.u32()?,
+                artist: AccountId(r.arr()?),
+                code_hash: r.arr()?,
+                curve_kind: r.u8()?,
+                p0: r.u128()?,
+                p_cap: r.u128()?,
+                param_a: r.u128()?,
+                param_b: r.u128()?,
+                max_active: r.u32()?,
+                max_mints: r.u32()?,
+                mint_fee_bps: r.u16()?,
+                burn_fee_bps: r.u16()?,
+                artist_mint_bps: r.u16()?,
+                artist_burn_bps: r.u16()?,
+                secondary_fee_bps: r.u16()?,
+                artist_secondary_bps: r.u16()?,
+                open_height: r.u64()?,
+            }),
+        },
+        1 => mine_kernel::ArtAdmin::SetReleasePaused {
+            release_id: r.u32()?,
+            paused: r.bool()?,
+        },
+        2 => mine_kernel::ArtAdmin::RegisterDependency {
+            dep: Box::new(mine_kernel::ArtDependencySpec {
+                dep_id: r.u32()?,
+                name_version: r.bytes()?.to_vec(),
+                compression: r.u8()?,
+                chunk_count: r.u32()?,
+                stored_bytes: r.u32()?,
+                uncompressed_bytes: r.u32()?,
+                stored_blake3: r.arr()?,
+                stored_sha256: r.arr()?,
+                uncompressed_blake3: r.arr()?,
+                uncompressed_sha256: r.arr()?,
+            }),
+        },
+        3 => mine_kernel::ArtAdmin::UploadDependencyChunk {
+            dep_id: r.u32()?,
+            chunk_index: r.u32()?,
+            data: r.bytes()?.to_vec(),
+        },
+        4 => mine_kernel::ArtAdmin::SealDependency { dep_id: r.u32()? },
+        5 => {
+            let release_id = r.u32()?;
+            let bundle_format = r.u8()?;
+            let compression = r.u8()?;
+            let entry_point = r.bytes()?.to_vec();
+            let trait_schema = r.bytes()?.to_vec();
+            let dep_count = r.count_of(4)?;
+            let mut dependency_ids = Vec::with_capacity(dep_count);
+            for _ in 0..dep_count {
+                dependency_ids.push(r.u32()?);
+            }
+            mine_kernel::ArtAdmin::RegisterReleaseScript {
+                script: Box::new(mine_kernel::ArtReleaseScriptSpec {
+                    release_id,
+                    bundle_format,
+                    compression,
+                    entry_point,
+                    trait_schema,
+                    dependency_ids,
+                    chunk_count: r.u32()?,
+                    stored_bytes: r.u32()?,
+                    uncompressed_bytes: r.u32()?,
+                    stored_blake3: r.arr()?,
+                    stored_sha256: r.arr()?,
+                    uncompressed_blake3: r.arr()?,
+                    uncompressed_sha256: r.arr()?,
+                    code_hash_blake3: r.arr()?,
+                    code_hash_sha256: r.arr()?,
+                }),
+            }
+        }
+        6 => mine_kernel::ArtAdmin::UploadReleaseScriptChunk {
+            release_id: r.u32()?,
+            chunk_index: r.u32()?,
+            data: r.bytes()?.to_vec(),
+        },
+        7 => mine_kernel::ArtAdmin::SealReleaseScript {
+            release_id: r.u32()?,
+        },
         _ => return None,
     })
 }

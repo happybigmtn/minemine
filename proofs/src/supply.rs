@@ -378,6 +378,7 @@ fn supply_is_conserved_by_a_table_paid() {
             seats: vec![seat(1), seat(2)],
             pool: 2 * MINE,
             opened_ms: 0,
+            refundable: true,
         },
     );
     issue(&mut s, 2 * MINE);

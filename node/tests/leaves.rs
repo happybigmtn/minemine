@@ -29,11 +29,12 @@ use mine_kernel::{
         AdmissionRecord, DailySample, FillSide, GapSamples, HeadQuote, LiabilityBound,
         ListingState, Mark, MarkTransform, NdfManifest, StaleLiqPolicy,
     },
-    Account, AccountId, Asset, Authoriser, BusinessId, Change, DayTally, EdgeAccount, EmberRule,
-    Exposure, Forward, FwdBank, FwdObligation, GameId, Hearth, HouseBank, HouseRound, Instructions,
-    JackpotPool, KeyRing, Lobby, MmGuardState, MmVenue, MmVenueState, Payee, PlaceHolder, PoolEnd,
-    PoolTerms, Position, ProductId, Queued, RuleAccount, SessionKey, Settled, SharedRound, Side,
-    SpotAsset, SpotSide, Stake, State, TableId, TableKind, VaultStatus, MINE,
+    Account, AccountId, ArtDependency, ArtRelease, ArtReleaseScript, ArtToken, Asset, Authoriser,
+    BusinessId, Change, DayTally, EdgeAccount, EmberRule, Exposure, Forward, FwdBank,
+    FwdObligation, GameId, Hearth, HouseBank, HouseRound, Instructions, JackpotPool, KeyRing,
+    Lobby, MmGuardState, MmVenue, MmVenueState, Payee, PlaceHolder, PoolEnd, PoolTerms, Position,
+    ProductId, Queued, RuleAccount, SessionKey, Settled, SharedRound, Side, SpotAsset, SpotSide,
+    Stake, State, TableId, TableKind, VaultStatus, MINE,
 };
 use mine_node::{exec::Chain, kstate::KernelBytes, local::Local};
 
@@ -541,6 +542,89 @@ fn populated() -> Chain {
             volume_mine: 500,
         },
     );
+    s.art_releases.insert(
+        1,
+        ArtRelease {
+            release_id: 1,
+            artist: a(11),
+            code_hash: [0xAB; 32],
+            curve_kind: mine_kernel::art::CURVE_RATIONAL_SIGMOID,
+            p0: 100 * MINE,
+            p_cap: 1_120 * MINE,
+            param_a: 128,
+            param_b: 3,
+            max_active: 256,
+            max_mints: 384,
+            active_supply: 1,
+            next_serial: 1,
+            reserve: 100 * MINE,
+            mint_fee_bps: 500,
+            burn_fee_bps: 500,
+            artist_mint_bps: 350,
+            artist_burn_bps: 250,
+            secondary_fee_bps: 500,
+            artist_secondary_bps: 250,
+            open_height: 5,
+            paused: false,
+        },
+    );
+    s.art_tokens.insert(
+        (1, 1),
+        ArtToken {
+            release_id: 1,
+            serial: 1,
+            owner: a(1),
+            seed: [0xCD; 32],
+            mint_height: 6,
+            mint_price: 100 * MINE,
+            burned: false,
+            burn_height: 0,
+            burn_payout: 0,
+            listed: true,
+            ask_price: 250 * MINE,
+            ask_height: 7,
+            ask_fee_bps: 500,
+        },
+    );
+    s.art_dependencies.insert(
+        1,
+        ArtDependency {
+            dep_id: 1,
+            name_version: b"dep@1.0.0".to_vec(),
+            compression: mine_kernel::art::ART_COMPRESSION_NONE,
+            chunk_count: 1,
+            stored_bytes: 4,
+            uncompressed_bytes: 4,
+            stored_blake3: [0x11; 32],
+            stored_sha256: [0x22; 32],
+            uncompressed_blake3: [0x11; 32],
+            uncompressed_sha256: [0x22; 32],
+            sealed: true,
+        },
+    );
+    s.art_dep_chunks.insert((1, 0), b"code".to_vec());
+    s.art_release_scripts.insert(
+        1,
+        ArtReleaseScript {
+            release_id: 1,
+            bundle_format: mine_kernel::art::ART_BUNDLE_FORMAT_RSARTB01,
+            compression: mine_kernel::art::ART_COMPRESSION_GZIP,
+            entry_point: b"viewer.html".to_vec(),
+            trait_schema: b"{\"activeProfile\":\"barelyHuman10\"}".to_vec(),
+            dependency_ids: vec![1],
+            chunk_count: 1,
+            stored_bytes: 4,
+            uncompressed_bytes: 8,
+            stored_blake3: [0x33; 32],
+            stored_sha256: [0x44; 32],
+            uncompressed_blake3: [0x55; 32],
+            uncompressed_sha256: [0x66; 32],
+            code_hash_blake3: [0xAB; 32],
+            code_hash_sha256: [0x77; 32],
+            sealed: true,
+        },
+    );
+    s.art_release_script_chunks.insert((1, 0), b"gzip".to_vec());
     chain
 }
 
@@ -809,6 +893,22 @@ fn biz_attribution(s: &mut State) -> &mut RakeAttribution {
     &mut biz_match(s).records[0]
 }
 
+fn art_rel(s: &mut State) -> &mut ArtRelease {
+    s.art_releases.get_mut(&1).unwrap()
+}
+
+fn art_tok(s: &mut State) -> &mut ArtToken {
+    s.art_tokens.get_mut(&(1, 1)).unwrap()
+}
+
+fn art_script(s: &mut State) -> &mut ArtReleaseScript {
+    s.art_release_scripts.get_mut(&1).unwrap()
+}
+
+fn art_dep(s: &mut State) -> &mut ArtDependency {
+    s.art_dependencies.get_mut(&1).unwrap()
+}
+
 fn mutations() -> Vec<Mutation> {
     let mut all = Vec::new();
     all.extend(fields!(State {
@@ -964,6 +1064,32 @@ fn mutations() -> Vec<Mutation> {
             let m = biz_match(s).clone();
             s.biz_matches.insert((BIZ, ProductId(9), 7), m);
         },
+        art_releases => |s| {
+            let mut rel = *art_rel(s);
+            rel.release_id = 2;
+            s.art_releases.insert(2, rel);
+        },
+        art_tokens => |s| {
+            let mut tok = *art_tok(s);
+            tok.serial = 2;
+            s.art_tokens.insert((1, 2), tok);
+        },
+        art_release_scripts => |s| {
+            let mut sc = art_script(s).clone();
+            sc.release_id = 2;
+            s.art_release_scripts.insert(2, sc);
+        },
+        art_release_script_chunks => |s| {
+            s.art_release_script_chunks.insert((1, 1), b"next".to_vec());
+        },
+        art_dependencies => |s| {
+            let mut d = art_dep(s).clone();
+            d.dep_id = 2;
+            s.art_dependencies.insert(2, d);
+        },
+        art_dep_chunks => |s| {
+            s.art_dep_chunks.insert((1, 1), b"more".to_vec());
+        },
         spot_pools => |s| {
             s.spot_pools.insert(
                 SpotAsset::Edge,
@@ -995,7 +1121,10 @@ fn mutations() -> Vec<Mutation> {
         mm_guard => |s| {
             s.mm_guard.total_actions += 1;
         },
-    } not leaves: waiting_sell_embers, waiting_sell_mine, born, batch, spot_batch));
+        last_beacon => |s| {
+            s.last_beacon[0] ^= 1;
+        },
+    } not leaves: waiting_sell_embers, waiting_sell_mine, born, batch, art_mint_batch, art_burn_batch, art_buy_batch, spot_batch));
     all.extend(fields!(MmGuardState {
         window => |s| s.mm_guard.window += 1,
         window_used => |s| s.mm_guard.window_used += 1,
@@ -1016,6 +1145,75 @@ fn mutations() -> Vec<Mutation> {
         last_rebalance_height => |s| s.mm_guard.venues.get_mut(&MmVenue::Ndf).unwrap().last_rebalance_height += 1,
         actions => |s| s.mm_guard.venues.get_mut(&MmVenue::Ndf).unwrap().actions += 1,
         volume_mine => |s| s.mm_guard.venues.get_mut(&MmVenue::Ndf).unwrap().volume_mine += 1,
+    }));
+    all.extend(fields!(ArtRelease {
+        release_id => |s| art_rel(s).release_id += 1,
+        artist => |s| art_rel(s).artist = a(12),
+        code_hash => |s| art_rel(s).code_hash[0] ^= 1,
+        curve_kind => |s| art_rel(s).curve_kind = mine_kernel::art::CURVE_LINEAR,
+        p0 => |s| art_rel(s).p0 += 1,
+        p_cap => |s| art_rel(s).p_cap += 1,
+        param_a => |s| art_rel(s).param_a += 1,
+        param_b => |s| art_rel(s).param_b += 1,
+        max_active => |s| art_rel(s).max_active += 1,
+        max_mints => |s| art_rel(s).max_mints += 1,
+        active_supply => |s| art_rel(s).active_supply += 1,
+        next_serial => |s| art_rel(s).next_serial += 1,
+        reserve => |s| art_rel(s).reserve += 1,
+        mint_fee_bps => |s| art_rel(s).mint_fee_bps += 1,
+        burn_fee_bps => |s| art_rel(s).burn_fee_bps += 1,
+        artist_mint_bps => |s| art_rel(s).artist_mint_bps += 1,
+        artist_burn_bps => |s| art_rel(s).artist_burn_bps += 1,
+        secondary_fee_bps => |s| art_rel(s).secondary_fee_bps += 1,
+        artist_secondary_bps => |s| art_rel(s).artist_secondary_bps += 1,
+        open_height => |s| art_rel(s).open_height += 1,
+        paused => |s| art_rel(s).paused = !art_rel(s).paused,
+    }));
+    all.extend(fields!(ArtToken {
+        release_id => |s| art_tok(s).release_id += 1,
+        serial => |s| art_tok(s).serial += 1,
+        owner => |s| art_tok(s).owner = a(2),
+        seed => |s| art_tok(s).seed[0] ^= 1,
+        mint_height => |s| art_tok(s).mint_height += 1,
+        mint_price => |s| art_tok(s).mint_price += 1,
+        burned => |s| art_tok(s).burned = !art_tok(s).burned,
+        burn_height => |s| art_tok(s).burn_height += 1,
+        burn_payout => |s| art_tok(s).burn_payout += 1,
+        listed => |s| art_tok(s).listed = !art_tok(s).listed,
+        ask_price => |s| art_tok(s).ask_price += 1,
+        ask_height => |s| art_tok(s).ask_height += 1,
+        ask_fee_bps => |s| art_tok(s).ask_fee_bps += 1,
+    }));
+    all.extend(fields!(ArtDependency {
+        dep_id => |s| art_dep(s).dep_id += 1,
+        name_version => |s| art_dep(s).name_version.push(b'x'),
+        compression => |s| art_dep(s).compression = mine_kernel::art::ART_COMPRESSION_GZIP,
+        chunk_count => |s| art_dep(s).chunk_count += 1,
+        stored_bytes => |s| art_dep(s).stored_bytes += 1,
+        uncompressed_bytes => |s| art_dep(s).uncompressed_bytes += 1,
+        stored_blake3 => |s| art_dep(s).stored_blake3[0] ^= 1,
+        stored_sha256 => |s| art_dep(s).stored_sha256[0] ^= 1,
+        uncompressed_blake3 => |s| art_dep(s).uncompressed_blake3[0] ^= 1,
+        uncompressed_sha256 => |s| art_dep(s).uncompressed_sha256[0] ^= 1,
+        sealed => |s| art_dep(s).sealed = !art_dep(s).sealed,
+    }));
+    all.extend(fields!(ArtReleaseScript {
+        release_id => |s| art_script(s).release_id += 1,
+        bundle_format => |s| art_script(s).bundle_format += 1,
+        compression => |s| art_script(s).compression = mine_kernel::art::ART_COMPRESSION_BROTLI,
+        entry_point => |s| art_script(s).entry_point.push(b'x'),
+        trait_schema => |s| art_script(s).trait_schema.push(b' '),
+        dependency_ids => |s| art_script(s).dependency_ids.push(2),
+        chunk_count => |s| art_script(s).chunk_count += 1,
+        stored_bytes => |s| art_script(s).stored_bytes += 1,
+        uncompressed_bytes => |s| art_script(s).uncompressed_bytes += 1,
+        stored_blake3 => |s| art_script(s).stored_blake3[0] ^= 1,
+        stored_sha256 => |s| art_script(s).stored_sha256[0] ^= 1,
+        uncompressed_blake3 => |s| art_script(s).uncompressed_blake3[0] ^= 1,
+        uncompressed_sha256 => |s| art_script(s).uncompressed_sha256[0] ^= 1,
+        code_hash_blake3 => |s| art_script(s).code_hash_blake3[0] ^= 1,
+        code_hash_sha256 => |s| art_script(s).code_hash_sha256[0] ^= 1,
+        sealed => |s| art_script(s).sealed = !art_script(s).sealed,
     }));
     all.extend(fields!(PoolLedger {
         manifest => |s| biz_ledger(s).manifest.keep_versions += 1,

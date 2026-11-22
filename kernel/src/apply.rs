@@ -129,6 +129,18 @@ pub enum Key {
     PerpOpen(crate::types::ProductId, u32, u8, crate::num::Amount, u64),
     /// A match's rake sums and records, in `State::biz_matches`.
     BizMatch(crate::types::BusinessId, crate::types::ProductId, u64),
+    /// A curated ART release leaf, in `State::art_releases`.
+    ArtRelease(u32),
+    /// A serialized ART edition leaf, in `State::art_tokens`.
+    ArtToken(u32, u32),
+    /// An on-chain ART release script metadata leaf, in `State::art_release_scripts`.
+    ArtReleaseScript(u32),
+    /// One chunk of an on-chain ART release script bundle, in `State::art_release_script_chunks`.
+    ArtReleaseScriptChunk(u32, u32),
+    /// An on-chain ART dependency library leaf, in `State::art_dependencies`.
+    ArtDependency(u32),
+    /// One chunk of an on-chain ART dependency library, in `State::art_dep_chunks`.
+    ArtDependencyChunk(u32, u32),
     /// A drop-token spot pool, in `State::spot_pools`.
     SpotPool(crate::types::SpotAsset),
     /// An account's LP shares in a spot pool, in `State::spot_lp`.
@@ -190,6 +202,12 @@ pub fn apply_tracked(s: &mut State, inputs: &BlockInputs) -> (Vec<Effect>, Vec<K
     s.perp_positions.record();
     s.perp_open.record();
     s.biz_matches.record();
+    s.art_releases.record();
+    s.art_tokens.record();
+    s.art_release_scripts.record();
+    s.art_release_script_chunks.record();
+    s.art_dependencies.record();
+    s.art_dep_chunks.record();
     s.spot_pools.record();
     s.spot_lp.record();
     s.spot_limits.record();
@@ -255,6 +273,9 @@ pub fn apply_tracked(s: &mut State, inputs: &BlockInputs) -> (Vec<Effect>, Vec<K
     changed.extend(s.house_closes.changed().into_iter().map(Key::HouseClose));
     changed.extend(s.house_pools.changed().into_iter().map(Key::HousePool));
     changed.extend(s.house_days.changed().into_iter().map(Key::HouseDay));
+    if hearth_was != s.hearth {
+        changed.push(Key::Hearth);
+    }
     changed.extend(s.biz_pools.changed().into_iter().map(Key::BizPool));
     changed.extend(
         s.biz_obligations
@@ -335,6 +356,37 @@ pub fn apply_tracked(s: &mut State, inputs: &BlockInputs) -> (Vec<Effect>, Vec<K
             .changed()
             .into_iter()
             .map(|(b, p, m)| Key::BizMatch(b, p, m)),
+    );
+    changed.extend(s.art_releases.changed().into_iter().map(Key::ArtRelease));
+    changed.extend(
+        s.art_tokens
+            .changed()
+            .into_iter()
+            .map(|(r, ser)| Key::ArtToken(r, ser)),
+    );
+    changed.extend(
+        s.art_release_scripts
+            .changed()
+            .into_iter()
+            .map(Key::ArtReleaseScript),
+    );
+    changed.extend(
+        s.art_release_script_chunks
+            .changed()
+            .into_iter()
+            .map(|(r, idx)| Key::ArtReleaseScriptChunk(r, idx)),
+    );
+    changed.extend(
+        s.art_dependencies
+            .changed()
+            .into_iter()
+            .map(Key::ArtDependency),
+    );
+    changed.extend(
+        s.art_dep_chunks
+            .changed()
+            .into_iter()
+            .map(|(d, idx)| Key::ArtDependencyChunk(d, idx)),
     );
     changed.extend(s.spot_pools.changed().into_iter().map(Key::SpotPool));
     changed.extend(
@@ -503,7 +555,13 @@ pub(crate) fn step(s: &mut State, inputs: &BlockInputs) -> Vec<Effect> {
     }
     // 8. Every swap of the block, at one price.
     market::clear(s, &mut fx);
+    // 9. Every drop-token spot swap of the block, at one price per pool.
     spot::clear(s, &mut fx);
+    // 10. Every curated ART burn, mint, and secondary P2P buy of the block, cleared uniformly once
+    //     per block using entropy sourced from the unbiasable chain beacon (`State::last_beacon`)
+    //     mixed with the consensus view draw (`BlockInputs::seed`), never a block hash.
+    let art_entropy = crate::art::derive_beacon_entropy(&s.last_beacon, &inputs.seed);
+    crate::art::clear(s, &art_entropy, &mut fx);
     fx
 }
 
@@ -1013,6 +1071,32 @@ fn carry_out(
         TxBody::PoolPayPayable { business, payee } => {
             crate::biz::pay_payable(s, *business, *payee, fx)
         }
+        TxBody::ArtMint {
+            release,
+            count,
+            max_cost,
+        } => crate::art::mint(s, who, *release, *count, *max_cost),
+        TxBody::ArtBurn {
+            release,
+            serial,
+            min_proceeds,
+        } => crate::art::burn(s, who, *release, *serial, *min_proceeds),
+        TxBody::ArtTransfer {
+            release,
+            serial,
+            to,
+        } => crate::art::transfer(s, who, *release, *serial, *to, fx),
+        TxBody::ArtList {
+            release,
+            serial,
+            ask,
+        } => crate::art::list(s, who, *release, *serial, *ask, fx),
+        TxBody::ArtUnlist { release, serial } => crate::art::unlist(s, who, *release, *serial, fx),
+        TxBody::ArtBuy {
+            release,
+            serial,
+            max_price,
+        } => crate::art::buy(s, who, *release, *serial, *max_price),
         TxBody::SpotAddLiquidity {
             asset,
             mine_amount,
@@ -1271,6 +1355,7 @@ fn chain(
         ChainInput::PoolAdmin { business, call } => {
             crate::biz::admin(s, *business, item, call.as_ref().clone(), fx)?
         }
+        ChainInput::ArtAdmin { call } => crate::art::admin(s, call, fx)?,
         ChainInput::SpotCreatePool {
             asset,
             fee_bps,

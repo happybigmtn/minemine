@@ -5,7 +5,8 @@
 use commonware_cryptography::{ed25519, Signer as _};
 use mine_core::{hex, Json};
 use mine_kernel::{
-    keys::EVERY_SCOPE, AccountId, Asset, Authority, KeyGrant, Owner, OwnerChange, TxBody, MINE,
+    keys::{EVERY_SCOPE, MINE as SCOPE_MINE, PLAY, TIP, TRADE},
+    AccountId, Asset, Authority, KeyGrant, Owner, OwnerChange, TxBody, MINE,
 };
 use mine_node::{
     kcodec,
@@ -893,7 +894,18 @@ fn vectors() -> String {
     let pk = passkey.public();
     let account = wallet::passkey_account(&pk);
     let key = ed25519::PrivateKey::from_seed(77);
-    let call = grant([0x22; 32], 100 * MINE, 2 * MINE, 5_000);
+    let call = Call::Kernel(TxBody::Authorise {
+        by: Authority::AccountKey,
+        grant: KeyGrant {
+            key: AccountId([0x22; 32]),
+            // Frozen WALLET.md §10 test-vector call: pin the 0x0f base scope so adding
+            // vertical scopes (e.g. ART) to EVERY_SCOPE does not churn wallet.json.
+            scope: PLAY | SCOPE_MINE | TRADE | TIP,
+            limit: 100 * MINE,
+            tips: 2 * MINE,
+            expires: 5_000,
+        },
+    });
     let call_bytes = {
         // A transaction's bytes after the signer and the nonce, less the signature, are the call.
         let tx = Tx::sign(&chain_id, &key, 0, call.clone()).encode();

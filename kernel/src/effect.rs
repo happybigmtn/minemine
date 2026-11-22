@@ -200,6 +200,28 @@ pub enum Refusal {
     /// A market-maker guard rebalance violated published thresholds, cooldown, direction,
     /// inventory, or per-window budget bounds (`mm_guard.rs`, D-307).
     MmGuardBound,
+    /// No such curated ART release (`art.rs`).
+    ArtNoSuchRelease,
+    /// The ART release is paused or has not reached its `open_height`.
+    ArtReleaseClosed,
+    /// The ART release has reached its `max_mints` cumulative ceiling or active supply cap.
+    ArtSupplyCap,
+    /// No such serialized ART edition `(release, serial)`.
+    ArtNoSuchToken,
+    /// The ART edition has been permanently burned (tombstone, invariant `A3`).
+    ArtTokenBurned,
+    /// The ART edition is currently listed for P2P sale; unlist before transferring or burning.
+    ArtTokenListed,
+    /// The ART edition is not listed for P2P sale.
+    ArtTokenNotListed,
+    /// The ART edition already has a pending burn order in this block.
+    ArtTokenPending,
+    /// The 100-block P2P ask-change cooldown has not elapsed since the last listing.
+    ArtAskCooldown,
+    /// Buyer and seller are the same account or share a live owner key (invariant `A8`).
+    ArtSelfMatch,
+    /// The P2P buy bid `max_price` is below the token's active `ask_price`.
+    ArtBidTooLow,
 }
 
 /// Why a table's buy-ins went back in full.
@@ -881,6 +903,167 @@ pub enum Effect {
         step: u128,
         /// Eligible units after the close's activation.
         supply: Amount,
+    },
+    /// A curated ART release was admitted (`art.rs`).
+    ArtReleaseAdmitted {
+        /// The release id.
+        release_id: u32,
+        /// The artist receiving frozen royalties.
+        artist: AccountId,
+    },
+    /// A curated ART release was paused or unpaused for primary minting.
+    ArtReleasePaused {
+        /// The release id.
+        release_id: u32,
+        /// Whether primary minting is paused.
+        paused: bool,
+    },
+    /// An on-chain ART dependency library record was registered (awaiting chunks and seal).
+    ArtDependencyRegistered {
+        /// The dependency id.
+        dep_id: u32,
+    },
+    /// One immutable chunk of an on-chain ART dependency library was stored.
+    ArtDependencyChunkUploaded {
+        /// The dependency id.
+        dep_id: u32,
+        /// Zero-based chunk index.
+        chunk_index: u32,
+        /// Byte length of this chunk.
+        bytes: u32,
+    },
+    /// An on-chain ART dependency library was verified against its BLAKE3/SHA-256 digests and sealed permanently.
+    ArtDependencySealed {
+        /// The dependency id.
+        dep_id: u32,
+        /// Verified BLAKE3-256 digest of the stored bytes.
+        stored_blake3: [u8; 32],
+    },
+    /// An on-chain ART release script record was registered for a release (awaiting chunks and seal).
+    ArtReleaseScriptRegistered {
+        /// The release id.
+        release_id: u32,
+    },
+    /// One immutable chunk of an on-chain ART release bundle was stored.
+    ArtReleaseScriptChunkUploaded {
+        /// The release id.
+        release_id: u32,
+        /// Zero-based chunk index.
+        chunk_index: u32,
+        /// Byte length of this chunk.
+        bytes: u32,
+    },
+    /// An on-chain ART release bundle was verified against its digests and sealed permanently.
+    ArtReleaseScriptSealed {
+        /// The release id.
+        release_id: u32,
+        /// Verified BLAKE3-256 digest of the stored chunk stream.
+        stored_blake3: [u8; 32],
+        /// Canonical AR-02 manifest BLAKE3-256 code hash matching `ArtRelease::code_hash`.
+        code_hash_blake3: [u8; 32],
+    },
+    /// One or more ART editions minted during once-per-block uniform clearing.
+    ArtMinted {
+        /// The release id.
+        release_id: u32,
+        /// The buyer who minted.
+        buyer: AccountId,
+        /// The first serial assigned to this order.
+        first_serial: u32,
+        /// Number of editions minted (`1..=4`).
+        count: u8,
+        /// Base curve principal locked into `release.reserve`.
+        base_price: Amount,
+        /// Total mint fee (`artist_fee + pool_fee`).
+        total_fee: Amount,
+        /// Artist royalty accrued to frozen `K8` payable.
+        artist_fee: Amount,
+        /// Platform fee routed to the ART Business Pool (`BusinessId(4)`) vault.
+        pool_fee: Amount,
+        /// Gross MINE charged to the buyer (`base_price + total_fee`).
+        gross_cost: Amount,
+    },
+    /// An ART edition was permanently burned back to the bonding curve reserve.
+    ArtBurned {
+        /// The release id.
+        release_id: u32,
+        /// The retired serial.
+        serial: u32,
+        /// The account that burned the edition.
+        burner: AccountId,
+        /// Exact curve reserve principal released.
+        base_price: Amount,
+        /// Total burn fee (`artist_fee + pool_fee`).
+        total_fee: Amount,
+        /// Artist royalty accrued to frozen `K8` payable.
+        artist_fee: Amount,
+        /// Platform fee routed to the ART Business Pool (`BusinessId(4)`) vault.
+        pool_fee: Amount,
+        /// Net MINE credited to the burner (`base_price - total_fee`).
+        net_proceeds: Amount,
+    },
+    /// An ART edition transferred directly between accounts.
+    ArtTransferred {
+        /// The release id.
+        release_id: u32,
+        /// The edition serial.
+        serial: u32,
+        /// The previous owner.
+        from: AccountId,
+        /// The new owner.
+        to: AccountId,
+    },
+    /// An ART edition was listed for fixed-price P2P sale.
+    ArtListed {
+        /// The release id.
+        release_id: u32,
+        /// The edition serial.
+        serial: u32,
+        /// The listing seller.
+        seller: AccountId,
+        /// The fixed ask price in MINE.
+        ask: Amount,
+    },
+    /// An ART edition listing was cancelled by its owner.
+    ArtUnlisted {
+        /// The release id.
+        release_id: u32,
+        /// The edition serial.
+        serial: u32,
+        /// The owner who cancelled the listing.
+        seller: AccountId,
+    },
+    /// A secondary P2P ART sale cleared deterministically once per block.
+    ArtSold {
+        /// The release id.
+        release_id: u32,
+        /// The edition serial.
+        serial: u32,
+        /// The winning buyer.
+        buyer: AccountId,
+        /// The selling owner.
+        seller: AccountId,
+        /// The uniform/second-price clearing price in MINE.
+        clearing_price: Amount,
+        /// Total secondary fee (`artist_fee + pool_fee`).
+        total_fee: Amount,
+        /// Artist royalty accrued to frozen `K8` payable.
+        artist_fee: Amount,
+        /// Platform fee routed to the ART Business Pool (`BusinessId(4)`) vault.
+        pool_fee: Amount,
+        /// Net proceeds credited to the seller (`clearing_price - total_fee`).
+        seller_proceeds: Amount,
+    },
+    /// A queued ART mint, burn, or P2P buy order did not clear in the block's batch and was refunded.
+    ArtOrderUnmet {
+        /// The release id.
+        release_id: u32,
+        /// The token serial (`0` for mint orders).
+        serial: u32,
+        /// The account whose order did not clear.
+        account: AccountId,
+        /// Escrowed MINE refunded whole (`0` for burn orders).
+        refunded: Amount,
     },
     /// A drop-token spot pool was created (`spot.rs`).
     SpotPoolCreated {

@@ -1,6 +1,6 @@
 [package]
 name = "mine-poker"
-description = "Heads-up Hold'em privacy/settlement harness (POKER-HEADSUP): deterministic NLHE rules, the Keys/Shuffle/Holes/betting/Showdown phase machine, and the transcript codec."
+description = "Heads-up Hold'em privacy/settlement engine (POKER-HEADSUP): deterministic NLHE rules, the Keys/Shuffle/Holes/betting/Showdown phase machine with real BLS12-381 Bayer-Groth shuffle proofs, and the transcript codec."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -12,11 +12,10 @@ mine-poker-crypto.workspace = true
 sha3.workspace = true
 
 [features]
-# The toy shuffle backend, forwarded for tests only — the crypto crate's own gate keeps it out
-# of every release build.
+# Retained for PS09 release-absence matrix wiring; the shuffle backend itself is always real.
 toy = ["mine-poker-crypto/toy"]
 
 [dev-dependencies]
-mine-poker-crypto = { workspace = true, features = ["toy", "prover"] }
+mine-poker-crypto = { workspace = true, features = ["prover"] }
 proptest.workspace = true
 rs_poker = { version = "5.1.0", default-features = false }

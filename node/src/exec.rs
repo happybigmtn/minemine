@@ -417,6 +417,16 @@ fn kernel_key(key: &KernelKey) -> Vec<u8> {
             rest.extend_from_slice(&m.to_be_bytes());
             biz_key(*b, b'm', &rest)
         }
+        KernelKey::ArtRelease(release_id) => art_release_key(*release_id),
+        KernelKey::ArtToken(release_id, serial) => art_token_key(*release_id, *serial),
+        KernelKey::ArtReleaseScript(release_id) => art_release_script_key(*release_id),
+        KernelKey::ArtReleaseScriptChunk(release_id, chunk_index) => {
+            art_release_script_chunk_key(*release_id, *chunk_index)
+        }
+        KernelKey::ArtDependency(dep_id) => art_dependency_key(*dep_id),
+        KernelKey::ArtDependencyChunk(dep_id, chunk_index) => {
+            art_dependency_chunk_key(*dep_id, *chunk_index)
+        }
         KernelKey::SpotPool(a) => spot_key(*a, b'p', &[]),
         KernelKey::SpotLp(a, id) => spot_key(*a, b'l', &id.0),
         KernelKey::SpotLimit(a, id) => spot_key(*a, b'o', &id.0),
@@ -425,9 +435,69 @@ fn kernel_key(key: &KernelKey) -> Vec<u8> {
     }
 }
 
+/// The key of an ART release leaf (`ka\x01<release_id:be4>`, 7 bytes; disjoint from 34-byte
+/// `ka<account>` account leaves and matching `services/art-ledger/src/leaves.rs`).
+pub fn art_release_key(release_id: u32) -> Vec<u8> {
+    let mut k = Vec::with_capacity(7);
+    k.extend_from_slice(b"ka");
+    k.push(0x01);
+    k.extend_from_slice(&release_id.to_be_bytes());
+    k
+}
+
+/// The key of an ART token leaf (`ka\x02<release_id:be4><serial:be4>`, 11 bytes; matching
+/// `services/art-ledger/src/leaves.rs`).
+pub fn art_token_key(release_id: u32, serial: u32) -> Vec<u8> {
+    let mut k = Vec::with_capacity(11);
+    k.extend_from_slice(b"ka");
+    k.push(0x02);
+    k.extend_from_slice(&release_id.to_be_bytes());
+    k.extend_from_slice(&serial.to_be_bytes());
+    k
+}
+
+/// The key of an on-chain ART release script metadata leaf (`ka\x04<release_id:be4>`, 7 bytes).
+pub fn art_release_script_key(release_id: u32) -> Vec<u8> {
+    let mut k = Vec::with_capacity(7);
+    k.extend_from_slice(b"ka");
+    k.push(0x04);
+    k.extend_from_slice(&release_id.to_be_bytes());
+    k
+}
+
+/// The key of one chunk of an on-chain ART release script (`ka\x05<release_id:be4><chunk:be4>`, 11 bytes).
+pub fn art_release_script_chunk_key(release_id: u32, chunk_index: u32) -> Vec<u8> {
+    let mut k = Vec::with_capacity(11);
+    k.extend_from_slice(b"ka");
+    k.push(0x05);
+    k.extend_from_slice(&release_id.to_be_bytes());
+    k.extend_from_slice(&chunk_index.to_be_bytes());
+    k
+}
+
+/// The key of an on-chain ART dependency leaf (`ka\x06<dep_id:be4>`, 7 bytes).
+pub fn art_dependency_key(dep_id: u32) -> Vec<u8> {
+    let mut k = Vec::with_capacity(7);
+    k.extend_from_slice(b"ka");
+    k.push(0x06);
+    k.extend_from_slice(&dep_id.to_be_bytes());
+    k
+}
+
+/// The key of one chunk of an on-chain ART dependency (`ka\x07<dep_id:be4><chunk:be4>`, 11 bytes).
+pub fn art_dependency_chunk_key(dep_id: u32, chunk_index: u32) -> Vec<u8> {
+    let mut k = Vec::with_capacity(11);
+    k.extend_from_slice(b"ka");
+    k.push(0x07);
+    k.extend_from_slice(&dep_id.to_be_bytes());
+    k.extend_from_slice(&chunk_index.to_be_bytes());
+    k
+}
+
 /// The key of a drop-token spot market leaf: `kS`, a 5-byte asset tag (`0` + four zero bytes for
 /// `Edge`, `1` + big-endian `BusinessId` for `Biz`), a kind byte (`p` pool, `l` LP shares, `o`
-/// resting limit order), and the leaf's own key.
+/// resting limit order), and the leaf's own key. Disjoint on byte 2 (`0`/`1`) from PERP `ku`
+/// leaves (`b'm'`/`b'p'`/`b'i'`).
 pub fn spot_key(asset: mine_kernel::SpotAsset, kind: u8, rest: &[u8]) -> Vec<u8> {
     let mut k = b"kS".to_vec();
     match asset {
@@ -534,6 +604,27 @@ fn kernel_leaf(k: &Kernel, key: &KernelKey) -> Option<Vec<u8>> {
             .get(&(*m, *c, *sb, *bound, *n))
             .map(kcodec::perp_open),
         KernelKey::BizMatch(b, p, m) => k.biz_matches.get(&(*b, *p, *m)).map(kcodec::biz_match),
+        KernelKey::ArtRelease(release_id) => {
+            k.art_releases.get(release_id).map(kcodec::art_release)
+        }
+        KernelKey::ArtToken(release_id, serial) => k
+            .art_tokens
+            .get(&(*release_id, *serial))
+            .map(kcodec::art_token),
+        KernelKey::ArtReleaseScript(release_id) => k
+            .art_release_scripts
+            .get(release_id)
+            .map(kcodec::art_release_script),
+        KernelKey::ArtReleaseScriptChunk(release_id, chunk_index) => k
+            .art_release_script_chunks
+            .get(&(*release_id, *chunk_index))
+            .cloned(),
+        KernelKey::ArtDependency(dep_id) => {
+            k.art_dependencies.get(dep_id).map(kcodec::art_dependency)
+        }
+        KernelKey::ArtDependencyChunk(dep_id, chunk_index) => {
+            k.art_dep_chunks.get(&(*dep_id, *chunk_index)).cloned()
+        }
         KernelKey::SpotPool(a) => k.spot_pools.get(a).map(kcodec::spot_pool),
         KernelKey::SpotLp(a, id) => k.spot_lp.get(&(*a, *id)).map(|v| kcodec::amount_leaf(*v)),
         KernelKey::SpotLimit(a, id) => k.spot_limits.get(&(*a, *id)).map(kcodec::spot_limit),
@@ -777,6 +868,10 @@ fn chain_input(w: &mut Writer, input: &ChainInput) {
             kcodec::mm_venue(w, *venue);
             w.u128(*max_mine);
         }
+        ChainInput::ArtAdmin { call } => {
+            w.u8(14);
+            kcodec::art_admin(w, call);
+        }
     }
 }
 
@@ -829,6 +924,9 @@ fn read_chain_input(r: &mut Reader<'_>) -> Option<ChainInput> {
         13 => ChainInput::MmRebalance {
             venue: kcodec::read_mm_venue(r)?,
             max_mine: r.u128()?,
+        },
+        14 => ChainInput::ArtAdmin {
+            call: kcodec::read_art_admin(r)?,
         },
         _ => return None,
     })
@@ -1209,10 +1307,10 @@ impl Chain {
             }
             Call::Kernel(TxBody::AddOwner { .. }) => return Err("node/bare-add-owner"),
             Call::Enter { pinned, .. } if *pinned != self.config.rules_hash => {
-                return Err("node/pinned-other-rules")
+                return Err("node/pinned-other-rules");
             }
             Call::AddOwner { expires, .. } if *expires < height => {
-                return Err("wallet/AcceptExpired")
+                return Err("wallet/AcceptExpired");
             }
             Call::Kernel(body) => Some(body.clone()),
             Call::AddOwner { owner, .. } => Some(TxBody::AddOwner { owner: *owner }),
@@ -1564,6 +1662,37 @@ impl Chain {
             (biz_key(*b, b'm', &rest), kcodec::biz_match(m))
         }));
         out.extend(
+            k.art_releases
+                .iter()
+                .map(|(id, rel)| (art_release_key(*id), kcodec::art_release(rel))),
+        );
+        out.extend(
+            k.art_tokens
+                .iter()
+                .map(|((rel, ser), tok)| (art_token_key(*rel, *ser), kcodec::art_token(tok))),
+        );
+        out.extend(k.art_release_scripts.iter().map(|(id, script)| {
+            (
+                art_release_script_key(*id),
+                kcodec::art_release_script(script),
+            )
+        }));
+        out.extend(
+            k.art_release_script_chunks
+                .iter()
+                .map(|((rel, idx), chunk)| {
+                    (art_release_script_chunk_key(*rel, *idx), chunk.clone())
+                }),
+        );
+        out.extend(
+            k.art_dependencies
+                .iter()
+                .map(|(id, dep)| (art_dependency_key(*id), kcodec::art_dependency(dep))),
+        );
+        out.extend(k.art_dep_chunks.iter().map(|((dep_id, idx), chunk)| {
+            (art_dependency_chunk_key(*dep_id, *idx), chunk.clone())
+        }));
+        out.extend(
             k.spot_pools
                 .iter()
                 .map(|(a, p)| (spot_key(*a, b'p', &[]), kcodec::spot_pool(p))),
@@ -1646,7 +1775,36 @@ impl Chain {
         let k = &self.kernel;
         let account = |rest: &[u8]| -> Option<AccountId> { Some(AccountId(rest.try_into().ok()?)) };
         match key {
-            [b'k', b'a', rest @ ..] => k.accounts.get(&account(rest)?).map(kcodec::account),
+            [b'k', b'a', rest @ ..] if rest.len() == 32 => {
+                k.accounts.get(&account(rest)?).map(kcodec::account)
+            }
+            [b'k', b'a', 0x01, rest @ ..] if rest.len() == 4 => k
+                .art_releases
+                .get(&u32::from_be_bytes(rest.try_into().ok()?))
+                .map(kcodec::art_release),
+            [b'k', b'a', 0x02, rest @ ..] if rest.len() == 8 => {
+                let rel = u32::from_be_bytes(rest[..4].try_into().ok()?);
+                let ser = u32::from_be_bytes(rest[4..].try_into().ok()?);
+                k.art_tokens.get(&(rel, ser)).map(kcodec::art_token)
+            }
+            [b'k', b'a', 0x04, rest @ ..] if rest.len() == 4 => k
+                .art_release_scripts
+                .get(&u32::from_be_bytes(rest.try_into().ok()?))
+                .map(kcodec::art_release_script),
+            [b'k', b'a', 0x05, rest @ ..] if rest.len() == 8 => {
+                let rel = u32::from_be_bytes(rest[..4].try_into().ok()?);
+                let idx = u32::from_be_bytes(rest[4..].try_into().ok()?);
+                k.art_release_script_chunks.get(&(rel, idx)).cloned()
+            }
+            [b'k', b'a', 0x06, rest @ ..] if rest.len() == 4 => k
+                .art_dependencies
+                .get(&u32::from_be_bytes(rest.try_into().ok()?))
+                .map(kcodec::art_dependency),
+            [b'k', b'a', 0x07, rest @ ..] if rest.len() == 8 => {
+                let dep_id = u32::from_be_bytes(rest[..4].try_into().ok()?);
+                let idx = u32::from_be_bytes(rest[4..].try_into().ok()?);
+                k.art_dep_chunks.get(&(dep_id, idx)).cloned()
+            }
             [b'k', b's', rest @ ..] => k.stakes.get(&account(rest)?).map(kcodec::stake),
             [b'k', b'm', rest @ ..] if rest.len() == 40 => {
                 let epoch = u64::from_be_bytes(rest[..8].try_into().ok()?);
@@ -2720,7 +2878,7 @@ impl Chain {
         for effect in &effects {
             match effect {
                 Effect::BlockRefused(why) => {
-                    return Err(format!("the kernel refused the block: {why:?}"))
+                    return Err(format!("the kernel refused the block: {why:?}"));
                 }
                 Effect::Refused { item, why } => {
                     refused.insert(*item as usize, format!("kernel/{why:?}"));

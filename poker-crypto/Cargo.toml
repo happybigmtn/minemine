@@ -1,6 +1,6 @@
 [package]
 name = "mine-poker-crypto"
-description = "BLS12-381 primitives for the heads-up Hold'em privacy harness (POKER-HEADSUP): canonical G1/Fr codecs, key shares with proof of possession, the canonical deck, decryption tokens with DLEQ, transcript binding — real, deterministic, bounded; the shuffle backend is toy-gated behind the spec's qualification fence."
+description = "BLS12-381 primitives for heads-up Hold'em (POKER-HEADSUP): canonical G1/Fr codecs, key shares with proof of possession, the canonical deck, decryption tokens with DLEQ, transcript binding, and a zero-knowledge Bayer-Groth permutation-plus-rerandomisation shuffle argument over Commonware 2026.10.0."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -10,14 +10,16 @@ publish.workspace = true
 commonware-codec.workspace = true
 commonware-cryptography.workspace = true
 commonware-math.workspace = true
+commonware-parallel.workspace = true
 sha3.workspace = true
 
 [features]
 default = []
 prover = []
+# Retained strictly for PS09 release-absence verification; the shuffle backend itself is always
+# the real zero-knowledge Bayer-Groth verifier and never accepts disclosed-witness toy proofs.
 toy = ["prover"]
 
-# The test suite exercises the prover paths and the toy shuffle backend; a package's own
-# dev-dependency is what turns its features on for `cargo test -p mine-poker-crypto`.
+# The test suite exercises the real prover and verifier paths with zero toy backend required.
 [dev-dependencies]
-mine-poker-crypto = { path = ".", features = ["toy", "prover"] }
+mine-poker-crypto = { path = ".", features = ["prover"] }

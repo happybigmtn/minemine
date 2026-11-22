@@ -332,7 +332,9 @@ pub fn state_from_json(j: &Json) -> Option<HandState> {
         .iter()
         .map(|p| match p {
             Json::Null => Some(None),
-            Json::Str(s) => Some(group::point_decode(&crate::hand::unhex(s).ok()?).ok()),
+            Json::Str(s) => Some(Some(
+                group::point_decode(&crate::hand::unhex(s).ok()?).ok()?,
+            )),
             _ => None,
         })
         .collect::<Option<Vec<_>>>()?;
@@ -371,9 +373,9 @@ pub fn state_from_json(j: &Json) -> Option<HandState> {
             return None;
         }
     }
-    let bets = match j.get("bets")? {
-        Json::Null => None,
-        b => Some(Round {
+    let bets = match j.get("bets") {
+        None | Some(Json::Null) => None,
+        Some(b) => Some(Round {
             bet: chips2(b.get("bet")?)?,
             stack: chips2(b.get("stack")?)?,
             folded: {

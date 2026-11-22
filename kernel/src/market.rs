@@ -163,6 +163,10 @@ pub(crate) fn beacon(s: &mut State, b: &Beacon, effects: &mut Vec<Effect>) -> Re
         return Err(Refusal::BadBeacon);
     }
     s.bank.traded_epoch = b.epoch + 1;
+    // Record the unbiasable VDF chain beacon so on-chain ART seed derivation (`art::clear`)
+    // draws from the same chain beacon MINE uses, even when `params.forward.on()` skips the
+    // legacy Ember bank trade below.
+    s.last_beacon = b.value;
     // A day's payment lands at an hour nobody knew (bytes 17 and 18).
     if s.revenue.pending && s.revenue.pay_epoch == 0 {
         let hour = u16::from_be_bytes([b.value[17], b.value[18]]) as u64 % s.params.day_epochs;

@@ -28,6 +28,7 @@ fn covered_by(why: Refusal) -> (&'static str, &'static str) {
     const BIZ: &str = "rules_biz.rs";
     const SPOT: &str = "rules_spot.rs";
     const PERP: &str = "rules_perp.rs";
+    const ART: &str = "rules_art.rs";
     match why {
         Refusal::WrongHeight => (ACCOUNTS, "a_block_with_the_wrong_height_is_refused_whole"),
         Refusal::TimeWentBack => (ACCOUNTS, "a_block_whose_time_went_back_is_refused_whole"),
@@ -271,12 +272,23 @@ fn covered_by(why: Refusal) -> (&'static str, &'static str) {
             "trade_split.rs",
             "mm_guard_respects_thresholds_cooldown_and_window_budget_caps",
         ),
+        Refusal::ArtNoSuchRelease => (ART, "art_refusals_cover_every_guard_atomically"),
+        Refusal::ArtReleaseClosed => (ART, "art_refusals_cover_every_guard_atomically"),
+        Refusal::ArtSupplyCap => (ART, "art_refusals_cover_every_guard_atomically"),
+        Refusal::ArtNoSuchToken => (ART, "art_refusals_cover_every_guard_atomically"),
+        Refusal::ArtTokenBurned => (ART, "art_refusals_cover_every_guard_atomically"),
+        Refusal::ArtTokenListed => (ART, "art_refusals_cover_every_guard_atomically"),
+        Refusal::ArtTokenNotListed => (ART, "art_refusals_cover_every_guard_atomically"),
+        Refusal::ArtTokenPending => (ART, "art_refusals_cover_every_guard_atomically"),
+        Refusal::ArtAskCooldown => (ART, "art_refusals_cover_every_guard_atomically"),
+        Refusal::ArtSelfMatch => (ART, "art_refusals_cover_every_guard_atomically"),
+        Refusal::ArtBidTooLow => (ART, "art_refusals_cover_every_guard_atomically"),
     }
 }
 
 /// Every refusal. `covered_by` keeps this honest: a variant missing here is still a compile error
 /// there, and the count below is checked against the kernel's own source.
-const ALL: [Refusal; 86] = [
+const ALL: [Refusal; 97] = [
     Refusal::WrongHeight,
     Refusal::TimeWentBack,
     Refusal::NoAccount,
@@ -363,6 +375,17 @@ const ALL: [Refusal; 86] = [
     Refusal::PerpShut,
     Refusal::PerpTerms,
     Refusal::MmGuardBound,
+    Refusal::ArtNoSuchRelease,
+    Refusal::ArtReleaseClosed,
+    Refusal::ArtSupplyCap,
+    Refusal::ArtNoSuchToken,
+    Refusal::ArtTokenBurned,
+    Refusal::ArtTokenListed,
+    Refusal::ArtTokenNotListed,
+    Refusal::ArtTokenPending,
+    Refusal::ArtAskCooldown,
+    Refusal::ArtSelfMatch,
+    Refusal::ArtBidTooLow,
 ];
 
 /// The text of one test function in a test file: from its `fn` line to the next line that is a

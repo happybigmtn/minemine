@@ -144,6 +144,42 @@ fn leaves_that_differ(before: &State, after: &State) -> BTreeSet<Key> {
         keys.insert(Key::Hearth);
     }
     differing(
+        &before.art_releases,
+        &after.art_releases,
+        Key::ArtRelease,
+        &mut keys,
+    );
+    differing(
+        &before.art_tokens,
+        &after.art_tokens,
+        |(r, s)| Key::ArtToken(r, s),
+        &mut keys,
+    );
+    differing(
+        &before.art_release_scripts,
+        &after.art_release_scripts,
+        Key::ArtReleaseScript,
+        &mut keys,
+    );
+    differing(
+        &before.art_release_script_chunks,
+        &after.art_release_script_chunks,
+        |(r, idx)| Key::ArtReleaseScriptChunk(r, idx),
+        &mut keys,
+    );
+    differing(
+        &before.art_dependencies,
+        &after.art_dependencies,
+        Key::ArtDependency,
+        &mut keys,
+    );
+    differing(
+        &before.art_dep_chunks,
+        &after.art_dep_chunks,
+        |(d, idx)| Key::ArtDependencyChunk(d, idx),
+        &mut keys,
+    );
+    differing(
         &before.spot_pools,
         &after.spot_pools,
         Key::SpotPool,
@@ -192,6 +228,12 @@ fn leaves_that_differ(before: &State, after: &State) -> BTreeSet<Key> {
     rest.house_pools = before.house_pools.clone();
     rest.house_days = before.house_days.clone();
     rest.hearth = before.hearth;
+    rest.art_releases = before.art_releases.clone();
+    rest.art_tokens = before.art_tokens.clone();
+    rest.art_release_scripts = before.art_release_scripts.clone();
+    rest.art_release_script_chunks = before.art_release_script_chunks.clone();
+    rest.art_dependencies = before.art_dependencies.clone();
+    rest.art_dep_chunks = before.art_dep_chunks.clone();
     rest.spot_pools = before.spot_pools.clone();
     rest.spot_lp = before.spot_lp.clone();
     rest.spot_limits = before.spot_limits.clone();

@@ -32,7 +32,15 @@ fn challenge(ctx: &Hash, seat: u8, y: &G1, r: &G1) -> Scalar {
 }
 
 /// Verify `pub_`'s proof of possession under the hand's `h0` for `seat`. Fails closed.
+///
+/// # Errors
+///
+/// Returns an error if `pub_` or `pop.r` is the point at infinity or the Schnorr verification
+/// equation fails.
 pub fn verify_pop(ctx: &Hash, seat: u8, pub_: &G1, pop: &Pop) -> Result<(), String> {
+    if group::is_zero(pub_) || group::is_zero(&pop.r) {
+        return Err("proof of possession point cannot be the point at infinity".into());
+    }
     let c = challenge(ctx, seat, pub_, &pop.r);
     // z·G == R + c·Y
     if group::point_eq(
@@ -68,10 +76,11 @@ pub fn pop_encode(pop: &Pop) -> Vec<u8> {
 #[cfg(feature = "prover")]
 pub fn prove_pop(ctx: &Hash, seat: u8, x: &Scalar) -> Pop {
     let y = group::mul(&group::generator(), x);
+    let x_b = group::ZeroizingBytes(group::scalar_encode(x));
     for ctr in 0u64.. {
         let k = group::scalar_map(
             b"draupnir/poker/pop/nonce/v1",
-            &crate::ctx::keccak(&[&group::scalar_encode(x), ctx, &[seat], &ctr.to_be_bytes()]),
+            &crate::ctx::keccak(&[&x_b.0, ctx, &[seat], &ctr.to_be_bytes()]),
         );
         if k == group::scalar_zero() {
             continue;
@@ -84,13 +93,24 @@ pub fn prove_pop(ctx: &Hash, seat: u8, x: &Scalar) -> Pop {
     unreachable!("the counter space is unbounded")
 }
 
-/// A seat's key material for a test or a client: `x` secret, `y = x·G` public. Deriving `x`
-/// from a seed keeps tests deterministic.
+/// A seat's key material for a test or a client: non-zero `x` secret, non-infinity `y = x·G`
+/// public. Deriving `x` from a seed keeps tests deterministic.
 #[cfg(feature = "prover")]
 pub fn share_from_seed(ctx: &Hash, seat: u8) -> (Scalar, G1) {
-    let x = group::scalar_map(
-        b"draupnir/poker/secret/v1",
-        &crate::ctx::keccak(&[ctx, b"secret", &[seat]]),
-    );
+    const DST_SECRET: &[u8] = b"draupnir/poker/secret/v1";
+    let base = crate::ctx::keccak(&[ctx, b"secret", &[seat]]);
+    let mut x = group::scalar_map(DST_SECRET, &base);
+    if x == group::scalar_zero() {
+        for ctr in 1u64.. {
+            let retry = group::scalar_map(
+                DST_SECRET,
+                &crate::ctx::keccak(&[&base, &ctr.to_be_bytes()]),
+            );
+            if retry != group::scalar_zero() {
+                x = retry;
+                break;
+            }
+        }
+    }
     (x.clone(), group::mul(&group::generator(), &x))
 }

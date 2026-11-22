@@ -1060,6 +1060,24 @@ pub struct State {
     pub perp_open: Map<crate::perp::OpenKey, ()>,
     /// Rake attribution running sums and records, by pool, product and match (RAKE §5.3).
     pub biz_matches: Map<(BusinessId, ProductId, u64), crate::biz::MatchRake>,
+    /// Curated ART releases (`art.rs`), by `release_id` (`kcodec` namespace `ka\x01`).
+    pub art_releases: Map<u32, crate::art::ArtRelease>,
+    /// Serialized ART editions (live and permanently burned tombstones), by `(release_id, serial)` (`ka\x02`).
+    pub art_tokens: Map<(u32, u32), crate::art::ArtToken>,
+    /// On-chain immutable ART release script manifests & metadata, by `release_id` (`ka\x04`).
+    pub art_release_scripts: Map<u32, crate::art::ArtReleaseScript>,
+    /// Chunked on-chain ART release bundle bytes, by `(release_id, chunk_index)` (`ka\x05`).
+    pub art_release_script_chunks: Map<(u32, u32), Vec<u8>>,
+    /// On-chain immutable ART dependency registry metadata (Art Blocks pattern), by `dep_id` (`ka\x06`).
+    pub art_dependencies: Map<u32, crate::art::ArtDependency>,
+    /// Chunked on-chain ART dependency library bytes, by `(dep_id, chunk_index)` (`ka\x07`).
+    pub art_dep_chunks: Map<(u32, u32), Vec<u8>>,
+    /// Pending in-block ART mint orders cleared uniformly at block end. Empty between blocks.
+    pub art_mint_batch: Vec<crate::art::ArtMintOrder>,
+    /// Pending in-block ART burn orders cleared uniformly at block end. Empty between blocks.
+    pub art_burn_batch: Vec<crate::art::ArtBurnOrder>,
+    /// Pending in-block secondary P2P ART buy bids cleared at block end. Empty between blocks.
+    pub art_buy_batch: Vec<crate::art::ArtBuyOrder>,
     /// Drop-token spot AMM pools, by asset (`spot.rs`).
     pub spot_pools: Map<crate::types::SpotAsset, crate::spot::SpotPool>,
     /// Spot LP redemption shares, by asset and account (`spot.rs`).
@@ -1070,6 +1088,10 @@ pub struct State {
     pub spot_batch: Vec<crate::spot::SpotOrder>,
     /// Rule-bound market-maker rebalancing guard state (`mm_guard.rs`, D-307; leaf `kG`).
     pub mm_guard: crate::mm_guard::MmGuardState,
+    /// Latest accepted unbiasable VDF chain beacon (`Beacon::value`, updated by `market::beacon`).
+    /// Sourced from the same hourly VDF beacon MINE uses (`docs/build/MINING.md` §5), never a
+    /// producer-biasable block hash; mixed into ART edition seed derivation (`art::clear`).
+    pub last_beacon: [u8; 32],
 }
 
 impl State {
@@ -1191,11 +1213,21 @@ impl State {
             perp_positions: Map::new(),
             perp_open: Map::new(),
             biz_matches: Map::new(),
+            art_releases: Map::new(),
+            art_tokens: Map::new(),
+            art_release_scripts: Map::new(),
+            art_release_script_chunks: Map::new(),
+            art_dependencies: Map::new(),
+            art_dep_chunks: Map::new(),
+            art_mint_batch: Vec::new(),
+            art_burn_batch: Vec::new(),
+            art_buy_batch: Vec::new(),
             spot_pools: Map::new(),
             spot_lp: Map::new(),
             spot_limits: Map::new(),
             spot_batch: Vec::new(),
             mm_guard: crate::mm_guard::MmGuardState::default(),
+            last_beacon: [0; 32],
             params,
         };
         crate::forward::genesis(&mut state);
