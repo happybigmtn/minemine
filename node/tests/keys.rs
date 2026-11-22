@@ -84,7 +84,16 @@ fn by(
     } else {
         0
     };
-    Tx::sign_for(&sim.chain.config.chain_id, a, session, nonce, call)
+    if call.requires_until() {
+        let until = sim
+            .chain
+            .head
+            .height
+            .saturating_add(mine_node::types::MAX_TX_LIFE_BLOCKS);
+        Tx::sign_for_until(&sim.chain.config.chain_id, a, session, nonce, until, call)
+    } else {
+        Tx::sign_for(&sim.chain.config.chain_id, a, session, nonce, call)
+    }
 }
 
 fn whys(sim: &mut Sim, txs: Vec<Tx>) -> Vec<String> {

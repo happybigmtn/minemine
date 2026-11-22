@@ -317,10 +317,22 @@ fn taps(play: GameId, view: &Json, me: usize, variant: usize) -> Taps {
 /// A heat played from a page; returns what the page was paid. `variant` changes the page's
 /// choices, so that some heat of each table pays it.
 fn a_page_plays(play: GameId, variant: usize) -> u128 {
-    let mut world = World::new(local());
+    let mut cfg = local();
+    cfg.start_ms += (variant as u64) * 1_000;
+    let mut world = World::new(cfg);
     let key = world.sim.local.player_key(0);
     let mut page = Page::new(&world.anchor(), &key_hex(&key)).unwrap();
     page.describe(&world.description().canonical()).unwrap();
+    let init = block_message(
+        &world.step(Vec::new(), true),
+        &Subscription {
+            on: true,
+            full: true,
+            watch: page.0.watch(),
+            ..Subscription::default()
+        },
+    );
+    page.block(&init.canonical());
     let seats = if play == SKILL_BLACKJACK
         || play == SKILL_HOLD_THE_LINE
         || play == SKILL_SPRINT

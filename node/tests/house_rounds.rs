@@ -590,10 +590,14 @@ fn a_refused_book_never_lowers_its_shared_rounds_exposure() {
     let mut txs = sim.sign(vec![(&a, book(POOL, &[(0, 10 * MINE)]))]);
     let hedge = book(POOL, &[(1, 10 * MINE)]);
     let nonce = sim.chain.next_nonce(&key_of(&b.public_key()), None, &hedge);
-    txs.push(mine_node::types::Tx::sign(
+    txs.push(mine_node::types::Tx::sign_until(
         &sim.chain.config.chain_id,
         &b,
         nonce + 7,
+        sim.chain
+            .head
+            .height
+            .saturating_add(mine_node::types::MAX_TX_LIFE_BLOCKS),
         hedge,
     ));
     txs.extend(sim.sign(vec![(&c, book(POOL, &[(0, 10 * MINE)]))]));

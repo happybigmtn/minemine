@@ -49,9 +49,17 @@ pub const SESSION_MARK: u8 = 0x20;
 
 /// The byte that says a transaction carries the last height it may land at, where a call's tag
 /// would be, after a session key or an owner's proof: the height's 8 bytes follow, and then the
-/// call. No call has this tag. A transaction without it may land at any height, as before
-/// (`docs/build/HOUSE-API.md`, "Valid until"; the proofs and keys review of 2026-11-15).
+/// call. No call has this tag. Mandatory and bounded by [`MAX_TX_LIFE_BLOCKS`] on all money-moving
+/// and ownership-changing calls (`AUD-12`, `OPEN.md` #62).
 pub const UNTIL_MARK: u8 = 0x22;
+
+/// Maximum future block horizon (`until - height`) permitted on money-moving and ownership calls
+/// (`AUD-12`). At 200 ms/block, 1,500 blocks ≈ 5 minutes: bounds delayed gateway replay while
+/// fitting interactive browser/passkey signing (`TX_LIFE_BLOCKS = 100`, `PLAY_LIFE_BLOCKS = 30`),
+/// session-key transactions, and multi-minute table buy-ins. Non-money-moving calls such as
+/// `Call::Answer` (`proof-relay` presigned mining bundles spanning a 20-minute proving window)
+/// and `Call::Play` (poker/table actions) do not require `UNTIL_MARK`.
+pub const MAX_TX_LIFE_BLOCKS: u64 = 1_500;
 
 /// The fewest bytes a transaction is: signer, nonce, a one-byte call and the signature.
 pub const MIN_TX_BYTES: usize = 32 + 8 + 1 + 64;
@@ -242,6 +250,16 @@ impl Call {
             Call::Answer { .. } | Call::First { .. } => Lane::Answers,
             _ => Lane::Chain,
         }
+    }
+
+    /// Whether this call moves money or changes account ownership/keys and therefore MUST carry
+    /// a bounded [`UNTIL_MARK`] expiry height (`height <= until <= height + MAX_TX_LIFE_BLOCKS`)
+    /// under consensus (`AUD-12`).
+    pub fn requires_until(&self) -> bool {
+        matches!(
+            self,
+            Call::Kernel(_) | Call::Enter { .. } | Call::AddOwner { .. } | Call::HouseBet(_)
+        )
     }
 
     /// Whether the transaction's nonce is an account's or an operator's, and so must be the
@@ -682,10 +700,29 @@ impl Tx {
         w.0
     }
 
-    /// Whether the transaction may land in a block at `height`: it names no last height, or one
-    /// at or above it.
+    /// Validate the transaction's `until` expiry against `height` (`AUD-12`).
+    ///
+    /// Money-moving and ownership calls (`Call::requires_until`) MUST carry `UNTIL_MARK` with
+    /// `height <= until <= height + MAX_TX_LIFE_BLOCKS`. Other calls (`Call::Claim`,
+    /// `Call::Answer`, `Call::First`, `Call::Beacon`, `Call::Play`, `Call::HouseAct`,
+    /// `Call::HouseGlow`, `Call::Delay`, and operator governance) may omit `until`, and expire
+    /// if `until` is set and `height > until`.
+    pub fn check_until(&self, height: u64) -> Result<(), &'static str> {
+        match self.until {
+            Some(u) if height > u => Err("node/expired"),
+            Some(u)
+                if self.call.requires_until() && u > height.saturating_add(MAX_TX_LIFE_BLOCKS) =>
+            {
+                Err("node/until-too-far")
+            }
+            None if self.call.requires_until() => Err("node/missing-until"),
+            _ => Ok(()),
+        }
+    }
+
+    /// Whether the transaction may land in a block at `height`.
     pub fn live_at(&self, height: u64) -> bool {
-        self.until.is_none_or(|u| height <= u)
+        self.check_until(height).is_ok()
     }
 
     /// Sign a call with the account's own key, valid until `until` (the last height it may land
@@ -788,6 +825,49 @@ impl Tx {
         wallet::challenge(&Self::owner_bytes(chain_id, account, nonce, call))
     }
 
+    /// The WebAuthn challenge a passkey signs to send `call` for `account`, valid until `until`.
+    pub fn owner_challenge_until(
+        chain_id: &Hash,
+        account: &Key,
+        nonce: u64,
+        until: u64,
+        call: &Call,
+    ) -> [u8; 32] {
+        wallet::challenge(&Self::owner_bytes_until(
+            chain_id,
+            account,
+            nonce,
+            Some(until),
+            call,
+        ))
+    }
+
+    /// Sign a call for `account` as an owner that is a plain key, valid until `until`.
+    pub fn sign_owner_until(
+        chain_id: &Hash,
+        account: Key,
+        key: &ed25519::PrivateKey,
+        nonce: u64,
+        until: u64,
+        call: Call,
+    ) -> Tx {
+        let signature = key.sign(
+            OWNER_NAMESPACE,
+            &Self::owner_bytes_until(chain_id, &account, nonce, Some(until), &call),
+        );
+        Tx {
+            signer: account,
+            session: None,
+            owner: Some(Proof::Key {
+                pk: key_of(&key.public_key()),
+            }),
+            nonce,
+            until: Some(until),
+            call,
+            signature: signature.encode().to_vec(),
+        }
+    }
+
     /// Sign a call for `account` as an owner that is a plain key. `nonce` is the account's.
     pub fn sign_owner(
         chain_id: &Hash,
@@ -810,6 +890,30 @@ impl Tx {
             until: None,
             call,
             signature: signature.encode().to_vec(),
+        }
+    }
+
+    /// A call for `account` carrying a passkey's assertion over its challenge, valid until `until`.
+    pub fn with_assertion_until(
+        account: Key,
+        pk: wallet::PasskeyKey,
+        nonce: u64,
+        until: u64,
+        call: Call,
+        assertion: wallet::soft::Assertion,
+    ) -> Tx {
+        Tx {
+            signer: account,
+            session: None,
+            owner: Some(Proof::Passkey {
+                pk,
+                auth_data: assertion.auth_data,
+                client_data: assertion.client_data,
+            }),
+            nonce,
+            until: Some(until),
+            call,
+            signature: assertion.signature,
         }
     }
 

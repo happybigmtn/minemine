@@ -409,7 +409,19 @@ fn a_session_key_cannot_raise_a_round_it_did_not_open() {
         let call = book(CRAPS, &[(k::PASS, 10 * MINE)]);
         let tx = if key_opens {
             let nonce = sim.chain.next_nonce(&who.0, Some(&skey.0), &call);
-            Tx::sign_for(&sim.chain.config.chain_id, who.0, &session, nonce, call)
+            let until = sim
+                .chain
+                .head
+                .height
+                .saturating_add(mine_node::types::MAX_TX_LIFE_BLOCKS);
+            Tx::sign_for_until(
+                &sim.chain.config.chain_id,
+                who.0,
+                &session,
+                nonce,
+                until,
+                call,
+            )
         } else {
             sim.sign(vec![(&owner, call)]).remove(0)
         };
@@ -495,7 +507,23 @@ fn by_key(sim: &Sim, session: &ed25519::PrivateKey, call: Call) -> mine_node::ty
     let who = account(&sim.local.player_key(0));
     let skey = AccountId(key_of(&session.public_key()));
     let nonce = sim.chain.next_nonce(&who.0, Some(&skey.0), &call);
-    mine_node::types::Tx::sign_for(&sim.chain.config.chain_id, who.0, session, nonce, call)
+    if call.requires_until() {
+        let until = sim
+            .chain
+            .head
+            .height
+            .saturating_add(mine_node::types::MAX_TX_LIFE_BLOCKS);
+        mine_node::types::Tx::sign_for_until(
+            &sim.chain.config.chain_id,
+            who.0,
+            session,
+            nonce,
+            until,
+            call,
+        )
+    } else {
+        mine_node::types::Tx::sign_for(&sim.chain.config.chain_id, who.0, session, nonce, call)
+    }
 }
 
 /// A PASS of 10 MINE the session key opened, played to a point: its round and the step its
@@ -785,7 +813,19 @@ fn a_session_key_with_the_play_scope_may_take_from_the_hearth() {
     let before = sim.chain.kernel.accounts[&who].mine;
     let call = Call::Kernel(TxBody::HearthTake);
     let nonce = sim.chain.next_nonce(&who.0, Some(&skey.0), &call);
-    let tx = Tx::sign_for(&sim.chain.config.chain_id, who.0, &session, nonce, call);
+    let until = sim
+        .chain
+        .head
+        .height
+        .saturating_add(mine_node::types::MAX_TX_LIFE_BLOCKS);
+    let tx = Tx::sign_for_until(
+        &sim.chain.config.chain_id,
+        who.0,
+        &session,
+        nonce,
+        until,
+        call,
+    );
     let out = sim.block(200, vec![tx]);
     assert!(out.receipts[0].ok, "{}", out.receipts[0].why);
     assert_eq!(sim.chain.kernel.accounts[&who].mine, before + due);
@@ -845,12 +885,34 @@ fn a_transaction_past_its_last_height_is_refused_and_spends_nothing() {
         "its nonce is not spent"
     );
     assert_eq!(sim.chain.kernel.accounts[&to].mine, balance);
-    // The page's next transaction at that nonce, without a height, lands as before.
+    // Under AUD-12, a bare money-moving transaction without UNTIL_MARK is refused before its nonce counts.
+    let no_until = Tx::sign(&id, &from, nonce, pay(3 * MINE));
+    assert_eq!(no_until.until, None);
+    assert_eq!(
+        sim.chain.may_sign(&no_until),
+        Err("node/missing-until".into())
+    );
+    assert_eq!(sim.chain.carriable(&no_until), Err("node/missing-until"));
+    let out = sim.block(200, vec![no_until]);
+    assert_eq!(out.receipts[0].why, "node/missing-until");
+    assert_eq!(sim.chain.kernel.accounts[&who].nonce, nonce);
+    // An overly distant `until > height + MAX_TX_LIFE_BLOCKS` is also refused.
+    let too_far_height = sim.chain.head.height + 1 + mine_node::types::MAX_TX_LIFE_BLOCKS + 1;
+    let too_far = Tx::sign_until(&id, &from, nonce, too_far_height, pay(3 * MINE));
+    assert_eq!(
+        sim.chain.may_sign(&too_far),
+        Err("node/until-too-far".into())
+    );
+    assert_eq!(sim.chain.carriable(&too_far), Err("node/until-too-far"));
+    let out = sim.block(200, vec![too_far]);
+    assert_eq!(out.receipts[0].why, "node/until-too-far");
+    assert_eq!(sim.chain.kernel.accounts[&who].nonce, nonce);
+    // The page's next transaction at that nonce, with a bounded `until`, lands cleanly.
     let txs = sim.sign(vec![(&from, pay(3 * MINE))]);
-    assert_eq!(txs[0].until, None);
+    assert!(txs[0].until.is_some());
     assert!(sim.block(200, txs).receipts[0].ok);
     assert_eq!(sim.chain.kernel.accounts[&to].mine, balance + 3 * MINE);
-    // A nonce-0 call, a session key's: the same rule.
+    // A nonce-0 call, a session key's: the same expiry rule when `until` is set.
     let height = sim.chain.head.height;
     let act = Tx::sign_for_until(
         &id,
@@ -862,4 +924,17 @@ fn a_transaction_past_its_last_height_is_refused_and_spends_nothing() {
     );
     let out = sim.block(200, vec![act]);
     assert_eq!(out.receipts[0].why, "node/expired");
+    // Non-money-moving calls (e.g. mining Claim / Answer, proof-relay presigned bundles, Play) do NOT require `until`.
+    let claim = Tx::sign(
+        &id,
+        &from,
+        0,
+        Call::Claim {
+            minute: 0,
+            commitment: [0x11; 32],
+        },
+    );
+    assert!(claim.until.is_none());
+    assert!(claim.check_until(sim.chain.head.height + 1).is_ok());
+    assert_eq!(sim.chain.may_sign(&claim), Ok(()));
 }

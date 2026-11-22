@@ -43,7 +43,16 @@ fn transfer(to: Key, amount: u128) -> Call {
 }
 
 fn signed(sim: &Sim, key: &ed25519::PrivateKey, nonce: u64, call: Call) -> Tx {
-    Tx::sign(&sim.chain.config.chain_id, key, nonce, call)
+    if call.requires_until() {
+        let until = sim
+            .chain
+            .head
+            .height
+            .saturating_add(mine_node::types::MAX_TX_LIFE_BLOCKS);
+        Tx::sign_until(&sim.chain.config.chain_id, key, nonce, until, call)
+    } else {
+        Tx::sign(&sim.chain.config.chain_id, key, nonce, call)
+    }
 }
 
 /// A block of what the mempool picks, made final: the block's receipts by transaction.

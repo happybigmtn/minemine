@@ -315,6 +315,7 @@ pub struct Agent {
     chain_id: Hash,
     rules_hash: Hash,
     nonce: u64,
+    height: u64,
     seq: u64,
     pending: BTreeMap<String, Instant>,
     /// The game it asks for at the lobby; none takes the tier's rotation.
@@ -343,6 +344,7 @@ impl Agent {
             chain_id,
             rules_hash,
             nonce: 0,
+            height: 0,
             seq: 0,
             pending: BTreeMap::new(),
             game: None,
@@ -381,9 +383,16 @@ impl Agent {
         }
     }
 
-    /// Read the account's nonce from the gateway. A wrong answer costs a refused transaction.
+    /// Read the account's nonce and the gateway's head height. A wrong answer costs a refused transaction.
     pub fn sync_nonce(&mut self) {
         loop {
+            self.conn.send(Json::obj([("t", Json::from("describe"))]));
+            if let Some(desc) = self.conn.until("describe") {
+                self.height = int_field(&desc, "height").max(0) as u64;
+            } else {
+                self.reconnect();
+                continue;
+            }
             self.conn.send(Json::obj([
                 ("t", Json::from("account")),
                 ("address", Json::from(hex(&self.address))),
@@ -398,6 +407,15 @@ impl Agent {
         }
     }
 
+    fn tx_until(&self) -> u64 {
+        let h = self
+            .light
+            .as_ref()
+            .and_then(Light::height)
+            .unwrap_or(self.height);
+        h.saturating_add(mine_node::types::MAX_TX_LIFE_BLOCKS.min(500))
+    }
+
     /// Sign a call and send it. Returns its bytes' length.
     pub fn submit(&mut self, call: Call) -> usize {
         let nonce = if call.counted() {
@@ -406,7 +424,11 @@ impl Agent {
         } else {
             0
         };
-        let tx = Tx::sign(&self.chain_id, &self.key, nonce, call);
+        let tx = if call.requires_until() {
+            Tx::sign_until(&self.chain_id, &self.key, nonce, self.tx_until(), call)
+        } else {
+            Tx::sign(&self.chain_id, &self.key, nonce, call)
+        };
         let bytes = tx.encode();
         self.pending.insert(hex(tx.id().as_ref()), Instant::now());
         self.conn.send(Json::obj([
@@ -423,7 +445,13 @@ impl Agent {
     pub fn kernel(&mut self, body: TxBody) -> bool {
         self.sync_nonce();
         self.conn.send(Json::obj([("t", Json::from("sub"))]));
-        let tx = Tx::sign(&self.chain_id, &self.key, self.nonce, Call::Kernel(body));
+        let tx = Tx::sign_until(
+            &self.chain_id,
+            &self.key,
+            self.nonce,
+            self.tx_until(),
+            Call::Kernel(body),
+        );
         let id = hex(tx.id().as_ref());
         self.conn.send(Json::obj([
             ("t", Json::from("submit")),

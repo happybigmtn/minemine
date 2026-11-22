@@ -143,6 +143,11 @@ fn bots(world: &mut World, keys: &[ed25519::PrivateKey], table: u64, seq: &mut u
 fn dragon_tiger_is_played_with_sealed_plays_from_a_page() {
     let mut world = World::new(local());
     let mut players = vec![Player::new(&world, 0), Player::new(&world, 1)];
+    let init = world.step(Vec::new(), true);
+    for p in &mut players {
+        let msg = block_message(&init, &p.subscription());
+        p.page.block(&msg.canonical());
+    }
     let bot_keys: Vec<ed25519::PrivateKey> =
         (2..8).map(|i| world.sim.local.player_key(i)).collect();
     // Everyone asks for Dragon Tiger.

@@ -115,6 +115,16 @@ fn a_gateway_cannot_show_a_spin_the_chain_did_not_draw() {
     let key = world.sim.local.player_key(0);
     let mut page = Page::new(&world.anchor(), &key_hex(&key)).unwrap();
     page.describe(&world.description().canonical()).unwrap();
+    let init = block_message(
+        &world.step(Vec::new(), true),
+        &Subscription {
+            on: true,
+            full: true,
+            watch: page.0.watch(),
+            ..Subscription::default()
+        },
+    );
+    page.block(&init.canonical());
     let others_keys: Vec<ed25519::PrivateKey> =
         (1..8).map(|i| world.sim.local.player_key(i)).collect();
     let nonce =
@@ -256,6 +266,16 @@ fn every_turn_and_roll_the_chain_drew_is_shown() {
         let key = world.sim.local.player_key(0);
         let mut page = Page::new(&world.anchor(), &key_hex(&key)).unwrap();
         page.describe(&world.description().canonical()).unwrap();
+        let init = block_message(
+            &world.step(Vec::new(), true),
+            &Subscription {
+                on: true,
+                full: true,
+                watch: page.0.watch(),
+                ..Subscription::default()
+            },
+        );
+        page.block(&init.canonical());
         let keys: Vec<ed25519::PrivateKey> =
             (1..8).map(|i| world.sim.local.player_key(i)).collect();
         let nonce = world.sim.chain.kernel.accounts

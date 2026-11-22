@@ -447,20 +447,30 @@ fn spot_lp_slippage_and_removal_bounds() {
         TxBody::SpotRemoveLiquidity {
             asset: SpotAsset::Edge,
             lp_shares: shares,
-            min_mine: 1_000 * MINE,
-            min_token: 100 * MINE,
+            min_mine: 1_000 * MINE - 10_000,
+            min_token: 100 * MINE - 10_000,
         },
     );
     let fx = run(&mut s, t, vec![good_rem]);
-    assert!(fx.contains(&Effect::SpotLiquidityRemoved {
-        asset: SpotAsset::Edge,
-        account: lp,
-        mine: 1_000 * MINE,
-        tokens: 100 * MINE,
-        lp_burned: shares,
-    }));
+    let pool = s.spot_pools.get(&SpotAsset::Edge).unwrap();
+    assert_eq!(pool.lp_supply, mine_kernel::spot::MINIMUM_LIQUIDITY);
+    assert!((1..10_000).contains(&pool.mine_reserve));
+    assert!((1..10_000).contains(&pool.token_reserve));
+    assert!(fx.iter().any(|e| matches!(
+        e,
+        Effect::SpotLiquidityRemoved {
+            asset: SpotAsset::Edge,
+            account,
+            mine,
+            tokens,
+            lp_burned,
+        } if *account == lp
+            && *lp_burned == shares
+            && *mine >= 1_000 * MINE - 10_000
+            && *tokens >= 100 * MINE - 10_000
+    )));
     assert_eq!(s.house.issued, issued_before);
-    assert_eq!(edge_of(&s, &lp).eligible, 200 * MINE);
+    assert_eq!(edge_of(&s, &lp).eligible, 200 * MINE - pool.token_reserve);
     check_state(&s).unwrap();
 }
 
@@ -577,7 +587,7 @@ fn dormant_pool_inventory_never_leaks_or_allows_retroactive_claims() {
     let mut params = Params::settled(keys(), common::GENESIS_MS);
     params.house.allocation = params.house.tier3_from;
     let mut s = with_funded_params(params, &[(alice, 20_000 * MINE), (bob, 5_000 * MINE)]);
-    seed_eligible_edge(&mut s, alice, 100 * MINE);
+    seed_eligible_edge(&mut s, alice, 200 * MINE);
 
     let t = s.time_ms;
     let add_lp = tx(
@@ -586,7 +596,7 @@ fn dormant_pool_inventory_never_leaks_or_allows_retroactive_claims() {
         TxBody::SpotAddLiquidity {
             asset: SpotAsset::Edge,
             mine_amount: 500 * MINE,
-            token_amount: 50 * MINE,
+            token_amount: 100 * MINE,
             min_lp: 1,
         },
     );
@@ -602,7 +612,7 @@ fn dormant_pool_inventory_never_leaks_or_allows_retroactive_claims() {
             add_lp,
         ],
     );
-    assert_eq!(s.house.supply, 50 * MINE);
+    assert_eq!(s.house.supply, 100 * MINE);
 
     let game = GameId(CASINO_FIRST);
     let r = s.house.next_round;
@@ -1732,7 +1742,7 @@ fn spot_rejects_mine_only_shortcuts_and_requires_two_asset_reserves() {
         TxBody::SpotAddLiquidity {
             asset: SpotAsset::Edge,
             mine_amount: 1_000 * MINE,
-            token_amount: 10 * MINE,
+            token_amount: 100 * MINE,
             min_lp: 1,
         },
     );
@@ -2005,15 +2015,16 @@ fn spot_fee_routing_exact_split_holders_lps_zero_studio() {
             asset: SpotAsset::Biz(myth),
             lp_shares: lp_myth_shares,
             min_mine: 1_000 * MINE,
-            min_token: 100 * MINE,
+            min_token: 100 * MINE - 10_000,
         },
     );
     let _ = run(&mut s, t, vec![rem_tx]);
 
-    // LP got back original 100 MYTH AND strictly more than 1,000 MINE from compounding LP fees.
-    assert_eq!(
-        s.biz_accounts.get(&(myth, lp)).unwrap().eligible - lp_myth_before,
-        100 * MINE
+    // LP got back original ~100 MYTH (minus MINIMUM_LIQUIDITY dead-share dust) AND strictly more than 1,000 MINE from compounding LP fees.
+    let returned_myth = s.biz_accounts.get(&(myth, lp)).unwrap().eligible - lp_myth_before;
+    assert!(
+        (100 * MINE - 10_000..100 * MINE).contains(&returned_myth),
+        "expected ~100 MYTH minus dead-share dust, got {returned_myth}"
     );
     assert!(
         s.accounts.get(&lp).unwrap().mine - lp_mine_before > 1_000 * MINE,
@@ -2022,5 +2033,102 @@ fn spot_fee_routing_exact_split_holders_lps_zero_studio() {
 
     // Studio / team / rule accounts took exactly 0.
     assert_eq!(s.rule, rule_before);
+    check_state(&s).unwrap();
+}
+
+#[test]
+fn aud10_minimum_liquidity_dead_shares_and_min_initial_seed() {
+    let attacker = id(1);
+    let lp = id(2);
+    let mut s = with_funded(&[(attacker, 10_000 * MINE), (lp, 10_000 * MINE)]);
+    seed_eligible_edge(&mut s, attacker, 500 * MINE);
+    seed_eligible_edge(&mut s, lp, 500 * MINE);
+    let t = s.time_ms;
+
+    let _ = run(
+        &mut s,
+        t,
+        vec![Item::Chain(ChainInput::SpotCreatePool {
+            asset: SpotAsset::Edge,
+            fee_bps: 30,
+            holder_fee_bps: 15,
+        })],
+    );
+
+    // 1. Dust / extreme-ratio first seed (1 wei MINE, 100 EDGE) is refused.
+    let dust_mine = tx(
+        &s,
+        attacker,
+        TxBody::SpotAddLiquidity {
+            asset: SpotAsset::Edge,
+            mine_amount: 1,
+            token_amount: 100 * MINE,
+            min_lp: 1,
+        },
+    );
+    let fx = run(&mut s, t, vec![dust_mine]);
+    assert!(fx.contains(&Effect::Refused {
+        item: 0,
+        why: Refusal::SpotSlippage
+    }));
+    assert_eq!(s.spot_pools[&SpotAsset::Edge].lp_supply, 0);
+
+    // 2. Under-minimum token seed (100 MINE, 99 EDGE) is also refused.
+    let small_tok = tx(
+        &s,
+        attacker,
+        TxBody::SpotAddLiquidity {
+            asset: SpotAsset::Edge,
+            mine_amount: 100 * MINE,
+            token_amount: 99 * MINE,
+            min_lp: 1,
+        },
+    );
+    let fx = run(&mut s, t, vec![small_tok]);
+    assert!(fx.contains(&Effect::Refused {
+        item: 0,
+        why: Refusal::SpotSlippage
+    }));
+    assert_eq!(s.spot_pools[&SpotAsset::Edge].lp_supply, 0);
+
+    // 3. Valid initial seed permanently locks MINIMUM_LIQUIDITY (1,000) dead shares.
+    let seed = tx(
+        &s,
+        lp,
+        TxBody::SpotAddLiquidity {
+            asset: SpotAsset::Edge,
+            mine_amount: 100 * MINE,
+            token_amount: 100 * MINE,
+            min_lp: 1,
+        },
+    );
+    let fx = run(&mut s, t, vec![seed]);
+    assert!(!fx.iter().any(|e| matches!(e, Effect::Refused { .. })));
+    let pool = s.spot_pools[&SpotAsset::Edge];
+    let held = s.spot_lp[&(SpotAsset::Edge, lp)];
+    assert_eq!(
+        pool.lp_supply,
+        held + mine_kernel::spot::MINIMUM_LIQUIDITY,
+        "initial seed must permanently lock MINIMUM_LIQUIDITY dead shares"
+    );
+    check_state(&s).unwrap();
+
+    // 4. Even after LP withdraws 100% of their shares, dead shares keep pool non-empty so it cannot be re-seeded.
+    let exit = tx(
+        &s,
+        lp,
+        TxBody::SpotRemoveLiquidity {
+            asset: SpotAsset::Edge,
+            lp_shares: held,
+            min_mine: 1,
+            min_token: 1,
+        },
+    );
+    let fx = run(&mut s, t, vec![exit]);
+    assert!(!fx.iter().any(|e| matches!(e, Effect::Refused { .. })));
+    let pool_after = s.spot_pools[&SpotAsset::Edge];
+    assert_eq!(pool_after.lp_supply, mine_kernel::spot::MINIMUM_LIQUIDITY);
+    assert!(pool_after.mine_reserve > 0 && pool_after.token_reserve > 0);
+    assert!(!s.spot_lp.contains_key(&(SpotAsset::Edge, lp)));
     check_state(&s).unwrap();
 }

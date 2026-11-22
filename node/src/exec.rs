@@ -1252,9 +1252,7 @@ impl Chain {
     /// account that never authorised it, and such a transaction must cost the account nothing.
     pub fn may_sign(&self, tx: &Tx) -> Result<(), String> {
         let (account, height) = (AccountId(tx.signer), self.head.height + 1);
-        if !tx.live_at(height) {
-            return Err("node/expired".into());
-        }
+        tx.check_until(height).map_err(str::to_owned)?;
         let not_owner = || format!("kernel/{:?}", mine_kernel::Refusal::NotOwner);
         if let Some((owner, home)) = tx.proved() {
             if !matches!(
@@ -1308,11 +1306,9 @@ impl Chain {
     pub fn carriable(&self, tx: &Tx) -> Result<(), &'static str> {
         const SPENT: &str = "kernel/AllowanceSpent";
         let (account, height) = (AccountId(tx.signer), self.head.height + 1);
-        // A transaction past the last height its signer gave it cannot be carried, whatever
-        // else is true of it: execution refuses it before its nonce counts (`live_at`).
-        if !tx.live_at(height) {
-            return Err("node/expired");
-        }
+        // A transaction past its expiry, missing mandatory `until`, or exceeding `MAX_TX_LIFE_BLOCKS`
+        // cannot be carried: execution refuses it before its nonce counts (`AUD-12`).
+        tx.check_until(height)?;
         let body = match &tx.call {
             Call::Kernel(TxBody::Enter { .. }) => return Err("node/bare-enter"),
             Call::Kernel(TxBody::HouseBet { .. }) => return Err("node/bare-house-bet"),
@@ -2507,11 +2503,12 @@ impl Chain {
                 (None, Some((by, home))) => Item::Owner { by, home, tx },
                 (None, None) => Item::Tx(tx),
             };
-            // A transaction past the last height its signer gave it is refused before anything
-            // of it counts: its nonce, its allowance and its call are as if it never came, so a
-            // gateway that held it cannot land it late (the proofs and keys review, 2026-11-15).
-            let verdict: Result<Option<usize>, String> = if !tx.live_at(block.height) {
-                Err("node/expired".into())
+            // A transaction failing `check_until` (expired, missing mandatory `until`, or beyond
+            // `MAX_TX_LIFE_BLOCKS`) is refused before its nonce, allowance, or call counts (`AUD-12`).
+            let verdict: Result<Option<usize>, String> = if let Err(why) =
+                tx.check_until(block.height)
+            {
+                Err(why.into())
             } else if !tx.call.counted() && tx.nonce != 0 {
                 Err("node/nonce-not-zero".into())
             } else if let (false, Err(why)) = (kernels, self.may_sign(tx)) {

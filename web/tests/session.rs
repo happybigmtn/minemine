@@ -189,6 +189,14 @@ fn seated() -> Seated {
     let player = world.sim.local.player_key(0);
     let mut page = Page::new(&world.anchor(), &key_hex(&player)).unwrap();
     page.describe(&world.description().canonical()).unwrap();
+    let sub = |page: &Page| Subscription {
+        on: true,
+        full: true,
+        watch: page.0.watch(),
+        ..Subscription::default()
+    };
+    let init = block_message(&world.step(Vec::new(), true), &sub(&page));
+    blocks(&page.block(&init.canonical()));
     let others = Others::new((1..8).map(|i| (world.sim.local.player_key(i), 0)).collect());
     let nonce = world.sim.chain.kernel.accounts
         [&mine_kernel::AccountId(key_of(&player.public_key()))]
@@ -197,12 +205,6 @@ fn seated() -> Seated {
     let enter = Tx::decode(&parse_hex(field(&enter, &["tx"]).as_str().unwrap()).unwrap()).unwrap();
     let mut txs = vec![enter];
     txs.extend(others.enter(&world.sim));
-    let sub = |page: &Page| Subscription {
-        on: true,
-        full: true,
-        watch: page.0.watch(),
-        ..Subscription::default()
-    };
     let first = block_message(&world.step(txs, true), &sub(&page));
     let taken = blocks(&page.block(&first.canonical()));
     // The buy-in is proven held.
@@ -266,8 +268,11 @@ fn a_certificate_replayed_for_an_older_block_is_not_reported_again() {
     let nonce = world.sim.chain.kernel.accounts
         [&mine_kernel::AccountId(key_of(&player.public_key()))]
         .nonce;
-    let enter = Json::parse(&page.enter(0, nonce)).unwrap();
-    let enter = Tx::decode(&parse_hex(field(&enter, &["tx"]).as_str().unwrap()).unwrap()).unwrap();
+    let enter = world
+        .sim
+        .sign(vec![(&player, world.sim.enter(&player, 0, nonce))])
+        .pop()
+        .unwrap();
     let newer_block = world.step(vec![enter], true);
     let newer = block_message(&newer_block, &sub);
 
@@ -666,6 +671,16 @@ fn a_seat_is_not_talked_off_its_table_and_keeps_its_secret() {
     let player = world.sim.local.player_key(0);
     let mut page = Page::new(&world.anchor(), &key_hex(&player)).unwrap();
     page.describe(&world.description().canonical()).unwrap();
+    let init = block_message(
+        &world.step(Vec::new(), true),
+        &Subscription {
+            on: true,
+            full: true,
+            watch: page.0.watch(),
+            ..Subscription::default()
+        },
+    );
+    page.block(&init.canonical());
     let mut others = Others::new((1..8).map(|i| (world.sim.local.player_key(i), 0)).collect());
     let enter = Json::parse(&page.enter(0, 0)).unwrap();
     let mut txs =
@@ -715,6 +730,16 @@ fn a_release_is_believed_only_from_a_hold_proven_gone_with_no_table_seated() {
     let me = hex(&key_of(&player.public_key()));
     let mut page = Page::new(&world.anchor(), &key_hex(&player)).unwrap();
     page.describe(&world.description().canonical()).unwrap();
+    let init = block_message(
+        &world.step(Vec::new(), true),
+        &Subscription {
+            on: true,
+            full: true,
+            watch: page.0.watch(),
+            ..Subscription::default()
+        },
+    );
+    page.block(&init.canonical());
     let enter = Json::parse(&page.enter(0, 0)).unwrap();
     let mut txs =
         vec![Tx::decode(&parse_hex(field(&enter, &["tx"]).as_str().unwrap()).unwrap()).unwrap()];
@@ -781,6 +806,8 @@ fn a_credit_the_size_of_the_buy_in_is_not_a_release_and_costs_the_seat_nothing()
         presence: false,
         watch: page.0.watch(),
     };
+    let init = block_message(&world.step(Vec::new(), true), &sub(&page, None));
+    page.block(&init.canonical());
     let enter = Json::parse(&page.enter(0, 0)).unwrap();
     let mut txs =
         vec![Tx::decode(&parse_hex(field(&enter, &["tx"]).as_str().unwrap()).unwrap()).unwrap()];

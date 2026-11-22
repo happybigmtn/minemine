@@ -35,6 +35,17 @@ use crate::types::{AccountId, SpotAsset, SpotSide};
 /// Maximum permitted total swap fee on any spot pool: 5% (`500` bps).
 pub const MAX_FEE_BPS: u32 = 500;
 
+/// Permanently locked dead LP shares minted on initial pool seeding (`AUD-10`, Uniswap v2 pattern).
+/// Prevents first-LP inflation attacks and ensures a seeded pool can never be emptied to zero and
+/// re-seeded at an extreme ratio to poison `mm_guard` anchors.
+pub const MINIMUM_LIQUIDITY: u128 = 1_000;
+
+/// Minimum MINE reserve required on the initial seeding deposit of an empty spot pool (`AUD-10`).
+pub const MIN_INITIAL_MINE_SEED: Amount = 100 * crate::params::MINE;
+
+/// Minimum drop-token reserve required on the initial seeding deposit of an empty spot pool (`AUD-10`).
+pub const MIN_INITIAL_TOKEN_SEED: Amount = 100 * crate::params::MINE;
+
 /// One spot AMM pool for `asset` against MINE.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct SpotPool {
@@ -298,12 +309,18 @@ pub(crate) fn add_liquidity(
     if !pool.active {
         return Err(Refusal::PoolNotActive);
     }
-    let (used_mine, used_token, minted) = if pool.lp_supply == 0 {
-        let minted = isqrt_product(mine_amount, token_amount);
+    let (used_mine, used_token, minted, supply_delta) = if pool.lp_supply == 0 {
+        if mine_amount < MIN_INITIAL_MINE_SEED || token_amount < MIN_INITIAL_TOKEN_SEED {
+            return Err(Refusal::SpotSlippage);
+        }
+        let total_minted = isqrt_product(mine_amount, token_amount);
+        let minted = total_minted
+            .checked_sub(MINIMUM_LIQUIDITY)
+            .ok_or(Refusal::SpotSlippage)?;
         if minted == 0 || minted < min_lp {
             return Err(Refusal::SpotSlippage);
         }
-        (mine_amount, token_amount, minted)
+        (mine_amount, token_amount, minted, total_minted)
     } else {
         let lp_m = checked_mul_div(mine_amount, pool.lp_supply, pool.mine_reserve)
             .ok_or(Refusal::SpotSlippage)?;
@@ -323,7 +340,7 @@ pub(crate) fn add_liquidity(
         if need_mine == 0 || need_token == 0 {
             return Err(Refusal::ZeroAmount);
         }
-        (need_mine, need_token, minted)
+        (need_mine, need_token, minted, minted)
     };
 
     // Check and debit ordinary MINE first; if token lock fails, refund MINE atomically.
@@ -339,7 +356,7 @@ pub(crate) fn add_liquidity(
         .expect("spot pool verified present above");
     p.mine_reserve = add(p.mine_reserve, used_mine);
     p.token_reserve = add(p.token_reserve, used_token);
-    p.lp_supply = add(p.lp_supply, minted);
+    p.lp_supply = add(p.lp_supply, supply_delta);
 
     let prev_lp = s.spot_lp.get(&(asset, who)).copied().unwrap_or(0);
     s.spot_lp.insert((asset, who), add(prev_lp, minted));
@@ -373,18 +390,13 @@ pub(crate) fn remove_liquidity(
         .copied()
         .ok_or(Refusal::NoSuchPool)?;
     let held = s.spot_lp.get(&(asset, who)).copied().unwrap_or(0);
-    if lp_shares > held || pool.lp_supply == 0 {
+    if lp_shares > held || pool.lp_supply <= MINIMUM_LIQUIDITY || lp_shares >= pool.lp_supply {
         return Err(Refusal::Insufficient);
     }
-    let (mine_out, token_out) = if lp_shares == pool.lp_supply {
-        (pool.mine_reserve, pool.token_reserve)
-    } else {
-        let m = checked_mul_div(lp_shares, pool.mine_reserve, pool.lp_supply)
-            .ok_or(Refusal::SpotSlippage)?;
-        let t = checked_mul_div(lp_shares, pool.token_reserve, pool.lp_supply)
-            .ok_or(Refusal::SpotSlippage)?;
-        (m, t)
-    };
+    let mine_out = checked_mul_div(lp_shares, pool.mine_reserve, pool.lp_supply)
+        .ok_or(Refusal::SpotSlippage)?;
+    let token_out = checked_mul_div(lp_shares, pool.token_reserve, pool.lp_supply)
+        .ok_or(Refusal::SpotSlippage)?;
     if mine_out < min_mine || token_out < min_token {
         return Err(Refusal::SpotSlippage);
     }

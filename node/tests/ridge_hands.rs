@@ -476,7 +476,23 @@ fn a_session_key_pays_for_the_books_it_joins_and_presses_only_its_own() {
         } else {
             0
         };
-        let tx = Tx::sign_for(&sim.chain.config.chain_id, who.0, &session, nonce, call);
+        let tx = if call.requires_until() {
+            let until = sim
+                .chain
+                .head
+                .height
+                .saturating_add(mine_node::types::MAX_TX_LIFE_BLOCKS);
+            Tx::sign_for_until(
+                &sim.chain.config.chain_id,
+                who.0,
+                &session,
+                nonce,
+                until,
+                call,
+            )
+        } else {
+            Tx::sign_for(&sim.chain.config.chain_id, who.0, &session, nonce, call)
+        };
         let out = sim.block(200, vec![tx]);
         (out.receipts[0].ok, out.receipts[0].why.clone())
     };

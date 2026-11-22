@@ -285,8 +285,9 @@ fn perp_is_sole_house_issues_perp_on_loss_and_trades_on_perp_mine_spot() {
         PoolState::Active
     );
 
-    // 2. Trader opens a 4x Long PERP position with 1,000 MINE margin and closes immediately
-    //    paying entry+exit spread so settled loss > 0 -> issues 1:1 PERP ownership units!
+    // 2. Trader opens a 4x Long PERP position with 10,000 MINE margin and closes immediately
+    //    paying entry+exit spread so settled loss >= 100 MINE -> issues 1:1 PERP ownership units
+    //    sufficient to meet AUD-10 MIN_INITIAL_TOKEN_SEED (100 tokens) when seeding PERP/MINE!
     let open = tx(
         &s,
         trader,
@@ -294,7 +295,7 @@ fn perp_is_sole_house_issues_perp_on_loss_and_trades_on_perp_mine_spot() {
             call: PerpUserCall::Open {
                 market: ProductId(1),
                 side: FillSide::Long,
-                margin: 1_000 * MINE,
+                margin: 10_000 * MINE,
                 leverage: 4,
                 expect: None,
             },

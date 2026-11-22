@@ -374,8 +374,22 @@ fn what_an_account_and_a_connection_may_ask_is_a_rule() {
     let a = w.sim.local.player_key(0);
     let b = w.sim.local.player_key(1);
     let chain_id = w.sim.chain.config.chain_id;
-    let tx =
-        |key, n: u64| Tx::sign(&chain_id, key, n, Call::Kernel(TxBody::CancelWaiting)).encode();
+    let until = w
+        .sim
+        .chain
+        .head
+        .height
+        .saturating_add(mine_node::types::MAX_TX_LIFE_BLOCKS);
+    let tx = |key, n: u64| {
+        Tx::sign_until(
+            &chain_id,
+            key,
+            n,
+            until,
+            Call::Kernel(TxBody::CancelWaiting),
+        )
+        .encode()
+    };
     let now = Instant::now();
     for n in 0..limit as u64 {
         assert!(hub.accept(tx(&a, n), now).is_ok());
@@ -390,11 +404,12 @@ fn what_an_account_and_a_connection_may_ask_is_a_rule() {
     let stranger = ed25519::PrivateKey::from_seed(77_001);
     let named = key_of(&b.public_key());
     let forged = |n: u64| {
-        Tx::sign_for(
+        Tx::sign_for_until(
             &chain_id,
             named,
             &stranger,
             n,
+            until,
             Call::Kernel(TxBody::CancelWaiting),
         )
     };
@@ -414,11 +429,12 @@ fn what_an_account_and_a_connection_may_ask_is_a_rule() {
     // always reach the chain to revoke it.
     let named = key_of(&c.public_key());
     let by_session = |n: u64| {
-        Tx::sign_for(
+        Tx::sign_for_until(
             &chain_id,
             named,
             &session,
             n,
+            until,
             Call::Kernel(TxBody::CancelWaiting),
         )
     };
@@ -1112,9 +1128,15 @@ fn an_owners_proof_is_answered_with_its_reason_and_counted_by_the_owner() {
     let now = Instant::now();
     let call = || Call::Kernel(TxBody::CancelOwnerChange);
     let signed = |who: &Passkey, account, nonce: u64, rp: &str, origin: &str| {
-        let challenge = Tx::owner_challenge(&chain_id, &account, nonce, &call());
+        let until = w
+            .sim
+            .chain
+            .head
+            .height
+            .saturating_add(mine_node::types::MAX_TX_LIFE_BLOCKS);
+        let challenge = Tx::owner_challenge_until(&chain_id, &account, nonce, until, &call());
         let assertion = who.assert(rp, origin, &challenge);
-        Tx::with_assertion(account, who.public(), nonce, call(), assertion).encode()
+        Tx::with_assertion_until(account, who.public(), nonce, until, call(), assertion).encode()
     };
     // The passkey the account is named by, at the listed site.
     assert!(hub
@@ -1211,7 +1233,13 @@ fn an_owners_proof_is_answered_with_its_reason_and_counted_by_the_owner() {
         // An ordinary transaction costs the connection one read, like any other request:
         // a signature is checked whether or not it passes, so it is counted before it is.
         let mut quotas = Quotas::new(now);
-        let plain = Tx::sign(&chain_id, &payer, 99, call()).encode();
+        let until = w
+            .sim
+            .chain
+            .head
+            .height
+            .saturating_add(mine_node::types::MAX_TX_LIFE_BLOCKS);
+        let plain = Tx::sign_until(&chain_id, &payer, 99, until, call()).encode();
         let ask = Json::obj([("t", Json::from("submit")), ("tx", Json::from(hex(&plain)))]);
         let reply = hub.answer(&ask, &connection, &mut quotas, now).unwrap();
         assert_eq!(reply.get("t").and_then(Json::as_str), Some("submitted"));
@@ -1826,11 +1854,17 @@ fn the_stats_read_returns_the_gateways_counters() {
     let limit = sim.chain.config.node.submits_per_ten_seconds as u64;
     let key = local.player_key(0);
     let now = Instant::now();
+    let until = sim
+        .chain
+        .head
+        .height
+        .saturating_add(mine_node::types::MAX_TX_LIFE_BLOCKS);
     for n in 0..=limit {
-        let tx = Tx::sign(
+        let tx = Tx::sign_until(
             &sim.chain.config.chain_id,
             &key,
             n,
+            until,
             Call::Kernel(TxBody::CancelWaiting),
         );
         let _ = hub.accept(tx.encode(), now);

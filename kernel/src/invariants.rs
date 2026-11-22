@@ -1399,7 +1399,14 @@ fn check_spot(s: &State) -> Result<(), Breach> {
                 ));
             }
         }
-        if lp_sums.get(asset).copied().unwrap_or(0) != pool.lp_supply {
+        let holder_shares = lp_sums.get(asset).copied().unwrap_or(0);
+        if pool.lp_supply == 0 {
+            if holder_shares != 0 {
+                return Err(Breach::Spot("spot LP supply does not match holder shares"));
+            }
+        } else if pool.lp_supply < crate::spot::MINIMUM_LIQUIDITY
+            || add(holder_shares, crate::spot::MINIMUM_LIQUIDITY) != pool.lp_supply
+        {
             return Err(Breach::Spot("spot LP supply does not match holder shares"));
         }
         // Two-asset custody invariant: either empty (both reserves 0 and lp_supply 0) or seeded

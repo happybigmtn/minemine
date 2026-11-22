@@ -96,14 +96,25 @@ fn transfer(to: Key, amount: u128) -> Call {
 /// account's nonce as the state has it.
 fn prompt(sim: &Sim, account: Key, passkey: &Passkey, call: Call) -> Tx {
     let nonce = sim.chain.next_nonce(&account, None, &call);
-    let challenge = Tx::owner_challenge(&sim.chain.config.chain_id, &account, nonce, &call);
+    let until = sim
+        .chain
+        .head
+        .height
+        .saturating_add(mine_node::types::MAX_TX_LIFE_BLOCKS);
+    let challenge =
+        Tx::owner_challenge_until(&sim.chain.config.chain_id, &account, nonce, until, &call);
     let assertion = passkey.assert(RP, ORIGIN, &challenge);
-    Tx::with_assertion(account, passkey.public(), nonce, call, assertion)
+    Tx::with_assertion_until(account, passkey.public(), nonce, until, call, assertion)
 }
 
 fn as_owner(sim: &Sim, account: Key, key: &ed25519::PrivateKey, call: Call) -> Tx {
     let nonce = sim.chain.next_nonce(&account, None, &call);
-    Tx::sign_owner(&sim.chain.config.chain_id, account, key, nonce, call)
+    let until = sim
+        .chain
+        .head
+        .height
+        .saturating_add(mine_node::types::MAX_TX_LIFE_BLOCKS);
+    Tx::sign_owner_until(&sim.chain.config.chain_id, account, key, nonce, until, call)
 }
 
 fn whys(sim: &mut Sim, txs: Vec<Tx>) -> Vec<String> {
@@ -150,11 +161,15 @@ fn a_passkey_owns_the_account_its_key_names_and_authorises_a_session_key() {
     assert!(ring.get(&AccountId(public(&session))).is_some());
     assert_eq!(sim.chain.kernel.accounts[&AccountId(account)].nonce, 1);
     // The session key now signs for the account.
-    let pay = Tx::sign_for(
+    let pay = Tx::sign_for_until(
         &sim.chain.config.chain_id,
         account,
         &session,
         0,
+        sim.chain
+            .head
+            .height
+            .saturating_add(mine_node::types::MAX_TX_LIFE_BLOCKS),
         transfer(public(&sim.local.player_key(1)), MINE),
     );
     assert_eq!(whys(&mut sim, vec![pay]), ["ok"]);
@@ -394,11 +409,15 @@ fn a_secret_phrases_key_is_added_after_the_wait_and_then_owns() {
         grant(public(&session), MINE, 0, height + 500),
     );
     assert_eq!(whys(&mut sim, vec![tx]), ["ok"]);
-    let grab = Tx::sign_for(
+    let grab = Tx::sign_for_until(
         &sim.chain.config.chain_id,
         account,
         &session,
         0,
+        sim.chain
+            .head
+            .height
+            .saturating_add(mine_node::types::MAX_TX_LIFE_BLOCKS),
         add_key(&sim, account, &session),
     );
     assert_eq!(whys(&mut sim, vec![grab]), ["kernel/NotOwner"]);

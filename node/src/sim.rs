@@ -146,7 +146,16 @@ impl Sim {
                 } else {
                     0
                 };
-                Tx::sign(&self.chain.config.chain_id, key, nonce, call)
+                if call.requires_until() {
+                    let until = self
+                        .chain
+                        .head
+                        .height
+                        .saturating_add(crate::types::MAX_TX_LIFE_BLOCKS);
+                    Tx::sign_until(&self.chain.config.chain_id, key, nonce, until, call)
+                } else {
+                    Tx::sign(&self.chain.config.chain_id, key, nonce, call)
+                }
             })
             .collect()
     }

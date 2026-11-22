@@ -985,7 +985,15 @@ impl World {
                 } else {
                     0
                 };
-                Tx::sign(&chain.config.chain_id, key, nonce, call)
+                if call.requires_until() {
+                    let until = chain
+                        .head
+                        .height
+                        .saturating_add(mine_node::types::MAX_TX_LIFE_BLOCKS);
+                    Tx::sign_until(&chain.config.chain_id, key, nonce, until, call)
+                } else {
+                    Tx::sign(&chain.config.chain_id, key, nonce, call)
+                }
             })
             .collect()
     }

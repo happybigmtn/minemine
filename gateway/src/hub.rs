@@ -629,11 +629,13 @@ impl Hub {
         // The same holds of an owner's proof: its key verifies, and only the state says whether
         // it is an owner of the account it names. Each owner is counted by itself, so that no
         // owner of an account can use up the quota another needs to remove it.
-        if chain.may_sign(&tx).is_err() {
-            return Err(if tx.session.is_some() {
-                "gateway/not-a-session-key"
-            } else {
-                "gateway/not-an-owner"
+        if let Err(why) = chain.may_sign(&tx) {
+            return Err(match why.as_str() {
+                "node/expired" => "node/expired",
+                "node/missing-until" => "node/missing-until",
+                "node/until-too-far" => "node/until-too-far",
+                _ if tx.session.is_some() => "gateway/not-a-session-key",
+                _ => "gateway/not-an-owner",
             });
         }
         let counted = tx.proved().map_or(*tx.signed_by(), |(_, home)| home.0);
