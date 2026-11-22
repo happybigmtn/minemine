@@ -25,12 +25,13 @@ use mine_kernel::art::{
 };
 use mine_kernel::art_hash::{blake3_256, rsartb01_manifest_hashes, sha256, RSARTB01_MAGIC};
 use mine_kernel::biz::{GatesEvidence, PoolAdmin};
-use mine_kernel::{AccountId, ChainInput, Item, TxBody, MINE};
+use mine_kernel::{AccountId, ChainInput, Item, Refusal, TxBody, MINE};
 use mine_node::{
     app::{Published, Sink},
+    codec::Reader,
     exec::{
         art_dependency_key, art_release_key, art_release_script_chunk_key, art_release_script_key,
-        art_token_key,
+        art_token_key, decode_chain_input,
     },
     local::Local,
     sim::Sim,
@@ -41,6 +42,7 @@ use std::{
     io::{Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
     path::Path,
+    process::Command,
     sync::{Arc, Mutex},
     time::Instant,
 };
@@ -502,4 +504,260 @@ fn art_release1_bundle_roundtrips_onchain_through_gateway_with_merkle_proofs() {
 
     let (st_404, _) = http_get(addr, "/v1/art/releases/999/script");
     assert_eq!(st_404, 404);
+}
+
+#[test]
+fn art_release1_admit_script_wire_decodes_and_executes_on_local_sim_chain() {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let script_path = repo_root.join("ops/art/release1-admit.sh");
+    if !script_path.exists() {
+        return;
+    }
+
+    // 1. Verify both compression modes emitted by ops/art/release1-admit.sh decode cleanly
+    //    through `mine_node::exec::decode_chain_input` with zero trailing bytes.
+    let mut primary_inputs: Vec<ChainInput> = Vec::new();
+    let mut expected_code_b3 = String::new();
+    for compression in ["none", "gzip"] {
+        let out = Command::new("bash")
+            .arg(&script_path)
+            .args([
+                "--compression",
+                compression,
+                "--reveal-delay",
+                "1",
+                "--artist",
+                "0909090909090909090909090909090909090909090909090909090909090909",
+            ])
+            .output()
+            .expect("invoke ops/art/release1-admit.sh");
+        assert!(
+            out.status.success(),
+            "release1-admit.sh ({compression}) failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let parsed = Json::parse(&String::from_utf8(out.stdout).expect("utf-8 json"))
+            .expect("valid admit sequence json");
+        let seq = parsed
+            .get("sequence")
+            .and_then(Json::as_arr)
+            .expect("sequence array");
+        assert!(seq.len() >= 4, "expected admit + register + >=1 chunk + seal");
+        let code_b3 = parsed
+            .get("hashes")
+            .and_then(|h| h.get("codeHashBlake3"))
+            .and_then(Json::as_str)
+            .expect("codeHashBlake3")
+            .to_owned();
+        let mut decoded = Vec::with_capacity(seq.len());
+        for entry in seq {
+            let wire_hex = entry
+                .get("chainInputHex")
+                .and_then(Json::as_str)
+                .expect("chainInputHex");
+            let wire_prefixed = if wire_hex.starts_with("0x") {
+                wire_hex.to_owned()
+            } else {
+                format!("0x{wire_hex}")
+            };
+            let wire = parse_hex(&wire_prefixed).expect("valid hex wire bytes");
+            let mut reader = Reader::new(&wire);
+            let ci = decode_chain_input(&mut reader).expect("decode ChainInput::ArtAdmin");
+            assert!(reader.done(), "zero trailing bytes after ChainInput decode");
+            decoded.push(ci);
+        }
+        if compression == "none" {
+            primary_inputs = decoded;
+            expected_code_b3 = code_b3;
+        }
+    }
+
+    // 2. Execute the decoded v2.2 sequence on a fresh local Sim chain, seal permanently,
+    //    and prove SealReleaseScript is strictly one-way (re-seal and post-seal upload refused).
+    let loc = local();
+    let sigs = signers(&loc);
+    let mut light = Light::new(&loc.genesis()).expect("light client genesis");
+    let mut sim = Sim::new(loc);
+    let artist = AccountId([9; 32]);
+
+    let mut admin_items = vec![
+        Item::Chain(ChainInput::PoolAdmin {
+            business: ART_BUSINESS_ID,
+            call: Box::new(PoolAdmin::Propose {
+                manifest: {
+                    let mut m = art_pool_manifest(artist);
+                    m.distribution_rule.min_sharing = 1;
+                    m
+                },
+            }),
+        }),
+        Item::Chain(ChainInput::PoolAdmin {
+            business: ART_BUSINESS_ID,
+            call: Box::new(PoolAdmin::Qualify {
+                gates: GatesEvidence {
+                    solvency: [1; 32],
+                    product_risk: [2; 32],
+                    authority: [3; 32],
+                },
+            }),
+        }),
+        Item::Chain(ChainInput::PoolAdmin {
+            business: ART_BUSINESS_ID,
+            call: Box::new(PoolAdmin::Activate),
+        }),
+    ];
+    admin_items.extend(primary_inputs.into_iter().map(Item::Chain));
+
+    let (next_k, fx) = mine_kernel::apply(
+        &sim.chain.kernel,
+        &mine_kernel::BlockInputs {
+            height: sim.chain.kernel.height + 1,
+            time_ms: sim.chain.kernel.time_ms,
+            beacon: None,
+            seed: [0x22; 32],
+            items: admin_items,
+        },
+    );
+    assert!(
+        !fx.iter()
+            .any(|e| matches!(e, mine_kernel::Effect::Refused { .. })),
+        "v2.2 release1-admit.sh sequence must apply with zero refusals: {fx:?}"
+    );
+    let sealed_script = next_k
+        .art_release_scripts
+        .get(&1)
+        .expect("release 1 script stored");
+    assert!(sealed_script.sealed, "release 1 script must be sealed");
+    assert_eq!(
+        mine_core::hex(&sealed_script.code_hash_blake3),
+        format!("0x{expected_code_b3}")
+    );
+
+    // One-way check: re-sealing or uploading a chunk after SealReleaseScript must be refused.
+    let (_, post_seal_fx) = mine_kernel::apply(
+        &next_k,
+        &mine_kernel::BlockInputs {
+            height: next_k.height + 1,
+            time_ms: next_k.time_ms,
+            beacon: None,
+            seed: [0x23; 32],
+            items: vec![
+                Item::Chain(ChainInput::ArtAdmin {
+                    call: ArtAdmin::SealReleaseScript { release_id: 1 },
+                }),
+                Item::Chain(ChainInput::ArtAdmin {
+                    call: ArtAdmin::UploadReleaseScriptChunk {
+                        release_id: 1,
+                        chunk_index: 0,
+                        data: vec![0xaa],
+                    },
+                }),
+            ],
+        },
+    );
+    let refused_bad_param = post_seal_fx
+        .iter()
+        .filter(|e| {
+            matches!(
+                e,
+                mine_kernel::Effect::Refused {
+                    why: Refusal::BadParam,
+                    ..
+                }
+            )
+        })
+        .count();
+    assert_eq!(
+        refused_bad_param, 2,
+        "both post-seal SealReleaseScript and UploadReleaseScriptChunk must be refused with BadParam"
+    );
+
+    // 3. Restore into Sim, mint edition #1, advance 1 block for AUD-03 delayed-beacon reveal,
+    //    certify, and serve over local HTTP gateway.
+    let mut genesis_chain = sim.chain.clone();
+    genesis_chain.kernel = next_k;
+    genesis_chain.kernel.height = genesis_chain.head.height;
+    let state_bytes = genesis_chain.state_bytes();
+    sim.chain = sim
+        .chain
+        .restore(&state_bytes)
+        .expect("restore chain with sealed v2.2 script");
+
+    let buyer_sk = sim.local.player_key(0);
+    let mint_tx = sim.sign(vec![(
+        &buyer_sk,
+        Call::Kernel(TxBody::ArtMint {
+            release: 1,
+            count: 1,
+            max_cost: 200 * MINE,
+        }),
+    )]);
+    let _ = sim.block(200, mint_tx);
+    let blk1 = sim.last.clone().expect("mint commit block");
+    let cert1 = certify(&sigs, 3, &blk1);
+    light
+        .block(&blk1.encode(), Some(&cert1))
+        .expect("light accepts commit block");
+
+    // Advance one block so reveal_delay_blocks=1 reveals token #1 via AUD-03 delayed beacon.
+    let outcome2 = sim.block(200, Vec::new());
+    let blk2 = sim.last.clone().expect("reveal block");
+    let cert2 = certify(&sigs, 3, &blk2);
+    light
+        .block(&blk2.encode(), Some(&cert2))
+        .expect("light accepts reveal block");
+
+    let tok1 = sim
+        .chain
+        .kernel
+        .art_tokens
+        .get(&(1, 1))
+        .expect("edition #1 exists");
+    assert!(tok1.revealed, "edition #1 must reveal after reveal_delay_blocks");
+    assert_ne!(tok1.seed, [0u8; 32], "revealed AUD-03 seed must be non-zero");
+
+    let hub = Hub::new(sim.chain.clone());
+    hub.publish(Published {
+        block: Arc::new(blk2.clone()),
+        digest: blk2.digest(),
+        certificate: Some(cert2),
+        chain: Arc::new(sim.chain.clone()),
+        outcome: Arc::new(outcome2),
+    });
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind ephemeral port");
+    let addr = listener.local_addr().expect("local addr");
+    hub.serve_web_with(listener, WebLimits::default());
+
+    let (st_script, body_script) = http_get(addr, "/v1/art/releases/1/script");
+    assert_eq!(st_script, 200);
+    let script_json = Json::parse(&body_script).expect("valid script json");
+    assert_eq!(
+        script_json
+            .get("codeHashBlake3")
+            .and_then(Json::as_str)
+            .map(|s| s.trim_start_matches("0x")),
+        Some(expected_code_b3.as_str())
+    );
+    assert_eq!(script_json.get("sealed").and_then(Json::as_bool), Some(true));
+
+    let (st_tok, body_tok) = http_get(addr, "/v1/art/releases/1/tokens/1");
+    assert_eq!(st_tok, 200);
+    let tok_json = Json::parse(&body_tok).expect("valid token json");
+    assert_eq!(tok_json.get("revealed").and_then(Json::as_bool), Some(true));
+
+    // Optional full headless-Chromium byte-identical render-from-chain proof against this live Sim gateway.
+    if std::env::var("ART_RUN_VERIFY_RENDER_FROM_CHAIN").as_deref() == Ok("1") {
+        let verify_script = repo_root.join("tools/art/verify-render-from-chain.mjs");
+        let node_url = format!("http://{addr}");
+        let res = Command::new("node")
+            .arg(&verify_script)
+            .args(["--node", &node_url])
+            .status()
+            .expect("spawn verify-render-from-chain.mjs");
+        assert!(
+            res.success(),
+            "verify-render-from-chain.mjs failed against local Sim gateway at {node_url}"
+        );
+    }
 }
