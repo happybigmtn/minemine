@@ -469,6 +469,46 @@ fn send(out: &Mutex<TcpStream>, bytes: &[u8]) -> bool {
     out.lock().unwrap().write_all(bytes).is_ok()
 }
 
+/// Map REST read paths under `/v1/art/...` onto the hub's JSON request dialect so a node
+/// gateway and `chain-api.prrp.fun` share the exact same URL contract for on-chain ART scripts.
+fn parse_art_rest_path(path: &str) -> Option<Json> {
+    let trimmed = path.strip_prefix("/v1/art/")?.trim_end_matches('/');
+    let segs: Vec<&str> = trimmed.split('/').collect();
+    match segs.as_slice() {
+        ["releases", id] => {
+            let release_id = id.parse::<u32>().ok()?;
+            Some(Json::obj([
+                ("t", Json::from("artRelease")),
+                ("releaseId", Json::Int(i64::from(release_id))),
+            ]))
+        }
+        ["releases", id, "script"] => {
+            let release_id = id.parse::<u32>().ok()?;
+            Some(Json::obj([
+                ("t", Json::from("artReleaseScript")),
+                ("releaseId", Json::Int(i64::from(release_id))),
+            ]))
+        }
+        ["releases", id, "tokens", serial] => {
+            let release_id = id.parse::<u32>().ok()?;
+            let serial = serial.parse::<u32>().ok()?;
+            Some(Json::obj([
+                ("t", Json::from("artToken")),
+                ("releaseId", Json::Int(i64::from(release_id))),
+                ("serial", Json::Int(i64::from(serial))),
+            ]))
+        }
+        ["dependencies", id] => {
+            let dep_id = id.parse::<u32>().ok()?;
+            Some(Json::obj([
+                ("t", Json::from("artDependency")),
+                ("depId", Json::Int(i64::from(dep_id))),
+            ]))
+        }
+        _ => None,
+    }
+}
+
 impl Hub {
     /// Serve browsers on `listener`: WebSocket and plain HTTP, each connection on threads of its
     /// own, as [`Hub::serve`] does for TCP lines.
@@ -575,6 +615,32 @@ impl Hub {
                     )
                     .unwrap_or_else(|| refused("gateway/bad-request"));
                 respond(&mut stream, "200 OK", &body.canonical());
+            }
+            ("GET", false) if head.path.starts_with("/v1/art/") => {
+                let path = head.path.split('?').next().unwrap_or(&head.path);
+                let ask = parse_art_rest_path(path);
+                let Some(ask) = ask else {
+                    return respond(
+                        &mut stream,
+                        "404 Not Found",
+                        &refused("gateway/not-found").canonical(),
+                    );
+                };
+                let now = Instant::now();
+                let body = self
+                    .answer(
+                        &ask,
+                        &Mutex::new(Subscription::default()),
+                        &mut Quotas::new(now),
+                        now,
+                    )
+                    .unwrap_or_else(|| refused("gateway/bad-request"));
+                let status = if body.get("t").and_then(Json::as_str) == Some("refused") {
+                    "404 Not Found"
+                } else {
+                    "200 OK"
+                };
+                respond(&mut stream, status, &body.canonical());
             }
             ("POST", _) => {
                 let len = head

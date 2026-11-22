@@ -10,7 +10,11 @@ use mine_kernel::AccountId;
 use mine_node::{
     app::{Mailbox, Published, Sink},
     describe,
-    exec::{account_key, table_key, Chain, Note},
+    exec::{
+        account_key, art_dependency_chunk_key, art_dependency_key, art_release_key,
+        art_release_script_chunk_key, art_release_script_key, art_token_key, table_key, Chain,
+        Note,
+    },
     kcodec,
     types::{Key, Tx},
 };
@@ -284,6 +288,180 @@ impl Sink for Hub {
             .unwrap()
             .retain(|s| s.send(published.clone()).is_ok());
     }
+}
+
+fn compression_name(code: u8) -> &'static str {
+    match code {
+        mine_kernel::art::ART_COMPRESSION_NONE => "none",
+        mine_kernel::art::ART_COMPRESSION_GZIP => "gzip",
+        mine_kernel::art::ART_COMPRESSION_BROTLI => "brotli",
+        _ => "unknown",
+    }
+}
+
+fn bundle_format_name(code: u8) -> &'static str {
+    match code {
+        mine_kernel::art::ART_BUNDLE_FORMAT_RSARTB01 => "rsartb01",
+        _ => "unknown",
+    }
+}
+
+fn art_dependency_json(chain: &Chain, dep: &mine_kernel::ArtDependency) -> Json {
+    let leaf_key = art_dependency_key(dep.dep_id);
+    let (leaf, proof) = chain.prove(&leaf_key);
+    let assembled = mine_kernel::art::reassemble_dependency(&chain.kernel, dep);
+    let mut chunks = Vec::with_capacity(dep.chunk_count as usize);
+    for idx in 0..dep.chunk_count {
+        let ckey = art_dependency_chunk_key(dep.dep_id, idx);
+        let (cleaf, cproof) = chain.prove(&ckey);
+        chunks.push(Json::obj([
+            ("index", num(idx)),
+            ("bytes", num(cleaf.as_ref().map_or(0, Vec::len))),
+            ("key", Json::from(hex(&ckey))),
+            ("proof", Json::from(hex(&cproof.encode()))),
+        ]));
+    }
+    let name_version = String::from_utf8(dep.name_version.clone()).unwrap_or_default();
+    Json::obj([
+        ("t", Json::from("artDependency")),
+        ("height", num(chain.head.height)),
+        ("depId", num(dep.dep_id)),
+        ("nameVersion", Json::from(name_version.as_str())),
+        ("compression", num(dep.compression)),
+        (
+            "compressionName",
+            Json::from(compression_name(dep.compression)),
+        ),
+        ("chunkCount", num(dep.chunk_count)),
+        ("storedBytes", num(dep.stored_bytes)),
+        ("uncompressedBytes", num(dep.uncompressed_bytes)),
+        (
+            "storedBlake3",
+            Json::from(format!("0x{}", hex(&dep.stored_blake3))),
+        ),
+        (
+            "storedSha256",
+            Json::from(format!("0x{}", hex(&dep.stored_sha256))),
+        ),
+        (
+            "uncompressedBlake3",
+            Json::from(format!("0x{}", hex(&dep.uncompressed_blake3))),
+        ),
+        (
+            "uncompressedSha256",
+            Json::from(format!("0x{}", hex(&dep.uncompressed_sha256))),
+        ),
+        ("sealed", Json::Bool(dep.sealed)),
+        (
+            "dataBase64",
+            assembled
+                .as_deref()
+                .map(|b| Json::from(crate::ws::base64(b)))
+                .unwrap_or(Json::Null),
+        ),
+        ("key", Json::from(hex(&leaf_key))),
+        (
+            "leaf",
+            leaf.as_ref()
+                .map(|l| Json::from(hex(l)))
+                .unwrap_or(Json::Null),
+        ),
+        ("proof", Json::from(hex(&proof.encode()))),
+        ("chunks", Json::Arr(chunks)),
+    ])
+}
+
+fn art_release_script_json(chain: &Chain, script: &mine_kernel::ArtReleaseScript) -> Json {
+    let leaf_key = art_release_script_key(script.release_id);
+    let (leaf, proof) = chain.prove(&leaf_key);
+    let assembled = mine_kernel::art::reassemble_release_script(&chain.kernel, script);
+    let mut chunks = Vec::with_capacity(script.chunk_count as usize);
+    for idx in 0..script.chunk_count {
+        let ckey = art_release_script_chunk_key(script.release_id, idx);
+        let (cleaf, cproof) = chain.prove(&ckey);
+        chunks.push(Json::obj([
+            ("index", num(idx)),
+            ("bytes", num(cleaf.as_ref().map_or(0, Vec::len))),
+            ("key", Json::from(hex(&ckey))),
+            ("proof", Json::from(hex(&cproof.encode()))),
+        ]));
+    }
+    let deps: Vec<Json> = script
+        .dependency_ids
+        .iter()
+        .filter_map(|id| chain.kernel.art_dependencies.get(id))
+        .map(|dep| art_dependency_json(chain, dep))
+        .collect();
+    let entry_point = String::from_utf8(script.entry_point.clone()).unwrap_or_default();
+    let trait_schema_raw = String::from_utf8(script.trait_schema.clone()).unwrap_or_default();
+    let trait_schema = Json::parse(&trait_schema_raw).unwrap_or(Json::Null);
+    Json::obj([
+        ("t", Json::from("artReleaseScript")),
+        ("height", num(chain.head.height)),
+        ("releaseId", num(script.release_id)),
+        ("bundleFormat", num(script.bundle_format)),
+        (
+            "bundleFormatName",
+            Json::from(bundle_format_name(script.bundle_format)),
+        ),
+        ("compression", num(script.compression)),
+        (
+            "compressionName",
+            Json::from(compression_name(script.compression)),
+        ),
+        ("entryPoint", Json::from(entry_point.as_str())),
+        ("traitSchema", trait_schema),
+        ("traitSchemaRaw", Json::from(trait_schema_raw.as_str())),
+        (
+            "dependencyIds",
+            Json::Arr(script.dependency_ids.iter().map(|id| num(*id)).collect()),
+        ),
+        ("dependencies", Json::Arr(deps)),
+        ("chunkCount", num(script.chunk_count)),
+        ("storedBytes", num(script.stored_bytes)),
+        ("uncompressedBytes", num(script.uncompressed_bytes)),
+        (
+            "storedBlake3",
+            Json::from(format!("0x{}", hex(&script.stored_blake3))),
+        ),
+        (
+            "storedSha256",
+            Json::from(format!("0x{}", hex(&script.stored_sha256))),
+        ),
+        (
+            "uncompressedBlake3",
+            Json::from(format!("0x{}", hex(&script.uncompressed_blake3))),
+        ),
+        (
+            "uncompressedSha256",
+            Json::from(format!("0x{}", hex(&script.uncompressed_sha256))),
+        ),
+        (
+            "codeHashBlake3",
+            Json::from(format!("0x{}", hex(&script.code_hash_blake3))),
+        ),
+        (
+            "codeHashSha256",
+            Json::from(format!("0x{}", hex(&script.code_hash_sha256))),
+        ),
+        ("sealed", Json::Bool(script.sealed)),
+        (
+            "scriptBase64",
+            assembled
+                .as_deref()
+                .map(|b| Json::from(crate::ws::base64(b)))
+                .unwrap_or(Json::Null),
+        ),
+        ("key", Json::from(hex(&leaf_key))),
+        (
+            "leaf",
+            leaf.as_ref()
+                .map(|l| Json::from(hex(l)))
+                .unwrap_or(Json::Null),
+        ),
+        ("proof", Json::from(hex(&proof.encode()))),
+        ("chunks", Json::Arr(chunks)),
+    ])
 }
 
 fn stage_name(stage: Stage) -> &'static str {
@@ -820,6 +998,107 @@ impl Hub {
                     ),
                     ("clock", Json::Int(chain.tables.clock)),
                 ]))
+            }
+            // Curated ART on-chain reads: release metadata, full on-chain generator script +
+            // dependencies (Art Blocks pattern), token provenance/seed, and dependency registry.
+            "artRelease" => {
+                let release_id = u32::try_from(request.get("releaseId")?.as_int()?).ok()?;
+                let Some(rel) = chain.kernel.art_releases.get(&release_id) else {
+                    return refused("art/no-such-release");
+                };
+                let leaf_key = art_release_key(release_id);
+                let (leaf, proof) = chain.prove(&leaf_key);
+                let script = chain.kernel.art_release_scripts.get(&release_id);
+                Some(Json::obj([
+                    ("t", Json::from("artRelease")),
+                    ("height", num(chain.head.height)),
+                    ("releaseId", num(rel.release_id)),
+                    ("artist", Json::from(hex(&rel.artist.0))),
+                    ("codeHashBlake3", Json::from(hex(&rel.code_hash))),
+                    ("curveKind", num(rel.curve_kind)),
+                    ("p0", Json::from(rel.p0.to_string())),
+                    ("pCap", Json::from(rel.p_cap.to_string())),
+                    ("paramA", Json::from(rel.param_a.to_string())),
+                    ("paramB", Json::from(rel.param_b.to_string())),
+                    ("maxActive", num(rel.max_active)),
+                    ("maxMints", num(rel.max_mints)),
+                    ("activeSupply", num(rel.active_supply)),
+                    ("nextSerial", num(rel.next_serial)),
+                    ("reserve", Json::from(rel.reserve.to_string())),
+                    ("mintFeeBps", num(rel.mint_fee_bps)),
+                    ("burnFeeBps", num(rel.burn_fee_bps)),
+                    ("artistMintBps", num(rel.artist_mint_bps)),
+                    ("artistBurnBps", num(rel.artist_burn_bps)),
+                    ("secondaryFeeBps", num(rel.secondary_fee_bps)),
+                    ("artistSecondaryBps", num(rel.artist_secondary_bps)),
+                    ("openHeight", num(rel.open_height)),
+                    ("paused", Json::Bool(rel.paused)),
+                    ("hasOnchainScript", Json::Bool(script.is_some())),
+                    ("scriptSealed", Json::Bool(script.is_some_and(|s| s.sealed))),
+                    ("key", Json::from(hex(&leaf_key))),
+                    (
+                        "leaf",
+                        leaf.as_ref()
+                            .map(|l| Json::from(hex(l)))
+                            .unwrap_or(Json::Null),
+                    ),
+                    ("proof", Json::from(hex(&proof.encode()))),
+                ]))
+            }
+            "artReleaseScript" => {
+                let release_id = u32::try_from(request.get("releaseId")?.as_int()?).ok()?;
+                let Some(script) = chain.kernel.art_release_scripts.get(&release_id) else {
+                    return refused("art/no-such-script");
+                };
+                Some(art_release_script_json(&chain, script))
+            }
+            "artToken" => {
+                let release_id = u32::try_from(request.get("releaseId")?.as_int()?).ok()?;
+                let serial = u32::try_from(request.get("serial")?.as_int()?).ok()?;
+                let Some(tok) = chain.kernel.art_tokens.get(&(release_id, serial)) else {
+                    return refused("art/no-such-token");
+                };
+                let leaf_key = art_token_key(release_id, serial);
+                let (leaf, proof) = chain.prove(&leaf_key);
+                let code_hash = chain
+                    .kernel
+                    .art_releases
+                    .get(&release_id)
+                    .map(|r| Json::from(hex(&r.code_hash)))
+                    .unwrap_or(Json::Null);
+                Some(Json::obj([
+                    ("t", Json::from("artToken")),
+                    ("height", num(chain.head.height)),
+                    ("releaseId", num(tok.release_id)),
+                    ("serial", num(tok.serial)),
+                    ("owner", Json::from(hex(&tok.owner.0))),
+                    ("seed", Json::from(format!("0x{}", hex(&tok.seed)))),
+                    ("mintHeight", num(tok.mint_height)),
+                    ("mintPrice", Json::from(tok.mint_price.to_string())),
+                    ("burned", Json::Bool(tok.burned)),
+                    ("burnHeight", num(tok.burn_height)),
+                    ("burnPayout", Json::from(tok.burn_payout.to_string())),
+                    ("listed", Json::Bool(tok.listed)),
+                    ("askPrice", Json::from(tok.ask_price.to_string())),
+                    ("askHeight", num(tok.ask_height)),
+                    ("askFeeBps", num(tok.ask_fee_bps)),
+                    ("codeHashBlake3", code_hash),
+                    ("key", Json::from(hex(&leaf_key))),
+                    (
+                        "leaf",
+                        leaf.as_ref()
+                            .map(|l| Json::from(hex(l)))
+                            .unwrap_or(Json::Null),
+                    ),
+                    ("proof", Json::from(hex(&proof.encode()))),
+                ]))
+            }
+            "artDependency" => {
+                let dep_id = u32::try_from(request.get("depId")?.as_int()?).ok()?;
+                let Some(dep) = chain.kernel.art_dependencies.get(&dep_id) else {
+                    return refused("art/no-such-dependency");
+                };
+                Some(art_dependency_json(&chain, dep))
             }
             // The gateway's own counts since it started (`Counters`): no proof covers them, and
             // they say nothing of any account. What tells a pause at this gateway from one of the
