@@ -2,16 +2,21 @@
 //! and snapshot/restart/replay state-root identity for curated ART releases and tokens.
 
 use mine_kernel::art::{
-    art_pool_manifest, derive_beacon_entropy, derive_token_seed, ArtAdmin, ArtRelease,
-    ArtReleaseSpec, ArtToken, ART_BUSINESS_ID, CURVE_RATIONAL_SIGMOID, DEFAULT_ARTIST_BURN_BPS,
-    DEFAULT_ARTIST_MINT_BPS, DEFAULT_ARTIST_SECONDARY_BPS, DEFAULT_BURN_FEE_BPS,
-    DEFAULT_MINT_FEE_BPS, DEFAULT_SECONDARY_FEE_BPS, RELEASE1_MAX_ACTIVE, RELEASE1_MAX_MINTS,
-    SIGMOID_HILL_N, SIGMOID_MIDPOINT_RELEASE1,
+    art_pool_manifest, derive_beacon_entropy, derive_token_seed, ArtAdmin, ArtDependencySpec,
+    ArtRelease, ArtReleaseScriptSpec, ArtReleaseSpec, ArtToken, ART_BUNDLE_FORMAT_RSARTB01,
+    ART_BUSINESS_ID, ART_COMPRESSION_GZIP, ART_COMPRESSION_NONE, CURVE_RATIONAL_SIGMOID,
+    DEFAULT_ARTIST_BURN_BPS, DEFAULT_ARTIST_MINT_BPS, DEFAULT_ARTIST_SECONDARY_BPS,
+    DEFAULT_BURN_FEE_BPS, DEFAULT_MINT_FEE_BPS, DEFAULT_SECONDARY_FEE_BPS, RELEASE1_MAX_ACTIVE,
+    RELEASE1_MAX_MINTS, SIGMOID_HILL_N, SIGMOID_MIDPOINT_RELEASE1,
 };
-use mine_kernel::biz::{GatesEvidence, PayeeRef, PoolAdmin};
+use mine_kernel::art_hash::{blake3_256, rsartb01_manifest_hashes, sha256, RSARTB01_MAGIC};
+use mine_kernel::biz::{GatesEvidence, PoolAdmin};
 use mine_kernel::{AccountId, Beacon, ChainInput, State, TxBody, MINE};
 use mine_node::codec::{Reader, Writer};
-use mine_node::exec::{art_release_key, art_token_key};
+use mine_node::exec::{
+    art_dependency_chunk_key, art_dependency_key, art_release_key, art_release_script_chunk_key,
+    art_release_script_key, art_token_key,
+};
 use mine_node::kcodec;
 use mine_node::kstate::KernelBytes;
 use mine_node::local::Local;
@@ -207,6 +212,51 @@ fn kcodec_ka_leaves_match_art_phase0_ledger_byte_for_byte_and_round_trip() {
             release_id: 1,
             paused: true,
         },
+        ArtAdmin::RegisterDependency {
+            dep: Box::new(ArtDependencySpec {
+                dep_id: 1,
+                name_version: b"p5@1.9.0".to_vec(),
+                compression: ART_COMPRESSION_GZIP,
+                chunk_count: 1,
+                stored_bytes: 16,
+                uncompressed_bytes: 64,
+                stored_blake3: [0x11; 32],
+                stored_sha256: [0x22; 32],
+                uncompressed_blake3: [0x33; 32],
+                uncompressed_sha256: [0x44; 32],
+            }),
+        },
+        ArtAdmin::UploadDependencyChunk {
+            dep_id: 1,
+            chunk_index: 0,
+            data: vec![1, 2, 3, 4],
+        },
+        ArtAdmin::SealDependency { dep_id: 1 },
+        ArtAdmin::RegisterReleaseScript {
+            script: Box::new(ArtReleaseScriptSpec {
+                release_id: 1,
+                bundle_format: ART_BUNDLE_FORMAT_RSARTB01,
+                compression: ART_COMPRESSION_NONE,
+                entry_point: b"viewer.html".to_vec(),
+                trait_schema: b"{\"profile\":\"barelyHuman10\"}".to_vec(),
+                dependency_ids: vec![1],
+                chunk_count: 2,
+                stored_bytes: 32,
+                uncompressed_bytes: 32,
+                stored_blake3: [0x55; 32],
+                stored_sha256: [0x66; 32],
+                uncompressed_blake3: [0x55; 32],
+                uncompressed_sha256: [0x66; 32],
+                code_hash_blake3: [0xAB; 32],
+                code_hash_sha256: [0x77; 32],
+            }),
+        },
+        ArtAdmin::UploadReleaseScriptChunk {
+            release_id: 1,
+            chunk_index: 0,
+            data: vec![9, 8, 7, 6],
+        },
+        ArtAdmin::SealReleaseScript { release_id: 1 },
     ];
     for call in &admins {
         let mut w = Writer::default();
@@ -258,6 +308,22 @@ fn restart_snapshot_and_phase0_replay_produce_identical_state_root() {
         k.supply.treasury_credit += 2_500 * MINE;
     }
 
+    // Build a valid on-chain RSARTB01 archive and dependency to exercise snapshot/replay of scripts too.
+    let dep_bytes = b"/* onchain dep v1 */";
+    let dep_b3 = blake3_256(dep_bytes);
+    let dep_s2 = sha256(dep_bytes);
+    let mut bundle = Vec::new();
+    bundle.extend_from_slice(RSARTB01_MAGIC);
+    bundle.extend_from_slice(&1u32.to_be_bytes());
+    let eng = b"export const renderStill = () => 1;";
+    bundle.extend_from_slice(&(9u16).to_be_bytes());
+    bundle.extend_from_slice(b"engine.js");
+    bundle.extend_from_slice(&(eng.len() as u32).to_be_bytes());
+    bundle.extend_from_slice(eng);
+    let (code_b3, code_s2) = rsartb01_manifest_hashes(&bundle).expect("valid RSARTB01");
+    let bundle_b3 = blake3_256(&bundle);
+    let bundle_s2 = sha256(&bundle);
+
     let mut m = art_pool_manifest(artist);
     m.distribution_rule.min_sharing = 1;
     let blocks: Vec<(u64, [u8; 32], Vec<mine_kernel::Item>)> = vec![
@@ -282,7 +348,7 @@ fn restart_snapshot_and_phase0_replay_produce_identical_state_root() {
                         spec: Box::new(ArtReleaseSpec {
                             release_id: 1,
                             artist,
-                            code_hash: [0xAB; 32],
+                            code_hash: code_b3,
                             curve_kind: CURVE_RATIONAL_SIGMOID,
                             p0: 100 * MINE,
                             p_cap: 1_120 * MINE,
@@ -299,6 +365,63 @@ fn restart_snapshot_and_phase0_replay_produce_identical_state_root() {
                             open_height: 0,
                         }),
                     },
+                }),
+                mine_kernel::Item::Chain(ChainInput::ArtAdmin {
+                    call: ArtAdmin::RegisterDependency {
+                        dep: Box::new(ArtDependencySpec {
+                            dep_id: 1,
+                            name_version: b"dep@1.0.0".to_vec(),
+                            compression: ART_COMPRESSION_NONE,
+                            chunk_count: 1,
+                            stored_bytes: dep_bytes.len() as u32,
+                            uncompressed_bytes: dep_bytes.len() as u32,
+                            stored_blake3: dep_b3,
+                            stored_sha256: dep_s2,
+                            uncompressed_blake3: dep_b3,
+                            uncompressed_sha256: dep_s2,
+                        }),
+                    },
+                }),
+                mine_kernel::Item::Chain(ChainInput::ArtAdmin {
+                    call: ArtAdmin::UploadDependencyChunk {
+                        dep_id: 1,
+                        chunk_index: 0,
+                        data: dep_bytes.to_vec(),
+                    },
+                }),
+                mine_kernel::Item::Chain(ChainInput::ArtAdmin {
+                    call: ArtAdmin::SealDependency { dep_id: 1 },
+                }),
+                mine_kernel::Item::Chain(ChainInput::ArtAdmin {
+                    call: ArtAdmin::RegisterReleaseScript {
+                        script: Box::new(ArtReleaseScriptSpec {
+                            release_id: 1,
+                            bundle_format: ART_BUNDLE_FORMAT_RSARTB01,
+                            compression: ART_COMPRESSION_NONE,
+                            entry_point: b"engine.js".to_vec(),
+                            trait_schema: b"{}".to_vec(),
+                            dependency_ids: vec![1],
+                            chunk_count: 1,
+                            stored_bytes: bundle.len() as u32,
+                            uncompressed_bytes: bundle.len() as u32,
+                            stored_blake3: bundle_b3,
+                            stored_sha256: bundle_s2,
+                            uncompressed_blake3: bundle_b3,
+                            uncompressed_sha256: bundle_s2,
+                            code_hash_blake3: code_b3,
+                            code_hash_sha256: code_s2,
+                        }),
+                    },
+                }),
+                mine_kernel::Item::Chain(ChainInput::ArtAdmin {
+                    call: ArtAdmin::UploadReleaseScriptChunk {
+                        release_id: 1,
+                        chunk_index: 0,
+                        data: bundle.clone(),
+                    },
+                }),
+                mine_kernel::Item::Chain(ChainInput::ArtAdmin {
+                    call: ArtAdmin::SealReleaseScript { release_id: 1 },
                 }),
             ],
         ),
@@ -371,23 +494,13 @@ fn restart_snapshot_and_phase0_replay_produce_identical_state_root() {
         (
             k.time_ms + 2 * params.day_epochs * params.epoch_ms,
             [6; 32],
-            vec![
-                mine_kernel::Item::Tx(mine_kernel::Tx {
-                    signer: u1,
-                    nonce: 2,
-                    body: TxBody::PoolClaim {
-                        business: ART_BUSINESS_ID,
-                    },
-                }),
-                mine_kernel::Item::Tx(mine_kernel::Tx {
-                    signer: u3,
-                    nonce: 1,
-                    body: TxBody::PoolPayPayable {
-                        business: ART_BUSINESS_ID,
-                        payee: PayeeRef::account(artist),
-                    },
-                }),
-            ],
+            vec![mine_kernel::Item::Tx(mine_kernel::Tx {
+                signer: u1,
+                nonce: 2,
+                body: TxBody::PoolClaim {
+                    business: ART_BUSINESS_ID,
+                },
+            })],
         ),
     ];
 
@@ -482,4 +595,36 @@ fn restart_snapshot_and_phase0_replay_produce_identical_state_root() {
             phase0_encode_token_leaf(&continuous.art_tokens[&(1, serial)])
         );
     }
+    // Verify on-chain script, chunk, and dependency leaves survive snapshot/restore identically!
+    assert_eq!(
+        kcodec::read_art_release_script(
+            &restored_chain
+                .leaf(&art_release_script_key(1))
+                .expect("ka\x04 script leaf present")
+        ),
+        Some(continuous.art_release_scripts[&1].clone())
+    );
+    assert_eq!(
+        restored_chain
+            .leaf(&art_release_script_chunk_key(1, 0))
+            .expect("ka\x05 chunk leaf present"),
+        bundle
+    );
+    assert_eq!(
+        kcodec::read_art_dependency(
+            &restored_chain
+                .leaf(&art_dependency_key(1))
+                .expect("ka\x06 dep leaf present")
+        ),
+        Some(continuous.art_dependencies[&1].clone())
+    );
+    assert_eq!(
+        restored_chain
+            .leaf(&art_dependency_chunk_key(1, 0))
+            .expect("ka\x07 dep chunk leaf present"),
+        dep_bytes
+    );
+    // D-382: Release 1 routed 0 to artist payables and 100% of fees into ART Holder Pool.
+    assert_eq!(continuous.biz_pools[&ART_BUSINESS_ID].payables_in, 0);
+    assert_eq!(continuous.biz_pools[&ART_BUSINESS_ID].payables_unpaid, 0);
 }

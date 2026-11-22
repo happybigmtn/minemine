@@ -1558,10 +1558,14 @@ pub fn globals(s: &State) -> Vec<u8> {
         perp_positions: _,
         perp_open: _,
         biz_matches: _,
-        // Curated ART releases and tokens are leaves of their own (`ka\x01`, `ka\x02`); the
-        // three in-block clearing batches are always empty between blocks.
+        // Curated ART releases, tokens, on-chain scripts, and dependencies are leaves of their own
+        // (`ka\x01`, `ka\x02`, `ka\x04..=\x07`); the three in-block clearing batches are always empty between blocks.
         art_releases: _,
         art_tokens: _,
+        art_release_scripts: _,
+        art_release_script_chunks: _,
+        art_dependencies: _,
+        art_dep_chunks: _,
         art_mint_batch,
         art_burn_batch,
         art_buy_batch,
@@ -4249,6 +4253,132 @@ pub fn read_art_token(bytes: &[u8]) -> Option<mine_kernel::ArtToken> {
     r.done().then_some(tok)
 }
 
+/// On-chain ART dependency leaf (`State::art_dependencies`, `ka\x06<dep_id>`).
+pub fn art_dependency(dep: &mine_kernel::ArtDependency) -> Vec<u8> {
+    let mine_kernel::ArtDependency {
+        dep_id,
+        name_version,
+        compression,
+        chunk_count,
+        stored_bytes,
+        uncompressed_bytes,
+        stored_blake3,
+        stored_sha256,
+        uncompressed_blake3,
+        uncompressed_sha256,
+        sealed,
+    } = dep;
+    let mut w = Writer::default();
+    w.u32(*dep_id);
+    w.bytes(name_version);
+    w.u8(*compression);
+    w.u32(*chunk_count);
+    w.u32(*stored_bytes);
+    w.u32(*uncompressed_bytes);
+    w.fixed(stored_blake3);
+    w.fixed(stored_sha256);
+    w.fixed(uncompressed_blake3);
+    w.fixed(uncompressed_sha256);
+    w.bool(*sealed);
+    w.0
+}
+
+/// The `ArtDependency` its `ka\x06` leaf holds.
+pub fn read_art_dependency(bytes: &[u8]) -> Option<mine_kernel::ArtDependency> {
+    let mut r = Reader::new(bytes);
+    let dep = mine_kernel::ArtDependency {
+        dep_id: r.u32()?,
+        name_version: r.bytes()?.to_vec(),
+        compression: r.u8()?,
+        chunk_count: r.u32()?,
+        stored_bytes: r.u32()?,
+        uncompressed_bytes: r.u32()?,
+        stored_blake3: r.arr()?,
+        stored_sha256: r.arr()?,
+        uncompressed_blake3: r.arr()?,
+        uncompressed_sha256: r.arr()?,
+        sealed: r.bool()?,
+    };
+    r.done().then_some(dep)
+}
+
+/// On-chain ART release script metadata leaf (`State::art_release_scripts`, `ka\x04<release_id>`).
+pub fn art_release_script(script: &mine_kernel::ArtReleaseScript) -> Vec<u8> {
+    let mine_kernel::ArtReleaseScript {
+        release_id,
+        bundle_format,
+        compression,
+        entry_point,
+        trait_schema,
+        dependency_ids,
+        chunk_count,
+        stored_bytes,
+        uncompressed_bytes,
+        stored_blake3,
+        stored_sha256,
+        uncompressed_blake3,
+        uncompressed_sha256,
+        code_hash_blake3,
+        code_hash_sha256,
+        sealed,
+    } = script;
+    let mut w = Writer::default();
+    w.u32(*release_id);
+    w.u8(*bundle_format);
+    w.u8(*compression);
+    w.bytes(entry_point);
+    w.bytes(trait_schema);
+    w.count(dependency_ids.len());
+    for &dep_id in dependency_ids {
+        w.u32(dep_id);
+    }
+    w.u32(*chunk_count);
+    w.u32(*stored_bytes);
+    w.u32(*uncompressed_bytes);
+    w.fixed(stored_blake3);
+    w.fixed(stored_sha256);
+    w.fixed(uncompressed_blake3);
+    w.fixed(uncompressed_sha256);
+    w.fixed(code_hash_blake3);
+    w.fixed(code_hash_sha256);
+    w.bool(*sealed);
+    w.0
+}
+
+/// The `ArtReleaseScript` its `ka\x04` leaf holds.
+pub fn read_art_release_script(bytes: &[u8]) -> Option<mine_kernel::ArtReleaseScript> {
+    let mut r = Reader::new(bytes);
+    let release_id = r.u32()?;
+    let bundle_format = r.u8()?;
+    let compression = r.u8()?;
+    let entry_point = r.bytes()?.to_vec();
+    let trait_schema = r.bytes()?.to_vec();
+    let dep_count = r.count_of(4)?;
+    let mut dependency_ids = Vec::with_capacity(dep_count);
+    for _ in 0..dep_count {
+        dependency_ids.push(r.u32()?);
+    }
+    let script = mine_kernel::ArtReleaseScript {
+        release_id,
+        bundle_format,
+        compression,
+        entry_point,
+        trait_schema,
+        dependency_ids,
+        chunk_count: r.u32()?,
+        stored_bytes: r.u32()?,
+        uncompressed_bytes: r.u32()?,
+        stored_blake3: r.arr()?,
+        stored_sha256: r.arr()?,
+        uncompressed_blake3: r.arr()?,
+        uncompressed_sha256: r.arr()?,
+        code_hash_blake3: r.arr()?,
+        code_hash_sha256: r.arr()?,
+        sealed: r.bool()?,
+    };
+    r.done().then_some(script)
+}
+
 /// A `ChainInput::ArtAdmin` call's bytes (`art::ArtAdmin`).
 pub fn art_admin(w: &mut Writer, call: &mine_kernel::ArtAdmin) {
     match call {
@@ -4276,6 +4406,68 @@ pub fn art_admin(w: &mut Writer, call: &mine_kernel::ArtAdmin) {
             w.u8(1);
             w.u32(*release_id);
             w.bool(*paused);
+        }
+        mine_kernel::ArtAdmin::RegisterDependency { dep } => {
+            w.u8(2);
+            w.u32(dep.dep_id);
+            w.bytes(&dep.name_version);
+            w.u8(dep.compression);
+            w.u32(dep.chunk_count);
+            w.u32(dep.stored_bytes);
+            w.u32(dep.uncompressed_bytes);
+            w.fixed(&dep.stored_blake3);
+            w.fixed(&dep.stored_sha256);
+            w.fixed(&dep.uncompressed_blake3);
+            w.fixed(&dep.uncompressed_sha256);
+        }
+        mine_kernel::ArtAdmin::UploadDependencyChunk {
+            dep_id,
+            chunk_index,
+            data,
+        } => {
+            w.u8(3);
+            w.u32(*dep_id);
+            w.u32(*chunk_index);
+            w.bytes(data);
+        }
+        mine_kernel::ArtAdmin::SealDependency { dep_id } => {
+            w.u8(4);
+            w.u32(*dep_id);
+        }
+        mine_kernel::ArtAdmin::RegisterReleaseScript { script } => {
+            w.u8(5);
+            w.u32(script.release_id);
+            w.u8(script.bundle_format);
+            w.u8(script.compression);
+            w.bytes(&script.entry_point);
+            w.bytes(&script.trait_schema);
+            w.count(script.dependency_ids.len());
+            for &dep_id in &script.dependency_ids {
+                w.u32(dep_id);
+            }
+            w.u32(script.chunk_count);
+            w.u32(script.stored_bytes);
+            w.u32(script.uncompressed_bytes);
+            w.fixed(&script.stored_blake3);
+            w.fixed(&script.stored_sha256);
+            w.fixed(&script.uncompressed_blake3);
+            w.fixed(&script.uncompressed_sha256);
+            w.fixed(&script.code_hash_blake3);
+            w.fixed(&script.code_hash_sha256);
+        }
+        mine_kernel::ArtAdmin::UploadReleaseScriptChunk {
+            release_id,
+            chunk_index,
+            data,
+        } => {
+            w.u8(6);
+            w.u32(*release_id);
+            w.u32(*chunk_index);
+            w.bytes(data);
+        }
+        mine_kernel::ArtAdmin::SealReleaseScript { release_id } => {
+            w.u8(7);
+            w.u32(*release_id);
         }
     }
 }
@@ -4307,6 +4499,65 @@ pub fn read_art_admin(r: &mut Reader<'_>) -> Option<mine_kernel::ArtAdmin> {
         1 => mine_kernel::ArtAdmin::SetReleasePaused {
             release_id: r.u32()?,
             paused: r.bool()?,
+        },
+        2 => mine_kernel::ArtAdmin::RegisterDependency {
+            dep: Box::new(mine_kernel::ArtDependencySpec {
+                dep_id: r.u32()?,
+                name_version: r.bytes()?.to_vec(),
+                compression: r.u8()?,
+                chunk_count: r.u32()?,
+                stored_bytes: r.u32()?,
+                uncompressed_bytes: r.u32()?,
+                stored_blake3: r.arr()?,
+                stored_sha256: r.arr()?,
+                uncompressed_blake3: r.arr()?,
+                uncompressed_sha256: r.arr()?,
+            }),
+        },
+        3 => mine_kernel::ArtAdmin::UploadDependencyChunk {
+            dep_id: r.u32()?,
+            chunk_index: r.u32()?,
+            data: r.bytes()?.to_vec(),
+        },
+        4 => mine_kernel::ArtAdmin::SealDependency { dep_id: r.u32()? },
+        5 => {
+            let release_id = r.u32()?;
+            let bundle_format = r.u8()?;
+            let compression = r.u8()?;
+            let entry_point = r.bytes()?.to_vec();
+            let trait_schema = r.bytes()?.to_vec();
+            let dep_count = r.count_of(4)?;
+            let mut dependency_ids = Vec::with_capacity(dep_count);
+            for _ in 0..dep_count {
+                dependency_ids.push(r.u32()?);
+            }
+            mine_kernel::ArtAdmin::RegisterReleaseScript {
+                script: Box::new(mine_kernel::ArtReleaseScriptSpec {
+                    release_id,
+                    bundle_format,
+                    compression,
+                    entry_point,
+                    trait_schema,
+                    dependency_ids,
+                    chunk_count: r.u32()?,
+                    stored_bytes: r.u32()?,
+                    uncompressed_bytes: r.u32()?,
+                    stored_blake3: r.arr()?,
+                    stored_sha256: r.arr()?,
+                    uncompressed_blake3: r.arr()?,
+                    uncompressed_sha256: r.arr()?,
+                    code_hash_blake3: r.arr()?,
+                    code_hash_sha256: r.arr()?,
+                }),
+            }
+        }
+        6 => mine_kernel::ArtAdmin::UploadReleaseScriptChunk {
+            release_id: r.u32()?,
+            chunk_index: r.u32()?,
+            data: r.bytes()?.to_vec(),
+        },
+        7 => mine_kernel::ArtAdmin::SealReleaseScript {
+            release_id: r.u32()?,
         },
         _ => return None,
     })

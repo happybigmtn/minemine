@@ -417,6 +417,14 @@ fn kernel_key(key: &KernelKey) -> Vec<u8> {
         }
         KernelKey::ArtRelease(release_id) => art_release_key(*release_id),
         KernelKey::ArtToken(release_id, serial) => art_token_key(*release_id, *serial),
+        KernelKey::ArtReleaseScript(release_id) => art_release_script_key(*release_id),
+        KernelKey::ArtReleaseScriptChunk(release_id, chunk_index) => {
+            art_release_script_chunk_key(*release_id, *chunk_index)
+        }
+        KernelKey::ArtDependency(dep_id) => art_dependency_key(*dep_id),
+        KernelKey::ArtDependencyChunk(dep_id, chunk_index) => {
+            art_dependency_chunk_key(*dep_id, *chunk_index)
+        }
         KernelKey::SpotPool(a) => spot_key(*a, b'p', &[]),
         KernelKey::SpotLp(a, id) => spot_key(*a, b'l', &id.0),
         KernelKey::SpotLimit(a, id) => spot_key(*a, b'o', &id.0),
@@ -442,6 +450,44 @@ pub fn art_token_key(release_id: u32, serial: u32) -> Vec<u8> {
     k.push(0x02);
     k.extend_from_slice(&release_id.to_be_bytes());
     k.extend_from_slice(&serial.to_be_bytes());
+    k
+}
+
+/// The key of an on-chain ART release script metadata leaf (`ka\x04<release_id:be4>`, 7 bytes).
+pub fn art_release_script_key(release_id: u32) -> Vec<u8> {
+    let mut k = Vec::with_capacity(7);
+    k.extend_from_slice(b"ka");
+    k.push(0x04);
+    k.extend_from_slice(&release_id.to_be_bytes());
+    k
+}
+
+/// The key of one chunk of an on-chain ART release script (`ka\x05<release_id:be4><chunk:be4>`, 11 bytes).
+pub fn art_release_script_chunk_key(release_id: u32, chunk_index: u32) -> Vec<u8> {
+    let mut k = Vec::with_capacity(11);
+    k.extend_from_slice(b"ka");
+    k.push(0x05);
+    k.extend_from_slice(&release_id.to_be_bytes());
+    k.extend_from_slice(&chunk_index.to_be_bytes());
+    k
+}
+
+/// The key of an on-chain ART dependency leaf (`ka\x06<dep_id:be4>`, 7 bytes).
+pub fn art_dependency_key(dep_id: u32) -> Vec<u8> {
+    let mut k = Vec::with_capacity(7);
+    k.extend_from_slice(b"ka");
+    k.push(0x06);
+    k.extend_from_slice(&dep_id.to_be_bytes());
+    k
+}
+
+/// The key of one chunk of an on-chain ART dependency (`ka\x07<dep_id:be4><chunk:be4>`, 11 bytes).
+pub fn art_dependency_chunk_key(dep_id: u32, chunk_index: u32) -> Vec<u8> {
+    let mut k = Vec::with_capacity(11);
+    k.extend_from_slice(b"ka");
+    k.push(0x07);
+    k.extend_from_slice(&dep_id.to_be_bytes());
+    k.extend_from_slice(&chunk_index.to_be_bytes());
     k
 }
 
@@ -560,6 +606,20 @@ fn kernel_leaf(k: &Kernel, key: &KernelKey) -> Option<Vec<u8>> {
             .art_tokens
             .get(&(*release_id, *serial))
             .map(kcodec::art_token),
+        KernelKey::ArtReleaseScript(release_id) => k
+            .art_release_scripts
+            .get(release_id)
+            .map(kcodec::art_release_script),
+        KernelKey::ArtReleaseScriptChunk(release_id, chunk_index) => k
+            .art_release_script_chunks
+            .get(&(*release_id, *chunk_index))
+            .cloned(),
+        KernelKey::ArtDependency(dep_id) => {
+            k.art_dependencies.get(dep_id).map(kcodec::art_dependency)
+        }
+        KernelKey::ArtDependencyChunk(dep_id, chunk_index) => {
+            k.art_dep_chunks.get(&(*dep_id, *chunk_index)).cloned()
+        }
         KernelKey::SpotPool(a) => k.spot_pools.get(a).map(kcodec::spot_pool),
         KernelKey::SpotLp(a, id) => k.spot_lp.get(&(*a, *id)).map(|v| kcodec::amount_leaf(*v)),
         KernelKey::SpotLimit(a, id) => k.spot_limits.get(&(*a, *id)).map(kcodec::spot_limit),
@@ -1209,10 +1269,10 @@ impl Chain {
             }
             Call::Kernel(TxBody::AddOwner { .. }) => return Err("node/bare-add-owner"),
             Call::Enter { pinned, .. } if *pinned != self.config.rules_hash => {
-                return Err("node/pinned-other-rules")
+                return Err("node/pinned-other-rules");
             }
             Call::AddOwner { expires, .. } if *expires < height => {
-                return Err("wallet/AcceptExpired")
+                return Err("wallet/AcceptExpired");
             }
             Call::Kernel(body) => Some(body.clone()),
             Call::AddOwner { owner, .. } => Some(TxBody::AddOwner { owner: *owner }),
@@ -1573,6 +1633,27 @@ impl Chain {
                 .iter()
                 .map(|((rel, ser), tok)| (art_token_key(*rel, *ser), kcodec::art_token(tok))),
         );
+        out.extend(k.art_release_scripts.iter().map(|(id, script)| {
+            (
+                art_release_script_key(*id),
+                kcodec::art_release_script(script),
+            )
+        }));
+        out.extend(
+            k.art_release_script_chunks
+                .iter()
+                .map(|((rel, idx), chunk)| {
+                    (art_release_script_chunk_key(*rel, *idx), chunk.clone())
+                }),
+        );
+        out.extend(
+            k.art_dependencies
+                .iter()
+                .map(|(id, dep)| (art_dependency_key(*id), kcodec::art_dependency(dep))),
+        );
+        out.extend(k.art_dep_chunks.iter().map(|((dep_id, idx), chunk)| {
+            (art_dependency_chunk_key(*dep_id, *idx), chunk.clone())
+        }));
         out.extend(
             k.spot_pools
                 .iter()
@@ -1656,6 +1737,24 @@ impl Chain {
                 let rel = u32::from_be_bytes(rest[..4].try_into().ok()?);
                 let ser = u32::from_be_bytes(rest[4..].try_into().ok()?);
                 k.art_tokens.get(&(rel, ser)).map(kcodec::art_token)
+            }
+            [b'k', b'a', 0x04, rest @ ..] if rest.len() == 4 => k
+                .art_release_scripts
+                .get(&u32::from_be_bytes(rest.try_into().ok()?))
+                .map(kcodec::art_release_script),
+            [b'k', b'a', 0x05, rest @ ..] if rest.len() == 8 => {
+                let rel = u32::from_be_bytes(rest[..4].try_into().ok()?);
+                let idx = u32::from_be_bytes(rest[4..].try_into().ok()?);
+                k.art_release_script_chunks.get(&(rel, idx)).cloned()
+            }
+            [b'k', b'a', 0x06, rest @ ..] if rest.len() == 4 => k
+                .art_dependencies
+                .get(&u32::from_be_bytes(rest.try_into().ok()?))
+                .map(kcodec::art_dependency),
+            [b'k', b'a', 0x07, rest @ ..] if rest.len() == 8 => {
+                let dep_id = u32::from_be_bytes(rest[..4].try_into().ok()?);
+                let idx = u32::from_be_bytes(rest[4..].try_into().ok()?);
+                k.art_dep_chunks.get(&(dep_id, idx)).cloned()
             }
             [b'k', b's', rest @ ..] => k.stakes.get(&account(rest)?).map(kcodec::stake),
             [b'k', b'm', rest @ ..] if rest.len() == 40 => {
@@ -2721,7 +2820,7 @@ impl Chain {
         for effect in &effects {
             match effect {
                 Effect::BlockRefused(why) => {
-                    return Err(format!("the kernel refused the block: {why:?}"))
+                    return Err(format!("the kernel refused the block: {why:?}"));
                 }
                 Effect::Refused { item, why } => {
                     refused.insert(*item as usize, format!("kernel/{why:?}"));

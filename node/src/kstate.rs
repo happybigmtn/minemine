@@ -264,6 +264,28 @@ impl KernelBytes for State {
             w.u32(*ser);
             w.bytes(&kcodec::art_token(tok));
         }
+        w.count(self.art_release_scripts.len());
+        for (id, script) in &self.art_release_scripts {
+            w.u32(*id);
+            w.bytes(&kcodec::art_release_script(script));
+        }
+        w.count(self.art_release_script_chunks.len());
+        for ((rel, idx), chunk) in &self.art_release_script_chunks {
+            w.u32(*rel);
+            w.u32(*idx);
+            w.bytes(chunk);
+        }
+        w.count(self.art_dependencies.len());
+        for (id, dep) in &self.art_dependencies {
+            w.u32(*id);
+            w.bytes(&kcodec::art_dependency(dep));
+        }
+        w.count(self.art_dep_chunks.len());
+        for ((dep_id, idx), chunk) in &self.art_dep_chunks {
+            w.u32(*dep_id);
+            w.u32(*idx);
+            w.bytes(chunk);
+        }
         w.count(self.spot_pools.len());
         for (a, p) in &self.spot_pools {
             kcodec::spot_asset(&mut w, *a);
@@ -524,6 +546,22 @@ impl KernelBytes for State {
         for _ in 0..r.count_of(12)? {
             s.art_tokens
                 .insert((r.u32()?, r.u32()?), kcodec::read_art_token(r.bytes()?)?);
+        }
+        for _ in 0..r.count_of(8)? {
+            s.art_release_scripts
+                .insert(r.u32()?, kcodec::read_art_release_script(r.bytes()?)?);
+        }
+        for _ in 0..r.count_of(12)? {
+            s.art_release_script_chunks
+                .insert((r.u32()?, r.u32()?), r.bytes()?.to_vec());
+        }
+        for _ in 0..r.count_of(8)? {
+            s.art_dependencies
+                .insert(r.u32()?, kcodec::read_art_dependency(r.bytes()?)?);
+        }
+        for _ in 0..r.count_of(12)? {
+            s.art_dep_chunks
+                .insert((r.u32()?, r.u32()?), r.bytes()?.to_vec());
         }
         for _ in 0..r.count_of(5)? {
             let asset = kcodec::read_spot_asset(&mut r)?;
