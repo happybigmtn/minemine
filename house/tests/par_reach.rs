@@ -54,7 +54,7 @@ struct Row {
 }
 
 fn sheet() -> Vec<Row> {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs/build/par/reach.md");
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../docs/build/par/reach.md");
     let text = std::fs::read_to_string(&path).expect("docs/build/par/reach.md");
     let body = text
         .split("<!-- par:reach:start -->")

@@ -76,7 +76,7 @@ fn hundredths(n: u32) -> u32 {
 }
 
 fn sheet(start: &str, end: &str) -> Vec<Vec<String>> {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs/build/par/evermore.md");
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../docs/build/par/evermore.md");
     let text = std::fs::read_to_string(&path).expect("docs/build/par/evermore.md");
     let a = text.find(start).expect("table start");
     let b = text.find(end).expect("table end");

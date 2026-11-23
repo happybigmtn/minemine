@@ -32,7 +32,7 @@ fn field(json: &str, key: &str, part: &str) -> String {
 fn the_committed_fractions_are_this_solver_s() {
     let json = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../docs/build/par/span-solver.json"
+        "/../docs/build/par/span-solver.json"
     ))
     .expect("the committed result");
     let ups: Vec<u8> = (1..=10).collect();

@@ -375,7 +375,7 @@ struct Row {
 }
 
 fn sheet_text() -> String {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs/build/par/ridge.md");
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../docs/build/par/ridge.md");
     std::fs::read_to_string(&path).expect("docs/build/par/ridge.md")
 }
 

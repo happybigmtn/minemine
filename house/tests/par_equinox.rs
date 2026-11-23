@@ -59,7 +59,7 @@ fn frac(s: &str) -> (u128, u128) {
 }
 
 fn table(name: &str) -> Vec<Vec<String>> {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs/build/par/equinox.md");
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../docs/build/par/equinox.md");
     let text = std::fs::read_to_string(&path).expect("docs/build/par/equinox.md");
     let body = text
         .split(&format!("<!-- par:{name}:start -->"))

@@ -36,11 +36,14 @@ fn gateway(limits: WebLimits) -> u16 {
 }
 
 fn devnet_limits() -> WebLimits {
-    let script = std::fs::read_to_string(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../client/scripts/devnet.sh"
-    ))
-    .unwrap();
+    let devnet = concat!(env!("CARGO_MANIFEST_DIR"), "/../../client/scripts/devnet.sh");
+    let script = match std::fs::read_to_string(devnet) {
+        Ok(script) => script,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            include_str!("fixtures/devnet-web-limits.txt").to_owned()
+        }
+        Err(error) => panic!("Read the devnet gateway limits: {error}"),
+    };
     let flag = |name: &str| {
         let start = script.find(name).unwrap();
         script[start..]

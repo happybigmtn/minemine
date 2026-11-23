@@ -37,7 +37,7 @@ fn reduced(n: u128, d: u128) -> (u128, u128) {
 }
 
 fn sheet() -> Vec<Row> {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs/build/par/spire.md");
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../docs/build/par/spire.md");
     let text = std::fs::read_to_string(&path).expect("docs/build/par/spire.md");
     let body = text
         .split("<!-- par:spire:start -->")
@@ -186,7 +186,7 @@ mod kindled {
     }
 
     fn sheet() -> Vec<Row> {
-        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs/build/par/spire.md");
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../docs/build/par/spire.md");
         let text = std::fs::read_to_string(&path).expect("docs/build/par/spire.md");
         let body = text
             .split("<!-- par:spire-kindled:start -->")

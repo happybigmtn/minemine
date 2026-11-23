@@ -40,7 +40,7 @@ struct Row {
 }
 
 fn sheet() -> Vec<Row> {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs/build/par/pour.md");
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../docs/build/par/pour.md");
     let text = std::fs::read_to_string(&path).expect("docs/build/par/pour.md");
     let body = text
         .split("<!-- par:pour:start -->")
@@ -275,7 +275,7 @@ struct BrightRow {
 }
 
 fn bright_sheet() -> Vec<BrightRow> {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs/build/par/pour.md");
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../docs/build/par/pour.md");
     let text = std::fs::read_to_string(&path).expect("docs/build/par/pour.md");
     let body = text
         .split("<!-- par:pour-bright:start -->")

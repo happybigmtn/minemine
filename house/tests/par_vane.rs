@@ -54,7 +54,7 @@ struct Row {
 }
 
 fn sheet() -> Vec<Row> {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs/build/par/vane.md");
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../docs/build/par/vane.md");
     let text = std::fs::read_to_string(&path).expect("docs/build/par/vane.md");
     let body = text
         .split("<!-- par:vane:start -->")
@@ -284,7 +284,7 @@ fn between<'a>(text: &'a str, name: &str) -> &'a str {
 }
 
 fn text() -> String {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs/build/par/vane.md");
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../docs/build/par/vane.md");
     std::fs::read_to_string(&path).expect("docs/build/par/vane.md")
 }
 

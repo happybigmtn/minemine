@@ -1,0 +1,3 @@
+--web-connections 512
+--web-per-address 16
+--web-opens-per-ten-seconds 30

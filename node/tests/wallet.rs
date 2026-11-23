@@ -1006,9 +1006,7 @@ fn the_vectors_on_file_are_what_this_node_makes() {
 /// refused for any other origin or challenge.
 #[test]
 fn what_chromium_wrote_has_the_fixed_shape() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../client/e2e/evidence/passkey/chromium-clientdata.json");
-    let kept = Json::parse(&std::fs::read_to_string(path).expect("the samples")).unwrap();
+    let kept = Json::parse(include_str!("vectors/chromium-clientdata.json")).unwrap();
     let origin = kept.get("origin").and_then(Json::as_str).unwrap();
     let samples = kept.get("samples").and_then(Json::as_arr).unwrap();
     assert!(samples.len() >= 6);

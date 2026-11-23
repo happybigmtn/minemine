@@ -40,7 +40,7 @@ struct Row {
 }
 
 fn sheet() -> Vec<Row> {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs/build/par/mist.md");
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../docs/build/par/mist.md");
     let text = std::fs::read_to_string(&path).expect("docs/build/par/mist.md");
     let body = text
         .split("<!-- par:mist:start -->")
@@ -224,7 +224,7 @@ mod depth {
     }
 
     fn sheet() -> Vec<Row> {
-        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs/build/par/mist.md");
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../docs/build/par/mist.md");
         let text = std::fs::read_to_string(&path).expect("docs/build/par/mist.md");
         let body = text
             .split("<!-- par:mist-depth:start -->")

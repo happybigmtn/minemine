@@ -27,7 +27,7 @@ use mine_kernel::MINE;
 fn solver_json() -> String {
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../docs/build/par/span-solver.json"
+        "/../docs/build/par/span-solver.json"
     );
     std::fs::read_to_string(path).expect("the solver's result is committed")
 }

@@ -46,7 +46,7 @@ struct Row {
 }
 
 fn sheet() -> Vec<Row> {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs/build/par/zenith.md");
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../docs/build/par/zenith.md");
     let text = std::fs::read_to_string(&path).expect("docs/build/par/zenith.md");
     let body = text
         .split("<!-- par:zenith:start -->")
@@ -342,7 +342,7 @@ type SkyRow = (u64, String, String, (u128, u128), (u128, u128));
 
 /// The sky table's rows.
 fn sky_sheet() -> Vec<SkyRow> {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs/build/par/zenith.md");
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../docs/build/par/zenith.md");
     let text = std::fs::read_to_string(&path).expect("docs/build/par/zenith.md");
     let body = text
         .split("<!-- par:zenith-sky:start -->")
