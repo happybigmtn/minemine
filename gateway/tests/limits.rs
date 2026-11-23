@@ -7,7 +7,7 @@ use mine_core::Json;
 use mine_gateway::{hub::Hub, ws::WebLimits};
 use mine_node::{local::Local, sim::Sim};
 use std::{
-    io::{BufRead, BufReader, Read, Write},
+    io::{BufReader, Read, Write},
     net::{Ipv4Addr, TcpListener, TcpStream},
     sync::{Arc, Barrier, Mutex},
     thread,
