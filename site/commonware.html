@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Commonware comparison · minemine</title>
+  <link rel="stylesheet" href="print.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="mast">
+  <a class="mark" href="./" aria-label="minemine home">mm.</a>
+  <nav aria-label="Main">
+    <a href="./#architecture">Architecture</a>
+    <a aria-current="page" href="commonware.html">Commonware</a>
+    <a href="operate.html">Operate</a>
+  </nav>
+</header>
+<main id="main" class="chapter">
+  <h1>How minemine differs from Commonware defaults</h1>
+  <p class="lede">Commonware supplies the consensus engine and cryptographic primitives. The application supplies its configuration, state transition and network rules.</p>
+  <p>Baseline <a href="https://github.com/commonwarexyz/monorepo/tree/v2026.10.0">Commonware v2026.10.0</a>. Simplex takes an explicit application configuration, so its example values are specific to each example.</p>
+  <div class="scroll" tabindex="0" role="region" aria-label="Commonware and minemine comparison">
+    <table>
+      <thead><tr><th scope="col">Area</th><th scope="col">Commonware</th><th scope="col">minemine</th></tr></thead>
+      <tbody>
+        <tr><th scope="row"><a href="#consensus">Consensus</a></th><td>Simplex exposes leader selection, timing, skip and forwarding policies.</td><td>Round-robin leader selection, participant-bounded skips, forwarding disabled and a fresh engine per validator term.</td></tr>
+        <tr><th scope="row"><a href="#keys">Signing</a></th><td>Simplex is generic over certificate schemes.</td><td>Threshold BLS certifies blocks and supplies shared randomness. Ed25519 identifies peers and signs ordinary transactions.</td></tr>
+        <tr><th scope="row"><a href="#kernel">Money</a></th><td>The application defines what execution means.</td><td>Integer MINE ledger with replayable transitions, separate custody balances and checked issuance and settlement.</td></tr>
+        <tr><th scope="row"><a href="#storage">Storage</a></th><td>QMDB is an authenticated database available to applications.</td><td>Incremental Merkle buckets, certified snapshots and an append log. QMDB is a design candidate.</td></tr>
+        <tr><th scope="row"><a href="#upgrades">Upgrades</a></th><td>Consensus runs with the scheme and epoch supplied by the host application.</td><td>Certified validator handoffs keep chain identity. Account-owner delays exist. Versioned application upgrades are specified separately.</td></tr>
+        <tr><th scope="row"><a href="#mining">Mining</a></th><td>Cryptographic and consensus building blocks.</td><td>Minute work claims, a delayed beacon, selected checks and deterministic credits. Mining earns MINE.</td></tr>
+        <tr><th scope="row"><a href="#fees">Fees</a></th><td>Fee policy belongs to the application.</td><td>Current routes use product-specific settlement rules. The V3 design splits every fee into two equal pools.</td></tr>
+        <tr><th scope="row"><a href="#escrow">Vote escrow</a></th><td>Stake and rewards belong to the application.</td><td>V3 specifies time-weighted escrow for MINE and eligible product tokens.</td></tr>
+        <tr><th scope="row"><a href="#gateway">Gateway</a></th><td>Network transport and codec primitives.</td><td>Signed submissions, block subscriptions and proof reads through the node gateway.</td></tr>
+        <tr><th scope="row"><a href="#indexer">Indexer</a></th><td>Analytics and read APIs belong to the application.</td><td>A separate read-only indexer verifies chain data and materializes views in SQLite.</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <section id="consensus">
+    <h2>Consensus timing</h2>
+    <figure>
+      <ol class="trace">
+        <li><strong>200 ms</strong><span>Minimum parent-to-child interval in the local validator CLI.</span></li>
+        <li><strong>1 s</strong><span>Leader timeout and separate block-fetch timeout.</span></li>
+        <li><strong>2 s</strong><span>Certification timeout and vote retry, both twice the leader timeout.</span></li>
+        <li><strong>3 s</strong><span>Default silent-leader skip threshold, clamped above both preceding deadlines.</span></li>
+      </ol>
+      <figcaption>Local CLI settings, measured from the relevant engine event. These values describe different timers.</figcaption>
+    </figure>
+    <p>The node uses the validator term as the Simplex epoch. It disables proactive forwarding and keeps ten views for retention. Fetch retries wait 100 ms. See <code>node/src/validator.rs</code> and <a href="https://github.com/commonwarexyz/monorepo/blob/v2026.10.0/consensus/src/simplex/config.rs">the upstream configuration</a>.</p>
+  </section>
+  <section id="keys">
+    <h2>Two signing roles</h2>
+    <dl>
+      <dt>Ed25519</dt><dd>Peer and validator identity, and ordinary transaction signatures. Scoped account keys and P-256 passkey authorization follow application rules.</dd>
+      <dt>Threshold BLS</dt><dd>Each validator signs with its term share. A quorum forms a certificate that clients verify with the term's group public key. The scheme also supplies verifiable shared randomness.</dd>
+    </dl>
+    <p>See <code>node/src/types.rs</code>, <code>node/src/dkg.rs</code> and <code>registry/src/handoff.rs</code>.</p>
+  </section>
+  <section id="kernel">
+    <h2>Money transitions</h2>
+    <ol class="trace">
+      <li><strong>Execute</strong><span>Order signed actions, time boundaries, table results and mining inputs.</span></li>
+      <li><strong>Account</strong><span>Move integer amounts between balances, reserves and obligations.</span></li>
+      <li><strong>Commit</strong><span>Update changed leaves, including supply and state counters.</span></li>
+    </ol>
+    <p>A MINE is 10<sup>18</sup> ledger units. The kernel owns issuance, burns, custody and payout rules. The node owns validation and the order of inputs. See <code>kernel/src/params.rs</code>, <code>kernel/src/invariants.rs</code> and <code>node/src/exec.rs</code>.</p>
+  </section>
+  <section id="storage">
+    <h2>Storage and QMDB</h2>
+    <p>The checked-out node commits ordered leaf buckets into a depth-16 binary Merkle tree. It writes certified snapshots and appends intervening blocks and certificates. A restart checks a snapshot and replays the finalized suffix. See <code>node/src/tree.rs</code> and <code>node/src/store.rs</code>.</p>
+    <p>The architecture notes considered QMDB for the beta authenticated state store. This revision ships the tree and files described above. A move to QMDB needs root and proof compatibility evidence, or a versioned change with migration and replay checks. <a href="https://github.com/commonwarexyz/monorepo/tree/v2026.10.0/storage/src/qmdb">Commonware QMDB source</a>.</p>
+  </section>
+  <section id="upgrades">
+    <h2>Handoffs and timelocks</h2>
+    <ol class="trace">
+      <li><strong>Old term authorizes</strong><span>The current term certifies the transition to the next validator set.</span></li>
+      <li><strong>New quorum accepts</strong><span>The new set attests to the handoff before clients trust its key.</span></li>
+      <li><strong>Takeover height arrives</strong><span>The new term certifies blocks under its group key.</span></li>
+    </ol>
+    <p>Owner changes wait <strong>432,000 blocks</strong> in the settled account profile, nominally one day at a steady 200 ms interval. The local validator CLI allows a shorter test override. The application upgrade design distinguishes rules activation and snapshot schemas from the frozen genesis identity. This revision's validator handoffs and account delays are separate from that design. See <code>registry/src/handoff.rs</code>, <code>kernel/src/owners.rs</code> and the upgrade specification in <code>docs/</code>.</p>
+  </section>
+  <section id="mining">
+    <h2>Verified mining</h2>
+    <ol class="trace">
+      <li><strong>Commit work</strong><span>Bind a minute claim to a mining account.</span></li>
+      <li><strong>Draw the check</strong><span>A delay function and the beacon select claims to verify.</span></li>
+      <li><strong>Verify answers</strong><span>Validators apply the configured proof and deadline rules.</span></li>
+      <li><strong>Credit MINE</strong><span>The kernel pays eligible shares under the epoch's rules and available supply.</span></li>
+    </ol>
+    <p>The V3 launch design reserves 145.14 million MINE for mining and 4.86 million for the faucet. Consult the selected genesis rules for the network being verified. See <code>node/src/mining.rs</code>, <code>mining/</code> and <code>kernel/src/mining.rs</code>.</p>
+  </section>
+  <section id="fees">
+    <h2>Fee routing</h2>
+    <p>The checked-out settled rake profile takes 2% of the relevant pot, divided into 1% burned, 0.5% places and 0.5% stakers. Other products have their own settlement paths. See <code>kernel/src/params.rs</code> and <code>kernel/src/rules.rs</code>.</p>
+    <figure>
+      <div class="amounts" aria-label="Under the V3 design, each fee splits into two equal shares"><span>Product locks 50%</span><span>MINE locks 50%</span></div>
+      <figcaption>V3 launch specification. Fees keep their original asset. Both pools carry unpaid dust and amounts with no eligible weight into the next epoch.</figcaption>
+    </figure>
+  </section>
+  <section id="escrow">
+    <h2>Vote-escrow weights</h2>
+    <p>The V3 specification sets <strong>weight = principal × remaining consensus time</strong>. A 30-day month is the unit for display. New positions lock for 1–60 months. Auto-extend holds the maximum weight until disabled.</p>
+    <p>The opening epoch snapshot fixes each payout's weight. Released principal remains with its owner, and an account-bound product token returns to that account after expiry. See the token standard in <code>docs/</code>.</p>
+  </section>
+  <section id="gateway">
+    <h2>Gateway and proofs</h2>
+    <p>The gateway accepts a signed transaction, serves subscriptions and answers reads with a leaf and proof at a named height. Signing authority and query correctness remain checks for the node and verifier. See <code>gateway/src/hub.rs</code> and <a href="operate.html#verify">Verify a state read</a>.</p>
+  </section>
+  <section id="indexer">
+    <h2>Read-only indexer</h2>
+    <p>The indexer links the chain codecs, follows finalized blocks, and checks reads against their roots before projecting them into SQLite. Its HTTP views expose supply, mining and activity. The service lives in the consuming application checkout under <code>services/chain-indexer/</code>. Run it with that service's README and an independently pinned anchor.</p>
+  </section>
+</main>
+<footer><a href="operate.html">Run and verify</a></footer>
+</body>
+</html>

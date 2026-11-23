@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Run and verify · minemine</title>
+  <link rel="stylesheet" href="print.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="mast">
+  <a class="mark" href="./" aria-label="minemine home">mm.</a>
+  <nav aria-label="Main">
+    <a href="./#architecture">Architecture</a>
+    <a href="commonware.html">Commonware</a>
+    <a href="operate.html" aria-current="page">Operate</a>
+  </nav>
+</header>
+<main id="main" class="chapter">
+  <h1>Run and verify</h1>
+  <section id="node">
+    <h2>Start a local node</h2>
+    <p>On Linux with Rustup, GNU coreutils and Bash, run these commands from the repository root. Four local validator processes share the generated genesis and each starts a gateway. The local launcher derives identities for testing.</p>
+    <pre><code>cargo build --locked --release -p mine-validator -p mine-web --bin mine-validator --bin mine-web-dev
+mkdir -p .local
+bash node/scripts/net.sh start .local/network 4
+tail -n 20 .local/network/v0.log</code></pre>
+    <p>The first gateway uses TCP port 24400. The browser-facing gateway uses port 24500. Set <code>BASE_PORT</code> before startup to move the range. Keep the test network on loopback.</p>
+    <pre><code>bash node/scripts/net.sh stop .local/network</code></pre>
+  </section>
+  <section id="watcher">
+    <h2>Follow as a watcher</h2>
+    <p>Run one read-only subscriber for five seconds to check that finalized blocks reach the local gateway. The command prints message and timing statistics.</p>
+    <pre><code>read -r -a flags &lt; .local/network/flags
+timeout 15s target/release/mine-validator "${flags[@]}" load --subscribers 1 --seconds 5</code></pre>
+    <p>With the local network running, derive its trust anchor using the same flags as genesis. The anchor is public verification material.</p>
+    <pre><code>read -r -a flags &lt; .local/network/flags
+target/release/mine-web-dev "${flags[@]}" anchor &gt; .local/network/anchor.hex</code></pre>
+    <p>For a network with real funds, obtain the signed release manifest and pinned genesis anchor through a trusted channel. Connect to a gateway with a client linked to <code>mine-light</code>. Request <code>describe</code>, request <code>handoffs</code> from the last accepted term plus one, and subscribe with <code>{"t":"sub","full":true}</code> to get block bytes with their certificates. The anchor and the checks below establish trust in the data. The local subscriber measures delivery.</p>
+    <p>The separately packaged indexer runs the same verification flow before writing SQLite views. See its run and backfill guide in the consuming application's <code>services/chain-indexer/README.md</code>.</p>
+  </section>
+  <section id="verify">
+    <h2>Verify a state read</h2>
+    <ol class="trace">
+      <li><strong>Pin the anchor</strong><span>Decode it with <code>Anchor::decode</code>. Start with <code>Light::from_anchor</code> and check the network description.</span></li>
+      <li><strong>Check the term</strong><span>Apply each handoff in order with <code>Light::handoff</code>.</span></li>
+      <li><strong>Check the block</strong><span>Pass the block bytes and certificate to <code>Light::block</code>. Record the accepted height and root.</span></li>
+      <li><strong>Check the read</strong><span>Send <code>{"t":"read","key":"…"}</code>. Decode the hex leaf and proof and call <code>Light::read(height, key, leaf, proof)</code>. A null leaf requests an absence check.</span></li>
+    </ol>
+    <p>If the read names a newer height, verify that block before retrying the read. Apply your own freshness requirement before using the result. The gateway integration test drives this procedure end to end.</p>
+    <pre><code>cargo test --locked -p mine-gateway --test gateway \
+  a_read_comes_with_a_proof_the_client_checks_against_a_certified_root</code></pre>
+  </section>
+</main>
+<footer><a href="./">Protocol overview</a></footer>
+</body>
+</html>

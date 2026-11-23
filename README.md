@@ -1,33 +1,24 @@
-# chain
+# minemine
 
-The MINE app chain: the game core in Rust, the skill tables, the casino, and a local network on Commonware. The design is `docs/chain/ARCHITECTURE.md`, the build plan is `docs/chain/PLAN.md`, and what this lane did is `LANE-REPORT.md`.
+minemine is the Rust chain for MINE. It uses Commonware Simplex for finality and an application-defined kernel for ledger transitions.
 
-| Crate | What it is |
-|---|---|
-| `core` | The heat engine, the action log and replay, ranking and payouts. A port of `platform/core`. Integers only |
-| `skill` | The seven skill tables (`docs/build/CHAIN-TABLES.md`) and their house strategies. Ports of `app/games/*` on the shared kit |
-| `table` | The table layer: lobbies, ticks, seating, heats on the engine, the catalogue of games |
-| `conformance` | The vector generator (TypeScript) and the tests that hold the Rust to the TypeScript engine and the skill tables to the app's rules |
-| `node` | A validator (Simplex with the threshold VRF scheme), the state machine, a gateway, and bots that play through it |
+Start with the [protocol site](site/index.html), [Commonware comparison](site/commonware.html) and [local node and verification guide](site/operate.html). The [KERNEL design](docs/build/KERNEL.md), [validator design](docs/build/VALIDATORS.md) and [upgrade design](docs/build/UPGRADES.md) explain the chain rules. The [V2 economy](docs/economy/MINE-ECONOMY-V2.md), [V3 launch rules](docs/economy/MINE-EMISSION-V3.md), [token standard](docs/economy/MINE-TOKEN-STANDARD.md) and [custody standard](docs/custody/CUSTODY-STANDARD.md) track proposed rules and their release status.
 
-The five game crates of the rules before the redesign (`roulette`, `highlow`, `craps`, `dragon-tiger`, `dream-catcher`) and `bots` (Classic Roulette's strategies) were removed on 2026-11-15 (`docs/build/REMOVED.md`).
+## Build
 
-## Run
-
-Rust 1.97.1 (`rust-toolchain.toml`), Node 22 or later for the generator, Python 3 for the launcher.
+Install Rustup and the native compiler tools required by the locked dependencies. Rustup reads the repository's toolchain pin.
 
 ```sh
-cargo test                                   # the core, the skill tables, conformance, the state machine
-cargo build --release -p mine-node
-python3 scripts/localnet.py --validators 10 --heats 2 --out evidence/n10-open.json
-python3 scripts/localnet.py --validators 10 --heats 1 --sealed
-python3 scripts/localnet.py --validators 10 --heats 2 --stop 3@40      # kill three validators after 40 s
-python3 scripts/localnet.py --validators 10 --heats 2 --pause 4@40:20  # stop four for 20 s, then resume them
-scripts/campaign.sh                           # every run behind the numbers in the docs
+cargo check --locked --workspace --all-targets
+cargo test --locked --workspace
+cargo test --locked --manifest-path kernel/Cargo.toml
+cargo test --locked --manifest-path entropy/Cargo.toml --workspace
 ```
 
-The launcher starts each validator as its own process on localhost, starts the bots, samples each validator's CPU and memory, and writes one JSON report. Set `MINE_NODE` to the binary and `MINE_RUN` to a scratch directory if the defaults do not suit.
+The committed conformance vectors let the Rust tests run from this checkout. The TypeScript generator in `conformance/gen/` regenerates its vectors against the application source in the consuming repository. The indexer is a separate service there.
 
-To regenerate the conformance vectors, see `conformance/README.md`.
+The static site is ready to serve from `site/`. To publish it, select GitHub Actions as the Pages source and run the **Protocol docs** workflow.
 
-The local network's keys come from fixed seeds and a dealer. They are for testing on one machine and nothing else.
+## License
+
+[MIT](LICENSE). See [third-party notices](THIRD-PARTY.md) for attribution.

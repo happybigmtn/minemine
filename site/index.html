@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="The minemine protocol, its Commonware configuration, and how to verify a state read.">
+  <title>minemine · Protocol reference</title>
+  <link rel="stylesheet" href="print.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="mast">
+  <a class="mark" href="./" aria-label="minemine home">mm.</a>
+  <nav aria-label="Main">
+    <a href="#architecture">Architecture</a>
+    <a href="commonware.html">Commonware</a>
+    <a href="operate.html">Operate</a>
+  </nav>
+</header>
+<main id="main">
+  <section class="opener" aria-labelledby="title">
+    <h1 id="title">minemine</h1>
+    <p class="lede">A Rust chain for MINE. Follow an instruction from signature to finality to a state proof you can check yourself.</p>
+    <a href="#architecture">Trace a state change</a>
+  </section>
+
+  <section id="architecture" aria-labelledby="arch-title">
+    <h2 id="arch-title">From signature to proof</h2>
+    <figure>
+      <ol class="trace">
+        <li><strong>Signed transaction</strong><span>The gateway admits it to the node's pending queue.</span></li>
+        <li><strong>Proposed block</strong><span>Validators execute the same ordered inputs and compute the state root.</span></li>
+        <li><strong>Finality certificate</strong><span>Simplex certifies the block under the validator term's group key.</span></li>
+        <li><strong>Verified state read</strong><span>The client checks the leaf and proof against the certified root.</span></li>
+      </ol>
+      <figcaption>The indexer follows the same finalized chain and derives queryable views.</figcaption>
+    </figure>
+    <dl>
+      <dt><code>node/</code> and <code>kernel/</code></dt>
+      <dd>The node checks authority, executes tables and mining, then passes money inputs to the kernel. The kernel's deterministic transition checks balances, supply and obligations with integer arithmetic.</dd>
+      <dt><code>gateway/</code> and <code>light/</code></dt>
+      <dd>The gateway carries blocks, transactions and proofs. The light client checks finality and state without holding validator shares.</dd>
+      <dt><code>entropy/</code> and <code>mining/</code></dt>
+      <dd>Delay proofs, work commitments and check selection feed the node. The kernel computes credits.</dd>
+    </dl>
+    <p><a href="commonware.html">How minemine differs from Commonware defaults</a></p>
+  </section>
+
+  <section aria-labelledby="operate-title">
+    <h2 id="operate-title">Run and verify</h2>
+    <p><a href="operate.html#node">Start a local node</a> · <a href="operate.html#watcher">Follow as a watcher</a> · <a href="operate.html#verify">Verify a state read</a></p>
+  </section>
+</main>
+<footer>minemine protocol reference</footer>
+</body>
+</html>
