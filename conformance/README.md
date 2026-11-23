@@ -5,13 +5,14 @@ The engine in `chain/core` and the skill tables in `chain/skill` are held to the
 ## Run the check
 
 ```
-cd chain
 cargo test -p mine-conformance -- --nocapture
 ```
 
 It needs no Node. The vectors are committed in `vectors/`.
 
 ## Regenerate the vectors
+
+Use the consuming application checkout to regenerate vectors against its TypeScript sources.
 
 ```
 cd chain/conformance/gen
