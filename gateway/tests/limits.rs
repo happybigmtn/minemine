@@ -6,6 +6,7 @@ use mine_node::{local::Local, sim::Sim};
 use std::{
     io::{Read, Write},
     net::{Ipv4Addr, TcpListener, TcpStream},
+    sync::{Arc, Barrier},
     thread,
     time::{Duration, Instant},
 };
@@ -29,6 +30,66 @@ fn gateway(limits: WebLimits) -> u16 {
     let port = listener.local_addr().unwrap().port();
     hub.serve_web_with(listener, limits);
     port
+}
+
+fn devnet_limits() -> WebLimits {
+    let script = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../client/scripts/devnet.sh"
+    ))
+    .unwrap();
+    let flag = |name: &str| {
+        let start = script.find(name).unwrap();
+        script[start..]
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .trim_matches('"')
+            .to_string()
+    };
+    WebLimits {
+        connections: flag("--web-connections").parse().unwrap(),
+        per_address: flag("--web-per-address").parse().unwrap(),
+        opens_per_ten_seconds: flag("--web-opens-per-ten-seconds").parse().unwrap(),
+        forwarded_by: Vec::new(),
+    }
+}
+
+fn describe(port: u16) -> String {
+    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(20)))
+        .unwrap();
+    stream
+        .write_all(b"GET / HTTP/1.1\r\nHost: gateway\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).unwrap();
+    answer
+}
+
+#[test]
+fn devnet_accepts_polite_agents_behind_one_address() {
+    let port = gateway(devnet_limits());
+    let barrier = Arc::new(Barrier::new(100));
+    let agents: Vec<_> = (0..100)
+        .map(|_| {
+            let barrier = barrier.clone();
+            thread::spawn(move || {
+                barrier.wait();
+                (0..4).map(|_| describe(port)).collect::<Vec<_>>()
+            })
+        })
+        .collect();
+    for (agent, replies) in agents.into_iter().enumerate() {
+        for (request, answer) in replies.join().unwrap().into_iter().enumerate() {
+            assert!(
+                answer.starts_with("HTTP/1.1 200"),
+                "agent {agent}, request {request}: {}",
+                answer.lines().next().unwrap_or("no answer")
+            );
+        }
+    }
 }
 
 /// What the gateway sends first on `stream` within `wait`, as text; empty if nothing came.
