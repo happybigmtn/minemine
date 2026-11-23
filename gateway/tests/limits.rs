@@ -1,11 +1,15 @@
 //! The browser gateway's limits as the open internet meets them, on real sockets: a client that
 //! opens connections and sends nothing, a client that forges the proxy's header, and a client
 //! that sends its request's head one byte at a time (docs/build/PHONE.md, "The gateway's limits").
+//! Polite agents also share persistent sockets, and five addresses at their share cap must leave
+//! a sixth address a place.
+use mine_core::Json;
 use mine_gateway::{hub::Hub, ws::WebLimits};
 use mine_node::{local::Local, sim::Sim};
 use std::{
-    io::{Read, Write},
+    io::{BufReader, Read, Write},
     net::{Ipv4Addr, TcpListener, TcpStream},
+    sync::{Arc, Barrier, Mutex},
     thread,
     time::{Duration, Instant},
 };
@@ -31,6 +35,112 @@ fn gateway(limits: WebLimits) -> u16 {
     port
 }
 
+fn devnet_limits() -> WebLimits {
+    let script = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../client/scripts/devnet.sh"
+    ))
+    .unwrap();
+    let flag = |name: &str| {
+        let start = script.find(name).unwrap();
+        script[start..]
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .trim_matches('"')
+            .to_string()
+    };
+    WebLimits {
+        connections: flag("--web-connections").parse().unwrap(),
+        per_address: flag("--web-per-address").parse().unwrap(),
+        opens_per_ten_seconds: flag("--web-opens-per-ten-seconds").parse().unwrap(),
+        forwarded_by: Vec::new(),
+    }
+}
+
+struct PooledSocket {
+    out: TcpStream,
+    reader: BufReader<TcpStream>,
+}
+
+impl PooledSocket {
+    fn open(port: u16) -> PooledSocket {
+        let (answer, out) = upgrade_stream(port, &[]);
+        assert!(answer.starts_with("HTTP/1.1 101"), "answered {answer:?}");
+        out.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        let reader = BufReader::new(out.try_clone().unwrap());
+        PooledSocket { out, reader }
+    }
+
+    fn describe(&mut self, id: usize) -> Json {
+        let ask = format!("{{\"t\":\"describe\",\"id\":{id}}}");
+        self.out.write_all(&masked_text(ask.as_bytes())).unwrap();
+        let mut head = [0u8; 2];
+        self.reader.read_exact(&mut head).unwrap();
+        assert_eq!(head[1] & 0x80, 0, "a server's frames are not masked");
+        let len = match head[1] {
+            126 => {
+                let mut ext = [0u8; 2];
+                self.reader.read_exact(&mut ext).unwrap();
+                u16::from_be_bytes(ext) as usize
+            }
+            127 => {
+                let mut ext = [0u8; 8];
+                self.reader.read_exact(&mut ext).unwrap();
+                u64::from_be_bytes(ext) as usize
+            }
+            n => n as usize,
+        };
+        let mut payload = vec![0u8; len];
+        self.reader.read_exact(&mut payload).unwrap();
+        Json::parse(std::str::from_utf8(&payload).unwrap()).unwrap()
+    }
+}
+
+fn masked_text(payload: &[u8]) -> Vec<u8> {
+    assert!(payload.len() < 126);
+    let mask = [1u8, 2, 3, 4];
+    let mut bytes = vec![0x81, 0x80 | payload.len() as u8];
+    bytes.extend_from_slice(&mask);
+    bytes.extend(payload.iter().enumerate().map(|(i, b)| b ^ mask[i % 4]));
+    bytes
+}
+
+#[test]
+fn devnet_accepts_pooled_polite_agents_behind_one_address() {
+    let port = gateway(devnet_limits());
+    let pool: Vec<_> = (0..4)
+        .map(|_| Arc::new(Mutex::new(PooledSocket::open(port))))
+        .collect();
+    let barrier = Arc::new(Barrier::new(100));
+    let agents: Vec<_> = (0..100)
+        .map(|agent| {
+            let barrier = barrier.clone();
+            let socket = pool[agent % pool.len()].clone();
+            thread::spawn(move || {
+                barrier.wait();
+                (0..4)
+                    .map(|request| {
+                        let id = agent * 4 + request;
+                        let reply = socket.lock().unwrap().describe(id);
+                        assert_eq!(reply.get("id").and_then(Json::as_int), Some(id as i64));
+                        reply
+                    })
+                    .collect::<Vec<_>>()
+            })
+        })
+        .collect();
+    for (agent, replies) in agents.into_iter().enumerate() {
+        for (request, reply) in replies.join().unwrap().into_iter().enumerate() {
+            assert_eq!(
+                reply.get("t").and_then(Json::as_str),
+                Some("describe"),
+                "agent {agent}, request {request}: {reply:?}"
+            );
+        }
+    }
+}
+
 /// What the gateway sends first on `stream` within `wait`, as text; empty if nothing came.
 fn first_answer(stream: &mut TcpStream, wait: Duration) -> String {
     stream.set_read_timeout(Some(wait)).unwrap();
@@ -41,7 +151,7 @@ fn first_answer(stream: &mut TcpStream, wait: Duration) -> String {
     }
 }
 
-fn upgrade(port: u16, forwarded: &[&str]) -> String {
+fn upgrade_stream(port: u16, forwarded: &[&str]) -> (String, TcpStream) {
     let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
     let mut head = String::from("GET / HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n");
     for line in forwarded {
@@ -50,15 +160,51 @@ fn upgrade(port: u16, forwarded: &[&str]) -> String {
     head.push_str("\r\n");
     stream.write_all(head.as_bytes()).unwrap();
     let answer = first_answer(&mut stream, Duration::from_secs(3));
+    (answer, stream)
+}
+
+fn upgrade(port: u16, forwarded: &[&str]) -> String {
+    let (answer, stream) = upgrade_stream(port, forwarded);
     // Held open, as a phone holds its socket.
     std::mem::forget(stream);
     answer
 }
 
 #[test]
+fn five_addresses_at_their_share_cap_cannot_starve_a_sixth() {
+    let port = gateway(WebLimits {
+        connections: 50,
+        per_address: 48,
+        opens_per_ten_seconds: 0,
+        forwarded_by: vec![Ipv4Addr::LOCALHOST.into()],
+    });
+    let mut held = Vec::new();
+    for address in 1..=5 {
+        let forwarded = format!("203.0.113.{address}");
+        let mut accepted = 0;
+        for _ in 0..6 {
+            let (answer, stream) = upgrade_stream(port, &[&forwarded]);
+            if answer.starts_with("HTTP/1.1 101") {
+                accepted += 1;
+                held.push(stream);
+            } else {
+                assert!(answer.starts_with("HTTP/1.1 429"), "answered {answer:?}");
+            }
+        }
+        assert_eq!(accepted, 5, "address {forwarded} exceeded its 10% share");
+    }
+    let (answer, stream) = upgrade_stream(port, &["203.0.113.6"]);
+    assert!(
+        answer.starts_with("HTTP/1.1 101"),
+        "sixth address: {answer:?}"
+    );
+    held.push(stream);
+}
+
+#[test]
 fn connections_that_send_nothing_count_against_their_address_at_once() {
     let port = gateway(WebLimits {
-        connections: 8,
+        connections: 80,
         per_address: 2,
         opens_per_ten_seconds: 0,
         forwarded_by: Vec::new(),

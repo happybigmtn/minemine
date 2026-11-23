@@ -36,6 +36,8 @@ pub const MAX_MESSAGE: usize = 64 * 1024;
 /// How long a client has to send its request's head, all of it: one deadline, not a timeout
 /// that each byte starts again.
 const HEAD_TIMEOUT: Duration = Duration::from_secs(10);
+/// One address may hold at most one tenth of a bounded gateway's connections.
+const ADDRESS_SHARE_DIVISOR: usize = 10;
 
 const CORS: &str = "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: content-type\r\nAccess-Control-Max-Age: 86400\r\n";
 
@@ -44,7 +46,8 @@ const CORS: &str = "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Metho
 /// under the hub's own quotas: reads per connection and submissions per account, from the rules.
 #[derive(Clone, Debug, Default)]
 pub struct WebLimits {
-    /// The most connections open at once; 0 is no limit.
+    /// The most connections open at once; 0 is no limit. A positive limit also gives each
+    /// address at most one tenth of the places, rounded up to one place.
     pub connections: usize,
     /// The most connections open at once from one address; 0 is no limit.
     pub per_address: usize,
@@ -114,7 +117,9 @@ impl Doors {
             .by_address
             .entry(address)
             .or_insert_with(|| (0, Allowance::new(now)));
-        if (self.limits.per_address > 0 && *n >= self.limits.per_address)
+        let share_cap = (self.limits.connections / ADDRESS_SHARE_DIVISOR).max(1);
+        if (self.limits.connections > 0 && *n >= share_cap)
+            || (self.limits.per_address > 0 && *n >= self.limits.per_address)
             || (self.limits.opens_per_ten_seconds > 0
                 && !opens.take(self.limits.opens_per_ten_seconds, now))
         {
@@ -950,7 +955,7 @@ mod tests {
         let proxy: IpAddr = "100.80.38.4".parse().unwrap();
         let doors = Arc::new(Doors {
             limits: WebLimits {
-                connections: 3,
+                connections: 30,
                 per_address: 2,
                 opens_per_ten_seconds: 3,
                 forwarded_by: vec![proxy],
@@ -977,7 +982,9 @@ mod tests {
         let mut first = doors.enter(proxy, now).unwrap();
         let mut second = doors.enter(proxy, now).unwrap();
         let mut third = doors.enter(proxy, now).unwrap();
-        assert!(doors.enter(proxy, now).is_none(), "three in all");
+        let rest: Vec<_> = (0..27).map(|_| doors.enter(proxy, now).unwrap()).collect();
+        assert!(doors.enter(proxy, now).is_none(), "thirty in all");
+        drop(rest);
         assert!(doors.admit(&mut first, phone, now));
         assert!(doors.admit(&mut second, phone, now));
         assert!(!doors.admit(&mut third, phone, now), "two from one address");
