@@ -56,3 +56,24 @@ footer { padding-block: 2rem; margin-block-start: 6rem; font-size: .9rem; }
   .mast { align-items: start; }
   .trace span { display: block; }
 }
+/* The brand kit's xerox grain is clipped to the title's ink. */
+@supports (background-clip: text) {
+  .opener h1 {
+    background: var(--ink) url("paper-xerox-grain.jpg") 0 30% / 21rem auto;
+    background-blend-mode: multiply;
+    background-clip: text;
+    color: transparent;
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .opener h1 {
+    animation: impression 420ms ease-out both;
+  }
+  @keyframes impression {
+    from { opacity: .65; transform: translateY(.045em); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+}
+@media (forced-colors: active) {
+  .opener h1 { background: none; color: CanvasText; }
+}
