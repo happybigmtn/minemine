@@ -366,14 +366,13 @@ fn a_key_nobody_authorised_takes_nothing_of_the_accounts_in_a_mempool_or_a_block
 
 /// The Android miner builds a session key's claim and answer in its own Rust, with no part of
 /// this crate (`android/miner-core/src/account.rs`, `claim_for` and `answer_for`). Both are
-/// held to the same vectors, which this crate's own signing made: `session-tx.txt` beside the
-/// miner's other vectors.
+/// held to identical copies of the signing vectors.
 #[test]
 fn a_session_keys_claim_and_answer_are_the_bytes_the_android_miner_is_held_to() {
     use draupnir_mining::{entropy::vdf::Elem, minute::Proven};
     use mine_node::types::dec;
     let vectors: std::collections::BTreeMap<&str, &str> =
-        include_str!("../../../android/miner-core/tests/vectors/session-tx.txt")
+        include_str!("vectors/session-tx.txt")
             .lines()
             .filter_map(|l| l.split_once(' '))
             .collect();
