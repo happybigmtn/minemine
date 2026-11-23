@@ -79,7 +79,7 @@
       <li><strong>New quorum accepts</strong><span>The new set attests to the handoff before clients trust its key.</span></li>
       <li><strong>Takeover height arrives</strong><span>The new term certifies blocks under its group key.</span></li>
     </ol>
-    <p>Owner changes wait <strong>432,000 blocks</strong> in the settled account profile, nominally one day at a steady 200 ms interval. The local validator CLI allows a shorter test override. The application upgrade design distinguishes rules activation and snapshot schemas from the frozen genesis identity. This revision's validator handoffs and account delays are separate from that design. See <code>registry/src/handoff.rs</code>, <code>kernel/src/owners.rs</code> and the upgrade specification in <code>docs/</code>.</p>
+    <p>Owner changes wait <strong>432,000 blocks</strong> in the settled account profile, nominally one day at a steady 200 ms interval. The local validator CLI allows a shorter test override. The upgrade draft proposes a notice at least 3,024,000 blocks before a rules activation, nominally seven days at 200 ms per block. The new binary replays the old rules until the scheduled height. The old binary stops at the preceding height. Snapshot migrations must preserve the certified root. This revision implements validator handoffs and account delays. It predates the scheduled rules upgrade prototype. See <code>registry/src/handoff.rs</code>, <code>kernel/src/owners.rs</code> and the upgrade specification in <code>docs/</code>.</p>
   </section>
   <section id="mining">
     <h2>Verified mining</h2>
