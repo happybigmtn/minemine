@@ -307,18 +307,20 @@ fn a_rules_upgrade_notice_activates_at_its_height_and_refuses_unknown_versions()
         assert!(c.s.pending_upgrade.is_some());
     }
     assert_eq!(c.s.height, target - 1);
+    assert_eq!(MAX_SUPPORTED_RULES_VERSION, 2);
     assert_eq!(
-        c.s.unsupported_upgrade_at_next_height(),
+        c.s.unsupported_upgrade_at_next_height_for(1),
         Some(PendingUpgrade {
             rules_version: 2,
             height: target,
             not_before_ms: 0,
         })
     );
+    assert_eq!(c.s.unsupported_upgrade_at_next_height(), None);
     assert_eq!(c.s.unsupported_upgrade_at_next_height_for(2), None);
 
-    // At `target`, a binary supporting only `MAX_SUPPORTED_RULES_VERSION` (1) refuses the block
-    // whole with `Refusal::UnsupportedRulesVersion` and leaves state untouched at `target - 1`.
+    // At `target`, a binary supporting only version 1 refuses the block whole with
+    // `Refusal::UnsupportedRulesVersion` and leaves state untouched at `target - 1`.
     let block_at_target = BlockInputs {
         height: target,
         time_ms: c.s.time_ms + 1_000,
@@ -326,17 +328,16 @@ fn a_rules_upgrade_notice_activates_at_its_height_and_refuses_unknown_versions()
         seed: [0; 32],
         items: vec![],
     };
-    let (after_old, old_fx) = apply(&c.s, &block_at_target);
-    assert_eq!(MAX_SUPPORTED_RULES_VERSION, 1);
+    let (after_old, old_fx) = apply_with_max_version(&c.s, &block_at_target, 1);
     assert_eq!(
         old_fx,
         vec![Effect::BlockRefused(Refusal::UnsupportedRulesVersion)]
     );
     assert_eq!(after_old, c.s, "state must stay untouched at height - 1");
 
-    // A binary that supports version 2 activates it deterministically at `target`, clears
-    // `pending_upgrade`, and emits `Effect::RulesActivated`.
-    let (after_new, new_fx) = apply_with_max_version(&c.s, &block_at_target, 2);
+    // This binary (`MAX_SUPPORTED_RULES_VERSION == 2`) activates version 2 deterministically at
+    // `target`, clears `pending_upgrade`, emits `Effect::RulesActivated`, and preserves schema 1.
+    let (after_new, new_fx) = apply(&c.s, &block_at_target);
     assert_eq!(after_new.height, target);
     assert_eq!(after_new.rules_version, 2);
     assert_eq!(after_new.pending_upgrade, None);
@@ -344,6 +345,40 @@ fn a_rules_upgrade_notice_activates_at_its_height_and_refuses_unknown_versions()
         rules_version: 2,
         height: target,
     }));
-    // A version this binary has no schema row for keeps the schema it had.
     assert_eq!(after_new.schema_version, CURRENT_SCHEMA_VERSION);
+
+    // Scheduling version 3 (above `MAX_SUPPORTED_RULES_VERSION = 2`) is refused at its activation
+    // height by this binary, leaving state untouched at `target_v3 - 1`.
+    c.s = after_new;
+    let target_v3 = c.s.height + 4;
+    let fx_v3 = c.ok(vec![up(3, target_v3)]);
+    assert!(fx_v3.contains(&Effect::UpgradeScheduled {
+        rules_version: 3,
+        height: target_v3,
+    }));
+    while c.s.height + 1 < target_v3 {
+        c.ok(vec![]);
+        assert_eq!(c.s.rules_version, 2);
+    }
+    assert_eq!(
+        c.s.unsupported_upgrade_at_next_height(),
+        Some(PendingUpgrade {
+            rules_version: 3,
+            height: target_v3,
+            not_before_ms: 0,
+        })
+    );
+    let block_at_v3 = BlockInputs {
+        height: target_v3,
+        time_ms: c.s.time_ms + 1_000,
+        beacon: None,
+        seed: [0; 32],
+        items: vec![],
+    };
+    let (after_v3_refused, v3_refused_fx) = apply(&c.s, &block_at_v3);
+    assert_eq!(
+        v3_refused_fx,
+        vec![Effect::BlockRefused(Refusal::UnsupportedRulesVersion)]
+    );
+    assert_eq!(after_v3_refused, c.s);
 }

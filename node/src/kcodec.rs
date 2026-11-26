@@ -2009,6 +2009,54 @@ pub fn read_ladder(leaf: &[u8]) -> Option<mine_kernel::state::Ladder> {
     })
 }
 
+/// The active kernel `rules_version` from the globals leaf (`kg`).
+pub fn read_rules_version(leaf: &[u8]) -> Option<u32> {
+    let mut r = Reader::new(leaf);
+    market_from(&mut r)?;
+    for _ in 0..8 {
+        r.u128()?;
+    }
+    r.bool()?;
+    r.u64()?;
+    r.u64()?;
+    r.bool()?;
+    r.u64()?;
+    for _ in 0..r.count_of(1)? {
+        if r.u8()? == 2 {
+            r.arr::<32>()?;
+        }
+    }
+    for _ in 0..r.count_of(32)? {
+        r.arr::<32>()?;
+    }
+    if r.count()? != 0 {
+        return None;
+    }
+    // Ladder
+    r.u8()?;
+    r.u64()?;
+    r.u128()?;
+    r.u64()?;
+    // Notices
+    for _ in 0..r.count_of(13)? {
+        read_change(&mut r)?;
+        r.u64()?;
+    }
+    // Notice-mutable params + last_beacon + vesting totals + schema_version
+    r.u32()?;
+    r.u32()?;
+    r.u128()?;
+    r.u32()?;
+    r.u32()?;
+    r.u64()?;
+    r.u32()?;
+    r.arr::<32>()?;
+    r.u128()?;
+    r.u128()?;
+    r.u32()?;
+    r.u32()
+}
+
 fn market_from(r: &mut Reader<'_>) -> Option<Market> {
     let (height, time_ms, epoch, day) = (r.u64()?, r.u64()?, r.u64()?, r.u64()?);
     let (genesis, mined, treasury_credit, burned) = (r.u128()?, r.u128()?, r.u128()?, r.u128()?);

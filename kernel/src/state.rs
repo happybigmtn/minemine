@@ -971,14 +971,14 @@ pub struct Ladder {
 /// The initial kernel rules version active at genesis (`docs/build/UPGRADES.md`).
 pub const INITIAL_RULES_VERSION: u32 = 1;
 /// The highest kernel rules version this binary knows how to execute.
-pub const MAX_SUPPORTED_RULES_VERSION: u32 = 1;
+pub const MAX_SUPPORTED_RULES_VERSION: u32 = 2;
 /// The current state schema version encoded in the globals leaf and snapshot header.
 pub const CURRENT_SCHEMA_VERSION: u32 = 1;
 
 /// The state schema each rules version writes, for every version this binary knows. A version
 /// that adds a field or a leaf adds a row with the next schema, and a migration hook in
 /// `mine_node::snapshot::MIGRATIONS` that reads the schema before it.
-pub const RULES_SCHEMAS: &[(u32, u32)] = &[(1, 1)];
+pub const RULES_SCHEMAS: &[(u32, u32)] = &[(1, 1), (2, 1)];
 
 /// The schema rules version `rules_version` writes, if this binary knows it.
 pub fn schema_of(rules_version: u32) -> Option<u32> {

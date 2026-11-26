@@ -324,7 +324,12 @@ impl Casino {
         Json::obj([
             ("t", Json::from("house")),
             ("height", num(k.height)),
-            ("bank", mine_house::view::bank(&k.house, &p.house)),
+            ("rulesVersion", num(k.rules_version)),
+            ("accrualBps", num(mine_kernel::house::current_accrual_bps(k))),
+            (
+                "bank",
+                mine_house::view::bank_at_version(&k.house, &p.house, k.rules_version),
+            ),
             ("bankKey", Json::from(hex(&exec::house_bank_key()))),
             ("day", num(k.day)),
             ("dayMs", num(day_ms)),

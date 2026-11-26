@@ -55,7 +55,8 @@ pub fn perp_tracked_lp(s: &State) -> i128 {
 }
 
 /// Current PERP bootstrap / insolvency accrual multiplier in basis points (`10_000` = `1x` to
-/// `20_000` = `2x` pre-graduation; strictly `10_000` = `1x` once graduated with live TWAP, V5.1).
+/// `20_000` = `2x` under v1, or `30_000`..=`40_000` = `3x`..`4x` under v2 pre-graduation;
+/// strictly `10_000` = `1x` once graduated with live TWAP).
 pub fn current_accrual_bps(s: &State) -> u32 {
     if crate::spot::has_live_twap(s, SpotAsset::PERP) {
         return crate::vault::ACCRUAL_BASE_BPS;
@@ -64,7 +65,8 @@ pub fn current_accrual_bps(s: &State) -> u32 {
         return crate::vault::ACCRUAL_BASE_BPS;
     };
     let target = crate::biz::effective_perp_lp_target(&s.params, p);
-    crate::vault::bootstrap_accrual_bps(
+    crate::vault::bootstrap_accrual_bps_for_version(
+        s.rules_version,
         perp_tracked_lp(s),
         target,
         p.insolvent_since_ms,
@@ -257,6 +259,8 @@ const D224_MIN_MARGIN: Amount = 5 * crate::MINE;
 pub const SPOT_PERP_OI_FLOOR_MIN_RESERVE: Amount = 5_000 * crate::MINE;
 /// Floor on spot-referenced PERP OI cap once a graduated pool holds `>= 5,000 MINE` (R18).
 pub const SPOT_PERP_OI_FLOOR: Amount = 250 * crate::MINE;
+/// Rules v2 Day-0 NDF & Spot PERP depth OI floor (`50,000 MINE`) for active markets (PRRP-151).
+pub const V2_PERP_DEPTH_OI_FLOOR: Amount = 50_000 * crate::MINE;
 /// P12: 30-day cutoff with forced close before expiry.
 const D224_MIN_CUTOFF_DAYS: u64 = 30;
 /// B2: protected floor and tiered principal protection (0% < 500K, ≤ 50% < 750K).
@@ -1430,7 +1434,7 @@ fn open(
         return Err(Refusal::PerpTerms);
     }
     if s.params.perp_oi_cap_bps_of_depth > 0 {
-        let depth_oi_cap = match mkt.source {
+        let mut depth_oi_cap = match mkt.source {
             PerpUnderlier::Ndf => {
                 let depth = add(add(s.forward.maker, s.forward.pot), s.forward.bank.mine)
                     .max(s.forward.pool_in)
@@ -1448,6 +1452,9 @@ fn open(
                 }
             }
         };
+        if s.rules_version >= 2 {
+            depth_oi_cap = depth_oi_cap.max(V2_PERP_DEPTH_OI_FLOOR);
+        }
         if add(add(mkt.oi_long, mkt.oi_short), notional) > depth_oi_cap {
             return Err(Refusal::PerpTerms);
         }

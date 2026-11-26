@@ -21,7 +21,8 @@ use mine_gateway::{
     ws::WebLimits,
 };
 use mine_kernel::{
-    biz::PoolAdmin, AccountId, ArtAdmin, BusinessId, ChainInput, GameId, ProjectKeys, TxBody,
+    biz::PoolAdmin, AccountId, ArtAdmin, BusinessId, ChainInput, Change, GameId, ProjectKeys,
+    TxBody,
 };
 use mine_node::{
     admin,
@@ -51,7 +52,7 @@ use std::{
     net::{IpAddr, SocketAddr, TcpListener, TcpStream},
     path::{Path, PathBuf},
     process,
-    sync::{Arc, Mutex},
+    sync::{mpsc, Arc, Mutex},
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -263,6 +264,55 @@ enum Command {
         /// Pause target: `house:<game_id>`, `pool:<business_id>`, or `art:<release_id>`.
         #[arg(long, default_value = "house:0")]
         target: String,
+    },
+    /// Submit a height-gated rules-upgrade proposal to the on-chain admin quorum.
+    AdminProposeRulesUpgrade {
+        /// Target rules version (the chain accepts only its next version).
+        #[arg(long)]
+        rules_version: u32,
+        /// Exact block height at which the rules version activates.
+        #[arg(long)]
+        target_height: u64,
+        /// Release source Git commit (40 hex digits; a 0x prefix is accepted).
+        #[arg(long)]
+        source_commit: String,
+        /// SHA-256 of the release binary (64 hex digits; a 0x prefix is accepted).
+        #[arg(long)]
+        binary_sha256: String,
+        /// Next public admin queue serial (`admin-queue` prints it).
+        #[arg(long)]
+        serial: u64,
+        /// Requested voting window in hours. The current chain enforces a 24-hour maximum,
+        /// so a longer request is clamped to that maximum.
+        #[arg(long, default_value_t = 72)]
+        expires_hours: u64,
+        /// Published reason required for the 24-hour emergency upgrade path.
+        #[arg(long)]
+        emergency_reason: Option<String>,
+        /// Path to the admin's mode-0600 Ed25519 private key file.
+        #[arg(long)]
+        key: PathBuf,
+        /// Target gateway socket address (defaults to validator 0 in `--genesis`).
+        #[arg(long)]
+        gateway: Option<SocketAddr>,
+    },
+    /// Approve a pending rules-upgrade proposal by its canonical 32-byte id.
+    AdminApprove {
+        /// Canonical proposal id (`0x` + 64 hex).
+        #[arg(long)]
+        proposal_id: String,
+        /// Path to the approving admin's mode-0600 Ed25519 private key file.
+        #[arg(long)]
+        key: PathBuf,
+        /// Target gateway socket address (defaults to validator 0 in `--genesis`).
+        #[arg(long)]
+        gateway: Option<SocketAddr>,
+    },
+    /// Print the current admin queue leaf, its proof, and decoded pending rules upgrades.
+    AdminQueue {
+        /// Target gateway socket address (defaults to validator 0 in `--genesis`).
+        #[arg(long)]
+        gateway: Option<SocketAddr>,
     },
     /// Inspect a gateway `/describe` JSON document (from `--file` or stdin) and exit non-zero if
     /// any privileged key or term-0 group key is derivable from small `Local` seeds.
@@ -1350,6 +1400,790 @@ fn run_genesis_dkg(config: GenesisDkgConfig) -> Result<(), String> {
     Ok(())
 }
 
+const ADMIN_TX_BLOCK_HORIZON: u64 = 200;
+const ADMIN_HEAD_TIMEOUT: Duration = Duration::from_secs(10);
+const ADMIN_INCLUSION_TIMEOUT: Duration = Duration::from_secs(90);
+const HOUR_MS: u64 = 3_600_000;
+
+#[derive(Clone, Debug)]
+struct PreparedRulesUpgrade {
+    rules_version: u32,
+    target_height: u64,
+    source_commit: [u8; 20],
+    binary_sha256: [u8; 32],
+    serial: u64,
+    expires_hours: u64,
+    emergency_reason: Option<String>,
+}
+
+fn parse_fixed_hex<const N: usize>(
+    input: &str,
+    label: &str,
+    require_prefix: bool,
+) -> Result<[u8; N], String> {
+    let body = if require_prefix {
+        input
+            .strip_prefix("0x")
+            .ok_or_else(|| format!("{label} must be 0x-prefixed hex"))?
+    } else {
+        input.strip_prefix("0x").unwrap_or(input)
+    };
+    if body.len() != N * 2 || !body.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!("{label} must be {} hex digits", N * 2));
+    }
+    let bytes = parse_hex(&format!("0x{body}")).expect("validated hex parses");
+    Ok(bytes
+        .try_into()
+        .expect("validated hex has the expected byte length"))
+}
+
+fn valid_admin_reason(reason: &str) -> bool {
+    !reason.trim().is_empty() && reason.len() <= 512 && !reason.chars().any(char::is_control)
+}
+
+fn prepare_rules_upgrade(
+    rules_version: u32,
+    target_height: u64,
+    source_commit: &str,
+    binary_sha256: &str,
+    serial: u64,
+    expires_hours: u64,
+    emergency_reason: &Option<String>,
+) -> Result<PreparedRulesUpgrade, String> {
+    if expires_hours == 0 {
+        return Err("--expires-hours must be positive".into());
+    }
+    if let Some(reason) = emergency_reason {
+        if !valid_admin_reason(reason) {
+            return Err(
+                "--emergency-reason must be 1..=512 UTF-8 bytes with no control characters".into(),
+            );
+        }
+    }
+    let source_commit = parse_fixed_hex(source_commit, "--source-commit", false)?;
+    let binary_sha256 = parse_fixed_hex(binary_sha256, "--binary-sha256", false)?;
+    if source_commit == [0; 20] || binary_sha256 == [0; 32] {
+        return Err("release hashes must both be non-zero".into());
+    }
+    Ok(PreparedRulesUpgrade {
+        rules_version,
+        target_height,
+        source_commit,
+        binary_sha256,
+        serial,
+        expires_hours,
+        emergency_reason: emergency_reason.clone(),
+    })
+}
+
+fn proposal_expiry_ms(head_time_ms: u64, expires_hours: u64) -> Result<(u64, u64), String> {
+    // The on-chain admin queue rejects voting windows longer than ADMIN_DELAY_MS (currently
+    // 24h). The CLI accepts the operational default of 72h and clamps it to the consensus maximum.
+    let window_ms = expires_hours
+        .min(admin::ADMIN_DELAY_MS / HOUR_MS)
+        .saturating_mul(HOUR_MS);
+    let expires_ms = head_time_ms
+        .checked_add(window_ms)
+        .ok_or_else(|| "proposal expiry overflows chain milliseconds".to_string())?;
+    Ok((expires_ms, window_ms))
+}
+
+fn rules_upgrade_proposal(prepared: &PreparedRulesUpgrade, expires_ms: u64) -> admin::Proposal {
+    admin::Proposal {
+        serial: prepared.serial,
+        expires_ms,
+        action: ChainInput::Notice {
+            change: Change::RulesUpgrade {
+                rules_version: prepared.rules_version,
+                height: prepared.target_height,
+            },
+            epoch: 0,
+        },
+        release: Some(admin::Release {
+            source_commit: prepared.source_commit,
+            binary_sha256: prepared.binary_sha256,
+        }),
+        emergency_reason: prepared.emergency_reason.clone(),
+    }
+}
+
+struct AdminSession {
+    conn: Conn,
+    blocks: mpsc::Receiver<Json>,
+    chain_id: [u8; 32],
+    head_height: u64,
+    head_time_ms: u64,
+}
+
+struct AdminTxOutcome {
+    tx_hash: String,
+    height: u64,
+    ok: bool,
+    why: String,
+    events: Vec<(String, String)>,
+}
+
+fn json_u64(value: u64) -> Json {
+    Json::Int(
+        i64::try_from(value).expect("chain heights and times fit a JSON integer on this network"),
+    )
+}
+
+fn json_u64_field(json: &Json, key: &str) -> Result<u64, String> {
+    let value = json
+        .get(key)
+        .and_then(Json::as_int)
+        .ok_or_else(|| format!("gateway block is missing integer field {key}"))?;
+    u64::try_from(value).map_err(|_| format!("gateway block field {key} is negative"))
+}
+
+fn cloned_field(json: &Json, key: &str) -> Json {
+    json.get(key).cloned().unwrap_or(Json::Null)
+}
+
+fn gateway_request(conn: &mut Conn, request: Json, kind: &str) -> Result<Json, String> {
+    if !conn.send(request) {
+        return Err(format!("failed to write {kind} request to gateway"));
+    }
+    loop {
+        let response = conn
+            .recv()
+            .ok_or_else(|| format!("gateway closed while waiting for {kind}"))?;
+        match response.get("t").and_then(Json::as_str) {
+            Some(t) if t == kind => return Ok(response),
+            Some("refused") => {
+                let code = response
+                    .get("code")
+                    .and_then(Json::as_str)
+                    .unwrap_or("gateway/refused");
+                return Err(format!("gateway refused {kind}: {code}"));
+            }
+            _ => {}
+        }
+    }
+}
+
+fn spawn_block_stream(gateway: SocketAddr) -> Result<mpsc::Receiver<Json>, String> {
+    let mut conn = Conn::open(&[gateway], 0);
+    if !conn.send(Json::obj([("t", Json::from("sub"))])) {
+        return Err(format!("failed to subscribe to gateway {gateway}"));
+    }
+    let (send, receive) = mpsc::channel();
+    let _reader = thread::spawn(move || {
+        while let Some(message) = conn.recv() {
+            if send.send(message).is_err() {
+                break;
+            }
+        }
+    });
+    Ok(receive)
+}
+
+fn wait_for_block_message(
+    blocks: &mpsc::Receiver<Json>,
+    timeout: Duration,
+    context: &str,
+) -> Result<Json, String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(format!("timed out waiting for {context}"));
+        }
+        let left = deadline.duration_since(now);
+        match blocks.recv_timeout(left) {
+            Ok(message) if message.get("t").and_then(Json::as_str) == Some("block") => {
+                return Ok(message);
+            }
+            Ok(_) => {}
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                return Err(format!("timed out waiting for {context}"));
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(format!(
+                    "gateway block stream closed while waiting for {context}"
+                ));
+            }
+        }
+    }
+}
+
+fn load_admin_gateway(
+    cli: &Cli,
+    gateway: Option<SocketAddr>,
+    command: &str,
+) -> Result<(GenesisFile, SocketAddr), String> {
+    let genesis_path = cli
+        .genesis
+        .as_ref()
+        .ok_or_else(|| format!("--genesis is required for {command}"))?;
+    let gf = GenesisFile::load(genesis_path)
+        .map_err(|e| format!("failed to load {}: {e}", genesis_path.display()))?;
+    let gateway = match gateway {
+        Some(addr) => addr,
+        None => gf.operator(0).map_err(|e| e.to_string())?.gateway,
+    };
+    Ok((gf, gateway))
+}
+
+fn load_admin_queue_gateway(cli: &Cli, gateway: Option<SocketAddr>) -> Result<SocketAddr, String> {
+    if let Some(gateway) = gateway {
+        return Ok(gateway);
+    }
+    let genesis_path = cli.genesis.as_ref().ok_or_else(|| {
+        "--genesis is required for admin-queue when --gateway is omitted".to_string()
+    })?;
+    let gf = GenesisFile::load(genesis_path)
+        .map_err(|e| format!("failed to load {}: {e}", genesis_path.display()))?;
+    gf.operator(0)
+        .map_err(|e| e.to_string())
+        .map(|op| op.gateway)
+}
+
+fn open_admin_session(
+    cli: &Cli,
+    gateway: Option<SocketAddr>,
+    command: &str,
+) -> Result<AdminSession, String> {
+    let (gf, gateway) = load_admin_gateway(cli, gateway, command)?;
+    let genesis = gf
+        .to_genesis()
+        .map_err(|e| format!("invalid genesis: {e}"))?;
+    let chain_id = genesis.chain_id();
+    let blocks = spawn_block_stream(gateway)?;
+    let head = wait_for_block_message(&blocks, ADMIN_HEAD_TIMEOUT, "a chain head block")?;
+    let head_height = json_u64_field(&head, "height")?;
+    let head_time_ms = json_u64_field(&head, "timestamp")?;
+    let conn = Conn::open(&[gateway], 0);
+    Ok(AdminSession {
+        conn,
+        blocks,
+        chain_id,
+        head_height,
+        head_time_ms,
+    })
+}
+
+fn fetch_admin_queue_response(conn: &mut Conn) -> Result<Json, String> {
+    gateway_request(
+        conn,
+        Json::obj([("t", Json::from("adminQueue"))]),
+        "adminQueue",
+    )
+}
+
+fn decode_admin_queue_response(response: &Json) -> Result<Option<admin::Queue>, String> {
+    let Some(leaf) = response.get("leaf") else {
+        return Err("gateway adminQueue response is missing leaf".into());
+    };
+    if leaf.is_null() {
+        return Ok(None);
+    }
+    let text = leaf
+        .as_str()
+        .ok_or_else(|| "gateway adminQueue leaf is not hex text".to_string())?;
+    let bytes =
+        parse_hex(text).ok_or_else(|| "gateway adminQueue leaf is invalid hex".to_string())?;
+    admin::Queue::decode(&bytes)
+        .map(Some)
+        .ok_or_else(|| "gateway adminQueue leaf does not decode canonically".to_string())
+}
+
+fn require_admin_queue(conn: &mut Conn) -> Result<(Json, admin::Queue), String> {
+    let response = fetch_admin_queue_response(conn)?;
+    let queue = decode_admin_queue_response(&response)?
+        .ok_or_else(|| "gateway returned no admin queue leaf".to_string())?;
+    Ok((response, queue))
+}
+
+fn preflight_admin_member(queue: &admin::Queue, signer: &Key) -> Result<(), String> {
+    queue.keys().binary_search(signer).map(|_| ()).map_err(|_| {
+        format!(
+            "signer public key {} is not in the chain admin set",
+            hex(signer)
+        )
+    })
+}
+
+fn preflight_proposal_serial(queue: &admin::Queue, serial: u64) -> Result<(), String> {
+    if serial != queue.next_serial() {
+        return Err(format!(
+            "--serial {serial} does not match the admin queue's next serial {}",
+            queue.next_serial()
+        ));
+    }
+    Ok(())
+}
+
+fn is_rules_upgrade_action(action: &ChainInput) -> bool {
+    matches!(
+        action,
+        ChainInput::Notice {
+            change: Change::RulesUpgrade { .. },
+            epoch: 0
+        }
+    )
+}
+
+fn preflight_rules_upgrade_entry(
+    queue: &admin::Queue,
+    proposal_id: &[u8; 32],
+    signer: &Key,
+) -> Result<(), String> {
+    let entry = queue.entries().get(proposal_id).ok_or_else(|| {
+        format!(
+            "proposal {} is not pending in the admin queue",
+            hex(proposal_id)
+        )
+    })?;
+    if !matches!(entry.phase, admin::Phase::Voting) {
+        return Err(format!(
+            "proposal {} is no longer gathering approvals",
+            hex(proposal_id)
+        ));
+    }
+    if !is_rules_upgrade_action(&entry.proposal.action) {
+        return Err(format!(
+            "proposal {} is not a height-gated rules upgrade",
+            hex(proposal_id)
+        ));
+    }
+    let position = queue
+        .keys()
+        .binary_search(signer)
+        .map_err(|_| "signer is not in the chain admin set".to_string())?;
+    if entry.approvals & (1 << position) != 0 {
+        return Err(format!(
+            "signer {} already approved proposal {}",
+            hex(signer),
+            hex(proposal_id)
+        ));
+    }
+    Ok(())
+}
+
+fn admin_nonce(conn: &mut Conn, signer: &Key) -> Result<u64, String> {
+    let response = gateway_request(
+        conn,
+        Json::obj([
+            ("t", Json::from("account")),
+            ("address", Json::from(hex(signer))),
+        ]),
+        "account",
+    )?;
+    let nonce = response
+        .get("operatorNonce")
+        .and_then(Json::as_int)
+        .ok_or_else(|| "gateway account response is missing operatorNonce".to_string())?;
+    u64::try_from(nonce).map_err(|_| "gateway operatorNonce is negative".to_string())
+}
+
+fn block_admin_events(block: &Json) -> Vec<(String, String)> {
+    block
+        .get("admin")
+        .and_then(Json::as_arr)
+        .unwrap_or(&[])
+        .iter()
+        .filter_map(|event| {
+            let id = event.get("id").and_then(Json::as_str)?;
+            let kind = event.get("kind").and_then(Json::as_str)?;
+            Some((id.to_owned(), kind.to_owned()))
+        })
+        .collect()
+}
+
+fn wait_for_admin_inclusion(
+    blocks: &mpsc::Receiver<Json>,
+    tx_hash: &str,
+    until_height: u64,
+) -> Result<AdminTxOutcome, String> {
+    let deadline = Instant::now() + ADMIN_INCLUSION_TIMEOUT;
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(format!(
+                "timed out waiting for transaction {tx_hash} inclusion"
+            ));
+        }
+        let left = deadline.duration_since(now);
+        let block = match blocks.recv_timeout(left) {
+            Ok(message) => message,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                return Err(format!(
+                    "timed out waiting for transaction {tx_hash} inclusion"
+                ));
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err("gateway block stream closed before transaction inclusion".into());
+            }
+        };
+        if block.get("t").and_then(Json::as_str) != Some("block") {
+            continue;
+        }
+        let height = json_u64_field(&block, "height")?;
+        let txs = block.get("txs").and_then(Json::as_arr).unwrap_or(&[]);
+        let receipt = txs
+            .iter()
+            .filter_map(Json::as_arr)
+            .find(|parts| parts.first().and_then(Json::as_str) == Some(tx_hash));
+        if let Some(parts) = receipt {
+            let ok = parts
+                .get(1)
+                .and_then(Json::as_bool)
+                .ok_or_else(|| "gateway transaction receipt is missing its ok flag".to_string())?;
+            let why = parts.get(2).and_then(Json::as_str).unwrap_or("").to_owned();
+            return Ok(AdminTxOutcome {
+                tx_hash: tx_hash.to_owned(),
+                height,
+                ok,
+                why,
+                events: block_admin_events(&block),
+            });
+        }
+        if height > until_height {
+            return Err(format!(
+                "transaction {tx_hash} expired at height {until_height} without inclusion"
+            ));
+        }
+    }
+}
+
+fn sign_and_submit_admin(
+    session: &mut AdminSession,
+    signer_sk: &ed25519::PrivateKey,
+    call: admin::Call,
+) -> Result<AdminTxOutcome, String> {
+    let signer = key_of(&signer_sk.public_key());
+    let nonce = admin_nonce(&mut session.conn, &signer)?;
+    let until_height = session.head_height.saturating_add(ADMIN_TX_BLOCK_HORIZON);
+    let tx = Tx::sign_until(
+        &session.chain_id,
+        signer_sk,
+        nonce,
+        until_height,
+        Call::Admin(call),
+    );
+    let tx_hash = hex(tx.id().as_ref());
+    let response = gateway_request(
+        &mut session.conn,
+        Json::obj([
+            ("t", Json::from("submit")),
+            ("tx", Json::from(hex(&tx.encode()))),
+        ]),
+        "submitted",
+    )?;
+    let accepted = response
+        .get("id")
+        .and_then(Json::as_str)
+        .ok_or_else(|| "gateway submitted response is missing id".to_string())?;
+    if accepted != tx_hash {
+        return Err(format!(
+            "gateway accepted a different transaction id {accepted} than signed {tx_hash}"
+        ));
+    }
+    wait_for_admin_inclusion(&session.blocks, &tx_hash, until_height)
+}
+
+fn admin_events_json(events: &[(String, String)], proposal_id: &str) -> Json {
+    Json::arr(
+        events
+            .iter()
+            .filter(|(id, _)| id == proposal_id)
+            .map(|(id, kind)| {
+                Json::obj([
+                    ("id", Json::from(id.clone())),
+                    ("kind", Json::from(kind.clone())),
+                ])
+            })
+            .collect::<Vec<_>>(),
+    )
+}
+
+fn relevant_event_kind<'a>(events: &'a [(String, String)], proposal_id: &str) -> Option<&'a str> {
+    events
+        .iter()
+        .filter(|(id, _)| id == proposal_id)
+        .map(|(_, kind)| kind.as_str())
+        .next_back()
+}
+
+fn approval_status(
+    events: &[(String, String)],
+    proposal_id: &str,
+    ok: bool,
+) -> (&'static str, bool) {
+    let status = match relevant_event_kind(events, proposal_id) {
+        Some("emergencyQueued") => "emergencyQueued",
+        Some("queued") => "queued",
+        Some("executed") => "executed",
+        Some("refused") => "refused",
+        Some("cancelled") => "cancelled",
+        Some("expired") => "expired",
+        _ if !ok => "refused",
+        _ => "voting",
+    };
+    let quorum = matches!(status, "queued" | "emergencyQueued" | "executed");
+    (status, quorum)
+}
+
+fn load_admin_key(key: &Path) -> Result<ed25519::PrivateKey, String> {
+    read_ed25519_key_file(key)
+        .map_err(|e| format!("failed to read admin key {}: {e}", key.display()))
+}
+
+fn run_admin_propose_rules_upgrade(
+    cli: &Cli,
+    prepared: &PreparedRulesUpgrade,
+    key: &Path,
+    gateway: Option<SocketAddr>,
+) -> Result<(Json, bool), String> {
+    let signer_sk = load_admin_key(key)?;
+    let signer = key_of(&signer_sk.public_key());
+    let mut session = open_admin_session(cli, gateway, "admin-propose-rules-upgrade")?;
+    let (_, queue) = require_admin_queue(&mut session.conn)?;
+    preflight_admin_member(&queue, &signer)?;
+    preflight_proposal_serial(&queue, prepared.serial)?;
+    let (expires_ms, window_ms) = proposal_expiry_ms(session.head_time_ms, prepared.expires_hours)?;
+    let proposal = rules_upgrade_proposal(prepared, expires_ms);
+    let proposal_id = hex(&proposal.id());
+    let outcome = sign_and_submit_admin(
+        &mut session,
+        &signer_sk,
+        admin::Call::Propose(Box::new(proposal)),
+    )?;
+    let events_json = admin_events_json(&outcome.events, &proposal_id);
+    let event_summary = relevant_event_kind(&outcome.events, &proposal_id)
+        .unwrap_or(if outcome.ok { "included" } else { "refused" });
+    let json = Json::obj([
+        ("t", Json::from("adminProposeRulesUpgrade")),
+        ("ok", Json::Bool(outcome.ok)),
+        ("proposal_id", Json::from(proposal_id)),
+        ("tx_hash", Json::from(outcome.tx_hash.clone())),
+        ("height", json_u64(outcome.height)),
+        ("event_summary", Json::from(event_summary)),
+        ("events", events_json),
+        (
+            "receipt",
+            Json::obj([
+                ("ok", Json::Bool(outcome.ok)),
+                ("why", Json::from(outcome.why.clone())),
+            ]),
+        ),
+        ("rules_version", Json::from(prepared.rules_version)),
+        ("target_height", json_u64(prepared.target_height)),
+        ("source_commit", Json::from(hex(&prepared.source_commit))),
+        ("binary_sha256", Json::from(hex(&prepared.binary_sha256))),
+        ("serial", json_u64(prepared.serial)),
+        ("expires_ms", json_u64(expires_ms)),
+        ("requested_expires_hours", json_u64(prepared.expires_hours)),
+        ("effective_expires_hours", json_u64(window_ms / HOUR_MS)),
+        ("emergency", Json::Bool(prepared.emergency_reason.is_some())),
+    ]);
+    Ok((json, outcome.ok))
+}
+
+fn run_admin_approve(
+    cli: &Cli,
+    proposal_id: &[u8; 32],
+    key: &Path,
+    gateway: Option<SocketAddr>,
+) -> Result<(Json, bool), String> {
+    let signer_sk = load_admin_key(key)?;
+    let signer = key_of(&signer_sk.public_key());
+    let mut session = open_admin_session(cli, gateway, "admin-approve")?;
+    let (_, queue) = require_admin_queue(&mut session.conn)?;
+    preflight_admin_member(&queue, &signer)?;
+    preflight_rules_upgrade_entry(&queue, proposal_id, &signer)?;
+    let proposal_id_text = hex(proposal_id);
+    let outcome =
+        sign_and_submit_admin(&mut session, &signer_sk, admin::Call::Approve(*proposal_id))?;
+    let (status, quorum) = approval_status(&outcome.events, &proposal_id_text, outcome.ok);
+    let json = Json::obj([
+        ("t", Json::from("adminApprove")),
+        ("ok", Json::Bool(outcome.ok)),
+        ("proposal_id", Json::from(proposal_id_text.clone())),
+        ("tx_hash", Json::from(outcome.tx_hash.clone())),
+        ("height", json_u64(outcome.height)),
+        ("status", Json::from(status)),
+        ("quorum", Json::Bool(quorum)),
+        ("emergencyQueued", Json::Bool(status == "emergencyQueued")),
+        (
+            "events",
+            admin_events_json(&outcome.events, &proposal_id_text),
+        ),
+        (
+            "receipt",
+            Json::obj([
+                ("ok", Json::Bool(outcome.ok)),
+                ("why", Json::from(outcome.why.clone())),
+            ]),
+        ),
+    ]);
+    Ok((json, outcome.ok))
+}
+
+fn admin_phase_json(phase: admin::Phase) -> Json {
+    match phase {
+        admin::Phase::Voting => Json::obj([("kind", Json::from("voting"))]),
+        admin::Phase::Waiting(ready_ms) => Json::obj([
+            ("kind", Json::from("waiting")),
+            ("readyMs", json_u64(ready_ms)),
+        ]),
+        admin::Phase::Scheduled(ready_ms) => Json::obj([
+            ("kind", Json::from("scheduled")),
+            ("readyMs", json_u64(ready_ms)),
+        ]),
+    }
+}
+
+fn admin_action_json(action: &ChainInput) -> Json {
+    if let ChainInput::Notice {
+        change: Change::RulesUpgrade {
+            rules_version,
+            height,
+        },
+        epoch,
+    } = action
+    {
+        return Json::obj([
+            ("kind", Json::from("rulesUpgrade")),
+            ("rulesVersion", Json::from(*rules_version)),
+            ("targetHeight", json_u64(*height)),
+            ("epoch", json_u64(*epoch)),
+        ]);
+    }
+    if let ChainInput::Notice { epoch, .. } = action {
+        return Json::obj([("kind", Json::from("notice")), ("epoch", json_u64(*epoch))]);
+    }
+    Json::obj([("kind", Json::from("other"))])
+}
+
+fn release_json(release: &admin::Release) -> Json {
+    Json::obj([
+        ("sourceCommit", Json::from(hex(&release.source_commit))),
+        ("binarySha256", Json::from(hex(&release.binary_sha256))),
+    ])
+}
+
+fn admin_entry_json(id: &[u8; 32], entry: &admin::Entry) -> Json {
+    Json::obj([
+        ("id", Json::from(hex(id))),
+        ("serial", json_u64(entry.proposal.serial)),
+        ("expiresMs", json_u64(entry.proposal.expires_ms)),
+        ("action", admin_action_json(&entry.proposal.action)),
+        (
+            "release",
+            entry
+                .proposal
+                .release
+                .as_ref()
+                .map(release_json)
+                .unwrap_or(Json::Null),
+        ),
+        (
+            "emergencyReason",
+            entry
+                .proposal
+                .emergency_reason
+                .as_ref()
+                .map(|reason| Json::from(reason.clone()))
+                .unwrap_or(Json::Null),
+        ),
+        (
+            "approvalCount",
+            Json::from(entry.approvals.count_ones() as usize),
+        ),
+        (
+            "cancellationCount",
+            Json::from(entry.cancellations.count_ones() as usize),
+        ),
+        ("phase", admin_phase_json(entry.phase)),
+    ])
+}
+
+fn keys_json(keys: &[Key]) -> Json {
+    Json::arr(
+        keys.iter()
+            .map(|key| Json::from(hex(key)))
+            .collect::<Vec<_>>(),
+    )
+}
+
+fn admin_queue_summary_json(queue: &admin::Queue) -> Json {
+    let pending = queue
+        .entries()
+        .iter()
+        .map(|(id, entry)| admin_entry_json(id, entry))
+        .collect::<Vec<_>>();
+    let rotation = queue.pending_rotation().map_or(Json::Null, |rotation| {
+        Json::obj([
+            ("serial", json_u64(rotation.serial)),
+            ("expiresMs", json_u64(rotation.expires_ms)),
+            (
+                "approvalCount",
+                Json::from(rotation.approvals.count_ones() as usize),
+            ),
+            (
+                "cancellationCount",
+                Json::from(rotation.cancellations.count_ones() as usize),
+            ),
+            (
+                "readyMs",
+                rotation.ready_ms.map(json_u64).unwrap_or(Json::Null),
+            ),
+        ])
+    });
+    Json::obj([
+        ("nextSerial", json_u64(queue.next_serial())),
+        ("threshold", Json::from(queue.threshold())),
+        ("adminKeys", keys_json(queue.keys())),
+        ("guardianKeys", keys_json(queue.guardians())),
+        ("pending", Json::arr(pending)),
+        ("pendingRotation", rotation),
+    ])
+}
+
+fn admin_queue_report(response: &Json) -> Result<Json, String> {
+    let queue = decode_admin_queue_response(response)?;
+    Ok(Json::obj([
+        ("t", Json::from("adminQueue")),
+        ("height", cloned_field(response, "height")),
+        ("key", cloned_field(response, "key")),
+        ("leaf", cloned_field(response, "leaf")),
+        ("proof", cloned_field(response, "proof")),
+        ("decoded", Json::Bool(queue.is_some())),
+        (
+            "queue",
+            queue
+                .as_ref()
+                .map(admin_queue_summary_json)
+                .unwrap_or(Json::Null),
+        ),
+    ]))
+}
+
+fn run_admin_queue(cli: &Cli, gateway: Option<SocketAddr>) -> Result<Json, String> {
+    let gateway = load_admin_queue_gateway(cli, gateway)?;
+    let mut conn = Conn::open(&[gateway], 0);
+    let response = fetch_admin_queue_response(&mut conn)?;
+    admin_queue_report(&response)
+}
+
+fn print_admin_result(result: Result<(Json, bool), String>) {
+    match result {
+        Ok((json, ok)) => {
+            println!("{}", json.canonical());
+            if !ok {
+                process::exit(1);
+            }
+        }
+        Err(error) => {
+            eprintln!("error: {error}");
+            process::exit(1);
+        }
+    }
+}
+
 fn gateways(local: &Local) -> Vec<SocketAddr> {
     (0..local.validators)
         .map(|i| local.gateway_addr(i))
@@ -1817,6 +2651,53 @@ fn main() {
             if resp.get("ok").and_then(Json::as_bool) == Some(false) {
                 process::exit(1);
             }
+            return;
+        }
+        Command::AdminProposeRulesUpgrade {
+            rules_version,
+            target_height,
+            source_commit,
+            binary_sha256,
+            serial,
+            expires_hours,
+            emergency_reason,
+            key,
+            gateway,
+        } => {
+            let prepared = prepare_rules_upgrade(
+                *rules_version,
+                *target_height,
+                source_commit,
+                binary_sha256,
+                *serial,
+                *expires_hours,
+                emergency_reason,
+            )
+            .unwrap_or_else(|e| {
+                eprintln!("error: {e}");
+                process::exit(2);
+            });
+            print_admin_result(run_admin_propose_rules_upgrade(
+                &cli, &prepared, key, *gateway,
+            ));
+            return;
+        }
+        Command::AdminApprove {
+            proposal_id,
+            key,
+            gateway,
+        } => {
+            let proposal_id = parse_fixed_hex::<32>(proposal_id, "--proposal-id", true)
+                .unwrap_or_else(|e| {
+                    eprintln!("error: {e}");
+                    process::exit(2);
+                });
+            print_admin_result(run_admin_approve(&cli, &proposal_id, key, *gateway));
+            return;
+        }
+        Command::AdminQueue { gateway } => {
+            let result = run_admin_queue(&cli, *gateway).map(|json| (json, true));
+            print_admin_result(result);
             return;
         }
         Command::CheckDescribe { file } => {
@@ -2352,6 +3233,9 @@ fn main() {
         | Command::GenesisDeal { .. }
         | Command::GenesisDkg { .. }
         | Command::AdminPause { .. }
+        | Command::AdminProposeRulesUpgrade { .. }
+        | Command::AdminApprove { .. }
+        | Command::AdminQueue { .. }
         | Command::CheckDescribe { .. }
         | Command::SnapshotExport { .. }
         | Command::SnapshotUnwind { .. }
@@ -2825,7 +3709,7 @@ mod tests {
     #[test]
     fn refuses_local_keys_on_non_loopback_web_bind_without_override() {
         let lo = IpAddr::V4(Ipv4Addr::LOCALHOST);
-        let pub_ip: IpAddr = "198.51.100.17".parse().unwrap();
+        let pub_ip: IpAddr = "198.51.100.1".parse().unwrap();
         let any_ip = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
 
         // Non-loopback web bind refused even if --insecure-test-keys is set.
@@ -2907,5 +3791,128 @@ mod tests {
         let spec6 = format!("{pub_hex}:0:fi:[::1]:25501:[::1]:25601");
         let op6 = parse_operator_spec(&spec6).unwrap();
         assert_eq!(op6.p2p, "[::1]:25501".parse::<SocketAddr>().unwrap());
+    }
+
+    #[test]
+    fn parses_admin_rules_upgrade_command_with_default_expiry() {
+        let source = "ab".repeat(20);
+        let binary = "cd".repeat(32);
+        let cli = Cli::try_parse_from([
+            "mine-validator",
+            "admin-propose-rules-upgrade",
+            "--rules-version",
+            "2",
+            "--target-height",
+            "1200",
+            "--source-commit",
+            &source,
+            "--binary-sha256",
+            &binary,
+            "--serial",
+            "0",
+            "--key",
+            "admin.key",
+        ])
+        .unwrap();
+        let Command::AdminProposeRulesUpgrade {
+            rules_version,
+            target_height,
+            serial,
+            expires_hours,
+            emergency_reason,
+            ..
+        } = cli.command
+        else {
+            panic!("expected admin-propose-rules-upgrade");
+        };
+        assert_eq!(rules_version, 2);
+        assert_eq!(target_height, 1200);
+        assert_eq!(serial, 0);
+        assert_eq!(expires_hours, 72);
+        assert_eq!(emergency_reason, None);
+    }
+
+    #[test]
+    fn fixed_hex_parsing_enforces_shape_and_prefix_policy() {
+        let source = "ab".repeat(20);
+        assert_eq!(
+            parse_fixed_hex::<20>(&source, "--source-commit", false).unwrap(),
+            [0xab; 20]
+        );
+        assert!(parse_fixed_hex::<20>(&source, "--proposal-id", true).is_err());
+        let prefixed = format!("0x{}", "cd".repeat(32));
+        assert_eq!(
+            parse_fixed_hex::<32>(&prefixed, "--proposal-id", true).unwrap(),
+            [0xcd; 32]
+        );
+        assert!(parse_fixed_hex::<32>(&prefixed[..65], "--proposal-id", true).is_err());
+    }
+
+    #[test]
+    fn rules_upgrade_proposal_carries_release_and_exact_notice() {
+        let source = "ab".repeat(20);
+        let binary = "cd".repeat(32);
+        let prepared = prepare_rules_upgrade(2, 12_345, &source, &binary, 7, 24, &None).unwrap();
+        let proposal = rules_upgrade_proposal(&prepared, 123_456_789);
+        assert_eq!(proposal.serial, 7);
+        assert_eq!(proposal.expires_ms, 123_456_789);
+        assert!(matches!(
+            proposal.action,
+            ChainInput::Notice {
+                change: Change::RulesUpgrade {
+                    rules_version: 2,
+                    height: 12_345
+                },
+                epoch: 0
+            }
+        ));
+        let release = proposal.release.as_ref().unwrap();
+        assert_eq!(release.source_commit, [0xab; 20]);
+        assert_eq!(release.binary_sha256, [0xcd; 32]);
+        assert!(admin::Proposal::decode(&proposal.encode()).is_some());
+        assert!(
+            prepare_rules_upgrade(2, 12_345, &"00".repeat(20), &binary, 7, 24, &None).is_err()
+        );
+    }
+
+    #[test]
+    fn proposal_expiry_uses_consensus_maximum_when_default_exceeds_it() {
+        let (expires, window) = proposal_expiry_ms(10_000, 72).unwrap();
+        assert_eq!(window, admin::ADMIN_DELAY_MS);
+        assert_eq!(expires, 10_000 + admin::ADMIN_DELAY_MS);
+        let (_, short) = proposal_expiry_ms(10_000, 6).unwrap();
+        assert_eq!(short, 6 * HOUR_MS);
+        let (_, clamped) = proposal_expiry_ms(10_000, u64::MAX).unwrap();
+        assert_eq!(clamped, admin::ADMIN_DELAY_MS);
+    }
+
+    #[test]
+    fn admin_queue_accepts_an_explicit_gateway_without_genesis() {
+        let cli = Cli::try_parse_from([
+            "mine-validator",
+            "admin-queue",
+            "--gateway",
+            "127.0.0.1:39200",
+        ])
+        .unwrap();
+        let Command::AdminQueue { gateway } = &cli.command else {
+            panic!("expected admin-queue");
+        };
+        let gateway = gateway.expect("gateway parsed");
+        assert_eq!(load_admin_queue_gateway(&cli, Some(gateway)).unwrap(), gateway);
+    }
+
+    #[test]
+    fn approval_status_distinguishes_voting_regular_emergency_and_refusal() {
+        let id = "0xaa";
+        assert_eq!(approval_status(&[], id, true), ("voting", false));
+        assert_eq!(approval_status(&[], id, false), ("refused", false));
+        let regular = vec![(id.to_string(), "queued".to_string())];
+        assert_eq!(approval_status(&regular, id, true), ("queued", true));
+        let emergency = vec![(id.to_string(), "emergencyQueued".to_string())];
+        assert_eq!(
+            approval_status(&emergency, id, true),
+            ("emergencyQueued", true)
+        );
     }
 }

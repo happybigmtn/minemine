@@ -608,8 +608,13 @@ pub fn totals(t: &Totals) -> Json {
 }
 
 /// The house: its money, its tier, its queue's length and its EDGE (from its leaf and the
-/// parameters).
+/// parameters) under `rules_version = 1`. Prefer [`bank_at_version`] when `rules_version` is known.
 pub fn bank(b: &HouseBank, p: &HouseParams) -> Json {
+    bank_at_version(b, p, mine_kernel::state::INITIAL_RULES_VERSION)
+}
+
+/// Version-aware view of the house bank: capacity and `kMin` reflect the active `rules_version`.
+pub fn bank_at_version(b: &HouseBank, p: &HouseParams, rules_version: u32) -> Json {
     let equity = b.cash.saturating_sub(b.queue_debt);
     let tier = if equity < p.tier2_from {
         1
@@ -618,11 +623,13 @@ pub fn bank(b: &HouseBank, p: &HouseParams) -> Json {
     } else {
         3
     };
+    let eff_k_min = mine_kernel::house::effective_k_min_for_version(p, b, 0, rules_version);
+    let capacity = equity.max(eff_k_min);
     Json::obj([
         ("cash", amount(b.cash)),
         ("equity", amount(equity)),
         ("tier", Json::Int(tier)),
-        ("capacity", amount(equity.max(p.k_min))),
+        ("capacity", amount(capacity)),
         ("retained", amount(b.retained)),
         ("allocation", amount(b.allocation)),
         ("won", amount(b.won)),
@@ -650,8 +657,9 @@ pub fn bank(b: &HouseBank, p: &HouseParams) -> Json {
         ("tier2From", amount(p.tier2_from)),
         ("tier3From", amount(p.tier3_from)),
         ("floor", amount(p.floor)),
-        ("kMin", amount(p.k_min)),
+        ("kMin", amount(eff_k_min)),
         ("leastBook", amount(p.min_stake)),
+        ("rulesVersion", Json::Int(i64::from(rules_version))),
     ])
 }
 

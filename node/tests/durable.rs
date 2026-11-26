@@ -1318,7 +1318,7 @@ fn a_validator_far_behind_takes_a_peers_snapshot_only_after_checking_it_against_
 
 #[test]
 fn a_snapshot_from_a_newer_schema_is_refused() {
-    use mine_kernel::{CURRENT_SCHEMA_VERSION, MAX_SUPPORTED_RULES_VERSION};
+    use mine_kernel::{CURRENT_SCHEMA_VERSION, INITIAL_RULES_VERSION, MAX_SUPPORTED_RULES_VERSION};
 
     let mut sim = Sim::new(local(4));
     let genesis = sim.chain.clone();
@@ -1328,7 +1328,7 @@ fn a_snapshot_from_a_newer_schema_is_refused() {
     let certificate = certify(signers.values().take(3), &block).encode().to_vec();
     let honest = Snapshot::take(&sim.chain, &block, &certificate);
     assert_eq!(honest.schema_version, CURRENT_SCHEMA_VERSION);
-    assert_eq!(honest.rules_version, MAX_SUPPORTED_RULES_VERSION);
+    assert_eq!(honest.rules_version, INITIAL_RULES_VERSION);
 
     // Header claiming a newer schema version than this binary supports is refused immediately.
     let mut newer_schema = honest.clone();
@@ -1453,20 +1453,81 @@ fn a_validator_stops_cleanly_at_height_minus_one_for_an_unsupported_rules_upgrad
             w.local.admin_key(1),
             w.local.admin_key(2),
         ];
-        let target = w.height + 6;
-        let proposal = Proposal {
+        let target_v2 = w.height + 6;
+        let proposal_v2 = Proposal {
             serial: 0,
             expires_ms: genesis.head.time_ms + ADMIN_DELAY_MS,
             action: ChainInput::Notice {
                 change: Change::RulesUpgrade {
                     rules_version: 2,
-                    height: target,
+                    height: target_v2,
                 },
                 epoch: 0,
             },
             release: Some(Release {
                 source_commit: [1; 20],
                 binary_sha256: [2; 32],
+            }),
+            emergency_reason: None,
+        };
+        let id_v2 = proposal_v2.id();
+        let txs = w.sign(
+            &genesis,
+            vec![(
+                &keys[0],
+                Call::Admin(AdminCall::Propose(Box::new(proposal_v2))),
+            )],
+        );
+        w.block(txs).await;
+        let txs = w.sign(
+            &genesis,
+            vec![
+                (&keys[1], Call::Admin(AdminCall::Approve(id_v2))),
+                (&keys[2], Call::Admin(AdminCall::Approve(id_v2))),
+            ],
+        );
+        let approval_v2 = w.block(txs).await;
+        let upgrade_v2 = PendingUpgrade {
+            rules_version: 2,
+            height: target_v2,
+            not_before_ms: approval_v2.timestamp + RULES_NOTICE_MS,
+        };
+        assert_eq!(w.node(0).state().kernel.pending_upgrade, Some(upgrade_v2));
+        // Stop the apps before advancing the deterministic clock so their 5 ms timers
+        // do not run through an entire week. Restart from the finalized approvals.
+        for i in 0..4 {
+            w.stop(i);
+        }
+        w.context
+            .sleep(Duration::from_millis(RULES_NOTICE_MS))
+            .await;
+        for i in 0..4 {
+            w.start(i);
+        }
+
+        // Cross `target_v2`: all 4 validators activate `rules_version = 2` cleanly without halting.
+        w.run_to(target_v2 + 1).await;
+        for i in 0..4 {
+            assert_eq!(w.node(i).state().kernel.rules_version, 2);
+            assert_eq!(w.node(i).state().kernel.pending_upgrade, None);
+        }
+
+        // Now schedule unsupported `rules_version = 3` (`MAX_SUPPORTED_RULES_VERSION + 1`) and
+        // verify every validator stops cleanly at `target - 1` with a clean snapshot.
+        let target = w.height + 6;
+        let proposal = Proposal {
+            serial: 1,
+            expires_ms: w.node(0).state().head.time_ms + ADMIN_DELAY_MS,
+            action: ChainInput::Notice {
+                change: Change::RulesUpgrade {
+                    rules_version: 3,
+                    height: target,
+                },
+                epoch: 0,
+            },
+            release: Some(Release {
+                source_commit: [3; 20],
+                binary_sha256: [4; 32],
             }),
             emergency_reason: None,
         };
@@ -1488,13 +1549,11 @@ fn a_validator_stops_cleanly_at_height_minus_one_for_an_unsupported_rules_upgrad
         );
         let approval = w.block(txs).await;
         let upgrade = PendingUpgrade {
-            rules_version: 2,
+            rules_version: 3,
             height: target,
             not_before_ms: approval.timestamp + RULES_NOTICE_MS,
         };
         assert_eq!(w.node(0).state().kernel.pending_upgrade, Some(upgrade));
-        // Stop the apps before advancing the deterministic clock so their 5 ms timers
-        // do not run through an entire week. Restart from the finalized approvals.
         for i in 0..4 {
             w.stop(i);
         }

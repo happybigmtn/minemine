@@ -46,9 +46,26 @@ use crate::params::HouseParams;
 use crate::state::{EdgeAccount, Exposure, HouseBank, HouseRound, SharedRound, State};
 use crate::types::{AccountId, GameId};
 use crate::vault::{
-    adaptive_k_min, adaptive_lp_target, bootstrap_accrual_bps, tracked_lp, update_ema,
+    adaptive_k_min, adaptive_lp_target, bootstrap_accrual_bps_for_version, tracked_lp, update_ema,
     PapertradeState, Vault, VaultSnapshot, VaultStatus, ACCRUAL_BASE_BPS,
 };
+
+/// Rules v2 capacity floor (`1,000,000 MINE`) for adaptive zero-bankroll EDGE mode (PRRP-151).
+pub const V2_HOUSE_K_MIN: Amount = 1_000_000 * crate::params::MINE;
+/// Rules v2 effective A1 book limit (`5%` of K -> `>= 50,000 MINE` max profit per bet).
+pub const V2_HOUSE_BOOK_BPS: u32 = 500;
+/// Rules v2 effective A1 long-shot limit (`2%` of K -> `>= 20,000 MINE` max profit on `>100x` bets).
+pub const V2_HOUSE_LONG_BOOK_BPS: u32 = 200;
+/// Rules v2 effective A2 per-table hourly limit (`50%` of K -> `>= 500,000 MINE/hr`).
+pub const V2_HOUSE_TABLE_HOUR_BPS: u32 = 5_000;
+/// Rules v2 effective A2 casino-wide hourly limit (`100%` of K -> `>= 1,000,000 MINE/hr`).
+pub const V2_HOUSE_CASINO_HOUR_BPS: u32 = 10_000;
+/// Rules v2 effective A3 per-table open limit (`50%` of K).
+pub const V2_HOUSE_TABLE_OPEN_BPS: u32 = 5_000;
+/// Rules v2 effective A4 casino-wide open limit (`100%` of K).
+pub const V2_HOUSE_OPEN_BPS: u32 = 10_000;
+/// Rules v2 minimum pre-graduation daily fee-mint basis cap (`250 MINE`) for EDGE.
+pub const V2_PRE_GRAD_DAILY_FEE_MINT_CAP: Amount = 250 * crate::params::MINE;
 
 /// 10^18: the scale of the reward index and of every sub-unit remainder.
 pub const SCALE: u128 = 1_000_000_000_000_000_000;
@@ -170,28 +187,88 @@ pub fn effective_floor(s: &State) -> Amount {
     }
 }
 
-/// Effective crowd-scaled capacity floor `effective_k_min` of the EDGE house (V4.2 R4).
-pub fn effective_k_min(s: &State) -> Amount {
-    if s.params.house.lp_target > 0 {
-        adaptive_k_min(
-            s.params.house.k_min,
-            s.house.ema7_daily_gross_wins,
-            s.house.queue_debt,
-            s.house.insolvent_since_ms,
-            s.time_ms,
-        )
+/// Effective capacity floor `effective_k_min` of the EDGE house for a given `rules_version`.
+///
+/// Under `rules_version >= 2` with `p.lp_target > 0`, lifts the floor to `p.k_min.max(V2_HOUSE_K_MIN)`
+/// (`>= 1,000,000 MINE`) with no 12h queue half-throttle (PRRP-151). Preserves v1 bit-for-bit when
+/// `rules_version < 2`.
+pub fn effective_k_min_for_version(
+    p: &HouseParams,
+    house: &HouseBank,
+    now_ms: u64,
+    rules_version: u32,
+) -> Amount {
+    if p.lp_target > 0 {
+        if rules_version >= 2 {
+            p.k_min.max(V2_HOUSE_K_MIN)
+        } else {
+            adaptive_k_min(
+                p.k_min,
+                house.ema7_daily_gross_wins,
+                house.queue_debt,
+                house.insolvent_since_ms,
+                now_ms,
+            )
+        }
     } else {
-        s.params.house.k_min
+        p.k_min
     }
 }
 
+/// Effective capacity `K = max(effective_k_min, equity)` for a given `rules_version`.
+pub fn capacity_of_version(
+    p: &HouseParams,
+    house: &HouseBank,
+    now_ms: u64,
+    rules_version: u32,
+) -> Amount {
+    house
+        .cash
+        .saturating_sub(house.queue_debt)
+        .max(effective_k_min_for_version(p, house, now_ms, rules_version))
+}
+
+/// Effective admission basis-point limits `(book, long_book, table_hour, casino_hour, table_open, open)`
+/// for a given `rules_version`.
+pub fn effective_admission_bps(
+    p: &HouseParams,
+    rules_version: u32,
+) -> (u32, u32, u32, u32, u32, u32) {
+    if rules_version >= 2 && p.lp_target > 0 {
+        (
+            p.book_bps.max(V2_HOUSE_BOOK_BPS),
+            p.long_book_bps.max(V2_HOUSE_LONG_BOOK_BPS),
+            p.table_hour_bps.max(V2_HOUSE_TABLE_HOUR_BPS),
+            p.casino_hour_bps.max(V2_HOUSE_CASINO_HOUR_BPS),
+            p.table_open_bps.max(V2_HOUSE_TABLE_OPEN_BPS),
+            p.open_bps.max(V2_HOUSE_OPEN_BPS),
+        )
+    } else {
+        (
+            p.book_bps,
+            p.long_book_bps,
+            p.table_hour_bps,
+            p.casino_hour_bps,
+            p.table_open_bps,
+            p.open_bps,
+        )
+    }
+}
+
+/// Effective crowd-scaled capacity floor `effective_k_min` of the EDGE house (V4.2 R4 / PRRP-151).
+pub fn effective_k_min(s: &State) -> Amount {
+    effective_k_min_for_version(&s.params.house, &s.house, s.time_ms, s.rules_version)
+}
+
 /// Current EDGE bootstrap / insolvency accrual multiplier in basis points (`10_000` = `1x` to
-/// `20_000` = `2x` pre-graduation; strictly `10_000` = `1x` once graduated with live TWAP, V5.1).
+/// `20_000` = `2x` under v1, or `30_000`..=`40_000` = `3x`..`4x` under v2 pre-graduation;
+/// strictly `10_000` = `1x` once graduated with live TWAP).
 pub fn current_accrual_bps(s: &State) -> u32 {
     if crate::spot::has_live_twap(s, crate::types::SpotAsset::Edge) {
         return ACCRUAL_BASE_BPS;
     }
-    bootstrap_accrual_bps(
+    bootstrap_accrual_bps_for_version(
+        s.rules_version,
         house_tracked_lp(s),
         effective_lp_target(s),
         s.house.insolvent_since_ms,
@@ -399,16 +476,18 @@ pub fn admission(s: &State, game: GameId, whole: Amount, added: Amount, long: bo
     let k = capacity(s);
     let now = hour_of(s);
     let table = s.house_tables.get(&game).copied().unwrap_or_default();
-    let a1 = if long { p.long_book_bps } else { p.book_bps };
+    let (book_bps, long_book_bps, table_hour_bps, casino_hour_bps, table_open_bps, open_bps) =
+        effective_admission_bps(&p, s.rules_version);
+    let a1 = if long { long_book_bps } else { book_bps };
     if whole > part(k, a1) {
         Some(1)
-    } else if add(in_hour(table.hour, table.hour_profit, now), added) > part(k, p.table_hour_bps)
-        || add(in_hour(s.house.hour, s.house.hour_profit, now), added) > part(k, p.casino_hour_bps)
+    } else if add(in_hour(table.hour, table.hour_profit, now), added) > part(k, table_hour_bps)
+        || add(in_hour(s.house.hour, s.house.hour_profit, now), added) > part(k, casino_hour_bps)
     {
         Some(2)
-    } else if add(table.open, added) > part(k, p.table_open_bps) {
+    } else if add(table.open, added) > part(k, table_open_bps) {
         Some(3)
-    } else if add(s.house.open_profit, added) > part(k, p.open_bps) {
+    } else if add(s.house.open_profit, added) > part(k, open_bps) {
         Some(4)
     } else {
         None
@@ -419,11 +498,20 @@ pub fn admission(s: &State, game: GameId, whole: Amount, added: Amount, long: bo
 /// A1 to A4. A read shows it, divided by a bet's profit per unit, as the largest stake.
 pub fn headroom(s: &State, game: GameId, long: bool) -> Amount {
     let table = s.house_tables.get(&game).copied().unwrap_or_default();
-    headroom_with_k(&s.params.house, &s.house, table, hour_of(s), long, capacity(s))
+    headroom_with_k(
+        &s.params.house,
+        &s.house,
+        table,
+        hour_of(s),
+        long,
+        capacity(s),
+        s.rules_version,
+    )
 }
 
-/// [`headroom`] from the house's leaf, a game's exposure leaf and the hour since genesis: what a
-/// light client works out from proven leaves.
+/// [`headroom`] from the house's leaf, a game's exposure leaf and the hour since genesis under
+/// `rules_version = 1`: kept for backwards compatibility with callers that do not pass a rules
+/// version. Prefer [`headroom_of_version`] when the active `rules_version` is known.
 pub fn headroom_of(
     p: &HouseParams,
     house: &HouseBank,
@@ -431,13 +519,21 @@ pub fn headroom_of(
     hour: u64,
     long: bool,
 ) -> Amount {
-    let eff_k_min = if p.lp_target > 0 {
-        adaptive_k_min(p.k_min, house.ema7_daily_gross_wins, house.queue_debt, None, 0)
-    } else {
-        p.k_min
-    };
-    let k = house.cash.saturating_sub(house.queue_debt).max(eff_k_min);
-    headroom_with_k(p, house, table, hour, long, k)
+    headroom_of_version(p, house, table, hour, long, crate::state::INITIAL_RULES_VERSION)
+}
+
+/// Version-aware [`headroom`] from the house's leaf, a game's exposure leaf, the hour since
+/// genesis, and the active `rules_version`: what a light client works out from proven leaves.
+pub fn headroom_of_version(
+    p: &HouseParams,
+    house: &HouseBank,
+    table: Exposure,
+    hour: u64,
+    long: bool,
+    rules_version: u32,
+) -> Amount {
+    let k = capacity_of_version(p, house, 0, rules_version);
+    headroom_with_k(p, house, table, hour, long, k, rules_version)
 }
 
 fn headroom_with_k(
@@ -447,17 +543,20 @@ fn headroom_with_k(
     hour: u64,
     long: bool,
     k: Amount,
+    rules_version: u32,
 ) -> Amount {
-    let a1 = if long { p.long_book_bps } else { p.book_bps };
+    let (book_bps, long_book_bps, table_hour_bps, casino_hour_bps, table_open_bps, open_bps) =
+        effective_admission_bps(p, rules_version);
+    let a1 = if long { long_book_bps } else { book_bps };
     part(k, a1)
-        .min(part(k, p.table_hour_bps).saturating_sub(in_hour(table.hour, table.hour_profit, hour)))
-        .min(part(k, p.casino_hour_bps).saturating_sub(in_hour(
+        .min(part(k, table_hour_bps).saturating_sub(in_hour(table.hour, table.hour_profit, hour)))
+        .min(part(k, casino_hour_bps).saturating_sub(in_hour(
             house.hour,
             house.hour_profit,
             hour,
         )))
-        .min(part(k, p.table_open_bps).saturating_sub(table.open))
-        .min(part(k, p.open_bps).saturating_sub(house.open_profit))
+        .min(part(k, table_open_bps).saturating_sub(table.open))
+        .min(part(k, open_bps).saturating_sub(house.open_profit))
 }
 
 /// A book lands: admitted whole or refused whole, its stake locked and its worst case reserved.
@@ -865,7 +964,13 @@ pub(crate) fn settle(
         } else {
             tracked_before
         };
-        bootstrap_accrual_bps(tracked_for_boost, lp_target, insolvent_before, now_ms)
+        bootstrap_accrual_bps_for_version(
+            s.rules_version,
+            tracked_for_boost,
+            lp_target,
+            insolvent_before,
+            now_ms,
+        )
     } else {
         ACCRUAL_BASE_BPS
     };
@@ -1104,11 +1209,15 @@ fn issue(
             }
         }
     }
-    // V4.2 R2: MINE-denominated daily basis ceiling (`daily_fee_mint_cap_per_account`, no thin/pre-grad throttle).
+    // V4.2 R2 / PRRP-151: MINE-denominated daily basis ceiling (`daily_fee_mint_cap_per_account`,
+    // floored at `V2_PRE_GRAD_DAILY_FEE_MINT_CAP` under `rules_version >= 2` when capped).
     let is_pre_grad = crate::graduation::is_in_pre_graduation(s, crate::types::SpotAsset::Edge);
-    let eff_cap = s
+    let mut eff_cap = s
         .params
         .effective_daily_fee_mint_cap_for(s.house.trailing_daily_fees, is_pre_grad, true);
+    if s.rules_version >= 2 && s.params.house.lp_target > 0 && eff_cap > 0 {
+        eff_cap = eff_cap.max(V2_PRE_GRAD_DAILY_FEE_MINT_CAP);
+    }
     let mut basis_consumed = basis_mine;
     if eff_cap > 0 && units > 0 && basis_mine > 0 {
         let room = eff_cap.saturating_sub(a.minted_today);

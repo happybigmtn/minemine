@@ -169,7 +169,7 @@ fn emergency_is_published_and_waits_for_24h() {
     assert!(sim
         .chain
         .kernel
-        .unsupported_upgrade_at_next_height()
+        .unsupported_upgrade_at_next_height_for(1)
         .is_none());
     let out = send(
         &mut sim,
@@ -185,8 +185,17 @@ fn emergency_is_published_and_waits_for_24h() {
     assert!(sim
         .chain
         .kernel
-        .unsupported_upgrade_at_next_height()
+        .unsupported_upgrade_at_next_height_for(1)
         .is_some());
+    assert!(sim
+        .chain
+        .kernel
+        .unsupported_upgrade_at_next_height()
+        .is_none());
+    // Because this binary supports `rules_version = 2`, the next block activates it cleanly.
+    sim.block(200, vec![]);
+    assert_eq!(sim.chain.kernel.rules_version, 2);
+    assert_eq!(sim.chain.kernel.pending_upgrade, None);
 }
 
 #[test]

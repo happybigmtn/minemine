@@ -11,7 +11,7 @@
     "chain/kernel/src/custody.rs": "7e2fc314a23ba324ba2c28b6861f1c9ad8b90f4a23aba3bc4881e440ed215fae",
     "chain/kernel/src/fee_router.rs": "28c011fe19bd7ed60c8c51f45e2b5fc6c4cd705776805a03beb3566aeb65e7a4",
     "chain/kernel/src/fee_split.rs": "5219070e19a9ed295c9eae34e4c828b7f61f987a2ef75151af11e99fb18a7b09",
-    "chain/kernel/src/house.rs": "720b58771d4ddc28efb4d2b4d5641987c43d590e6671b6229303afeada98193f",
+    "chain/kernel/src/house.rs": "54e65a2dcff99aa4c44bf63ee15255789adfeb841a99d22b4e20819d3dd0bb19",
     "chain/kernel/src/kani_proofs.rs": "b1ac3f38e556d969d1734c2143f2c0c9195ce101eefbebe624cce12a712ea4f4",
     "chain/kernel/src/ledger.rs": "211e4196df848565571c57b46cb56162abfb5a209841c1822b1c5c09cb6e80a6",
     "chain/kernel/src/mining.rs": "f4aa679f7552526c45b0ccec44f6912dbd4679af8e3bf487e2bd31cf9b741628",
@@ -21,7 +21,7 @@
     "chain/kernel/src/rules.rs": "88d5080ff7616b273b353bfcd70efd9444cd962a7f296a71da099de8223f8e9e",
     "chain/kernel/src/spot.rs": "183e005619610f91ce67ff92e10cbcd628a716dc204fb0d2468a84d17b621167",
     "chain/kernel/src/staking.rs": "c1828a1cac47551eb3f006c8660b126256f1a35f041a722ab9eec7c479f811cd",
-    "chain/kernel/src/vault.rs": "9bcef5d19c8b9a95f7475772af701a079e2cd78bc41af4b8c52dabcd54e886e5"
+    "chain/kernel/src/vault.rs": "65286929c7ea5679dc0160bfaf5a8f2e17560c7ff94c90ce27466c94fd3b019a"
   },
   "harnesses": [
     {

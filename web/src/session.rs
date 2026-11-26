@@ -605,6 +605,22 @@ pub struct Session {
     pub prompt_buy_ins: Option<(u128, u128)>,
     /// Whether every block's message is to prove the account's ring ([`Session::watch_ring`]).
     ring_watched: bool,
+    /// Latest cryptographically proven active kernel `rules_version` (from `kg`).
+    pub rules_version: u32,
+    /// Height at which `rules_version` was last proven.
+    rules_version_height: u64,
+}
+
+impl Session {
+    /// Records a cryptographically proven `rules_version` from the globals leaf (`kg`) at `height`.
+    pub fn note_rules_version(&mut self, height: u64, version: u32) {
+        if version >= mine_kernel::state::INITIAL_RULES_VERSION
+            && height >= self.rules_version_height
+        {
+            self.rules_version = version;
+            self.rules_version_height = height;
+        }
+    }
 }
 
 /// An account's ring, from its leaf as proven (`None`: proven absent), as JSON: `exists`,
@@ -648,6 +664,9 @@ fn casino_rules(params: &Json) -> Option<(u64, mine_kernel::HouseParams, u64, u6
     let bps = |k: &str| num(h, k).and_then(|v| u32::try_from(v).ok());
     let mut p = mine_kernel::HouseParams::settled();
     p.allocation = num(h, "allocation")?;
+    if let Some(lp) = num(h, "lpTarget") {
+        p.lp_target = lp;
+    }
     p.tier2_from = num(h, "tier2From")?;
     p.tier3_from = num(h, "tier3From")?;
     p.floor = num(h, "floor")?;
@@ -802,6 +821,8 @@ impl Session {
             casino_rules: None,
             prompt_buy_ins: None,
             ring_watched: false,
+            rules_version: mine_kernel::state::INITIAL_RULES_VERSION,
+            rules_version_height: 0,
         }
     }
 

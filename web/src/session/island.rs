@@ -393,6 +393,9 @@ impl Session {
             Some(Ok(Some(leaf))) => match kcodec::read_market(&leaf) {
                 // The leaf carries its own height: one proven under this root is this block's.
                 Some(m) if m.height == height => {
+                    if let Some(rv) = kcodec::read_rules_version(&leaf) {
+                        self.note_rules_version(height, rv);
+                    }
                     self.island.market = Some(m);
                     said.push(("market", market_json(&m)));
                 }

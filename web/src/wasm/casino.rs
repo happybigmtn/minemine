@@ -102,10 +102,18 @@ impl WebSession {
     }
 
     /// The largest stake of each bet of a game now, from proven reads of the house and the
-    /// game's exposure at one height, with that height's verified block time.
+    /// game's exposure at one height (and optionally the kernel's globals leaf `kg` for the
+    /// active `rules_version`), with that height's verified block time.
     #[wasm_bindgen(js_name = casinoLimits)]
-    pub fn casino_limits(&mut self, game: u32, bank: &str, exposure: &str) -> String {
-        self.0.casino_limits(game, bank, exposure)
+    pub fn casino_limits(
+        &mut self,
+        game: u32,
+        bank: &str,
+        exposure: &str,
+        globals: Option<String>,
+    ) -> String {
+        self.0
+            .casino_limits_with_globals(game, bank, exposure, globals.as_deref())
     }
 
     /// The most one tap of a passkey may grant a session key now (its daily limit and its

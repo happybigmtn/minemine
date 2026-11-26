@@ -166,6 +166,7 @@ impl Page {
         };
         Ok(match kind {
             "bank" => exec::house_bank_key(),
+            "globals" => exec::globals_key(),
             "edge" => exec::edge_key(&who),
             "close" => exec::house_close_key(number),
             "pending" => exec::house_pending_key(number),
@@ -195,16 +196,35 @@ impl Page {
     }
 
     /// A leaf of kind `kind` decoded as JSON, or `null` when there is none.
-    fn decode(kind: &str, number: u64, leaf: Option<&[u8]>) -> Result<Json, String> {
+    fn decode(
+        &mut self,
+        kind: &str,
+        number: u64,
+        height: u64,
+        leaf: Option<&[u8]>,
+    ) -> Result<Json, String> {
         let Some(bytes) = leaf else {
             return Ok(Json::Null);
         };
         let no = || format!("the leaf is not a casino {kind}");
         Ok(match kind {
-            "bank" => view::bank(
-                &kcodec::read_house_bank(bytes).ok_or_else(no)?,
-                &HouseParams::settled(),
-            ),
+            "bank" => {
+                let params = self
+                    .0
+                    .casino_rules
+                    .map(|(_, p, _, _)| p)
+                    .unwrap_or_else(HouseParams::settled);
+                view::bank_at_version(
+                    &kcodec::read_house_bank(bytes).ok_or_else(no)?,
+                    &params,
+                    self.0.rules_version,
+                )
+            }
+            "globals" => {
+                let rv = kcodec::read_rules_version(bytes).ok_or_else(no)?;
+                self.0.note_rules_version(height, rv);
+                Json::obj([("rulesVersion", Json::Int(i64::from(rv)))])
+            }
             // As stored: `edge_now` settles it to the last close.
             "edge" => view::edge(&kcodec::read_edge_account(bytes).ok_or_else(no)?),
             "close" | "pending" => {
@@ -309,10 +329,11 @@ impl Page {
             let key = self.casino_key_of(kind, number, account)?;
             Ok(match self.proven(&key, reply)? {
                 Ok((height, leaf)) => {
+                    let decoded = self.decode(kind, number, height, leaf.as_deref())?;
                     let mut result = Json::obj([
                         status("proven"),
                         ("height", Json::Int(height as i64)),
-                        ("leaf", Self::decode(kind, number, leaf.as_deref())?),
+                        ("leaf", decoded),
                     ]);
                     if kind == "cycle" {
                         let time = self
@@ -350,6 +371,9 @@ impl Page {
             };
             let leaf = leaf.ok_or("the kernel's globals leaf is absent")?;
             let ladder = mine_node::kcodec::read_ladder(&leaf).ok_or("the ladder does not read")?;
+            if let Some(rv) = mine_node::kcodec::read_rules_version(&leaf) {
+                self.0.note_rules_version(height, rv);
+            }
             let (limit, tips) = self
                 .0
                 .prompt_buy_ins
@@ -366,6 +390,7 @@ impl Page {
                 ("tips", Json::Str(lowest.saturating_mul(tips).to_string())),
                 ("lowestBuyIn", Json::Str(lowest.to_string())),
                 ("moves", Json::Int(i64::from(ladder.moves))),
+                ("rulesVersion", Json::Int(i64::from(self.0.rules_version))),
             ]))
         })();
         out.unwrap_or_else(|e| Json::obj([status("bad"), ("error", Json::from(e))]))
@@ -378,6 +403,19 @@ impl Page {
     /// time and limits from the rules it checked (CASINO-GRILL findings 4 and 6). Nothing comes
     /// from a gateway's word or the device's clock; `{"status":"proven",…}` or why not.
     pub fn casino_limits(&mut self, game: u32, bank: &str, exposure: &str) -> String {
+        self.casino_limits_with_globals(game, bank, exposure, None)
+    }
+
+    /// Same as [`Page::casino_limits`], additionally accepting an optional gateway `read` reply for
+    /// the kernel's globals leaf (`kg`) so `rules_version` updates cryptographically with zero
+    /// manual reload on the exact block an upgrade activates (PRRP-151).
+    pub fn casino_limits_with_globals(
+        &mut self,
+        game: u32,
+        bank: &str,
+        exposure: &str,
+        globals: Option<&str>,
+    ) -> String {
         let out = (|| -> Result<Json, String> {
             let bank_key = self.casino_key_of("bank", 0, "")?;
             let exposure_key = self.casino_key_of("exposure", u64::from(game), "")?;
@@ -391,6 +429,16 @@ impl Page {
             };
             if h1 != h2 {
                 return Err("the house and the exposure were proven at different heights".into());
+            }
+            let mut rules_version = self.0.rules_version;
+            if let Some(g) = globals.filter(|s| !s.is_empty()) {
+                let globals_key = exec::globals_key();
+                if let Ok(Ok((hg, Some(leaf)))) = self.proven(&globals_key, g) {
+                    if let Some(rv) = kcodec::read_rules_version(&leaf) {
+                        self.0.note_rules_version(hg, rv);
+                        rules_version = if hg == h1 { rv } else { self.0.rules_version };
+                    }
+                }
             }
             let (genesis_ms, params, hour_ms, day_ms) = self
                 .0
@@ -417,11 +465,13 @@ impl Page {
                 genesis_ms,
                 hour_ms,
                 time_ms,
+                rules_version,
             );
             if let Json::Obj(ref mut m) = j {
                 m.insert("status".into(), Json::from("proven"));
                 m.insert("height".into(), Json::Int(h1 as i64));
                 m.insert("timeMs".into(), Json::from(time_ms.to_string()));
+                m.insert("rulesVersion".into(), Json::Int(i64::from(rules_version)));
                 // The next daily close, from the proven house leaf's last closed day and the
                 // checked rules' genesis and day: the first block at or after it closes the day.
                 let next = (house.closed + 1)
@@ -749,7 +799,12 @@ impl Page {
 }
 
 /// The largest stake of each bet of a game, by the kernel's rule, from the house's leaf and the
-/// game's exposure at block time `time_ms` of a chain whose genesis is `genesis_ms`.
+/// game's exposure at block time `time_ms` of a chain whose genesis is `genesis_ms` under
+/// `rules_version`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "pure limits helper keeps proven leaf fields flat without extra wrapper types"
+)]
 fn limits_of(
     game: GameId,
     params: &HouseParams,
@@ -758,22 +813,25 @@ fn limits_of(
     genesis_ms: u64,
     hour_ms: u64,
     time_ms: u64,
+    rules_version: u32,
 ) -> Json {
     let on = mine_kernel::house::game_bit(game).is_some_and(|b| house.games & b != 0);
+    let hour = mine_kernel::house::hour_at(genesis_ms, hour_ms, time_ms);
     let room = |long: bool| {
         if on {
-            mine_kernel::house::headroom_of(
+            mine_kernel::house::headroom_of_version(
                 params,
                 house,
                 table,
-                mine_kernel::house::hour_at(genesis_ms, hour_ms, time_ms),
+                hour,
                 long,
+                rules_version,
             )
         } else {
             0
         }
     };
-    // A bet above 100 times is held to A1 at 0.5%.
+    // A bet above 100 times is held to A1 at long_book_bps.
     let largest: BTreeMap<u64, u128> = mine_house::games::catalogue(game)
         .iter()
         .map(|e| {
@@ -782,12 +840,10 @@ fn limits_of(
             (e.kind, most - most % mine_house::games::QUANTUM)
         })
         .collect();
-    // How full each of A2 to A4 is now, as the kernel counts it: what is used and its limit.
-    let k = house
-        .cash
-        .saturating_sub(house.queue_debt)
-        .max(params.k_min);
-    let hour = mine_kernel::house::hour_at(genesis_ms, hour_ms, time_ms);
+    // How full each of A1 to A4 is now, as the kernel counts it under `rules_version`.
+    let k = mine_kernel::house::capacity_of_version(params, house, 0, rules_version);
+    let (book_bps, long_book_bps, table_hour_bps, casino_hour_bps, table_open_bps, open_bps) =
+        mine_kernel::house::effective_admission_bps(params, rules_version);
     let in_hour = |h: u64, profit: u128| if h == hour { profit } else { 0 };
     let part = mine_kernel::num::part;
     let gauge = |used: u128, cap: u128| {
@@ -798,30 +854,24 @@ fn limits_of(
     };
     let load = Json::obj([
         ("capacity", Json::from(k.to_string())),
-        ("book", Json::from(part(k, params.book_bps).to_string())),
-        (
-            "longBook",
-            Json::from(part(k, params.long_book_bps).to_string()),
-        ),
+        ("book", Json::from(part(k, book_bps).to_string())),
+        ("longBook", Json::from(part(k, long_book_bps).to_string())),
         (
             "tableHour",
             gauge(
                 in_hour(table.hour, table.hour_profit),
-                part(k, params.table_hour_bps),
+                part(k, table_hour_bps),
             ),
         ),
         (
             "casinoHour",
             gauge(
                 in_hour(house.hour, house.hour_profit),
-                part(k, params.casino_hour_bps),
+                part(k, casino_hour_bps),
             ),
         ),
-        (
-            "tableOpen",
-            gauge(table.open, part(k, params.table_open_bps)),
-        ),
-        ("open", gauge(house.open_profit, part(k, params.open_bps))),
+        ("tableOpen", gauge(table.open, part(k, table_open_bps))),
+        ("open", gauge(house.open_profit, part(k, open_bps))),
     ]);
     Json::obj([
         ("on", Json::Bool(on)),

@@ -615,6 +615,15 @@ impl Trades {
             ("businessId", num(PERP_BUSINESS_ID.0)),
             ("height", num(s.height)),
             ("timeMs", Json::from(s.time_ms.to_string())),
+            ("rulesVersion", num(s.rules_version)),
+            ("accrualBps", num(mine_kernel::perp::current_accrual_bps(s))),
+            (
+                "capacity",
+                Json::from(
+                    mine_kernel::biz::capacity_at_version(&s.params, p, s.time_ms, s.rules_version)
+                        .to_string(),
+                ),
+            ),
             (
                 "active",
                 Json::Bool(p.manifest.lifecycle.state == PoolState::Active),

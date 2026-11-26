@@ -35,6 +35,15 @@ pub const ACCRUAL_BOOTSTRAP_MAX_BPS: u32 = 20_000;
 /// Maximum underwater insolvency accrual multiplier in basis points (`20,000` = `2.00x`, V5.1).
 pub const ACCRUAL_UNDERWATER_MAX_BPS: u32 = 20_000;
 
+/// Rules v2 insolvency ramp duration: 24 hours (`86,400,000 ms`, PRRP-151).
+pub const INSOLVENCY_RAMP_V2_MS: u64 = 86_400_000;
+
+/// Rules v2 Day-0 bootstrap ceiling at `tracked_lp == 0` in basis points (`30,000` = `3.00x`, PRRP-151).
+pub const ACCRUAL_BOOTSTRAP_MAX_BPS_V2: u32 = 30_000;
+
+/// Rules v2 maximum underwater insolvency accrual multiplier in basis points (`40,000` = `4.00x`, PRRP-151).
+pub const ACCRUAL_UNDERWATER_MAX_BPS_V2: u32 = 40_000;
+
 /// Adaptive crowd-scaled capacity floor cold-start Day-0 seed (`5,000 MINE`, V4.2 R4).
 pub const ADAPTIVE_K_MIN_COLD_START: Amount = 5_000 * crate::params::MINE;
 
@@ -242,6 +251,117 @@ pub fn refill_weighted_basis(
     let w_boot = if g_boot > 0 {
         let mid = pos_start + g_boot / 2;
         let m = bootstrap_accrual_bps(mid as i128, lp_target, None, now_ms);
+        part(g_boot, m)
+    } else {
+        0
+    };
+    let g_above = rem - g_boot;
+    add(add(w_below0, w_boot), g_above)
+}
+
+/// Rules v2 concave insolvency ramp in basis points (`30_000` = `3.00x` immediately up to
+/// `40_000` = `4.00x` over [`INSOLVENCY_RAMP_V2_MS`] = 24h while `tracked_lp < 0`, PRRP-151):
+/// `u = min(10_000, elapsed_ms * 10_000 / 24h)`,
+/// `m_bps = 30_000 + u * (20_000 - u) / 10_000`, strictly capped at [`ACCRUAL_UNDERWATER_MAX_BPS_V2`].
+pub fn insolvency_ramp_bps_v2(insolvent_since_ms: Option<u64>, now_ms: u64) -> u32 {
+    let Some(since) = insolvent_since_ms else {
+        return ACCRUAL_BOOTSTRAP_MAX_BPS_V2;
+    };
+    let elapsed = now_ms.saturating_sub(since);
+    let u: u128 = if elapsed >= INSOLVENCY_RAMP_V2_MS {
+        10_000
+    } else {
+        u128::from(elapsed) * 10_000 / u128::from(INSOLVENCY_RAMP_V2_MS)
+    };
+    let boost = (u * (20_000 - u)) / 10_000;
+    (ACCRUAL_BOOTSTRAP_MAX_BPS_V2 + boost as u32).min(ACCRUAL_UNDERWATER_MAX_BPS_V2)
+}
+
+/// Rules v2 combined zero-bankroll bootstrap & insolvency accrual multiplier in basis points
+/// (`10_000` = `1.00x` up to `40_000` = `4.00x`, PRRP-151):
+/// - `lp_target == 0` or `tracked_lp >= lp_target`: `10_000` (`1.00x`, steady-state).
+/// - `0 <= tracked_lp < lp_target`: linear ramp from `30_000` (`3.00x`) at `tracked_lp == 0`
+///   down to `10_000` (`1.00x`) at `tracked_lp == lp_target`.
+/// - `tracked_lp < 0`: starts at `30_000` (`3.00x`) immediately and ramps concavely up to
+///   `40_000` (`4.00x`) over 24h ([`INSOLVENCY_RAMP_V2_MS`]).
+pub fn bootstrap_accrual_bps_v2(
+    tracked_lp: i128,
+    lp_target: Amount,
+    insolvent_since_ms: Option<u64>,
+    now_ms: u64,
+) -> u32 {
+    if lp_target == 0 {
+        return ACCRUAL_BASE_BPS;
+    }
+    if tracked_lp < 0 {
+        return insolvency_ramp_bps_v2(insolvent_since_ms, now_ms)
+            .clamp(ACCRUAL_BOOTSTRAP_MAX_BPS_V2, ACCRUAL_UNDERWATER_MAX_BPS_V2);
+    }
+    let cur = tracked_lp as u128;
+    if cur >= lp_target {
+        return ACCRUAL_BASE_BPS;
+    }
+    let deficit = lp_target - cur;
+    let span = u128::from(ACCRUAL_BOOTSTRAP_MAX_BPS_V2 - ACCRUAL_BASE_BPS);
+    let extra = mul_div(span, deficit, lp_target) as u32;
+    (ACCRUAL_BASE_BPS + extra).min(ACCRUAL_BOOTSTRAP_MAX_BPS_V2)
+}
+
+/// Version-aware bootstrap & insolvency accrual multiplier: dispatches to [`bootstrap_accrual_bps_v2`]
+/// when `rules_version >= 2` and preserves [`bootstrap_accrual_bps`] bit-for-bit for `rules_version < 2`.
+pub fn bootstrap_accrual_bps_for_version(
+    rules_version: u32,
+    tracked_lp: i128,
+    lp_target: Amount,
+    insolvent_since_ms: Option<u64>,
+    now_ms: u64,
+) -> u32 {
+    if rules_version >= 2 {
+        bootstrap_accrual_bps_v2(tracked_lp, lp_target, insolvent_since_ms, now_ms)
+    } else {
+        bootstrap_accrual_bps(tracked_lp, lp_target, insolvent_since_ms, now_ms)
+    }
+}
+
+/// Exact rules-v2 piecewise-weighted refill basis using [`bootstrap_accrual_bps_v2`].
+pub fn refill_weighted_basis_v2(
+    tracked_before: i128,
+    loss: Amount,
+    lp_target: Amount,
+    insolvent_since_ms: Option<u64>,
+    now_ms: u64,
+) -> Amount {
+    if loss == 0 {
+        return 0;
+    }
+    if lp_target == 0 {
+        return loss;
+    }
+    let g_below0 = if tracked_before < 0 {
+        loss.min(tracked_before.unsigned_abs())
+    } else {
+        0
+    };
+    let w_below0 = if g_below0 > 0 {
+        let m = bootstrap_accrual_bps_v2(-1, lp_target, insolvent_since_ms, now_ms);
+        part(g_below0, m)
+    } else {
+        0
+    };
+    let rem = loss - g_below0;
+    let pos_start = if tracked_before < 0 {
+        0
+    } else {
+        tracked_before as u128
+    };
+    let g_boot = if rem > 0 && pos_start < lp_target {
+        rem.min(lp_target - pos_start)
+    } else {
+        0
+    };
+    let w_boot = if g_boot > 0 {
+        let mid = pos_start + g_boot / 2;
+        let m = bootstrap_accrual_bps_v2(mid as i128, lp_target, None, now_ms);
         part(g_boot, m)
     } else {
         0

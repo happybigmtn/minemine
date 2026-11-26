@@ -1102,29 +1102,72 @@ pub fn effective_perp_floor(params: &crate::Params, p: &PoolLedger) -> Amount {
     }
 }
 
-/// Effective crowd-scaled capacity floor `effective_k_min` for `PERP` at timestamp `now_ms` (V4.2 R4).
-pub fn effective_perp_k_min_at(params: &crate::Params, p: &PoolLedger, now_ms: u64) -> Amount {
+/// Rules v2 capacity floor (`1,000,000 MINE`) for adaptive zero-bankroll PERP mode (PRRP-151).
+pub const V2_PERP_K_MIN: Amount = 1_000_000 * crate::params::MINE;
+/// Rules v2 effective PERP A1 obligation cap (`5%` of K -> `>= 50,000 MINE`).
+pub const V2_PERP_OBLIGATION_BPS: u32 = 500;
+/// Rules v2 effective PERP A1 long-obligation cap (`5%` of K -> `>= 50,000 MINE`).
+pub const V2_PERP_LONG_OBLIGATION_BPS: u32 = 500;
+/// Rules v2 effective PERP A2 hourly window cap (`50%` of K -> `>= 500,000 MINE/hr`).
+pub const V2_PERP_WINDOW_BPS: u32 = 5_000;
+/// Rules v2 effective PERP A3/A4 open exposure cap (`100%` of K -> `>= 1,000,000 MINE`).
+pub const V2_PERP_OPEN_BPS: u32 = 10_000;
+/// Rules v2 minimum pre-graduation daily fee-mint basis cap (`250 MINE`) for PERP.
+pub const V2_PERP_DAILY_FEE_MINT_CAP: Amount = 250 * crate::params::MINE;
+
+/// Effective capacity floor `effective_k_min` for `PERP` at timestamp `now_ms` under `rules_version`.
+///
+/// Under `rules_version >= 2` with `params.perp_lp_target > 0`, lifts the floor to
+/// `params.perp_k_min.max(V2_PERP_K_MIN)` (`>= 1,000,000 MINE`) with no 12h half-throttle.
+/// Preserves v1 bit-for-bit when `rules_version < 2`.
+pub fn effective_perp_k_min_at_version(
+    params: &crate::Params,
+    p: &PoolLedger,
+    now_ms: u64,
+    rules_version: u32,
+) -> Amount {
     if p.manifest.business_id == crate::types::PERP_BUSINESS_ID && params.perp_lp_target > 0 {
-        crate::vault::adaptive_k_min(
-            params.perp_k_min,
-            p.ema7_daily_gross_wins,
-            p.queue_debt,
-            p.insolvent_since_ms,
-            now_ms,
-        )
+        if rules_version >= 2 {
+            params.perp_k_min.max(V2_PERP_K_MIN)
+        } else {
+            crate::vault::adaptive_k_min(
+                params.perp_k_min,
+                p.ema7_daily_gross_wins,
+                p.queue_debt,
+                p.insolvent_since_ms,
+                now_ms,
+            )
+        }
     } else {
         params.perp_k_min
     }
 }
 
-/// The capacity `K` the gates judge against at block timestamp `now_ms` (with queue-age throttling).
-pub fn capacity_at(params: &crate::Params, p: &PoolLedger, now_ms: u64) -> Amount {
+/// Effective crowd-scaled capacity floor `effective_k_min` for `PERP` at timestamp `now_ms` under
+/// `rules_version = 1` (V4.2 R4). Prefer [`effective_perp_k_min_at_version`] when `rules_version`
+/// is known.
+pub fn effective_perp_k_min_at(params: &crate::Params, p: &PoolLedger, now_ms: u64) -> Amount {
+    effective_perp_k_min_at_version(params, p, now_ms, crate::state::INITIAL_RULES_VERSION)
+}
+
+/// Version-aware capacity `K` the gates judge against at block timestamp `now_ms`.
+pub fn capacity_at_version(
+    params: &crate::Params,
+    p: &PoolLedger,
+    now_ms: u64,
+    rules_version: u32,
+) -> Amount {
     if p.manifest.business_id == crate::types::PERP_BUSINESS_ID && params.perp_lp_target > 0 {
-        let k_min = effective_perp_k_min_at(params, p, now_ms);
+        let k_min = effective_perp_k_min_at_version(params, p, now_ms, rules_version);
         p.backing.saturating_sub(p.queue_debt).max(k_min)
     } else {
         p.backing
     }
+}
+
+/// The capacity `K` the gates judge against at block timestamp `now_ms` under `rules_version = 1`.
+pub fn capacity_at(params: &crate::Params, p: &PoolLedger, now_ms: u64) -> Amount {
+    capacity_at_version(params, p, now_ms, crate::state::INITIAL_RULES_VERSION)
 }
 
 /// The capacity `K` the gates judge against (spec §1.6 + zero-bankroll PERP adaptive `k_min`).
@@ -1584,15 +1627,19 @@ fn issue(
             }
         }
     }
-    // V4.2 R2: MINE-denominated daily basis cap (`PERP` uses ceiling directly; non-house drops keep adaptive thin/pre-grad cap).
+    // V4.2 R2 / PRRP-151: MINE-denominated daily basis cap (`PERP` uses ceiling directly;
+    // floored at `V2_PERP_DAILY_FEE_MINT_CAP` under `rules_version >= 2` when capped).
     let is_pre_grad =
         crate::graduation::is_in_pre_graduation(s, crate::types::SpotAsset::Biz(b));
     let is_perp = b == crate::types::PERP_BUSINESS_ID;
-    let eff_cap = s.params.effective_daily_fee_mint_cap_for(
+    let mut eff_cap = s.params.effective_daily_fee_mint_cap_for(
         trailing_daily_fees,
         is_pre_grad,
         is_perp,
     );
+    if s.rules_version >= 2 && is_perp && s.params.perp_lp_target > 0 && eff_cap > 0 {
+        eff_cap = eff_cap.max(V2_PERP_DAILY_FEE_MINT_CAP);
+    }
     let mut basis_consumed = raw_basis;
     if eff_cap > 0 && units > 0 && raw_basis > 0 {
         let room = eff_cap.saturating_sub(a.minted_today);
@@ -1652,6 +1699,7 @@ fn admission(
         &s.params,
         p,
         s.time_ms,
+        s.rules_version,
         product_open,
         now,
         whole,
@@ -1671,6 +1719,7 @@ fn admission_with_product_open(
     params: &crate::Params,
     p: &PoolLedger,
     now_ms: u64,
+    rules_version: u32,
     product_open: Amount,
     now: u64,
     whole: Amount,
@@ -1679,29 +1728,45 @@ fn admission_with_product_open(
     long: bool,
 ) -> Option<u8> {
     let m = &p.manifest.risk_policy;
-    let k = capacity_at(params, p, now_ms);
+    let k = capacity_at_version(params, p, now_ms, rules_version);
     if k < m.min_capacity {
         return Some(0);
     }
-    let limit = part(
-        k,
-        if long {
-            m.long_obligation_bps
-        } else {
-            m.obligation_bps
-        },
-    );
+    let is_v2_perp = rules_version >= 2
+        && p.manifest.business_id == crate::types::PERP_BUSINESS_ID
+        && params.perp_lp_target > 0;
+    let obligation_bps = if is_v2_perp {
+        m.obligation_bps.max(V2_PERP_OBLIGATION_BPS)
+    } else {
+        m.obligation_bps
+    };
+    let long_obligation_bps = if is_v2_perp {
+        m.long_obligation_bps.max(V2_PERP_LONG_OBLIGATION_BPS)
+    } else {
+        m.long_obligation_bps
+    };
+    let window_bps = if is_v2_perp {
+        m.window_bps.max(V2_PERP_WINDOW_BPS)
+    } else {
+        m.window_bps
+    };
+    let open_bps = if is_v2_perp {
+        m.open_bps.max(V2_PERP_OPEN_BPS)
+    } else {
+        m.open_bps
+    };
+    let limit = part(k, if long { long_obligation_bps } else { obligation_bps });
     if whole > limit {
         return Some(1);
     }
     let charged = if p.window == now { p.window_used } else { 0 };
-    if window_added > 0 && add(charged, window_added) > part(k, m.window_bps) {
+    if window_added > 0 && add(charged, window_added) > part(k, window_bps) {
         return Some(2);
     }
-    if add(product_open, open_added) > part(k, m.open_bps) {
+    if add(product_open, open_added) > part(k, open_bps) {
         return Some(3);
     }
-    if add(p.exposure_open, open_added) > part(k, m.open_bps) {
+    if add(p.exposure_open, open_added) > part(k, open_bps) {
         return Some(4);
     }
     None
@@ -1832,6 +1897,7 @@ pub(crate) fn check_restructure_pair(
         &s.params,
         &post_p,
         s.time_ms,
+        s.rules_version,
         post_product_open,
         now_window,
         add(terms_new.locked, terms_new.worst),
@@ -2411,7 +2477,8 @@ fn settle(
                     None => (ob.basis, ob.basis_frac),
                 };
                 if b == crate::types::PERP_BUSINESS_ID && can_boost && raw_fee > 0 {
-                    let m_bps = crate::vault::bootstrap_accrual_bps(
+                    let m_bps = crate::vault::bootstrap_accrual_bps_for_version(
+                        s.rules_version,
                         tracked_for_boost,
                         perp_lp_target,
                         insolvent_before,
@@ -2428,7 +2495,8 @@ fn settle(
             },
             IssuanceBasis::SettledLoss => {
                 if can_boost && margin > 0 {
-                    let m_bps = crate::vault::bootstrap_accrual_bps(
+                    let m_bps = crate::vault::bootstrap_accrual_bps_for_version(
+                        s.rules_version,
                         tracked_for_boost,
                         perp_lp_target,
                         insolvent_before,
