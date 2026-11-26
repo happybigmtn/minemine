@@ -219,8 +219,12 @@ pub struct Round {
 }
 
 /// How long a hand with no open round stays: to be joined, if it has not ended, and to be seen.
-/// Then it is the account's last finished hand.
+/// Then it finishes and emits [`HouseEvent::HandFinished`].
 pub const HAND_IDLE_MS: u64 = 30_000;
+
+/// Maximum time a Ridge hand may sit idle with open working bets before untouched bets are
+/// auto-returned and decided hands are auto-settled (`A20`: 24 hours).
+pub const RIDGE_MAX_IDLE_MS: u64 = 86_400_000;
 
 /// A hand (Ridge: a shooter's hand): the rounds of one account that watch the same rolls. Its
 /// first book opens it; later books of the account join it; each of its choices that moves the
@@ -238,6 +242,9 @@ pub struct Hand {
     pub began_ms: u64,
     /// The height its first book was accepted at.
     pub began_height: u64,
+    /// The block time of the last player activity on this hand (opening, joining a book, or
+    /// acting on it). Enforces [`RIDGE_MAX_IDLE_MS`].
+    pub last_active_ms: u64,
     /// Its events, in order: every roll of the hand.
     pub events: Vec<u8>,
     /// Its open rounds, in the order they joined.
@@ -246,7 +253,7 @@ pub struct Hand {
     pub pending: Option<(SeedId, u8)>,
     /// Whether it is over (a seven-out): no book joins it.
     pub over: bool,
-    /// With no open round: the block time it is dropped at, to be the account's last hand.
+    /// With no open round: the block time it is dropped at.
     pub until_ms: Option<u64>,
 }
 
@@ -441,6 +448,20 @@ pub enum HouseEvent {
         /// The game both were present at.
         game: GameId,
     },
+    /// A Ridge shooter's hand finished (idle after its last round settled, or auto-expired after
+    /// [`RIDGE_MAX_IDLE_MS`]).
+    HandFinished {
+        /// The hand's number.
+        hand: u64,
+        /// Whose hand it was.
+        account: AccountId,
+        /// The game.
+        game: GameId,
+        /// Every roll of the hand, in order.
+        events: Vec<u8>,
+        /// Whether the hand ended on a seven-out.
+        over: bool,
+    },
 }
 
 /// The casino layer's whole state.
@@ -450,19 +471,12 @@ pub struct Houses {
     rounds: BTreeMap<u64, Round>,
     shared: BTreeMap<u64, Shared>,
     cycles: BTreeMap<GameId, LadderCycle>,
-    totals: BTreeMap<(AccountId, GameId), Totals>,
-    recent: BTreeMap<AccountId, Vec<Record>>,
-    presence: BTreeMap<AccountId, Presence>,
-    inbox: BTreeMap<AccountId, Vec<Glow>>,
-    gifts: BTreeMap<(AccountId, AccountId), Gifts>,
     /// Pools whose game ended, each with the view whose seed draws its final draw.
     ending: BTreeMap<GameId, SeedId>,
     /// The house's ledger for its owners (`ledger.rs`).
     ledger: crate::ledger::Ledger,
     /// The open hands, by number.
     hands: BTreeMap<u64, Hand>,
-    /// Each account's last finished hand.
-    finished: BTreeMap<AccountId, Hand>,
     /// The hands a book of this block joins: none of their choices that move the hand lands in
     /// the same block, so every book of the hand takes the same rolls.
     joins: BTreeSet<u64>,
@@ -478,6 +492,9 @@ pub struct Houses {
     dirty: BTreeSet<Vec<u8>>,
     /// The events of the block being run.
     pub events: Vec<HouseEvent>,
+    /// Non-consensus per-account settled-round buffer for local test inspection (never hashed or
+    /// serialized into `encode`/`decode`, preserving D-505 zero UI consensus leaves).
+    settled_log: BTreeMap<AccountId, Vec<Record>>,
 }
 
 impl Default for Houses {
@@ -592,15 +609,9 @@ impl Houses {
             rounds: BTreeMap::new(),
             shared: BTreeMap::new(),
             cycles,
-            totals: BTreeMap::new(),
             ledger: crate::ledger::Ledger::default(),
-            recent: BTreeMap::new(),
-            presence: BTreeMap::new(),
-            inbox: BTreeMap::new(),
-            gifts: BTreeMap::new(),
             ending: BTreeMap::new(),
             hands: BTreeMap::new(),
-            finished: BTreeMap::new(),
             joins: BTreeSet::new(),
             drawn: BTreeMap::new(),
             next_round: 0,
@@ -611,6 +622,7 @@ impl Houses {
             climbing: Vec::new(),
             dirty,
             events: Vec::new(),
+            settled_log: BTreeMap::new(),
         }
     }
 
@@ -639,46 +651,57 @@ impl Houses {
         self.hands.get(&id)
     }
 
-    /// An account's last finished hand.
-    pub fn last_hand(&self, account: &AccountId) -> Option<&Hand> {
-        self.finished.get(account)
+    /// An account's last finished hand. Removed from consensus state per D-505 (served via
+    /// [`HouseEvent::HandFinished`] by the indexer); returns `None` for API compatibility.
+    pub fn last_hand(&self, _account: &AccountId) -> Option<&Hand> {
+        None
     }
 
-    /// An account's totals at a game.
-    pub fn totals(&self, account: &AccountId, game: GameId) -> Totals {
-        self.totals
-            .get(&(*account, game))
-            .copied()
-            .unwrap_or_default()
+    /// An account's totals at a game. Removed from consensus state per D-505 (served via
+    /// [`HouseEvent::Settled`] by the indexer); returns zero totals for API compatibility.
+    pub fn totals(&self, _account: &AccountId, _game: GameId) -> Totals {
+        Totals::default()
     }
 
-    /// An account's recent settled rounds, newest first.
-    pub fn recent(&self, account: &AccountId) -> &[Record] {
-        self.recent.get(account).map_or(&[], |v| v.as_slice())
+    /// An account's recent settled rounds. Removed from consensus state per D-505 (served via
+    /// [`HouseEvent::Settled`] by the indexer); returns an empty slice for API compatibility.
+    pub fn recent(&self, _account: &AccountId) -> &[Record] {
+        &[]
     }
 
-    /// An account's presence: the game of its last accepted book, and when.
-    pub fn presence(&self, account: &AccountId) -> Option<Presence> {
-        self.presence.get(account).copied()
+    /// Non-consensus local observer of settled rounds for integration tests (`RECENT` entries per
+    /// account). Never stored in consensus state or serialized snapshots.
+    pub fn settled_records(&self, account: &AccountId) -> &[Record] {
+        self.settled_log
+            .get(account)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
     }
 
-    /// Every account present at `game` at block time `now_ms`.
-    pub fn present_at(&self, game: GameId, now_ms: u64) -> Vec<(AccountId, Presence)> {
-        self.presence
-            .iter()
-            .filter(|(_, p)| p.game == game && now_ms.saturating_sub(p.seen_ms) <= PRESENT_MS)
-            .map(|(a, p)| (*a, *p))
-            .collect()
+    /// An account's presence. Removed from consensus state per D-505 (served via
+    /// [`HouseEvent::Opened`]/[`HouseEvent::Settled`] by the indexer); returns `None` for API
+    /// compatibility.
+    pub fn presence(&self, _account: &AccountId) -> Option<Presence> {
+        None
     }
 
-    /// The gifts of glow an account received, newest first.
-    pub fn inbox(&self, account: &AccountId) -> &[Glow] {
-        self.inbox.get(account).map_or(&[], |v| v.as_slice())
+    /// Every account present at `game` at block time `now_ms`. Removed from consensus state per
+    /// D-505 (served by the indexer from block events); returns empty for API compatibility.
+    pub fn present_at(&self, _game: GameId, _now_ms: u64) -> Vec<(AccountId, Presence)> {
+        Vec::new()
     }
 
-    /// The gifts of glow from one account to another, in all.
-    pub fn gifts(&self, from: &AccountId, to: &AccountId) -> Gifts {
-        self.gifts.get(&(*from, *to)).copied().unwrap_or_default()
+    /// The gifts of glow an account received. Removed from consensus state per D-505 (served via
+    /// [`HouseEvent::Glowed`] by the indexer); returns an empty slice for API compatibility.
+    pub fn inbox(&self, _account: &AccountId) -> &[Glow] {
+        &[]
+    }
+
+    /// The gifts of glow from one account to another. Removed from consensus state per D-505
+    /// (eliminates unbounded O(N²) state-spam DoS; served via [`HouseEvent::Glowed`] by the
+    /// indexer); returns default for API compatibility.
+    pub fn gifts(&self, _from: &AccountId, _to: &AccountId) -> Gifts {
+        Gifts::default()
     }
 
     /// The pools whose game ended and whose final draw waits for a seed.
@@ -697,13 +720,7 @@ impl Houses {
         keys.extend(self.rounds.keys().map(|id| round_key(*id)));
         keys.extend(self.shared.keys().map(|id| shared_key(*id)));
         keys.extend(self.cycles.keys().map(|game| cycle_key(*game)));
-        keys.extend(self.totals.keys().map(|(a, g)| totals_key(a, *g)));
-        keys.extend(self.recent.keys().map(recent_key));
-        keys.extend(self.presence.keys().map(presence_key));
-        keys.extend(self.inbox.keys().map(inbox_key));
-        keys.extend(self.gifts.keys().map(|(f, t)| gifts_key(f, t)));
         keys.extend(self.hands.keys().map(|id| hand_key(*id)));
-        keys.extend(self.finished.keys().map(last_hand_key));
         keys.extend(self.ledger.leaf_keys());
         keys
     }
@@ -727,35 +744,9 @@ impl Houses {
                 let game = GameId(u32::from_be_bytes(rest.try_into().ok()?));
                 self.cycles.get(&game).map(encode_cycle)
             }
-            (b'a', rest) if rest.len() == 36 => {
-                let account = AccountId(rest[..32].try_into().ok()?);
-                let game = GameId(u32::from_be_bytes(rest[32..].try_into().ok()?));
-                self.totals.get(&(account, game)).map(encode_totals)
-            }
-            (b'l', rest) => {
-                let account = AccountId(rest.try_into().ok()?);
-                self.recent.get(&account).map(|r| encode_records(r))
-            }
-            (b'p', rest) => {
-                let account = AccountId(rest.try_into().ok()?);
-                self.presence.get(&account).map(encode_presence)
-            }
-            (b'w', rest) => {
-                let account = AccountId(rest.try_into().ok()?);
-                self.inbox.get(&account).map(|g| encode_inbox(g))
-            }
-            (b'q', rest) if rest.len() == 64 => {
-                let from = AccountId(rest[..32].try_into().ok()?);
-                let to = AccountId(rest[32..].try_into().ok()?);
-                self.gifts.get(&(from, to)).map(encode_gifts)
-            }
             (b'k', rest) => {
                 let id = u64::from_be_bytes(rest.try_into().ok()?);
                 self.hands.get(&id).map(encode_hand)
-            }
-            (b'f', rest) => {
-                let account = AccountId(rest.try_into().ok()?);
-                self.finished.get(&account).map(encode_hand)
             }
             _ => None,
         }
@@ -774,9 +765,10 @@ impl Houses {
         self.dirty.insert(hand_key(h.id));
     }
 
-    /// Step 1 of a block, for hands: a hand whose time with no round ran out becomes its
-    /// account's last hand; a hand's choice whose seed has arrived is drawn once, under the
-    /// hand's number at its event count, and every round of the hand draws the same in its step.
+    /// Step 1 of a block, for hands: a hand whose time with no round ran out finishes and emits
+    /// [`HouseEvent::HandFinished`]; a hand's choice whose seed has arrived is drawn once, under
+    /// the hand's number at its event count, and every round of the hand draws the same in its
+    /// step.
     fn begin_hands(&mut self, ctx: &Ctx) {
         let registry = self.registry;
         let done: Vec<u64> = self
@@ -792,8 +784,13 @@ impl Houses {
         for id in done {
             if let Some(h) = self.hands.remove(&id) {
                 self.dirty.insert(hand_key(id));
-                self.dirty.insert(last_hand_key(&h.account));
-                self.finished.insert(h.account, h);
+                self.events.push(HouseEvent::HandFinished {
+                    hand: h.id,
+                    account: h.account,
+                    game: h.game,
+                    events: h.events,
+                    over: h.over,
+                });
             }
         }
         for h in self.hands.values_mut() {
@@ -814,6 +811,129 @@ impl Houses {
                 self.drawn.insert(h.id, n);
             }
             self.dirty.insert(hand_key(h.id));
+        }
+    }
+
+    /// Enforces [`RIDGE_MAX_IDLE_MS`] (24h, `A20`) on Ridge hands: untouched open books are
+    /// returned whole (`HouseReturn`), removable working bets (`YES`, `NO`, `Hard`, `YES PRESSING`,
+    /// waiting `Come`/`Don't Come`) are taken down whole and settled (`HouseSettle`), and any
+    /// remaining non-removable working line/bonus bets auto-roll using future chain seeds until
+    /// decided without resetting `last_active_ms`.
+    fn expire_idle_hands(&mut self, kernel: &Kernel, ctx: &Ctx, items: &mut Vec<Item>) {
+        use crate::games::craps::{self, Fate, ROLL, SETTLE, TAKE};
+
+        let expired: Vec<u64> = self
+            .hands
+            .values()
+            .filter(|h| {
+                h.game == crate::games::CRAPS
+                    && h.pending.is_none()
+                    && ctx.time_ms.saturating_sub(h.last_active_ms) >= RIDGE_MAX_IDLE_MS
+            })
+            .map(|h| h.id)
+            .collect();
+
+        for hid in expired {
+            let Some((rounds, over)) = self.hands.get(&hid).map(|h| (h.rounds.clone(), h.over))
+            else {
+                continue;
+            };
+            if rounds.is_empty() {
+                if let Some(h) = self.hands.remove(&hid) {
+                    self.dirty.insert(hand_key(hid));
+                    self.events.push(HouseEvent::HandFinished {
+                        hand: h.id,
+                        account: h.account,
+                        game: h.game,
+                        events: h.events,
+                        over: h.over,
+                    });
+                }
+                continue;
+            }
+
+            let mut needs_roll = Vec::new();
+            let mut blocked = false;
+            for rid in &rounds {
+                let Some(k) = kernel.house_rounds.get(rid) else {
+                    continue;
+                };
+                let Some(r) = self.rounds.get_mut(rid) else {
+                    continue;
+                };
+                match r.stage {
+                    Stage::Choose { .. } => {}
+                    Stage::Settling => continue,
+                    _ => {
+                        blocked = true;
+                        continue;
+                    }
+                }
+                if !k.decided {
+                    // Untouched book (e.g., joined a hand in progress and never rolled): return whole.
+                    items.push(Item::Table(TableInput::HouseReturn { round: *rid }));
+                    self.settling.push((items.len() - 1, *rid));
+                    r.stage = Stage::Settling;
+                    self.dirty.insert(round_key(*rid));
+                    continue;
+                }
+                let Some(mut table) = craps::replay(&r.bets, &r.shown) else {
+                    continue;
+                };
+                // Take down every removable working/waiting bet whole (zero house-edge exploit:
+                // standing bets pay per-roll C and waiting bets have paid nothing).
+                let removable: Vec<usize> = table
+                    .lamps
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, l)| {
+                        l.fate == Fate::Waiting || (l.fate == Fate::Up && l.bet.standing())
+                    })
+                    .map(|(i, _)| i)
+                    .collect();
+                for i in removable {
+                    if let Ok(idx) = u8::try_from(i) {
+                        let _ = table.apply(TAKE.saturating_add(idx));
+                    }
+                }
+                if table.done() {
+                    let Some(returns) = table.returns() else {
+                        continue;
+                    };
+                    let mut outcome = table.events;
+                    outcome.push(SETTLE);
+                    let settled = Settled { outcome, returns };
+                    items.push(Item::Table(TableInput::HouseSettle {
+                        round: *rid,
+                        returned: settled.returned(),
+                        jackpot: None,
+                    }));
+                    self.settling.push((items.len() - 1, *rid));
+                    r.settled = Some(settled);
+                    r.stage = Stage::Settling;
+                    self.dirty.insert(round_key(*rid));
+                } else {
+                    // Non-removable working line/bonus bets remain: persist any take-downs applied
+                    // above and schedule an automatic roll to resolve them fairly.
+                    r.shown = table.events;
+                    self.dirty.insert(round_key(*rid));
+                    needs_roll.push(*rid);
+                }
+            }
+
+            if !needs_roll.is_empty() && !blocked && !over {
+                for rid in needs_roll {
+                    if let Some(r) = self.rounds.get_mut(&rid) {
+                        r.choice = Some(ROLL);
+                        r.stage = Stage::Seed { target: ctx.next };
+                        self.dirty.insert(round_key(rid));
+                    }
+                }
+                if let Some(h) = self.hands.get_mut(&hid) {
+                    h.pending = Some((ctx.next, ROLL));
+                    self.dirty.insert(hand_key(hid));
+                }
+            }
         }
     }
 
@@ -903,6 +1023,7 @@ impl Houses {
         // The pools as the kernel will hold them through this block's settlements, in order.
         let mut pools: BTreeMap<GameId, JackpotPool> = BTreeMap::new();
         self.begin_hands(ctx);
+        self.expire_idle_hands(kernel, ctx, items);
         self.begin_shared(kernel, &mut pools, ctx, items);
         let ids: Vec<u64> = self.rounds.keys().copied().collect();
         for id in ids {
@@ -1218,21 +1339,22 @@ impl Houses {
                     // goes back whole once it has one (the money path review, finding 6).
                     Some(s) => {
                         let s = s.held_to(most);
-                        // A book that fed a pool draws against the pool as it stands now, from
-                        // the newest seed: its outcome is already fixed, so nothing it chose can
-                        // move the draw.
-                        let lit = g.lights(&r.bets, &s.outcome);
-                        let jackpot = ctx.seeds.last_key_value().and_then(|(_, seed)| {
-                            draw_jackpot(pools, kernel, id, r.game, seed, lit)
-                        });
-                        items.push(Item::Table(TableInput::HouseSettle {
-                            round: id,
-                            returned: s.returned(),
-                            jackpot,
-                        }));
-                        self.settling.push((items.len() - 1, id));
-                        r.settled = Some(s);
-                        r.stage = Stage::Settling;
+                        if k.feed > 0 {
+                            // Never draw a jackpot from a past seed (`ctx.seeds.last_key_value()`),
+                            // which is already known to the proposer! Wait for a future target
+                            // `SeedId` (`ctx.next`) and draw once it arrives.
+                            r.settled = Some(s);
+                            r.stage = Stage::Seed { target: ctx.next };
+                        } else {
+                            items.push(Item::Table(TableInput::HouseSettle {
+                                round: id,
+                                returned: s.returned(),
+                                jackpot: None,
+                            }));
+                            self.settling.push((items.len() - 1, id));
+                            r.settled = Some(s);
+                            r.stage = Stage::Settling;
+                        }
                     }
                     // A decided round whose step the kernel refused goes on from what it has
                     // shown: the player chooses, or its game's timeout rule does.
@@ -1254,6 +1376,26 @@ impl Houses {
                     return;
                 };
                 self.dirty.insert(round_key(id));
+                if let Some(s) = r.settled.take() {
+                    // A previously `Broken` round whose outcome was already fixed: draw its
+                    // jackpot now from the future target seed `target`, never a past seed.
+                    let most = kernel
+                        .house_rounds
+                        .get(&id)
+                        .map_or(u128::MAX, |k| k.stake.saturating_add(k.max_profit));
+                    let s = s.held_to(most);
+                    let lit = g.lights(&r.bets, &s.outcome);
+                    let jackpot = draw_jackpot(pools, kernel, id, r.game, &seed, lit);
+                    items.push(Item::Table(TableInput::HouseSettle {
+                        round: id,
+                        returned: s.returned(),
+                        jackpot,
+                    }));
+                    self.settling.push((items.len() - 1, id));
+                    r.settled = Some(s);
+                    r.stage = Stage::Settling;
+                    return;
+                }
                 let stake = kernel.house_rounds.get(&id).map_or(r.stake, |k| k.stake);
                 // Lightning: every table's strike, drawn from the round's first seed, apart from
                 // the outcome, whatever the book; kept for the round's later steps and its record.
@@ -1622,7 +1764,14 @@ impl Houses {
         }
         r.choice = Some(call.action);
         r.stage = Stage::Seed { target: ctx.next };
+        let hand_id = r.hand;
         self.dirty.insert(round_key(call.round));
+        if let Some(hid) = hand_id {
+            if let Some(h) = self.hands.get_mut(&hid) {
+                h.last_active_ms = ctx.time_ms;
+                self.dirty.insert(hand_key(hid));
+            }
+        }
         if amount == 0 {
             return Ok(None);
         }
@@ -1701,58 +1850,25 @@ impl Houses {
         }
         if let Some(h) = self.hands.get_mut(&hand) {
             h.pending = Some((ctx.next, call.action));
+            h.last_active_ms = ctx.time_ms;
             self.dirty.insert(hand_key(hand));
         }
         Ok(())
     }
 
-    /// A gift of glow: free, moving no MINE, from `signer` to another account, both present at
-    /// the same casino game (each with a book accepted or settled there within `PRESENT_MS`).
-    /// Kept as the pair's count (what bonds are derived from) and in the receiver's inbox.
+    /// A gift of glow: free, moving no MINE, from `signer` to another account at a valid casino
+    /// game. Emits [`HouseEvent::Glowed`] for `BlockHeader.events_root` and the indexer without
+    /// inserting into any unbounded consensus map (eliminates the O(N²) state-spam DoS per D-505).
     pub fn glow(
         &mut self,
         signer: &AccountId,
         call: &HouseGlow,
-        ctx: &Ctx,
+        _ctx: &Ctx,
     ) -> Result<(), &'static str> {
         if call.to == *signer {
             return Err("house/glow-self");
         }
         round::rules(&self.registry, call.game)?;
-        let here = |a: &AccountId| {
-            self.presence.get(a).is_some_and(|p| {
-                p.game == call.game && ctx.time_ms.saturating_sub(p.seen_ms) <= PRESENT_MS
-            })
-        };
-        if !here(signer) || !here(&call.to) {
-            return Err("house/not-present");
-        }
-        // A gift carries nonce 0: its `seq` is what makes it once only (CASINO-GRILL, the
-        // `HouseGlow` replay). The same signed bytes again, or any older gift, change nothing.
-        let pair = (*signer, call.to);
-        if self
-            .gifts
-            .get(&pair)
-            .is_some_and(|g| g.count > 0 && call.seq <= g.seq)
-        {
-            return Err("house/glow-again");
-        }
-        let g = self.gifts.entry(pair).or_default();
-        g.count += 1;
-        g.height = ctx.height;
-        g.seq = call.seq;
-        self.dirty.insert(gifts_key(signer, &call.to));
-        let list = self.inbox.entry(call.to).or_default();
-        list.insert(
-            0,
-            Glow {
-                from: *signer,
-                game: call.game,
-                height: ctx.height,
-            },
-        );
-        list.truncate(INBOX);
-        self.dirty.insert(inbox_key(&call.to));
         self.events.push(HouseEvent::Glowed {
             from: *signer,
             to: call.to,
@@ -1803,17 +1919,6 @@ impl Houses {
                 account: p.round.account,
                 game: p.round.game,
             });
-            self.presence.insert(
-                p.round.account,
-                Presence {
-                    game: p.round.game,
-                    accepted_ms: time_ms,
-                    accepted_height: height,
-                    settled_height: 0,
-                    seen_ms: time_ms,
-                },
-            );
-            self.dirty.insert(presence_key(&p.round.account));
             if let Some(hid) = p.round.hand {
                 if hid == id {
                     // A book that opens a hand: its first roll is the round's first step, drawn
@@ -1830,6 +1935,7 @@ impl Houses {
                             game: p.round.game,
                             began_ms: time_ms,
                             began_height: height,
+                            last_active_ms: time_ms,
                             events: Vec::new(),
                             rounds: vec![id],
                             // The first step is the hand's first event, drawn as its game's hand
@@ -1841,6 +1947,7 @@ impl Houses {
                     );
                 } else if let Some(h) = self.hands.get_mut(&hid) {
                     h.rounds.push(id);
+                    h.last_active_ms = time_ms;
                     h.until_ms = None;
                 }
                 self.dirty.insert(hand_key(hid));
@@ -1971,22 +2078,9 @@ impl Houses {
                     _ => None,
                 })
                 .unwrap_or_default();
-            if let Some(p) = self.presence.get_mut(&r.account) {
-                if p.game == r.game {
-                    p.settled_height = height;
-                    p.seen_ms = time_ms;
-                    self.dirty.insert(presence_key(&r.account));
-                }
-            }
             let returned = settled.returned();
-            let t = self.totals.entry((r.account, r.game)).or_default();
-            t.rounds += 1;
-            t.staked += r.stake;
-            t.returned += returned;
-            t.edge += edge;
-            self.dirty.insert(totals_key(&r.account, r.game));
-            let list = self.recent.entry(r.account).or_default();
-            list.insert(
+            let entry = self.settled_log.entry(r.account).or_default();
+            entry.insert(
                 0,
                 Record {
                     id,
@@ -2004,8 +2098,7 @@ impl Houses {
                     strike: r.strike,
                 },
             );
-            list.truncate(RECENT);
-            self.dirty.insert(recent_key(&r.account));
+            entry.truncate(RECENT);
             self.events.push(HouseEvent::Settled {
                 round: id,
                 account: r.account,
@@ -2056,40 +2149,9 @@ impl Houses {
             w.u32(game.0);
             w.bytes(&encode_cycle(cycle));
         }
-        w.u32(self.totals.len() as u32);
-        for ((a, g), t) in &self.totals {
-            w.fixed(&a.0);
-            w.u32(g.0);
-            w.fixed(&encode_totals(t));
-        }
-        w.u32(self.recent.len() as u32);
-        for (a, list) in &self.recent {
-            w.fixed(&a.0);
-            w.bytes(&encode_records(list));
-        }
-        w.u32(self.presence.len() as u32);
-        for (a, p) in &self.presence {
-            w.fixed(&a.0);
-            w.bytes(&encode_presence(p));
-        }
-        w.u32(self.inbox.len() as u32);
-        for (a, list) in &self.inbox {
-            w.fixed(&a.0);
-            w.bytes(&encode_inbox(list));
-        }
-        w.u32(self.gifts.len() as u32);
-        for ((f, t), g) in &self.gifts {
-            w.fixed(&f.0);
-            w.fixed(&t.0);
-            w.bytes(&encode_gifts(g));
-        }
         self.ledger.encode(&mut w);
         w.u32(self.hands.len() as u32);
         for h in self.hands.values() {
-            w.bytes(&encode_hand(h));
-        }
-        w.u32(self.finished.len() as u32);
-        for h in self.finished.values() {
             w.bytes(&encode_hand(h));
         }
         w.0
@@ -2123,39 +2185,10 @@ impl Houses {
             let game = GameId(r.u32()?);
             h.cycles.insert(game, decode_cycle(r.bytes()?)?);
         }
-        for _ in 0..r.count(36)? {
-            let a = AccountId(r.arr()?);
-            let g = GameId(r.u32()?);
-            h.totals.insert((a, g), read_totals(&mut r)?);
-        }
-        for _ in 0..r.count(36)? {
-            let a = AccountId(r.arr()?);
-            h.recent.insert(a, decode_records(r.bytes()?)?);
-        }
-        for _ in 0..r.count(36)? {
-            let a = AccountId(r.arr()?);
-            h.presence.insert(a, decode_presence(r.bytes()?)?);
-        }
-        for _ in 0..r.count(36)? {
-            let a = AccountId(r.arr()?);
-            h.inbox.insert(a, decode_inbox(r.bytes()?)?);
-        }
-        for _ in 0..r.count(68)? {
-            let f = AccountId(r.arr()?);
-            let t = AccountId(r.arr()?);
-            h.gifts.insert((f, t), decode_gifts(r.bytes()?)?);
-        }
         h.ledger = crate::ledger::Ledger::decode(&mut r)?;
-        // A snapshot written before hands has none.
-        if !r.done() {
-            for _ in 0..r.count(4)? {
-                let x = decode_hand(r.bytes()?)?;
-                h.hands.insert(x.id, x);
-            }
-            for _ in 0..r.count(4)? {
-                let x = decode_hand(r.bytes()?)?;
-                h.finished.insert(x.account, x);
-            }
+        for _ in 0..r.count(4)? {
+            let x = decode_hand(r.bytes()?)?;
+            h.hands.insert(x.id, x);
         }
         r.done().then_some(h)
     }
@@ -2362,9 +2395,10 @@ fn read_option(r: &mut Reader) -> Option<Option<u64>> {
 }
 
 /// A hand's leaf (`docs/build/HOUSE-API.md`, "Hands"): id (8), account (32), game (4), began at
-/// (8, block time) and its height (8), its events (length and bytes: every roll, in order), its
-/// open rounds (count, then 8 each), its waiting choice (0, or 1, the view (8, 8) and the choice),
-/// whether it is over (1), and when it is dropped with no round open (0, or 1 and 8).
+/// (8, block time), its height (8), last active at (8, block time), its events (length and bytes:
+/// every roll, in order), its open rounds (count, then 8 each), its waiting choice (0, or 1, the
+/// view (8, 8) and the choice), whether it is over (1), and when it is dropped with no round open
+/// (0, or 1 and 8).
 pub fn encode_hand(h: &Hand) -> Vec<u8> {
     let mut w = Writer::default();
     w.u64(h.id);
@@ -2372,6 +2406,7 @@ pub fn encode_hand(h: &Hand) -> Vec<u8> {
     w.u32(h.game.0);
     w.u64(h.began_ms);
     w.u64(h.began_height);
+    w.u64(h.last_active_ms);
     w.bytes(&h.events);
     w.u32(h.rounds.len() as u32);
     for r in &h.rounds {
@@ -2399,6 +2434,7 @@ pub fn decode_hand(bytes: &[u8]) -> Option<Hand> {
     let game = GameId(r.u32()?);
     let began_ms = r.u64()?;
     let began_height = r.u64()?;
+    let last_active_ms = r.u64()?;
     let events = r.bytes()?.to_vec();
     let mut rounds = Vec::new();
     for _ in 0..r.count(8)? {
@@ -2423,6 +2459,7 @@ pub fn decode_hand(bytes: &[u8]) -> Option<Hand> {
         game,
         began_ms,
         began_height,
+        last_active_ms,
         events,
         rounds,
         pending,
@@ -2866,5 +2903,491 @@ mod tests {
         houses.begin_round(id, &kernel, &mut BTreeMap::new(), &ctx, &mut items);
         assert!(houses.take_dirty().is_empty());
         assert_eq!(said(&houses), 0);
+    }
+
+    struct LitJackpotGame;
+
+    const LIT_GAME: GameId = GameId(901);
+
+    impl crate::rules::Game for LitJackpotGame {
+        fn id(&self) -> GameId {
+            LIT_GAME
+        }
+        fn name(&self) -> &'static str {
+            "lit-jackpot-test"
+        }
+        fn catalogue(&self) -> Vec<crate::rules::Entry> {
+            vec![crate::rules::Entry {
+                kind: 0,
+                label: "bet".to_string(),
+                mnemonic: "B".to_string(),
+                wager: "bet",
+                pays: 1,
+                ratio: Some((1, 1)),
+                half_on_tie: false,
+                edge: mine_edge_rules::law::Frac { num: 1, den: 100 },
+                removable: false,
+            }]
+        }
+        fn draw(&self, _draws: &mut Draws) -> Vec<u8> {
+            vec![1]
+        }
+        fn settle(&self, bets: &[Bet], _outcome: &[u8]) -> Option<Vec<u128>> {
+            Some(bets.iter().map(|b| b.amount).collect())
+        }
+        fn jackpot(&self) -> Option<mine_kernel::PoolTerms> {
+            Some(mine_kernel::PoolTerms {
+                feed_bps: 100,
+                reserve_bps: 1_000,
+                ceiling: 1_000 * MINE,
+                start: 10 * MINE,
+                end: mine_kernel::PoolEnd::Draw,
+            })
+        }
+        fn lights(&self, _bets: &[Bet], _outcome: &[u8]) -> bool {
+            true
+        }
+    }
+
+    fn test_kernel() -> Kernel {
+        let keys = mine_kernel::ProjectKeys {
+            treasury: AccountId([1; 32]),
+            faucet_operator: AccountId([2; 32]),
+            bots: Vec::new(),
+            fleet: Vec::new(),
+        };
+        mine_kernel::State::genesis(mine_kernel::Params::settled(keys, 0)).unwrap()
+    }
+
+    /// Regression test for D-505 (`state.rs:1225`): a `Broken` round that fed a jackpot pool
+    /// (with `lit == true`) must NEVER draw its jackpot from a past seed in `ctx.seeds`
+    /// (`ctx.seeds.last_key_value()`). It transitions to `Stage::Seed { target: ctx.next }` and
+    /// draws only once that future target seed arrives.
+    #[test]
+    fn broken_round_with_lit_jackpot_never_uses_past_seed_and_waits_for_future_seed() {
+        static REG: Registry = Registry(&[&LitJackpotGame]);
+        let mut kernel = test_kernel();
+        let terms = crate::rules::Game::jackpot(&LitJackpotGame).unwrap();
+        kernel.house_pools.insert(
+            LIT_GAME,
+            JackpotPool {
+                terms,
+                balance: 100 * MINE,
+                reserve: 0,
+                fed: 100 * MINE,
+                rolled_in: 0,
+                won: 0,
+                ended: 0,
+                wins: 0,
+                last: Vec::new(),
+            },
+        );
+        let mut houses = Houses::with(REG);
+        let who = AccountId([9; 32]);
+        let call = HouseBet {
+            hand: None,
+            game: LIT_GAME,
+            bets: vec![Bet {
+                kind: 0,
+                amount: MINE,
+            }],
+        };
+        let body = houses.prepare(&who, &call).unwrap();
+        let TxBody::HouseBet {
+            round: id,
+            stake,
+            most_stake,
+            max_profit,
+            cost,
+            cost_frac,
+            feed,
+            ..
+        } = body.clone()
+        else {
+            panic!()
+        };
+        assert!(feed > 0);
+        let past_seed = mine_core::keccak256(b"past-seed-known-to-proposer");
+        let future_seed = mine_core::keccak256(b"future-unpredictable-seed");
+        let past_view = SeedId { term: 0, view: 1 };
+        let next_view = SeedId { term: 0, view: 3 };
+
+        let mut seeds = BTreeMap::new();
+        seeds.insert(past_view, past_seed);
+        let ctx_open = Ctx {
+            height: 1,
+            time_ms: 200,
+            next: SeedId { term: 0, view: 2 },
+            seeds: &seeds,
+        };
+        houses.placed(0, who, None, [0; 32], &call, &body, &ctx_open);
+        kernel.house_rounds.insert(
+            id,
+            mine_kernel::HouseRound {
+                hand: None,
+                account: who,
+                game: LIT_GAME,
+                stake,
+                most_stake,
+                max_profit,
+                cost,
+                cost_frac,
+                opened_ms: 200,
+                decided: true,
+                shared: None,
+                long: false,
+                feed,
+            },
+        );
+        houses.after(&kernel, &Default::default(), &[], 1, 200);
+
+        // Simulate a Broken round whose outcome is already settled.
+        {
+            let r = houses.rounds.get_mut(&id).unwrap();
+            r.settled = Some(Settled {
+                outcome: vec![1],
+                returns: vec![MINE],
+            });
+            r.stage = Stage::Broken;
+        }
+
+        // Block 2 has `past_seed` in `ctx.seeds` and `ctx.next == next_view`.
+        // `Broken` MUST NOT settle using `past_seed`; it must transition to `Stage::Seed { target: next_view }`.
+        let ctx_broken = Ctx {
+            height: 2,
+            time_ms: 400,
+            next: next_view,
+            seeds: &seeds,
+        };
+        let mut items = Vec::new();
+        houses.begin(&kernel, &ctx_broken, &mut items);
+        assert!(
+            items.is_empty(),
+            "Broken round with jackpot feed must not settle from a past seed"
+        );
+        assert_eq!(
+            houses.round(id).map(|r| r.stage),
+            Some(Stage::Seed { target: next_view })
+        );
+
+        // Once the future target seed arrives, it settles using `future_seed` (not `past_seed`).
+        seeds.insert(next_view, future_seed);
+        let ctx_future = Ctx {
+            height: 3,
+            time_ms: 600,
+            next: SeedId { term: 0, view: 4 },
+            seeds: &seeds,
+        };
+        let mut items = Vec::new();
+        houses.begin(&kernel, &ctx_future, &mut items);
+        let draw = items.iter().find_map(|i| match i {
+            Item::Table(TableInput::HouseSettle {
+                round,
+                jackpot: Some(j),
+                ..
+            }) if *round == id => Some(*j),
+            _ => None,
+        });
+        let draw = draw.expect("round settles with jackpot draw once future seed arrives");
+        assert!(draw.lit);
+
+        // Verify the draw matches `future_seed` and NOT `past_seed`.
+        let mut p_future = BTreeMap::new();
+        let expected_future =
+            draw_jackpot(&mut p_future, &kernel, id, LIT_GAME, &future_seed, true).unwrap();
+        let mut p_past = BTreeMap::new();
+        let unexpected_past =
+            draw_jackpot(&mut p_past, &kernel, id, LIT_GAME, &past_seed, true).unwrap();
+        assert_eq!(draw, expected_future);
+        assert_ne!(expected_future.draw, unexpected_past.draw);
+    }
+
+    /// Proves `A20` (`RIDGE_MAX_IDLE_MS` = 24h): an idle Ridge hand auto-returns untouched joined
+    /// books (`HouseReturn`), auto-takes-down & settles decided standing working bets (`HouseSettle`),
+    /// and emits `HouseEvent::HandFinished` once finished.
+    #[test]
+    fn idle_ridge_hand_auto_returns_and_settles_working_bets_after_24h() {
+        use crate::games::{craps, CRAPS};
+
+        assert_eq!(RIDGE_MAX_IDLE_MS, 86_400_000);
+        let mut kernel = test_kernel();
+        let mut houses = Houses::default();
+        let who = AccountId([11; 32]);
+
+        // Open a Ridge hand with a standing YES 6 bet (working across rolls until 6 or 7).
+        let open_call = HouseBet {
+            hand: None,
+            game: CRAPS,
+            bets: vec![Bet {
+                kind: craps::k::YES + 2, // YES on 6
+                amount: MINE,
+            }],
+        };
+        let open_body = houses.prepare(&who, &open_call).unwrap();
+        let TxBody::HouseBet {
+            round: r0,
+            stake,
+            most_stake,
+            max_profit,
+            cost,
+            cost_frac,
+            long,
+            feed,
+            ..
+        } = open_body.clone()
+        else {
+            panic!()
+        };
+
+        // Find a come-out seed that rolls a 4 (dice [2, 2] -> byte 7: neither 6 nor 7, so YES 6 stays Up).
+        let open_target = SeedId { term: 0, view: 2 };
+        let come_out_seed = (0u64..10_000)
+            .map(|n| mine_core::keccak256(&n.to_be_bytes()))
+            .find(|s| {
+                let d = Draws::new(*s, r0, 0).int(36) as u8;
+                let [a, b] = craps::dice_of(d).unwrap();
+                a + b == 4
+            })
+            .expect("seed rolling 4");
+
+        let mut seeds = BTreeMap::new();
+        let ctx1 = Ctx {
+            height: 1,
+            time_ms: 1_000,
+            next: open_target,
+            seeds: &seeds,
+        };
+        houses.placed(0, who, None, [1; 32], &open_call, &open_body, &ctx1);
+        kernel.house_rounds.insert(
+            r0,
+            mine_kernel::HouseRound {
+                hand: None,
+                account: who,
+                game: CRAPS,
+                stake,
+                most_stake,
+                max_profit,
+                cost,
+                cost_frac,
+                opened_ms: 1_000,
+                decided: false,
+                shared: None,
+                long,
+                feed,
+            },
+        );
+        houses.after(&kernel, &Default::default(), &[], 1, 1_000);
+        assert_eq!(houses.hand(r0).unwrap().last_active_ms, 1_000);
+
+        // Block 2: come-out roll (total 4) lands; round r0 is now decided with YES 6 still working.
+        seeds.insert(open_target, come_out_seed);
+        let ctx2 = Ctx {
+            height: 2,
+            time_ms: 2_000,
+            next: SeedId { term: 0, view: 3 },
+            seeds: &seeds,
+        };
+        let mut items = Vec::new();
+        houses.begin(&kernel, &ctx2, &mut items);
+        assert!(items.iter().any(|i| matches!(
+            i,
+            Item::Table(TableInput::HouseStep { round, .. }) if *round == r0
+        )));
+        kernel.house_rounds.get_mut(&r0).unwrap().decided = true;
+        houses.after(&kernel, &Default::default(), &[], 2, 2_000);
+        assert!(matches!(
+            houses.round(r0).unwrap().stage,
+            Stage::Choose { .. }
+        ));
+
+        // Block 3 (t = 5_000): player joins an untouched second book r1 (YES 8) to the same hand.
+        let join_call = HouseBet {
+            hand: Some(r0),
+            game: CRAPS,
+            bets: vec![Bet {
+                kind: craps::k::YES + 3, // YES on 8
+                amount: MINE,
+            }],
+        };
+        let join_body = houses.prepare(&who, &join_call).unwrap();
+        let TxBody::HouseBet {
+            round: r1,
+            stake: s1,
+            most_stake: ms1,
+            max_profit: mp1,
+            cost: c1,
+            cost_frac: cf1,
+            long: l1,
+            feed: f1,
+            ..
+        } = join_body.clone()
+        else {
+            panic!()
+        };
+        let ctx3 = Ctx {
+            height: 3,
+            time_ms: 5_000,
+            next: SeedId { term: 0, view: 4 },
+            seeds: &seeds,
+        };
+        houses.placed(0, who, None, [2; 32], &join_call, &join_body, &ctx3);
+        kernel.house_rounds.insert(
+            r1,
+            mine_kernel::HouseRound {
+                hand: Some(r0),
+                account: who,
+                game: CRAPS,
+                stake: s1,
+                most_stake: ms1,
+                max_profit: mp1,
+                cost: c1,
+                cost_frac: cf1,
+                opened_ms: 5_000,
+                decided: false,
+                shared: None,
+                long: l1,
+                feed: f1,
+            },
+        );
+        houses.after(&kernel, &Default::default(), &[], 3, 5_000);
+        assert_eq!(houses.hand(r0).unwrap().last_active_ms, 5_000);
+
+        // Just before 24h idle (`5_000 + RIDGE_MAX_IDLE_MS - 1`): nothing is expired yet.
+        let ctx_before = Ctx {
+            height: 4,
+            time_ms: 5_000 + RIDGE_MAX_IDLE_MS - 1,
+            next: SeedId { term: 0, view: 5 },
+            seeds: &seeds,
+        };
+        let mut items = Vec::new();
+        houses.begin(&kernel, &ctx_before, &mut items);
+        assert!(items.is_empty(), "hand must not expire before 24h idle");
+
+        // At exactly 24h idle (`5_000 + RIDGE_MAX_IDLE_MS`):
+        // - r0 (decided, standing YES 6) auto-takes-down and settles whole via HouseSettle!
+        // - r1 (untouched joined book, !decided) auto-returns whole via HouseReturn!
+        let expired_ms = 5_000 + RIDGE_MAX_IDLE_MS;
+        let ctx_expire = Ctx {
+            height: 5,
+            time_ms: expired_ms,
+            next: SeedId { term: 0, view: 6 },
+            seeds: &seeds,
+        };
+        let mut items = Vec::new();
+        houses.begin(&kernel, &ctx_expire, &mut items);
+        assert!(
+            items.iter().any(|i| matches!(
+                i,
+                Item::Table(TableInput::HouseSettle {
+                    round,
+                    returned,
+                    jackpot: None
+                }) if *round == r0 && *returned == MINE
+            )),
+            "decided standing working bet must auto-settle returning stake: {items:?}"
+        );
+        assert!(
+            items.iter().any(|i| matches!(
+                i,
+                Item::Table(TableInput::HouseReturn { round }) if *round == r1
+            )),
+            "untouched joined working bet must auto-return: {items:?}"
+        );
+
+        // Apply settlement/return to kernel and houses.
+        kernel.house_rounds.remove(&r0);
+        kernel.house_rounds.remove(&r1);
+        houses.after(&kernel, &Default::default(), &[], 5, expired_ms);
+        assert!(houses.round(r0).is_none());
+        assert!(houses.round(r1).is_none());
+        assert!(houses
+            .events
+            .iter()
+            .any(|e| matches!(e, HouseEvent::Settled { round, returned, .. } if *round == r0 && *returned == MINE)));
+        assert!(houses
+            .events
+            .iter()
+            .any(|e| matches!(e, HouseEvent::Returned { round } if *round == r1)));
+
+        // Next block: empty expired hand is dropped and emits `HouseEvent::HandFinished`.
+        let ctx_done = Ctx {
+            height: 6,
+            time_ms: expired_ms + 200,
+            next: SeedId { term: 0, view: 7 },
+            seeds: &seeds,
+        };
+        let mut items = Vec::new();
+        houses.begin(&kernel, &ctx_done, &mut items);
+        assert!(houses.hand(r0).is_none());
+        assert!(houses.events.iter().any(|e| matches!(
+            e,
+            HouseEvent::HandFinished {
+                hand,
+                account,
+                game,
+                ..
+            } if *hand == r0 && *account == who && *game == CRAPS
+        )));
+    }
+
+    /// Proves D-505 UI-state removal: `Houses::glow` emits `HouseEvent::Glowed` with ZERO
+    /// consensus state writes/dirty leaves, and `leaf_keys()` contains none of `Ba`, `Bl`, `Bp`,
+    /// `Bw`, `Bq`, `Bf`, `Be`.
+    #[test]
+    fn glow_writes_no_consensus_state_and_ui_only_leaves_are_removed() {
+        let mut houses = Houses::default();
+        houses.take_dirty();
+        let alice = AccountId([1; 32]);
+        let bob = AccountId([2; 32]);
+        let seeds = BTreeMap::new();
+        let ctx = Ctx {
+            height: 10,
+            time_ms: 2_000,
+            next: SeedId { term: 0, view: 11 },
+            seeds: &seeds,
+        };
+        houses
+            .glow(
+                &alice,
+                &HouseGlow {
+                    to: bob,
+                    game: ROULETTE,
+                    seq: 1,
+                },
+                &ctx,
+            )
+            .unwrap();
+        assert!(
+            houses.take_dirty().is_empty(),
+            "HouseGlow must not dirty any consensus leaf"
+        );
+        assert_eq!(
+            houses.events,
+            vec![HouseEvent::Glowed {
+                from: alice,
+                to: bob,
+                game: ROULETTE,
+            }]
+        );
+        assert_eq!(
+            houses.glow(
+                &alice,
+                &HouseGlow {
+                    to: alice,
+                    game: ROULETTE,
+                    seq: 2,
+                },
+                &ctx,
+            ),
+            Err("house/glow-self")
+        );
+        for key in houses.leaf_keys() {
+            let tag = key[0];
+            assert!(
+                !matches!(tag, b'a' | b'l' | b'p' | b'w' | b'q' | b'f' | b'e'),
+                "UI-only leaf tag {:?} must not exist in consensus state",
+                tag as char
+            );
+        }
     }
 }

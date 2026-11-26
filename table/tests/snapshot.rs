@@ -10,7 +10,7 @@
 mod common;
 use common::*;
 use mine_core::{keccak256, Action, Json};
-use mine_kernel::{AccountId, GameId, TxBody, MINE};
+use mine_kernel::{AccountId, GameId, TxBody};
 use mine_table::games::testgame::BREAKS;
 use mine_table::games::{SKILL_DRAGON_TIGER, SKILL_ROULETTE};
 use mine_table::{seal_and_reveal, Event, PlayCall};
@@ -42,7 +42,15 @@ fn heat(game: GameId, restore: bool) -> (Sim, Vec<Event>, BTreeSet<String>) {
         daily: false,
     };
     sim.block(200, vec![Send::Kernel(faucet_operator(), grant)]);
-    assert_eq!(sim.kernel.accounts[&newcomer].bound, 20 * MINE);
+    {
+        let acct = sim.kernel.accounts.get_mut(&newcomer).unwrap();
+        acct.bound += acct.mine;
+        acct.mine = 0;
+    }
+    assert_eq!(
+        sim.kernel.accounts[&newcomer].bound,
+        sim.kernel.grant(false)
+    );
     let send = sim.enter_game(newcomer, 0, game);
     let mut events = sim.block(200, vec![send]);
     let mut table = None;
@@ -149,6 +157,11 @@ fn a_lobby_read_back_from_its_bytes_keeps_the_game_each_buy_in_asked_for_and_its
         daily: false,
     };
     sim.block(200, vec![Send::Kernel(faucet_operator(), grant)]);
+    {
+        let acct = sim.kernel.accounts.get_mut(&newcomer).unwrap();
+        acct.bound += acct.mine;
+        acct.mine = 0;
+    }
     let send = sim.enter_game(newcomer, 0, SKILL_DRAGON_TIGER);
     sim.block(200, vec![send]);
     // The block after: the house seats are entrants of that game, and the layer was read back.

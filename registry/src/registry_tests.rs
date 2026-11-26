@@ -2168,6 +2168,7 @@ fn below_minority_a_ceremony_with_any_published_share_does_not_count() {
     assert_eq!(w.run(outcome), Ok(vec![Event::CeremonyVoid { round }]));
     let mut expected = before;
     expected.ceremony_round += 1;
+    expected.void_ceremonies.insert(outsider(2), 1);
     assert_eq!(w.reg, expected, "the old key, set and stage stand");
     assert_eq!(w.reg.stage, Stage::Spread);
 
@@ -2813,4 +2814,122 @@ fn a_removal_for_revealed_shares_is_held_at_the_floor_and_not_forgotten() {
     // It leaves its place at the next ceremony, like any operator removed by rule.
     let plan = w.reg.plan(w.ctx).expect("a removal asks for a ceremony");
     assert!(!plan.set.contains(&victim));
+}
+
+#[test]
+fn one_void_ceremony_below_minority_increments_counter_without_dropping() {
+    let mut w = shared_key();
+    w.slash(outsider(0)).unwrap();
+    let silent = outsider(1);
+    let plan_before = w.reg.plan(w.ctx).expect("rekey due after slash");
+    assert!(plan_before.set.contains(&silent));
+
+    // A single void ceremony (even with only 1 dealer revealing, below f + 1) increments the
+    // consecutive silent counter to 1 without dropping the operator.
+    let mut outcome = w.outcome();
+    outcome.reveals = vec![(silent, 1)];
+    let round = outcome.round;
+    assert_eq!(w.run(outcome), Ok(vec![Event::CeremonyVoid { round }]));
+    assert_eq!(w.reg.void_ceremonies.get(&silent), Some(&1));
+    assert!(matches!(w.op(&silent).status, Status::Seated { .. }));
+    let plan_after = w.reg.plan(w.ctx).expect("rekey still due");
+    assert!(plan_after.set.contains(&silent));
+    assert_eq!(Registry::decode(&w.reg.encode()), Some(w.reg.clone()));
+}
+
+#[test]
+fn two_consecutive_void_ceremonies_below_minority_auto_drop_silent_validator() {
+    // At SharedKey, a single silent validator revealing to even 1 dealer voids every ceremony
+    // because allowed == 0. After MAX_CONSECUTIVE_VOID_CEREMONIES = 2 consecutive void
+    // ceremonies, the silent validator is automatically dropped from the next rekey plan.
+    assert_eq!(MAX_CONSECUTIVE_VOID_CEREMONIES, 2);
+    let mut w = shared_key();
+    w.slash(outsider(0)).unwrap();
+    let silent = outsider(1);
+
+    let mut first = w.outcome();
+    first.reveals = vec![(silent, 1)];
+    let r1 = first.round;
+    assert_eq!(w.run(first), Ok(vec![Event::CeremonyVoid { round: r1 }]));
+    assert_eq!(w.reg.void_ceremonies.get(&silent), Some(&1));
+    assert!(w.reg.plan(w.ctx).unwrap().set.contains(&silent));
+
+    // Second consecutive void ceremony drops `silent` from the next rekey plan.
+    let mut second = w.outcome();
+    second.reveals = vec![(silent, 1)];
+    let r2 = second.round;
+    let events = w.run(second).unwrap();
+    assert_eq!(
+        events,
+        vec![
+            Event::CeremonyVoid { round: r2 },
+            Event::Removed {
+                operator: silent,
+                removal: Removal::Silent,
+            },
+            Event::SilentDropped {
+                operator: silent,
+                void_ceremonies: 2,
+            },
+        ]
+    );
+    assert_eq!(w.op(&silent).status, Status::Removed(Removal::Silent));
+    assert!(!w.reg.void_ceremonies.contains_key(&silent));
+    assert_eq!(Registry::decode(&w.reg.encode()), Some(w.reg.clone()));
+
+    let plan = w.reg.plan(w.ctx).expect("rekey still due without silent");
+    assert_eq!(plan.kind, Kind::Rekey);
+    assert!(!plan.set.contains(&silent));
+    // Rekey succeeds without the dropped silent validator.
+    w.ceremony();
+    assert!(!w.reg.seated().contains(&silent));
+    assert_eq!(w.reg.seated().len(), 8);
+
+    // Same auto-drop holds when ceremonies close with `ok == false` and a silent reveal.
+    let mut w2 = shared_key();
+    w2.slash(outsider(0)).unwrap();
+    let silent2 = outsider(2);
+    for expected_round in 0..2u32 {
+        let mut failed = w2.outcome();
+        failed.ok = false;
+        failed.reveals = vec![(silent2, 1)];
+        let events = w2.run(failed).unwrap();
+        if expected_round == 0 {
+            assert_eq!(w2.reg.void_ceremonies.get(&silent2), Some(&1));
+            assert!(w2.reg.plan(w2.ctx).unwrap().set.contains(&silent2));
+        } else {
+            assert!(events.contains(&Event::SilentDropped {
+                operator: silent2,
+                void_ceremonies: 2,
+            }));
+            assert!(!w2.reg.plan(w2.ctx).unwrap().set.contains(&silent2));
+        }
+    }
+}
+
+#[test]
+fn a_successful_ceremony_resets_silent_void_counter_to_zero() {
+    let mut w = shared_key();
+    w.slash(outsider(0)).unwrap();
+    let silent = outsider(1);
+
+    // 1 void ceremony increments counter to 1.
+    let mut void_one = w.outcome();
+    void_one.reveals = vec![(silent, 1)];
+    w.run(void_one).unwrap();
+    assert_eq!(w.reg.void_ceremonies.get(&silent), Some(&1));
+
+    // A clean ceremony succeeds and resets the counter to 0.
+    w.ceremony();
+    assert!(w.reg.void_ceremonies.is_empty());
+    assert!(w.reg.seated().contains(&silent));
+
+    // Another single void ceremony later starts back from 1 and does not drop `silent`.
+    w.slash(outsider(2)).unwrap();
+    let mut void_two = w.outcome();
+    void_two.reveals = vec![(silent, 1)];
+    w.run(void_two).unwrap();
+    assert_eq!(w.reg.void_ceremonies.get(&silent), Some(&1));
+    assert!(matches!(w.op(&silent).status, Status::Seated { .. }));
+    assert!(w.reg.plan(w.ctx).unwrap().set.contains(&silent));
 }

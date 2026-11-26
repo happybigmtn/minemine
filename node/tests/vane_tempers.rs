@@ -30,6 +30,7 @@ use mine_table::SeedId;
 fn sim() -> Sim {
     mine_node::local::tune(Tuning {
         hour_ms: Some(10_000),
+        house_mine: Some(35_000_000),
         ..Tuning::default()
     });
     let mut sim = Sim::new(Local {
@@ -112,7 +113,7 @@ fn play(
         sim.block(200, vec![]);
     }
     assert!(sim.chain.houses.round(id).is_none(), "settled");
-    let record = sim.chain.houses.recent(&who)[0].clone();
+    let record = sim.chain.houses.settled_records(&who)[0].clone();
     assert_eq!(record.id, id);
     let seed = sim.chain.seeds[&target];
     (record, seed, before, id)
@@ -166,7 +167,8 @@ fn check(
         before - staked + returned
     );
     let quote = round::quote(VANE, bets).unwrap();
-    assert_eq!(record.edge, quote.cost);
+    let cap = mine_kernel::num::part(staked, 99);
+    assert_eq!(record.edge, quote.cost.min(cap));
 }
 
 #[test]
@@ -210,7 +212,10 @@ fn books_of_the_three_tempers_and_the_spread_play_whole_rounds_by_the_rule() {
         );
         let back: u128 = played.0.returns.iter().sum();
         spread_runs.insert(back);
-        assert_eq!(played.0.edge, 3 * MINE * 13 / 600);
+        assert_eq!(
+            played.0.edge,
+            (3 * MINE * 13 / 600).min(mine_kernel::num::part(3 * MINE, 99))
+        );
     }
     assert!(marks.len() > 10, "the vane rests on many marks: {marks:?}");
     assert!(

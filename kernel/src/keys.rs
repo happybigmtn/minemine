@@ -45,6 +45,13 @@ pub enum Authoriser {
     Owners(OwnerSet),
 }
 
+/// Whether a session key with expiry `expires` has expired at block `height`.
+/// `expires == 0` means permanent — never expires until explicitly revoked via `RevokeKey`.
+#[must_use]
+pub fn is_expired(height: u64, expires: u64) -> bool {
+    expires != 0 && height > expires
+}
+
 /// One session key of an account.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SessionKey {
@@ -56,7 +63,7 @@ pub struct SessionKey {
     pub limit: Amount,
     /// The most it may send in tips in a day.
     pub tips: Amount,
-    /// The last height at which it may sign.
+    /// The last height at which it may sign, or `0` for a permanent key (until explicitly revoked).
     pub expires: u64,
     /// The number its next counted transaction must carry.
     pub nonce: u64,
@@ -120,7 +127,13 @@ impl KeyRing {
     /// Whether `key` is in the ring or could be put in it in the block at `height`: keys past
     /// their expiry make room, as they do when a key is authorised.
     pub fn has_room(&self, key: &AccountId, height: u64, most: usize) -> bool {
-        self.get(key).is_some() || self.keys.iter().filter(|k| height <= k.expires).count() < most
+        self.get(key).is_some()
+            || self
+                .keys
+                .iter()
+                .filter(|k| !is_expired(height, k.expires))
+                .count()
+                < most
     }
 
     /// The grant that waited and holds in the block at `height`, if one does and it has not
@@ -252,12 +265,26 @@ pub(crate) fn price(s: &State, body: &TxBody) -> Result<(u8, Cost), Refusal> {
         // session key's daily spend limit under scope `ART = 32`. Ownership-moving and
         // destructive ART actions (`ArtBurn`, `ArtTransfer`, `ArtList`, `ArtUnlist`) stay
         // owner-only.
+        TxBody::MemeSwap { side, amount, .. }
+        | TxBody::MemeTickerSwap { side, amount, .. } => (
+            TRADE,
+            match side {
+                crate::Side::Buy => Cost::spend(*amount),
+                crate::Side::Sell => Cost::FREE,
+            },
+        ),
+        TxBody::MemeOpenAuction {
+            opening_bid_wei, ..
+        } => (TRADE, Cost::spend(*opening_bid_wei)),
+        TxBody::MemeBid { bid_wei, .. } => (TRADE, Cost::spend(*bid_wei)),
+        TxBody::MemeFinalizeAuction { .. } => (TRADE, Cost::FREE),
         TxBody::ArtMint { max_cost, .. } => (ART, Cost::spend(*max_cost)),
         TxBody::ArtBuy { max_price, .. } => (ART, Cost::spend(*max_price)),
         TxBody::ArtReveal { .. } => (ART, Cost::FREE),
         TxBody::ArtBurn { .. }
         | TxBody::ArtTransfer { .. }
         | TxBody::ArtList { .. }
+        | TxBody::ArtListCurvePlus { .. }
         | TxBody::ArtUnlist { .. } => return Err(Refusal::OutOfScope),
         TxBody::SpotAddLiquidity {
             asset,
@@ -268,7 +295,9 @@ pub(crate) fn price(s: &State, body: &TxBody) -> Result<(u8, Cost), Refusal> {
             let tok_val = crate::spot::tokens_in_mine(s, *asset, *token_amount);
             (TRADE, Cost::spend(mine_amount.saturating_add(tok_val)))
         }
-        TxBody::SpotRemoveLiquidity { .. } | TxBody::SpotCancelLimit { .. } => (TRADE, Cost::FREE),
+        TxBody::SpotRemoveLiquidity { .. }
+        | TxBody::SpotCancelLimit { .. }
+        | TxBody::SpotClaimLpRewards { .. } => (TRADE, Cost::FREE),
         TxBody::SpotSwap {
             asset,
             side,
@@ -276,6 +305,18 @@ pub(crate) fn price(s: &State, body: &TxBody) -> Result<(u8, Cost), Refusal> {
             ..
         }
         | TxBody::SpotSetLimit {
+            asset,
+            side,
+            amount,
+            ..
+        }
+        | TxBody::SpotLadderTrade {
+            asset,
+            side,
+            amount,
+            ..
+        }
+        | TxBody::SpotTakeQuote {
             asset,
             side,
             amount,
@@ -289,6 +330,37 @@ pub(crate) fn price(s: &State, body: &TxBody) -> Result<(u8, Cost), Refusal> {
             };
             (TRADE, Cost::spend(spend))
         }
+        TxBody::VaultFund { amount } => (TRADE, Cost::spend(*amount)),
+        TxBody::SpotSetQuote {
+            asset,
+            bid_mine,
+            ask_tokens,
+            ..
+        } => {
+            let tok_val = if *ask_tokens > 0 {
+                crate::spot::tokens_in_mine(s, *asset, *ask_tokens)
+            } else {
+                0
+            };
+            (TRADE, Cost::spend(bid_mine.saturating_add(tok_val)))
+        }
+        TxBody::SpotCancelQuote { .. }
+        | TxBody::OddsCancelOrder { .. }
+        | TxBody::OddsClaim { .. } => (TRADE, Cost::FREE),
+        TxBody::OddsPlaceOrder {
+            side,
+            price_bps,
+            shares,
+            ..
+        } => (
+            TRADE,
+            match side {
+                crate::odds_book::OddsSide::Buy => Cost::spend(
+                    crate::odds_book::buy_cost(*shares, *price_bps).unwrap_or(Amount::MAX),
+                ),
+                crate::odds_book::OddsSide::Sell => Cost::spend(*shares),
+            },
+        ),
         // A PERP position verb (PERP-PRODUCT §4.2): an open or increase commits the account's
         // MINE as margin and counts it; a close or reduce can give the escrowed MINE to the
         // pool on a loss, so it counts what the obligation still locks — the same convention
@@ -313,15 +385,28 @@ pub(crate) fn price(s: &State, body: &TxBody) -> Result<(u8, Cost), Refusal> {
             amount,
             ..
         } => (TIP, Cost::tip(*amount)),
-        TxBody::Authorise { .. }
+        TxBody::TransferAsset {
+            asset: crate::types::AssetId::MINE,
+            amount,
+            ..
+        } => (TIP, Cost::tip(*amount)),
+        TxBody::Custody(_)
+        | TxBody::Authorise { .. }
         | TxBody::RevokeKey { .. }
         | TxBody::AddOwner { .. }
         | TxBody::RemoveOwner { .. }
         | TxBody::CancelOwnerChange
         | TxBody::AuthoriseLater { .. } => return Err(Refusal::NotOwner),
-        // Embers sent, an invite, a grant, a delegation, a stake in any form and the standing
-        // instructions are the account's own key's.
+        // Embers sent, external assets, bridge burns, loss claims, keeper sweeps, an invite,
+        // a grant, a delegation, a stake in any form and the standing instructions are the
+        // account's own key's.
         TxBody::Transfer { .. }
+        | TxBody::TransferAsset { .. }
+        | TxBody::BridgeBurn { .. }
+        | TxBody::ClaimLossAirdrop { .. }
+        | TxBody::ClaimSeason1Points { .. }
+        | TxBody::SweepExpired { .. }
+        | TxBody::TransferToken { .. }
         | TxBody::Invite { .. }
         | TxBody::FaucetGrant { .. }
         | TxBody::Delegate { .. }
@@ -330,6 +415,13 @@ pub(crate) fn price(s: &State, body: &TxBody) -> Result<(u8, Cost), Refusal> {
         | TxBody::Unstake { .. }
         | TxBody::ChooseTerm { .. }
         | TxBody::ExtendLock { .. }
+        | TxBody::VeLock { .. }
+        | TxBody::VeExtend { .. }
+        | TxBody::VeSetAutoExtend { .. }
+        | TxBody::VeWithdraw { .. }
+        | TxBody::VeClaim { .. }
+        | TxBody::GradCommitAsk { .. }
+        | TxBody::GradRevealAsk { .. }
         | TxBody::Instruct(_) => return Err(Refusal::OutOfScope),
     })
 }
@@ -381,11 +473,12 @@ pub(crate) fn well_formed(
     height: u64,
     life: u64,
 ) -> Result<(), Refusal> {
+    let bad_expiry = grant.expires != 0
+        && (grant.expires <= height || grant.expires > height.saturating_add(life));
     if grant.key == *account
         || grant.scope == 0
         || grant.scope & !EVERY_SCOPE != 0
-        || grant.expires <= height
-        || grant.expires > height.saturating_add(life)
+        || bad_expiry
     {
         return Err(Refusal::BadKey);
     }
@@ -434,7 +527,7 @@ impl State {
             (_, Some(live)) => (live.expires, live.scope),
             _ => return Err(Refusal::NoSuchKey),
         };
-        if height > expires {
+        if is_expired(height, expires) {
             return Err(Refusal::KeyExpired);
         }
         if has & scope != scope {
@@ -468,7 +561,8 @@ pub(crate) fn authorise(
         let (limit, tips) = s.prompt_ceilings();
         if grant.limit > limit
             || grant.tips > tips
-            || grant.expires > s.height.saturating_add(s.params.prompt_life_blocks)
+            || (grant.expires != 0
+                && grant.expires > s.height.saturating_add(s.params.prompt_life_blocks))
         {
             return Err(Refusal::OverCeiling);
         }
@@ -496,7 +590,7 @@ fn grant_now(
     // Keys that have expired make room. Their nonces raise the floor as a revocation would.
     let mut floor = ring.floor;
     ring.keys.retain(|k| {
-        let keep = k.key == grant.key || height <= k.expires;
+        let keep = k.key == grant.key || !is_expired(height, k.expires);
         if !keep {
             floor = floor.max(k.nonce);
         }

@@ -8,13 +8,18 @@
 
 // The consensus application and the validator need a runtime and a network; a client compiled to
 // WebAssembly (chain/web) takes only the bytes, the execution and the proofs.
+pub mod admin;
+pub mod anchor;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod app;
 pub mod ceremony;
 pub mod codec;
+pub mod custody_codec;
 pub mod describe;
 pub mod dkg;
+pub mod drpsnap3;
 pub mod exec;
+pub mod genesis_file;
 pub mod kcodec;
 pub mod keystore;
 pub mod kstate;
@@ -23,6 +28,7 @@ pub mod mempool;
 pub mod mining;
 pub mod sim;
 pub mod snapshot;
+pub mod state_store;
 pub mod store;
 pub mod sync;
 pub mod tree;

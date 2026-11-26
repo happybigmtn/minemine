@@ -44,7 +44,7 @@ use mine_node::{
     snapshot::{Snapshot, SnapshotError},
     store::Store,
     sync::{self, KEPT_BLOCKS, SYNC_GAP},
-    types::{key_of, Block, Call, Digest, Key, Scheme, Tx, CONSENSUS_NAMESPACE},
+    types::{key_of, Block, Call, Digest, Key, Scheme, Tx},
 };
 use mine_table::{link_at, PlayCall, Stage};
 use rand::{rngs::StdRng, SeedableRng};
@@ -82,11 +82,12 @@ fn scratch(name: &str) -> PathBuf {
 /// The first term's validators as signers, by identity key.
 fn signers(local: &Local) -> BTreeMap<Key, Scheme> {
     let (output, shares) = local.deal();
+    let ns = mine_node::types::consensus_namespace_for(&local.genesis().chain_id());
     shares
         .into_iter()
         .map(|(key, share)| {
             let scheme = Scheme::signer(
-                CONSENSUS_NAMESPACE,
+                &ns,
                 local.validator_set(),
                 output.public().clone(),
                 share,
@@ -306,11 +307,12 @@ fn a_snapshot_is_believed_only_with_a_certificate_of_its_block_and_the_root_that
             set.clone(),
         )
         .unwrap();
+        let ns = mine_node::types::consensus_namespace_for(&sim.chain.config.chain_id);
         shares
             .iter_pairs()
             .map(|(_, share)| {
                 Scheme::signer(
-                    CONSENSUS_NAMESPACE,
+                    &ns,
                     set.clone(),
                     output.public().clone(),
                     share.clone(),
@@ -331,9 +333,9 @@ fn a_snapshot_is_believed_only_with_a_certificate_of_its_block_and_the_root_that
     lie.state.truncate(lie.state.len() / 2);
     assert_eq!(refused(lie), Some(SnapshotError::BadState));
 
-    // The honest one against another chain's genesis.
+    // The honest one against another chain's genesis: one that starts at another time.
     let mut other = local(4);
-    other.tick_ms = 30_000;
+    other.start_ms += 60_000;
     assert_eq!(
         honest.verify(&other.chain()).err(),
         Some(SnapshotError::OtherChain)
@@ -1312,4 +1314,307 @@ fn a_validator_far_behind_takes_a_peers_snapshot_only_after_checking_it_against_
         assert_eq!(w.node(3).height(), at);
         assert_eq!(w.node(3).first_height(), Some(snapshot_at));
     });
+}
+
+#[test]
+fn a_snapshot_from_a_newer_schema_is_refused() {
+    use mine_kernel::{CURRENT_SCHEMA_VERSION, MAX_SUPPORTED_RULES_VERSION};
+
+    let mut sim = Sim::new(local(4));
+    let genesis = sim.chain.clone();
+    let signers = signers(&sim.local);
+    sim.block(200, Vec::new());
+    let block = sim.last.clone().unwrap();
+    let certificate = certify(signers.values().take(3), &block).encode().to_vec();
+    let honest = Snapshot::take(&sim.chain, &block, &certificate);
+    assert_eq!(honest.schema_version, CURRENT_SCHEMA_VERSION);
+    assert_eq!(honest.rules_version, MAX_SUPPORTED_RULES_VERSION);
+
+    // Header claiming a newer schema version than this binary supports is refused immediately.
+    let mut newer_schema = honest.clone();
+    newer_schema.schema_version = CURRENT_SCHEMA_VERSION + 1;
+    let encoded = newer_schema.encode();
+    let decoded = Snapshot::decode(&encoded).expect("newer schema envelope decodes");
+    assert_eq!(decoded.schema_version, CURRENT_SCHEMA_VERSION + 1);
+    assert_eq!(
+        decoded.verify(&genesis).err(),
+        Some(SnapshotError::NewerSchema {
+            found: CURRENT_SCHEMA_VERSION + 1,
+            supported: CURRENT_SCHEMA_VERSION,
+        })
+    );
+
+    // Header claiming a newer rules version than this binary supports is also refused.
+    let mut newer_rules = honest;
+    newer_rules.rules_version = MAX_SUPPORTED_RULES_VERSION + 1;
+    assert_eq!(
+        newer_rules.verify(&genesis).err(),
+        Some(SnapshotError::UnsupportedRulesVersion {
+            found: MAX_SUPPORTED_RULES_VERSION + 1,
+            max_supported: MAX_SUPPORTED_RULES_VERSION,
+        })
+    );
+}
+
+#[test]
+fn a_v1_snapshot_loads_under_a_fake_v2_schema_with_one_added_defaulted_field() {
+    use mine_kernel::{CURRENT_SCHEMA_VERSION, MAX_SUPPORTED_RULES_VERSION};
+    use mine_node::snapshot::{MigrationTable, MIGRATIONS};
+
+    // Production migration hook table starts empty while schema is v1.
+    assert!(MIGRATIONS.is_empty());
+
+    let mut sim = Sim::new(local(4));
+    let genesis = sim.chain.clone();
+    let signers = signers(&sim.local);
+    sim.block(200, Vec::new());
+    let block = sim.last.clone().unwrap();
+    let certificate = certify(signers.values().take(3), &block).encode().to_vec();
+    let v1_bytes = Snapshot::take(&sim.chain, &block, &certificate).encode();
+    let v1 = Snapshot::decode(&v1_bytes).expect("v1 snapshot decodes");
+    assert_eq!(v1.schema_version, 1);
+
+    // Fake v2 state format: `len(v1_state): u64 || v1_state || added_default_counter: u64`.
+    const FAKE_V2_SCHEMA: u32 = CURRENT_SCHEMA_VERSION + 1;
+    const DEFAULT_NEW_FIELD: u64 = 0;
+
+    fn migrate_v1_to_v2(v1_state: &[u8]) -> Option<Vec<u8>> {
+        let mut out = Vec::with_capacity(8 + v1_state.len() + 8);
+        out.extend_from_slice(&(v1_state.len() as u64).to_be_bytes());
+        out.extend_from_slice(v1_state);
+        out.extend_from_slice(&DEFAULT_NEW_FIELD.to_be_bytes());
+        Some(out)
+    }
+
+    let decode_fake_v2 = |bytes: &[u8]| -> Option<(Chain, u64)> {
+        let (len_bytes, rest) = bytes.split_first_chunk::<8>()?;
+        let len = usize::try_from(u64::from_be_bytes(*len_bytes)).ok()?;
+        if rest.len() != len + 8 {
+            return None;
+        }
+        let (v1_state, tail) = rest.split_at(len);
+        let added_field = u64::from_be_bytes(tail.try_into().ok()?);
+        let chain = genesis.restore(v1_state)?;
+        Some((chain, added_field))
+    };
+
+    // Without a registered `1 -> 2` hook, loading a v1 snapshot under fake v2 fails cleanly.
+    let empty_table = MigrationTable::new();
+    assert_eq!(
+        v1.clone()
+            .verify_with(
+                &genesis,
+                FAKE_V2_SCHEMA,
+                MAX_SUPPORTED_RULES_VERSION,
+                &empty_table,
+                decode_fake_v2,
+            )
+            .err(),
+        Some(SnapshotError::MissingMigration { from: 1, to: 2 })
+    );
+
+    // With the `1 -> 2` hook registered, the certified v1 snapshot migrates cleanly into fake v2,
+    // passes BLS certificate and Merkle root verification, and populates the added defaulted field.
+    let mut table = MigrationTable::new();
+    table.register(1, migrate_v1_to_v2);
+    let (verified, added_field) = v1
+        .verify_with(
+            &genesis,
+            FAKE_V2_SCHEMA,
+            MAX_SUPPORTED_RULES_VERSION,
+            &table,
+            decode_fake_v2,
+        )
+        .expect("v1 snapshot migrates and verifies under fake v2");
+    assert_eq!(added_field, DEFAULT_NEW_FIELD);
+    assert_eq!(verified.chain.root(), sim.chain.root());
+    assert_eq!(verified.chain.kernel, sim.chain.kernel);
+    assert_eq!(verified.block, block);
+}
+
+#[test]
+fn a_validator_stops_cleanly_at_height_minus_one_for_an_unsupported_rules_upgrade() {
+    use mine_kernel::{ChainInput, Change, PendingUpgrade};
+    use mine_node::admin::{Call as AdminCall, Proposal, Release, ADMIN_DELAY_MS, RULES_NOTICE_MS};
+
+    assert!(mine_node::local::set_upgrade_lead(4));
+    deterministic::Runner::default().start(|context| async move {
+        let mut w = World::new(
+            context,
+            "app-upgrade-halt",
+            4,
+            Duration::from_millis(100),
+            100,
+        )
+        .await;
+        let genesis = w.local.chain();
+        let keys = [
+            w.local.admin_key(0),
+            w.local.admin_key(1),
+            w.local.admin_key(2),
+        ];
+        let target = w.height + 6;
+        let proposal = Proposal {
+            serial: 0,
+            expires_ms: genesis.head.time_ms + ADMIN_DELAY_MS,
+            action: ChainInput::Notice {
+                change: Change::RulesUpgrade {
+                    rules_version: 2,
+                    height: target,
+                },
+                epoch: 0,
+            },
+            release: Some(Release {
+                source_commit: [1; 20],
+                binary_sha256: [2; 32],
+            }),
+            emergency_reason: None,
+        };
+        let id = proposal.id();
+        let txs = w.sign(
+            &genesis,
+            vec![(
+                &keys[0],
+                Call::Admin(AdminCall::Propose(Box::new(proposal))),
+            )],
+        );
+        w.block(txs).await;
+        let txs = w.sign(
+            &genesis,
+            vec![
+                (&keys[1], Call::Admin(AdminCall::Approve(id))),
+                (&keys[2], Call::Admin(AdminCall::Approve(id))),
+            ],
+        );
+        let approval = w.block(txs).await;
+        let upgrade = PendingUpgrade {
+            rules_version: 2,
+            height: target,
+            not_before_ms: approval.timestamp + RULES_NOTICE_MS,
+        };
+        assert_eq!(w.node(0).state().kernel.pending_upgrade, Some(upgrade));
+        // Stop the apps before advancing the deterministic clock so their 5 ms timers
+        // do not run through an entire week. Restart from the finalized approvals.
+        for i in 0..4 {
+            w.stop(i);
+        }
+        w.context
+            .sleep(Duration::from_millis(RULES_NOTICE_MS))
+            .await;
+        for i in 0..4 {
+            w.start(i);
+        }
+
+        // Finalize blocks up to `target - 1`. At `target - 1`, every validator finishes the block,
+        // writes a clean snapshot at `target - 1`, and stops `App::run` cleanly without panicking.
+        w.run_to(target - 1).await;
+        assert_eq!(w.height, target - 1);
+
+        for i in 0..4 {
+            assert_eq!(
+                w.node(i).height(),
+                target - 1,
+                "validator {i} finalized H - 1"
+            );
+            assert_eq!(
+                w.node(i).root_at(target - 1),
+                Some(w.roots[&(target - 1)]),
+                "validator {i} state root at H - 1"
+            );
+        }
+
+        // Wait for every validator's `App::run` task to exit cleanly (not aborted, not panicked).
+        for i in 0..4 {
+            let node = w.nodes[i].take().expect("validator running");
+            select! {
+                res = node.task => {
+                    res.expect("validator stopped cleanly without panicking");
+                },
+                _ = w.context.sleep(Duration::from_secs(5)) => {
+                    panic!("validator {i} did not stop cleanly at height - 1");
+                },
+            }
+        }
+
+        // Verify a clean snapshot at `target - 1` is on disk and restarting the same old binary
+        // immediately recovers at `target - 1` and reports `halted() == Some(upgrade)`.
+        let (store, recovered) = Store::open(w.dir(0).join("chain"), KEPT_BLOCKS).unwrap();
+        assert!(
+            recovered.snapshots.iter().any(|(h, _)| *h == target - 1),
+            "validator wrote a clean snapshot at H - 1"
+        );
+        let seen = Arc::new(Seen::default());
+        let (switch, _switches) = mpsc::unbounded_channel();
+        let channel = |channel| Channel {
+            channel,
+            me: w.local.validator_key(0).public_key(),
+            out: w.out.clone(),
+        };
+        let (app, _mailbox) = App::new(
+            w.context.child("restart_check"),
+            app::Config {
+                key: w.local.validator_key(0),
+                share: w.local.share(0),
+                genesis: w.local.chain(),
+                block_interval: w.interval,
+                sink: seen,
+                switch,
+                durable: Durable {
+                    store: Some(store),
+                    recovered,
+                    keys: None,
+                    snapshot_blocks: w.snapshot_blocks,
+                    max_snapshot_bytes: sync::MAX_SNAPSHOT_BYTES,
+                },
+            },
+            channel(3),
+            channel(4),
+            channel(5),
+            channel(6),
+        );
+        assert_eq!(app.halted(), Some(upgrade));
+    });
+}
+
+#[test]
+fn the_chain_id_names_what_genesis_fixes_and_ignores_what_a_rules_version_may_change() {
+    let genesis = local(4).genesis();
+    let id = genesis.chain_id();
+
+    // What a rules version may change on the same chain leaves the id alone: the node's rules,
+    // the table layer's rules, the wallet's, and every parameter outside `describe::frozen`.
+    let mut node = genesis.clone();
+    node.node.delay_steps += 1;
+    node.node.reads_per_ten_seconds += 1;
+    assert_eq!(node.chain_id(), id, "the node's rules are not in the id");
+    let mut wallet = genesis.clone();
+    wallet.wallet.uv_required = !wallet.wallet.uv_required;
+    assert_eq!(
+        wallet.chain_id(),
+        id,
+        "the wallet's rules are not in the id"
+    );
+    let mut notice = genesis.clone();
+    notice.params.notice_short_days += 1;
+    notice.params.upgrade_lead_blocks += 1;
+    notice.params.credit_keep_ppb -= 1;
+    assert_eq!(
+        notice.chain_id(),
+        id,
+        "a governed parameter is not in the id"
+    );
+
+    // What genesis fixes for the life of the chain is.
+    let mut name = genesis.clone();
+    name.name.push('x');
+    assert_ne!(name.chain_id(), id, "the network's name is in the id");
+    let mut frozen = genesis.clone();
+    frozen.params.epoch_pool += 1;
+    assert_ne!(frozen.chain_id(), id, "the frozen economics are in the id");
+    let mut treasury = genesis.clone();
+    treasury.params.keys.treasury = AccountId([0xEE; 32]);
+    assert_ne!(treasury.chain_id(), id, "the project's keys are in the id");
+    let mut output = genesis.clone();
+    output.output.push(0);
+    assert_ne!(output.chain_id(), id, "the first term's key is in the id");
 }

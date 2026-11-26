@@ -450,10 +450,12 @@ fn a_grant_that_names_the_account_no_scope_or_a_bad_expiry_is_refused() {
         grant(k(1), PLAY | 128, MINE, 0, h + 50),
         Refusal::BadKey,
     );
-    // The block these are applied in is the state's height plus one. An expiry must be after it.
+    // The block these are applied in is the state's height plus one. A non-zero expiry must be
+    // after it (expires == 0 is the permanent-until-revoked sentinel).
     let at = c.s.height + 1;
+    assert!(at > 1);
     c.refuse_tx(u(1), grant(k(1), PLAY, MINE, 0, at), Refusal::BadKey);
-    c.refuse_tx(u(1), grant(k(1), PLAY, MINE, 0, 0), Refusal::BadKey);
+    c.refuse_tx(u(1), grant(k(1), PLAY, MINE, 0, at - 1), Refusal::BadKey);
     let at = c.s.height + 1;
     c.refuse_tx(
         u(1),
@@ -591,6 +593,44 @@ fn a_session_key_signs_up_to_its_last_height_and_not_after() {
     let body = full(&c, k(2));
     c.run(u(1), body);
     c.run_by(u(1), k(2), enter(batched(1)));
+}
+
+#[test]
+fn a_permanent_session_key_signs_forever_until_explicitly_revoked() {
+    let mut c = chain();
+    // Plain key authorises a permanent session key (`expires == 0`).
+    c.run(u(1), grant(k(1), EVERY_SCOPE, 100 * MINE, 5 * MINE, 0));
+    let live = c.key(u(1), k(1));
+    assert_eq!(live.expires, 0);
+    assert!(!mine_kernel::keys::is_expired(c.s.height, 0));
+
+    // Jump ten billion blocks into the future: key_may and real transactions still succeed.
+    let far_future = c.s.height + 10_000_000_000;
+    assert!(!mine_kernel::keys::is_expired(far_future, 0));
+    assert_eq!(c.s.key_may(&u(1), &k(1), PLAY, far_future), Ok(()));
+    assert_eq!(c.s.key_may(&u(1), &k(1), MINING, far_future), Ok(()));
+    c.s.height = far_future;
+    c.run_by(u(1), k(1), enter(LOWEST));
+    c.run_by(u(1), k(1), tip(u(2), MINE));
+    assert_eq!(c.key(u(1), k(1)).nonce, 2);
+
+    // Permanent keys stay live and are never treated as expired when checking room or granting new keys.
+    for n in 2..=4 {
+        c.run(u(1), grant(k(n), PLAY, 10 * MINE, 0, 0));
+    }
+    let most = c.s.params.keys_most as usize;
+    assert!(!c.s.keys[&u(1)].has_room(&k(5), c.s.height + 10_000_000_000, most));
+    c.refuse_tx(u(1), grant(k(5), PLAY, 10 * MINE, 0, 0), Refusal::KeysFull);
+    assert_eq!(c.s.keys[&u(1)].keys.len(), most);
+
+    // Explicit RevokeKey immediately revokes it (`NoSuchKey`).
+    let pending_tx = c.by(u(1), k(1), TxBody::Leave { lobby: LOWEST });
+    c.run(u(1), revoke(k(1)));
+    assert_eq!(
+        c.s.key_may(&u(1), &k(1), PLAY, c.s.height + 1),
+        Err(Refusal::NoSuchKey)
+    );
+    c.refuse_item(pending_tx, Refusal::NoSuchKey);
 }
 
 // ---- Scope ----

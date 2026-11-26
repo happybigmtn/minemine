@@ -101,7 +101,17 @@ pub fn params() -> Params {
         bots: (0..16).map(bot).collect(),
         fleet: (0..10).map(fleet).collect(),
     };
+    // Keep `Params::settled`'s 20-min epoch clock (expected by snapshot fixtures like `seats.rs`),
+    // while overriding V2 emission/grant caps so 3 mined epochs of the 10-node fleet fund test users.
     let mut p = Params::settled(keys, 1_000_000);
+    // Table tests bootstrap up to 24 player balances via three mined epochs under equal-credit.
+    p.treasury_equal_credit = true;
+    p.all_mine += p.mined_cap;
+    p.epoch_pool = 100_000 * MINE;
+    p.halving_epochs = 500;
+    p.full_crowd = 0;
+    p.mining_daily_cap = 0;
+    p.tiers = vec![MINE, 10 * MINE, 100 * MINE, 1_000 * MINE];
     p.faucet_opens_at = 100 * MINE;
     p.tables_open_at = 50 * MINE;
     p

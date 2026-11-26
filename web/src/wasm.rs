@@ -2,6 +2,7 @@
 use crate::page::{owner, Page, PasskeyAssertion};
 use wasm_bindgen::prelude::*;
 
+mod art;
 mod casino;
 mod island;
 mod mining;
@@ -439,6 +440,70 @@ pub fn call_unstake(amount: &str) -> Result<String, JsError> {
 #[wasm_bindgen(js_name = callTransfer)]
 pub fn call_transfer(to: &str, amount: &str) -> Result<String, JsError> {
     js(owner::transfer(to, amount))
+}
+
+/// A call that locks MINE or a drop token in unified vote-escrow (`VeLock`).
+#[wasm_bindgen(js_name = callVeLock)]
+pub fn call_ve_lock(
+    token: &str,
+    amount: &str,
+    months: u8,
+    auto_extend: bool,
+) -> Result<String, JsError> {
+    js(owner::ve_lock(token, amount, months, auto_extend))
+}
+
+/// A call that extends an existing vote-escrow lock (`VeExtend`).
+#[wasm_bindgen(js_name = callVeExtend)]
+pub fn call_ve_extend(token: &str, months: u8) -> Result<String, JsError> {
+    js(owner::ve_extend(token, months))
+}
+
+/// A call that toggles `auto_extend` on a vote-escrow lock (`VeSetAutoExtend`).
+#[wasm_bindgen(js_name = callVeSetAutoExtend)]
+pub fn call_ve_set_auto_extend(token: &str, enabled: bool) -> Result<String, JsError> {
+    js(owner::ve_set_auto_extend(token, enabled))
+}
+
+/// A call that withdraws principal from an expired vote-escrow lock (`VeWithdraw`).
+#[wasm_bindgen(js_name = callVeWithdraw)]
+pub fn call_ve_withdraw(token: &str) -> Result<String, JsError> {
+    js(owner::ve_withdraw(token))
+}
+
+/// A call that claims accrued MINE fees from a vote-escrow lock (`VeClaim`).
+#[wasm_bindgen(js_name = callVeClaim)]
+pub fn call_ve_claim(token: &str) -> Result<String, JsError> {
+    js(owner::ve_claim(token))
+}
+
+/// A call that opens a canonical `07 MEME` ticker auction (`MemeOpenAuction`).
+#[wasm_bindgen(js_name = callMemeOpenAuction)]
+pub fn call_meme_open_auction(ticker: &str, opening_bid_wei: &str) -> Result<String, JsError> {
+    js(owner::meme_open_auction(ticker, opening_bid_wei))
+}
+
+/// A call that places a higher bid on a `07 MEME` ticker auction (`MemeBid`).
+#[wasm_bindgen(js_name = callMemeBid)]
+pub fn call_meme_bid(ticker: &str, bid_wei: &str) -> Result<String, JsError> {
+    js(owner::meme_bid(ticker, bid_wei))
+}
+
+/// A call that finalizes an expired `07 MEME` ticker auction (`MemeFinalizeAuction`).
+#[wasm_bindgen(js_name = callMemeFinalizeAuction)]
+pub fn call_meme_finalize_auction(ticker: &str) -> String {
+    owner::meme_finalize_auction(ticker)
+}
+
+/// A call that trades a canonical `07 MEME` ticker on its curve (`MemeTickerSwap`).
+#[wasm_bindgen(js_name = callMemeTickerSwap)]
+pub fn call_meme_ticker_swap(
+    ticker: &str,
+    way: &str,
+    amount: &str,
+    min_out: &str,
+) -> Result<String, JsError> {
+    js(owner::meme_ticker_swap(ticker, way, amount, min_out))
 }
 
 /// The account a passkey names by itself.

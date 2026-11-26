@@ -22,7 +22,7 @@ use mine_node::{
     app::{Published, Sink},
     local::Local,
     sim::{secret_of, Sim},
-    types::{key_of, Block, Call, Digest, Key, Scheme, Tx, CONSENSUS_NAMESPACE},
+    types::{key_of, Block, Call, Digest, Key, Scheme, Tx},
 };
 use mine_table::{link_at, PlayCall, Stage};
 use std::sync::Arc;
@@ -56,17 +56,34 @@ pub struct World {
     signers: Vec<Scheme>,
     /// The gateway.
     pub hub: Arc<Hub>,
+    anchor_hex: String,
 }
 
 impl World {
     /// A chain at its genesis.
     pub fn new(local: Local) -> World {
+        Self::from_genesis(local.clone(), local.genesis())
+    }
+
+    /// A chain whose genesis overrides `params.staking_after_days`.
+    pub fn with_staking_after_days(local: Local, staking_after_days: u64) -> World {
+        let mut genesis = local.genesis();
+        genesis.params.staking_after_days = staking_after_days;
+        Self::from_genesis(local, genesis)
+    }
+
+    fn from_genesis(local: Local, genesis: mine_node::exec::Genesis) -> World {
         let (output, shares) = local.deal();
+        let anchor_hex = hex(&Light::anchor_of(&genesis)
+            .expect("the genesis builds")
+            .encode());
+        let sim = Sim::on(local.clone(), genesis.build().expect("the genesis builds"));
+        let ns = mine_node::types::consensus_namespace_for(&sim.chain.config.chain_id);
         let signers = shares
             .into_iter()
             .map(|(_, share)| {
                 Scheme::signer(
-                    CONSENSUS_NAMESPACE,
+                    &ns,
                     local.validator_set(),
                     output.public().clone(),
                     share,
@@ -74,18 +91,17 @@ impl World {
                 .expect("a validator's share makes a signer")
             })
             .collect();
-        let sim = Sim::new(local);
         World {
             hub: Hub::new(sim.chain.clone()),
             signers,
             sim,
+            anchor_hex,
         }
     }
 
     /// What a phone is built with for this chain, hex.
     pub fn anchor(&self) -> String {
-        let anchor = Light::anchor_of(&self.sim.local.genesis()).expect("the genesis builds");
-        hex(&anchor.encode())
+        self.anchor_hex.clone()
     }
 
     /// The gateway's description of the chain as it stands.

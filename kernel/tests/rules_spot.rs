@@ -1,6 +1,6 @@
 //! Drop-token spot market rules (`docs/build/TRADE-SPOT-MARKETS.md`, `chain/kernel/src/spot.rs`):
 //! EDGE/MINE, RAKE/MINE, MYTH/MINE batch-cleared AMM, resting limit orders, dormant pool
-//! inventory, 0% studio / MINE-denominated holder fee routing, and conservation invariants S1–S7.
+//! inventory, per-trade studio_cut_bps = 0, MINE-denominated holder fee routing, and conservation invariants S1–S7.
 
 mod common;
 
@@ -58,6 +58,28 @@ fn tx_n(signer: AccountId, nonce: u64, body: TxBody) -> Item {
 
 fn with_funded_params(mut params: Params, accts: &[(AccountId, Amount)]) -> State {
     params.tables_open_at = 0;
+    // Spot AMM mechanics tests explicitly open EDGE/RAKE/MYTH spot pools and verify exact 100%
+    // fee routing; V2 genesis receipt non-transferability and 50% fee burn are tested in
+    // `rules_economy_v2.rs`.
+    params.receipts_non_transferable = false;
+    params.fee_burn_bps = 0;
+    params.fee_router_enabled = false;
+    params.drop_graduation_enabled = false;
+    params.investors_mine += params.spot_genesis_total_mine();
+    params.spot_genesis_pool_mine = 0;
+    params.house_edge_lock_days = 0;
+    params.house_max_edge_mint_bps = 0;
+    params.house_solvent_streak_days = 0;
+    params.fee_mint_lock_days = 0;
+    params.fee_mint_twap_bps = 0;
+    params.daily_fee_mint_cap_per_account = 0;
+    params.house.lp_target = 0;
+    params.house.k_min = 700_000 * MINE;
+    params.ve_stream_epochs = 0;
+    params.ve_warmup_epochs = 0;
+    params.ve_min_weight = 0;
+    params.lp_fee_share_bps = 0;
+    params.lp_reward_warmup_epochs = 0;
     let mut s = State::genesis(params).unwrap();
     let team_idx = mine_kernel::RuleAccount::Team.index();
     for &(who, amount) in accts {
@@ -475,7 +497,7 @@ fn spot_lp_slippage_and_removal_bounds() {
 }
 
 #[test]
-fn edge_spot_swap_batch_netting_and_holder_fees_zero_studio() {
+fn edge_spot_swap_batch_netting_and_holder_fees() {
     let lp = id(1);
     let buyer = id(2);
     let seller = id(3);
@@ -585,6 +607,7 @@ fn dormant_pool_inventory_never_leaks_or_allows_retroactive_claims() {
     let bob = id(2);
     // Start with house allocation already above tier3_from so 100% of daily earnings go to EDGE holders.
     let mut params = Params::settled(keys(), common::GENESIS_MS);
+    params.fee_router_enabled = false;
     params.house.allocation = params.house.tier3_from;
     let mut s = with_funded_params(params, &[(alice, 20_000 * MINE), (bob, 5_000 * MINE)]);
     seed_eligible_edge(&mut s, alice, 200 * MINE);
@@ -1345,6 +1368,7 @@ fn spot_delivers_actual_underlying_token_both_directions_with_exact_conservation
     let funder = id(3);
     // Start above tier3_from so 100% of daily house earnings flow to eligible EDGE holders.
     let mut params = Params::settled(keys(), common::GENESIS_MS);
+    params.fee_router_enabled = false;
     params.house.allocation = params.house.tier3_from;
     let mut s = with_funded_params(
         params,
@@ -1829,7 +1853,7 @@ fn spot_rejects_mine_only_shortcuts_and_requires_two_asset_reserves() {
 }
 
 #[test]
-fn spot_fee_routing_exact_split_holders_lps_zero_studio() {
+fn spot_fee_routing_exact_split_holders_lps() {
     let lp = id(1);
     let trader = id(2);
     let funder = id(3);
@@ -1852,19 +1876,19 @@ fn spot_fee_routing_exact_split_holders_lps_zero_studio() {
         &mut s,
         t,
         vec![
-            // EDGE: 30 bps total -> 20 bps holders, 10 bps LPs, 0% studio.
+            // EDGE: 30 bps total -> 20 bps holders, 10 bps LPs, per-trade studio_cut_bps = 0.
             Item::Chain(ChainInput::SpotCreatePool {
                 asset: SpotAsset::Edge,
                 fee_bps: 30,
                 holder_fee_bps: 20,
             }),
-            // RAKE: 30 bps total -> 30 bps holders, 0 bps LPs, 0% studio.
+            // RAKE: 30 bps total -> 30 bps holders, 0 bps LPs, per-trade studio_cut_bps = 0.
             Item::Chain(ChainInput::SpotCreatePool {
                 asset: SpotAsset::Biz(rake),
                 fee_bps: 30,
                 holder_fee_bps: 30,
             }),
-            // MYTH: 30 bps total -> 0 bps holders, 30 bps LPs, 0% studio.
+            // MYTH: 30 bps total -> 0 bps holders, 30 bps LPs, per-trade studio_cut_bps = 0.
             Item::Chain(ChainInput::SpotCreatePool {
                 asset: SpotAsset::Biz(myth),
                 fee_bps: 30,

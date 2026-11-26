@@ -153,6 +153,11 @@ fn lone_table(sim: &mut Sim) -> (AccountId, u64, u128) {
         daily: false,
     };
     sim.block(200, vec![Send::Kernel(faucet_operator(), grant)]);
+    {
+        let acct = sim.kernel.accounts.get_mut(&newcomer).unwrap();
+        acct.bound += acct.mine;
+        acct.mine = 0;
+    }
     let pool = sim.kernel.rule_balance(RuleAccount::Bots);
     sim.block(200, vec![sim.enter_game(newcomer, 0, SKILL_SPRINT)]);
     let seats = seated(&sim.run(400));

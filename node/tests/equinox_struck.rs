@@ -37,6 +37,7 @@ const SCALE: u128 = mine_house::round::SCALE;
 fn sim() -> Sim {
     mine_node::local::tune(Tuning {
         hour_ms: Some(10_000),
+        house_mine: Some(35_000_000),
         ..Tuning::default()
     });
     let mut sim = Sim::new(Local {
@@ -182,7 +183,7 @@ fn settled(
     m: u32,
 ) -> u128 {
     assert!(!sim.chain.kernel.house_rounds.contains_key(&id));
-    let rec = sim.chain.houses.recent(who)[0].clone();
+    let rec = sim.chain.houses.settled_records(who)[0].clone();
     assert_eq!(rec.id, id);
     assert_eq!(rec.strike, vec![m], "the record's strike");
     assert_eq!(rec.outcome.last(), Some(&END));
@@ -199,11 +200,16 @@ fn settled(
         before - stake + returned,
         "the balance moves by the net"
     );
+    let cap = mine_kernel::num::part(stake, 99);
+    let (eff_cost, eff_frac) = if c.0 > cap || (c.0 == cap && c.1 > 0) {
+        (cap, 0)
+    } else {
+        (c.0, c.1)
+    };
     assert!(
-        rec.edge == c.0 || rec.edge == c.0 + 1,
-        "EDGE is the exact C: {} for {:?}",
+        rec.edge == eff_cost || (eff_frac > 0 && rec.edge == eff_cost + 1),
+        "EDGE is the capped C: {} for {eff_cost}",
         rec.edge,
-        c
     );
     returned
 }
@@ -314,7 +320,7 @@ fn struck_flips_play_whole_rounds_through_the_node_with_every_rare_outcome_force
         MINE * 94_785 / 100,
         "x947.85, taken at the top by itself"
     );
-    let rec = sim.chain.houses.recent(&who)[0].clone();
+    let rec = sim.chain.houses.settled_records(&who)[0].clone();
     assert!(
         !rec.outcome.contains(&(TAKE_MARK + TAKE)),
         "no TAKE was sent"
@@ -382,7 +388,7 @@ fn struck_flips_play_whole_rounds_through_the_node_with_every_rare_outcome_force
     assert!(wait(&mut sim, id, &day).is_none());
     let back = settled(&sim, &who, id, &day, before, c, 3);
     assert_eq!(back, 3 * MINE * 171 / 100);
-    let rec = sim.chain.houses.recent(&who)[0].clone();
+    let rec = sim.chain.houses.settled_records(&who)[0].clone();
     assert_eq!(rec.outcome, vec![DAY, TAKE_MARK + TAKE, END]);
 
     // --- Both struck faces in one book, struck x4: NIGHT wins, DAY loses.
@@ -414,7 +420,7 @@ fn struck_flips_play_whole_rounds_through_the_node_with_every_rare_outcome_force
     });
     assert_eq!(send(&mut sim, &player, call), "");
     assert!(wait(&mut sim, id, &both).is_none());
-    let rec = sim.chain.houses.recent(&who)[0].clone();
+    let rec = sim.chain.houses.settled_records(&who)[0].clone();
     assert_eq!(rec.returns, vec![0, 4 * MINE * 171 / 100]);
     settled(&sim, &who, id, &both, before, c, 4);
 
@@ -424,7 +430,7 @@ fn struck_flips_play_whole_rounds_through_the_node_with_every_rare_outcome_force
     let mixed = [
         Bet {
             kind: STRUCK_DAY,
-            amount: 100 * MINE,
+            amount: 10 * MINE,
         },
         Bet {
             kind: 1,
@@ -454,7 +460,7 @@ fn struck_flips_play_whole_rounds_through_the_node_with_every_rare_outcome_force
     });
     assert_eq!(send(&mut sim, &player, call), "");
     let f = struck_ride_edge(1, 2).unwrap();
-    c = add(c, c_of(100 * MINE, f.num, f.den));
+    c = add(c, c_of(10 * MINE, f.num, f.den));
     let f = equinox::ride_edge(1).unwrap();
     c = add(c, c_of(MINE / 10, f.num, f.den));
     let (step, _) = wait(&mut sim, id, &mixed).expect("the ride won");
@@ -465,10 +471,10 @@ fn struck_flips_play_whole_rounds_through_the_node_with_every_rare_outcome_force
     });
     assert_eq!(send(&mut sim, &player, call), "");
     assert!(wait(&mut sim, id, &mixed).is_none());
-    let rec = sim.chain.houses.recent(&who)[0].clone();
+    let rec = sim.chain.houses.settled_records(&who)[0].clone();
     assert_eq!(
         rec.returns,
-        vec![2 * 100 * MINE * 335 / 100, MINE / 10 * 384 / 100]
+        vec![2 * 10 * MINE * 335 / 100, MINE / 10 * 384 / 100]
     );
     settled(&sim, &who, id, &mixed, before, c, 2);
 

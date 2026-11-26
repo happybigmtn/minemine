@@ -33,22 +33,22 @@ fn twenty_min_default_and_ten_min_profiles_preserve_exact_emission_and_time_boun
     let p20_explicit = Params::settled_20min(keys(), GENESIS_MS);
     let p10 = Params::settled_10min(keys(), GENESIS_MS);
 
-    // Active default `Params::settled()` IS the 20-minute profile (D-303).
+    // Active default `Params::settled()` IS the 20-minute V2 profile (D-303 + D-469).
     assert_eq!(p20, p20_explicit);
     assert_eq!(p20.epoch_ms, 1_200_000);
     assert_eq!(p20.minutes, 20);
     assert_eq!(p20.day_epochs, 72);
-    assert_eq!(p20.epoch_pool, 5_000 * MINE);
-    assert_eq!(p20.halving_epochs, 15_000);
+    assert_eq!(p20.epoch_pool, 1_250 * MINE);
+    assert_eq!(p20.halving_epochs, 60_000);
     assert_eq!(p20.credit_after_epochs, 2);
 
     for p in [&p60, &p20, &p10] {
         assert_eq!(p.check(), Ok(()));
-        // Exact 24-hour day, 250 MINE/min pool, 5,000-hour era, 150M mined_cap.
+        // Exact 24-hour day, 62.5 MINE/min V2 pool, 20,000-hour (833.3-day) era, 150M mined_cap.
         assert_eq!(p.epoch_ms * p.day_epochs, 86_400_000);
         assert_eq!(p.epoch_ms / p.minutes as u64, 60_000);
-        assert_eq!(p.minute_pool(0), 250 * MINE);
-        assert_eq!(p.halving_epochs * p.epoch_ms, 5_000 * HOUR);
+        assert_eq!(p.minute_pool(0), 125 * MINE / 2);
+        assert_eq!(p.halving_epochs * p.epoch_ms, 20_000 * HOUR);
         assert_eq!(2 * p.epoch_pool * p.halving_epochs as Amount, p.mined_cap);
         assert_eq!(p.mined_cap, 150_000_000 * MINE);
         // 30-day daily fleet stop, 4-year backstop, 1-hour EDGE casino A2 window.
@@ -59,7 +59,7 @@ fn twenty_min_default_and_ten_min_profiles_preserve_exact_emission_and_time_boun
 
     // Exact halving parity at identical wall-clock timestamps across eras 0..5.
     for era in 0..6u64 {
-        let t = GENESIS_MS + era * 5_000 * HOUR + 123 * MINUTE;
+        let t = GENESIS_MS + era * 20_000 * HOUR + 123 * MINUTE;
         assert_eq!(
             p10.minute_pool(p10.epoch_at(t)),
             p60.minute_pool(p60.epoch_at(t))
@@ -73,14 +73,18 @@ fn twenty_min_default_and_ten_min_profiles_preserve_exact_emission_and_time_boun
 
 #[test]
 fn edge_casino_a2_stays_one_wall_clock_hour_under_ten_min_epochs() {
-    let p = Params::settled_10min(keys(), GENESIS_MS);
+    let mut p = Params::settled_10min(keys(), GENESIS_MS);
+    p.full_crowd = 0;
+    p.mining_daily_cap = 0;
+    p.house.k_min = 1_750_000 * MINE;
+    p.house.table_open_bps = 1_000;
     let mut s = State::genesis(p.clone()).expect("10-min genesis builds");
     s.opened.tables_day = 1;
 
     let alice = u(1);
 
     // Directly test `house::hour_at` and A2 exposure across 10-min epoch boundaries.
-    // Mine epoch 0 solo for Alice (2,500 MINE) and finalize at t = 20 min (still wall-clock hour 0!).
+    // Mine epoch 0 solo for Alice (625 MINE) and finalize at t = 20 min (still wall-clock hour 0!).
     let t_fin = GENESIS_MS + 20 * MINUTE; // epoch 2, hour 0
     let (s_funded, fx_fund) = block(
         &s,
@@ -98,7 +102,7 @@ fn edge_casino_a2_stays_one_wall_clock_hour_under_ten_min_epochs() {
         "funding epoch 0 failed: {fx_fund:?}"
     );
     s = s_funded;
-    assert_eq!(s.accounts[&alice].mine, 2_500 * MINE);
+    assert_eq!(s.accounts[&alice].mine, 625 * MINE);
 
     let t0 = GENESIS_MS + 25 * MINUTE; // epoch 2, hour 0
     let t1 = GENESIS_MS + 35 * MINUTE; // epoch 3 (10-min crossed!), still hour 0
@@ -128,8 +132,8 @@ fn edge_casino_a2_stays_one_wall_clock_hour_under_ten_min_epochs() {
             body: TxBody::HouseBet {
                 round: 1,
                 game,
-                stake: 1_000 * MINE,
-                most_stake: 1_000 * MINE,
+                stake: 500 * MINE,
+                most_stake: 500 * MINE,
                 max_profit: 35_000 * MINE,
                 cost: 50 * MINE,
                 cost_frac: 0,
@@ -170,7 +174,12 @@ fn edge_casino_a2_stays_one_wall_clock_hour_under_ten_min_epochs() {
 
 #[test]
 fn newcomer_unlocks_full_epoch_spendability_in_20_min_under_10min_epochs() {
-    let p = Params::settled_10min(keys(), GENESIS_MS);
+    let mut p = Params::settled_10min(keys(), GENESIS_MS);
+    p.full_crowd = 0;
+    p.mining_daily_cap = 0;
+    p.house.k_min = 1_750_000 * MINE;
+    p.house.table_open_bps = 1_000;
+    let share_1 = p.minute_pool(0) / 2; // 31.25 MINE under MINE V2
     let mut s = State::genesis(p).expect("10-min genesis builds");
     let alice = u(1);
     let bob = u(2);
@@ -192,7 +201,6 @@ fn newcomer_unlocks_full_epoch_spendability_in_20_min_under_10min_epochs() {
         vec![Item::FirstCheck(FirstCheck { account: alice })],
     );
     s = next;
-    let share_1 = 125 * MINE; // 250 / 2
     assert_eq!(s.accounts[&alice].mine, share_1);
     assert_eq!(s.accounts[&alice].checked, share_1);
 
@@ -214,7 +222,7 @@ fn newcomer_unlocks_full_epoch_spendability_in_20_min_under_10min_epochs() {
     assert_eq!(s.accounts[&alice].fresh, 10 * share_1);
     assert_eq!(s.accounts[&alice].checked, share_1);
 
-    // Trying to transfer 500 MINE (4 shares) before epoch 0 finalizes is refused (decision 75).
+    // Trying to transfer 4 shares before epoch 0 finalizes is refused (decision 75).
     let (next, fx) = block(
         &s,
         GENESIS_MS + 11 * MINUTE,
@@ -254,12 +262,12 @@ fn newcomer_unlocks_full_epoch_spendability_in_20_min_under_10min_epochs() {
             epoch: 0,
             miners,
             ..
-        } if *miners == 2_500 * MINE
+        } if *miners == 20 * share_1
     )));
     assert_eq!(s.accounts[&alice].fresh, 0);
     assert_eq!(s.accounts[&alice].checked, 10 * share_1);
 
-    // Now Alice can spend all 1,250 MINE at t = 20 min (vs 180 min on hourly!).
+    // Now Alice can spend all 10 shares at t = 20 min (vs 180 min on hourly!).
     let next_nonce = s.accounts[&alice].nonce;
     let (next, fx) = block(
         &s,
@@ -284,17 +292,21 @@ fn newcomer_unlocks_full_epoch_spendability_in_20_min_under_10min_epochs() {
 
 #[test]
 fn void_with_short_demotes_account_and_caps_claim_and_run_to_one_share() {
-    for p in [
+    for mut p in [
         Params::settled(keys(), GENESIS_MS),
         Params::settled_10min(keys(), GENESIS_MS),
     ] {
+        p.full_crowd = 0;
+    p.mining_daily_cap = 0;
+        p.mining_daily_cap = 0;
         let epoch_ms = p.epoch_ms;
         let minutes = p.minutes;
+        let s_unit = p.minute_pool(0);
         let mut s = State::genesis(p).expect("genesis builds");
         let cheater = u(1);
         let sink = u(2);
 
-        // 1 honest minute + FirstCheck => checked = 250 MINE (solo miner for clean arithmetic).
+        // 1 honest minute + FirstCheck => checked = s_unit (solo miner for clean arithmetic).
         let (next, _) = block(
             &s,
             GENESIS_MS + MINUTE + 5_000,
@@ -311,9 +323,8 @@ fn void_with_short_demotes_account_and_caps_claim_and_run_to_one_share() {
             vec![Item::FirstCheck(FirstCheck { account: cheater })],
         );
         s = next;
-        let s_unit = 250 * MINE;
 
-        // Transfer 250 MINE to sink and let epoch 0 void -> short = 250 MINE > 0!
+        // Transfer s_unit to sink and let epoch 0 void -> short = s_unit > 0!
         let (next, _) = block(
             &s,
             GENESIS_MS + 2 * MINUTE,
@@ -403,12 +414,17 @@ fn void_with_short_demotes_account_and_caps_claim_and_run_to_one_share() {
 
 #[test]
 fn honest_void_without_shortfall_preserves_checked_allowance() {
-    let p = Params::settled(keys(), GENESIS_MS);
+    let mut p = Params::settled(keys(), GENESIS_MS);
+    p.full_crowd = 0;
+    p.mining_daily_cap = 0;
+    p.house.k_min = 1_750_000 * MINE;
+    p.house.table_open_bps = 1_000;
     let epoch_ms = p.epoch_ms;
+    let unit = p.minute_pool(0);
     let mut s = State::genesis(p).expect("20-min genesis builds");
     let alice = u(1);
 
-    // Alice passes epoch 0 honestly (checked = 250 MINE).
+    // Alice passes epoch 0 honestly (checked = minute_pool(0)).
     let (next, _) = block(
         &s,
         GENESIS_MS + 2 * epoch_ms,
@@ -421,7 +437,7 @@ fn honest_void_without_shortfall_preserves_checked_allowance() {
         })],
     );
     s = next;
-    assert_eq!(s.accounts[&alice].checked, 250 * MINE);
+    assert_eq!(s.accounts[&alice].checked, unit);
 
     // Epoch 2: Alice mines 1 minute, does NOT spend it, then her phone dies (void with short == 0).
     let (next, _) = block(
@@ -445,7 +461,7 @@ fn honest_void_without_shortfall_preserves_checked_allowance() {
     s = next;
     // Honest void (short == 0) leaves debt == 0 and preserves checked untouched!
     assert_eq!(s.accounts[&alice].debt, 0);
-    assert_eq!(s.accounts[&alice].checked, 250 * MINE);
+    assert_eq!(s.accounts[&alice].checked, unit);
     mine_kernel::invariants::check_state(&s).expect("invariants hold");
 }
 
@@ -508,12 +524,16 @@ fn fleet_stop_days_triggers_on_daily_aggregate_even_with_diurnal_epoch_spikes() 
 
 #[test]
 fn edge_casino_a2_stays_one_wall_clock_hour_under_twenty_min_default() {
-    let p = Params::settled(keys(), GENESIS_MS);
+    let mut p = Params::settled(keys(), GENESIS_MS);
+    p.full_crowd = 0;
+    p.mining_daily_cap = 0;
+    p.house.k_min = 1_750_000 * MINE;
+    p.house.table_open_bps = 1_000;
     let mut s = State::genesis(p).expect("20-min genesis builds");
     s.opened.tables_day = 1;
     let alice = u(1);
 
-    // Fund Alice via epoch 0 (5,000 MINE), finalized at t = 40 min (epoch 2, still hour 0).
+    // Fund Alice via epoch 0 (1,250 MINE), finalized at t = 40 min (epoch 2, still hour 0).
     let (next, fx) = block(
         &s,
         GENESIS_MS + 40 * MINUTE,
@@ -527,7 +547,7 @@ fn edge_casino_a2_stays_one_wall_clock_hour_under_twenty_min_default() {
     );
     assert!(!fx.iter().any(|e| matches!(e, Effect::Refused { .. })));
     s = next;
-    assert_eq!(s.accounts[&alice].mine, 5_000 * MINE);
+    assert_eq!(s.accounts[&alice].mine, 1_250 * MINE);
 
     // Admit a book at t = 45 min (epoch 2, hour 0).
     let (s1, fx1) = block(

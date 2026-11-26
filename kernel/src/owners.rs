@@ -186,6 +186,9 @@ impl State {
     /// transaction a place: anyone can name any account, and the proof only says which key
     /// signed.
     pub fn owns(&self, account: &AccountId, by: &Owner, home: &AccountId, height: u64) -> bool {
+        if self.custody.contains_key(account) {
+            return false;
+        }
         match self.owner_set(account) {
             None => home == account,
             Some(set) => set.at(height).contains(by),

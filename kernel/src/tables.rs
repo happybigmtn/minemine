@@ -211,6 +211,26 @@ pub(crate) fn open(
             return Err(Refusal::BadSeats);
         }
     }
+    if s.params.table_symmetric_stack {
+        for key in seats {
+            if s.holds.get(&(lobby, *key)).is_some_and(|h| h.amount != buy_in) {
+                return Err(Refusal::BadSeats);
+            }
+        }
+    }
+    if s.params.table_blind_seating {
+        let mut seen_earners = Vec::with_capacity(seats.len());
+        for key in seats {
+            if let Some(hold) = s.holds.get(&(lobby, *key)) {
+                if let Some(who) = earner(s, hold.payee) {
+                    if seen_earners.contains(&who) {
+                        return Err(Refusal::BadSeats);
+                    }
+                    seen_earners.push(who);
+                }
+            }
+        }
+    }
     // Non-refundable pot-settled tables (poker, D-224 K5) never admit bound MINE: chip-dumping
     // across a private-info pot game would launder non-transferable bound grants into liquid MINE.
     if !refundable {
@@ -280,6 +300,7 @@ pub(crate) fn return_table(s: &mut State, id: TableId, why: Returned, effects: &
             pool: table.pool,
             why,
         });
+        crate::odds_book::on_table_returned(s, id, effects);
     }
 }
 
@@ -292,15 +313,44 @@ fn earner(s: &State, payee: Payee) -> Option<AccountId> {
     }
 }
 
-/// Pays one seat its part of the pool.
-fn pay(s: &mut State, payee: Payee, amount: Amount, effects: &mut Vec<Effect>) {
+/// `ceil(a * b / d)` without losing the 256-bit intermediate product (Fable V4.2 R16).
+fn ceil_mul_div(a: Amount, b: Amount, d: Amount) -> Amount {
+    if a == 0 || b == 0 || d == 0 {
+        return 0;
+    }
+    let floor = crate::num::mul_div(a, b, d);
+    if crate::num::cmp_products(floor, d, a, b) == core::cmp::Ordering::Less {
+        floor.saturating_add(1)
+    } else {
+        floor
+    }
+}
+
+/// Pays one seat its part of the pool, crediting `bound_amount` strictly into `bound` MINE and
+/// the remainder as ordinary MINE (Fable V4.2 R16: eliminates bound-MINE laundering across
+/// refundable tables while preserving exact `total_mine` conservation).
+fn pay(
+    s: &mut State,
+    payee: Payee,
+    amount: Amount,
+    bound_amount: Amount,
+    effects: &mut Vec<Effect>,
+) {
+    let bound_part = bound_amount.min(amount);
+    let ordinary_part = amount - bound_part;
     match payee {
         Payee::Account(id) => {
-            // What a table pays is ordinary MINE, at once, whatever the buy-in was (decision 150).
-            // A debt for a voided hour is paid from it first (decision 68).
-            // What pays it is destroyed: it stands for the MINE that got away.
-            let free = s.credit_winnings(id, amount);
-            instruct::mine_arrived(s, id, free, false, effects);
+            if bound_part > 0 {
+                let account = s.account(id);
+                account.bound = add(account.bound, bound_part);
+            }
+            if ordinary_part > 0 {
+                // What a table pays is ordinary MINE, at once, whatever the buy-in was (decision 150).
+                // A debt for a voided hour is paid from it first (decision 68).
+                // What pays it is destroyed: it stands for the MINE that got away.
+                let free = s.credit_winnings(id, ordinary_part);
+                instruct::mine_arrived(s, id, free, false, effects);
+            }
         }
         Payee::Bots => {
             s.rule_add(RuleAccount::Bots, amount);
@@ -315,16 +365,35 @@ fn pay(s: &mut State, payee: Payee, amount: Amount, effects: &mut Vec<Effect>) {
                 }
                 None => key,
             };
-            let free = s.credit_winnings(owner, amount);
-            instruct::mine_arrived(s, owner, free, false, effects);
+            if bound_part > 0 {
+                let account = s.account(owner);
+                account.bound = add(account.bound, bound_part);
+            }
+            if ordinary_part > 0 {
+                let free = s.credit_winnings(owner, ordinary_part);
+                instruct::mine_arrived(s, owner, free, false, effects);
+            }
         }
-        // A mandate's winnings return to its escrow; the agent's share is of the net, at the end.
+        // A mandate's ordinary winnings return to its escrow; bound winnings go to owner's bound.
         Payee::Mandate(key) => match s.sessions.get_mut(&key) {
             Some(session) => {
-                session.escrow = add(session.escrow, amount);
+                let owner = session.owner;
+                session.escrow = add(session.escrow, ordinary_part);
                 session.open = session.open.saturating_sub(1);
+                if bound_part > 0 {
+                    let account = s.account(owner);
+                    account.bound = add(account.bound, bound_part);
+                }
             }
-            None => s.credit(key, amount),
+            None => {
+                if bound_part > 0 {
+                    let account = s.account(key);
+                    account.bound = add(account.bound, bound_part);
+                }
+                if ordinary_part > 0 {
+                    s.credit(key, ordinary_part);
+                }
+            }
         },
     }
 }
@@ -397,10 +466,33 @@ pub(crate) fn settle(
         house_out.saturating_sub(house_in).min(lost),
         house_in.saturating_sub(house_out).min(won),
     );
+    let mut distinct_humans = Vec::with_capacity(table.seats.len());
+    let mut all_distinct_humans = Vec::with_capacity(table.seats.len());
+    for seat in &table.seats {
+        if let Some(who) = earner(s, seat.payee) {
+            if !all_distinct_humans.contains(&who) {
+                all_distinct_humans.push(who);
+            }
+            if seat.bound == 0 && !distinct_humans.contains(&who) {
+                distinct_humans.push(who);
+            }
+        }
+    }
+    let bot_only = table.seats.iter().all(|s| s.payee == Payee::Bots);
+    let eligible_for_credits = !bot_only && distinct_humans.len() >= 2;
+    let pot_unlock_epochs = s.params.faucet_pot_unlock_epochs;
+    let zero_faucet_mint = s.params.faucet_zero_product_mint;
     for (seat, paid) in table.seats.iter().zip(split) {
         let Some(who) = earner(s, seat.payee) else {
             continue;
         };
+        let seat_loss = table.buy_in.saturating_sub(*paid);
+        // Fable V4.2 R16: only count a loss toward `verified_losses` (faucet refill unlock) when
+        // at least 2 distinct ordinary-MINE human seats sat at the table.
+        if seat_loss > 0 && distinct_humans.len() >= 2 {
+            let account = s.account(who);
+            account.verified_losses = add(account.verified_losses, seat_loss);
+        }
         if !fault && table.kind != TableKind::Room {
             // Who played today, and what each has put in and taken out at public tables: what the
             // rule that pays the bot pool's excess to players reads (GDD 9.3; decision 69).
@@ -424,7 +516,9 @@ pub(crate) fn settle(
         if !fault && table.kind != TableKind::Room && account.active_day == 0 {
             account.active_day = today;
         }
-        if !fault && table.kind == TableKind::Batched {
+        if !fault && table.kind == TableKind::Batched && eligible_for_credits && seat.bound == 0 {
+            s.touch_credits(who);
+            let account = s.account(who);
             account.credits = add(account.credits, table.buy_in);
             account.rake_paid = add(account.rake_paid, seat_rake);
             let weeks = crate::rules::weeks_played(account.play_weeks, account.play_week, week);
@@ -436,21 +530,82 @@ pub(crate) fn settle(
             account.play_weeks = weeks | (account.week_heats >= enough) as u8;
         }
     }
+    let total_bound_lost: Amount = table
+        .seats
+        .iter()
+        .zip(split)
+        .map(|(seat, &amt)| seat.bound.min(table.buy_in.saturating_sub(amt)))
+        .fold(0, add);
+    let total_profit: Amount = split
+        .iter()
+        .map(|&amt| amt.saturating_sub(table.buy_in))
+        .fold(0, add);
     for (seat, amount) in table.seats.iter().zip(split) {
-        pay(s, seat.payee, *amount, effects);
+        let keep_bound = seat.bound > 0
+            && pot_unlock_epochs > 0
+            && earner(s, seat.payee).is_some_and(|w| {
+                s.accounts
+                    .get(&w)
+                    .is_none_or(|a| a.checked_mining_epochs < pot_unlock_epochs)
+            });
+        let bound_part = if keep_bound {
+            *amount
+        } else {
+            let profit = amount.saturating_sub(table.buy_in);
+            if profit > 0 && total_bound_lost > 0 && total_profit > 0 {
+                ceil_mul_div(profit, total_bound_lost, total_profit).min(profit)
+            } else {
+                0
+            }
+        };
+        pay(s, seat.payee, *amount, bound_part, effects);
     }
-    s.burn(add(burned, dust));
-    s.rule_add(RuleAccount::Places, places);
-    s.revenue.mine_today = add(s.revenue.mine_today, stakers);
+    let bound_stake: Amount = table.seats.iter().map(|seat| seat.bound).fold(0, add);
+    let (emit_burned, emit_stakers) = if s.params.fee_router_enabled {
+        let total_stakers = add(add(stakers, burned), dust);
+        if zero_faucet_mint && (bot_only || all_distinct_humans.len() < 2) {
+            crate::graduation::route_bound_fee(s, total_stakers, effects)?;
+        } else if zero_faucet_mint && bound_stake > 0 {
+            // Fable V4.2 R11: route ONLY the pro-rata share of rake attributable to bound-MINE
+            // seats to `veMINE`; ordinary-MINE seats route normally through RAKE `fee_router`.
+            let bound_rake = if bound_stake >= pool {
+                total_stakers
+            } else {
+                crate::num::mul_div(total_stakers, bound_stake, pool)
+            };
+            let ordinary_rake = total_stakers - bound_rake;
+            if bound_rake > 0 {
+                crate::graduation::route_bound_fee(s, bound_rake, effects)?;
+            }
+            if ordinary_rake > 0 {
+                crate::fee_router::route(
+                    s,
+                    crate::types::StakeToken::Rake,
+                    ordinary_rake,
+                    effects,
+                )?;
+            }
+        } else {
+            crate::fee_router::route(s, crate::types::StakeToken::Rake, total_stakers, effects)?;
+        }
+        s.rule_add(RuleAccount::Places, places);
+        (0, total_stakers)
+    } else {
+        s.burn(add(burned, dust));
+        s.rule_add(RuleAccount::Places, places);
+        s.revenue.mine_today = add(s.revenue.mine_today, stakers);
+        (add(burned, dust), stakers)
+    };
     effects.push(Effect::TablePaid {
         table: id,
         pool,
         paid,
-        burned: add(burned, dust),
+        burned: emit_burned,
         places,
-        stakers,
+        stakers: emit_stakers,
         fault,
     });
+    crate::odds_book::on_table_settled(s, id, split, effects);
     Ok(())
 }
 
@@ -516,10 +671,33 @@ pub(crate) fn settle_pot(
         house_out.saturating_sub(house_in).min(lost),
         house_in.saturating_sub(house_out).min(won),
     );
+    let mut distinct_humans = Vec::with_capacity(table.seats.len());
+    let mut all_distinct_humans = Vec::with_capacity(table.seats.len());
+    for seat in &table.seats {
+        if let Some(who) = earner(s, seat.payee) {
+            if !all_distinct_humans.contains(&who) {
+                all_distinct_humans.push(who);
+            }
+            if seat.bound == 0 && !distinct_humans.contains(&who) {
+                distinct_humans.push(who);
+            }
+        }
+    }
+    let bot_only = table.seats.iter().all(|s| s.payee == Payee::Bots);
+    let eligible_for_credits = !bot_only && distinct_humans.len() >= 2;
+    let pot_unlock_epochs = s.params.faucet_pot_unlock_epochs;
+    let zero_faucet_mint = s.params.faucet_zero_product_mint;
     for ((seat, paid), rake_paid) in table.seats.iter().zip(split).zip(rake_by_seat) {
         let Some(who) = earner(s, seat.payee) else {
             continue;
         };
+        let seat_loss = table.buy_in.saturating_sub(*paid);
+        // Fable V4.2 R16: only count a loss toward `verified_losses` when at least 2 distinct
+        // ordinary-MINE human seats sat at the table.
+        if seat_loss > 0 && distinct_humans.len() >= 2 {
+            let account = s.account(who);
+            account.verified_losses = add(account.verified_losses, seat_loss);
+        }
         if table.kind != TableKind::Room {
             let played = s.revenue.played_today.get(&who).copied().unwrap_or(0);
             s.revenue
@@ -539,10 +717,13 @@ pub(crate) fn settle_pot(
         if table.kind != TableKind::Room && account.active_day == 0 {
             account.active_day = today;
         }
-        // The seat's own record of rake actually paid: the attributed amount, at any table kind
-        // — `rake_by_seat` is the hand's own ledger, not a place-split estimate.
-        account.rake_paid = add(account.rake_paid, *rake_paid);
-        if table.kind == TableKind::Batched {
+        // The seat's own record of rake actually paid: only awarded when human & non-collusive.
+        if eligible_for_credits && seat.bound == 0 {
+            account.rake_paid = add(account.rake_paid, *rake_paid);
+        }
+        if table.kind == TableKind::Batched && eligible_for_credits && seat.bound == 0 {
+            s.touch_credits(who);
+            let account = s.account(who);
             account.credits = add(account.credits, table.buy_in);
             let weeks = crate::rules::weeks_played(account.play_weeks, account.play_week, week);
             if account.play_week != week {
@@ -553,22 +734,83 @@ pub(crate) fn settle_pot(
             account.play_weeks = weeks | (account.week_heats >= enough) as u8;
         }
     }
+    let total_bound_lost: Amount = table
+        .seats
+        .iter()
+        .zip(split)
+        .map(|(seat, &amt)| seat.bound.min(table.buy_in.saturating_sub(amt)))
+        .fold(0, add);
+    let total_profit: Amount = split
+        .iter()
+        .map(|&amt| amt.saturating_sub(table.buy_in))
+        .fold(0, add);
     for (seat, amount) in table.seats.iter().zip(split) {
-        pay(s, seat.payee, *amount, effects);
+        let keep_bound = seat.bound > 0
+            && pot_unlock_epochs > 0
+            && earner(s, seat.payee).is_some_and(|w| {
+                s.accounts
+                    .get(&w)
+                    .is_none_or(|a| a.checked_mining_epochs < pot_unlock_epochs)
+            });
+        let bound_part = if keep_bound {
+            *amount
+        } else {
+            let profit = amount.saturating_sub(table.buy_in);
+            if profit > 0 && total_bound_lost > 0 && total_profit > 0 {
+                ceil_mul_div(profit, total_bound_lost, total_profit).min(profit)
+            } else {
+                0
+            }
+        };
+        pay(s, seat.payee, *amount, bound_part, effects);
     }
-    s.burn(add(burned, dust));
-    s.rule_add(RuleAccount::Places, places);
-    s.revenue.mine_today = add(s.revenue.mine_today, stakers);
+    let bound_stake: Amount = table.seats.iter().map(|seat| seat.bound).fold(0, add);
+    let (emit_burned, emit_stakers) = if s.params.fee_router_enabled {
+        let total_stakers = add(add(stakers, burned), dust);
+        if zero_faucet_mint && (bot_only || all_distinct_humans.len() < 2) {
+            crate::graduation::route_bound_fee(s, total_stakers, effects)?;
+        } else if zero_faucet_mint && bound_stake > 0 {
+            // Fable V4.2 R11: route ONLY the pro-rata share of rake attributable to bound-MINE
+            // seats to `veMINE`; ordinary-MINE seats route normally through RAKE `fee_router`.
+            let bound_rake = if bound_stake >= pool {
+                total_stakers
+            } else {
+                crate::num::mul_div(total_stakers, bound_stake, pool)
+            };
+            let ordinary_rake = total_stakers - bound_rake;
+            if bound_rake > 0 {
+                crate::graduation::route_bound_fee(s, bound_rake, effects)?;
+            }
+            if ordinary_rake > 0 {
+                crate::fee_router::route(
+                    s,
+                    crate::types::StakeToken::Rake,
+                    ordinary_rake,
+                    effects,
+                )?;
+            }
+        } else {
+            crate::fee_router::route(s, crate::types::StakeToken::Rake, total_stakers, effects)?;
+        }
+        s.rule_add(RuleAccount::Places, places);
+        (0, total_stakers)
+    } else {
+        s.burn(add(burned, dust));
+        s.rule_add(RuleAccount::Places, places);
+        s.revenue.mine_today = add(s.revenue.mine_today, stakers);
+        (add(burned, dust), stakers)
+    };
     effects.push(Effect::PotPaid {
         table: id,
         pool,
         pot,
         paid,
-        burned: add(burned, dust),
+        burned: emit_burned,
         places,
-        stakers,
+        stakers: emit_stakers,
         rake_by_seat: rake_by_seat.to_vec(),
     });
+    crate::odds_book::on_table_settled(s, id, split, effects);
     Ok(())
 }
 
@@ -681,6 +923,10 @@ pub(crate) fn revoke(s: &mut State, signer: AccountId, key: AccountId) -> Result
         return Err(Refusal::SessionState);
     }
     s.sessions.remove(&key);
+    let _ = s.release_storage_deposit(
+        crate::state::RSD_KIND_SESSION,
+        crate::state::rsd_session_key(key),
+    );
     let gain = session.escrow.saturating_sub(session.funded);
     let cut = part(gain, session.agent_bps as u32);
     s.credit(key, cut);

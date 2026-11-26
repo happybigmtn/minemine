@@ -1055,7 +1055,9 @@ fn a_newcomer_is_kept_only_from_its_thirtieth_day_and_with_play_in_three_of_the_
             _ => None,
         })
     };
-    let mut c = staking_with(unguarded(settled()));
+    let mut p = unguarded(settled());
+    p.invite_from_day = 30;
+    let mut c = staking_with(p);
     c.run(u(4), stake(100 * MINE, 0));
     // Accounts 1 and 2 play in the weeks of days 14, 21 and 28; accounts 3 and 4 only in the last two.
     c.goto(14, 0, vec![]);

@@ -30,4 +30,5 @@ pub use handoff::{Handoff, HandoffError, KeyChain, OperatorId};
 pub use registry::{
     Ctx, Event, Holder, Input, Kind, Motion, MotionState, Operator, OperatorInfo, Outcome, Pending,
     Plan, Reason, Refusal, Registry, Removal, Rules, Stage, StageRule, Status, Term, Unready,
+    MAX_CONSECUTIVE_VOID_CEREMONIES,
 };

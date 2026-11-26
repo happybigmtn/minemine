@@ -132,7 +132,8 @@ fn a_session_key_signs_for_its_account_inside_its_terms_and_is_refused_outside_t
     let live = *sim.chain.kernel.keys[&account]
         .get(&AccountId(public(&k)))
         .unwrap();
-    assert_eq!((live.nonce, live.spent, live.tipped), (3, 3 * MINE, MINE));
+    let spent = sim.chain.kernel.params.tiers[0] + 2 * MINE;
+    assert_eq!((live.nonce, live.spent, live.tipped), (3, spent, MINE));
     assert!(sim
         .chain
         .kernel
@@ -140,7 +141,7 @@ fn a_session_key_signs_for_its_account_inside_its_terms_and_is_refused_outside_t
         .contains_key(&(Lobby { tier: 0, room: 0 }, account)));
     // Over its limit, over its tips, and out of its scope: each refused with its reason.
     let txs = vec![
-        by(&sim, &a, &k, 0, swap(2 * MINE + 1)),
+        by(&sim, &a, &k, 0, swap(5 * MINE - spent + 1)),
         by(&sim, &a, &k, 1, tip(public(&b), 1)),
         by(
             &sim,

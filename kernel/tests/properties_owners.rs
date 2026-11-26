@@ -443,6 +443,8 @@ fn a_passkey_and_its_keys_drain(noise: &[u8]) -> (u128, Option<String>) {
     use mine_kernel::testkit::{id, passkey};
     use mine_kernel::{Asset, Authority, KeyGrant, Lobby, MinerShare, MiningClose, Tx, MINE};
     let mut params = quick_params();
+    params.full_crowd = 0;
+    params.mining_daily_cap = 0;
     params.key_day_blocks = 25;
     params.key_life_blocks = 400;
     params.prompt_life_blocks = 200;
@@ -499,7 +501,7 @@ fn a_passkey_and_its_keys_drain(noise: &[u8]) -> (u128, Option<String>) {
         );
         state = mine(&state, id(120), all_minutes);
     }
-    state = mine(&state, who, 0xff);
+    state = mine(&state, who, all_minutes);
     let rich = state.accounts.get(&who).map_or(0, |a| a.mine);
     assert!(rich >= 1_000 * MINE, "the account holds {rich}");
     let held = |s: &State| s.accounts.get(&who).map_or(0, |a| a.mine + a.bound);

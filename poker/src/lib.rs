@@ -1,4 +1,5 @@
-//! `mine-poker`: the heads-up Hold'em hand for the Draupnir table layer (POKER-HEADSUP).
+//! `mine-poker`: the heads-up Hold'em hand for the Draupnir table layer (POKER-HEADSUP), and
+//! its multiway sibling for rings of up to ten seats (`ring`, D-420).
 //!
 //! Two seats play one NLHE hand over `mine_poker_crypto`'s BLS12-381 ciphertexts: both post a
 //! key share with a proof of possession, each shuffles and remasks the canonical deck in turn
@@ -10,11 +11,14 @@
 #![forbid(unsafe_code)]
 
 pub mod hand;
+pub mod ring;
+pub mod ring_rules;
 pub mod rules;
 pub mod state;
 pub mod tx;
 
 pub use hand::{PokerHu, ID, PITCH};
+pub use ring::{PokerRing, PokerSix, PokerTen, RingState, ID_10 as RING_10_ID, ID_6 as RING_6_ID};
 pub use state::{state_from_json, Cause, Context, HandState, Limits, Phase, Terminal};
 
 /// The catalogue options for a heads-up hand (§4.5's provisional limits); `Game::heat`'s bind

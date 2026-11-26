@@ -21,6 +21,7 @@ use mine_node::{
 fn sim() -> Sim {
     mine_node::local::tune(Tuning {
         hour_ms: Some(10_000),
+        house_mine: Some(35_000_000),
         ..Tuning::default()
     });
     let mut sim = Sim::new(Local {
@@ -183,6 +184,7 @@ fn books_join_a_hand_between_rolls_and_every_round_of_it_takes_the_same_rolls() 
         );
         assert_eq!(h.began_height, sim.chain.head.height);
         let mut lists: Vec<(u64, Vec<Bet>)> = vec![(hid, bets_of(&lead))];
+        let mut round_stakes = std::collections::BTreeMap::from([(hid, 11 * MINE)]);
         let mut staked = 11 * MINE;
         let mut joined_here = 0;
         while let Some(h) = settle_down(&mut sim, hid) {
@@ -231,6 +233,7 @@ fn books_join_a_hand_between_rolls_and_every_round_of_it_takes_the_same_rolls() 
                 let before = mine_of(&sim, &who);
                 assert_eq!(send(&mut sim, &player, act(id, step, ODDS + i)), "");
                 assert_eq!(mine_of(&sim, &who), before - amount, "the odds are locked");
+                *round_stakes.entry(id).or_default() += amount;
                 staked += amount;
                 if id != hid {
                     joined_odds += 1;
@@ -294,6 +297,7 @@ fn books_join_a_hand_between_rolls_and_every_round_of_it_takes_the_same_rolls() 
                 assert_eq!(r.shown.first(), Some(&craps::JOIN));
                 assert!(sim.chain.houses.hand(hid).unwrap().rounds.contains(&id));
                 lists.push((id, bets_of(&extra)));
+                round_stakes.insert(id, stake);
                 staked += stake;
                 joined_here += 1;
                 joins += 1;
@@ -317,7 +321,7 @@ fn books_join_a_hand_between_rolls_and_every_round_of_it_takes_the_same_rolls() 
         for _ in 0..10 {
             sim.block(200, vec![]);
         }
-        let records = sim.chain.houses.recent(&who).to_vec();
+        let records = sim.chain.houses.settled_records(&who).to_vec();
         let mut returned = 0u128;
         for (id, list) in &lists {
             assert!(!sim.chain.kernel.house_rounds.contains_key(id));
@@ -326,9 +330,11 @@ fn books_join_a_hand_between_rolls_and_every_round_of_it_takes_the_same_rolls() 
             let t = craps::replay(list, &rec.outcome[..rec.outcome.len() - 1]).unwrap();
             assert_eq!(rec.returns, t.returns().unwrap());
             let c = credited(list, &t.events).0;
+            let r_stake = round_stakes[id];
+            let eff_c = c.min(mine_kernel::num::part(r_stake, 99));
             assert!(
-                rec.edge == c || rec.edge == c + 1,
-                "EDGE {} for {c}",
+                rec.edge == eff_c || (eff_c == c && rec.edge == c + 1),
+                "EDGE {} for {eff_c}",
                 rec.edge
             );
             returned += rec.returns.iter().sum::<u128>();
@@ -348,13 +354,28 @@ fn books_join_a_hand_between_rolls_and_every_round_of_it_takes_the_same_rolls() 
         );
         hands_played += 1;
         if joins >= 3 && joined_odds > 0 {
-            // After a while with no round it is the account's last hand.
+            // After a while with no round, the hand finishes via HouseEvent::HandFinished and
+            // leaves no per-account last_hand consensus leaf (D-505).
             sim.block(HAND_IDLE_MS + 1, vec![]);
-            sim.block(200, vec![]);
+            let mut finished = sim.chain.houses.events.clone();
+            if sim.chain.houses.hand(hid).is_some() {
+                sim.block(200, vec![]);
+                finished.extend(sim.chain.houses.events.iter().cloned());
+            }
             assert!(sim.chain.houses.hand(hid).is_none());
-            let last = proven_hand(&sim, mine_house::state::last_hand_key(&who));
-            assert_eq!(last.id, hid);
-            assert_eq!(last.events, h.events);
+            assert!(sim.chain.houses.last_hand(&who).is_none());
+            assert!(sim
+                .chain
+                .prove(&mine_node::exec::house_key(
+                    &mine_house::state::last_hand_key(&who)
+                ))
+                .0
+                .is_none());
+            assert!(finished.iter().any(|e| matches!(
+                e,
+                mine_house::HouseEvent::HandFinished { hand, events, .. }
+                    if *hand == hid && *events == h.events
+            )));
             break;
         }
     }
@@ -411,7 +432,7 @@ fn a_yes_pressing_is_pressed_to_four_times_its_stake_with_no_mine_taken() {
                         sim.block(200, vec![]);
                     }
                     assert!(sim.chain.houses.round(id).is_none());
-                    let rec = &sim.chain.houses.recent(&who)[0];
+                    let rec = &sim.chain.houses.settled_records(&who)[0];
                     assert_eq!(rec.id, id);
                     assert_eq!(rec.returns, vec![t.lamps[0].back]);
                     let_go = true;
@@ -433,7 +454,7 @@ fn a_yes_pressing_is_pressed_to_four_times_its_stake_with_no_mine_taken() {
             }
             assert_eq!(send(&mut sim, &player, act(id, r.step, ROLL)), "");
         }
-        let rec = sim.chain.houses.recent(&who)[0].clone();
+        let rec = sim.chain.houses.settled_records(&who)[0].clone();
         assert_eq!(rec.id, id);
         let t = craps::replay(&list, &rec.outcome[..rec.outcome.len() - 1]).unwrap();
         assert_eq!(rec.returns, t.returns().unwrap());
@@ -699,12 +720,17 @@ fn a_hand_whose_books_all_settled_before_a_seven_out_takes_a_join_for_a_while() 
             "the Field settled"
         );
         sim.block(HAND_IDLE_MS + 1, vec![]);
-        sim.block(200, vec![]);
+        let mut finished = sim.chain.houses.events.clone();
+        if sim.chain.houses.hand(hid).is_some() {
+            sim.block(200, vec![]);
+            finished.extend(sim.chain.houses.events.iter().cloned());
+        }
         assert!(sim.chain.houses.hand(hid).is_none());
-        assert_eq!(
-            sim.chain.houses.last_hand(&account(&player)).map(|h| h.id),
-            Some(hid)
-        );
+        assert!(sim.chain.houses.last_hand(&account(&player)).is_none());
+        assert!(finished.iter().any(|e| matches!(
+            e,
+            mine_house::HouseEvent::HandFinished { hand, over: false, .. } if *hand == hid
+        )));
         return;
     }
     panic!("every hand sevened out");
@@ -715,7 +741,8 @@ fn a_snapshot_keeps_a_hand_its_joined_round_a_roll_in_flight_and_the_last_hand()
     let mut sim = sim();
     let player = sim.local.player_key(2);
     let who = account(&player);
-    // A finished hand first: a YES 6 alone, left until its hand is the account's last.
+    // A finished hand first: a YES 6 alone, left until its hand finishes via event stream (D-505
+    // removed per-account last_hand UI leaf).
     assert_eq!(send(&mut sim, &player, book(&[(k::YES + 2, MINE)])), "");
     let first = sim.chain.kernel.house.next_round - 1;
     while settle_down(&mut sim, first).is_some() {
@@ -726,8 +753,17 @@ fn a_snapshot_keeps_a_hand_its_joined_round_a_roll_in_flight_and_the_last_hand()
         sim.block(200, vec![]);
     }
     sim.block(HAND_IDLE_MS + 1, vec![]);
-    sim.block(200, vec![]);
-    assert_eq!(sim.chain.houses.last_hand(&who).map(|h| h.id), Some(first));
+    let mut finished = sim.chain.houses.events.clone();
+    if sim.chain.houses.hand(first).is_some() {
+        sim.block(200, vec![]);
+        finished.extend(sim.chain.houses.events.iter().cloned());
+    }
+    assert!(sim.chain.houses.hand(first).is_none());
+    assert!(sim.chain.houses.last_hand(&who).is_none());
+    assert!(finished.iter().any(|e| matches!(
+        e,
+        mine_house::HouseEvent::HandFinished { hand, .. } if *hand == first
+    )));
     // Then a hand with a joined round and a roll waiting for its seed.
     for _ in 0..20 {
         assert_eq!(

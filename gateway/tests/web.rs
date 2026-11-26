@@ -20,7 +20,7 @@ use mine_node::{
     kcodec,
     local::Local,
     sim::Sim,
-    types::{key_of, Block, Digest, Scheme, CONSENSUS_NAMESPACE},
+    types::{key_of, Block, Digest, Scheme},
 };
 use std::{
     io::{BufRead, BufReader, Read, Write},
@@ -55,11 +55,13 @@ struct World {
 fn world() -> World {
     let local = local();
     let (output, shares) = local.deal();
+    let sim = Sim::new(local.clone());
+    let ns = mine_node::types::consensus_namespace_for(&sim.chain.config.chain_id);
     let signers = shares
         .into_iter()
         .map(|(_, share)| {
             Scheme::signer(
-                CONSENSUS_NAMESPACE,
+                &ns,
                 local.validator_set(),
                 output.public().clone(),
                 share,
@@ -67,7 +69,6 @@ fn world() -> World {
             .unwrap()
         })
         .collect();
-    let sim = Sim::new(local);
     let hub = Hub::new(sim.chain.clone());
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -436,4 +437,44 @@ fn a_page_on_another_origin_may_ask_over_http() {
             "gateway/bad-request"
         );
     }
+}
+
+#[test]
+fn health_and_v0_health_return_identical_200_json() {
+    let mut w = world();
+    let initial_height = w.sim.chain.head.height as i64;
+    let (h_head, h_body) = http(w.port, "GET /health HTTP/1.1\r\nHost: gateway\r\n\r\n");
+    let (v0_head, v0_body) = http(w.port, "GET /v0/health HTTP/1.1\r\nHost: gateway\r\n\r\n");
+    assert!(h_head.starts_with("HTTP/1.1 200"), "{h_head}");
+    assert!(v0_head.starts_with("HTTP/1.1 200"), "{v0_head}");
+    assert!(h_head.contains("Content-Type: application/json"), "{h_head}");
+    assert!(v0_head.contains("Content-Type: application/json"), "{v0_head}");
+    assert!(v0_head.contains("Access-Control-Allow-Origin: *"), "{v0_head}");
+    assert_eq!(h_body, v0_body, "/health and /v0/health must match byte-for-byte");
+
+    let health = Json::parse(&v0_body).unwrap();
+    assert_eq!(str_of(&health, "t"), "health");
+    assert_eq!(health.get("ok"), Some(&Json::Bool(true)));
+    assert_eq!(
+        str_of(&health, "chainId"),
+        hex(&w.sim.chain.config.chain_id)
+    );
+    assert_eq!(
+        health.get("height").and_then(Json::as_int),
+        Some(initial_height)
+    );
+
+    w.step();
+    let (h2_head, h2_body) = http(w.port, "GET /health HTTP/1.1\r\nHost: gateway\r\n\r\n");
+    let (v02_head, v02_body) = http(w.port, "GET /v0/health HTTP/1.1\r\nHost: gateway\r\n\r\n");
+    assert!(h2_head.starts_with("HTTP/1.1 200"), "{h2_head}");
+    assert!(v02_head.starts_with("HTTP/1.1 200"), "{v02_head}");
+    assert_eq!(h2_body, v02_body);
+    assert_eq!(
+        Json::parse(&v02_body)
+            .unwrap()
+            .get("height")
+            .and_then(Json::as_int),
+        Some(initial_height + 1)
+    );
 }

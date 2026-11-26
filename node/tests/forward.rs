@@ -46,6 +46,7 @@ fn a_test_network_stages_the_forward_and_its_leaves_are_the_kernels_state() {
         p.forward,
         mine_kernel::ForwardParams {
             open_ms: sim.local.start_ms,
+            cap_gross_payout_at_twice_margin: false,
             ..mine_kernel::ForwardParams::staged()
         }
     );
@@ -57,7 +58,7 @@ fn a_test_network_stages_the_forward_and_its_leaves_are_the_kernels_state() {
     let account = AccountId(mine_node::types::key_of(
         &commonware_cryptography::Signer::public_key(&a),
     ));
-    let txs = sim.sign(vec![(&a, buy(100 * MINE))]);
+    let txs = sim.sign(vec![(&a, buy(10 * MINE))]);
     let out = sim.block(200, txs);
     assert!(out.receipts.iter().all(|r| r.ok), "{:?}", out.receipts);
     // After the network's first block the contract's life is still whole: its first day is the

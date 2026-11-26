@@ -29,7 +29,12 @@ fn covered_by(why: Refusal) -> (&'static str, &'static str) {
     const SPOT: &str = "rules_spot.rs";
     const PERP: &str = "rules_perp.rs";
     const ART: &str = "rules_art.rs";
+    const CUSTODY: &str = "rules_custody.rs";
+    const D505: &str = "rules_d505.rs";
     match why {
+        Refusal::CustodyConfig => (CUSTODY, "custody_bounds_and_distinct_votes"),
+        Refusal::CustodyProposal => (CUSTODY, "custody_bounds_and_distinct_votes"),
+        Refusal::CustodyNotReady => (CUSTODY, "custody_delay_spend_allowlist_and_expiry"),
         Refusal::WrongHeight => (ACCOUNTS, "a_block_with_the_wrong_height_is_refused_whole"),
         Refusal::TimeWentBack => (ACCOUNTS, "a_block_whose_time_went_back_is_refused_whole"),
         Refusal::NoAccount => (ACCOUNTS, "a_key_with_no_account_cannot_sign"),
@@ -67,7 +72,7 @@ fn covered_by(why: Refusal) -> (&'static str, &'static str) {
         ),
         Refusal::AlreadyGranted => (
             ACCOUNTS,
-            "a_first_grant_is_twenty_bound_mine_from_the_faucets_account_once_an_account",
+            "a_first_grant_is_twenty_unrestricted_mine_from_the_faucets_account_once_an_account",
         ),
         Refusal::NoSuchPlace => (ACCOUNTS, "a_place_that_does_not_exist_cannot_be_set"),
         Refusal::EvidenceShort => (
@@ -295,12 +300,48 @@ fn covered_by(why: Refusal) -> (&'static str, &'static str) {
             ART,
             "aud03_commit_reveal_blocks_same_block_sniping_and_tie_grinding",
         ),
+        Refusal::UnsupportedRulesVersion => (
+            LADDER,
+            "a_rules_upgrade_notice_activates_at_its_height_and_refuses_unknown_versions",
+        ),
+        Refusal::BridgeDisabled => (
+            D505,
+            "bridge_disabled_at_genesis_refuses_usdc_transfer_and_burn",
+        ),
+        Refusal::RulesVersionInactive => (
+            D505,
+            "h3_module_gate_refuses_until_rules_version_activates",
+        ),
+        Refusal::LossClaimInvalid => (
+            D505,
+            "loss_claim_bitset_airdrop_enforces_proof_and_single_claim",
+        ),
+        Refusal::NothingToSweep => (D505, "sweep_expired_refuses_when_no_deposit_is_eligible"),
+        Refusal::VaultCap => (
+            "liquidity_rules.rs",
+            "protocol_vault_enforces_listing_gate_caps_and_realized_loss",
+        ),
+        Refusal::OddsClosed => (
+            "liquidity_rules.rs",
+            "odds_v1_order_book_matches_and_resolves_atomically_from_chain_state",
+        ),
+        Refusal::AlreadyExists => (
+            "rules_meme_canonical_auction.rs",
+            "canonical_ticker_uniqueness_and_anti_snipe_refund_conservation",
+        ),
+        Refusal::Season1PointsInvalid => (
+            "rules_v42_fable_hardening.rs",
+            "v51_d437_community_split_season1_linear_release_and_lockstep_isolation",
+        ),
     }
 }
 
 /// Every refusal. `covered_by` keeps this honest: a variant missing here is still a compile error
 /// there, and the count below is checked against the kernel's own source.
-const ALL: [Refusal; 100] = [
+const ALL: [Refusal; 112] = [
+    Refusal::CustodyConfig,
+    Refusal::CustodyProposal,
+    Refusal::CustodyNotReady,
     Refusal::WrongHeight,
     Refusal::TimeWentBack,
     Refusal::NoAccount,
@@ -401,6 +442,15 @@ const ALL: [Refusal; 100] = [
     Refusal::ArtNotRevealed,
     Refusal::ArtRevealTooEarly,
     Refusal::ArtAlreadyRevealed,
+    Refusal::UnsupportedRulesVersion,
+    Refusal::BridgeDisabled,
+    Refusal::RulesVersionInactive,
+    Refusal::LossClaimInvalid,
+    Refusal::NothingToSweep,
+    Refusal::VaultCap,
+    Refusal::OddsClosed,
+    Refusal::AlreadyExists,
+    Refusal::Season1PointsInvalid,
 ];
 
 /// The text of one test function in a test file: from its `fn` line to the next line that is a

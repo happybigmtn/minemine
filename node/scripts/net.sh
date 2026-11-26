@@ -13,7 +13,7 @@ case "$cmd" in
     mkdir -p "$run"
     start_ms=$(( $(date +%s%N) / 1000000 ))
     port=${BASE_PORT:-24300}
-    echo "--validators $n --base-port $port --start-ms $start_ms $*" > "$run/flags"
+    echo "--validators $n --base-port $port --start-ms $start_ms --insecure-test-keys $*" > "$run/flags"
     for i in $(seq 0 $((n - 1))); do
       # shellcheck disable=SC2046
       "$bin" $(cat "$run/flags") validator --index "$i" --storage "$run/v$i" \

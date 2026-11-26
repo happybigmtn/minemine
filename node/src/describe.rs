@@ -23,9 +23,76 @@ pub fn frozen(p: &Params) -> Json {
         ("perpHouseMine", amount(p.perp_house_mine)),
         ("spotLiquidityMine", amount(p.spot_liquidity_mine)),
         ("mmGuardMine", amount(p.mm_guard_mine)),
+        ("botsGenesisMine", amount(p.bots_genesis_mine)),
+        ("treasuryGenesisMine", amount(p.treasury_genesis_mine)),
+        ("spotGenesisPoolMine", amount(p.spot_genesis_pool_mine)),
+        ("gradTreasuryMine", amount(p.grad_treasury_mine)),
+        ("perpLpTarget", amount(p.perp_lp_target)),
+        ("perpKMin", amount(p.perp_k_min)),
+        (
+            "dailyFeeMintCapPerAccount",
+            amount(p.daily_fee_mint_cap_per_account),
+        ),
+        ("thinDropMinDailyCap", amount(p.thin_drop_min_daily_cap)),
+        (
+            "thinDropFeeCapBps",
+            Json::from(u32::from(p.thin_drop_fee_cap_bps)),
+        ),
+        (
+            "preGradDailyFeeMintCap",
+            amount(p.pre_grad_daily_fee_mint_cap),
+        ),
+        (
+            "perpMarkDailyClampBps",
+            Json::from(u32::from(p.perp_mark_daily_clamp_bps)),
+        ),
+        (
+            "artBurnLockoutDays",
+            Json::from(p.art_burn_lockout_days.to_string()),
+        ),
+        (
+            "artRoyaltyEscrowDays",
+            Json::from(p.art_royalty_escrow_days.to_string()),
+        ),
+        (
+            "artCostBasisBurnCap",
+            Json::Bool(p.art_cost_basis_burn_cap),
+        ),
+        (
+            "dropGraduationEnabled",
+            Json::Bool(p.drop_graduation_enabled),
+        ),
+        ("oddsActive", Json::Bool(p.odds_active)),
+        ("veMinWeight", amount(p.ve_min_weight)),
+        ("lpFeeShareBps", Json::from(p.lp_fee_share_bps as u32)),
+        ("lpRewardWarmupEpochs", Json::from(p.lp_reward_warmup_epochs.to_string())),
+        ("lossClaimMine", amount(p.loss_claim_mine)),
+        ("season1PointsMine", amount(p.season1_points_mine)),
+        ("feeMintTwapBps", Json::from(u32::from(p.fee_mint_twap_bps))),
+        ("treasuryEqualCredit", Json::Bool(p.treasury_equal_credit)),
+        ("feeRouterEnabled", Json::Bool(p.fee_router_enabled)),
+        ("faucetTopUp", Json::Bool(p.faucet_top_up)),
+        ("miningDailyCap", amount(p.mining_daily_cap)),
+        ("miningStreakBoostBps", Json::from(p.mining_streak_boost_bps)),
+        ("miningStreakDays", Json::from(p.mining_streak_days as u32)),
+        ("effectiveMinedCap", amount(p.effective_mined_cap())),
+        // The faucet's genesis reserve (D-418): part of the supply split, an advance on the
+        // treasury's equal credit.
+        ("faucetReserve", amount(p.faucet_reserve)),
         ("minedCap", amount(p.mined_cap)),
         ("epochPool", amount(p.epoch_pool)),
         ("halvingEpochs", Json::from(p.halving_epochs.to_string())),
+        // D-469 / MINE V2 genesis-fixed economy parameters.
+        ("fullCrowd", Json::from(p.full_crowd)),
+        ("feeBurnBps", Json::from(p.fee_burn_bps)),
+        (
+            "receiptsNonTransferable",
+            Json::Bool(p.receipts_non_transferable),
+        ),
+        (
+            "treasuryHeldBackBps",
+            Json::from(p.treasury_shares.held_back),
+        ),
         ("minutes", Json::from(p.minutes)),
         (
             "creditAfterEpochs",
@@ -147,6 +214,7 @@ pub fn params(p: &Params) -> Json {
             "house",
             Json::obj([
                 ("allocation", amount(p.house.allocation)),
+                ("lpTarget", amount(p.house.lp_target)),
                 ("tier2From", amount(p.house.tier2_from)),
                 ("tier3From", amount(p.house.tier3_from)),
                 ("floor", amount(p.house.floor)),
@@ -338,7 +406,7 @@ impl NodeRules {
             newcomer_claims_per_minute: 500,
             answers_per_block: 24,
             passkeys_per_block: 100,
-            poker_shuffles_per_block: 4,
+            poker_shuffles_per_block: 2,
         }
     }
 
@@ -546,7 +614,7 @@ pub fn schema() -> Json {
                 call(16, "answer", "answers", "hour:u64 account:32 proven:count*(minute:u8 output:256 proof:256), in the lot's order; from anyone; nonce 0"),
                 call(17, "beacon", "chain", "hour:u64 output:256 proof:256; from anyone; nonce 0"),
                 call(18, "addOwner", "general", "owner:(kind:u8 key) expires:u64 accept; only an owner of the signer's account sends it, in a block no higher than expires, and accept is the agreement of the owner being added: for a plain key (kind 1) its ed25519 signature:64 under namespace DRAUPNIR_ACCEPT over chainId:32 signer:32 expires:u64; for a passkey (kind 2) authData:bytes clientData:bytes signature:64, an assertion whose challenge is sha256(0x0F \"DRAUPNIR_ACCEPT\" chainId:32 signer:32 expires:u64). Holds after ownerWaitBlocks"),
-                call(14, "notice", "chain", "change:(tag:u8 value) epoch:u64; from a seated operator. Tags: 0 firstGrantsADay:u32, 1 dailyLightsADay:u32, 2 botsDailyBudget:u128, 3 rakeSplit placesBps:u32 stakersBps:u32, 4 creditKeepPpb:u64, 5 boostExtraBps:u32"),
+                call(24, "admin", "chain", "op:u8 payload; 0 proposal:bytes, 1 approve proposalId:32, 2 cancel proposalId:32; direct genesis Ed25519 signer, nonce 0, mandatory until"),
                 call(10, "handoff", "chain", "handoff:bytes"),
                 call(20, "houseBet", "play", "game:u32 bets:count*(kind:u64 amount:u128); a casino book against the house (docs/build/HOUSE-API.md): game and kind from casino[].bets, each amount at least leastBet and a whole number of quantum, no kind twice; the node quotes it and the kernel admits it whole or refuses it whole; counted"),
                 call(23, "houseJoin", "play", "game:u32 hand:u64 bets:count*(kind:u64 amount:u128); a casino book that joins the signer's open hand at a game whose rounds are hands (Ridge: bets placed between rolls of a shooter's hand; no bonus bet, a Pass Line or Don't Pass only on a come-out), after the hand's first roll and before its end; checked, quoted, priced and admitted as houseBet is, with A1 and its long-shot rule judged over the hand's open books; its round takes every later roll of the hand; counted"),
@@ -586,6 +654,16 @@ pub fn schema() -> Json {
                     "35 houseFund amount:u128; voluntary ordinary MINE backing for the EDGE house vault, draining queued claims FIFO; general lane",
                     "36 fwdFund amount:u128; voluntary ordinary MINE backing for the NDF house vault, draining queued claims FIFO; general lane",
                     "37 fwdHouseOpen id:u64 side:u8 margin:u128 maxProfit:u128; opens a capped-exposure house-backed NDF obligation; general lane",
+                    "50 custody operation:u8 fields (MINE Token Standard v1)",
+                    "80 artListCurvePlus release:u32 serial:u32 premium:u128; trade lane",
+                    "81 spotClaimLpRewards asset:(0 Edge | 1 Biz business:32); trade lane",
+                    "82 gradCommitAsk asset:(0 Edge | 1 Biz business:32) commitHash:32 lockQty:u128; general lane",
+                    "83 gradRevealAsk asset:(0 Edge | 1 Biz business:32) askPrice:u128 qty:u128 salt:32; general lane",
+                    "84 memeOpenAuction ticker:text openingBidWei:u128; trade lane",
+                    "85 memeBid ticker:text bidWei:u128; trade lane",
+                    "86 memeFinalizeAuction ticker:text; trade lane",
+                    "87 memeTickerSwap ticker:text side:u8 amount:u128 minOut:u128; trade lane",
+                    "88 claimSeason1Points index:u32 amount:u128 proof:count*32; general lane",
                 ]
                 .into_iter()
                 .map(Json::from)
@@ -606,6 +684,7 @@ pub fn schema() -> Json {
                     "kr+kind:u8+account:32 -> a day's rake by account",
                     "kG -> the rule-bound MM rebalancing guard: window windowUsed totalActions totalVolumeMine ndfBuy ndfSell spotInventory venues",
                     "kg -> the kernel's globals",
+                    "kC+account:32 -> custody v1: policy, main quorum, pending proposals, and spend ledger",
                     "kb -> the house: cash retained allocation won paid queueDebt:u128 queueHead queueTail:u64 openProfit:u128 nextRound:u64 dayWon dayLost:u128 closed:u64 eligibleEdge issuedEdge index carry committed claimed:u128 games:u32 hour:u64 hourProfit:u128 status:u8",
                     "kQ+entry:u64 -> a waiting NDF house winner: account:32 owed:u128 round:u64",
                     "kO+id:u64 -> an open NDF house obligation: account:32 side:u8 contract:u32 margin:u128 maxProfit:u128 openedMs:u64",
@@ -638,6 +717,7 @@ pub fn schema() -> Json {
                     "T+r+account:32 -> a rating",
                     "T+g -> the table layer's counters",
                     "R -> the registry",
+                    "kS+asset:5+r+account:32 -> permissionless SPOT LP reward state",
                     "C -> the open key ceremony",
                     "S -> the recent seeds",
                     "H -> the head: height, term, view, time, queued chain inputs",

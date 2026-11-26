@@ -370,7 +370,7 @@ fn a_minutes_list_is_made_by_its_closing_block_from_finalized_claims_and_by_no_t
     assert_eq!(whys(&closing), ["mining/minute-closed", ""]);
     assert_eq!(landed(&closing), [(hour, in_hour, 3)]);
     let pool = sim.chain.kernel.params.minute_pool(hour);
-    assert_eq!(pool, 250 * MINE);
+    assert_eq!(pool, 1_250 * MINE / 20);
     let each = pool / 3;
     // An account that has passed a check holds its share at once, provisional. The new
     // account's share waits for its first check (decision 71).
@@ -742,13 +742,19 @@ fn scripted_miners_claim_are_picked_and_answer_and_one_that_did_not_work_loses_i
         .into_iter()
         .filter(|e| matches!(e, Effect::Mined { .. } | Effect::Voided { .. }))
         .collect();
+    let eq_credit = sim.chain.kernel.params.treasury_equal_credit;
+    let expected_treasury = if eq_credit {
+        shares[0] + shares[1]
+    } else {
+        0
+    };
     assert_eq!(
         mined,
         [
             &Effect::Mined {
                 epoch: hour,
                 miners: shares[0] + shares[1],
-                treasury: shares[0] + shares[1],
+                treasury: expected_treasury,
                 builders: match mined[0] {
                     Effect::Mined { builders, .. } => *builders,
                     _ => unreachable!(),
@@ -764,7 +770,7 @@ fn scripted_miners_claim_are_picked_and_answer_and_one_that_did_not_work_loses_i
         ]
     );
 
-    // What passed is mined by work, and the treasury is credited one for one.
+    // What passed is mined by work, and the treasury is credited one for one if enabled (D-497).
     let k = &sim.chain.kernel;
     let a = account(&sim, &old.id()).unwrap();
     assert_eq!((a.fresh, a.mine), (0, old_mined + shares[0]));
@@ -779,8 +785,13 @@ fn scripted_miners_claim_are_picked_and_answer_and_one_that_did_not_work_loses_i
     assert_eq!(k.supply.unchecked, 0);
     assert_eq!(k.mining.pending, 0);
     assert_eq!(k.supply.mined, supply.mined + shares[0] + shares[1]);
-    assert_eq!(k.supply.treasury_credit, k.supply.mined);
-    assert!(k.accounts[&treasury].mine > treasury_mine);
+    if eq_credit {
+        assert_eq!(k.supply.treasury_credit, k.supply.mined);
+        assert!(k.accounts[&treasury].mine > treasury_mine);
+    } else {
+        assert_eq!(k.supply.treasury_credit, 0);
+        assert_eq!(k.accounts[&treasury].mine, treasury_mine);
+    }
     assert_eq!(k.mining.next_epoch, hour + 1);
     mine_kernel::invariants::check_state(k).expect("the kernel's invariants hold");
 
@@ -971,44 +982,46 @@ fn a_notice_changes_a_parameter_at_its_epoch_and_no_sooner() {
     let mut sim = world(|_| {});
     sim.block(1_000, Vec::new());
     let epoch = |sim: &Sim| sim.chain.kernel.epoch;
-    let operator = sim.local.validator_key(0);
-    let player = sim.local.player_key(0);
-    let p = sim.chain.kernel.params.clone();
-    let week = 7 * p.day_epochs;
-    let notice = |change: Change, epoch: u64| Call::Notice { change, epoch };
-    let grants = Change::FirstGrantsADay(7);
-    let at = epoch(&sim) + week + 1;
-    // Only an operator that holds a place may announce, and not sooner than the notice the
-    // parameter needs: seven days for the count of grants, thirty for the rake's split.
-    let calls = vec![
-        (&player, notice(grants, at)),
-        (&operator, notice(grants, epoch(&sim) + week - 1)),
-        (
-            &operator,
-            notice(
-                Change::RakeSplit {
-                    places_bps: 60,
-                    stakers_bps: 40,
-                },
-                at,
-            ),
-        ),
-        (&operator, notice(grants, at)),
+    use mine_node::admin::{Call as AdminCall, Proposal, ADMIN_DELAY_MS};
+    let members = [
+        sim.local.admin_key(0),
+        sim.local.admin_key(1),
+        sim.local.admin_key(2),
     ];
-    let outcome = block(&mut sim, 1_000, calls);
-    assert_eq!(
-        whys(&outcome),
-        [
-            "node/not-seated",
-            "kernel/BadNotice",
-            "kernel/BadNotice",
-            ""
-        ]
+    let p = sim.chain.kernel.params.clone();
+    let at = epoch(&sim) + 7 * p.day_epochs + 1;
+    let proposal = Proposal {
+        serial: 0,
+        expires_ms: sim.time_ms + ADMIN_DELAY_MS,
+        action: mine_kernel::ChainInput::Notice {
+            change: Change::FirstGrantsADay(7),
+            epoch: at,
+        },
+        release: None,
+        emergency_reason: None,
+    };
+    let id = proposal.id();
+    let outcome = block(
+        &mut sim,
+        1_000,
+        vec![(
+            &members[0],
+            Call::Admin(AdminCall::Propose(Box::new(proposal))),
+        )],
     );
+    assert_eq!(whys(&outcome), [""]);
+    assert!(sim.chain.kernel.notices.is_empty());
+    let outcome = block(
+        &mut sim,
+        1_000,
+        vec![
+            (&members[0], Call::Admin(AdminCall::Approve(id))),
+            (&members[1], Call::Admin(AdminCall::Approve(id))),
+            (&members[2], Call::Admin(AdminCall::Approve(id))),
+        ],
+    );
+    assert_eq!(whys(&outcome), ["admin/duplicate-vote", "", ""]);
     assert_eq!(sim.chain.kernel.notices.len(), 1);
-    // The same notice again is refused while it waits.
-    let outcome = block(&mut sim, 1_000, vec![(&operator, notice(grants, at))]);
-    assert_eq!(whys(&outcome), ["node/notice-already-waiting"]);
     // The parameter stands until the epoch, and changes with it. The state read back from a
     // snapshot's bytes holds the notice while it waits and the new value after.
     while epoch(&sim) < at - 1 {
@@ -1030,7 +1043,7 @@ fn a_notice_changes_a_parameter_at_its_epoch_and_no_sooner() {
 }
 
 #[test]
-fn a_notice_is_taken_only_from_a_project_place_while_the_project_runs_alone() {
+fn a_bare_notice_is_refused_across_registry_stages() {
     let mut sim = world(|_| {});
     // The test sets the stage by hand, which no block does: the root kept block by block
     // is not compared here.
@@ -1042,13 +1055,13 @@ fn a_notice_is_taken_only_from_a_project_place_while_the_project_runs_alone() {
         change: Change::FirstGrantsADay(n),
         epoch: at,
     };
-    // From the shared key on a notice needs the places' vote, which is not built: refused.
+    // An operator cannot use the historical call at any registry stage.
     sim.chain.registry.stage = Stage::SharedKey;
     let outcome = block(&mut sim, 1_000, vec![(&operator, notice(5))]);
-    assert_eq!(whys(&outcome), ["node/notice-needs-a-vote"]);
+    assert_eq!(whys(&outcome), ["admin/queue-required"]);
     sim.chain.registry.stage = Stage::Home;
     let outcome = block(&mut sim, 1_000, vec![(&operator, notice(5))]);
-    assert_eq!(whys(&outcome), [""]);
+    assert_eq!(whys(&outcome), ["admin/queue-required"]);
     // Mining is not gated by the stage: a claim is taken at every stage, since no operator
     // asserts anything about it.
     sim.chain.registry.stage = Stage::Open;

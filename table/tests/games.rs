@@ -4,7 +4,7 @@
 mod common;
 use common::*;
 use mine_core::{keccak256, Action, Json};
-use mine_kernel::{AccountId, Payee, TxBody, MINE};
+use mine_kernel::{AccountId, Payee, TxBody};
 use mine_table::games::{
     game, SKILL_CRAPS, SKILL_DRAGON_TIGER, SKILL_HOLD_THE_LINE, SKILL_ROULETTE, SKILL_THE_WELL,
 };
@@ -78,7 +78,13 @@ fn grant(sim: &mut Sim, who: AccountId) {
             },
         )],
     );
-    assert_eq!(sim.kernel.accounts[&who].bound, 20 * MINE);
+    assert_eq!(sim.kernel.accounts[&who].mine, sim.kernel.grant(false));
+    {
+        let acct = sim.kernel.accounts.get_mut(&who).unwrap();
+        acct.bound += acct.mine;
+        acct.mine = 0;
+    }
+    assert_eq!(sim.kernel.accounts[&who].bound, sim.kernel.grant(false));
 }
 
 #[test]

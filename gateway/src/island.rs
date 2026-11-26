@@ -116,11 +116,16 @@ pub fn standing(s: &State) -> Json {
         }
         players += 1;
         let stake = s.stakes.get(id).copied().unwrap_or_default();
-        if stake.staked > 0 {
+        let ve_mine = s
+            .ve_locks
+            .get(&(mine_kernel::StakeToken::Mine, *id))
+            .map_or(0, |l| l.amount);
+        let staked_total = stake.staked.saturating_add(ve_mine);
+        if staked_total > 0 {
             stakers += 1;
-            staked = staked.saturating_add(stake.staked);
+            staked = staked.saturating_add(staked_total);
         }
-        let all = [a.mine, a.bound, stake.staked, stake.leaving]
+        let all = [a.mine, a.bound, stake.staked, stake.leaving, ve_mine]
             .iter()
             .fold(0u128, |sum, v| sum.saturating_add(*v));
         if all > 0 {

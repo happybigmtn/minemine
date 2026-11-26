@@ -31,14 +31,37 @@ pub type Seed = vrf::Seed<MinSig>;
 /// An account's or an operator's key.
 pub type Key = [u8; 32];
 
-/// The namespace consensus signs under.
+/// The base namespace consensus signs under.
+///
+/// Production certificates bind this prefix to `chain_id` via [`consensus_namespace_for`],
+/// preventing cross-fork BLS finality certificate replay if validator keys are ever reused.
 pub const CONSENSUS_NAMESPACE: &[u8] = b"DRAUPNIR_CONSENSUS";
+
+/// Compute the chain-bound consensus signing namespace (`DRAUPNIR_CONSENSUS || 0x00 || chain_id`).
+#[must_use]
+pub fn consensus_namespace_for(chain_id: &Hash) -> Vec<u8> {
+    let mut out = Vec::with_capacity(CONSENSUS_NAMESPACE.len() + 1 + 32);
+    out.extend_from_slice(CONSENSUS_NAMESPACE);
+    out.push(0x00);
+    out.extend_from_slice(chain_id);
+    out
+}
+
 /// The namespace a transaction is signed under.
 pub const TX_NAMESPACE: &[u8] = b"DRAUPNIR_TX";
 /// The namespace of the peer-to-peer network.
 pub const P2P_NAMESPACE: &[u8] = b"DRAUPNIR_P2P";
 /// The most bytes a block may be.
 pub const MAX_BLOCK_BYTES: usize = 1024 * 1024;
+/// Fixed encoded byte overhead of a block with zero seeds and zero transactions:
+/// `chain_id` (32) + `fork_epoch` (4) + `parent` (32) + 5 `u64` fields (40) + `leader` (32) +
+/// `seeds.len()` (4) + `state_root` (32) + `events_root` (32) + `outbox_root` (32) +
+/// `txs.len()` (4).
+pub const MIN_BLOCK_HEADER_BYTES: usize = 32 + 4 + 32 + 8 * 5 + 32 + 4 + 32 + 32 + 32 + 4;
+/// Default block byte overhead reserved by [`crate::mempool::Mempool::pick`] when the caller does
+/// not supply the exact seed list: [`MIN_BLOCK_HEADER_BYTES`] plus one `MinSig` VRF seed
+/// (4-byte length prefix + 16-byte `Round` + 48-byte `G1` signature).
+pub const DEFAULT_BLOCK_OVERHEAD: usize = MIN_BLOCK_HEADER_BYTES + 4 + 16 + 48;
 /// The most transactions of the chain's own lane (registry, ceremony, delay results) in a block.
 pub const CHAIN_LANE: usize = 64;
 
@@ -49,17 +72,20 @@ pub const SESSION_MARK: u8 = 0x20;
 
 /// The byte that says a transaction carries the last height it may land at, where a call's tag
 /// would be, after a session key or an owner's proof: the height's 8 bytes follow, and then the
-/// call. No call has this tag. Mandatory and bounded by [`MAX_TX_LIFE_BLOCKS`] on all money-moving
-/// and ownership-changing calls (`AUD-12`, `OPEN.md` #62).
+/// call. No call has this tag. Mandatory and bounded by [`Call::max_life_blocks`] on all
+/// money-moving and ownership-changing calls (`AUD-12`, `OPEN.md` #62, D-505).
 pub const UNTIL_MARK: u8 = 0x22;
 
-/// Maximum future block horizon (`until - height`) permitted on money-moving and ownership calls
-/// (`AUD-12`). At 200 ms/block, 1,500 blocks ≈ 5 minutes: bounds delayed gateway replay while
-/// fitting interactive browser/passkey signing (`TX_LIFE_BLOCKS = 100`, `PLAY_LIFE_BLOCKS = 30`),
-/// session-key transactions, and multi-minute table buy-ins. Non-money-moving calls such as
-/// `Call::Answer` (`proof-relay` presigned mining bundles spanning a 20-minute proving window)
-/// and `Call::Play` (poker/table actions) do not require `UNTIL_MARK`.
+/// Maximum future block horizon (`until - height`) permitted on market/bet/interactive calls
+/// (`AUD-12`). At 200 ms/block, 1,500 blocks ≈ 5 minutes.
 pub const MAX_TX_LIFE_BLOCKS: u64 = 1_500;
+
+/// Minimum recommended institutional MPC/HSM transaction horizon (15 minutes at 200 ms/block).
+pub const MIN_INSTITUTIONAL_TX_LIFE_BLOCKS: u64 = 4_500;
+
+/// Maximum future block horizon (`until - height`) permitted on institutional/governance calls
+/// (`Transfer`, `TransferAsset`, `Custody`, `Admin`): 24 hours at 200 ms/block (D-505).
+pub const MAX_INSTITUTIONAL_TX_LIFE_BLOCKS: u64 = 432_000;
 
 /// The fewest bytes a transaction is: signer, nonce, a one-byte call and the signature.
 pub const MIN_TX_BYTES: usize = 32 + 8 + 1 + 64;
@@ -211,13 +237,15 @@ pub enum Call {
     /// (`docs/build/HOUSE-API.md`, "The social layer"). It moves no money and carries nonce 0.
     HouseGlow(mine_house::HouseGlow),
     /// A change of one of the parameters a notice can change, announced for an epoch (GDD 10.6).
-    /// Sent by a seated operator; the kernel holds it to the notice the parameter needs.
+    /// Historical wire form. Current validators refuse it and take admin votes instead.
     Notice {
         /// What changes.
         change: Change,
         /// The epoch from which it holds.
         epoch: u64,
     },
+    /// A direct vote in the public administration queue.
+    Admin(crate::admin::Call),
 }
 
 /// The lane of block space a call belongs to (GDD 10.2; `docs/build/KERNEL.md`, section 6).
@@ -252,13 +280,31 @@ impl Call {
         }
     }
 
+    /// Maximum future block horizon (`until - height`) allowed for this call (`AUD-12` / D-505).
+    /// Interactive bets/markets stay at [`MAX_TX_LIFE_BLOCKS`] (~5 min), while institutional
+    /// `Transfer`, `Custody`, and `Admin` calls permit up to [`MAX_INSTITUTIONAL_TX_LIFE_BLOCKS`]
+    /// (~24 h) so MPC/HSM signing quorums never expire mid-approval.
+    #[must_use]
+    pub fn max_life_blocks(&self) -> u64 {
+        match self {
+            Call::Admin(_) | Call::Kernel(TxBody::Custody(_) | TxBody::Transfer { .. }) => {
+                MAX_INSTITUTIONAL_TX_LIFE_BLOCKS
+            }
+            _ => MAX_TX_LIFE_BLOCKS,
+        }
+    }
+
     /// Whether this call moves money or changes account ownership/keys and therefore MUST carry
-    /// a bounded [`UNTIL_MARK`] expiry height (`height <= until <= height + MAX_TX_LIFE_BLOCKS`)
+    /// a bounded [`UNTIL_MARK`] expiry height (`height <= until <= height + self.max_life_blocks()`)
     /// under consensus (`AUD-12`).
     pub fn requires_until(&self) -> bool {
         matches!(
             self,
-            Call::Kernel(_) | Call::Enter { .. } | Call::AddOwner { .. } | Call::HouseBet(_)
+            Call::Kernel(_)
+                | Call::Enter { .. }
+                | Call::AddOwner { .. }
+                | Call::HouseBet(_)
+                | Call::Admin(_)
         )
     }
 
@@ -278,6 +324,7 @@ impl Call {
                 | Call::First { .. }
                 | Call::Beacon { .. }
                 | Call::Notice { .. }
+                | Call::Admin(_)
         )
     }
 
@@ -479,6 +526,10 @@ impl Call {
                 kcodec::write_change(w, change);
                 w.u64(*epoch);
             }
+            Call::Admin(call) => {
+                w.u8(24);
+                call.write(w);
+            }
         }
     }
 
@@ -623,6 +674,7 @@ impl Call {
                 change: kcodec::read_change(r)?,
                 epoch: r.u64()?,
             },
+            24 => Call::Admin(crate::admin::Call::read(r)?),
             _ => return None,
         })
     }
@@ -703,7 +755,7 @@ impl Tx {
     /// Validate the transaction's `until` expiry against `height` (`AUD-12`).
     ///
     /// Money-moving and ownership calls (`Call::requires_until`) MUST carry `UNTIL_MARK` with
-    /// `height <= until <= height + MAX_TX_LIFE_BLOCKS`. Other calls (`Call::Claim`,
+    /// `height <= until <= height + self.call.max_life_blocks()`. Other calls (`Call::Claim`,
     /// `Call::Answer`, `Call::First`, `Call::Beacon`, `Call::Play`, `Call::HouseAct`,
     /// `Call::HouseGlow`, `Call::Delay`, and operator governance) may omit `until`, and expire
     /// if `until` is set and `height > until`.
@@ -711,7 +763,8 @@ impl Tx {
         match self.until {
             Some(u) if height > u => Err("node/expired"),
             Some(u)
-                if self.call.requires_until() && u > height.saturating_add(MAX_TX_LIFE_BLOCKS) =>
+                if self.call.requires_until()
+                    && u > height.saturating_add(self.call.max_life_blocks()) =>
             {
                 Err("node/until-too-far")
             }
@@ -1209,9 +1262,164 @@ pub fn seed_id(seed: &Seed) -> SeedId {
     }
 }
 
-/// A block.
+/// Compact fixed-size `BlockHeader` v1 (300 bytes, big-endian), certified by Simplex BLS12-381
+/// `MinSig` (D-505). Mobile light clients and future EIP-2537 L1 verifiers validate this compact
+/// header directly without downloading full transaction bodies.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlockHeader {
+    /// Chain identifier (domain-separates forks).
+    pub chain_id: Hash,
+    /// Monotonic fork epoch (0 at mainnet genesis; +1 per balance-preserving regenesis).
+    pub fork_epoch: u32,
+    /// The digest of the block before it.
+    pub parent: Digest,
+    /// Its height: the parent's plus one.
+    pub height: u64,
+    /// The term it was made in.
+    pub term: u64,
+    /// The consensus view it was proposed in.
+    pub view: u64,
+    /// The parent's view if the parent is of the same term; 0 for a term's first block.
+    pub parent_view: u64,
+    /// The proposer's clock in milliseconds since the Unix epoch.
+    pub timestamp: u64,
+    /// The proposer.
+    pub leader: Key,
+    /// Canonical Keccak-256 Merkle commitment over `Block::txs`.
+    pub txs_root: Hash,
+    /// Canonical Keccak-256 Merkle commitment over `Block::seeds`.
+    pub seeds_root: Hash,
+    /// The state root after this block.
+    pub state_root: Hash,
+    /// Canonical Keccak-256 Merkle root over deterministic block events/effects (`events_root`).
+    pub events_root: Hash,
+    /// Canonical Keccak-256 Merkle root over L1 bridge outbox withdrawals (`[0; 32]` while gated off).
+    pub outbox_root: Hash,
+}
+
+/// Exact encoded byte length of [`BlockHeader`] v1 (`300` bytes).
+pub const BLOCK_HEADER_V1_BYTES: usize = 300;
+
+impl BlockHeader {
+    /// Encode this header in canonical fixed big-endian layout (`300` bytes).
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = Writer::default();
+        w.fixed(&self.chain_id);
+        w.u32(self.fork_epoch);
+        w.fixed(self.parent.as_ref());
+        w.u64(self.height);
+        w.u64(self.term);
+        w.u64(self.view);
+        w.u64(self.parent_view);
+        w.u64(self.timestamp);
+        w.fixed(&self.leader);
+        w.fixed(&self.txs_root);
+        w.fixed(&self.seeds_root);
+        w.fixed(&self.state_root);
+        w.fixed(&self.events_root);
+        w.fixed(&self.outbox_root);
+        debug_assert_eq!(w.0.len(), BLOCK_HEADER_V1_BYTES);
+        w.0
+    }
+
+    /// Decode a canonical `300`-byte `BlockHeader` v1.
+    #[must_use]
+    pub fn decode(data: &[u8]) -> Option<Self> {
+        if data.len() != BLOCK_HEADER_V1_BYTES {
+            return None;
+        }
+        let mut r = Reader::new(data);
+        let chain_id = r.arr()?;
+        let fork_epoch = r.u32()?;
+        let parent = dec::<Digest>(r.fixed(32)?)?;
+        let height = r.u64()?;
+        let term = r.u64()?;
+        let view = r.u64()?;
+        let parent_view = r.u64()?;
+        let timestamp = r.u64()?;
+        let leader = r.arr()?;
+        let txs_root = r.arr()?;
+        let seeds_root = r.arr()?;
+        let state_root = r.arr()?;
+        let events_root = r.arr()?;
+        let outbox_root = r.arr()?;
+        r.done().then_some(Self {
+            chain_id,
+            fork_epoch,
+            parent,
+            height,
+            term,
+            view,
+            parent_view,
+            timestamp,
+            leader,
+            txs_root,
+            seeds_root,
+            state_root,
+            events_root,
+            outbox_root,
+        })
+    }
+
+    /// The canonical block digest (`SHA-256` of [`Self::encode`]), certified by BLS finality QCs.
+    #[must_use]
+    pub fn digest(&self) -> Digest {
+        Sha256::hash(&[&self.encode()])
+    }
+}
+
+/// Compute a balanced binary Keccak-256 Merkle root over a sequence of leaf hashes.
+#[must_use]
+pub fn merkle_root_hashes(leaves: &[Hash]) -> Hash {
+    if leaves.is_empty() {
+        return [0u8; 32];
+    }
+    let width = leaves.len().next_power_of_two();
+    let mut level = Vec::with_capacity(width);
+    level.extend_from_slice(leaves);
+    level.resize(width, [0u8; 32]);
+    while level.len() > 1 {
+        let mut next = Vec::with_capacity(level.len() / 2);
+        for pair in level.chunks_exact(2) {
+            let mut buf = [0u8; 65];
+            buf[0] = 0x01;
+            buf[1..33].copy_from_slice(&pair[0]);
+            buf[33..65].copy_from_slice(&pair[1]);
+            next.push(mine_core::keccak256(&buf));
+        }
+        level = next;
+    }
+    level[0]
+}
+
+/// Canonical Keccak-256 root over a block's ordered transactions.
+#[must_use]
+pub fn compute_txs_root(txs: &[Tx]) -> Hash {
+    let leaves: Vec<Hash> = txs
+        .iter()
+        .map(|tx| mine_core::keccak256(&tx.encode()))
+        .collect();
+    merkle_root_hashes(&leaves)
+}
+
+/// Canonical Keccak-256 root over a block's ordered consensus VRF seeds.
+#[must_use]
+pub fn compute_seeds_root(seeds: &[Seed]) -> Hash {
+    let leaves: Vec<Hash> = seeds
+        .iter()
+        .map(|s| mine_core::keccak256(s.encode().as_ref()))
+        .collect();
+    merkle_root_hashes(&leaves)
+}
+
+/// A block (header commitments + seeds + transactions).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Block {
+    /// Chain identifier committed in [`BlockHeader`].
+    pub chain_id: Hash,
+    /// Fork epoch committed in [`BlockHeader`].
+    pub fork_epoch: u32,
     /// The digest of the block before it.
     pub parent: Digest,
     /// Its height: the parent's plus one.
@@ -1230,14 +1438,51 @@ pub struct Block {
     pub seeds: Vec<Seed>,
     /// The state root after this block.
     pub state_root: Hash,
+    /// Canonical Merkle root over the deterministic events/effects emitted by this block.
+    pub events_root: Hash,
+    /// Canonical Merkle root over L1 bridge outbox items (`[0; 32]` while bridge is disabled).
+    pub outbox_root: Hash,
     /// The transactions, in the order they are applied.
     pub txs: Vec<Tx>,
 }
 
 impl Block {
+    /// Derive the compact 300-byte [`BlockHeader`] v1 for this block.
+    #[must_use]
+    pub fn header(&self) -> BlockHeader {
+        BlockHeader {
+            chain_id: self.chain_id,
+            fork_epoch: self.fork_epoch,
+            parent: self.parent,
+            height: self.height,
+            term: self.term,
+            view: self.view,
+            parent_view: self.parent_view,
+            timestamp: self.timestamp,
+            leader: self.leader,
+            txs_root: compute_txs_root(&self.txs),
+            seeds_root: compute_seeds_root(&self.seeds),
+            state_root: self.state_root,
+            events_root: self.events_root,
+            outbox_root: self.outbox_root,
+        }
+    }
+
+    /// Exact encoded byte length of a block header carrying `seeds` and zero transactions.
+    #[must_use]
+    pub fn header_encoded_len(seeds: &[Seed]) -> usize {
+        let mut len = MIN_BLOCK_HEADER_BYTES;
+        for seed in seeds {
+            len = len.saturating_add(4 + seed.encode().len());
+        }
+        len
+    }
+
     /// The block's bytes.
     pub fn encode(&self) -> Vec<u8> {
         let mut w = Writer::default();
+        w.fixed(&self.chain_id);
+        w.u32(self.fork_epoch);
         w.fixed(self.parent.as_ref());
         w.u64(self.height);
         w.u64(self.term);
@@ -1250,6 +1495,8 @@ impl Block {
             w.bytes(&seed.encode());
         }
         w.fixed(&self.state_root);
+        w.fixed(&self.events_root);
+        w.fixed(&self.outbox_root);
         w.count(self.txs.len());
         for tx in &self.txs {
             tx.write(&mut w);
@@ -1263,6 +1510,8 @@ impl Block {
             return None;
         }
         let mut r = Reader::new(data);
+        let chain_id = r.arr()?;
+        let fork_epoch = r.u32()?;
         let parent = dec::<Digest>(r.fixed(32)?)?;
         let height = r.u64()?;
         let term = r.u64()?;
@@ -1278,12 +1527,16 @@ impl Block {
             seeds.push(dec::<Seed>(r.bytes()?)?);
         }
         let state_root = r.arr()?;
+        let events_root = r.arr()?;
+        let outbox_root = r.arr()?;
         let n = r.count_of(MIN_TX_BYTES)?;
         let mut txs = Vec::new();
         for _ in 0..n {
             txs.push(Tx::read(&mut r)?);
         }
         let block = Block {
+            chain_id,
+            fork_epoch,
             parent,
             height,
             term,
@@ -1293,13 +1546,59 @@ impl Block {
             leader,
             seeds,
             state_root,
+            events_root,
+            outbox_root,
             txs,
         };
         (r.done() && block.encode() == data).then_some(block)
     }
 
-    /// The block's digest: the hash of its bytes.
+    /// The block's digest: equal to [`BlockHeader::digest`] so compact header clients and full
+    /// validators certify the exact same 32-byte digest.
     pub fn digest(&self) -> Digest {
-        Sha256::hash(&[&self.encode()])
+        self.header().digest()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mine_kernel::{custody, AccountId};
+
+    fn unsigned_tx(call: Call, until: u64) -> Tx {
+        Tx {
+            signer: [1; 32],
+            session: None,
+            owner: None,
+            nonce: 0,
+            until: Some(until),
+            call,
+            signature: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn institutional_calls_use_the_extended_until_horizon() {
+        let height = 100;
+        let until = height + MIN_INSTITUTIONAL_TX_LIFE_BLOCKS;
+        let custody_call = Call::Kernel(TxBody::Custody(custody::Call::Approve(
+            custody::ProposalId {
+                account: AccountId([2; 32]),
+                slot: custody::Slot::Main,
+                nonce: 0,
+                digest: [3; 32],
+            },
+        )));
+        assert!(unsigned_tx(custody_call, until).check_until(height).is_ok());
+
+        let house_bet = Call::HouseBet(mine_house::HouseBet {
+            game: GameId(1),
+            bets: vec![mine_house::Bet { kind: 1, amount: 1 }],
+            hand: None,
+        });
+        assert_eq!(
+            unsigned_tx(house_bet, until).check_until(height),
+            Err("node/until-too-far")
+        );
     }
 }

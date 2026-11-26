@@ -97,10 +97,9 @@ fn eight_seats_play_a_heat_and_only_the_kernel_moves_money() {
     let table = seat(&mut sim, &keys, 0);
     let start = sim.chain.tables.clock;
     // The pool is in the kernel, and the table layer holds no money of its own.
-    assert_eq!(
-        sim.chain.kernel.tables.values().next().unwrap().pool,
-        8 * MINE
-    );
+    let buy_in = sim.chain.kernel.params.tiers[0];
+    let pool = 8 * buy_in;
+    assert_eq!(sim.chain.kernel.tables.values().next().unwrap().pool, pool);
     let seats: Vec<_> = keys.iter().map(|k| (k, 0)).collect();
     let outcomes = sim.play_out(table, &seats);
 
@@ -112,7 +111,7 @@ fn eight_seats_play_a_heat_and_only_the_kernel_moves_money() {
             _ => None,
         })
         .expect("the heat settled");
-    assert_eq!(split.iter().sum::<u128>(), 8 * MINE * 98 / 100);
+    assert_eq!(split.iter().sum::<u128>(), pool * 98 / 100);
     let after: Vec<u128> = keys.iter().map(|k| mine_of(&sim, k)).collect();
     let net: i128 = after
         .iter()
@@ -121,7 +120,7 @@ fn eight_seats_play_a_heat_and_only_the_kernel_moves_money() {
         .sum();
     assert_eq!(
         net,
-        -((8 * MINE * 2 / 100) as i128),
+        -((pool * 2 / 100) as i128),
         "the seats lost exactly the rake"
     );
     // Supply: what exists and what was burned is what there was.
@@ -144,11 +143,12 @@ fn eight_seats_play_a_heat_and_only_the_kernel_moves_money() {
     assert_eq!(sim.chain.tables.tables().count(), 0);
     let played = &sim.chain.kernel.revenue.played_today;
     assert_eq!(played.len(), 8);
-    assert!(keys.iter().all(|k| played[&account(k)] == MINE));
+    assert!(keys.iter().all(|k| played[&account(k)] == buy_in));
     // Beside them, mining's own: a leaf for each minute that opened while the heat ran, and
     // for the hour (`docs/build/MINING-CHAIN.md`). They leave when the hour is made final.
     let opened = sim.chain.mining.leaves().len() as u64 - mining;
-    assert_eq!(sim.chain.leaf_count(), leaves + 8 + opened);
+    let ve_pools = sim.chain.kernel.ve_pools.len() as u64;
+    assert_eq!(sim.chain.leaf_count(), leaves + 8 + opened + ve_pools);
 }
 
 #[test]
@@ -359,9 +359,10 @@ fn a_buy_in_that_gets_no_seat_is_released_in_full() {
     let mut sim = sim(4);
     let lone = sim.local.player_key(0);
     let before = mine_of(&sim, &lone);
+    let buy_in = sim.chain.kernel.params.tiers[0];
     let txs = sim.sign(vec![(&lone, sim.enter(&lone, 0, 0))]);
     sim.block(200, txs);
-    assert_eq!(mine_of(&sim, &lone), before - MINE);
+    assert_eq!(mine_of(&sim, &lone), before - buy_in);
     assert_eq!(sim.chain.kernel.holds.len(), 1);
     // The lowest tier: three waits of a minute.
     let mut released = false;
@@ -415,11 +416,11 @@ fn nothing_is_free_to_create_and_a_seat_may_leave_before_the_start() {
     let leaves = sim.chain.leaf_count();
     let a = sim.local.player_key(0);
     let stranger = account(&sim.local.newcomer_key(5));
-    // A transfer that would create an account with less than 1 MINE is refused.
+    // An account needs the configured minimum before it can receive its first transfer.
     let small = Call::Kernel(TxBody::Transfer {
         to: stranger,
         asset: Asset::Mine,
-        amount: MINE / 2,
+        amount: sim.chain.kernel.params.min_new_account - 1,
         tag: 0,
     });
     let txs = sim.sign(vec![(&a, small)]);
@@ -491,9 +492,15 @@ fn a_newcomer_with_bound_mine_starts_at_once_at_a_table_the_bots_keep_waiting() 
     let txs = sim.sign(vec![(&faucet, grant)]);
     assert!(sim.block(200, txs).receipts[0].ok);
     assert_eq!(
-        sim.chain.kernel.accounts[&account(&newcomer)].bound,
-        20 * MINE
+        sim.chain.kernel.accounts[&account(&newcomer)].mine,
+        sim.chain.kernel.params.first_grant
     );
+    // Move the starter grant into legacy `bound` to verify the bound-MINE waiting-table path.
+    {
+        let acct = sim.chain.kernel.accounts.get_mut(&account(&newcomer)).unwrap();
+        acct.bound += acct.mine;
+        acct.mine = 0;
+    }
     let txs = sim.sign(vec![(&newcomer, sim.enter(&newcomer, 0, 0))]);
     assert!(sim.block(200, txs).receipts[0].ok);
     // The very next block seats it with the seven bots.

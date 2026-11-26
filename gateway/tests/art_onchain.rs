@@ -9,7 +9,7 @@ use commonware_consensus::{
 };
 use commonware_cryptography::Signer as _;
 use commonware_parallel::Sequential;
-use commonware_utils::non_empty;
+use commonware_utils::{channel::mpsc, non_empty};
 use mine_core::{parse_hex, Json};
 use mine_gateway::{
     hub::{Hub, Quotas, Subscription},
@@ -17,25 +17,24 @@ use mine_gateway::{
     ws::WebLimits,
 };
 use mine_kernel::art::{
-    art_pool_manifest, ArtAdmin, ArtDependencySpec, ArtReleaseScriptSpec, ArtReleaseSpec,
-    ART_BUNDLE_FORMAT_RSARTB01, ART_BUSINESS_ID, ART_COMPRESSION_NONE, CURVE_RATIONAL_SIGMOID,
-    DEFAULT_ARTIST_BURN_BPS, DEFAULT_ARTIST_MINT_BPS, DEFAULT_ARTIST_SECONDARY_BPS,
-    DEFAULT_BURN_FEE_BPS, DEFAULT_MINT_FEE_BPS, DEFAULT_SECONDARY_FEE_BPS, MAX_ART_CHUNK_BYTES,
-    RELEASE1_MAX_ACTIVE, RELEASE1_MAX_MINTS, SIGMOID_HILL_N, SIGMOID_MIDPOINT_RELEASE1,
+    ArtAdmin, ArtDependencySpec, ArtReleaseScriptSpec, ArtReleaseSpec, ART_BUNDLE_FORMAT_RSARTB01,
+    ART_BUSINESS_ID, ART_COMPRESSION_NONE, CURVE_RATIONAL_SIGMOID, DEFAULT_ARTIST_BURN_BPS,
+    DEFAULT_ARTIST_MINT_BPS, DEFAULT_ARTIST_SECONDARY_BPS, DEFAULT_BURN_FEE_BPS,
+    DEFAULT_MINT_FEE_BPS, DEFAULT_SECONDARY_FEE_BPS, MAX_ART_CHUNK_BYTES, RELEASE1_MAX_ACTIVE,
+    RELEASE1_MAX_MINTS, SIGMOID_HILL_N, SIGMOID_MIDPOINT_RELEASE1,
 };
 use mine_kernel::art_hash::{blake3_256, rsartb01_manifest_hashes, sha256, RSARTB01_MAGIC};
-use mine_kernel::biz::{GatesEvidence, PoolAdmin};
 use mine_kernel::{AccountId, ChainInput, Item, Refusal, TxBody, MINE};
 use mine_node::{
-    app::{Published, Sink},
+    app::{Mailbox, Msg, Published, Sink},
     codec::Reader,
     exec::{
         art_dependency_key, art_release_key, art_release_script_chunk_key, art_release_script_key,
-        art_token_key, decode_chain_input,
+        art_token_key, decode_chain_input, markets::MarketLaunch,
     },
     local::Local,
     sim::Sim,
-    types::{Block, Call, Digest, Scheme, CONSENSUS_NAMESPACE},
+    types::{Block, Call, Digest, Scheme, Tx},
 };
 use std::{
     fs,
@@ -50,7 +49,8 @@ use std::{
 fn local() -> Local {
     Local {
         validators: 4,
-        players: 8,
+        // Both tests mint from player zero. Keep the V2 bootstrap credit with that buyer.
+        players: 1,
         base_port: 0,
         start_ms: 1_800_000_000_000,
         tick_ms: 60_000,
@@ -64,12 +64,17 @@ fn local() -> Local {
 }
 
 fn signers(local: &Local) -> Vec<Scheme> {
+    signers_for(local, &local.genesis().chain_id())
+}
+
+fn signers_for(local: &Local, chain_id: &[u8; 32]) -> Vec<Scheme> {
     let (output, shares) = local.deal();
+    let ns = mine_node::types::consensus_namespace_for(chain_id);
     shares
         .into_iter()
         .map(|(_, share)| {
             Scheme::signer(
-                CONSENSUS_NAMESPACE,
+                &ns,
                 local.validator_set(),
                 output.public().clone(),
                 share,
@@ -90,6 +95,34 @@ fn certify(signers: &[Scheme], n: usize, block: &Block) -> Vec<u8> {
         .expect("quorum certifies")
         .encode()
         .to_vec()
+}
+
+fn submit(hub: &Hub, tx: &Tx) -> Tx {
+    let (sender, mut inbox) = mpsc::unbounded_channel::<Msg>();
+    hub.connect(Mailbox(sender));
+    let ack = hub
+        .answer(
+            &Json::obj([
+                ("t", Json::from("submit")),
+                ("tx", Json::from(mine_core::hex(&tx.encode()))),
+            ]),
+            &Mutex::new(Subscription::default()),
+            &mut Quotas::new(Instant::now()),
+            Instant::now(),
+        )
+        .expect("submission response");
+    assert_eq!(
+        ack.get("t").and_then(Json::as_str),
+        Some("submitted"),
+        "{ack:?}"
+    );
+    let Msg::Tx { bytes, .. } = inbox
+        .try_recv()
+        .expect("the gateway queued the transaction")
+    else {
+        panic!("unexpected gateway message");
+    };
+    Tx::decode(&bytes).expect("decode the queued transaction")
 }
 
 fn http_get(addr: SocketAddr, path: &str) -> (u16, String) {
@@ -207,31 +240,8 @@ fn art_release1_bundle_roundtrips_onchain_through_gateway_with_merkle_proofs() {
     let artist = AccountId([9; 32]);
     let buyer_sk = sim.local.player_key(0);
     let buyer = AccountId(mine_node::types::key_of(&buyer_sk.public_key()));
+    // ART_BUSINESS_ID is already active at genesis from Day-0 SPOT launch.
     let mut admin_items = vec![
-        Item::Chain(ChainInput::PoolAdmin {
-            business: ART_BUSINESS_ID,
-            call: Box::new(PoolAdmin::Propose {
-                manifest: {
-                    let mut m = art_pool_manifest(artist);
-                    m.distribution_rule.min_sharing = 1;
-                    m
-                },
-            }),
-        }),
-        Item::Chain(ChainInput::PoolAdmin {
-            business: ART_BUSINESS_ID,
-            call: Box::new(PoolAdmin::Qualify {
-                gates: GatesEvidence {
-                    solvency: [1; 32],
-                    product_risk: [2; 32],
-                    authority: [3; 32],
-                },
-            }),
-        }),
-        Item::Chain(ChainInput::PoolAdmin {
-            business: ART_BUSINESS_ID,
-            call: Box::new(PoolAdmin::Activate),
-        }),
         Item::Chain(ChainInput::ArtAdmin {
             call: ArtAdmin::AdmitRelease {
                 spec: Box::new(ArtReleaseSpec {
@@ -507,7 +517,7 @@ fn art_release1_bundle_roundtrips_onchain_through_gateway_with_merkle_proofs() {
 }
 
 #[test]
-fn art_release1_admit_script_wire_decodes_and_executes_on_local_sim_chain() {
+fn art_release1_opens_at_genesis_and_mints_through_the_gateway() {
     let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let script_path = repo_root.join("ops/art/release1-admit.sh");
     if !script_path.exists() {
@@ -516,7 +526,6 @@ fn art_release1_admit_script_wire_decodes_and_executes_on_local_sim_chain() {
 
     // 1. Verify both compression modes emitted by ops/art/release1-admit.sh decode cleanly
     //    through `mine_node::exec::decode_chain_input` with zero trailing bytes.
-    let mut primary_inputs: Vec<ChainInput> = Vec::new();
     let mut expected_code_b3 = String::new();
     for compression in ["none", "gzip"] {
         let out = Command::new("bash")
@@ -542,14 +551,16 @@ fn art_release1_admit_script_wire_decodes_and_executes_on_local_sim_chain() {
             .get("sequence")
             .and_then(Json::as_arr)
             .expect("sequence array");
-        assert!(seq.len() >= 4, "expected admit + register + >=1 chunk + seal");
+        assert!(
+            seq.len() >= 4,
+            "expected admit + register + >=1 chunk + seal"
+        );
         let code_b3 = parsed
             .get("hashes")
             .and_then(|h| h.get("codeHashBlake3"))
             .and_then(Json::as_str)
             .expect("codeHashBlake3")
             .to_owned();
-        let mut decoded = Vec::with_capacity(seq.len());
         for entry in seq {
             let wire_hex = entry
                 .get("chainInputHex")
@@ -562,67 +573,46 @@ fn art_release1_admit_script_wire_decodes_and_executes_on_local_sim_chain() {
             };
             let wire = parse_hex(&wire_prefixed).expect("valid hex wire bytes");
             let mut reader = Reader::new(&wire);
-            let ci = decode_chain_input(&mut reader).expect("decode ChainInput::ArtAdmin");
+            assert!(matches!(
+                decode_chain_input(&mut reader),
+                Some(ChainInput::ArtAdmin { .. })
+            ));
             assert!(reader.done(), "zero trailing bytes after ChainInput decode");
-            decoded.push(ci);
         }
         if compression == "none" {
-            primary_inputs = decoded;
             expected_code_b3 = code_b3;
         }
     }
 
-    // 2. Execute the decoded v2.2 sequence on a fresh local Sim chain, seal permanently,
-    //    and prove SealReleaseScript is strictly one-way (re-seal and post-seal upload refused).
-    let loc = local();
-    let sigs = signers(&loc);
-    let mut light = Light::new(&loc.genesis()).expect("light client genesis");
-    let mut sim = Sim::new(loc);
-    let artist = AccountId([9; 32]);
-
-    let mut admin_items = vec![
-        Item::Chain(ChainInput::PoolAdmin {
-            business: ART_BUSINESS_ID,
-            call: Box::new(PoolAdmin::Propose {
-                manifest: {
-                    let mut m = art_pool_manifest(artist);
-                    m.distribution_rule.min_sharing = 1;
-                    m
-                },
-            }),
-        }),
-        Item::Chain(ChainInput::PoolAdmin {
-            business: ART_BUSINESS_ID,
-            call: Box::new(PoolAdmin::Qualify {
-                gates: GatesEvidence {
-                    solvency: [1; 32],
-                    product_risk: [2; 32],
-                    authority: [3; 32],
-                },
-            }),
-        }),
-        Item::Chain(ChainInput::PoolAdmin {
-            business: ART_BUSINESS_ID,
-            call: Box::new(PoolAdmin::Activate),
-        }),
-    ];
-    admin_items.extend(primary_inputs.into_iter().map(Item::Chain));
-
-    let (next_k, fx) = mine_kernel::apply(
-        &sim.chain.kernel,
-        &mine_kernel::BlockInputs {
-            height: sim.chain.kernel.height + 1,
-            time_ms: sim.chain.kernel.time_ms,
-            beacon: None,
-            seed: [0x22; 32],
-            items: admin_items,
-        },
-    );
+    let emitted = Command::new("bash")
+        .arg(&script_path)
+        .args(["--genesis-hex", "--reveal-delay", "1"])
+        .output()
+        .expect("emit genesis launch file");
     assert!(
-        !fx.iter()
-            .any(|e| matches!(e, mine_kernel::Effect::Refused { .. })),
-        "v2.2 release1-admit.sh sequence must apply with zero refusals: {fx:?}"
+        emitted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&emitted.stderr)
     );
+    let launch = String::from_utf8(emitted.stdout).expect("UTF-8 launch file");
+    let truncated = launch.lines().take(2).collect::<Vec<_>>().join("\n");
+    assert!(MarketLaunch::from_hex(&truncated).is_err());
+
+    let mut loc = local();
+    loc.players = 1;
+    let mut genesis = loc.genesis();
+    let plain_chain_id = genesis.chain_id();
+    MarketLaunch::from_hex(&launch)
+        .expect("valid launch file")
+        .append_to(&mut genesis.bootstrap);
+    assert_ne!(genesis.chain_id(), plain_chain_id);
+    let sigs = signers_for(&loc, &genesis.chain_id());
+    let mut light = Light::new(&genesis).expect("light client market genesis");
+    let mut sim = Sim::on(loc, genesis.build().expect("market genesis"));
+    let next_k = &sim.chain.kernel;
+    mine_kernel::invariants::check_state(next_k).expect("market genesis conserves supply");
+    assert_eq!(next_k.art_releases[&1].reserve, 0);
+    assert_eq!(next_k.biz_pools[&ART_BUSINESS_ID].backing, 0);
     let sealed_script = next_k
         .art_release_scripts
         .get(&1)
@@ -635,7 +625,7 @@ fn art_release1_admit_script_wire_decodes_and_executes_on_local_sim_chain() {
 
     // One-way check: re-sealing or uploading a chunk after SealReleaseScript must be refused.
     let (_, post_seal_fx) = mine_kernel::apply(
-        &next_k,
+        next_k,
         &mine_kernel::BlockInputs {
             height: next_k.height + 1,
             time_ms: next_k.time_ms,
@@ -672,17 +662,6 @@ fn art_release1_admit_script_wire_decodes_and_executes_on_local_sim_chain() {
         "both post-seal SealReleaseScript and UploadReleaseScriptChunk must be refused with BadParam"
     );
 
-    // 3. Restore into Sim, mint edition #1, advance 1 block for AUD-03 delayed-beacon reveal,
-    //    certify, and serve over local HTTP gateway.
-    let mut genesis_chain = sim.chain.clone();
-    genesis_chain.kernel = next_k;
-    genesis_chain.kernel.height = genesis_chain.head.height;
-    let state_bytes = genesis_chain.state_bytes();
-    sim.chain = sim
-        .chain
-        .restore(&state_bytes)
-        .expect("restore chain with sealed v2.2 script");
-
     let buyer_sk = sim.local.player_key(0);
     let mint_tx = sim.sign(vec![(
         &buyer_sk,
@@ -692,7 +671,8 @@ fn art_release1_admit_script_wire_decodes_and_executes_on_local_sim_chain() {
             max_cost: 200 * MINE,
         }),
     )]);
-    let _ = sim.block(200, mint_tx);
+    let hub = Hub::new(sim.chain.clone());
+    sim.block(200, vec![submit(&hub, &mint_tx[0])]);
     let blk1 = sim.last.clone().expect("mint commit block");
     let cert1 = certify(&sigs, 3, &blk1);
     light
@@ -713,10 +693,15 @@ fn art_release1_admit_script_wire_decodes_and_executes_on_local_sim_chain() {
         .art_tokens
         .get(&(1, 1))
         .expect("edition #1 exists");
-    assert!(tok1.revealed, "edition #1 must reveal after reveal_delay_blocks");
-    assert_ne!(tok1.seed, [0u8; 32], "revealed AUD-03 seed must be non-zero");
+    assert!(
+        tok1.revealed,
+        "edition #1 must reveal after reveal_delay_blocks"
+    );
+    assert_ne!(
+        tok1.seed, [0u8; 32],
+        "revealed AUD-03 seed must be non-zero"
+    );
 
-    let hub = Hub::new(sim.chain.clone());
     hub.publish(Published {
         block: Arc::new(blk2.clone()),
         digest: blk2.digest(),
@@ -739,12 +724,118 @@ fn art_release1_admit_script_wire_decodes_and_executes_on_local_sim_chain() {
             .map(|s| s.trim_start_matches("0x")),
         Some(expected_code_b3.as_str())
     );
-    assert_eq!(script_json.get("sealed").and_then(Json::as_bool), Some(true));
+    assert_eq!(
+        script_json.get("sealed").and_then(Json::as_bool),
+        Some(true)
+    );
 
     let (st_tok, body_tok) = http_get(addr, "/v1/art/releases/1/tokens/1");
     assert_eq!(st_tok, 200);
     let tok_json = Json::parse(&body_tok).expect("valid token json");
     assert_eq!(tok_json.get("revealed").and_then(Json::as_bool), Some(true));
+
+    // Mint a second edition for buyer2, list #1 at Curve + 3 MINE and #2 at Fixed 250 MINE,
+    // then verify /v1/art/releases/1/listings and /tokens reflect both and auto-track curve!
+    let mint2_tx = sim.sign(vec![(
+        &buyer_sk,
+        Call::Kernel(TxBody::ArtMint {
+            release: 1,
+            count: 1,
+            max_cost: 200 * MINE,
+        }),
+    )]);
+    let _ = sim.block(200, mint2_tx);
+    let _ = sim.block(200, Vec::new()); // reveal #2
+
+    let list_txs = sim.sign(vec![
+        (
+            &buyer_sk,
+            Call::Kernel(TxBody::ArtListCurvePlus {
+                release: 1,
+                serial: 1,
+                premium: 3 * MINE,
+            }),
+        ),
+        (
+            &buyer_sk,
+            Call::Kernel(TxBody::ArtList {
+                release: 1,
+                serial: 2,
+                ask: 250 * MINE,
+            }),
+        ),
+    ]);
+    let outcome_list = sim.block(200, list_txs);
+    let blk_list = sim.last.clone().expect("list block");
+    let cert_list = certify(&sigs, 3, &blk_list);
+    hub.publish(Published {
+        block: Arc::new(blk_list.clone()),
+        digest: blk_list.digest(),
+        certificate: Some(cert_list),
+        chain: Arc::new(sim.chain.clone()),
+        outcome: Arc::new(outcome_list),
+    });
+
+    let rel_ref = sim.chain.kernel.art_releases.get(&1).expect("rel 1");
+    let expected_bid = mine_kernel::art::current_curve_sell_bid(rel_ref).expect("curve bid");
+
+    let (st_listings, body_listings) = http_get(addr, "/v1/art/releases/1/listings");
+    assert_eq!(st_listings, 200);
+    let listings_json = Json::parse(&body_listings).expect("valid listings json");
+    assert_eq!(
+        listings_json.get("curveBid").and_then(Json::as_str),
+        Some(expected_bid.to_string().as_str())
+    );
+    let listings_arr = listings_json
+        .get("listings")
+        .and_then(Json::as_arr)
+        .expect("listings array");
+    assert_eq!(listings_arr.len(), 2);
+    let l1 = listings_arr
+        .iter()
+        .find(|x| x.get("serial").and_then(Json::as_int) == Some(1))
+        .expect("serial 1 listed");
+    assert_eq!(
+        l1.get("pricingMode").and_then(Json::as_str),
+        Some("curve_plus")
+    );
+    assert_eq!(
+        l1.get("curvePremium").and_then(Json::as_str),
+        Some((3 * MINE).to_string().as_str())
+    );
+    assert_eq!(
+        l1.get("effectivePrice").and_then(Json::as_str),
+        Some((expected_bid + 3 * MINE).to_string().as_str())
+    );
+    let l2 = listings_arr
+        .iter()
+        .find(|x| x.get("serial").and_then(Json::as_int) == Some(2))
+        .expect("serial 2 listed");
+    assert_eq!(l2.get("pricingMode").and_then(Json::as_str), Some("fixed"));
+    assert_eq!(
+        l2.get("effectivePrice").and_then(Json::as_str),
+        Some((250 * MINE).to_string().as_str())
+    );
+
+    let owner_acc = sim
+        .chain
+        .kernel
+        .art_tokens
+        .get(&(1, 1))
+        .expect("token 1")
+        .owner;
+    let owner_hex = mine_core::hex(&owner_acc.0);
+    let (st_tokens, body_tokens) =
+        http_get(addr, &format!("/v1/art/releases/1/tokens?owner={owner_hex}"));
+    assert_eq!(st_tokens, 200);
+    let tokens_json = Json::parse(&body_tokens).expect("valid tokens json");
+    assert_eq!(
+        tokens_json
+            .get("tokens")
+            .and_then(Json::as_arr)
+            .map(|a| a.len()),
+        Some(2)
+    );
 
     // Optional full headless-Chromium byte-identical render-from-chain proof against this live Sim gateway.
     if std::env::var("ART_RUN_VERIFY_RENDER_FROM_CHAIN").as_deref() == Ok("1") {
@@ -760,4 +851,386 @@ fn art_release1_admit_script_wire_decodes_and_executes_on_local_sim_chain() {
             "verify-render-from-chain.mjs failed against local Sim gateway at {node_url}"
         );
     }
+}
+
+#[test]
+fn ndf_perp_admits_from_genesis_and_gateway_reports_a_signed_fill() {
+    use mine_kernel::{
+        perp::{PerpCall, PerpUserCall},
+        underlier::FillSide,
+        ProductId, RuleAccount, PERP_BUSINESS_ID,
+    };
+    use mine_node::{
+        codec::Writer,
+        exec::{encode_chain_input, markets::launch_ndf_perp},
+    };
+
+    let product = ProductId(1);
+    let input = launch_ndf_perp();
+    let mut wire = Writer::default();
+    encode_chain_input(&mut wire, &input);
+    let wire = mine_core::hex(&wire.0);
+    assert!(MarketLaunch::from_hex(&format!("{wire}\n{wire}")).is_err());
+    let ChainInput::Perp { mut call } = input else {
+        unreachable!("the fixture is a PERP admission");
+    };
+    let PerpCall::AdmitListing { manifest, .. } = call.as_mut() else {
+        unreachable!("the fixture is a listing");
+    };
+    manifest.max_leverage = 3;
+    let mut high_leverage = Writer::default();
+    encode_chain_input(&mut high_leverage, &ChainInput::Perp { call });
+    assert!(MarketLaunch::from_hex(&mine_core::hex(&high_leverage.0))
+        .expect_err("3× cannot launch")
+        .contains("leverage"));
+
+    let mut loc = local();
+    loc.players = 1;
+    let mut genesis = loc.genesis();
+    MarketLaunch::from_hex("d493-mine-usdc-perp")
+        .expect("valid launch file")
+        .append_to(&mut genesis.bootstrap);
+    let mut sim = Sim::on(loc, genesis.build().expect("market genesis"));
+    assert!(
+        sim.chain
+            .kernel
+            .params
+            .forward
+            .cap_gross_payout_at_twice_margin
+    );
+    assert_eq!(
+        sim.chain.kernel.biz_pools[&PERP_BUSINESS_ID].backing,
+        0
+    );
+    assert_eq!(
+        sim.chain.kernel.rule_balance(RuleAccount::MarketMaker),
+        5_000_000 * MINE
+    );
+    assert_eq!(sim.chain.kernel.rule_balance(RuleAccount::Liquidity), 0);
+    assert_eq!(
+        sim.chain.kernel.rule_balance(RuleAccount::GraduationTreasury),
+        80_000_000 * MINE
+    );
+
+    let live_chain = sim.chain.clone();
+    let trader = sim.local.player_key(0);
+    let listing = &sim.chain.kernel.perp_markets[&product];
+    assert_eq!(listing.record.admitted_leverage, 2);
+    assert_eq!(listing.record.liquidation_buffer_bps, 4_800);
+    let mark = listing.last_mark.expect("opening PERP mark").price;
+    let expected = mark + mine_kernel::num::part(mark, listing.manifest.entry_bps);
+    let txs = sim.sign(vec![(
+        &trader,
+        Call::Kernel(TxBody::Perp {
+            call: PerpUserCall::Open {
+                market: product,
+                side: FillSide::Long,
+                margin: 50 * MINE,
+                leverage: 2,
+                expect: Some(expected),
+            },
+        }),
+    )]);
+    let submit_hub = Hub::new(live_chain.clone());
+    sim.block(200, vec![submit(&submit_hub, &txs[0])]);
+    let second = sim.sign(vec![(
+        &trader,
+        Call::Kernel(TxBody::Perp {
+            call: PerpUserCall::Open {
+                market: product,
+                side: FillSide::Short,
+                margin: 50 * MINE,
+                leverage: 2,
+                expect: None,
+            },
+        }),
+    )]);
+    let refused = sim.block(400, second);
+    assert_eq!(refused.receipts[0].why, "kernel/PerpTerms");
+    assert_eq!(sim.chain.kernel.perp_markets[&product].positions, 1);
+
+    for (chain, positions) in [(live_chain, 0), (sim.chain, 1)] {
+        let hub = Hub::new(chain);
+        let mut quotas = Quotas::new(Instant::now());
+        let read = hub
+            .answer(
+                &Json::obj([("t", Json::from("perpHouse"))]),
+                &Mutex::new(Subscription::default()),
+                &mut quotas,
+                Instant::now(),
+            )
+            .expect("gateway PERP read");
+        let markets = read.get("markets").and_then(Json::as_arr).expect("markets");
+        assert_eq!(markets.len(), 1);
+        let market = &markets[0];
+        assert_eq!(market.get("state").and_then(Json::as_str), Some("Active"));
+        assert_eq!(
+            market.get("positions").and_then(Json::as_int),
+            Some(positions)
+        );
+        assert!(market
+            .get("lastMark")
+            .and_then(|m| m.get("price"))
+            .is_some());
+    }
+}
+
+#[test]
+fn meme_opens_at_genesis_and_settles_signed_trades() {
+    use mine_kernel::{meme_curve::Curve, Side};
+
+    let mut loc = local();
+    loc.players = 1;
+    let mut genesis = loc.genesis();
+    let plain_id = genesis.chain_id();
+    MarketLaunch::from_hex("d495-meme")
+        .expect("MEME launch call")
+        .append_to(&mut genesis.bootstrap);
+    assert_ne!(genesis.chain_id(), plain_id);
+    let chain = genesis.build().expect("MEME genesis");
+    let mut sim = Sim::on(loc, chain.clone());
+    let player = sim.local.player_key(0);
+
+    assert_eq!(sim.chain.kernel.meme_markets[&()].curve, Curve::default());
+    let hub = Hub::new(chain.clone());
+    let quote = hub
+        .answer(
+            &Json::obj([
+                ("t", Json::from("memeCurve")),
+                ("side", Json::from("buy")),
+                ("amount", Json::from((100 * MINE).to_string())),
+            ]),
+            &Mutex::new(Subscription::default()),
+            &mut Quotas::new(Instant::now()),
+            Instant::now(),
+        )
+        .expect("an opening quote before real MINE is paid in");
+    let minimum = quote
+        .get("out")
+        .and_then(Json::as_str)
+        .and_then(|out| out.parse::<u128>().ok())
+        .expect("a fillable quote");
+    assert!(minimum > MINE);
+    let buy = sim.sign(vec![(
+        &player,
+        Call::Kernel(TxBody::MemeSwap {
+            side: Side::Buy,
+            amount: 100 * MINE,
+            min_out: minimum,
+        }),
+    )]);
+    let player_id = AccountId(buy[0].signer);
+    sim.block(200, vec![submit(&hub, &buy[0])]);
+
+    let position = sim.chain.kernel.meme_holders[&player_id];
+    let market = sim.chain.kernel.meme_markets[&()];
+    assert_eq!(market.curve.meme_supply, position);
+    assert!(market.curve.mine_reserve > 0);
+    let meme_pool = sim
+        .chain
+        .kernel
+        .ve_pools
+        .get(&mine_kernel::StakeToken::Meme)
+        .copied()
+        .unwrap_or_default();
+    let mine_pool = sim
+        .chain
+        .kernel
+        .ve_pools
+        .get(&mine_kernel::StakeToken::Mine)
+        .copied()
+        .unwrap_or_default();
+    assert_eq!(market.product_fees, 0);
+    assert_eq!(market.mine_fees, 0);
+    let grad_escrow = sim
+        .chain
+        .kernel
+        .drop_graduations
+        .get(&mine_kernel::SpotAsset::MEME)
+        .map_or(0, |g| g.grad_escrow_mine);
+    let meme_fees = meme_pool.pending_fees + meme_pool.stream_reservoir;
+    let mine_fees = mine_pool.pending_fees + mine_pool.stream_reservoir;
+    assert!(meme_fees > 0 && mine_fees > 0);
+    assert!((meme_fees + grad_escrow).abs_diff(mine_fees) <= 1);
+    assert_eq!(sim.chain.kernel.supply.burned, chain.kernel.supply.burned);
+    let read = Hub::new(sim.chain.clone())
+        .answer(
+            &Json::obj([
+                ("t", Json::from("memeCurve")),
+                ("address", Json::from(mine_core::hex(&player_id.0))),
+            ]),
+            &Mutex::new(Subscription::default()),
+            &mut Quotas::new(Instant::now()),
+            Instant::now(),
+        )
+        .expect("MEME gateway read");
+    assert_eq!(
+        read.get("mineReserve").and_then(Json::as_str),
+        Some(market.curve.mine_reserve.to_string().as_str())
+    );
+    assert_eq!(
+        read.get("latest")
+            .and_then(|l| l.get("side"))
+            .and_then(Json::as_str),
+        Some("buy")
+    );
+
+    let sell = sim.sign(vec![(
+        &player,
+        Call::Kernel(TxBody::MemeSwap {
+            side: Side::Sell,
+            amount: position,
+            min_out: MINE,
+        }),
+    )]);
+    sim.block(200, sell);
+    assert_eq!(sim.chain.kernel.meme_markets[&()].curve.meme_supply, 0);
+    assert!(!sim.chain.kernel.meme_holders.contains_key(&player_id));
+    mine_kernel::invariants::check_state(&sim.chain.kernel).expect("MEME preserves MINE supply");
+    let restored = chain
+        .restore(&sim.chain.state_bytes())
+        .expect("restore MEME market");
+    assert_eq!(restored.rebuilt_root(), sim.chain.rebuilt_root());
+}
+
+#[test]
+#[ignore = "requires the private four-validator network from ops/chain/market-rehearsal.sh"]
+fn market_genesis_scratch_fills() {
+    use mine_gateway::agent::{Agent, Conn};
+    use mine_kernel::{perp::PerpUserCall, underlier::FillSide, ProductId, Side};
+    use std::{thread, time::Duration};
+
+    let mut loc = local();
+    loc.base_port = std::env::var("MARKET_SCRATCH_PORT")
+        .unwrap()
+        .parse()
+        .unwrap();
+    loc.start_ms = std::env::var("MARKET_SCRATCH_START")
+        .unwrap()
+        .parse()
+        .unwrap();
+    if let Ok(path) = std::env::var("MARKET_SCRATCH_MARKETS") {
+        let text = std::fs::read_to_string(&path).expect("read MARKET_SCRATCH_MARKETS");
+        let lines: Vec<String> = text.lines().map(str::to_string).collect();
+        mine_node::local::set_markets(lines).expect("valid scratch markets file");
+    }
+    let genesis = loc.genesis();
+    let gateways: Vec<_> = (0..loc.validators)
+        .map(|index| loc.gateway_addr(index))
+        .collect();
+    let mut read = Conn::open(&gateways, 0);
+    let mut ask = |kind, fields: Vec<(&str, Json)>| {
+        let mut request = vec![("t", Json::from(kind))];
+        request.extend(fields);
+        assert!(read.send(Json::obj(request)));
+        read.until(kind).expect("scratch gateway replies")
+    };
+    let start = Instant::now();
+    loop {
+        let desc = ask("describe", vec![]);
+        if desc.get("height").and_then(Json::as_int).unwrap_or(0) >= 3 {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(90),
+            "scratch chain stalled"
+        );
+        thread::sleep(Duration::from_millis(250));
+    }
+    let forward = ask("forwardHouse", vec![]);
+    assert!(
+        forward
+            .get("poolIn")
+            .and_then(Json::as_str)
+            .and_then(|s| s.parse::<u128>().ok())
+            .unwrap_or(0)
+            > 0
+    );
+    let perp = ask("perpHouse", vec![]);
+    let market = &perp.get("markets").and_then(Json::as_arr).unwrap()[0];
+    let mark = market
+        .get("lastMark")
+        .and_then(|m| m.get("price"))
+        .and_then(Json::as_str)
+        .unwrap()
+        .parse::<u128>()
+        .unwrap();
+    assert_eq!(market.get("maxLeverage").and_then(Json::as_int), Some(2));
+    let art = ask("artReleaseScript", vec![("releaseId", Json::Int(1))]);
+    assert_eq!(art.get("sealed"), Some(&Json::Bool(true)));
+    let meme = ask(
+        "memeCurve",
+        vec![
+            ("side", Json::from("buy")),
+            ("amount", Json::from((100 * MINE).to_string())),
+        ],
+    );
+    assert_eq!(meme.get("mineReserve").and_then(Json::as_str), Some("0"));
+    let meme_min = meme
+        .get("out")
+        .and_then(Json::as_str)
+        .unwrap()
+        .parse::<u128>()
+        .unwrap()
+        * 99
+        / 100;
+    assert!(meme_min > MINE);
+
+    let mut player = Agent::new(&genesis, gateways, 0, loc.player_key(0), true);
+    let fill = Instant::now();
+    assert!(player.kernel(TxBody::FwdOpen {
+        side: Side::Buy,
+        mine: 10 * MINE,
+        least: 1
+    }));
+    println!("Forward filled in {:.2}s", fill.elapsed().as_secs_f64());
+
+    let fill = Instant::now();
+    assert!(player.kernel(TxBody::Perp {
+        call: PerpUserCall::Open {
+            market: ProductId(1),
+            side: FillSide::Long,
+            margin: 50 * MINE,
+            leverage: 2,
+            expect: Some(mark + mine_kernel::num::part(mark, 45)),
+        }
+    }));
+    println!("Perpetual filled in {:.2}s", fill.elapsed().as_secs_f64());
+
+    let fill = Instant::now();
+    assert!(player.kernel(TxBody::MemeSwap {
+        side: Side::Buy,
+        amount: 100 * MINE,
+        min_out: meme_min
+    }));
+    let curve = ask(
+        "memeCurve",
+        vec![("address", Json::from(mine_core::hex(&player.address)))],
+    );
+    assert_ne!(curve.get("mineReserve").and_then(Json::as_str), Some("0"));
+    assert_eq!(
+        curve
+            .get("latest")
+            .and_then(|v| v.get("side"))
+            .and_then(Json::as_str),
+        Some("buy")
+    );
+    println!("MEME filled in {:.2}s", fill.elapsed().as_secs_f64());
+
+    let fill = Instant::now();
+    assert!(player.kernel(TxBody::ArtMint {
+        release: 1,
+        count: 1,
+        max_cost: 200 * MINE
+    }));
+    let art = ask(
+        "artToken",
+        vec![("releaseId", Json::Int(1)), ("serial", Json::Int(1))],
+    );
+    assert_eq!(
+        art.get("owner").and_then(Json::as_str),
+        Some(mine_core::hex(&player.address).as_str())
+    );
+    println!("ART minted in {:.2}s", fill.elapsed().as_secs_f64());
+    assert!(start.elapsed() < Duration::from_secs(600));
 }

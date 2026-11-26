@@ -22,7 +22,8 @@ use crate::{
         self, Fetched, Offer, Syncer, KEPT_BLOCKS, MAX_SNAPSHOT_BYTES, PART_BYTES, SNAPSHOT_BLOCKS,
     },
     types::{
-        dec, key_of, seed_id, Block, Call, Digest, Key, Scheme, Seed, Tx, CONSENSUS_NAMESPACE,
+        consensus_namespace_for, dec, key_of, seed_id, Block, Call, Digest, Key, Scheme, Seed, Tx,
+        MAX_BLOCK_BYTES,
     },
 };
 use bytes::Bytes;
@@ -45,7 +46,7 @@ use commonware_macros::select;
 use commonware_p2p::{Receiver, Recipients, Sender};
 use commonware_runtime::{Clock, Spawner};
 use commonware_utils::channel::{mpsc, oneshot};
-use mine_table::{Delay as _, HashDelay, SeedId};
+use mine_table::SeedId;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -373,6 +374,10 @@ pub struct App<
     /// When this validator started, or last took a peer's snapshot; and whether it has caught
     /// up with the chain since. Logged once, so that the time to rejoin can be read.
     behind_since: Option<SystemTime>,
+    /// Set when the finalized state reaches `height - 1` for a pending rules upgrade whose
+    /// `rules_version` exceeds this binary's `MAX_SUPPORTED_RULES_VERSION`, causing `App::run`
+    /// to stop cleanly without proposing, voting on, or executing `height`.
+    halted: Option<mine_kernel::PendingUpgrade>,
 }
 
 /// Whether a block's timestamp can be voted for at local time `now`: yes if it is no more than
@@ -441,7 +446,8 @@ impl<
         let sharing = genesis
             .sharing(0)
             .expect("the genesis holds the first term's output");
-        let scheme = Scheme::signer(CONSENSUS_NAMESPACE, set, sharing, config.share.clone())
+        let ns = consensus_namespace_for(&genesis.config.chain_id);
+        let scheme = Scheme::signer(&ns, set, sharing, config.share.clone())
             .expect("the share belongs to a validator of the first term");
         let durable = std::mem::take(&mut config.durable);
         // The shares this validator had when it stopped. Which terms are logged; never a share.
@@ -507,12 +513,19 @@ impl<
             last_final_at: UNIX_EPOCH,
             tidied: 0,
             behind_since: None,
+            halted: None,
             genesis,
             config,
         };
         app.behind_since = Some(app.context.current());
         app.recover(durable.recovered);
         (app, mailbox)
+    }
+
+    /// If this validator halted cleanly at `height - 1` because a pending rules upgrade requires
+    /// a newer binary, returns that pending upgrade.
+    pub fn halted(&self) -> Option<mine_kernel::PendingUpgrade> {
+        self.halted
     }
 
     /// Stand where the disk says this validator stopped: the newest snapshot that verifies,
@@ -579,6 +592,16 @@ impl<
             ms = began.elapsed().as_millis() as u64,
             "restarted from disk"
         );
+        if let Some(upgrade) = state.kernel.unsupported_upgrade_at_next_height() {
+            warn!(
+                height = self.finalized_height,
+                target_height = upgrade.height,
+                rules_version = upgrade.rules_version,
+                supported = mine_kernel::MAX_SUPPORTED_RULES_VERSION,
+                "recovered at upgrade halt height for unsupported rules version; stopping cleanly"
+            );
+            self.halted = Some(upgrade);
+        }
     }
 
     /// Make a verified snapshot this validator's finalized state.
@@ -675,9 +698,13 @@ impl<
         switch
     }
 
-    /// Run until the mailbox closes.
+    /// Run until the mailbox closes or the validator halts cleanly at `height - 1` for an
+    /// unsupported pending rules upgrade.
     pub async fn run(mut self) {
         loop {
+            if self.halted.is_some() {
+                break;
+            }
             select! {
                 msg = self.inbox.recv() => {
                     let Some(msg) = msg else { break };
@@ -997,9 +1024,31 @@ impl<
             self.requested.insert(digest, now);
             let mut wire = vec![WIRE_REQUEST];
             wire.extend_from_slice(&digest.encode());
+            // Target 1-2 rotating peers instead of flooding Recipients::All (COMMONWARE-MAP.md §2).
+            let peers: Vec<PublicKey> = self
+                .finalized_state()
+                .registry
+                .term()
+                .set
+                .iter()
+                .filter(|k| **k != self.me)
+                .filter_map(pk)
+                .collect();
+            let recipients = if peers.is_empty() {
+                Recipients::All
+            } else {
+                let tick = now_ms(now) / 200;
+                let seed = u64::from_be_bytes(digest.as_ref()[..8].try_into().unwrap_or([0; 8]));
+                let start = (seed.wrapping_add(tick) as usize) % peers.len();
+                let mut chosen = vec![peers[start].clone()];
+                if peers.len() > 1 {
+                    chosen.push(peers[(start + 1) % peers.len()].clone());
+                }
+                Recipients::Some(chosen)
+            };
             let _ = self
                 .block_sender
-                .send(Recipients::All, Bytes::from(wire), false);
+                .send(recipients, Bytes::from(wire), false);
         }
     }
 
@@ -1020,16 +1069,12 @@ impl<
         else {
             return;
         };
+        let ns = consensus_namespace_for(&chain.config.chain_id);
         let scheme = match self.shares.get(&term) {
-            Some(share) => Scheme::signer(
-                CONSENSUS_NAMESPACE,
-                set.clone(),
-                sharing.clone(),
-                share.clone(),
-            ),
+            Some(share) => Scheme::signer(&ns, set.clone(), sharing.clone(), share.clone()),
             None => None,
         };
-        let scheme = scheme.unwrap_or_else(|| Scheme::verifier(CONSENSUS_NAMESPACE, set, sharing));
+        let scheme = scheme.unwrap_or_else(|| Scheme::verifier(&ns, set, sharing));
         self.schemes.insert(term, scheme);
     }
 
@@ -1084,8 +1129,11 @@ impl<
         }
         for block in chain.into_iter().rev() {
             let (next, outcome) = self.run_block(&state, &block)?;
-            if next.root() != block.state_root {
-                return Err(format!("state root differs at height {}", block.height));
+            if next.root() != block.state_root
+                || outcome.events_root() != block.events_root
+                || next.outbox_root() != block.outbox_root
+            {
+                return Err(format!("block header roots differ at height {}", block.height));
             }
             state = Arc::new(next);
             self.ran(block.digest(), block, state.clone(), outcome);
@@ -1118,7 +1166,9 @@ impl<
     fn check(&mut self, context: &Context<Digest, PublicKey>, payload: Digest) -> Option<bool> {
         let (term, view) = (context.round.epoch().get(), context.round.view().get());
         let fits = |block: &Block| {
-            block.term == term
+            block.chain_id == self.genesis.config.chain_id
+                && block.fork_epoch == self.genesis.config.fork_epoch
+                && block.term == term
                 && block.view == view
                 && block.parent == context.parent.1
                 && block.parent_view == context.parent.0.get()
@@ -1142,6 +1192,15 @@ impl<
                 return Some(false);
             }
         };
+        if let Some(upgrade) = parent.kernel.unsupported_upgrade_at_next_height() {
+            warn!(
+                height = block.height,
+                rules_version = upgrade.rules_version,
+                supported = mine_kernel::MAX_SUPPORTED_RULES_VERSION,
+                "refusing block at unsupported rules upgrade height"
+            );
+            return Some(false);
+        }
         let first = parent.head.height == self.genesis.head.height;
         let interval = self.config.block_interval.as_millis() as u64;
         match vote_verdict(
@@ -1157,12 +1216,16 @@ impl<
             return Some(true);
         }
         match self.run_block(&parent, &block) {
-            Ok((next, outcome)) if next.root() == block.state_root => {
+            Ok((next, outcome))
+                if next.root() == block.state_root
+                    && outcome.events_root() == block.events_root
+                    && next.outbox_root() == block.outbox_root =>
+            {
                 self.ran(payload, block, Arc::new(next), outcome);
                 Some(true)
             }
             Ok(_) => {
-                warn!(height = block.height, "the state root differs");
+                warn!(height = block.height, "block header roots differ");
                 Some(false)
             }
             Err(why) => {
@@ -1198,6 +1261,16 @@ impl<
             }
         };
         let height = parent.head.height + 1;
+        if let Some(upgrade) = parent.kernel.unsupported_upgrade_at_next_height() {
+            warn!(
+                height = parent.head.height,
+                target_height = upgrade.height,
+                rules_version = upgrade.rules_version,
+                supported = mine_kernel::MAX_SUPPORTED_RULES_VERSION,
+                "not proposing past upgrade halt height for unsupported rules version"
+            );
+            return;
+        }
         if parent.term_at(height) != term {
             // The term is over: its engine has nothing more to propose.
             return;
@@ -1219,7 +1292,10 @@ impl<
                 .insert(context.round.epoch().get(), (context, response));
             return;
         };
+        let tx_budget = MAX_BLOCK_BYTES.saturating_sub(Block::header_encoded_len(&seeds));
         let mut block = Block {
+            chain_id: parent.config.chain_id,
+            fork_epoch: parent.config.fork_epoch,
             parent: context.parent.1,
             height,
             term,
@@ -1229,7 +1305,9 @@ impl<
             leader: self.me,
             seeds,
             state_root: [0; 32],
-            txs: self.pool.pick(&parent),
+            events_root: [0; 32],
+            outbox_root: [0; 32],
+            txs: self.pool.pick_within(&parent, tx_budget),
         };
         let (next, outcome) = match self.run_block(&parent, &block) {
             Ok(done) => done,
@@ -1242,6 +1320,8 @@ impl<
             }
         };
         block.state_root = next.root();
+        block.events_root = outcome.events_root();
+        block.outbox_root = next.outbox_root();
         let digest = block.digest();
         let block = Arc::new(block);
         self.blocks.insert(digest, block.clone());
@@ -1291,11 +1371,15 @@ impl<
                 let before = self.finalized_state();
                 if !self.executed.contains_key(&at) {
                     match self.run_block(&before, &block) {
-                        Ok((next, outcome)) if next.root() == block.state_root => {
+                        Ok((next, outcome))
+                            if next.root() == block.state_root
+                                && outcome.events_root() == block.events_root
+                                && next.outbox_root() == block.outbox_root =>
+                        {
                             self.ran(at, block.clone(), Arc::new(next), outcome);
                         }
                         Ok(_) => panic!(
-                            "the state root differs at finalized height {}",
+                            "block header roots differ at finalized height {}",
                             block.height
                         ),
                         Err(why) => panic!("a finalized block does not execute here: {why}"),
@@ -1334,6 +1418,23 @@ impl<
                 if let Some(certificate) = &own {
                     self.keep(at, &block, &state, certificate);
                 }
+                if let Some(upgrade) = state.kernel.unsupported_upgrade_at_next_height() {
+                    if let Some(certificate) = &own {
+                        if self.last_snapshot != block.height {
+                            self.write_snapshot(&block, &state, certificate);
+                        }
+                    }
+                    warn!(
+                        height = block.height,
+                        target_height = upgrade.height,
+                        rules_version = upgrade.rules_version,
+                        supported = mine_kernel::MAX_SUPPORTED_RULES_VERSION,
+                        "halting cleanly at height - 1 for unsupported pending rules upgrade; upgrade binary and restart"
+                    );
+                    self.halted = Some(upgrade);
+                    self.prune();
+                    return;
+                }
                 self.after_final(&before, &block, &state, &outcome, at);
                 if i % 256 == 255 {
                     self.prune();
@@ -1366,6 +1467,10 @@ impl<
         if block.height < self.last_snapshot + self.snapshot_blocks {
             return;
         }
+        self.write_snapshot(block, state, certificate);
+    }
+
+    fn write_snapshot(&mut self, block: &Block, state: &Chain, certificate: &[u8]) {
         let began = std::time::Instant::now();
         let bytes = Snapshot::take(state, block, certificate).encode();
         if let Some(store) = self.store.as_mut() {
@@ -1451,46 +1556,10 @@ impl<
         }
     }
 
-    /// Compute the delay for rounds that wait for one. The validator a round falls to computes
-    /// at once; the others only if the round still waits ten blocks later.
-    fn delay_duty(&mut self, state: &Chain) {
-        let wanted = state.tables.delays_wanted();
-        let live: BTreeSet<(u64, u32)> = wanted.iter().map(|(t, r, _)| (*t, *r)).collect();
-        self.delays.retain(|k, _| live.contains(k));
-        let set = &state.registry.term_at(state.head.height).set;
-        for (table, round, input) in wanted {
-            let (seen, started) = *self
-                .delays
-                .entry((table, round))
-                .or_insert((state.head.height, false));
-            let mine = set.get(((table + round as u64) % set.len().max(1) as u64) as usize)
-                == Some(&self.me);
-            if started || !(mine || state.head.height >= seen + 10) {
-                continue;
-            }
-            self.delays.insert((table, round), (seen, true));
-            let steps = state.config.node.delay_steps;
-            let (key, chain_id, mailbox) = (
-                self.config.key.clone(),
-                state.config.chain_id,
-                self.mailbox.clone(),
-            );
-            std::thread::spawn(move || {
-                let out = HashDelay { steps }.eval(&input);
-                let tx = Tx::sign(
-                    &chain_id,
-                    &key,
-                    0,
-                    Call::Delay {
-                        table,
-                        round,
-                        value: out.value,
-                        proof: out.proof,
-                    },
-                );
-                mailbox.submit(tx.encode());
-            });
-        }
+    /// Legacy delay duty removed alongside `HashDelay` stand-in (D-505; threshold VRF seeds
+    /// supply all round entropy directly).
+    fn delay_duty(&mut self, _state: &Chain) {
+        self.delays.clear();
     }
 
     /// Compute the hour's beacon when one is due (`docs/build/MINING-CHAIN.md`, 4). The
@@ -1725,13 +1794,11 @@ mod tests {
         local::Local,
         types::{Call, Tx},
     };
-    use mine_registry::registry::Stage;
     use mine_table::PlayCall;
 
     #[test]
     fn the_mempool_takes_an_operators_call_only_from_one_that_may_send_it_and_bounds_a_signer() {
-        // A notice is taken only from one that may send it. (A minute's shares and an hour's
-        // check were calls of this kind once; they are no longer transactions at all.)
+        use crate::admin::{Call as AdminCall, Proposal, ADMIN_DELAY_MS};
         let local = Local {
             validators: 4,
             players: 8,
@@ -1745,29 +1812,27 @@ mod tests {
             house_min: false,
             window_ms: None,
         };
-        let mut chain = local.chain();
+        let chain = local.chain();
         let id = chain.config.chain_id;
-        let calls = [Call::Notice {
-            change: mine_kernel::Change::FirstGrantsADay(1),
-            epoch: 900,
-        }];
-        let (operator, player) = (local.validator_key(1), local.player_key(0));
-        for call in calls {
-            let from_player = Tx::sign(&id, &player, 0, call.clone());
-            assert!(!admissible_uncounted(&chain, &from_player, 0), "{call:?}");
-            let from_operator = Tx::sign(&id, &operator, 0, call.clone());
-            assert!(admissible_uncounted(&chain, &from_operator, 0), "{call:?}");
-            // Not past the stages at which the project runs the chain alone.
-            chain.registry.stage = Stage::SharedKey;
-            assert!(!admissible_uncounted(&chain, &from_operator, 0), "{call:?}");
-            chain.registry.stage = Stage::Home;
-            // And never with a nonce: it would be a second transaction with the same effect.
-            assert!(!admissible_uncounted(
-                &chain,
-                &Tx::sign(&id, &operator, 1, call),
-                0
-            ));
-        }
+        let call = Call::Admin(AdminCall::Propose(Box::new(Proposal {
+            serial: 0,
+            expires_ms: chain.head.time_ms + ADMIN_DELAY_MS,
+            action: mine_kernel::ChainInput::Notice {
+                change: mine_kernel::Change::FirstGrantsADay(1),
+                epoch: 900,
+            },
+            release: None,
+            emergency_reason: None,
+        })));
+        let admin = local.admin_key(0);
+        let player = local.player_key(0);
+        let until = chain.head.height + 100;
+        let from_admin = Tx::sign_until(&id, &admin, 0, until, call.clone());
+        assert!(admissible_uncounted(&chain, &from_admin, 0));
+        let from_player = Tx::sign_until(&id, &player, 0, until, call.clone());
+        assert!(!admissible_uncounted(&chain, &from_player, 0));
+        let bad_nonce = Tx::sign_until(&id, &admin, 1, until, call);
+        assert!(!admissible_uncounted(&chain, &bad_nonce, 0));
         // Anyone's uncounted transaction is taken, up to the signer's limit.
         let play = Call::Play(PlayCall::Open {
             table: 1,

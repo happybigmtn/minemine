@@ -8,8 +8,8 @@ use crate::store::{Map, Set};
 use crate::num::Amount;
 use crate::params::Params;
 use crate::types::{
-    AccountId, Asset, BusinessId, GameId, Lobby, Payee, PlaceHolder, ProductId, RuleAccount,
-    TableId, TableKind,
+    AccountId, Asset, AssetId, BusinessId, GameId, Lobby, Payee, PlaceHolder, ProductId,
+    RuleAccount, TableId, TableKind,
 };
 
 /// What an account does with Embers when they are paid to it (GDD 9.12).
@@ -123,6 +123,8 @@ pub struct Account {
     pub embers: Amount,
     /// Rake credits. Not money: they cannot move, and they fade (GDD 9.7).
     pub credits: Amount,
+    /// The chain day at which `credits` was last decayed or updated (D-505 lazy decay).
+    pub credits_day: u64,
     /// Who invited this account, if it was made by an invitation.
     pub inviter: Option<AccountId>,
     /// The day the account was made.
@@ -157,6 +159,43 @@ pub struct Account {
     /// What the bot pool has paid it back of its net loss (GDD 9.3, "Paid back to accounts that
     /// have lost net since they began").
     pub repaid: Amount,
+    /// Trailing 30-day UTC mining activity mask: bit 0 is `mining_last_day`, bit `k` is `k` days before.
+    pub mining_days_mask: u32,
+    /// Last UTC day in which a verified mining epoch settled for this account (`day + 1`, 0 = never).
+    pub mining_last_day: u64,
+    /// Cumulative daily faucet refills received by this account (`faucet_lifetime_refill_cap`).
+    pub faucet_refills_total: Amount,
+    /// Cumulative verified table/venue losses recorded for faucet refill gating.
+    pub verified_losses: Amount,
+    /// Cumulative verified mining epochs passed (`faucet_pot_unlock_epochs`).
+    pub checked_mining_epochs: u64,
+    /// Remaining MINE in this account's 24-hour rolling daily mining allowance bucket (V4.2 R13).
+    pub mining_allowance: Amount,
+    /// Global minute index (`epoch * minutes + minute + 1`, `0` = uninitialized) of last bucket update.
+    pub mining_allowance_min: u64,
+}
+
+impl Account {
+    /// Returns the trailing 30-day UTC mining activity bitmask shifted to `day`.
+    pub fn mining_days_at(&self, day: u64) -> u32 {
+        if self.mining_last_day == 0 {
+            return 0;
+        }
+        let last = self.mining_last_day - 1;
+        let gone = day.saturating_sub(last);
+        if gone >= 30 {
+            0
+        } else {
+            (self.mining_days_mask << gone) & ((1u32 << 30) - 1)
+        }
+    }
+
+    /// Records a finalized verified mining epoch on `day`.
+    pub(crate) fn record_mined_day(&mut self, day: u64) {
+        let mask = self.mining_days_at(day) | 1;
+        self.mining_days_mask = mask;
+        self.mining_last_day = day + 1;
+    }
 }
 
 /// A stake (GDD 9.6).
@@ -264,6 +303,10 @@ pub struct HouseBank {
     pub committed: Amount,
     /// MINE holders have claimed.
     pub claimed: Amount,
+    /// Cumulative MINE burned from the holders' distributable share at daily closes (D-469 / MINE V2).
+    pub burned: Amount,
+    /// Cumulative MINE routed from daily closes to the D-495 50/50 fee router.
+    pub routed: Amount,
     /// The casino games switched on: bit `i` is game `house::CASINO_FIRST + i`.
     pub games: u32,
     /// The hour `hour_profit` counts in.
@@ -273,6 +316,25 @@ pub struct HouseBank {
     pub hour_profit: Amount,
     /// Bankruptcy-remote lifecycle state (`Active -> WindingDown -> Retired`; D-305).
     pub status: crate::vault::VaultStatus,
+    /// Consecutive solvent daily closes (`equity >= floor && queue_debt == 0`, red-team Fix 7).
+    pub solvent_streak_days: u64,
+    /// Latest close day whose pending EDGE tranche has been activated into eligible supply.
+    pub activated_through_day: u64,
+    /// Papertrade Contract Set 2 auxiliary bucket parking incoming loss proceeds while
+    /// `queue_debt > 0` until harvested FIFO oldest-first (`0` after harvest at block boundary).
+    pub side_bucket: Amount,
+    /// Block timestamp (ms) when `tracked_lp < 0` began; `None` whenever `tracked_lp >= 0`.
+    pub insolvent_since_ms: Option<u64>,
+    /// Ordinary MINE fees routed for `02 EDGE` on the current chain day (V4 Guard D).
+    pub fees_today: Amount,
+    /// Exponentially smoothed 7-day trailing daily ordinary fees for `02 EDGE` (V4 Guard D).
+    pub trailing_daily_fees: Amount,
+    /// Deterministic 7-day EMA of daily gross house wins (`day_won`), driving adaptive `k_min` (V4.2 R4).
+    pub ema7_daily_gross_wins: Amount,
+    /// Deterministic 30-day EMA of daily gross house wins (`day_won`), driving ratcheting `lp_target` (V4.2 R4).
+    pub ema30_daily_gross_wins: Amount,
+    /// Upward-only ratcheted `effective_lp_target` high-water mark (`100k..=5M MINE`, V4.2 R4).
+    pub ratcheted_lp_target: Amount,
 }
 
 /// An open house book: the account's stake locked, and what the house may have to pay.
@@ -404,6 +466,10 @@ pub struct EdgeAccount {
     pub accrued_frac: u128,
     /// MINE it has claimed.
     pub claimed: Amount,
+    /// Chain day (`State::day`) for which `minted_today` counts (`daily_fee_mint_cap_per_account`).
+    pub minted_day: u64,
+    /// EDGE units issued to this account on `minted_day` (`P1-1` daily velocity cap).
+    pub minted_today: Amount,
 }
 
 /// What a game's jackpot pool does when its game ends (its flag turned off and no book of it
@@ -726,6 +792,14 @@ pub struct Forward {
     pub day_units: Amount,
     /// Today's MINE notional: what the notional traded cost in MINE at each trade's price.
     pub day_mine: Amount,
+    /// Cumulative intraday MINE-volume-weighted price sum low 128 bits (`sum(sample * mine)`, V4.2 R17).
+    pub day_twap_sum: u128,
+    /// Cumulative intraday MINE-volume-weighted price sum high 128 bits (V4.2 R17).
+    pub day_twap_sum_hi: u128,
+    /// Cumulative intraday MINE volume weight (`sum(mine)`) for volume-weighted NDF fixing (V4.2 R17).
+    pub day_twap_weight: Amount,
+    /// Count of intraday spot price samples accumulated in `day_twap_sum`.
+    pub day_twap_count: u64,
     /// The contract's last daily prices, oldest first; at most `ForwardParams::window_days`.
     pub prices: Vec<Amount>,
     /// The settlement price of the contract before this one; zero if none.
@@ -894,6 +968,49 @@ pub struct Ladder {
     pub minutes: u64,
 }
 
+/// The initial kernel rules version active at genesis (`docs/build/UPGRADES.md`).
+pub const INITIAL_RULES_VERSION: u32 = 1;
+/// The highest kernel rules version this binary knows how to execute.
+pub const MAX_SUPPORTED_RULES_VERSION: u32 = 1;
+/// The current state schema version encoded in the globals leaf and snapshot header.
+pub const CURRENT_SCHEMA_VERSION: u32 = 1;
+
+/// The state schema each rules version writes, for every version this binary knows. A version
+/// that adds a field or a leaf adds a row with the next schema, and a migration hook in
+/// `mine_node::snapshot::MIGRATIONS` that reads the schema before it.
+pub const RULES_SCHEMAS: &[(u32, u32)] = &[(1, 1)];
+
+/// The schema rules version `rules_version` writes, if this binary knows it.
+pub fn schema_of(rules_version: u32) -> Option<u32> {
+    RULES_SCHEMAS
+        .iter()
+        .find(|(v, _)| *v == rules_version)
+        .map(|(_, schema)| *schema)
+}
+
+/// Minimum elapsed chain time between admin quorum and action.
+pub const ADMIN_DELAY_MS: u64 = 86_400_000;
+/// Minimum elapsed chain time for a regular rules upgrade.
+pub const RULES_NOTICE_MS: u64 = 7 * ADMIN_DELAY_MS;
+
+/// A scheduled height-gated kernel rules upgrade (`docs/build/UPGRADES.md`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PendingUpgrade {
+    /// The rules version that becomes active at `height`.
+    pub rules_version: u32,
+    /// The exact block height at which `rules_version` activates.
+    pub height: u64,
+    /// The parent block's timestamp must reach this time before activation.
+    pub not_before_ms: u64,
+}
+
+impl PendingUpgrade {
+    /// Both gates must hold before the next block uses the new rules.
+    pub fn due(self, next_height: u64, parent_time_ms: u64) -> bool {
+        next_height >= self.height && parent_time_ms >= self.not_before_ms
+    }
+}
+
 /// A change of a parameter that has been announced and waits for its epoch (GDD 10.6).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Notice {
@@ -927,6 +1044,248 @@ pub fn ladder_divisor(moves: u8) -> Amount {
     d
 }
 
+/// Maximum number of historical close index snapshots retained in `house_closes` and per-pool
+/// `biz_closes` (D-505 state-bloat cap).
+pub const MAX_CLOSES_RETAINED: u64 = 60;
+
+/// Retention window for `biz_receipts` idempotency entries: 24 hours at 200ms blocks (D-505).
+pub const RECEIPT_RETENTION_BLOCKS: u64 = 432_000;
+
+/// Refundable storage deposit rate per byte for optional non-account state objects (0.005 MINE/byte, D-505).
+pub const RSD_PER_BYTE: Amount = crate::params::MINE / 200;
+
+/// Minimum refundable storage deposit for an optional state object (0.25 MINE, D-505).
+/// Base accounts (`ka`) take 0 deposit and 0 rent.
+pub const RSD_MIN_DEPOSIT: Amount = crate::params::MINE / 4;
+
+/// Default TTL before an optional object becomes eligible for permissionless keeper sweep
+/// (30 days at 200ms blocks, D-505).
+pub const RSD_TTL_BLOCKS: u64 = 12_960_000;
+
+/// Keeper sweep bounty in basis points (10% of deposit to keeper, 90% refunded to owner, D-505).
+pub const KEEPER_BOUNTY_BPS: u32 = 1_000;
+
+/// Soft budget cap on consensus state operations per block (D-505).
+pub const MAX_BLOCK_STATE_OPS: usize = 4_096;
+
+/// Storage deposit object kind: resting spot limit order (`spot_limits`).
+pub const RSD_KIND_SPOT_LIMIT: u8 = 1;
+/// Storage deposit object kind: resting Ember/MINE waiting swap (`waiting`).
+pub const RSD_KIND_WAITING: u8 = 2;
+/// Storage deposit object kind: delegated session/mandate escrow (`sessions`).
+pub const RSD_KIND_SESSION: u8 = 3;
+/// Storage deposit object kind: pending custody proposal (`custody`).
+pub const RSD_KIND_CUSTODY_PROPOSAL: u8 = 4;
+/// Storage deposit object kind: expired loss-claim airdrop nullifier cleanup (`loss_claim`).
+pub const RSD_KIND_LOSS_CLAIM: u8 = 5;
+
+/// Bridge issuer mode for external bridged assets (inert at genesis, D-505).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum BridgeIssuerMode {
+    /// Bridge is disabled (genesis default).
+    #[default]
+    Disabled = 0,
+    /// Canonical L1 vault custody mode.
+    CanonicalVault = 1,
+    /// Native CCTP burn/mint mode.
+    NativeCctp = 2,
+}
+
+/// Global bridge rate-limit and supply accounting state (leaf `kX`, inert at genesis, D-505).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BridgeState {
+    /// Active issuer mode (`Disabled` at genesis).
+    pub issuer_mode: BridgeIssuerMode,
+    /// Emergency pause flag (`true` at genesis).
+    pub paused: bool,
+    /// Hard ceiling on cumulative minted supply.
+    pub mint_cap: Amount,
+    /// Maximum bridged inflow per hour.
+    pub hourly_in_cap: Amount,
+    /// Maximum bridged outflow per hour.
+    pub hourly_out_cap: Amount,
+    /// Maximum bridged outflow per day.
+    pub daily_out_cap: Amount,
+    /// Cumulative bridged supply minted on-chain.
+    pub total_minted: Amount,
+    /// Cumulative bridged supply burned for L1 withdrawal.
+    pub total_burned: Amount,
+    /// Bridged inflow counted in `last_hour`.
+    pub hour_in: Amount,
+    /// Bridged outflow counted in `last_hour`.
+    pub hour_out: Amount,
+    /// Bridged outflow counted in `last_day`.
+    pub day_out: Amount,
+    /// Hour index for `hour_in` and `hour_out`.
+    pub last_hour: u64,
+    /// Day index for `day_out`.
+    pub last_day: u64,
+}
+
+impl Default for BridgeState {
+    fn default() -> Self {
+        Self {
+            issuer_mode: BridgeIssuerMode::Disabled,
+            paused: true,
+            mint_cap: 0,
+            hourly_in_cap: 0,
+            hourly_out_cap: 0,
+            daily_out_cap: 0,
+            total_minted: 0,
+            total_burned: 0,
+            hour_in: 0,
+            hour_out: 0,
+            day_out: 0,
+            last_hour: 0,
+            last_day: 0,
+        }
+    }
+}
+
+/// Validator economic bond state (leaf `kY`, empty at genesis with `min_bond = 0`, D-505).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ValidatorBond {
+    /// Native MINE bonded by the validator.
+    pub mine_bond: Amount,
+    /// Commitment to an L1 bond position.
+    pub l1_bond_commitment: [u8; 32],
+    /// Block height until which the validator is jailed (zero when not jailed).
+    pub jailed_until: u64,
+}
+
+/// External oracle price feed state (leaf `kF`, empty at genesis, D-505).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OracleFeedState {
+    /// Latest reported feed price.
+    pub price: Amount,
+    /// Confidence interval half-width.
+    pub conf: Amount,
+    /// Publication timestamp in milliseconds.
+    pub publish_time_ms: u64,
+    /// Whether the feed is marked degraded.
+    pub degraded: bool,
+}
+
+/// Refundable storage deposit record for an optional state object with a 30-day TTL (D-505).
+/// Base accounts (`ka`) take 0 deposit and 0 rent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StorageDeposit {
+    /// Owner who posted the deposit and receives the 90% refund on expiry sweep (100% on manual cancel).
+    pub owner: AccountId,
+    /// Locked MINE deposit amount (accounted in `invariants::total_mine`).
+    pub deposit: Amount,
+    /// Block height at or after which any keeper may sweep the expired object for a 10% bounty.
+    pub expires_height: u64,
+}
+
+/// Duration of the D-437 Season 1 linear points release schedule in calendar days (`365`).
+pub const SEASON1_RELEASE_DAYS: u64 = 365;
+
+/// Milliseconds per calendar day (`86,400,000`) for the D-437 Season 1 linear release schedule.
+pub const SEASON1_DAY_MS: u64 = 86_400_000;
+
+/// Configuration and progress counters for the D-437 Hyperliquid-only bitset loss-claim airdrop.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LossClaimConfig {
+    /// SHA-256 Merkle root committing to `(index, account, amount)` leaves.
+    pub merkle_root: [u8; 32],
+    /// Hard cap on cumulative MINE distributed by this airdrop.
+    pub pool_cap: Amount,
+    /// Cumulative MINE claimed so far.
+    pub claimed_total: Amount,
+    /// Last block height (inclusive) at which claims are accepted.
+    pub expires_height: u64,
+    /// Snapshot cutoff timestamp in ms (`0` disables, otherwise must be `<= params.genesis_ms`).
+    pub snapshot_cutoff_ms: u64,
+    /// Maximum loss-claim payout rate in bps (`<= params.loss_claim_max_rate_bps` when active).
+    pub max_rate_bps: u16,
+    /// Maximum volume-to-loss ratio permitted (`<= params.loss_claim_max_vlr` when active).
+    pub max_vlr: u16,
+    /// Share of approved claim locked into 60m VE MINE (`0` defers to `params.loss_claim_ve_lock_bps`).
+    pub ve_lock_bps: u16,
+}
+
+/// On-chain configuration and cumulative release progress for the D-437 Season 1 1-year linear
+/// points-farming pool (`10%` = `100,000,000 MINE` in `RuleAccount::Season1Points`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Season1PointsState {
+    /// SHA-256 Merkle root committing to `(index, account, amount)` claim leaves.
+    pub merkle_root: [u8; 32],
+    /// Monotonically rising distribution epoch (`>= 1` once installed).
+    pub current_epoch: u32,
+    /// Mainnet launch timestamp (ms) when linear 365-day release begins (`>= params.genesis_ms`).
+    pub launch_ms: u64,
+    /// Hard cap on cumulative MINE distributed by Season 1 points (`<= params.season1_points_mine`).
+    pub pool_cap: Amount,
+    /// Cumulative MINE claimed so far across all Season 1 epochs.
+    pub claimed_total: Amount,
+    /// Optional last block height (inclusive) for claims (`0` = no expiry; stays locked in `Season1Points`).
+    pub expires_height: u64,
+}
+
+/// Computes the required refundable storage deposit for an optional object of `bytes` size.
+pub fn rsd_amount(bytes: usize) -> Amount {
+    (bytes as Amount)
+        .saturating_mul(RSD_PER_BYTE)
+        .max(RSD_MIN_DEPOSIT)
+}
+
+/// Canonical RSD key encoding for a resting spot limit order.
+pub fn rsd_spot_limit_key(asset: crate::types::SpotAsset, owner: AccountId) -> Vec<u8> {
+    let mut out = Vec::with_capacity(37);
+    match asset {
+        crate::types::SpotAsset::Edge => out.push(0),
+        crate::types::SpotAsset::Biz(b) => {
+            out.push(1);
+            out.extend_from_slice(&b.0.to_be_bytes());
+        }
+    }
+    out.extend_from_slice(&owner.0);
+    out
+}
+
+/// Canonical RSD key encoding for a resting waiting swap.
+pub fn rsd_waiting_key(owner: AccountId) -> Vec<u8> {
+    owner.0.to_vec()
+}
+
+/// Canonical RSD key encoding for a delegated session or mandate.
+pub fn rsd_session_key(key: AccountId) -> Vec<u8> {
+    key.0.to_vec()
+}
+
+/// Canonical RSD key encoding for a pending custody proposal slot.
+pub fn rsd_custody_proposal_key(account: AccountId, slot: crate::custody::Slot) -> Vec<u8> {
+    let mut out = Vec::with_capacity(33);
+    out.extend_from_slice(&account.0);
+    out.push(slot as u8);
+    out
+}
+
+/// Computes `credit_keep_ppb^days` at `10^9` scale in `O(log days)` integer multiplications.
+pub(crate) fn credit_keep_factor(keep_ppb: u64, days: u64) -> Amount {
+    const SCALE: Amount = 1_000_000_000;
+    if days == 0 || keep_ppb >= 1_000_000_000 {
+        return SCALE;
+    }
+    if keep_ppb == 0 {
+        return 0;
+    }
+    let mut exp = days.min(36_500);
+    let mut result: Amount = SCALE;
+    let mut base: Amount = Amount::from(keep_ppb);
+    while exp > 0 {
+        if exp & 1 == 1 {
+            result = result * base / SCALE;
+        }
+        exp >>= 1;
+        if exp > 0 {
+            base = base * base / SCALE;
+        }
+    }
+    result
+}
+
 /// The whole state of the kernel.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct State {
@@ -944,10 +1303,14 @@ pub struct State {
     pub supply: Supply,
     /// Accounts with keys.
     pub accounts: Map<AccountId, Account>,
+    /// Native MINE custody rules and pending proposals, by account.
+    pub custody: Map<AccountId, crate::custody::Custody>,
+    /// Genesis investor, team and treasury custody addresses.
+    pub custody_beneficiaries: [Option<AccountId>; 3],
     /// Mining shares of hours not yet final, by epoch and account.
     pub shares: Map<(u64, AccountId), Share>,
     /// The balances of the rule-bound accounts, by `RuleAccount::index`.
-    pub rule: [Amount; 14],
+    pub rule: [Amount; 17],
     /// Mining.
     pub mining: Mining,
     /// The prologue's latches.
@@ -1068,6 +1431,10 @@ pub struct State {
     pub biz_matches: Map<(BusinessId, ProductId, u64), crate::biz::MatchRake>,
     /// Curated ART releases (`art.rs`), by `release_id` (`kcodec` namespace `ka\x01`).
     pub art_releases: Map<u32, crate::art::ArtRelease>,
+    /// The optional MEME launch market, keyed by its singleton.
+    pub meme_markets: Map<(), crate::meme_curve::Market>,
+    /// Balances of the traded MEME launch coin by holder.
+    pub meme_holders: Map<AccountId, Amount>,
     /// Serialized ART editions (live and permanently burned tombstones), by `(release_id, serial)` (`ka\x02`).
     pub art_tokens: Map<(u32, u32), crate::art::ArtToken>,
     /// On-chain immutable ART release script manifests & metadata, by `release_id` (`ka\x04`).
@@ -1091,16 +1458,113 @@ pub struct State {
     pub spot_pools: Map<crate::types::SpotAsset, crate::spot::SpotPool>,
     /// Spot LP redemption shares, by asset and account (`spot.rs`).
     pub spot_lp: Map<(crate::types::SpotAsset, AccountId), u128>,
+    /// Permissionless SPOT LP reward accumulators and anti-JIT warmup state (`spot.rs`).
+    pub spot_lp_rewards: Map<(crate::types::SpotAsset, AccountId), crate::spot::SpotLpReward>,
+    /// Derived ordered index of pending SPOT LP warmups `(asset, pending_eligible_epoch, account)`.
+    /// Lets `mature_pool_lps` graduate only mature entries in `O(1)` amortized per block.
+    pub spot_lp_maturities: Set<(crate::types::SpotAsset, u64, AccountId)>,
     /// Resting spot limit orders, by asset and account (`spot.rs`).
     pub spot_limits: Map<(crate::types::SpotAsset, AccountId), crate::spot::SpotLimit>,
     /// Spot swap orders queued in the block being applied. Empty between blocks.
     pub spot_batch: Vec<crate::spot::SpotOrder>,
     /// Rule-bound market-maker rebalancing guard state (`mm_guard.rs`, D-307; leaf `kG`).
     pub mm_guard: crate::mm_guard::MmGuardState,
+    /// Shared protocol quoting vault state (`quoting_vault.rs`; leaf `kVg`).
+    pub quoting_vault: crate::quoting_vault::ProtocolVault,
+    /// Per-market inventory caps and realized PnL for markets quoted by the protocol vault (`kVm`).
+    pub vault_markets: Map<crate::quoting_vault::QuotedMarket, crate::quoting_vault::VaultMarket>,
+    /// Unified D-495 zero-burn fee split ledger by product (`fee_split.rs`; leaf `kVf`).
+    pub fee_splits: Map<crate::fee_split::FeeProduct, crate::fee_split::FeeBucket>,
+    /// Operator-free HIP-2 SPOT ladders on a 0.3% grid (`quoting_vault.rs`; leaf `kVl`).
+    pub spot_ladders: Map<crate::types::SpotAsset, crate::quoting_vault::SpotLadder>,
+    /// External makers' resting two-sided SPOT quotes (`quoting_vault.rs`; leaf `kVq`).
+    pub spot_quotes: Map<(crate::types::SpotAsset, AccountId), crate::quoting_vault::MakerQuote>,
+    /// Per-epoch two-sided depth maker rebate scores (`quoting_vault.rs`; leaf `kVs`).
+    pub maker_scores: Map<AccountId, crate::quoting_vault::MakerScore>,
+    /// NDF VWAP integrity and open-interest guard (`quoting_vault.rs`; leaf `kVn`).
+    pub ndf_guard: crate::quoting_vault::NdfVwapGuard,
+    /// Curated ODDS v1 binary order-book markets (`odds_book.rs`; leaf `kDm`).
+    pub odds_markets: Map<u32, crate::odds_book::OddsMarket>,
+    /// Resting limit orders on ODDS v1 books (`odds_book.rs`; leaf `kDo`).
+    pub odds_orders: Map<(u32, u64), crate::odds_book::OddsOrder>,
+    /// Account share positions on ODDS v1 markets (`odds_book.rs`; leaf `kDp`).
+    pub odds_positions: Map<(u32, AccountId), crate::odds_book::OddsPosition>,
+    /// On-chain standings for dated ODDS v1 season markets (`odds_book.rs`; leaf `kDs`).
+    pub odds_seasons: Map<u32, crate::odds_book::OddsSeason>,
     /// Latest accepted unbiasable VDF chain beacon (`Beacon::value`, updated by `market::beacon`).
     /// Sourced from the same hourly VDF beacon MINE uses (`docs/build/MINING.md` §5), never a
     /// producer-biasable block hash; mixed into ART edition seed derivation (`art::clear`).
     pub last_beacon: [u8; 32],
+    /// Cumulative MINE vested from `RuleAccount::Investors` into `RuleAccount::InvestorsVested`
+    /// across all finalized epochs (`floor(investors_mine * supply.mined / mined_cap)`).
+    pub investors_vested_total: Amount,
+    /// Cumulative MINE vested from `RuleAccount::Team` into `RuleAccount::TeamVested` across all
+    /// finalized epochs (`floor(team_mine * supply.mined / mined_cap)`).
+    pub team_vested_total: Amount,
+    /// Active kernel rules version executing blocks (`INITIAL_RULES_VERSION` at genesis).
+    pub rules_version: u32,
+    /// State schema version carried in the globals leaf and snapshot header.
+    pub schema_version: u32,
+    /// Pending height-gated rules upgrade scheduled via `ChainInput::Notice`, if any.
+    pub pending_upgrade: Option<PendingUpgrade>,
+    /// Bridged/external asset balances by `(account, asset)` (leaf `kB`; empty for MINE-only accounts, D-505).
+    pub external_balances: Map<(AccountId, AssetId), Amount>,
+    /// Global bridge state (leaf `kX`; `Disabled` and `paused = true` at genesis, D-505).
+    pub bridge: BridgeState,
+    /// Validator economic bonds (leaf `kY`; empty at genesis with `min_bond = 0`, D-505).
+    pub validator_bonds: Map<AccountId, ValidatorBond>,
+    /// External oracle price feeds (leaf `kF`; empty at genesis, D-505).
+    pub oracle_feeds: Map<u32, OracleFeedState>,
+    /// Derived ordered index of due stake unbonding/lock expiries `(expiry_day, account)` (D-505).
+    pub stake_expiries: Set<(u64, AccountId)>,
+    /// Derived ordered index of accounts active in casino play on each day `(day, account)` (D-505).
+    pub house_day_active: Set<(u64, AccountId)>,
+    /// Derived index of accounts holding pending EDGE by finalization day `(day, account)` (D-505).
+    pub house_pending_accounts: Set<(u64, AccountId)>,
+    /// Derived index of accounts holding pending business-pool units `(business, at_close, account)` (D-505).
+    pub biz_pending_accounts: Set<(BusinessId, u64, AccountId)>,
+    /// Derived ordered index of `biz_receipts` insertion heights `(height, key)` for 24h TTL pruning (D-505).
+    pub biz_receipt_expiries: Set<(u64, crate::biz::ReceiptKey)>,
+    /// Derived ordered index of resting spot limit orders `(asset, side, price_key, account)` (D-505).
+    pub spot_limit_index: Set<(crate::types::SpotAsset, crate::types::SpotSide, Amount, AccountId)>,
+    /// Compact 1-bit-per-serial bitmap of permanently burned ART editions `(release_id, word_idx)` (D-505b).
+    pub art_burn_bitmap: Map<(u32, u32), [u8; 32]>,
+    /// Refundable storage deposits with 30-day TTL for optional non-account objects (D-505).
+    pub storage_deposits: Map<(u8, Vec<u8>), StorageDeposit>,
+    /// Active D-437 Hyperliquid-only bitset loss-claim airdrop configuration, if any (`None` at genesis).
+    pub loss_claim: Option<LossClaimConfig>,
+    /// Bitset nullifier pages (`32_768` bits per 4 KiB page) for D-437 loss-claim airdrop.
+    pub loss_claim_nullifiers: Map<u16, [u8; 4096]>,
+    /// Active D-437 Season 1 1-year linear points-farming configuration & cumulative progress (`None` at genesis).
+    pub season1_points: Option<Season1PointsState>,
+    /// Bitset nullifier pages (`32_768` bits per 4 KiB page) for D-437 Season 1 points claims.
+    pub season1_points_nullifiers: Map<u16, [u8; 4096]>,
+    /// Pending in-block MEME curve orders cleared uniformly at block end. Empty between blocks (D-505).
+    pub meme_batch: Vec<crate::meme_curve::MemeOrder>,
+    /// Unified vote-escrow pools, one per `StakeToken` (D-495).
+    pub ve_pools: Map<crate::types::StakeToken, crate::staking::VePool>,
+    /// Unified vote-escrow locks, keyed by `(StakeToken, AccountId)` (D-495).
+    pub ve_locks: Map<(crate::types::StakeToken, AccountId), crate::staking::VeLock>,
+    /// Scheduled vote-escrow affine weight deltas by `(StakeToken, epoch)` for O(1) settlement.
+    pub ve_epoch_deltas: Map<(crate::types::StakeToken, u64), crate::staking::VeEpochDelta>,
+    /// Ref-counted epoch `(acc_r, acc_er)` snapshots by `(StakeToken, epoch)` for O(1) lazy settlement.
+    pub ve_epoch_snapshots: Map<(crate::types::StakeToken, u64), crate::staking::VeEpochSnapshot>,
+    /// Per-drop 4-phase graduation state machines, by `SpotAsset`.
+    pub drop_graduations: Map<crate::types::SpotAsset, crate::graduation::DropGraduation>,
+    /// Sealed reverse-auction ask commitments, by `(SpotAsset, AccountId)`.
+    pub grad_commits: Map<(crate::types::SpotAsset, AccountId), crate::graduation::GradCommit>,
+    /// Active canonical `07 MEME` ticker English auctions, by normalized [`crate::meme_curve::TickerKey`] (D-435).
+    pub meme_auctions: Map<crate::meme_curve::TickerKey, crate::meme_curve::MemeAuction>,
+    /// Graduated canonical `07 MEME` ticker bonding-curve markets, by normalized [`crate::meme_curve::TickerKey`] (D-435).
+    pub meme_tickers: Map<crate::meme_curve::TickerKey, crate::meme_curve::TickerMarket>,
+    /// Canonical ticker token balances by `(TickerKey, AccountId)` (D-435).
+    pub meme_ticker_holders: Map<(crate::meme_curve::TickerKey, AccountId), Amount>,
+    /// Pending in-block canonical ticker curve orders cleared uniformly at block end. Empty between blocks (D-435).
+    pub meme_ticker_batch: Vec<crate::meme_curve::TickerOrder>,
+    /// Exponentially smoothed trailing settled canonical ticker auction clearing price (`Curve + Delta` floor, D-435).
+    pub meme_trailing_clearing_price: Amount,
+    /// Block timestamp (`ms`) when the most recent canonical `07 MEME` ticker auction settled (V4.2 R7 lazy 7d decay).
+    pub meme_last_settled_ms: u64,
 }
 
 impl State {
@@ -1123,17 +1587,20 @@ impl State {
             return Err("the project's named keys must all differ");
         }
         let supply = Supply {
-            // D-304 + D-307 genesis issued: 10M NDF passive AMM + 35M PERP house + 10M spot seeds
-            // + 5M MM guard + 40M EDGE house + 300M investors + 300M team = 700M. The public's
-            // 300M share is not a balance: it is the mining schedule's 150M cap + 150M treasury
-            // equal credit.
             genesis: params.pool_mine
                 + params.perp_house_mine
                 + params.spot_liquidity_mine
                 + params.mm_guard_mine
+                + params.bots_genesis_mine
+                + params.treasury_genesis_mine
+                + params.spot_genesis_total_mine()
+                + params.grad_treasury_mine
                 + params.house.allocation
                 + params.investors_mine
-                + params.team_mine,
+                + params.team_mine
+                + params.loss_claim_mine
+                + params.season1_points_mine
+                + params.faucet_reserve,
             mined: 0,
             treasury_credit: 0,
             unchecked: 0,
@@ -1143,6 +1610,8 @@ impl State {
             embers_destroyed: 0,
         };
         let mut state = State {
+            custody: Map::new(),
+            custody_beneficiaries: [None; 3],
             height: 0,
             time_ms: params.genesis_ms,
             epoch: 0,
@@ -1150,7 +1619,7 @@ impl State {
             supply,
             accounts,
             shares: Map::new(),
-            rule: [0; 14],
+            rule: [0; 17],
             mining: Mining::default(),
             opened: Opened::default(),
             budgets: DayBudgets::default(),
@@ -1223,6 +1692,8 @@ impl State {
             perp_open: Map::new(),
             biz_matches: Map::new(),
             art_releases: Map::new(),
+            meme_markets: Map::new(),
+            meme_holders: Map::new(),
             art_tokens: Map::new(),
             art_release_scripts: Map::new(),
             art_release_script_chunks: Map::new(),
@@ -1234,25 +1705,150 @@ impl State {
             art_unrevealed: Set::new(),
             spot_pools: Map::new(),
             spot_lp: Map::new(),
+            spot_lp_rewards: Map::new(),
+            spot_lp_maturities: Set::new(),
             spot_limits: Map::new(),
             spot_batch: Vec::new(),
             mm_guard: crate::mm_guard::MmGuardState::default(),
+            quoting_vault: crate::quoting_vault::ProtocolVault::default(),
+            vault_markets: Map::new(),
+            fee_splits: Map::new(),
+            spot_ladders: Map::new(),
+            spot_quotes: Map::new(),
+            maker_scores: Map::new(),
+            ndf_guard: crate::quoting_vault::NdfVwapGuard::default(),
+            odds_markets: Map::new(),
+            odds_orders: Map::new(),
+            odds_positions: Map::new(),
+            odds_seasons: Map::new(),
             last_beacon: [0; 32],
+            investors_vested_total: 0,
+            team_vested_total: 0,
+            rules_version: INITIAL_RULES_VERSION,
+            schema_version: CURRENT_SCHEMA_VERSION,
+            pending_upgrade: None,
+            external_balances: Map::new(),
+            bridge: BridgeState::default(),
+            validator_bonds: Map::new(),
+            oracle_feeds: Map::new(),
+            stake_expiries: Set::new(),
+            house_day_active: Set::new(),
+            house_pending_accounts: Set::new(),
+            biz_pending_accounts: Set::new(),
+            biz_receipt_expiries: Set::new(),
+            spot_limit_index: Set::new(),
+            art_burn_bitmap: Map::new(),
+            storage_deposits: Map::new(),
+            loss_claim: None,
+            loss_claim_nullifiers: Map::new(),
+            season1_points: None,
+            season1_points_nullifiers: Map::new(),
+            meme_batch: Vec::new(),
+            ve_pools: Map::new(),
+            ve_locks: Map::new(),
+            ve_epoch_deltas: Map::new(),
+            ve_epoch_snapshots: Map::new(),
+            drop_graduations: Map::new(),
+            grad_commits: Map::new(),
+            meme_auctions: Map::new(),
+            meme_tickers: Map::new(),
+            meme_ticker_holders: Map::new(),
+            meme_ticker_batch: Vec::new(),
+            meme_trailing_clearing_price: 0,
+            meme_last_settled_ms: 0,
             params,
         };
         crate::forward::genesis(&mut state);
         crate::house::genesis(&mut state);
         crate::perp::genesis(&mut state);
+        crate::spot::genesis(&mut state);
+        crate::graduation::genesis(&mut state);
         state.rule_add(RuleAccount::Liquidity, state.params.spot_liquidity_mine);
         state.rule_add(RuleAccount::MarketMaker, state.params.mm_guard_mine);
         state.rule_add(RuleAccount::Investors, state.params.investors_mine);
         state.rule_add(RuleAccount::Team, state.params.team_mine);
+        state.rule_add(RuleAccount::LossClaim, state.params.loss_claim_mine);
+        state.rule_add(
+            RuleAccount::Season1Points,
+            state.params.season1_points_mine,
+        );
+        state.rule_add(RuleAccount::Bots, state.params.bots_genesis_mine);
+        state.rule_add(RuleAccount::HeldBack, state.params.treasury_genesis_mine);
+        state.rule_add(
+            RuleAccount::GraduationTreasury,
+            state.params.grad_treasury_mine,
+        );
+        // The faucet's reserve (D-418 / D-495): held by rule from block zero so grants pay immediately.
+        state.rule_add(RuleAccount::Faucet, state.params.faucet_reserve);
+        if state.params.faucet_reserve > 0
+            && state.params.faucet_reserve >= state.params.faucet_opens_at
+        {
+            state.opened.faucet = true;
+        }
+        if state.params.bots_genesis_mine > 0
+            && state.params.bots_genesis_mine >= state.params.tables_open_at
+        {
+            state.opened.tables_day = 1;
+        }
+        if state.params.staking_after_days == 0 {
+            state.opened.staking = true;
+        }
         Ok(state)
     }
 
     /// The balance of a rule-bound account.
     pub fn rule_balance(&self, account: RuleAccount) -> Amount {
         self.rule[account.index()]
+    }
+
+    /// Installs the D-497 loss-claim airdrop configuration at genesis (`height == 0`) before any blocks.
+    pub fn install_genesis_loss_claim(
+        &mut self,
+        config: LossClaimConfig,
+    ) -> Result<(), crate::effect::Refusal> {
+        use crate::effect::Refusal;
+        if self.height != 0 || self.loss_claim.is_some() || !self.loss_claim_nullifiers.is_empty() {
+            return Err(Refusal::NotAllowed);
+        }
+        let available = self.rule_balance(RuleAccount::LossClaim);
+        if config.claimed_total != 0
+            || config.merkle_root == [0u8; 32]
+            || config.expires_height == 0
+            || config.pool_cap == 0
+            || config.pool_cap > available
+            || config.ve_lock_bps > 10_000
+        {
+            return Err(Refusal::LossClaimInvalid);
+        }
+        crate::apply::validate_loss_claim_config(&self.params, &config)?;
+        self.loss_claim = Some(config);
+        Ok(())
+    }
+
+    /// Installs the D-437 Season 1 linear points-farming configuration at genesis (`height == 0`).
+    pub fn install_genesis_season1_points(
+        &mut self,
+        config: Season1PointsState,
+    ) -> Result<(), crate::effect::Refusal> {
+        use crate::effect::Refusal;
+        if self.height != 0
+            || self.season1_points.is_some()
+            || !self.season1_points_nullifiers.is_empty()
+        {
+            return Err(Refusal::NotAllowed);
+        }
+        let available = self.rule_balance(RuleAccount::Season1Points);
+        if config.claimed_total != 0
+            || config.current_epoch == 0
+            || config.merkle_root == [0u8; 32]
+            || config.launch_ms < self.params.genesis_ms
+            || config.pool_cap == 0
+            || config.pool_cap > available
+        {
+            return Err(Refusal::Season1PointsInvalid);
+        }
+        self.season1_points = Some(config);
+        Ok(())
     }
 
     /// How many general-lane transactions an account may send in this epoch: a base every
@@ -1287,8 +1883,13 @@ impl State {
         // A grant's MINE cannot be staked at all. MINE held as a buy-in or in a waiting swap
         // has left the account and is not counted either.
         let staked = self.stakes.get(id).map_or(0, |stake| stake.staked);
+        let ve_staked = self
+            .ve_locks
+            .get(&(crate::types::StakeToken::Mine, *id))
+            .map_or(0, |lock| lock.amount);
         let weight = (account.mine - account.fresh.min(account.mine))
             .saturating_add(staked)
+            .saturating_add(ve_staked)
             .saturating_sub(received);
         let extra = (weight / p.allowance_step.max(1)).min(Amount::from(p.allowance_extra_most));
         p.general_allowance.saturating_add(extra as u32)
@@ -1340,5 +1941,102 @@ impl State {
     pub fn is_service_key(&self, key: &AccountId) -> bool {
         let keys = &self.params.keys;
         *key == keys.faucet_operator || keys.bots.contains(key) || keys.fleet.contains(key)
+    }
+
+    /// Whether this binary supports executing `version`.
+    pub const fn supports_rules_version(version: u32) -> bool {
+        version >= INITIAL_RULES_VERSION && version <= MAX_SUPPORTED_RULES_VERSION
+    }
+
+    /// Cumulative investor and team release ceilings from finalized mining (D-486).
+    ///
+    /// Each total is `floor(allocation × supply.mined / mined_cap)`. The spendable
+    /// amount for a future claim is the remaining balance in the group's vested account.
+    #[must_use]
+    pub fn insider_release_cap(&self) -> (Amount, Amount) {
+        (self.investors_vested_total, self.team_vested_total)
+    }
+
+    /// If a pending rules upgrade activates at the next block (`self.height + 1`) and exceeds
+    /// [`MAX_SUPPORTED_RULES_VERSION`], returns that pending upgrade so a validator can stop
+    /// cleanly at `height - 1`.
+    pub fn unsupported_upgrade_at_next_height(&self) -> Option<PendingUpgrade> {
+        self.unsupported_upgrade_at_next_height_for(MAX_SUPPORTED_RULES_VERSION)
+    }
+
+    /// Same as [`State::unsupported_upgrade_at_next_height`], parameterized by the caller's
+    /// maximum supported rules version.
+    pub fn unsupported_upgrade_at_next_height_for(
+        &self,
+        max_supported: u32,
+    ) -> Option<PendingUpgrade> {
+        let pending = self.pending_upgrade?;
+        let next_height = self.height.checked_add(1)?;
+        (pending.due(next_height, self.time_ms) && pending.rules_version > max_supported)
+            .then_some(pending)
+    }
+
+    /// Returns an account's effective rake credits at `self.day`, lazily applying
+    /// `params.credit_keep_ppb` over `self.day.saturating_sub(account.credits_day)` days (D-505).
+    pub fn effective_credits(&self, who: &AccountId) -> Amount {
+        let Some(account) = self.accounts.get(who) else {
+            return 0;
+        };
+        if account.credits == 0 {
+            return 0;
+        }
+        let elapsed = self.day.saturating_sub(account.credits_day);
+        if elapsed == 0 {
+            return account.credits;
+        }
+        let keep = credit_keep_factor(self.params.credit_keep_ppb, elapsed);
+        crate::num::mul_div(account.credits, keep, 1_000_000_000)
+    }
+
+    /// Materializes lazy credit decay onto `who`'s stored `Account` and advances `credits_day` to
+    /// `self.day`. Must be called before adding new rake credits to `who`.
+    pub fn touch_credits(&mut self, who: AccountId) -> Amount {
+        let eff = self.effective_credits(&who);
+        let day = self.day;
+        if let Some(account) = self.accounts.get_mut(&who) {
+            account.credits = eff;
+            account.credits_day = day;
+        }
+        eff
+    }
+
+    /// Locks a refundable storage deposit for an optional state object `(kind, key)` with a
+    /// `RSD_TTL_BLOCKS` expiry. Base accounts (`ka`) never require a deposit.
+    pub fn lock_storage_deposit(
+        &mut self,
+        kind: u8,
+        key: Vec<u8>,
+        owner: AccountId,
+        bytes: usize,
+    ) -> Result<Amount, crate::effect::Refusal> {
+        let deposit = rsd_amount(bytes);
+        self.debit(owner, deposit)?;
+        let expires_height = self.height.saturating_add(RSD_TTL_BLOCKS);
+        self.storage_deposits.insert(
+            (kind, key),
+            StorageDeposit {
+                owner,
+                deposit,
+                expires_height,
+            },
+        );
+        Ok(deposit)
+    }
+
+    /// Releases a refundable storage deposit on manual cancellation/completion, refunding 100%
+    /// of the deposit back to its owner. Returns the refunded amount (or 0 if none was attached).
+    pub fn release_storage_deposit(&mut self, kind: u8, key: Vec<u8>) -> Amount {
+        let Some(dep) = self.storage_deposits.remove(&(kind, key)) else {
+            return 0;
+        };
+        if dep.deposit > 0 {
+            self.credit(dep.owner, dep.deposit);
+        }
+        dep.deposit
     }
 }

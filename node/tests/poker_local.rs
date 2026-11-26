@@ -5,7 +5,7 @@
 //! forfeit + pre-boundary abort verification.
 use commonware_cryptography::{ed25519, Signer as _};
 use mine_core::{hex, parse_hex, Action, Json};
-use mine_kernel::{invariants, AccountId, Lobby, MINE};
+use mine_kernel::{invariants, AccountId, Lobby};
 use mine_node::{
     exec::{Note, Outcome},
     local::Local,
@@ -15,7 +15,7 @@ use mine_node::{
 use mine_poker_crypto::group::{Scalar, G1};
 use mine_poker_crypto::{ctx, deck, group, key, reveal, shuffle};
 use mine_table::games::POKER_HU;
-use mine_table::{link_at, Delay as _, Event as TableEvent, HashDelay, PlayCall, Stage};
+use mine_table::{link_at, Event as TableEvent, PlayCall, Stage};
 
 fn local_poker(validators: usize) -> Local {
     Local {
@@ -410,21 +410,7 @@ fn drive_localnet_hand(
                     pending.push((i, Call::Play(PlayCall::Open { table, round, link })));
                 }
             }
-            Stage::Delay { round, input, .. } => {
-                let out = HashDelay {
-                    steps: sim.chain.config.node.delay_steps,
-                }
-                .eval(&input);
-                pending.push((
-                    0,
-                    Call::Delay {
-                        table,
-                        round,
-                        value: out.value,
-                        proof: out.proof,
-                    },
-                ));
-            }
+            Stage::Delay { .. } => {}
             _ => {}
         }
 
@@ -472,7 +458,8 @@ fn localnet_heads_up_hand_showdown_and_mid_hand_restart_with_real_proofs() {
     let (table, mut devices) = seat_two_on_localnet(&mut sim);
     let before: Vec<u128> = devices.iter().map(|d| mine_of(&sim, &d.account)).collect();
     let pool = sim.chain.kernel.tables.values().next().unwrap().pool;
-    assert_eq!(pool, 2 * MINE);
+    let buy_in = sim.chain.kernel.params.tiers[0];
+    assert_eq!(pool, 2 * buy_in);
 
     // Play a full hand from Keys -> real Shuffle 0 -> real Shuffle 1 -> Holes -> Preflop raise
     // -> Flop -> Turn -> River -> Showdown, with a mid-hand validator snapshot+restart at preflop.
@@ -483,7 +470,7 @@ fn localnet_heads_up_hand_showdown_and_mid_hand_restart_with_real_proofs() {
         &mut devices,
         Some("preflop"),
         |_, _| true,
-        |_view, _| Action::new("raise").with_str("amount", &(MINE / 25).to_string()),
+        |_view, _| Action::new("raise").with_str("amount", &(buy_in / 25).to_string()),
     );
     assert!(restarted, "validator restarted cleanly mid-hand at preflop");
     assert_eq!(split.len(), 2);

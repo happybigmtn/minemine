@@ -25,6 +25,10 @@ const M: Amount = 1_000_000 * MINE;
 fn real() -> Params {
     let mut p = Params::settled(mine_kernel::testkit::keys(), GENESIS_MS);
     p.pool_top_bps = 0;
+    p.full_crowd = 0;
+    p.mining_daily_cap = 0;
+    p.fee_burn_bps = 0;
+    p.fee_router_enabled = false;
     p
 }
 

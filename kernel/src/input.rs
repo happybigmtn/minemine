@@ -4,8 +4,8 @@
 use crate::num::Amount;
 use crate::state::Instructions;
 use crate::types::{
-    AccountId, Asset, BusinessId, GameId, Lobby, Owner, PlaceHolder, Side, SpotAsset, SpotSide,
-    TableId,
+    AccountId, Asset, AssetId, BusinessId, GameId, Lobby, Owner, PlaceHolder, Side, SpotAsset,
+    SpotSide, TableId,
 };
 
 /// Which key the node found a transaction signed by. The kernel checks no signature: the node
@@ -64,6 +64,8 @@ pub struct Tx {
 /// Everything an account can ask of the kernel.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TxBody {
+    /// Register a custody account or act on one of its proposals.
+    Custody(crate::custody::Call),
     /// Move MINE or Embers to another account. `tag` is free: a tip carries its heat's number.
     Transfer {
         /// The receiver.
@@ -382,6 +384,16 @@ pub enum TxBody {
         /// Fixed ask price in MINE.
         ask: Amount,
     },
+    /// List an owned, live ART edition for P2P sale at `current_curve_sell_bid(release) + premium`
+    /// (100-block cooldown; effective ask updates automatically as the bonding curve moves).
+    ArtListCurvePlus {
+        /// The curated release id.
+        release: u32,
+        /// The edition serial.
+        serial: u32,
+        /// Non-negative premium above live curve sell-back bid in MINE.
+        premium: Amount,
+    },
     /// Cancel an active P2P listing on an owned ART edition.
     ArtUnlist {
         /// The curated release id.
@@ -447,12 +459,245 @@ pub enum TxBody {
         /// The drop token paired with MINE.
         asset: SpotAsset,
     },
+    /// Claim accrued permissionless LP fee-share MINE rewards on a spot pool (`spot.rs`).
+    SpotClaimLpRewards {
+        /// The drop token paired with MINE.
+        asset: SpotAsset,
+    },
+    /// Trade MINE against the genesis MEME curve.
+    MemeSwap {
+        /// Buy with MINE or sell MEME.
+        side: Side,
+        /// Exact amount paid, in the input asset's smallest unit.
+        amount: Amount,
+        /// Minimum net output.
+        min_out: Amount,
+    },
     /// Permissionlessly reveal a committed ART edition once `height >= tok.reveal_height` (`AUD-03`).
     ArtReveal {
         /// The curated release id.
         release: u32,
         /// The edition serial.
         serial: u32,
+    },
+    /// Transfer a unified `AssetId` (`AssetId::MINE` delegates to native MINE transfer;
+    /// bridged/external assets move in `State::external_balances` when the bridge is active, D-505).
+    TransferAsset {
+        /// The unified asset identifier.
+        asset: AssetId,
+        /// Recipient account.
+        to: AccountId,
+        /// Amount to transfer.
+        amount: Amount,
+    },
+    /// Burn a bridged external asset for L1 withdrawal (refused with `BridgeDisabled` while
+    /// bridge is paused or disabled, D-505).
+    BridgeBurn {
+        /// The bridged asset to burn (e.g. `AssetId::USDC`).
+        asset: AssetId,
+        /// Amount to burn.
+        amount: Amount,
+        /// Target 32-byte L1 recipient address.
+        l1_recipient: [u8; 32],
+    },
+    /// Claim an allocation from the D-497 bitset loss-claim airdrop via SHA-256 Merkle proof.
+    ClaimLossAirdrop {
+        /// Zero-based leaf index in the airdrop Merkle tree (also the bitset nullifier index).
+        index: u32,
+        /// Claimed MINE amount committed in the Merkle leaf.
+        amount: Amount,
+        /// Verified pre-genesis external trading volume committed in the Merkle leaf (R9).
+        verified_volume: Amount,
+        /// Verified pre-genesis external net loss committed in the Merkle leaf (R9).
+        verified_loss: Amount,
+        /// Merkle authentication path from leaf to `LossClaimConfig::merkle_root`.
+        proof: Vec<[u8; 32]>,
+    },
+    /// Permissionlessly sweep an expired optional state object (`s.height >= dep.expires_height`),
+    /// refunding 90% of its storage deposit to the owner and paying 10% as keeper bounty (D-505).
+    SweepExpired {
+        /// Optional object kind (`RSD_KIND_*`).
+        kind: u8,
+        /// Canonical key bytes identifying the optional object.
+        key: Vec<u8>,
+    },
+    /// Lock MINE or a product token in the unified vote-escrow module for 1..=`max_months` (D-495).
+    VeLock {
+        /// Token to lock (`Mine` or a product token).
+        token: crate::types::StakeToken,
+        /// Amount to lock.
+        amount: Amount,
+        /// Lock length in 30-day months (`1..=60`). Ignored and set to `max_months` when `auto_extend` is true.
+        months: u8,
+        /// Whether to hold the lock continuously at `max_months` with full weight until switched off.
+        auto_extend: bool,
+    },
+    /// Extend an existing non-auto-extending vote-escrow lock to `months` from block time (D-495).
+    VeExtend {
+        /// Token pool of the lock.
+        token: crate::types::StakeToken,
+        /// New lock length in 30-day months (`1..=60`), never shortening the current unlock time.
+        months: u8,
+    },
+    /// Engage or disengage `auto_extend` on an existing vote-escrow lock (D-495).
+    VeSetAutoExtend {
+        /// Token pool of the lock.
+        token: crate::types::StakeToken,
+        /// `true` to hold at `max_months`; `false` to begin the 60-month countdown from this block.
+        enabled: bool,
+    },
+    /// Withdraw principal from an expired vote-escrow lock (D-495). Early unlock is impossible.
+    VeWithdraw {
+        /// Token pool of the lock.
+        token: crate::types::StakeToken,
+    },
+    /// Claim accrued MINE fees from a vote-escrow lock without touching principal or expiry (D-495).
+    VeClaim {
+        /// Token pool of the lock.
+        token: crate::types::StakeToken,
+    },
+    /// Transfer eligible, unstaked product tokens to another account (D-496(c)).
+    TransferToken {
+        /// Product token to transfer (`Mine` is refused; use `Transfer`).
+        token: crate::types::StakeToken,
+        /// Recipient account.
+        to: AccountId,
+        /// Amount of eligible tokens to transfer.
+        amount: Amount,
+    },
+    /// Voluntary top-up of ordinary MINE into the shared protocol quoting vault (`quoting_vault.rs`).
+    VaultFund {
+        /// MINE to add to `RuleAccount::Liquidity` and `quoting_vault.initial_capital`.
+        amount: Amount,
+    },
+    /// Execute an immediate trade against a HIP-2 SPOT ladder (`quoting_vault.rs`).
+    SpotLadderTrade {
+        /// The drop token paired with MINE.
+        asset: SpotAsset,
+        /// Whether spending MINE (`SellMine`) or selling drop tokens (`SellToken`).
+        side: SpotSide,
+        /// Exact input amount (gross MINE or drop tokens).
+        amount: Amount,
+        /// Minimum net output accepted.
+        min_out: Amount,
+    },
+    /// Post or replace an external maker's resting two-sided SPOT quote (`quoting_vault.rs`).
+    SpotSetQuote {
+        /// The drop token paired with MINE.
+        asset: SpotAsset,
+        /// Escrowed MINE backing the bid side (`0` for ask-only).
+        bid_mine: Amount,
+        /// Bid limit price in MINE per token at `PRICE_ONE` scale.
+        bid_price: Amount,
+        /// Escrowed dormant tokens backing the ask side (`0` for bid-only).
+        ask_tokens: Amount,
+        /// Ask limit price in MINE per token at `PRICE_ONE` scale.
+        ask_price: Amount,
+    },
+    /// Cancel an external maker's resting SPOT quote and refund escrowed assets (`quoting_vault.rs`).
+    SpotCancelQuote {
+        /// The drop token paired with MINE.
+        asset: SpotAsset,
+    },
+    /// Cross an external maker's resting SPOT quote, producing an eligible SPOT print (`quoting_vault.rs`).
+    SpotTakeQuote {
+        /// The drop token paired with MINE.
+        asset: SpotAsset,
+        /// The resting maker's account.
+        maker: AccountId,
+        /// Whether spending MINE (`SellMine`) or selling drop tokens (`SellToken`).
+        side: SpotSide,
+        /// Exact input amount.
+        amount: Amount,
+        /// Minimum net output accepted.
+        min_out: Amount,
+    },
+    /// Place a limit order on an ODDS v1 binary order book (`odds_book.rs`).
+    OddsPlaceOrder {
+        /// Market identifier.
+        market_id: u32,
+        /// Buy or Sell.
+        side: crate::odds_book::OddsSide,
+        /// Yes or No outcome share.
+        outcome: crate::odds_book::OddsOutcome,
+        /// Limit price in basis points (`1..=9_999`).
+        price_bps: u32,
+        /// Share quantity (`10^18` = 1 MINE max payout).
+        shares: Amount,
+    },
+    /// Cancel a resting limit order on an ODDS v1 order book (`odds_book.rs`).
+    OddsCancelOrder {
+        /// Market identifier.
+        market_id: u32,
+        /// Order identifier.
+        order_id: u64,
+    },
+    /// Redeem winning or void shares from a resolved ODDS v1 market (`odds_book.rs`).
+    OddsClaim {
+        /// Market identifier.
+        market_id: u32,
+    },
+    /// Commit a sealed reverse-auction ask in Phase 3 of Drop Graduation (`graduation.rs`).
+    GradCommitAsk {
+        /// Drop asset being graduated.
+        asset: SpotAsset,
+        /// Domain-separated SHA-256 commitment (`graduation::ask_commit_hash`).
+        commit_hash: [u8; 32],
+        /// Eligible DROP units locked into auction escrow.
+        lock_qty: Amount,
+    },
+    /// Reveal a previously committed reverse-auction ask (`graduation.rs`).
+    GradRevealAsk {
+        /// Drop asset being graduated.
+        asset: SpotAsset,
+        /// Ask price in MINE per drop unit (`PRICE_ONE` scale).
+        ask_price: Amount,
+        /// Exact committed DROP quantity.
+        qty: Amount,
+        /// 32-byte commitment salt.
+        salt: [u8; 32],
+    },
+    /// Open a canonical `07 MEME` English ticker auction with ordinary MINE (`meme_curve.rs`, D-435).
+    MemeOpenAuction {
+        /// Raw ASCII ticker (`2..=8` `[A-Za-z0-9]`), normalized to uppercase canonical form.
+        ticker: String,
+        /// Opening bid in ordinary MINE wei (`>= 5 MINE`).
+        opening_bid_wei: Amount,
+    },
+    /// Place a higher ordinary-MINE bid on an open canonical ticker auction (`meme_curve.rs`, D-435).
+    MemeBid {
+        /// Canonical ticker name (`2..=8` ASCII alphanumeric).
+        ticker: String,
+        /// New high bid in ordinary MINE wei (`>= +5%` and `>= +1 MINE` over current high).
+        bid_wei: Amount,
+    },
+    /// Permissionlessly finalize an expired canonical ticker auction into its locked bonding curve
+    /// (`meme_curve.rs`, D-435).
+    MemeFinalizeAuction {
+        /// Canonical ticker name (`2..=8` ASCII alphanumeric).
+        ticker: String,
+    },
+    /// Buy or sell a canonical ticker on its locked `meme_curve.rs` bonding curve (`1%` fee to
+    /// `07 MEME` `Hybrid Design B`, D-435).
+    MemeTickerSwap {
+        /// Canonical ticker name (`2..=8` ASCII alphanumeric).
+        ticker: String,
+        /// Buy with ordinary MINE or sell canonical ticker tokens.
+        side: Side,
+        /// Exact input amount escrowed into this block's uniform clearing batch.
+        amount: Amount,
+        /// Minimum net output accepted; unmet orders refund whole.
+        min_out: Amount,
+    },
+    /// Claim an allocation from the D-437 Season 1 1-year linear points-farming pool
+    /// (`RuleAccount::Season1Points`) via SHA-256 Merkle proof.
+    ClaimSeason1Points {
+        /// Zero-based leaf index in the Season 1 points Merkle tree (also the bitset nullifier index).
+        index: u32,
+        /// Claimed MINE amount committed in the Merkle leaf.
+        amount: Amount,
+        /// Merkle authentication path from leaf to `Season1PointsState::merkle_root`.
+        proof: Vec<[u8; 32]>,
     },
 }
 
@@ -698,6 +943,22 @@ pub enum ChainInput {
         /// The epoch from which it holds, at least the change's notice ahead.
         epoch: u64,
     },
+    /// An exact notice approved by the chain's on-chain admin quorum.
+    AdminNotice {
+        /// What changes.
+        change: Change,
+        /// Activation epoch for a parameter change.
+        epoch: u64,
+        /// Use the emergency lead time for a rules upgrade.
+        emergency: bool,
+    },
+    /// Cancel an exact admin notice with the same quorum used to schedule it.
+    CancelAdminNotice {
+        /// The scheduled change.
+        change: Change,
+        /// The scheduled activation epoch for a parameter change.
+        epoch: u64,
+    },
     /// A business pool's declared authority acts (`docs/build/BUSINESS-POOL.md` §6): propose,
     /// qualify, activate, amend, run its lifecycle and its products, grant backing, close
     /// periods, retire. The kernel checks only what the manifest declares — the authority
@@ -727,7 +988,7 @@ pub enum ChainInput {
         call: crate::art::ArtAdmin,
     },
     /// Open a drop-token spot market paired with ordinary MINE (`docs/build/TRADE-SPOT-MARKETS.md`).
-    /// Studio cut is hardcoded to 0; `holder_fee_bps <= fee_bps <= spot::MAX_FEE_BPS`.
+    /// Per-trade studio_cut_bps is hardcoded to 0; `holder_fee_bps <= fee_bps <= spot::MAX_FEE_BPS`.
     SpotCreatePool {
         /// The drop token traded against MINE.
         asset: SpotAsset,
@@ -744,6 +1005,8 @@ pub enum ChainInput {
         /// What it asks.
         call: Box<crate::perp::PerpCall>,
     },
+    /// Open the MEME curve at genesis with zero funded reserves.
+    MemeLaunch,
     /// Rule-bound market-maker rebalancing trade on a SPOT or NDF passive AMM (`mm_guard.rs`, D-307).
     /// Enforces published deviation thresholds, counter-trend direction, cooldown, per-trade cap,
     /// and per-window budget cap.
@@ -752,6 +1015,103 @@ pub enum ChainInput {
         venue: crate::mm_guard::MmVenue,
         /// Maximum MINE to deploy in this rebalancing step (clamped to published caps).
         max_mine: Amount,
+    },
+    /// Activate or update the shared protocol quoting vault and D-495 fee waterfall (`quoting_vault.rs`).
+    VaultConfigure {
+        /// Published vault fee share taken before the 50/50 staker split (`<= 5_000` bps).
+        vault_fee_bps: u32,
+        /// Published maker rebate share of net fees (`<= 9_000` bps, scored on two-sided depth).
+        maker_rebate_bps: u32,
+    },
+    /// Register a listed market with its hard per-market protocol vault inventory caps (`quoting_vault.rs`).
+    VaultRegisterMarket {
+        /// Market being admitted for protocol vault quoting.
+        market: crate::quoting_vault::QuotedMarket,
+        /// Hard ceiling on MINE deployed by the vault in this market.
+        max_mine_inventory: Amount,
+        /// Hard ceiling on base tokens or outcome shares held by the vault.
+        max_base_inventory: Amount,
+        /// Minimum standing quote size required for listing.
+        min_quote_mine: Amount,
+    },
+    /// Add or remove a contracted market-maker address excluded from NDF VWAP (`quoting_vault.rs`).
+    VaultSetContractedMaker {
+        /// Maker account address.
+        account: AccountId,
+        /// Whether this account is a contracted maker excluded from NDF VWAP.
+        contracted: bool,
+    },
+    /// Configure and seed a HIP-2-style SPOT ladder on a 0.3% grid (`quoting_vault.rs`).
+    SpotConfigureLadder {
+        /// Drop asset traded against MINE.
+        asset: SpotAsset,
+        /// Initial anchor mid price at `PRICE_ONE` scale.
+        anchor_price: Amount,
+        /// Base token size per rung.
+        order_size_base: Amount,
+        /// Rungs per side (`1..=16`).
+        levels_per_side: u8,
+        /// Refresh cadence in milliseconds (`>= 3_000`).
+        refresh_ms: u64,
+        /// Taker fee in basis points (`<= 500`).
+        fee_bps: u32,
+        /// Quote MINE deployed from `RuleAccount::Liquidity` under the per-market cap.
+        seed_mine: Amount,
+    },
+    /// Configure NDF VWAP settlement on eligible SPOT prints, daily volume floor, and OI cap.
+    NdfConfigureGuard {
+        /// Settle NDF daily VWAP strictly from eligible SPOT prints (vault and contracted makers excluded).
+        use_spot_vwap: bool,
+        /// Published daily eligible MINE volume floor; days under this floor are dropped.
+        daily_volume_floor_mine: Amount,
+        /// Open-interest cap in basis points of trailing eligible spot volume.
+        oi_cap_bps: u32,
+        /// Rolling window length in days for trailing eligible spot volume.
+        trailing_window_days: u32,
+    },
+    /// Open one curated ODDS v1 house order-book market resolved from native chain state (`odds_book.rs`).
+    OddsOpenMarket {
+        /// Unique market id (`1..=20` for the genesis slate).
+        id: u32,
+        /// Native on-chain resolution source (no oracle).
+        source: crate::odds_book::OddsSource,
+        /// Last block height accepting orders.
+        trade_until_height: u64,
+        /// Hard deadline height after which an unresolved market voids.
+        resolve_by_height: u64,
+        /// Taker fee in basis points (`<= 500`), routed via D-495 zero-burn waterfall.
+        taker_fee_bps: u32,
+        /// Initial MINE deployed from `RuleAccount::Liquidity` to seed two-sided vault quotes.
+        vault_seed_mine: Amount,
+    },
+    /// Update on-chain standings for a dated ODDS v1 season market (`odds_book.rs`).
+    OddsUpdateSeason {
+        /// Dated season identifier.
+        season_id: u32,
+        /// Team A cumulative score.
+        team_a_score: u64,
+        /// Team B cumulative score.
+        team_b_score: u64,
+        /// Whether the season standings are final.
+        finalized: bool,
+    },
+    /// One-time timelocked installation of the D-497 loss-claim Merkle airdrop config when not
+    /// provided at genesis.
+    InstallLossClaim {
+        /// Loss-claim Merkle root, pool cap, expiry height, and eligibility bounds.
+        config: crate::state::LossClaimConfig,
+    },
+    /// Register an experimental drop for 4-Phase Drop Graduation (`graduation.rs`).
+    GradRegisterDrop {
+        /// Drop asset to enroll in Phase-1 earn-only graduation.
+        asset: SpotAsset,
+        /// Parameter tier (`Micro`, `Standard`, or `Flagship`).
+        tier: crate::graduation::GradTier,
+    },
+    /// Install or publish a new epoch Merkle root for the D-437 Season 1 linear points-farming pool.
+    InstallSeason1Points {
+        /// Season 1 points Merkle root, epoch, launch timestamp, and pool cap.
+        config: crate::state::Season1PointsState,
     },
 }
 
@@ -778,6 +1138,14 @@ pub enum Change {
     CreditKeepPpb(u64),
     /// The most the play boost adds, in basis points of the stake. Thirty days.
     BoostExtraBps(u32),
+    /// Schedule a height-gated kernel rules upgrade (`docs/build/UPGRADES.md`). Sets
+    /// `State::pending_upgrade` when accepted; activates at `height`.
+    RulesUpgrade {
+        /// Target rules version (strictly greater than the active `State::rules_version`).
+        rules_version: u32,
+        /// Exact block height at which `rules_version` activates (`> State::height`).
+        height: u64,
+    },
 }
 
 /// One item of a block, in the order the block gives.

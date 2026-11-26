@@ -410,10 +410,107 @@ impl Trades {
         ])
     }
 
-    /// The `perpHouse` read (D-307): bankruptcy-remote telemetry for the sole trading house
-    /// (`PERP_BUSINESS_ID`, 35M MINE genesis vault, 1:1 PERP issuance on loss, FIFO claims queue,
+    /// The genesis MEME curve, its latest fill, and an optional account's holdings.
+    pub fn meme_curve(
+        &self,
+        s: &State,
+        who: Option<AccountId>,
+        order: Option<(mine_kernel::Side, Amount)>,
+    ) -> Json {
+        use mine_kernel::meme_curve::{fee_bps, VIRTUAL_MEME, VIRTUAL_MINE};
+        let Some(market) = s.meme_markets.get(&()) else {
+            return Json::obj([
+                ("t", Json::from("memeCurve")),
+                ("active", Json::Bool(false)),
+            ]);
+        };
+        let held = who
+            .and_then(|who| s.meme_holders.get(&who))
+            .copied()
+            .unwrap_or(0);
+        let quote = order.and_then(|(side, amount)| match side {
+            mine_kernel::Side::Buy => market
+                .curve
+                .buy(amount, market.opens_at, s.height)
+                .map(|q| q.meme)
+                .filter(|&out| held.saturating_add(out) >= mine_kernel::MINE),
+            mine_kernel::Side::Sell => {
+                let remaining = held.checked_sub(amount)?;
+                if remaining != 0 && remaining < mine_kernel::MINE {
+                    return None;
+                }
+                market
+                    .curve
+                    .sell(amount, market.opens_at, s.height)
+                    .map(|q| q.mine)
+            }
+        });
+        let latest = market.last_trade.map_or(Json::Null, |fill| {
+            Json::obj([
+                ("height", num(fill.height)),
+                (
+                    "side",
+                    Json::from(if fill.side == mine_kernel::Side::Buy {
+                        "buy"
+                    } else {
+                        "sell"
+                    }),
+                ),
+                ("mine", Json::from(fill.mine.to_string())),
+                ("meme", Json::from(fill.meme.to_string())),
+            ])
+        });
+        Json::obj([
+            ("t", Json::from("memeCurve")),
+            ("active", Json::Bool(true)),
+            ("height", num(s.height)),
+            (
+                "feeBps",
+                num(fee_bps(market.opens_at, s.height).unwrap_or(0)),
+            ),
+            (
+                "mineReserve",
+                Json::from(market.curve.mine_reserve.to_string()),
+            ),
+            (
+                "memeSupply",
+                Json::from(market.curve.meme_supply.to_string()),
+            ),
+            ("virtualMine", Json::from(VIRTUAL_MINE.to_string())),
+            ("virtualMeme", Json::from(VIRTUAL_MEME.to_string())),
+            ("held", Json::from(held.to_string())),
+            ("productFees", Json::from(market.product_fees.to_string())),
+            ("mineFees", Json::from(market.mine_fees.to_string())),
+            ("latest", latest),
+            (
+                "out",
+                quote.map_or(Json::Null, |out| Json::from(out.to_string())),
+            ),
+        ])
+    }
+
     /// and admitted NDF + SPOT perp markets).
-    pub fn perp_house(&self, s: &State) -> Json {
+    /// The MINE/USDC leveraged house, its listings, and the requested launch position.
+    pub fn perp_house(&self, s: &State, who: Option<AccountId>) -> Json {
+        let position = who
+            .and_then(|account| mine_kernel::perp::launch_position(s, account))
+            .map_or(Json::Null, |(id, p, margin)| {
+                Json::obj([
+                    ("id", Json::from(id.to_string())),
+                    (
+                        "side",
+                        Json::from(match p.side {
+                            mine_kernel::underlier::FillSide::Long => "buy",
+                            mine_kernel::underlier::FillSide::Short => "sell",
+                        }),
+                    ),
+                    ("margin", Json::from(margin.to_string())),
+                    ("notional", Json::from(p.notional.to_string())),
+                    ("entry", Json::from(p.entry.to_string())),
+                    ("boundary", Json::from(p.boundary.to_string())),
+                    ("leverage", num(p.leverage)),
+                ])
+            });
         let pool = s.biz_pools.get(&PERP_BUSINESS_ID);
         let pool_key = hex(&mine_node::exec::biz_key(PERP_BUSINESS_ID, b'l', &[]));
         let markets: Vec<Json> = s
@@ -435,7 +532,18 @@ impl Trades {
                     ("oiShort", Json::from(m.oi_short.to_string())),
                     ("worstSum", Json::from(m.worst_sum.to_string())),
                     ("positions", num(m.positions)),
-                    ("maxLeverage", num(m.manifest.max_leverage)),
+                    ("maxLeverage", num(m.record.admitted_leverage)),
+                    ("entryBps", num(m.manifest.entry_bps)),
+                    ("exitBps", num(m.manifest.exit_bps)),
+                    ("maintenanceBps", num(m.record.liquidation_buffer_bps)),
+                    (
+                        "maxNotional",
+                        Json::from(m.manifest.max_position_notional.to_string()),
+                    ),
+                    (
+                        "minMargin",
+                        Json::from(m.rules.min_position_margin.to_string()),
+                    ),
                     (
                         "lastMark",
                         m.last_mark.map_or(Json::Null, |mk| {
@@ -458,6 +566,7 @@ impl Trades {
                 ("status", Json::from("uninitialized")),
                 ("perpPoolKey", Json::from(pool_key)),
                 ("markets", Json::Arr(markets)),
+                ("position", position),
             ]);
         };
         let status = match p.manifest.lifecycle.state {
@@ -537,6 +646,7 @@ impl Trades {
             ),
             ("perpPoolKey", Json::from(pool_key)),
             ("markets", Json::Arr(markets)),
+            ("position", position),
         ])
     }
 
@@ -620,6 +730,192 @@ impl Trades {
             ("recent", Json::Arr(recent)),
         ])
     }
+
+    /// Shared protocol quoting vault, HIP-2 SPOT ladder, D-495 zero-burn fee splits, two-sided
+    /// depth maker rebates, and NDF VWAP guard status.
+    pub fn liquidity_vault(&self, s: &State) -> Json {
+        let v = &s.quoting_vault;
+        let (pnl_neg, pnl_mag) = v.realized_pnl();
+        let realized_pnl = if pnl_neg {
+            format!("-{pnl_mag}")
+        } else {
+            pnl_mag.to_string()
+        };
+        let markets: Vec<Json> = s
+            .vault_markets
+            .iter()
+            .map(|(m, vm)| {
+                let name = match m {
+                    mine_kernel::QuotedMarket::Ndf => "NDF".to_owned(),
+                    mine_kernel::QuotedMarket::Spot(a) => format!("SPOT:{}/MINE", spot_asset_label(*a)),
+                    mine_kernel::QuotedMarket::Perp(p) => format!("PERP:{}", p.0),
+                    mine_kernel::QuotedMarket::Odds(id) => format!("ODDS:{id}"),
+                };
+                Json::obj([
+                    ("market", Json::from(name)),
+                    ("active", Json::Bool(vm.active)),
+                    (
+                        "maxMineInventory",
+                        Json::from(vm.max_mine_inventory.to_string()),
+                    ),
+                    (
+                        "maxBaseInventory",
+                        Json::from(vm.max_base_inventory.to_string()),
+                    ),
+                    ("deployedMine", Json::from(vm.deployed_mine.to_string())),
+                    ("baseInventory", Json::from(vm.base_inventory.to_string())),
+                    ("minQuoteMine", Json::from(vm.min_quote_mine.to_string())),
+                    ("feesEarned", Json::from(vm.fees_earned.to_string())),
+                    ("realizedProfit", Json::from(vm.realized_profit.to_string())),
+                    ("realizedLoss", Json::from(vm.realized_loss.to_string())),
+                ])
+            })
+            .collect();
+        let ladders: Vec<Json> = s
+            .spot_ladders
+            .iter()
+            .map(|(asset, l)| {
+                Json::obj([
+                    ("asset", Json::from(spot_asset_label(*asset))),
+                    ("active", Json::Bool(l.active)),
+                    ("gridStepBps", num(30u64)),
+                    ("refreshMs", num(l.refresh_ms)),
+                    ("lastRefreshMs", num(l.last_refresh_ms)),
+                    ("anchorPrice", Json::from(l.anchor_price.to_string())),
+                    ("bidMineEscrow", Json::from(l.bid_mine_escrow.to_string())),
+                    (
+                        "askTokenEscrow",
+                        Json::from(l.ask_token_escrow.to_string()),
+                    ),
+                    ("bidLevels", num(l.bids.len())),
+                    ("askLevels", num(l.asks.len())),
+                ])
+            })
+            .collect();
+        let fee_splits: Vec<Json> = s
+            .fee_splits
+            .iter()
+            .map(|(p, b)| {
+                Json::obj([
+                    ("product", Json::from(format!("{p:?}"))),
+                    (
+                        "productStakersTotal",
+                        Json::from(b.product_stakers_total.to_string()),
+                    ),
+                    (
+                        "mineStakersTotal",
+                        Json::from(b.mine_stakers_total.to_string()),
+                    ),
+                    ("vaultFeesTotal", Json::from(b.vault_fees_total.to_string())),
+                    (
+                        "makerRebatesTotal",
+                        Json::from(b.maker_rebates_total.to_string()),
+                    ),
+                ])
+            })
+            .collect();
+        let g = &s.ndf_guard;
+        Json::obj([
+            ("t", Json::from("liquidityVault")),
+            ("enabled", Json::Bool(v.enabled)),
+            ("canLoseMoney", Json::Bool(true)),
+            ("feeBurnBps", num(mine_kernel::fee_split::FEE_BURN_BPS as u64)),
+            (
+                "liquidityBalance",
+                Json::from(s.rule_balance(RuleAccount::Liquidity).to_string()),
+            ),
+            ("initialCapital", Json::from(v.initial_capital.to_string())),
+            ("vaultFeeBps", num(v.vault_fee_bps as u64)),
+            ("makerRebateBps", num(v.maker_rebate_bps as u64)),
+            (
+                "makerRebateCapBps",
+                num(mine_kernel::fee_split::MAX_MAKER_REBATE_BPS as u64),
+            ),
+            (
+                "makerRebatePool",
+                Json::from(v.maker_rebate_pool.to_string()),
+            ),
+            ("feesEarned", Json::from(v.fees_earned.to_string())),
+            ("realizedPnl", Json::from(realized_pnl)),
+            ("rebatesPaidTotal", Json::from(v.rebates_paid_total.to_string())),
+            ("markets", Json::Arr(markets)),
+            ("spotLadders", Json::Arr(ladders)),
+            ("feeSplits", Json::Arr(fee_splits)),
+            (
+                "ndfGuard",
+                Json::obj([
+                    ("useSpotVwap", Json::Bool(g.use_spot_vwap)),
+                    (
+                        "dailyVolumeFloorMine",
+                        Json::from(g.daily_volume_floor_mine.to_string()),
+                    ),
+                    ("oiCapBps", num(g.oi_cap_bps as u64)),
+                    (
+                        "trailingEligibleVolumeMine",
+                        Json::from(g.trailing_eligible_volume().to_string()),
+                    ),
+                    ("dayEligibleMine", Json::from(g.day_eligible_mine.to_string())),
+                    ("dayExcludedMine", Json::from(g.day_excluded_mine.to_string())),
+                    ("droppedDays", num(g.dropped_days)),
+                    ("contractedMakers", num(g.contracted_makers.len())),
+                ]),
+            ),
+        ])
+    }
+
+    /// Curated ODDS v1 binary order-book markets and optional account positions.
+    pub fn odds_markets(&self, s: &State, who: Option<AccountId>) -> Json {
+        let markets: Vec<Json> = s
+            .odds_markets
+            .values()
+            .map(|m| {
+                let order_count = s
+                    .odds_orders
+                    .keys()
+                    .filter(|(mid, _)| *mid == m.id)
+                    .count();
+                let mid = mine_kernel::odds_book::midpoint_bps(s, m.id);
+                let resolution = match m.resolution {
+                    None => Json::Null,
+                    Some(mine_kernel::OddsResolution::Yes) => Json::from("yes"),
+                    Some(mine_kernel::OddsResolution::No) => Json::from("no"),
+                    Some(mine_kernel::OddsResolution::Void) => Json::from("void"),
+                };
+                let your_pos = who
+                    .and_then(|acct| s.odds_positions.get(&(m.id, acct)))
+                    .map_or(Json::Null, |p| {
+                        Json::obj([
+                            ("yesShares", Json::from(p.yes_shares.to_string())),
+                            ("noShares", Json::from(p.no_shares.to_string())),
+                        ])
+                    });
+                Json::obj([
+                    ("id", num(m.id as u64)),
+                    ("openedHeight", num(m.opened_height)),
+                    ("tradeUntilHeight", num(m.trade_until_height)),
+                    ("resolveByHeight", num(m.resolve_by_height)),
+                    ("takerFeeBps", num(m.taker_fee_bps as u64)),
+                    ("midpointBps", num(mid as u64)),
+                    (
+                        "collateralEscrow",
+                        Json::from(m.collateral_escrow.to_string()),
+                    ),
+                    ("openInterest", Json::from(m.open_interest.to_string())),
+                    ("volumeMine", Json::from(m.volume_mine.to_string())),
+                    ("restingOrders", num(order_count)),
+                    ("resolution", resolution),
+                    ("resolvedHeight", num(m.resolved_height)),
+                    ("position", your_pos),
+                ])
+            })
+            .collect();
+        Json::obj([
+            ("t", Json::from("oddsMarkets")),
+            ("height", num(s.height)),
+            ("count", num(markets.len())),
+            ("markets", Json::Arr(markets)),
+        ])
+    }
 }
 
 fn spot_asset_label(asset: SpotAsset) -> String {
@@ -627,6 +923,8 @@ fn spot_asset_label(asset: SpotAsset) -> String {
         SpotAsset::Edge => "EDGE".to_owned(),
         SpotAsset::Biz(mine_kernel::BusinessId(2)) => "RAKE".to_owned(),
         SpotAsset::Biz(mine_kernel::BusinessId(3)) => "MYTH".to_owned(),
+        SpotAsset::Biz(mine_kernel::BusinessId(4)) => "ART".to_owned(),
+        SpotAsset::Biz(mine_kernel::BusinessId(6)) => "MEME".to_owned(),
         a if a == SpotAsset::PERP => "PERP".to_owned(),
         SpotAsset::Biz(b) => format!("BIZ{}", b.0),
     }
@@ -791,5 +1089,37 @@ mod tests {
         assert_eq!(l.recent.len(), RECENT);
         assert_eq!(l.books[&A].last.len(), OWN);
         assert_eq!(l.books[&A].trades as usize, RECENT + 5);
+    }
+
+    #[test]
+    fn liquidity_vault_and_odds_markets_publish_can_lose_zero_burn_and_books() {
+        let keys = mine_kernel::ProjectKeys {
+            treasury: AccountId([10; 32]),
+            faucet_operator: AccountId([11; 32]),
+            bots: vec![AccountId([12; 32])],
+            fleet: vec![AccountId([13; 32])],
+        };
+        let p = mine_kernel::Params::settled(keys, 1_000_000);
+        let mut s = State::genesis(p).expect("genesis");
+        s.quoting_vault.enabled = true;
+        s.quoting_vault.vault_fee_bps = 2_000;
+        s.quoting_vault.maker_rebate_bps = 5_000;
+        s.quoting_vault.realized_loss = 42;
+        let t = Trades::default();
+        let vault = t.liquidity_vault(&s);
+        assert_eq!(vault.get("t").and_then(Json::as_str), Some("liquidityVault"));
+        assert_eq!(vault.get("enabled").and_then(Json::as_bool), Some(true));
+        assert_eq!(
+            vault.get("canLoseMoney").and_then(Json::as_bool),
+            Some(true)
+        );
+        assert_eq!(vault.get("feeBurnBps").and_then(Json::as_int), Some(0));
+        assert_eq!(
+            vault.get("realizedPnl").and_then(Json::as_str),
+            Some("-42")
+        );
+        let odds = t.odds_markets(&s, None);
+        assert_eq!(odds.get("t").and_then(Json::as_str), Some("oddsMarkets"));
+        assert_eq!(odds.get("count").and_then(Json::as_int), Some(0));
     }
 }

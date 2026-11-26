@@ -18,10 +18,237 @@
 //!    the queue in strict FIFO order.
 
 use crate::effect::Refusal;
-use crate::num::{add, part, sub, Amount};
+use crate::num::{add, mul_div, part, sub, Amount};
 use crate::state::Queued;
 use crate::store::Map;
 use crate::types::AccountId;
+
+/// Papertrade Contract Set 2 insolvency ramp duration: 3 days (`72h` = `259,200,000 ms`).
+pub const INSOLVENCY_RAMP_MS: u64 = 259_200_000;
+
+/// Steady-state accrual multiplier in basis points (`10,000` = `1.00x`).
+pub const ACCRUAL_BASE_BPS: u32 = 10_000;
+
+/// Day-0 bootstrap ceiling at `tracked_lp == 0` in basis points (`20,000` = `2.00x`).
+pub const ACCRUAL_BOOTSTRAP_MAX_BPS: u32 = 20_000;
+
+/// Maximum underwater insolvency accrual multiplier in basis points (`20,000` = `2.00x`, V5.1).
+pub const ACCRUAL_UNDERWATER_MAX_BPS: u32 = 20_000;
+
+/// Adaptive crowd-scaled capacity floor cold-start Day-0 seed (`5,000 MINE`, V4.2 R4).
+pub const ADAPTIVE_K_MIN_COLD_START: Amount = 5_000 * crate::params::MINE;
+
+/// Lower bound of adaptive crowd-scaled `effective_k_min` (`2,500 MINE`, V4.2 R4).
+pub const ADAPTIVE_K_MIN_FLOOR: Amount = 2_500 * crate::params::MINE;
+
+/// Upper bound of adaptive crowd-scaled `effective_k_min` (`250,000 MINE`, V4.2 R4).
+pub const ADAPTIVE_K_MIN_CEIL: Amount = 250_000 * crate::params::MINE;
+
+/// Queue-age threshold (`12h`) after which `effective_k_min` throttles by `50%` while `queue_debt > 0`.
+pub const QUEUE_THROTTLE_AGE_MS: u64 = 12 * 3_600_000;
+
+/// Lower bound (Day-0 starting value) of adaptive ratcheting `effective_lp_target` (`100,000 MINE`, V4.2 R4).
+pub const ADAPTIVE_LP_TARGET_MIN: Amount = 100_000 * crate::params::MINE;
+
+/// Upper bound of adaptive ratcheting `effective_lp_target` (`5,000,000 MINE`, V4.2 R4).
+pub const ADAPTIVE_LP_TARGET_MAX: Amount = 5_000_000 * crate::params::MINE;
+
+/// Deterministic integer exponential moving average step over a `window_days` window:
+/// `((window_days - 1) * prev + today) / window_days` in exact 256-bit arithmetic
+/// (initializing to `today` when `prev == 0`).
+pub fn update_ema(prev: Amount, today: Amount, window_days: u128) -> Amount {
+    if window_days <= 1 || prev == 0 {
+        return today;
+    }
+    let num = crate::num::add_wide(crate::num::mul_wide(prev, window_days - 1), (0, today));
+    crate::num::div_rem_wide(num.0, num.1, window_days).map_or(prev, |(q, _)| q)
+}
+
+/// Crowd-scaled adaptive capacity floor `effective_k_min` (V4.2 R4):
+/// `clamp(5 * ema7_daily_gross_wins, 2_500 MINE, 250_000 MINE)`, using Day-0 cold-start
+/// seed `base_k_min` (`5,000 MINE` in settled) while `ema7_daily_gross_wins == 0`.
+/// When `queue_debt > 0` and queue age exceeds `12h`, halves `effective_k_min` gently so
+/// long-shot exposure cannot deepen a stalled FIFO queue.
+pub fn adaptive_k_min(
+    base_k_min: Amount,
+    ema7_daily_gross_wins: Amount,
+    queue_debt: Amount,
+    insolvent_since_ms: Option<u64>,
+    now_ms: u64,
+) -> Amount {
+    let raw = if ema7_daily_gross_wins == 0 {
+        if base_k_min > 0 {
+            base_k_min
+        } else {
+            ADAPTIVE_K_MIN_COLD_START
+        }
+    } else {
+        ema7_daily_gross_wins
+            .saturating_mul(5)
+            .clamp(ADAPTIVE_K_MIN_FLOOR, ADAPTIVE_K_MIN_CEIL)
+    };
+    if queue_debt > 0
+        && insolvent_since_ms
+            .is_some_and(|since| now_ms.saturating_sub(since) > QUEUE_THROTTLE_AGE_MS)
+    {
+        (raw / 2).max(1)
+    } else {
+        raw
+    }
+}
+
+/// Crowd-scaled upward-only ratcheting `effective_lp_target` (V4.2 R4):
+/// `clamp(max(prev_ratcheted, 10 * ema30_daily_gross_wins), min(100_000 MINE, max_lp_target), max_lp_target)`.
+/// Returns `0` when `max_lp_target == 0` (adaptive zero-bankroll mode disabled).
+pub fn adaptive_lp_target(
+    max_lp_target: Amount,
+    prev_ratcheted: Amount,
+    ema30_daily_gross_wins: Amount,
+) -> Amount {
+    if max_lp_target == 0 {
+        return 0;
+    }
+    let min_target = ADAPTIVE_LP_TARGET_MIN.min(max_lp_target);
+    let ceil_target = max_lp_target.min(ADAPTIVE_LP_TARGET_MAX);
+    let from_ema = ema30_daily_gross_wins.saturating_mul(10);
+    prev_ratcheted
+        .max(from_ema)
+        .clamp(min_target.min(ceil_target), ceil_target)
+}
+
+/// Papertrade Contract Set 2 auxiliary solvency state paired with a [`Vault`].
+///
+/// Kept as a separate struct so legacy NDF callers and Kani proofs on [`Vault`] remain unchanged
+/// while `EDGE` (`HouseBank`) and `PERP` (`PoolLedger`) share exact three-bucket accounting.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PapertradeState {
+    /// Loss/funding proceeds parked while `queue_debt > 0`, earmarked strictly to drain the FIFO
+    /// payout queue oldest-first via `harvest`, released to `backing` only when `queue_debt == 0`.
+    pub side_bucket: Amount,
+    /// Block timestamp (ms) when `tracked_lp` first went strictly negative (`< 0`); clears to
+    /// `None` as soon as `tracked_lp >= 0`.
+    pub insolvent_since_ms: Option<u64>,
+}
+
+/// Exact signed `tracked_lp = (backing + side_bucket) as i128 - queue_debt as i128`.
+pub fn tracked_lp(backing: Amount, side_bucket: Amount, queue_debt: Amount) -> i128 {
+    let assets = add(backing, side_bucket);
+    let assets_i = i128::try_from(assets).unwrap_or(i128::MAX);
+    let debt_i = i128::try_from(queue_debt).unwrap_or(i128::MAX);
+    assets_i.saturating_sub(debt_i)
+}
+
+/// Synchronizes `insolvent_since_ms` with signed `tracked`: starts at `now_ms` when `tracked < 0`
+/// and clears to `None` as soon as `tracked >= 0`.
+pub fn sync_insolvency_clock(tracked: i128, insolvent_since_ms: &mut Option<u64>, now_ms: u64) {
+    if tracked < 0 {
+        if insolvent_since_ms.is_none() {
+            *insolvent_since_ms = Some(now_ms);
+        }
+    } else {
+        *insolvent_since_ms = None;
+    }
+}
+
+/// Concave insolvency ramp in basis points (`10_000` = `1.00x` up to `20_000` = `2.00x` over
+/// [`INSOLVENCY_RAMP_MS`] = 3 days, V5.1 calibration):
+/// `u = min(1, elapsed_ms / 3d)` in `10_000` bps fixed-point,
+/// `m_bps = 10_000 + u * (20_000 - u) / 10_000`, strictly capped at [`ACCRUAL_UNDERWATER_MAX_BPS`].
+pub fn insolvency_ramp_bps(insolvent_since_ms: Option<u64>, now_ms: u64) -> u32 {
+    let Some(since) = insolvent_since_ms else {
+        return ACCRUAL_BASE_BPS;
+    };
+    let elapsed = now_ms.saturating_sub(since);
+    let u: u128 = if elapsed >= INSOLVENCY_RAMP_MS {
+        10_000
+    } else {
+        u128::from(elapsed) * 10_000 / u128::from(INSOLVENCY_RAMP_MS)
+    };
+    let boost = (u * (20_000 - u)) / 10_000;
+    (ACCRUAL_BASE_BPS + boost as u32).min(ACCRUAL_UNDERWATER_MAX_BPS)
+}
+
+/// Combined zero-bankroll bootstrap & insolvency accrual multiplier in basis points (`10_000` = `1x`
+/// to `20_000` = `2.00x`, V5.1 calibration):
+/// - `lp_target == 0` or `tracked_lp >= lp_target`: `10_000` (`1.00x`, steady-state).
+/// - `0 <= tracked_lp < lp_target`: linear decay from `20_000` (`2.00x`) at `0` to `10_000`
+///   (`1.00x`) at `lp_target`.
+/// - `tracked_lp < 0`: capped at `20_000` (`2.00x`) so pre-graduation boost never creates
+///   positive-EV arb against the GraduationTreasury SPOT pool (`2.0 * 99 bps * 0.75 = 148.5 < 200 bps`).
+pub fn bootstrap_accrual_bps(
+    tracked_lp: i128,
+    lp_target: Amount,
+    insolvent_since_ms: Option<u64>,
+    now_ms: u64,
+) -> u32 {
+    if lp_target == 0 {
+        return ACCRUAL_BASE_BPS;
+    }
+    if tracked_lp < 0 {
+        return insolvency_ramp_bps(insolvent_since_ms, now_ms)
+            .clamp(ACCRUAL_BOOTSTRAP_MAX_BPS, ACCRUAL_UNDERWATER_MAX_BPS);
+    }
+    let cur = tracked_lp as u128;
+    if cur >= lp_target {
+        return ACCRUAL_BASE_BPS;
+    }
+    let deficit = lp_target - cur;
+    let extra = mul_div(10_000, deficit, lp_target) as u32;
+    (ACCRUAL_BASE_BPS + extra).min(ACCRUAL_BOOTSTRAP_MAX_BPS)
+}
+
+/// Exact piecewise-weighted refill basis for an ordinary-MINE loss `loss` refilling a pool from
+/// `tracked_before` toward `lp_target`:
+/// - `g_below0` (portion curing negative `tracked_before < 0`): weighted by underwater
+///   [`bootstrap_accrual_bps`] (`2x..5x`).
+/// - `g_bootstrap` (portion in `[0, lp_target)`): weighted by exact linear-ramp midpoint
+///   (`2x -> 1x`).
+/// - `g_above` (portion at or above `lp_target`): weighted at `1.00x`.
+pub fn refill_weighted_basis(
+    tracked_before: i128,
+    loss: Amount,
+    lp_target: Amount,
+    insolvent_since_ms: Option<u64>,
+    now_ms: u64,
+) -> Amount {
+    if loss == 0 {
+        return 0;
+    }
+    if lp_target == 0 {
+        return loss;
+    }
+    let g_below0 = if tracked_before < 0 {
+        loss.min(tracked_before.unsigned_abs())
+    } else {
+        0
+    };
+    let w_below0 = if g_below0 > 0 {
+        let m = bootstrap_accrual_bps(-1, lp_target, insolvent_since_ms, now_ms);
+        part(g_below0, m)
+    } else {
+        0
+    };
+    let rem = loss - g_below0;
+    let pos_start = if tracked_before < 0 {
+        0
+    } else {
+        tracked_before as u128
+    };
+    let g_boot = if rem > 0 && pos_start < lp_target {
+        rem.min(lp_target - pos_start)
+    } else {
+        0
+    };
+    let w_boot = if g_boot > 0 {
+        let mid = pos_start + g_boot / 2;
+        let m = bootstrap_accrual_bps(mid as i128, lp_target, None, now_ms);
+        part(g_boot, m)
+    } else {
+        0
+    };
+    let g_above = rem - g_boot;
+    add(add(w_below0, w_boot), g_above)
+}
 
 /// Lifecycle state of a bankruptcy-remote house vault.
 ///
@@ -429,6 +656,186 @@ impl Vault {
     ) -> Result<(), &'static str> {
         if !self.conserved() {
             return Err("vault backing moved outside conservation identity");
+        }
+        self.check_queue_and_status(queue, expected_reserved)
+    }
+
+    /// Three-bucket Papertrade Contract Set 2 conservation identity:
+    /// `backing + side_bucket + paid + distributed == allocation + income`.
+    pub fn conserved_papertrade(&self, side_bucket: Amount) -> bool {
+        add(
+            add(add(self.backing, side_bucket), self.paid),
+            self.distributed,
+        ) == add(self.allocation, self.income)
+    }
+
+    /// Parks incoming loss proceeds into `side_bucket` while `queue_debt > 0` (or directly into
+    /// free `backing` when the queue is clear) and updates `insolvent_since_ms`.
+    pub fn park_income_papertrade(
+        &mut self,
+        pt: &mut PapertradeState,
+        amount: Amount,
+        now_ms: u64,
+    ) {
+        if amount == 0 {
+            return;
+        }
+        self.income = add(self.income, amount);
+        if self.queue_debt > 0 {
+            pt.side_bucket = add(pt.side_bucket, amount);
+        } else {
+            self.backing = add(self.backing, amount);
+        }
+        let tracked = tracked_lp(self.backing, pt.side_bucket, self.queue_debt);
+        sync_insolvency_clock(tracked, &mut pt.insolvent_since_ms, now_ms);
+    }
+
+    /// Three-bucket FIFO harvest: drains `side_bucket` oldest-first into `queue`, then drains any
+    /// remaining `backing`, releases residual `side_bucket` into `backing` ONLY once `queue_debt == 0`,
+    /// and synchronizes `insolvent_since_ms`.
+    pub fn harvest_papertrade(
+        &mut self,
+        pt: &mut PapertradeState,
+        queue: &mut Map<u64, Queued>,
+        now_ms: u64,
+        mut on_pay: impl FnMut(u64, AccountId, Amount),
+    ) -> Amount {
+        let mut drained: Amount = 0;
+        while self.queue_debt > 0 && pt.side_bucket > 0 {
+            let entry = self.queue_head;
+            let Some(mut q) = queue.get(&entry).copied() else {
+                if self.queue_head < self.queue_tail {
+                    self.queue_head += 1;
+                    continue;
+                }
+                break;
+            };
+            let pay = q.owed.min(pt.side_bucket);
+            pt.side_bucket = sub(pt.side_bucket, pay);
+            self.paid = add(self.paid, pay);
+            self.queue_debt = sub(self.queue_debt, pay);
+            q.owed -= pay;
+            drained = add(drained, pay);
+            if q.owed == 0 {
+                queue.remove(&entry);
+                self.queue_head += 1;
+            } else {
+                queue.insert(entry, q);
+            }
+            on_pay(entry, q.account, pay);
+        }
+        if self.queue_debt > 0 && self.backing > 0 {
+            drained = add(drained, self.harvest(queue, on_pay));
+        }
+        if self.queue_debt == 0 && pt.side_bucket > 0 {
+            self.backing = add(self.backing, pt.side_bucket);
+            pt.side_bucket = 0;
+        }
+        let tracked = tracked_lp(self.backing, pt.side_bucket, self.queue_debt);
+        sync_insolvency_clock(tracked, &mut pt.insolvent_since_ms, now_ms);
+        drained
+    }
+
+    /// Credits income via `side_bucket` (when `queue_debt > 0`) and immediately harvests FIFO.
+    pub fn credit_income_papertrade(
+        &mut self,
+        pt: &mut PapertradeState,
+        amount: Amount,
+        queue: &mut Map<u64, Queued>,
+        now_ms: u64,
+        on_pay: impl FnMut(u64, AccountId, Amount),
+    ) -> Amount {
+        if amount == 0 {
+            return 0;
+        }
+        self.park_income_papertrade(pt, amount, now_ms);
+        self.harvest_papertrade(pt, queue, now_ms, on_pay)
+    }
+
+    /// Credits voluntary funding via `side_bucket` (when `queue_debt > 0`) and immediately harvests FIFO.
+    pub fn fund_papertrade(
+        &mut self,
+        pt: &mut PapertradeState,
+        amount: Amount,
+        queue: &mut Map<u64, Queued>,
+        now_ms: u64,
+        on_pay: impl FnMut(u64, AccountId, Amount),
+    ) -> Amount {
+        if amount == 0 {
+            return 0;
+        }
+        self.allocation = add(self.allocation, amount);
+        if self.queue_debt > 0 {
+            pt.side_bucket = add(pt.side_bucket, amount);
+        } else {
+            self.backing = add(self.backing, amount);
+        }
+        self.harvest_papertrade(pt, queue, now_ms, on_pay)
+    }
+
+    /// Papertrade Contract Set 2 stake-first three-bucket settlement:
+    /// - Original stake returns first (`returned.min(stake)`).
+    /// - Loss proceeds park in `side_bucket` when `queue_debt > 0` and harvest FIFO immediately.
+    /// - Winning profit pays from free `backing` only when `queue_debt == 0`, else queues FIFO
+    ///   and starts `insolvent_since_ms`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit Papertrade settlement inputs avoid wrapper churn on hot path"
+    )]
+    pub fn settle_stake_first_papertrade(
+        &mut self,
+        pt: &mut PapertradeState,
+        account: AccountId,
+        origin: u64,
+        stake: Amount,
+        returned: Amount,
+        queue: &mut Map<u64, Queued>,
+        now_ms: u64,
+        on_queue_pay: impl FnMut(u64, AccountId, Amount),
+    ) -> Settlement {
+        let stake_returned = returned.min(stake);
+        if returned < stake {
+            let house_won = stake - returned;
+            let queue_drained =
+                self.credit_income_papertrade(pt, house_won, queue, now_ms, on_queue_pay);
+            Settlement {
+                stake_returned,
+                profit_paid: 0,
+                profit_queued: 0,
+                house_won,
+                queue_drained,
+            }
+        } else {
+            let profit = returned - stake;
+            let (profit_paid, profit_queued) = self.settle_profit(account, origin, profit, queue);
+            let tracked = tracked_lp(self.backing, pt.side_bucket, self.queue_debt);
+            sync_insolvency_clock(tracked, &mut pt.insolvent_since_ms, now_ms);
+            Settlement {
+                stake_returned,
+                profit_paid,
+                profit_queued,
+                house_won: 0,
+                queue_drained: 0,
+            }
+        }
+    }
+
+    /// Full Papertrade Contract Set 2 invariant check at block boundary.
+    pub fn check_invariants_papertrade(
+        &self,
+        pt: &PapertradeState,
+        queue: &Map<u64, Queued>,
+        expected_reserved: Amount,
+    ) -> Result<(), &'static str> {
+        if !self.conserved_papertrade(pt.side_bucket) {
+            return Err("vault three-bucket backing moved outside conservation identity");
+        }
+        if self.queue_debt > 0 && pt.side_bucket > 0 {
+            return Err("unharvested side_bucket funds wait beside unpaid FIFO queue");
+        }
+        let tracked = tracked_lp(self.backing, pt.side_bucket, self.queue_debt);
+        if (tracked < 0) != pt.insolvent_since_ms.is_some() {
+            return Err("insolvency clock disagrees with signed tracked_lp");
         }
         self.check_queue_and_status(queue, expected_reserved)
     }

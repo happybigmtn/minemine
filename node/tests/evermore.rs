@@ -20,6 +20,7 @@ use mine_node::{
 fn local() -> Local {
     mine_node::local::tune(Tuning {
         hour_ms: Some(10_000),
+        house_mine: Some(35_000_000),
         ..Tuning::default()
     });
     Local {
@@ -232,7 +233,7 @@ fn a_ladder_round_climbs_a_tread_a_block_and_every_book_leaves_by_its_rule() {
         assert!(!sim.chain.kernel.house_shared.contains_key(&first));
         for s in &seats {
             assert!(!sim.chain.kernel.house_rounds.contains_key(&s.id));
-            let record = sim.chain.houses.recent(&s.who)[0].clone();
+            let record = sim.chain.houses.settled_records(&s.who)[0].clone();
             assert_eq!(record.id, s.id);
             let (fell, off) = ladder_read(&record.outcome).unwrap();
             let back = record.returns[0];
@@ -320,8 +321,22 @@ fn a_refused_first_book_does_not_keep_the_rest_of_its_block_out_of_the_round() {
         sim.local.player_key(2),
     );
     let held = sim.chain.kernel.accounts[&account(&a)].mine;
+    let keep = 2 * MINE;
+    if held > keep {
+        let trim = sim.sign(vec![(
+            &a,
+            Call::Kernel(mine_kernel::TxBody::Transfer {
+                to: account(&b),
+                asset: mine_kernel::Asset::Mine,
+                amount: held - keep,
+                tag: 0,
+            }),
+        )]);
+        assert!(sim.block(200, trim).receipts[0].ok);
+    }
+    let left = sim.chain.kernel.accounts[&account(&a)].mine;
     let txs = sim.sign(vec![
-        (&a, book(1, held + MINE)),
+        (&a, book(1, left + MINE)),
         (&b, book(1, MINE)),
         (&c, book(2, MINE)),
     ]);
@@ -587,7 +602,7 @@ fn a_manual_step_off_does_not_cancel_an_automatic_stake() {
         }
         sim.block(200, vec![]);
     }
-    let record = &sim.chain.houses.recent(&who)[0];
+    let record = &sim.chain.houses.settled_records(&who)[0];
     assert_eq!(record.id, id);
     let (fell, recorded_off) = ladder_read(&record.outcome).unwrap();
     assert_eq!(recorded_off, Some(off));
@@ -643,7 +658,7 @@ fn an_automatic_stake_can_finish_before_the_manual_stake() {
     );
     let txs = sim.sign(vec![(&key, step_off(id))]);
     assert!(sim.block(200, txs).receipts[0].ok);
-    let record = &sim.chain.houses.recent(&who)[0];
+    let record = &sim.chain.houses.settled_records(&who)[0];
     let (_, off) = ladder_read(&record.outcome).unwrap();
     assert_eq!(
         record.returns,
@@ -871,7 +886,7 @@ fn a_complete_cycle_opens_at_the_end_and_an_empty_window_waits_for_a_book() {
         let record = sim
             .chain
             .houses
-            .recent(&who)
+            .settled_records(&who)
             .iter()
             .find(|r| r.id == ids[i])
             .unwrap();
@@ -973,7 +988,7 @@ fn a_winner_can_settle_before_a_hedging_mixed_book_finishes() {
     let record = sim
         .chain
         .houses
-        .recent(&account(&a))
+        .settled_records(&account(&a))
         .iter()
         .find(|r| r.id == shared)
         .unwrap();

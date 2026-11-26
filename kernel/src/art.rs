@@ -14,10 +14,10 @@
 use std::collections::BTreeMap;
 
 use crate::biz::{
-    AssetKind, Cadence, CompartmentId, CustodyEntry, CustodyMap, DistributionRule, EligibilityRule,
-    EmergencyRights, IssuanceBasis, IssuanceRule, IssuanceTiming, Lifecycle, OwnershipAsset,
-    PoolAuthority, PoolManifest, PoolState, ProductRegistry, Rate, RegistryRule, RevenueSource,
-    RiskPolicy, ShareRule,
+    AssetKind, AttributionFormat, Cadence, ClaimStyle, CompartmentId, CustodyEntry, CustodyMap,
+    DistributionRule, EligibilityRule, EmergencyRights, IssuanceBasis, IssuanceRule,
+    IssuanceTiming, Lifecycle, OwnershipAsset, PoolAuthority, PoolLedger, PoolManifest, PoolState,
+    ProductEntry, ProductRegistry, Rate, RegistryRule, RevenueSource, RiskPolicy, ShareRule,
 };
 use crate::effect::{Effect, Refusal};
 use crate::input::Authority;
@@ -46,6 +46,12 @@ pub const MAX_RELEASE_ACTIVE: u32 = 65_536;
 
 /// Minimum blocks between creating or changing a token's P2P ask (`ART-VERTICAL.md` §4.2, MYTH M12).
 pub const ASK_COOLDOWN_BLOCKS: u64 = 100;
+
+/// Secondary P2P listing pricing mode: fixed MINE amount (`ask_price` > 0).
+pub const ASK_MODE_FIXED: u8 = 0;
+
+/// Secondary P2P listing pricing mode: live curve sell-back bid plus `ask_price` premium (`>= 0`).
+pub const ASK_MODE_CURVE_PLUS: u8 = 1;
 
 /// Default commit-reveal delay in blocks for blind ART mints (`AUD-03`, `PRODUCTION-GOAL.md` §4:
 /// 300 blocks ≈ 60 seconds at 5 blocks/second).
@@ -178,6 +184,11 @@ pub struct ArtRelease {
     pub paused: bool,
     /// Blocks between mint commit and blind seed reveal (`>= 1`, default `300` ≈ 60 s; `AUD-03`).
     pub reveal_delay_blocks: u64,
+    /// Undistributed cost-basis burn-cap surplus held in `reserve` for remaining collectors (`V4.2 R8`).
+    /// Satisfies `reserve == reserve_at(rel, active_supply) + surplus_pool` identically (`0` when empty).
+    pub surplus_pool: Amount,
+    /// Cumulative burn-cap surplus per remaining live edition, scaled by `SCALE = 10^18` (`V4.2 R8`).
+    pub surplus_index_scaled: u128,
 }
 
 /// Flat, Kani-safe serialized artwork token leaf (`State::art_tokens`, `kcodec` `ka\x02<rel><ser>`).
@@ -204,7 +215,9 @@ pub struct ArtToken {
     pub burn_payout: Amount,
     /// Whether an active P2P ask listing stands on this token.
     pub listed: bool,
-    /// Fixed-price P2P ask in MINE (`0` when unlisted).
+    /// Pricing mode (`ASK_MODE_FIXED = 0` for fixed price; `ASK_MODE_CURVE_PLUS = 1` for curve bid + premium).
+    pub ask_mode: u8,
+    /// Fixed-price P2P ask or curve-relative premium in MINE (`0` when unlisted).
     pub ask_price: Amount,
     /// Last block height an ask was set (`0` until listed; enforces 100-block cooldown).
     pub ask_height: u64,
@@ -214,6 +227,8 @@ pub struct ArtToken {
     pub revealed: bool,
     /// Earliest block height at which this edition's seed reveals (`mint_height + reveal_delay_blocks`).
     pub reveal_height: u64,
+    /// Snapshot of `ArtRelease::surplus_index_scaled` when this edition was minted (`V4.2 R8`).
+    pub mint_surplus_index_scaled: u128,
 }
 
 /// Immutable specification supplied to `ArtAdmin::AdmitRelease`.
@@ -498,7 +513,7 @@ pub struct ArtBuyOrder {
 /// - Daily 100% net distribution (`Cadence::Daily`, `ShareRule::Flat(1/1)`, `floor = 0`, W2-13 carry)
 /// - Zero house-risk backing required (`min_capacity = 0`)
 /// - Artist royalties via `K8` Mechanism 1 frozen `PayeeDestination::Account`
-/// - **0% studio cut** structurally enforced.
+/// - All protocol fees route strictly between artist royalties and the holder pool.
 pub fn art_pool_manifest(funder: AccountId) -> PoolManifest {
     PoolManifest {
         business_id: ART_BUSINESS_ID,
@@ -586,6 +601,51 @@ pub fn art_pool_manifest(funder: AccountId) -> PoolManifest {
     }
 }
 
+/// Opens the curated ART fee pool during genesis. Mint proceeds supply the curve reserve.
+///
+/// # Errors
+///
+/// Refuses after genesis, for service keys, or when the ART pool already exists.
+pub fn open_genesis_pool(s: &mut State, artist: AccountId) -> Result<(), Refusal> {
+    if s.height != 0 || s.is_service_key(&artist) {
+        return Err(Refusal::NotAllowed);
+    }
+    let mut manifest = art_pool_manifest(artist);
+    if s.params.spot_genesis_pool_mine > 0 {
+        manifest.ownership_asset.transferable = !s.params.receipts_non_transferable;
+        manifest.eligibility_rule.delay_closes = s.params.fee_mint_lock_days.max(1);
+    }
+    manifest.check(&s.params)?;
+    manifest.lifecycle = Lifecycle {
+        state: PoolState::Active,
+        proposed_ms: s.time_ms,
+        qualified_ms: s.time_ms,
+        activated_ms: s.time_ms,
+    };
+    if let Some(existing) = s.biz_pools.get_mut(&ART_BUSINESS_ID) {
+        existing.manifest = manifest;
+    } else {
+        s.biz_pools.insert(
+            ART_BUSINESS_ID,
+            PoolLedger {
+                manifest,
+                ..PoolLedger::default()
+            },
+        );
+    }
+    s.biz_products.insert(
+        (ART_BUSINESS_ID, ART_PRODUCT_ID),
+        ProductEntry {
+            product: ART_PRODUCT_ID,
+            claim_style: ClaimStyle::AtSettle,
+            open: true,
+            rules_hash: [0; 32],
+            attribution: AttributionFormat::Settlement,
+        },
+    );
+    Ok(())
+}
+
 /// 18-decimal fixed-point exponentiation by squaring: `floor(base^exp / SCALE^(exp-1))`.
 ///
 /// Returns `None` on overflow; uses strictly 256-bit integer intermediates from [`crate::num`].
@@ -669,7 +729,7 @@ fn range_sum(r: &ArtRelease, from: u32, count: u32) -> Option<Amount> {
     Some(sum)
 }
 
-/// Exact fee partition `(total_fee, artist_fee, pool_fee)` with zero dust and 0% studio cut.
+/// Exact fee partition `(total_fee, artist_fee, pool_fee)` with zero dust (artist + holder pool).
 ///
 /// Guarantees `artist_fee + pool_fee == total_fee` and `total_fee <= base` whenever
 /// `artist_bps <= total_bps <= 10_000`.
@@ -710,6 +770,50 @@ pub fn quote_burn_one(
     let (total_fee, artist_fee, pool_fee) = fee_split(base, r.burn_fee_bps, r.artist_burn_bps)?;
     let net_proceeds = base.checked_sub(total_fee)?;
     Some((base, total_fee, artist_fee, pool_fee, net_proceeds))
+}
+
+/// Exact integer curve sell-back bid (`sell to curve`) for `r` at its current `active_supply`.
+///
+/// Matches [`quote_burn_one`]'s `net_proceeds`; returns `None` if `active_supply == 0`.
+pub fn current_curve_sell_bid(r: &ArtRelease) -> Option<Amount> {
+    quote_burn_one(r, r.active_supply).map(|(_, _, _, _, net_proceeds)| net_proceeds)
+}
+
+/// Effective P2P ask price for a listed token at `r`'s current curve state.
+///
+/// - [`ASK_MODE_FIXED`]: `tok.ask_price` (requires `> 0`).
+/// - [`ASK_MODE_CURVE_PLUS`]: `current_curve_sell_bid(r) + tok.ask_price` (floored safely at
+///   `current_curve_sell_bid(r)` when `tok.ask_price == 0`).
+pub fn effective_ask_price(r: &ArtRelease, tok: &ArtToken) -> Option<Amount> {
+    if !tok.listed || tok.burned {
+        return None;
+    }
+    match tok.ask_mode {
+        ASK_MODE_FIXED => (tok.ask_price > 0).then_some(tok.ask_price),
+        ASK_MODE_CURVE_PLUS => current_curve_sell_bid(r)?.checked_add(tok.ask_price),
+        _ => None,
+    }
+}
+
+/// Effective P2P ask price inside block clearing, guarding [`ASK_MODE_CURVE_PLUS`] asks against
+/// same-block burn depression (`max(block_start_bid, post_clear_bid) + premium`; `FR24-036`).
+pub fn effective_ask_price_guarded(
+    r: &ArtRelease,
+    tok: &ArtToken,
+    block_start_bid: Option<Amount>,
+) -> Option<Amount> {
+    if !tok.listed || tok.burned {
+        return None;
+    }
+    match tok.ask_mode {
+        ASK_MODE_FIXED => (tok.ask_price > 0).then_some(tok.ask_price),
+        ASK_MODE_CURVE_PLUS => {
+            let post_bid = current_curve_sell_bid(r)?;
+            let floor_bid = block_start_bid.map_or(post_bid, |start| start.max(post_bid));
+            floor_bid.checked_add(tok.ask_price)
+        }
+        _ => None,
+    }
 }
 
 /// Validate static curve, cap, and fee invariants of an [`ArtRelease`].
@@ -1090,6 +1194,8 @@ pub(crate) fn admin(s: &mut State, call: &ArtAdmin, fx: &mut Vec<Effect>) -> Res
                 } else {
                     spec.reveal_delay_blocks
                 },
+                surplus_pool: 0,
+                surplus_index_scaled: 0,
             };
             validate_release(&release)?;
             s.art_releases.insert(spec.release_id, release);
@@ -1315,6 +1421,72 @@ pub(crate) fn mint(
     Ok(())
 }
 
+/// Whether ART edition `(release_id, serial)` has been permanently burned (1-bit bitmap, D-505b).
+///
+/// Burned editions are compacted out of `State::art_tokens` into `State::art_burn_bitmap`
+/// (256 serials per 32-byte word = 1 bit per serial instead of a 157-byte tombstone leaf).
+pub fn art_is_burned(s: &State, release_id: u32, serial: u32) -> bool {
+    if serial == 0 {
+        return false;
+    }
+    let idx = serial - 1;
+    let word_idx = idx / 256;
+    let bit_idx = (idx % 256) as usize;
+    s.art_burn_bitmap
+        .get(&(release_id, word_idx))
+        .is_some_and(|w| (w[bit_idx / 8] & (1u8 << (bit_idx % 8))) != 0)
+}
+
+/// Permanently sets the burn bit for `(release_id, serial)` in `State::art_burn_bitmap`.
+fn set_art_burned(s: &mut State, release_id: u32, serial: u32) {
+    debug_assert!(serial > 0);
+    let idx = serial - 1;
+    let word_idx = idx / 256;
+    let bit_idx = (idx % 256) as usize;
+    let mut word = s
+        .art_burn_bitmap
+        .get(&(release_id, word_idx))
+        .copied()
+        .unwrap_or([0u8; 32]);
+    word[bit_idx / 8] |= 1u8 << (bit_idx % 8);
+    s.art_burn_bitmap.insert((release_id, word_idx), word);
+}
+
+/// Whether ART edition `(release_id, serial)` is still within its `art_burn_lockout_days`
+/// (`1-close` burn lockout, `P1-4`).
+pub fn is_burn_locked(s: &State, release_id: u32, serial: u32) -> bool {
+    if s.params.art_burn_lockout_days == 0 {
+        return false;
+    }
+    s.biz_pools.get(&ART_BUSINESS_ID).is_some_and(|p| {
+        p.art_burn_unlocks
+            .iter()
+            .any(|&(rel, lo, hi, unlock_day)| {
+                rel == release_id && serial >= lo && serial <= hi && s.day < unlock_day
+            })
+    })
+}
+
+/// Records a `1-close` burn-lockout window for newly minted serials `first_serial..=last_serial`.
+fn record_burn_lockout(s: &mut State, release_id: u32, first_serial: u32, last_serial: u32) {
+    if s.params.art_burn_lockout_days == 0 || last_serial < first_serial {
+        return;
+    }
+    let unlock_day = s.day.saturating_add(s.params.art_burn_lockout_days);
+    if let Some(p) = s.biz_pools.get_mut(&ART_BUSINESS_ID) {
+        if let Some((_, _, hi, _)) = p
+            .art_burn_unlocks
+            .iter_mut()
+            .find(|(rel, _, hi, ud)| *rel == release_id && *ud == unlock_day && *hi + 1 == first_serial)
+        {
+            *hi = last_serial;
+        } else {
+            p.art_burn_unlocks
+                .push((release_id, first_serial, last_serial, unlock_day));
+        }
+    }
+}
+
 /// Queue an `ArtBurn` order into the current block's uniform clearing batch.
 pub(crate) fn burn(
     s: &mut State,
@@ -1336,6 +1508,9 @@ pub(crate) fn burn(
     if !s.art_releases.contains_key(&release_id) {
         return Err(Refusal::ArtNoSuchRelease);
     }
+    if art_is_burned(s, release_id, serial) {
+        return Err(Refusal::ArtTokenBurned);
+    }
     let tok = s
         .art_tokens
         .get(&(release_id, serial))
@@ -1348,6 +1523,9 @@ pub(crate) fn burn(
     }
     if !tok.revealed {
         return Err(Refusal::ArtNotRevealed);
+    }
+    if is_burn_locked(s, release_id, serial) {
+        return Err(Refusal::NotAllowed);
     }
     if tok.listed {
         return Err(Refusal::ArtTokenListed);
@@ -1383,6 +1561,9 @@ pub(crate) fn transfer(
     }
     if is_pending_burn(s, release_id, serial) || is_pending_buy(s, release_id, serial) {
         return Err(Refusal::ArtTokenPending);
+    }
+    if art_is_burned(s, release_id, serial) {
+        return Err(Refusal::ArtTokenBurned);
     }
     let tok = s
         .art_tokens
@@ -1435,6 +1616,9 @@ pub(crate) fn list(
         .ok_or(Refusal::ArtNoSuchRelease)?
         .secondary_fee_bps;
     let height = s.height;
+    if art_is_burned(s, release_id, serial) {
+        return Err(Refusal::ArtTokenBurned);
+    }
     let tok = s
         .art_tokens
         .get_mut(&(release_id, serial))
@@ -1452,6 +1636,7 @@ pub(crate) fn list(
         return Err(Refusal::ArtAskCooldown);
     }
     tok.listed = true;
+    tok.ask_mode = ASK_MODE_FIXED;
     tok.ask_price = ask;
     tok.ask_height = height.max(1);
     tok.ask_fee_bps = sec_bps;
@@ -1460,6 +1645,63 @@ pub(crate) fn list(
         serial,
         seller: who,
         ask,
+        ask_mode: ASK_MODE_FIXED,
+    });
+    Ok(())
+}
+
+/// List an owned live edition at `current_curve_sell_bid(release) + premium`, pinning secondary
+/// fee bps and enforcing the 100-block ask-change cooldown (`ASK_COOLDOWN_BLOCKS`).
+pub(crate) fn list_curve_plus(
+    s: &mut State,
+    who: AccountId,
+    release_id: u32,
+    serial: u32,
+    premium: Amount,
+    fx: &mut Vec<Effect>,
+) -> Result<(), Refusal> {
+    if s.is_service_key(&who) {
+        return Err(Refusal::NotAllowed);
+    }
+    if is_pending_burn(s, release_id, serial) || is_pending_buy(s, release_id, serial) {
+        return Err(Refusal::ArtTokenPending);
+    }
+    let rel = *s
+        .art_releases
+        .get(&release_id)
+        .ok_or(Refusal::ArtNoSuchRelease)?;
+    current_curve_sell_bid(&rel)
+        .and_then(|bid| bid.checked_add(premium))
+        .ok_or(Refusal::BadParam)?;
+    let sec_bps = rel.secondary_fee_bps;
+    let height = s.height;
+    let tok = s
+        .art_tokens
+        .get_mut(&(release_id, serial))
+        .ok_or(Refusal::ArtNoSuchToken)?;
+    if tok.burned {
+        return Err(Refusal::ArtTokenBurned);
+    }
+    if tok.owner != who {
+        return Err(Refusal::NotOwner);
+    }
+    if !tok.revealed {
+        return Err(Refusal::ArtNotRevealed);
+    }
+    if tok.ask_height > 0 && height < tok.ask_height.saturating_add(ASK_COOLDOWN_BLOCKS) {
+        return Err(Refusal::ArtAskCooldown);
+    }
+    tok.listed = true;
+    tok.ask_mode = ASK_MODE_CURVE_PLUS;
+    tok.ask_price = premium;
+    tok.ask_height = height.max(1);
+    tok.ask_fee_bps = sec_bps;
+    fx.push(Effect::ArtListed {
+        release_id,
+        serial,
+        seller: who,
+        ask: premium,
+        ask_mode: ASK_MODE_CURVE_PLUS,
     });
     Ok(())
 }
@@ -1475,6 +1717,9 @@ pub(crate) fn unlist(
     if s.is_service_key(&who) {
         return Err(Refusal::NotAllowed);
     }
+    if art_is_burned(s, release_id, serial) {
+        return Err(Refusal::ArtTokenBurned);
+    }
     let tok = s
         .art_tokens
         .get_mut(&(release_id, serial))
@@ -1489,6 +1734,7 @@ pub(crate) fn unlist(
         return Err(Refusal::ArtTokenNotListed);
     }
     tok.listed = false;
+    tok.ask_mode = ASK_MODE_FIXED;
     tok.ask_price = 0;
     tok.ask_fee_bps = 0;
     fx.push(Effect::ArtUnlisted {
@@ -1523,8 +1769,12 @@ pub(crate) fn buy(
     if !crate::biz::may_settle(pool.manifest.lifecycle.state) {
         return Err(Refusal::PoolNotActive);
     }
-    if !s.art_releases.contains_key(&release_id) {
-        return Err(Refusal::ArtNoSuchRelease);
+    let rel = *s
+        .art_releases
+        .get(&release_id)
+        .ok_or(Refusal::ArtNoSuchRelease)?;
+    if art_is_burned(s, release_id, serial) {
+        return Err(Refusal::ArtTokenBurned);
     }
     let tok = *s
         .art_tokens
@@ -1545,7 +1795,8 @@ pub(crate) fn buy(
     if owners_overlap(s, &who, &tok.owner, s.height) {
         return Err(Refusal::ArtSelfMatch);
     }
-    if max_price < tok.ask_price {
+    let eff_ask = effective_ask_price(&rel, &tok).ok_or(Refusal::ArtTokenNotListed)?;
+    if max_price < eff_ask {
         return Err(Refusal::ArtBidTooLow);
     }
     // A7: ordinary MINE only; bound MINE is refused.
@@ -1581,6 +1832,9 @@ pub(crate) fn reveal(
         return Err(Refusal::ArtNoSuchRelease);
     }
     let height = s.height;
+    if art_is_burned(s, release_id, serial) {
+        return Err(Refusal::ArtTokenBurned);
+    }
     let tok = s
         .art_tokens
         .get_mut(&(release_id, serial))
@@ -1656,6 +1910,17 @@ pub(crate) fn clear(s: &mut State, block_seed: &[u8; 32], fx: &mut Vec<Effect>) 
     let burns = core::mem::take(&mut s.art_burn_batch);
     let mints = core::mem::take(&mut s.art_mint_batch);
     let buys = core::mem::take(&mut s.art_buy_batch);
+    let block_start_bids: BTreeMap<u32, Amount> = if !buys.is_empty() {
+        buys.iter()
+            .filter_map(|b| {
+                let rel = s.art_releases.get(&b.release_id)?;
+                let bid = current_curve_sell_bid(rel)?;
+                Some((b.release_id, bid))
+            })
+            .collect()
+    } else {
+        BTreeMap::new()
+    };
     if !burns.is_empty() {
         clear_burns(s, burns, fx);
     }
@@ -1663,11 +1928,52 @@ pub(crate) fn clear(s: &mut State, block_seed: &[u8; 32], fx: &mut Vec<Effect>) 
         clear_mints(s, mints, block_seed, fx);
     }
     if !buys.is_empty() {
-        clear_buys(s, buys, block_seed, fx);
+        clear_buys(s, buys, &block_start_bids, block_seed, fx);
+    }
+}
+
+/// Credits ART venue fees to `ART_BUSINESS_ID` with a guaranteed-conserving fallback so block
+/// clearing never panics (V4.2 R8).
+fn credit_art_fees_no_panic(
+    s: &mut State,
+    artist: AccountId,
+    artist_fee: Amount,
+    pool_fee: Amount,
+    fee_payer: AccountId,
+    fx: &mut Vec<Effect>,
+) {
+    if artist_fee == 0 && pool_fee == 0 {
+        return;
+    }
+    if crate::biz::credit_venue_fees(
+        s,
+        ART_BUSINESS_ID,
+        artist,
+        artist_fee,
+        pool_fee,
+        fee_payer,
+        fx,
+    )
+    .is_ok()
+    {
+        return;
+    }
+    if artist_fee > 0 {
+        s.credit(artist, artist_fee);
+    }
+    if pool_fee > 0 {
+        if s.params.fee_router_enabled {
+            let _ = crate::fee_router::route(s, crate::types::StakeToken::Art, pool_fee, fx);
+        } else {
+            s.revenue.mine_today = add(s.revenue.mine_today, pool_fee);
+        }
     }
 }
 
 /// Clear all queued burn orders per release at one uniform clearing price per edition.
+/// Routes cost-basis burn-cap surplus into the per-release holder accumulator (`surplus_pool` /
+/// `surplus_index_scaled`), paying accrued holder dividends on burn and sweeping any final-burn
+/// residue through `fee_router` so `0 wei` is ever stranded (V4.2 R8).
 fn clear_burns(s: &mut State, burns: Vec<ArtBurnOrder>, fx: &mut Vec<Effect>) {
     let pool_ok = s
         .biz_pools
@@ -1702,13 +2008,32 @@ fn clear_burns(s: &mut State, burns: Vec<ArtBurnOrder>, fx: &mut Vec<Effect>) {
             }
             continue;
         }
-        // Filter out any burn whose token is no longer valid (live, revealed, owned, unlisted).
-        let mut live: Vec<bool> = orders
+        // Filter out any burn whose token is no longer valid (live, revealed, owned, unlisted, unlocked).
+        let cap_cost_basis = s.params.art_cost_basis_burn_cap;
+        let pre_surplus_idx = rel_copy.surplus_index_scaled;
+        let mint_prices: Vec<Amount> = orders
             .iter()
             .map(|o| {
                 s.art_tokens
                     .get(&(release_id, o.serial))
-                    .is_some_and(|t| t.revealed && !t.burned && !t.listed && t.owner == o.burner)
+                    .map_or(0, |t| t.mint_price)
+            })
+            .collect();
+        let accrued_dividends: Vec<Amount> = orders
+            .iter()
+            .map(|o| {
+                s.art_tokens.get(&(release_id, o.serial)).map_or(0, |t| {
+                    pre_surplus_idx.saturating_sub(t.mint_surplus_index_scaled) / SCALE
+                })
+            })
+            .collect();
+        let mut live: Vec<bool> = orders
+            .iter()
+            .map(|o| {
+                !is_burn_locked(s, release_id, o.serial)
+                    && s.art_tokens.get(&(release_id, o.serial)).is_some_and(|t| {
+                        t.revealed && !t.burned && !t.listed && t.owner == o.burner
+                    })
             })
             .collect();
         // Fixed-point slippage loop: dropping an unmet burn lowers M, which raises the average
@@ -1729,11 +2054,18 @@ fn clear_burns(s: &mut State, burns: Vec<ArtBurnOrder>, fx: &mut Vec<Effect>) {
                 if !live[i] {
                     continue;
                 }
-                let base_i = q + u128::from(idx < rem);
+                let curve_base_i = q + u128::from(idx < rem);
+                let base_i = if cap_cost_basis {
+                    curve_base_i.min(mint_prices[i])
+                } else {
+                    curve_base_i
+                };
                 idx += 1;
-                let net_i = fee_split(base_i, rel_copy.burn_fee_bps, rel_copy.artist_burn_bps)
-                    .and_then(|(tf, _, _)| base_i.checked_sub(tf))
-                    .unwrap_or(0);
+                let net_base_i =
+                    fee_split(base_i, rel_copy.burn_fee_bps, rel_copy.artist_burn_bps)
+                        .and_then(|(tf, _, _)| base_i.checked_sub(tf))
+                        .unwrap_or(0);
+                let net_i = add(net_base_i, accrued_dividends[i]);
                 if net_i < o.min_proceeds {
                     live[i] = false;
                     dropped = true;
@@ -1744,15 +2076,61 @@ fn clear_burns(s: &mut State, burns: Vec<ArtBurnOrder>, fx: &mut Vec<Effect>) {
             }
         };
         if m_live > 0 {
-            let rel_mut = s.art_releases.get_mut(&release_id).unwrap();
-            rel_mut.active_supply -= m_live;
-            rel_mut.reserve = sub(rel_mut.reserve, total_base);
-            let artist = rel_mut.artist;
-            let burn_fee_bps = rel_mut.burn_fee_bps;
-            let artist_burn_bps = rel_mut.artist_burn_bps;
             let q = total_base / u128::from(m_live);
             let rem = total_base % u128::from(m_live);
-            let height = s.height;
+            let mut total_paid_base: Amount = 0;
+            let mut total_accrued: Amount = 0;
+            let mut avail_surplus = rel_copy.surplus_pool;
+            let mut paid_accrued: Vec<Amount> = vec![0; orders.len()];
+            let mut last_burner = orders[0].burner;
+            let mut idx = 0u128;
+            for (i, o) in orders.iter().enumerate() {
+                if !live[i] {
+                    continue;
+                }
+                let curve_base_i = q + u128::from(idx < rem);
+                idx += 1;
+                let base_i = if cap_cost_basis {
+                    curve_base_i.min(mint_prices[i])
+                } else {
+                    curve_base_i
+                };
+                let acc_i = accrued_dividends[i].min(avail_surplus);
+                avail_surplus = sub(avail_surplus, acc_i);
+                paid_accrued[i] = acc_i;
+                total_paid_base = add(total_paid_base, base_i);
+                total_accrued = add(total_accrued, acc_i);
+                last_burner = o.burner;
+            }
+            let batch_surplus = sub(total_base, total_paid_base);
+            let end_supply = rel_copy.active_supply - m_live;
+            let residue_to_route = {
+                let Some(rel_mut) = s.art_releases.get_mut(&release_id) else {
+                    continue;
+                };
+                rel_mut.active_supply = end_supply;
+                if end_supply > 0 {
+                    rel_mut.reserve = sub(rel_mut.reserve, add(total_paid_base, total_accrued));
+                    rel_mut.surplus_pool = add(avail_surplus, batch_surplus);
+                    if batch_surplus > 0 {
+                        let step = checked_mul_div(batch_surplus, SCALE, u128::from(end_supply))
+                            .unwrap_or(0);
+                        rel_mut.surplus_index_scaled =
+                            rel_mut.surplus_index_scaled.saturating_add(step);
+                    }
+                    0
+                } else {
+                    // Final edition(s) burned: drain every remaining wei of `surplus_pool` +
+                    // `batch_surplus` through `fee_router` so `0 wei` is ever stranded.
+                    let residue = add(avail_surplus, batch_surplus);
+                    rel_mut.surplus_pool = 0;
+                    rel_mut.reserve = 0;
+                    residue
+                }
+            };
+            let artist = rel_copy.artist;
+            let burn_fee_bps = rel_copy.burn_fee_bps;
+            let artist_burn_bps = rel_copy.artist_burn_bps;
             let mut idx = 0u128;
             for (i, o) in orders.iter().enumerate() {
                 if !live[i] {
@@ -1764,39 +2142,45 @@ fn clear_burns(s: &mut State, burns: Vec<ArtBurnOrder>, fx: &mut Vec<Effect>) {
                     });
                     continue;
                 }
-                let base_i = q + u128::from(idx < rem);
+                let curve_base_i = q + u128::from(idx < rem);
+                let base_i = if cap_cost_basis {
+                    curve_base_i.min(mint_prices[i])
+                } else {
+                    curve_base_i
+                };
                 idx += 1;
                 let (total_fee, artist_fee, pool_fee) =
-                    fee_split(base_i, burn_fee_bps, artist_burn_bps).unwrap();
-                let net_proceeds = sub(base_i, total_fee);
-                let tok = s.art_tokens.get_mut(&(release_id, o.serial)).unwrap();
-                tok.burned = true;
-                tok.burn_height = height;
-                tok.burn_payout = net_proceeds;
-                tok.listed = false;
-                tok.ask_price = 0;
-                tok.ask_fee_bps = 0;
+                    fee_split(base_i, burn_fee_bps, artist_burn_bps).unwrap_or((0, 0, 0));
+                let net_proceeds = add(sub(base_i, total_fee), paid_accrued[i]);
+                let gross_base = add(base_i, paid_accrued[i]);
+                // D-505b: compact permanently burned edition into 1-bit `art_burn_bitmap` and
+                // remove the 158-byte token leaf from `art_tokens`.
+                s.art_tokens.remove(&(release_id, o.serial));
+                set_art_burned(s, release_id, o.serial);
                 s.credit(o.burner, net_proceeds);
-                crate::biz::credit_venue_fees(
-                    s,
-                    ART_BUSINESS_ID,
-                    artist,
-                    artist_fee,
-                    pool_fee,
-                    o.burner,
-                    fx,
-                )
-                .expect("ART pool was checked settleable");
+                credit_art_fees_no_panic(s, artist, artist_fee, pool_fee, o.burner, fx);
                 fx.push(Effect::ArtBurned {
                     release_id,
                     serial: o.serial,
                     burner: o.burner,
-                    base_price: base_i,
+                    base_price: gross_base,
                     total_fee,
                     artist_fee,
                     pool_fee,
                     net_proceeds,
                 });
+            }
+            if residue_to_route > 0 {
+                if s.params.fee_router_enabled {
+                    let _ = crate::fee_router::route(
+                        s,
+                        crate::types::StakeToken::Art,
+                        residue_to_route,
+                        fx,
+                    );
+                } else {
+                    credit_art_fees_no_panic(s, artist, 0, residue_to_route, last_burner, fx);
+                }
             }
         } else {
             for o in orders {
@@ -1971,13 +2355,16 @@ fn clear_mints(
         }
 
         let start_supply = rel_copy.active_supply;
+        let cur_surplus_idx = rel_copy.surplus_index_scaled;
         let artist = rel_copy.artist;
         let mint_fee_bps = rel_copy.mint_fee_bps;
         let artist_mint_bps = rel_copy.artist_mint_bps;
         let height = s.height;
         let reveal_height = height.saturating_add(rel_copy.reveal_delay_blocks.max(1));
         {
-            let rel_mut = s.art_releases.get_mut(&release_id).unwrap();
+            let Some(rel_mut) = s.art_releases.get_mut(&release_id) else {
+                continue;
+            };
             rel_mut.active_supply += k_total;
             rel_mut.reserve = add(rel_mut.reserve, total_base);
         }
@@ -1988,18 +2375,25 @@ fn clear_mints(
             let mut order_total_fee: Amount = 0;
             let mut order_artist_fee: Amount = 0;
             let mut order_pool_fee: Amount = 0;
-            let first_serial = s.art_releases.get(&release_id).unwrap().next_serial + 1;
+            let Some(first_serial) = s
+                .art_releases
+                .get(&release_id)
+                .map(|r| r.next_serial + 1)
+            else {
+                continue;
+            };
             for offset in 0..u32::from(o.count) {
                 let (base, tf, af, pf, _) =
-                    quote_mint_one(&rel_copy, start_supply + offset).unwrap();
+                    quote_mint_one(&rel_copy, start_supply + offset).unwrap_or((0, 0, 0, 0, 0));
                 order_base = add(order_base, base);
                 order_total_fee = add(order_total_fee, tf);
                 order_artist_fee = add(order_artist_fee, af);
                 order_pool_fee = add(order_pool_fee, pf);
-                let serial = {
-                    let rel_mut = s.art_releases.get_mut(&release_id).unwrap();
+                let Some(serial) = s.art_releases.get_mut(&release_id).map(|rel_mut| {
                     rel_mut.next_serial += 1;
                     rel_mut.next_serial
+                }) else {
+                    continue;
                 };
                 // AUD-03 Phase 1 (blind commit): seed remains [0; 32] until reveal_height >= height + 1.
                 s.art_tokens.insert(
@@ -2015,30 +2409,25 @@ fn clear_mints(
                         burn_height: 0,
                         burn_payout: 0,
                         listed: false,
+                        ask_mode: ASK_MODE_FIXED,
                         ask_price: 0,
                         ask_height: 0,
                         ask_fee_bps: 0,
                         revealed: false,
                         reveal_height,
+                        mint_surplus_index_scaled: cur_surplus_idx,
                     },
                 );
                 s.art_unrevealed.insert((reveal_height, release_id, serial));
             }
+            let last_serial = first_serial + u32::from(o.count) - 1;
+            record_burn_lockout(s, release_id, first_serial, last_serial);
             let gross = add(order_base, order_total_fee);
             let surplus = sub(o.max_cost, gross);
             if surplus > 0 {
                 s.credit(o.buyer, surplus);
             }
-            crate::biz::credit_venue_fees(
-                s,
-                ART_BUSINESS_ID,
-                artist,
-                order_artist_fee,
-                order_pool_fee,
-                o.buyer,
-                fx,
-            )
-            .expect("ART pool was checked active");
+            credit_art_fees_no_panic(s, artist, order_artist_fee, order_pool_fee, o.buyer, fx);
             fx.push(Effect::ArtMinted {
                 release_id,
                 buyer: o.buyer,
@@ -2056,16 +2445,23 @@ fn clear_mints(
             let mut slot = 0u128;
             for &i in &admitted {
                 let o = orders[i];
-                let first_serial = s.art_releases.get(&release_id).unwrap().next_serial + 1;
+                let Some(first_serial) = s
+                    .art_releases
+                    .get(&release_id)
+                    .map(|r| r.next_serial + 1)
+                else {
+                    continue;
+                };
                 let mut order_base: Amount = 0;
                 for _ in 0..o.count {
                     let slot_price = q + u128::from(slot < rem);
                     slot += 1;
                     order_base = add(order_base, slot_price);
-                    let serial = {
-                        let rel_mut = s.art_releases.get_mut(&release_id).unwrap();
+                    let Some(serial) = s.art_releases.get_mut(&release_id).map(|rel_mut| {
                         rel_mut.next_serial += 1;
                         rel_mut.next_serial
+                    }) else {
+                        continue;
                     };
                     // AUD-03 Phase 1 (blind commit): seed remains [0; 32] until reveal_height >= height + 1.
                     s.art_tokens.insert(
@@ -2081,32 +2477,27 @@ fn clear_mints(
                             burn_height: 0,
                             burn_payout: 0,
                             listed: false,
+                            ask_mode: ASK_MODE_FIXED,
                             ask_price: 0,
                             ask_height: 0,
                             ask_fee_bps: 0,
                             revealed: false,
                             reveal_height,
+                            mint_surplus_index_scaled: cur_surplus_idx,
                         },
                     );
                     s.art_unrevealed.insert((reveal_height, release_id, serial));
                 }
+                let last_serial = first_serial + u32::from(o.count) - 1;
+                record_burn_lockout(s, release_id, first_serial, last_serial);
                 let (total_fee, artist_fee, pool_fee) =
-                    fee_split(order_base, mint_fee_bps, artist_mint_bps).unwrap();
+                    fee_split(order_base, mint_fee_bps, artist_mint_bps).unwrap_or((0, 0, 0));
                 let gross = add(order_base, total_fee);
                 let surplus = sub(o.max_cost, gross);
                 if surplus > 0 {
                     s.credit(o.buyer, surplus);
                 }
-                crate::biz::credit_venue_fees(
-                    s,
-                    ART_BUSINESS_ID,
-                    artist,
-                    artist_fee,
-                    pool_fee,
-                    o.buyer,
-                    fx,
-                )
-                .expect("ART pool was checked active");
+                credit_art_fees_no_panic(s, artist, artist_fee, pool_fee, o.buyer, fx);
                 fx.push(Effect::ArtMinted {
                     release_id,
                     buyer: o.buyer,
@@ -2125,7 +2516,13 @@ fn clear_mints(
 
 /// Clear all queued secondary P2P `ArtBuy` bids once per block using deterministic second-price
 /// clearing (MYTH M12 / `ART-VERTICAL.md` §4.2): winner pays `max(ask_price, second_highest_bid)`.
-fn clear_buys(s: &mut State, buys: Vec<ArtBuyOrder>, block_seed: &[u8; 32], fx: &mut Vec<Effect>) {
+fn clear_buys(
+    s: &mut State,
+    buys: Vec<ArtBuyOrder>,
+    block_start_bids: &BTreeMap<u32, Amount>,
+    block_seed: &[u8; 32],
+    fx: &mut Vec<Effect>,
+) {
     let pool_ok = s
         .biz_pools
         .get(&ART_BUSINESS_ID)
@@ -2175,9 +2572,23 @@ fn clear_buys(s: &mut State, buys: Vec<ArtBuyOrder>, block_seed: &[u8; 32], fx: 
             }
             continue;
         }
+        let Some(eff_ask) =
+            effective_ask_price_guarded(&rel_copy, &tok_copy, block_start_bids.get(&release_id).copied())
+        else {
+            for b in bids {
+                s.credit(b.buyer, b.max_price);
+                fx.push(Effect::ArtOrderUnmet {
+                    release_id,
+                    serial,
+                    account: b.buyer,
+                    refunded: b.max_price,
+                });
+            }
+            continue;
+        };
         let mut valid: Vec<ArtBuyOrder> = Vec::new();
         for b in bids {
-            if b.max_price >= tok_copy.ask_price
+            if b.max_price >= eff_ask
                 && !owners_overlap(s, &b.buyer, &tok_copy.owner, height)
             {
                 valid.push(b);
@@ -2213,11 +2624,25 @@ fn clear_buys(s: &mut State, buys: Vec<ArtBuyOrder>, block_seed: &[u8; 32], fx: 
             .skip(1)
             .find(|b| b.buyer != winner.buyer)
             .map_or(0, |b| b.max_price);
-        let clearing_price = tok_copy.ask_price.max(second_bid);
+        let clearing_price = eff_ask.max(second_bid);
         let fee_bps = tok_copy.ask_fee_bps;
         let artist_bps = rel_copy.artist_secondary_bps.min(fee_bps);
-        let (total_fee, artist_fee, pool_fee) = fee_split(clearing_price, fee_bps, artist_bps)
-            .expect("pinned ask_fee_bps validated at admission");
+        let (total_fee, artist_fee, protocol_fee) =
+            match fee_split(clearing_price, fee_bps, artist_bps) {
+                Some(split) => split,
+                None => {
+                    for b in &valid {
+                        s.credit(b.buyer, b.max_price);
+                        fx.push(Effect::ArtOrderUnmet {
+                            release_id,
+                            serial,
+                            account: b.buyer,
+                            refunded: b.max_price,
+                        });
+                    }
+                    continue;
+                }
+            };
         let seller_proceeds = sub(clearing_price, total_fee);
         let seller = tok_copy.owner;
 
@@ -2237,23 +2662,40 @@ fn clear_buys(s: &mut State, buys: Vec<ArtBuyOrder>, block_seed: &[u8; 32], fx: 
             });
         }
         // Settle token transfer, seller payout, and exact fee routing (seller is fee bearer).
-        let tok_mut = s.art_tokens.get_mut(&(release_id, serial)).unwrap();
+        let Some(tok_mut) = s.art_tokens.get_mut(&(release_id, serial)) else {
+            continue;
+        };
         tok_mut.owner = winner.buyer;
         tok_mut.listed = false;
+        tok_mut.ask_mode = ASK_MODE_FIXED;
         tok_mut.ask_price = 0;
         tok_mut.ask_fee_bps = 0;
         tok_mut.ask_height = 0;
         s.credit(seller, seller_proceeds);
-        crate::biz::credit_venue_fees(
-            s,
-            ART_BUSINESS_ID,
-            rel_copy.artist,
-            artist_fee,
-            pool_fee,
-            seller,
-            fx,
-        )
-        .expect("ART pool was checked settleable");
+        let (art_pool_fee, mine_staker_fee) = if s.params.fee_router_enabled {
+            credit_art_fees_no_panic(s, rel_copy.artist, artist_fee, protocol_fee, seller, fx);
+            let mine_share = fx
+                .iter()
+                .rev()
+                .find_map(|e| match e {
+                    Effect::FeeRouted {
+                        product: crate::types::StakeToken::Art,
+                        mine_share,
+                        ..
+                    } => Some(*mine_share),
+                    _ => None,
+                })
+                .unwrap_or(0);
+            (sub(protocol_fee, mine_share), mine_share)
+        } else {
+            let mine_staker_fee = protocol_fee / 2;
+            let art_pool_fee = sub(protocol_fee, mine_staker_fee);
+            if mine_staker_fee > 0 {
+                s.revenue.mine_today = add(s.revenue.mine_today, mine_staker_fee);
+            }
+            credit_art_fees_no_panic(s, rel_copy.artist, artist_fee, art_pool_fee, seller, fx);
+            (art_pool_fee, mine_staker_fee)
+        };
         fx.push(Effect::ArtSold {
             release_id,
             serial,
@@ -2262,7 +2704,8 @@ fn clear_buys(s: &mut State, buys: Vec<ArtBuyOrder>, block_seed: &[u8; 32], fx: 
             clearing_price,
             total_fee,
             artist_fee,
-            pool_fee,
+            pool_fee: art_pool_fee,
+            mine_staker_fee,
             seller_proceeds,
         });
     }

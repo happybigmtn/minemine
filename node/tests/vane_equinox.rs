@@ -27,6 +27,7 @@ const SCALE: u128 = mine_house::round::SCALE;
 fn sim() -> Sim {
     mine_node::local::tune(Tuning {
         hour_ms: Some(10_000),
+        house_mine: Some(35_000_000),
         ..Tuning::default()
     });
     let mut sim = Sim::new(Local {
@@ -115,7 +116,7 @@ fn a_vane_book_of_four_sides_settles_on_one_mark_by_the_rule() {
             sim.block(200, vec![]);
         }
         assert_eq!(sim.chain.houses.rounds().count(), 0, "settled");
-        let record = sim.chain.houses.recent(&who)[0].clone();
+        let record = sim.chain.houses.settled_records(&who)[0].clone();
         assert_eq!(record.game, VANE);
         let [r] = record.outcome[..] else {
             panic!("one mark");
@@ -140,7 +141,7 @@ fn a_vane_book_of_four_sides_settles_on_one_mark_by_the_rule() {
             before - 8 * MINE + returned
         );
         let q = mine_house::round::quote(VANE, &list).unwrap();
-        assert_eq!(record.edge, q.cost);
+        assert_eq!(record.edge, q.cost.min(mine_kernel::num::part(8 * MINE, 99)));
         assert_eq!(
             q.cost,
             MINE / 50 + MINE * 208 / 10_000 + MINE / 10 + MINE / 50
@@ -221,7 +222,7 @@ fn equinox_rounds_ride_take_and_time_out_by_the_rule_with_their_exact_c() {
                     sim.block(200, vec![]);
                 }
                 let after = sim.chain.houses.round(id).map(|r| r.shown.clone());
-                let rec = sim.chain.houses.recent(&who).first().cloned();
+                let rec = sim.chain.houses.settled_records(&who).first().cloned();
                 let took = match after {
                     Some(s) => s.get(shown.len()) == Some(&(TAKE_MARK + TAKE)),
                     None => rec.is_some_and(|r| {
@@ -277,7 +278,7 @@ fn equinox_rounds_ride_take_and_time_out_by_the_rule_with_their_exact_c() {
             }
         }
         assert!(!sim.chain.kernel.house_rounds.contains_key(&id));
-        let record = sim.chain.houses.recent(&who)[0].clone();
+        let record = sim.chain.houses.settled_records(&who)[0].clone();
         assert_eq!(record.id, id);
         assert_eq!(record.outcome.last(), Some(&END));
         let d = replay(&list, &record.outcome[..record.outcome.len() - 1]).unwrap();
@@ -289,11 +290,16 @@ fn equinox_rounds_ride_take_and_time_out_by_the_rule_with_their_exact_c() {
             before - 4 * MINE + returned,
             "the balance moves by the net"
         );
+        let cap = mine_kernel::num::part(4 * MINE, 99);
+        let (eff_cost, eff_frac) = if want.0 > cap || (want.0 == cap && want.1 > 0) {
+            (cap, 0)
+        } else {
+            (want.0, want.1)
+        };
         assert!(
-            record.edge == want.0 || record.edge == want.0 + 1,
-            "EDGE is the exact C: {} for {}",
+            record.edge == eff_cost || (eff_frac > 0 && record.edge == eff_cost + 1),
+            "EDGE is the capped C: {} for {eff_cost}",
             record.edge,
-            want.0
         );
         if returned > 4 * MINE {
             won += 1;

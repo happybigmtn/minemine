@@ -54,6 +54,53 @@ impl Page {
         )))
     }
 
+    /// A signed order on the MINE/USDC leveraged listing.
+    pub fn perp_open(
+        &mut self,
+        way: &str,
+        margin: &str,
+        leverage: u32,
+        expect: &str,
+        nonce: u64,
+    ) -> Result<String, String> {
+        Ok(signed(self.0.perp_open(
+            side(way)?,
+            amount(margin)?,
+            leverage,
+            amount(expect)?,
+            nonce,
+        )))
+    }
+
+    /// A signed close of one leveraged position.
+    pub fn perp_close(
+        &mut self,
+        obligation: &str,
+        expect: &str,
+        nonce: u64,
+    ) -> Result<String, String> {
+        let id = obligation
+            .parse()
+            .map_err(|_| "invalid position id".to_string())?;
+        Ok(signed(self.0.perp_close(id, amount(expect)?, nonce)))
+    }
+
+    /// A signed MEME trade with a minimum acceptable output.
+    pub fn meme_swap(
+        &mut self,
+        way: &str,
+        input: &str,
+        min_out: &str,
+        nonce: u64,
+    ) -> Result<String, String> {
+        Ok(signed(self.0.meme_swap(
+            side(way)?,
+            amount(input)?,
+            amount(min_out)?,
+            nonce,
+        )))
+    }
+
     /// A signed claim of what the forward owes the account.
     pub fn fwd_claim(&mut self, nonce: u64) -> String {
         signed(self.0.fwd_claim(nonce))

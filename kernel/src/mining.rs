@@ -22,6 +22,7 @@ use crate::effect::{Effect, Refusal};
 use crate::input::{FirstCheck, HourCheck, MiningClose, MinuteShares};
 use crate::instruct;
 use crate::num::{add, mul_div, part, sub, Amount};
+use crate::params::TreasuryShares;
 use crate::state::{Share, State};
 use crate::types::{AccountId, RuleAccount};
 
@@ -29,7 +30,11 @@ use crate::types::{AccountId, RuleAccount};
 /// hold its named keys to), and a stopped fleet mines nothing.
 fn counts(s: &State, key: &AccountId) -> bool {
     let keys = &s.params.keys;
-    if *key == keys.treasury || *key == keys.faucet_operator || keys.bots.contains(key) {
+    if *key == keys.treasury
+        || *key == keys.faucet_operator
+        || keys.bots.contains(key)
+        || s.custody.contains_key(key)
+    {
         return false;
     }
     !(s.mining.fleet_stopped && keys.fleet.contains(key))
@@ -97,23 +102,119 @@ fn land(s: &mut State, epoch: u64, minute: u8, accounts: &[AccountId], effects: 
     if n == 0 {
         return;
     }
-    let each = s.params.minute_pool(epoch) / n;
-    // The mined total never passes its cap. Each minute's pool is credited once and the schedule's
-    // own sum is under the cap (`Params::check`), so this never binds; it is here so that the
-    // bound does not rest on that sum.
+    let minute_pool = s.params.minute_pool(epoch);
+    if minute_pool == 0 {
+        return;
+    }
+    let effective_cap = s.params.effective_mined_cap();
     let so_far = add(
         add(s.supply.mined, s.supply.unchecked),
         add(s.supply.owed, s.mining.pending),
     );
-    if each == 0 || each * n > s.params.mined_cap.saturating_sub(so_far) {
+    let remaining_cap = effective_cap.saturating_sub(so_far);
+    if remaining_cap == 0 {
         return;
     }
+    // Single-account sustained activity weight (D-495): 10,000 bps base, +`mining_streak_boost_bps`
+    // once the account has finalized verified mining on >= `mining_streak_days` distinct UTC days
+    // in the trailing 30-day window.
+    let boost_bps = s.params.mining_streak_boost_bps;
+    let req_days = u32::from(s.params.mining_streak_days);
+    let day = s.day;
+    let weights_bps: Vec<Amount> = accounts
+        .iter()
+        .map(|id| {
+            if !counts(s, id) {
+                return 0;
+            }
+            let boosted = boost_bps > 0
+                && !s.params.keys.fleet.contains(id)
+                && s.accounts
+                    .get(id)
+                    .is_some_and(|a| a.mining_days_at(day).count_ones() >= req_days);
+            10_000 + if boosted { Amount::from(boost_bps) } else { 0 }
+        })
+        .collect();
+    let total_weight_bps: Amount = weights_bps.iter().copied().sum();
+    if total_weight_bps == 0 {
+        return;
+    }
+    // D-469 / D-495 full-crowd floor: `max(total_weight, full_crowd * 10,000)`.
+    let denom = total_weight_bps.max(Amount::from(s.params.full_crowd) * 10_000);
+    let day_minutes = s
+        .params
+        .day_epochs
+        .saturating_mul(u64::from(s.params.minutes))
+        .max(1);
+    let global_min = epoch
+        .saturating_mul(u64::from(s.params.minutes))
+        .saturating_add(u64::from(minute));
+    let next_min = global_min.saturating_add(1);
+    let base_cap = s.params.mining_daily_cap;
+    let per_min_cap = if base_cap > 0 {
+        base_cap / u128::from(day_minutes)
+    } else {
+        Amount::MAX
+    };
+    // Fable V4.2 R13: 24-hour rolling per-account daily allowance bucket + post-cap 1.10x streak.
+    // Casual players refill linearly up to `eff_cap` over 24h instead of hitting a per-minute cliff.
+    let mut next_allowances: Vec<Option<(Amount, u64)>> = Vec::with_capacity(accounts.len());
+    let mut payouts: Vec<Amount> = Vec::with_capacity(accounts.len());
+    for (id, &w) in accounts.iter().zip(&weights_bps) {
+        if w == 0 {
+            payouts.push(0);
+            next_allowances.push(None);
+            continue;
+        }
+        let raw_share = mul_div(minute_pool, w, denom);
+        if base_cap == 0 {
+            payouts.push(raw_share);
+            next_allowances.push(None);
+            continue;
+        }
+        if s.params.keys.fleet.contains(id) {
+            payouts.push(raw_share.min(per_min_cap));
+            next_allowances.push(None);
+            continue;
+        }
+        let eff_cap = if w > 10_000 {
+            add(base_cap, part(base_cap, boost_bps))
+        } else {
+            base_cap
+        };
+        let (prev_allow, prev_min) = s
+            .accounts
+            .get(id)
+            .map_or((0, 0), |a| (a.mining_allowance, a.mining_allowance_min));
+        let elapsed = if prev_min == 0 {
+            next_min.min(day_minutes)
+        } else {
+            next_min.saturating_sub(prev_min).min(day_minutes)
+        };
+        let refill = mul_div(eff_cap, u128::from(elapsed), u128::from(day_minutes));
+        let avail = prev_allow.saturating_add(refill).min(eff_cap);
+        let paid = raw_share.min(avail);
+        payouts.push(paid);
+        next_allowances.push(Some((avail.saturating_sub(paid), next_min)));
+    }
+    let total_out: Amount = payouts.iter().copied().fold(0, add);
+    if total_out == 0 || total_out > remaining_cap {
+        return;
+    }
+    for (id, allow_state) in accounts.iter().zip(next_allowances) {
+        if let Some((rem_allow, last_min)) = allow_state {
+            let account = s.account(*id);
+            account.mining_allowance = rem_allow;
+            account.mining_allowance_min = last_min;
+        }
+    }
+    let base_each = mul_div(minute_pool, 10_000, denom).min(per_min_cap);
     // What one account was credited for a minute, toward "a person's day" (GDD 9.3).
-    s.ladder.share_sum = add(s.ladder.share_sum, each);
+    s.ladder.share_sum = add(s.ladder.share_sum, base_each);
     s.ladder.minutes += 1;
     let (mut landed, mut waiting) = (0, 0);
-    for id in accounts {
-        if !counts(s, id) {
+    for (id, each) in accounts.iter().zip(payouts) {
+        if each == 0 {
             continue;
         }
         let fleet = s.params.keys.fleet.contains(id);
@@ -144,7 +245,7 @@ fn land(s: &mut State, epoch: u64, minute: u8, accounts: &[AccountId], effects: 
     effects.push(Effect::MinuteLanded {
         epoch,
         minute,
-        each,
+        each: base_each,
         shares: n as u32,
         landed,
         waiting,
@@ -387,9 +488,13 @@ fn finalize(s: &mut State, epoch: u64, passed: Option<&[AccountId]>, effects: &m
     // What passed is mined by work, and the treasury is credited exactly that, at this moment
     // (invariant 15; "treasury is credited only against MINE mined by work").
     let mut builders = 0;
+    let mut treasury = 0;
     if sum.minted > 0 {
         s.supply.mined = add(s.supply.mined, sum.minted);
-        builders = credit_treasury(s, sum.minted);
+        if s.params.treasury_equal_credit {
+            builders = credit_treasury(s, sum.minted);
+            treasury = sum.minted;
+        }
         vest_lockstep(s, epoch, effects);
         if !s.mining.fleet_stopped && !s.params.keys.fleet.is_empty() {
             // Accumulate daily valid shares; `day::roll` evaluates the < 5% retirement rule
@@ -402,7 +507,7 @@ fn finalize(s: &mut State, epoch: u64, passed: Option<&[AccountId]>, effects: &m
     effects.push(Effect::Mined {
         epoch,
         miners: sum.minted,
-        treasury: sum.minted,
+        treasury,
         builders,
         shares: if sum.minted > 0 { sum.shares } else { 0 },
     });
@@ -453,6 +558,7 @@ fn settle(
             let others = (s.mining.next_epoch..=s.epoch)
                 .filter_map(|e| s.shares.get(&(e, id)))
                 .fold(0, |sum: Amount, other| add(sum, other.landed));
+            let day = s.day;
             let account = s.account(id);
             // What landed is no longer provisional: it was ordinary MINE already, and is now
             // checked. What is not in the account any more was spent, and is no longer
@@ -462,6 +568,8 @@ fn settle(
             account.in_play -= account.in_play.min(share.landed - here);
             // What a first check counted is not counted again.
             account.checked = add(account.checked, sub(all, share.first));
+            account.checked_mining_epochs = account.checked_mining_epochs.saturating_add(1);
+            account.record_mined_day(day);
             let credited = if share.waiting > 0 {
                 s.credit_mined(id, share.waiting)
             } else {
@@ -515,7 +623,37 @@ fn settle(
 /// Credits the treasury one for one with what was mined: the fixed shares pass to the rule-bound
 /// accounts and the rest stays with the builders, liquid at once (invariant 15). Returns the
 /// builders' part.
+/// Computes the 8 rule-bound treasury shares and the remainder credited to the treasury account.
+pub(crate) fn split_treasury_shares(amount: Amount, shares: &TreasuryShares) -> ([Amount; 8], Amount) {
+    let bps = [
+        shares.places,
+        shares.bench,
+        shares.funded_seats,
+        shares.evidence,
+        shares.held_back,
+        shares.faucet,
+        shares.bots,
+        shares.market_reserve,
+    ];
+    let mut pieces = [0; 8];
+    let mut left = amount;
+    for (i, b) in bps.into_iter().enumerate() {
+        let piece = part(amount, b);
+        pieces[i] = piece;
+        left = sub(left, piece);
+    }
+    (pieces, left)
+}
+
 fn credit_treasury(s: &mut State, amount: Amount) -> Amount {
+    // The faucet's genesis reserve was the treasury's credit paid ahead (D-418): its lifetime
+    // credit stops that much short of the mined cap, so that all MINE ever issued stays the
+    // genesis split's whole. Only the last `faucet_reserve` of the schedule's tail is affected.
+    let room = sub(
+        sub(s.params.mined_cap, s.params.faucet_reserve),
+        s.supply.treasury_credit,
+    );
+    let amount = amount.min(room);
     s.supply.treasury_credit = add(s.supply.treasury_credit, amount);
     let shares = s.params.treasury_shares.clone();
     // The shares for funded seats and for project bots are the bot pool's, until it is inside its
@@ -528,20 +666,19 @@ fn credit_treasury(s: &mut State, amount: Amount) -> Amount {
     } else {
         RuleAccount::Bots
     };
-    let mut left = amount;
-    for (account, bps) in [
-        (RuleAccount::Places, shares.places),
-        (RuleAccount::Bench, shares.bench),
-        (pool, shares.funded_seats),
-        (RuleAccount::Evidence, shares.evidence),
-        (RuleAccount::HeldBack, shares.held_back),
-        (RuleAccount::Faucet, shares.faucet),
-        (pool, shares.bots),
-        (RuleAccount::MarketReserve, shares.market_reserve),
-    ] {
-        let piece = part(amount, bps);
+    let (pieces, left) = split_treasury_shares(amount, &shares);
+    let accounts = [
+        RuleAccount::Places,
+        RuleAccount::Bench,
+        pool,
+        RuleAccount::Evidence,
+        RuleAccount::HeldBack,
+        RuleAccount::Faucet,
+        pool,
+        RuleAccount::MarketReserve,
+    ];
+    for (account, piece) in accounts.into_iter().zip(pieces) {
         s.rule_add(account, piece);
-        left = sub(left, piece);
     }
     let treasury = s.params.keys.treasury;
     s.credit(treasury, left);
@@ -549,56 +686,219 @@ fn credit_treasury(s: &mut State, amount: Amount) -> Amount {
 }
 
 /// Vests the investors' and team's genesis shares in exact lockstep with checked public mining
-/// (`supply.mined / mined_cap`, D-304 revised).
+/// (`supply.mined / mined_cap`, D-486).
 ///
 /// Computes `target = floor(total * supply.mined / mined_cap)` from cumulative checked mining and
-/// credits the delta from the unvested rule-bound account (`Investors` / `Team`) into its vested
-/// counterpart (`InvestorsVested` / `TeamVested`). Computing from cumulative `mined` carries every
-/// integer remainder automatically with zero rounding drift so both groups reach their exact
-/// genesis allocation at `mined_cap`. The 10% market-making & liquidity bucket is unvested working
-/// capital from genesis and is untouched here.
+/// credits the delta against the monotonic cumulative vested counters (`investors_vested_total` /
+/// `team_vested_total`), rather than reading the live balance of `InvestorsVested` / `TeamVested`,
+/// so future payouts out of those accounts never cause double-vesting. Computing from cumulative
+/// `mined` carries every integer remainder automatically with zero rounding drift so both groups
+/// reach their exact genesis allocation at `mined_cap`. The 10% market-making & liquidity bucket
+/// is unvested working capital from genesis and is untouched here.
 fn vest_lockstep(s: &mut State, epoch: u64, effects: &mut Vec<Effect>) {
-    let cap = s.params.mined_cap;
+    let cap = s.params.effective_mined_cap();
     if cap == 0 {
         return;
     }
     let mined = s.supply.mined;
-    let mut investors = 0;
-    let mut team = 0;
-    for (total, locked, vested, out) in [
-        (
-            s.params.investors_mine,
-            RuleAccount::Investors,
-            RuleAccount::InvestorsVested,
-            &mut investors,
-        ),
-        (
-            s.params.team_mine,
-            RuleAccount::Team,
-            RuleAccount::TeamVested,
-            &mut team,
-        ),
-    ] {
-        if total == 0 {
-            continue;
-        }
-        let target = mul_div(total, mined, cap);
-        let already = s.rule_balance(vested);
-        let delta = target.saturating_sub(already);
-        if delta > 0 {
-            let move_amt = delta.min(s.rule_balance(locked));
-            if move_amt > 0 {
-                s.rule_sub(locked, move_amt);
-                s.rule_add(vested, move_amt);
-                *out = move_amt;
-            }
-        }
-    }
+    let (investors, investors_due) = vest_group(
+        s,
+        s.params.investors_mine,
+        mined,
+        cap,
+        RuleAccount::Investors,
+        RuleAccount::InvestorsVested,
+        s.investors_vested_total,
+    );
+    s.investors_vested_total = add(s.investors_vested_total, investors_due);
+    credit_vested(
+        s,
+        effects,
+        epoch,
+        0,
+        RuleAccount::InvestorsVested,
+        investors,
+    );
+    let (team, team_due) = vest_group(
+        s,
+        s.params.team_mine,
+        mined,
+        cap,
+        RuleAccount::Team,
+        RuleAccount::TeamVested,
+        s.team_vested_total,
+    );
+    s.team_vested_total = add(s.team_vested_total, team_due);
+    credit_vested(s, effects, epoch, 1, RuleAccount::TeamVested, team);
     if investors > 0 || team > 0 {
         effects.push(Effect::Vested {
             epoch,
             investors,
             team,
         });
+    }
+}
+
+fn credit_vested(
+    s: &mut State,
+    effects: &mut Vec<Effect>,
+    epoch: u64,
+    index: usize,
+    vested: RuleAccount,
+    amount: Amount,
+) {
+    if let Some(account) = s.custody_beneficiaries[index].filter(|_| amount > 0) {
+        s.rule_sub(vested, amount);
+        s.credit(account, amount);
+        effects.push(Effect::CustodyRelease {
+            epoch,
+            account,
+            amount,
+        });
+    }
+}
+
+/// Pure incremental lockstep vesting transfer between `locked_balance` and `vested_balance`.
+pub(crate) fn vest_amount(
+    total: Amount,
+    mined: Amount,
+    cap: Amount,
+    locked_balance: &mut Amount,
+    vested_balance: &mut Amount,
+    already_vested: Amount,
+) -> (Amount, Amount) {
+    if total == 0 {
+        return (0, 0);
+    }
+    let target = mul_div(total, mined, cap);
+    let delta = target.saturating_sub(already_vested);
+    if delta == 0 {
+        return (0, 0);
+    }
+    let move_amt = delta.min(*locked_balance);
+    if move_amt > 0 {
+        *locked_balance = sub(*locked_balance, move_amt);
+        *vested_balance = add(*vested_balance, move_amt);
+    }
+    (move_amt, delta)
+}
+
+/// The incremental lockstep vesting delta for one group: what the curve owes past the counter
+/// (the second value, which the counter takes whole, so it always equals the curve), and what
+/// moved from the locked account into the vested one (the first, bounded by the locked balance,
+/// which no kernel path debits, so in practice the two are equal).
+pub(crate) fn vest_group(
+    s: &mut State,
+    total: Amount,
+    mined: Amount,
+    cap: Amount,
+    locked: RuleAccount,
+    vested: RuleAccount,
+    already_vested: Amount,
+) -> (Amount, Amount) {
+    let mut locked_bal = s.rule_balance(locked);
+    let mut vested_bal = s.rule_balance(vested);
+    let (move_amt, delta) = vest_amount(
+        total,
+        mined,
+        cap,
+        &mut locked_bal,
+        &mut vested_bal,
+        already_vested,
+    );
+    if move_amt > 0 {
+        s.rule[locked.index()] = locked_bal;
+        s.rule[vested.index()] = vested_bal;
+    }
+    (move_amt, delta)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::params::{Params, ProjectKeys};
+
+    fn id(n: u8) -> AccountId {
+        let mut k = [0u8; 32];
+        k[0] = n;
+        AccountId(k)
+    }
+
+    /// The faucet's reserve was the treasury's credit paid ahead (D-418): at the schedule's tail
+    /// the credit stops that far short of the cap, and all MINE ever issued is exactly the
+    /// genesis split's whole, one billion on the settled parameters.
+    #[test]
+    fn the_treasurys_credit_stops_the_faucets_reserve_short_of_the_cap() {
+        let keys = ProjectKeys {
+            treasury: id(100),
+            faucet_operator: id(101),
+            bots: vec![id(110)],
+            fleet: vec![id(120)],
+        };
+        let mut p = Params::settled(keys.clone(), 1_000_000);
+        p.treasury_equal_credit = true;
+        p.loss_claim_mine = 0;
+        p.season1_points_mine = 0;
+        p.bots_genesis_mine = 0;
+        p.treasury_genesis_mine = 0;
+        p.perp_house_mine += 5_000_000 * crate::MINE;
+        p.faucet_reserve = 30 * (500 * crate::MINE + 2_200 * (crate::MINE / 10));
+        let room = p.mined_cap - p.faucet_reserve;
+        let mut s = State::genesis(p.clone()).expect("a chain");
+        // Until the tail the credit is exactly what was mined.
+        let early = credit_treasury(&mut s, 5_000 * crate::MINE);
+        assert_eq!(s.supply.treasury_credit, 5_000 * crate::MINE);
+        assert!(early > 0);
+        // Near the tail: a credit that would pass the room is cut to it.
+        s.supply.treasury_credit = room - 100 * crate::MINE;
+        let builders_before = s.supply.treasury_credit;
+        credit_treasury(&mut s, 1_000 * crate::MINE);
+        assert_eq!(s.supply.treasury_credit, room);
+        assert_eq!(s.supply.treasury_credit - builders_before, 100 * crate::MINE);
+        // And past it nothing more is credited.
+        assert_eq!(credit_treasury(&mut s, 1_000 * crate::MINE), 0);
+        assert_eq!(s.supply.treasury_credit, room);
+        // Everything that can ever be issued: genesis (with the reserve), the mined cap and the
+        // treasury's whole credit.
+        assert_eq!(
+            s.supply.genesis + p.mined_cap + s.supply.treasury_credit,
+            p.all_mine + p.house.allocation
+        );
+        assert_eq!(
+            p.all_mine + p.house.allocation,
+            1_000_000_000 * crate::MINE
+        );
+    }
+
+    #[test]
+    fn d497_settled_genesis_plus_effective_mined_cap_is_one_billion() {
+        let keys = ProjectKeys {
+            treasury: id(100),
+            faucet_operator: id(101),
+            bots: vec![id(110)],
+            fleet: vec![id(120)],
+        };
+        let p = Params::settled(keys, 1_000_000);
+        let s = State::genesis(p.clone()).expect("D-497 settled genesis");
+        assert_eq!(p.faucet_reserve, 1_000_000 * crate::MINE);
+        assert_eq!(p.effective_mined_cap(), 149_000_000 * crate::MINE);
+        assert_eq!(
+            s.supply.genesis + p.effective_mined_cap(),
+            1_000_000_000 * crate::MINE
+        );
+        assert_eq!(s.rule_balance(RuleAccount::LossClaim), 50_000_000 * crate::MINE);
+        assert_eq!(
+            s.rule_balance(RuleAccount::Season1Points),
+            100_000_000 * crate::MINE
+        );
+        assert_eq!(s.rule_balance(RuleAccount::Faucet), 1_000_000 * crate::MINE);
+        assert_eq!(s.rule_balance(RuleAccount::Bots), 2_000_000 * crate::MINE);
+        assert_eq!(s.rule_balance(RuleAccount::HeldBack), 3_000_000 * crate::MINE);
+        assert_eq!(s.rule_balance(RuleAccount::Liquidity), 0);
+        assert_eq!(
+            s.rule_balance(RuleAccount::GraduationTreasury),
+            80_000_000 * crate::MINE
+        );
+        assert_eq!(s.rule_balance(RuleAccount::MarketMaker), 5_000_000 * crate::MINE);
     }
 }

@@ -19,8 +19,11 @@
 //! 8. the state root is brought up to date, by rehashing only the leaves that changed.
 //!
 //! Nothing here reads a clock or draws a random number.
+pub mod markets;
+
 use crate::wallet::WalletRules;
 use crate::{
+    admin,
     codec::{Reader, Writer},
     describe::{self, NodeRules},
     dkg, kcodec,
@@ -38,12 +41,11 @@ use mine_kernel::{
     Key as KernelKey, Lobby, Params, PlaceHolder, State as Kernel, TableId, TxBody,
 };
 use mine_registry::{
-    registry::{Ctx as RegCtx, Event as RegEvent, Input, Kind, Outcome as CeremonyOutcome, Stage},
+    registry::{Ctx as RegCtx, Event as RegEvent, Input, Kind, Outcome as CeremonyOutcome},
     Handoff, Holder, OperatorInfo, Registry,
 };
 use mine_table::{
-    entropy::DelayOutput, Commit, Ctx, Event as TableEvent, HashDelay, Refusal as TableRefusal,
-    Rules, SeedId, Tables,
+    Commit, Ctx, Event as TableEvent, Refusal as TableRefusal, Rules, SeedId, Tables,
 };
 use std::{
     cmp::Ordering,
@@ -54,11 +56,28 @@ use std::{
 /// How many recent seeds the state keeps.
 const SEEDS_KEPT: usize = 64;
 
+/// Fork lineage metadata bound into `chain_id` (`draupnir/chain/v3`; `SNAPSHOT-AND-FORK.md` §5).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ForkLineage {
+    /// Parent chain's `chain_id` (`[0; 32]` at original genesis).
+    pub parent_chain_id: Hash,
+    /// Monotonic fork counter (`0` at original genesis; `1+` on regenesis).
+    pub fork_epoch: u32,
+    /// Cut height `H_cut` on the parent chain (`0` at original genesis).
+    pub fork_height: u64,
+    /// `DRPSNAP3` canonical snapshot root (`[0; 32]` at original genesis).
+    pub genesis_snapshot_root: Hash,
+}
+
 /// What is fixed for a chain's whole life and is not state.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
     /// The chain's id: every signature names it.
     pub chain_id: Hash,
+    /// Monotonic fork epoch (`0` at original genesis; `1+` after regenesis).
+    pub fork_epoch: u32,
+    /// Full fork lineage bound into `chain_id`.
+    pub fork_lineage: ForkLineage,
     /// The hash of the rules, which a buy-in pins.
     pub rules_hash: Hash,
     /// The hash of the frozen rules.
@@ -67,6 +86,8 @@ pub struct Config {
     pub node: NodeRules,
     /// Which sites' passkeys may own an account.
     pub wallet: WalletRules,
+    /// Commitment to genesis market launch items (`None` when no markets were admitted at genesis).
+    pub markets_digest: Option<Hash>,
 }
 
 /// Where the chain stands.
@@ -201,6 +222,22 @@ pub enum Note {
     Registry(RegEvent),
     /// The kernel's.
     Kernel(Effect),
+    /// A custody transition tied to the signed transaction that applied it.
+    Custody {
+        /// Transaction digest as recorded in its receipt.
+        tx: Digest,
+        /// Custody account.
+        account: AccountId,
+        /// Applied transition.
+        change: mine_kernel::custody::Change,
+    },
+    /// A public admin action changed status.
+    Admin {
+        /// Canonical proposal id.
+        id: Hash,
+        /// What changed.
+        event: admin::Event,
+    },
     /// A key ceremony opened.
     CeremonyOpened {
         /// Its round.
@@ -228,6 +265,51 @@ pub struct Outcome {
     pub notes: Vec<Note>,
 }
 
+impl Outcome {
+    /// Deterministic Keccak-256 Merkle root over this block's transaction receipts and notes,
+    /// committed in [`BlockHeader::events_root`] (`ARCHITECTURE.md` §5.2).
+    #[must_use]
+    pub fn events_root(&self) -> Hash {
+        let mut leaves: Vec<Hash> = Vec::with_capacity(self.receipts.len() + self.notes.len());
+        for r in &self.receipts {
+            let mut w = Writer::default();
+            w.u8(0);
+            w.fixed(r.id.as_ref());
+            w.bool(r.ok);
+            w.bytes(r.why.as_bytes());
+            leaves.push(keccak256(&w.0));
+        }
+        for n in &self.notes {
+            let mut w = Writer::default();
+            w.u8(1);
+            // Notes contain strictly deterministic, Rust-ordered values with no HashMap iteration.
+            let text = format!("{n:?}");
+            w.bytes(text.as_bytes());
+            leaves.push(keccak256(&w.0));
+        }
+        merkle_hash_list(&leaves)
+    }
+}
+
+fn merkle_hash_list(leaves: &[Hash]) -> Hash {
+    if leaves.is_empty() {
+        return [0u8; 32];
+    }
+    let mut layer: Vec<Hash> = leaves.to_vec();
+    while layer.len() > 1 {
+        let mut next = Vec::with_capacity(layer.len().div_ceil(2));
+        for pair in layer.chunks(2) {
+            let mut buf = [0u8; 65];
+            buf[0] = 0x01;
+            buf[1..33].copy_from_slice(&pair[0]);
+            buf[33..65].copy_from_slice(pair.get(1).unwrap_or(&pair[0]));
+            next.push(keccak256(&buf));
+        }
+        layer = next;
+    }
+    layer[0]
+}
+
 /// The whole state of the chain after a block.
 #[derive(Clone)]
 pub struct Chain {
@@ -237,6 +319,8 @@ pub struct Chain {
     pub head: Head,
     /// The money kernel's state.
     pub kernel: Kernel,
+    /// Public administration proposals and their independent signing policy.
+    admin: admin::Queue,
     /// The table layer's state.
     pub tables: Tables,
     /// The house layer's state (`mine_house`).
@@ -266,6 +350,17 @@ pub struct Genesis {
     pub name: String,
     /// The kernel's parameters.
     pub params: Params,
+    /// Account configurations fixed before the first block.
+    pub custody: mine_kernel::custody::GenesisCustody,
+    /// Optional D-497 loss-claim airdrop configuration bound at genesis.
+    pub loss_claim: Option<mine_kernel::LossClaimConfig>,
+    /// Optional distinct 0-second pause-only guardian keys (D-505); empty defaults to admin keys.
+    pub guardian_keys: Vec<Key>,
+    /// Whether this is a staged/local development network that may start with fewer than seven
+    /// validators. Strict production genesis sets this false and uses [`Registry::genesis`].
+    pub staged_devnet: bool,
+    /// Fork lineage (`ForkLineage::default()` for a fresh genesis; populated on regenesis).
+    pub fork_lineage: ForkLineage,
     /// The table layer's rules.
     pub table_rules: Rules,
     /// The node's rules.
@@ -349,6 +444,7 @@ pub fn share_key(epoch: u64, key: &AccountId) -> Vec<u8> {
 fn kernel_key(key: &KernelKey) -> Vec<u8> {
     match key {
         KernelKey::Account(id) => key2(b"ka", &id.0),
+        KernelKey::Custody(id) => custody_key(id),
         KernelKey::Share(epoch, id) => share_key(*epoch, id),
         KernelKey::Hold(lobby, id) => hold_key(lobby, id),
         KernelKey::Table(id) => key2(b"kt", &id.0.to_be_bytes()),
@@ -417,6 +513,8 @@ fn kernel_key(key: &KernelKey) -> Vec<u8> {
             rest.extend_from_slice(&m.to_be_bytes());
             biz_key(*b, b'm', &rest)
         }
+        KernelKey::MemeMarket => b"kM".to_vec(),
+        KernelKey::MemeHolder(who) => key2(b"kM", &who.0),
         KernelKey::ArtRelease(release_id) => art_release_key(*release_id),
         KernelKey::ArtToken(release_id, serial) => art_token_key(*release_id, *serial),
         KernelKey::ArtReleaseScript(release_id) => art_release_script_key(*release_id),
@@ -429,8 +527,72 @@ fn kernel_key(key: &KernelKey) -> Vec<u8> {
         }
         KernelKey::SpotPool(a) => spot_key(*a, b'p', &[]),
         KernelKey::SpotLp(a, id) => spot_key(*a, b'l', &id.0),
+        KernelKey::SpotLpReward(a, id) => spot_key(*a, b'r', &id.0),
         KernelKey::SpotLimit(a, id) => spot_key(*a, b'o', &id.0),
         KernelKey::MmGuard => mm_guard_key(),
+        KernelKey::ExternalBalance(id, asset) => {
+            let mut k = Vec::with_capacity(38);
+            k.extend_from_slice(b"kB");
+            k.extend_from_slice(&id.0);
+            k.extend_from_slice(&asset.0.to_be_bytes());
+            k
+        }
+        KernelKey::Bridge => b"kX".to_vec(),
+        KernelKey::ValidatorBond(id) => key2(b"kY", &id.0),
+        KernelKey::OracleFeed(feed_id) => key2(b"kF", &feed_id.to_be_bytes()),
+        KernelKey::ArtBurnBitmap(rel, word) => {
+            let mut k = Vec::with_capacity(11);
+            k.extend_from_slice(b"ka");
+            k.push(0x03);
+            k.extend_from_slice(&rel.to_be_bytes());
+            k.extend_from_slice(&word.to_be_bytes());
+            k
+        }
+        KernelKey::LossClaimNullifier(page) => {
+            let mut k = Vec::with_capacity(5);
+            k.extend_from_slice(b"kL");
+            k.push(0x01);
+            k.extend_from_slice(&page.to_be_bytes());
+            k
+        }
+        KernelKey::Season1Points => b"kL\x02".to_vec(),
+        KernelKey::Season1PointsNullifier(page) => {
+            let mut k = Vec::with_capacity(5);
+            k.extend_from_slice(b"kL");
+            k.push(0x03);
+            k.extend_from_slice(&page.to_be_bytes());
+            k
+        }
+        KernelKey::VePool(token) => ve_pool_key(*token),
+        KernelKey::VeLock(token, who) => ve_lock_key(*token, who),
+        KernelKey::VeEpochDelta(token, epoch) => ve_epoch_delta_key(*token, *epoch),
+        KernelKey::VeEpochSnapshot(token, epoch) => ve_epoch_snapshot_key(*token, *epoch),
+        KernelKey::QuotingVault => b"kVg".to_vec(),
+        KernelKey::VaultMarket(m) => vault_market_key(*m),
+        KernelKey::FeeSplit(p) => fee_split_key(*p),
+        KernelKey::SpotLadder(a) => spot_ladder_key(*a),
+        KernelKey::SpotQuote(a, id) => spot_quote_key(*a, id),
+        KernelKey::MakerScore(id) => key2(b"kVs", &id.0),
+        KernelKey::NdfGuard => b"kVn".to_vec(),
+        KernelKey::OddsMarket(id) => key2(b"kDm", &id.to_be_bytes()),
+        KernelKey::OddsOrder(mid, oid) => {
+            let mut rest = Vec::with_capacity(12);
+            rest.extend_from_slice(&mid.to_be_bytes());
+            rest.extend_from_slice(&oid.to_be_bytes());
+            key2(b"kDo", &rest)
+        }
+        KernelKey::OddsPosition(mid, id) => {
+            let mut rest = Vec::with_capacity(36);
+            rest.extend_from_slice(&mid.to_be_bytes());
+            rest.extend_from_slice(&id.0);
+            key2(b"kDp", &rest)
+        }
+        KernelKey::OddsSeason(sid) => key2(b"kDs", &sid.to_be_bytes()),
+        KernelKey::DropGraduation(a) => grad_key(*a, b'r', &[]),
+        KernelKey::GradCommit(a, id) => grad_key(*a, b'c', &id.0),
+        KernelKey::MemeAuction(t) => meme_ticker_key(*t, b'a', &[]),
+        KernelKey::MemeTicker(t) => meme_ticker_key(*t, b't', &[]),
+        KernelKey::MemeTickerHolder(t, id) => meme_ticker_key(*t, b'h', &id.0),
         KernelKey::Globals => b"kg".to_vec(),
     }
 }
@@ -515,6 +677,40 @@ pub fn spot_key(asset: mine_kernel::SpotAsset, kind: u8, rest: &[u8]) -> Vec<u8>
     k
 }
 
+/// The key of a drop graduation leaf: `kG`, a kind byte (`r` graduation state, `c` sealed ask commit),
+/// a 5-byte asset tag, and the optional 32-byte account key. Disjoint from 2-byte `kG` (`MmGuard`).
+pub fn grad_key(asset: mine_kernel::SpotAsset, kind: u8, rest: &[u8]) -> Vec<u8> {
+    let mut k = Vec::with_capacity(8 + rest.len());
+    k.extend_from_slice(b"kG");
+    k.push(kind);
+    match asset {
+        mine_kernel::SpotAsset::Edge => {
+            k.push(0);
+            k.extend_from_slice(&[0u8; 4]);
+        }
+        mine_kernel::SpotAsset::Biz(b) => {
+            k.push(1);
+            k.extend_from_slice(&b.0.to_be_bytes());
+        }
+    }
+    k.extend_from_slice(rest);
+    k
+}
+
+/// The key of a canonical `07 MEME` ticker leaf (`D-435`): `kM`, a kind byte (`a` active auction,
+/// `t` graduated ticker curve market, `h` holder balance), 9-byte canonical `TickerKey` (`len` +
+/// 8-byte payload), and optional 32-byte account key. Disjoint from 2-byte `kM` (`MemeMarket`) and
+/// 34-byte `kM+account:32` (`MemeHolder`).
+pub fn meme_ticker_key(ticker: mine_kernel::TickerKey, kind: u8, rest: &[u8]) -> Vec<u8> {
+    let mut k = Vec::with_capacity(12 + rest.len());
+    k.extend_from_slice(b"kM");
+    k.push(kind);
+    k.push(ticker.len);
+    k.extend_from_slice(&ticker.bytes);
+    k.extend_from_slice(rest);
+    k
+}
+
 /// The key of a business pool's leaf: `kl`, the pool's id, a kind byte, and the leaf's own key
 /// (`docs/build/BUSINESS-POOL.md`; `mine_kernel::biz`).
 pub fn biz_key(business: mine_kernel::BusinessId, kind: u8, rest: &[u8]) -> Vec<u8> {
@@ -543,6 +739,7 @@ pub fn kernel_leaf_key(key: &KernelKey) -> Vec<u8> {
 fn kernel_leaf(k: &Kernel, key: &KernelKey) -> Option<Vec<u8>> {
     match key {
         KernelKey::Account(id) => k.accounts.get(id).map(kcodec::account),
+        KernelKey::Custody(id) => k.custody.get(id).map(kcodec::custody),
         KernelKey::Share(epoch, id) => k.shares.get(&(*epoch, *id)).map(kcodec::share),
         KernelKey::Hold(lobby, id) => k.holds.get(&(*lobby, *id)).map(kcodec::hold),
         KernelKey::Table(id) => k.tables.get(id).map(kcodec::table),
@@ -609,6 +806,11 @@ fn kernel_leaf(k: &Kernel, key: &KernelKey) -> Option<Vec<u8>> {
             .get(&(*m, *c, *sb, *bound, *n))
             .map(kcodec::perp_open),
         KernelKey::BizMatch(b, p, m) => k.biz_matches.get(&(*b, *p, *m)).map(kcodec::biz_match),
+        KernelKey::MemeMarket => k.meme_markets.get(&()).map(kcodec::meme_market),
+        KernelKey::MemeHolder(who) => k
+            .meme_holders
+            .get(who)
+            .map(|&held| kcodec::amount_leaf(held)),
         KernelKey::ArtRelease(release_id) => {
             k.art_releases.get(release_id).map(kcodec::art_release)
         }
@@ -632,10 +834,128 @@ fn kernel_leaf(k: &Kernel, key: &KernelKey) -> Option<Vec<u8>> {
         }
         KernelKey::SpotPool(a) => k.spot_pools.get(a).map(kcodec::spot_pool),
         KernelKey::SpotLp(a, id) => k.spot_lp.get(&(*a, *id)).map(|v| kcodec::amount_leaf(*v)),
+        KernelKey::SpotLpReward(a, id) => k
+            .spot_lp_rewards
+            .get(&(*a, *id))
+            .map(kcodec::spot_lp_reward),
         KernelKey::SpotLimit(a, id) => k.spot_limits.get(&(*a, *id)).map(kcodec::spot_limit),
         KernelKey::MmGuard => Some(kcodec::mm_guard(&k.mm_guard)),
+        KernelKey::ExternalBalance(id, asset) => k
+            .external_balances
+            .get(&(*id, *asset))
+            .map(|v| kcodec::amount_leaf(*v)),
+        KernelKey::Bridge => Some(kcodec::bridge_state(&k.bridge)),
+        KernelKey::ValidatorBond(id) => k.validator_bonds.get(id).map(kcodec::validator_bond),
+        KernelKey::OracleFeed(feed_id) => k.oracle_feeds.get(feed_id).map(kcodec::oracle_feed),
+        KernelKey::ArtBurnBitmap(rel, word) => {
+            k.art_burn_bitmap.get(&(*rel, *word)).map(|w| w.to_vec())
+        }
+        KernelKey::LossClaimNullifier(page) => {
+            k.loss_claim_nullifiers.get(page).map(|p| p.to_vec())
+        }
+        KernelKey::Season1Points => k.season1_points.as_ref().map(kcodec::season1_points_state),
+        KernelKey::Season1PointsNullifier(page) => {
+            k.season1_points_nullifiers.get(page).map(|p| p.to_vec())
+        }
+        KernelKey::VePool(token) => k.ve_pools.get(token).map(kcodec::ve_pool),
+        KernelKey::VeLock(token, who) => k.ve_locks.get(&(*token, *who)).map(kcodec::ve_lock),
+        KernelKey::VeEpochDelta(token, epoch) => k
+            .ve_epoch_deltas
+            .get(&(*token, *epoch))
+            .map(kcodec::ve_epoch_delta),
+        KernelKey::VeEpochSnapshot(token, epoch) => k
+            .ve_epoch_snapshots
+            .get(&(*token, *epoch))
+            .map(kcodec::ve_epoch_snapshot),
+        KernelKey::QuotingVault => (k.quoting_vault != mine_kernel::ProtocolVault::default())
+            .then(|| kcodec::quoting_vault(&k.quoting_vault)),
+        KernelKey::VaultMarket(m) => k.vault_markets.get(m).map(kcodec::vault_market),
+        KernelKey::FeeSplit(p) => k.fee_splits.get(p).map(kcodec::fee_bucket),
+        KernelKey::SpotLadder(a) => k.spot_ladders.get(a).map(kcodec::spot_ladder),
+        KernelKey::SpotQuote(a, id) => k.spot_quotes.get(&(*a, *id)).map(kcodec::maker_quote),
+        KernelKey::MakerScore(id) => k.maker_scores.get(id).map(kcodec::maker_score),
+        KernelKey::NdfGuard => (k.ndf_guard != mine_kernel::NdfVwapGuard::default())
+            .then(|| kcodec::ndf_guard(&k.ndf_guard)),
+        KernelKey::OddsMarket(id) => k.odds_markets.get(id).map(kcodec::odds_market),
+        KernelKey::OddsOrder(mid, oid) => k.odds_orders.get(&(*mid, *oid)).map(kcodec::odds_order),
+        KernelKey::OddsPosition(mid, id) => k
+            .odds_positions
+            .get(&(*mid, *id))
+            .map(kcodec::odds_position),
+        KernelKey::OddsSeason(sid) => k.odds_seasons.get(sid).map(kcodec::odds_season),
+        KernelKey::DropGraduation(a) => k.drop_graduations.get(a).map(kcodec::drop_graduation),
+        KernelKey::GradCommit(a, id) => k.grad_commits.get(&(*a, *id)).map(kcodec::grad_commit),
+        KernelKey::MemeAuction(t) => k.meme_auctions.get(t).map(kcodec::meme_auction),
+        KernelKey::MemeTicker(t) => k.meme_tickers.get(t).map(kcodec::meme_ticker),
+        KernelKey::MemeTickerHolder(t, id) => k
+            .meme_ticker_holders
+            .get(&(*t, *id))
+            .map(|&held| kcodec::amount_leaf(held)),
         KernelKey::Globals => Some(kcodec::globals(k)),
     }
+}
+
+/// State-tree key that proves the current custody policy and proposals.
+pub fn custody_key(id: &AccountId) -> Vec<u8> {
+    key2(b"kC", &id.0)
+}
+
+/// The key of a vote-escrow pool leaf (`kV\x01<tag>`, 4 bytes).
+pub fn ve_pool_key(token: mine_kernel::StakeToken) -> Vec<u8> {
+    vec![b'k', b'V', 1, token.tag()]
+}
+
+/// The key of a vote-escrow position leaf (`kV\x02<tag><account:32>`, 36 bytes).
+pub fn ve_lock_key(token: mine_kernel::StakeToken, who: &AccountId) -> Vec<u8> {
+    let mut k = Vec::with_capacity(36);
+    k.extend_from_slice(&[b'k', b'V', 2, token.tag()]);
+    k.extend_from_slice(&who.0);
+    k
+}
+
+/// The key of a scheduled vote-escrow epoch delta leaf (`kV\x03<tag><epoch:8>`, 12 bytes).
+pub fn ve_epoch_delta_key(token: mine_kernel::StakeToken, epoch: u64) -> Vec<u8> {
+    let mut k = Vec::with_capacity(12);
+    k.extend_from_slice(&[b'k', b'V', 3, token.tag()]);
+    k.extend_from_slice(&epoch.to_be_bytes());
+    k
+}
+
+/// The key of a ref-counted vote-escrow epoch snapshot leaf (`kV\x04<tag><epoch:8>`, 12 bytes).
+pub fn ve_epoch_snapshot_key(token: mine_kernel::StakeToken, epoch: u64) -> Vec<u8> {
+    let mut k = Vec::with_capacity(12);
+    k.extend_from_slice(&[b'k', b'V', 4, token.tag()]);
+    k.extend_from_slice(&epoch.to_be_bytes());
+    k
+}
+
+/// Leaf key for a registered protocol-vault market (`kVm<encoded QuotedMarket>`).
+pub fn vault_market_key(m: mine_kernel::QuotedMarket) -> Vec<u8> {
+    let mut w = Writer::default();
+    kcodec::quoted_market(&mut w, m);
+    key2(b"kVm", &w.0)
+}
+
+/// Leaf key for a D-495 fee-split bucket (`kVf<encoded FeeProduct>`).
+pub fn fee_split_key(p: mine_kernel::FeeProduct) -> Vec<u8> {
+    let mut w = Writer::default();
+    kcodec::fee_product(&mut w, p);
+    key2(b"kVf", &w.0)
+}
+
+/// Leaf key for a HIP-2 SPOT ladder (`kVl<encoded SpotAsset>`).
+pub fn spot_ladder_key(a: mine_kernel::SpotAsset) -> Vec<u8> {
+    let mut w = Writer::default();
+    kcodec::spot_asset(&mut w, a);
+    key2(b"kVl", &w.0)
+}
+
+/// Leaf key for an external maker's resting SPOT quote (`kVq<encoded SpotAsset><account>`).
+pub fn spot_quote_key(a: mine_kernel::SpotAsset, id: &AccountId) -> Vec<u8> {
+    let mut w = Writer::default();
+    kcodec::spot_asset(&mut w, a);
+    w.fixed(&id.0);
+    key2(b"kVq", &w.0)
 }
 
 /// The key of the rule-bound MM rebalancing guard's leaf (`State::mm_guard`, D-307).
@@ -883,9 +1203,124 @@ fn chain_input(w: &mut Writer, input: &ChainInput) {
             kcodec::mm_venue(w, *venue);
             w.u128(*max_mine);
         }
+        ChainInput::MemeLaunch => w.u8(32),
+        ChainInput::VaultConfigure {
+            vault_fee_bps,
+            maker_rebate_bps,
+        } => {
+            w.u8(33);
+            w.u32(*vault_fee_bps);
+            w.u32(*maker_rebate_bps);
+        }
+        ChainInput::VaultRegisterMarket {
+            market,
+            max_mine_inventory,
+            max_base_inventory,
+            min_quote_mine,
+        } => {
+            w.u8(34);
+            kcodec::quoted_market(w, *market);
+            w.u128(*max_mine_inventory);
+            w.u128(*max_base_inventory);
+            w.u128(*min_quote_mine);
+        }
+        ChainInput::VaultSetContractedMaker {
+            account,
+            contracted,
+        } => {
+            w.u8(35);
+            w.fixed(&account.0);
+            w.u8(u8::from(*contracted));
+        }
+        ChainInput::SpotConfigureLadder {
+            asset,
+            anchor_price,
+            order_size_base,
+            levels_per_side,
+            refresh_ms,
+            fee_bps,
+            seed_mine,
+        } => {
+            w.u8(36);
+            kcodec::spot_asset(w, *asset);
+            w.u128(*anchor_price);
+            w.u128(*order_size_base);
+            w.u8(*levels_per_side);
+            w.u64(*refresh_ms);
+            w.u32(*fee_bps);
+            w.u128(*seed_mine);
+        }
+        ChainInput::NdfConfigureGuard {
+            use_spot_vwap,
+            daily_volume_floor_mine,
+            oi_cap_bps,
+            trailing_window_days,
+        } => {
+            w.u8(37);
+            w.u8(u8::from(*use_spot_vwap));
+            w.u128(*daily_volume_floor_mine);
+            w.u32(*oi_cap_bps);
+            w.u32(*trailing_window_days);
+        }
+        ChainInput::OddsOpenMarket {
+            id,
+            source,
+            trade_until_height,
+            resolve_by_height,
+            taker_fee_bps,
+            vault_seed_mine,
+        } => {
+            w.u8(38);
+            w.u32(*id);
+            kcodec::odds_source(w, source);
+            w.u64(*trade_until_height);
+            w.u64(*resolve_by_height);
+            w.u32(*taker_fee_bps);
+            w.u128(*vault_seed_mine);
+        }
+        ChainInput::OddsUpdateSeason {
+            season_id,
+            team_a_score,
+            team_b_score,
+            finalized,
+        } => {
+            w.u8(39);
+            w.u32(*season_id);
+            w.u64(*team_a_score);
+            w.u64(*team_b_score);
+            w.u8(u8::from(*finalized));
+        }
+        ChainInput::InstallLossClaim { config } => {
+            w.u8(40);
+            w.bytes(&kcodec::loss_claim_config(config));
+        }
+        ChainInput::GradRegisterDrop { asset, tier } => {
+            w.u8(41);
+            kcodec::spot_asset(w, *asset);
+            w.u8(tier.tag());
+        }
+        ChainInput::InstallSeason1Points { config } => {
+            w.u8(42);
+            w.bytes(&kcodec::season1_points_state(config));
+        }
         ChainInput::ArtAdmin { call } => {
             w.u8(14);
             kcodec::art_admin(w, call);
+        }
+        ChainInput::AdminNotice {
+            change,
+            epoch,
+            emergency,
+        } => {
+            w.u8(15);
+            kcodec::write_change(w, change);
+            w.u64(*epoch);
+            w.bool(*emergency);
+        }
+        ChainInput::CancelAdminNotice { change, epoch } => {
+            w.u8(16);
+            kcodec::write_change(w, change);
+            w.u64(*epoch);
         }
     }
 }
@@ -940,11 +1375,285 @@ fn read_chain_input(r: &mut Reader<'_>) -> Option<ChainInput> {
             venue: kcodec::read_mm_venue(r)?,
             max_mine: r.u128()?,
         },
+        32 => ChainInput::MemeLaunch,
+        33 => ChainInput::VaultConfigure {
+            vault_fee_bps: r.u32()?,
+            maker_rebate_bps: r.u32()?,
+        },
+        34 => ChainInput::VaultRegisterMarket {
+            market: kcodec::read_quoted_market(r)?,
+            max_mine_inventory: r.u128()?,
+            max_base_inventory: r.u128()?,
+            min_quote_mine: r.u128()?,
+        },
+        35 => ChainInput::VaultSetContractedMaker {
+            account: AccountId(r.arr()?),
+            contracted: match r.u8()? {
+                0 => false,
+                1 => true,
+                _ => return None,
+            },
+        },
+        36 => ChainInput::SpotConfigureLadder {
+            asset: kcodec::read_spot_asset(r)?,
+            anchor_price: r.u128()?,
+            order_size_base: r.u128()?,
+            levels_per_side: r.u8()?,
+            refresh_ms: r.u64()?,
+            fee_bps: r.u32()?,
+            seed_mine: r.u128()?,
+        },
+        37 => ChainInput::NdfConfigureGuard {
+            use_spot_vwap: match r.u8()? {
+                0 => false,
+                1 => true,
+                _ => return None,
+            },
+            daily_volume_floor_mine: r.u128()?,
+            oi_cap_bps: r.u32()?,
+            trailing_window_days: r.u32()?,
+        },
+        38 => ChainInput::OddsOpenMarket {
+            id: r.u32()?,
+            source: kcodec::read_odds_source(r)?,
+            trade_until_height: r.u64()?,
+            resolve_by_height: r.u64()?,
+            taker_fee_bps: r.u32()?,
+            vault_seed_mine: r.u128()?,
+        },
+        39 => ChainInput::OddsUpdateSeason {
+            season_id: r.u32()?,
+            team_a_score: r.u64()?,
+            team_b_score: r.u64()?,
+            finalized: match r.u8()? {
+                0 => false,
+                1 => true,
+                _ => return None,
+            },
+        },
+        40 => ChainInput::InstallLossClaim {
+            config: kcodec::read_loss_claim_config(r.bytes()?)?,
+        },
+        41 => ChainInput::GradRegisterDrop {
+            asset: kcodec::read_spot_asset(r)?,
+            tier: mine_kernel::GradTier::from_tag(r.u8()?)?,
+        },
+        42 => ChainInput::InstallSeason1Points {
+            config: kcodec::read_season1_points_state(r.bytes()?)?,
+        },
         14 => ChainInput::ArtAdmin {
             call: kcodec::read_art_admin(r)?,
         },
+        15 => ChainInput::AdminNotice {
+            change: kcodec::read_change(r)?,
+            epoch: r.u64()?,
+            emergency: r.bool()?,
+        },
+        16 => ChainInput::CancelAdminNotice {
+            change: kcodec::read_change(r)?,
+            epoch: r.u64()?,
+        },
         _ => return None,
     })
+}
+
+fn encode_bootstrap_item(w: &mut Writer, item: &Item) {
+    match item {
+        Item::Tx(tx) => {
+            w.u8(0);
+            w.fixed(&tx.signer.0);
+            w.u64(tx.nonce);
+            kcodec::tx_body(w, &tx.body);
+        }
+        Item::Session { key, tx } => {
+            w.u8(1);
+            w.fixed(&key.0);
+            w.fixed(&tx.signer.0);
+            w.u64(tx.nonce);
+            kcodec::tx_body(w, &tx.body);
+        }
+        Item::Owner { by, home, tx } => {
+            w.u8(2);
+            kcodec::owner(w, by);
+            w.fixed(&home.0);
+            w.fixed(&tx.signer.0);
+            w.u64(tx.nonce);
+            kcodec::tx_body(w, &tx.body);
+        }
+        Item::Table(table) => {
+            w.u8(3);
+            encode_table_input(w, table);
+        }
+        Item::Mining(m) => {
+            w.u8(4);
+            w.u64(m.epoch);
+            w.count(m.shares.len());
+            for s in &m.shares {
+                w.fixed(&s.account.0);
+                w.u64(s.minutes);
+            }
+        }
+        Item::Minute(m) => {
+            w.u8(5);
+            w.u64(m.epoch);
+            w.u8(m.minute);
+            w.count(m.accounts.len());
+            for a in &m.accounts {
+                w.fixed(&a.0);
+            }
+        }
+        Item::Check(c) => {
+            w.u8(6);
+            w.u64(c.epoch);
+            w.count(c.passed.len());
+            for a in &c.passed {
+                w.fixed(&a.0);
+            }
+        }
+        Item::FirstCheck(fc) => {
+            w.u8(7);
+            w.fixed(&fc.account.0);
+        }
+        Item::Chain(c) => {
+            w.u8(8);
+            chain_input(w, c);
+        }
+    }
+}
+
+fn encode_table_input(w: &mut Writer, input: &mine_kernel::input::TableInput) {
+    use mine_kernel::input::TableInput;
+    match input {
+        TableInput::Open {
+            table,
+            game,
+            lobby,
+            seats,
+            refundable,
+        } => {
+            w.u8(0);
+            w.u64(table.0);
+            w.u32(game.0);
+            w.u8(lobby.tier);
+            w.u64(lobby.room);
+            w.count(seats.len());
+            for s in seats {
+                w.fixed(&s.0);
+            }
+            w.bool(*refundable);
+        }
+        TableInput::Release { lobby, key } => {
+            w.u8(1);
+            w.u8(lobby.tier);
+            w.u64(lobby.room);
+            w.fixed(&key.0);
+        }
+        TableInput::Settle { table, split } => {
+            w.u8(2);
+            w.u64(table.0);
+            w.count(split.len());
+            for a in split {
+                w.u128(*a);
+            }
+        }
+        TableInput::SettlePot {
+            table,
+            pot,
+            split,
+            rake_by_seat,
+        } => {
+            w.u8(3);
+            w.u64(table.0);
+            w.u128(*pot);
+            w.count(split.len());
+            for a in split {
+                w.u128(*a);
+            }
+            w.count(rake_by_seat.len());
+            for r in rake_by_seat {
+                w.u128(*r);
+            }
+        }
+        TableInput::Fault { table, standings } => {
+            w.u8(4);
+            w.u64(table.0);
+            w.bool(standings.is_some());
+            if let Some(st) = standings {
+                w.count(st.len());
+                for a in st {
+                    w.u128(*a);
+                }
+            }
+        }
+        TableInput::HouseSettle {
+            round,
+            returned,
+            jackpot,
+        } => {
+            w.u8(5);
+            w.u64(*round);
+            w.u128(*returned);
+            w.bool(jackpot.is_some());
+            if let Some(j) = jackpot {
+                w.u128(j.at);
+                w.u128(j.draw);
+                w.bool(j.lit);
+            }
+        }
+        TableInput::HousePool { game, terms } => {
+            w.u8(6);
+            w.u32(game.0);
+            w.u32(terms.feed_bps.into());
+            w.u32(terms.reserve_bps.into());
+            w.u128(terms.ceiling);
+            w.u128(terms.start);
+            match terms.end {
+                mine_kernel::state::PoolEnd::Draw => w.u8(0),
+                mine_kernel::state::PoolEnd::Roll(g) => {
+                    w.u8(1);
+                    w.u32(g.0);
+                }
+            }
+        }
+        TableInput::HousePoolEnd { game, pick } => {
+            w.u8(7);
+            w.u32(game.0);
+            w.u128(*pick);
+        }
+        TableInput::HouseRaise { round, amount, key } => {
+            w.u8(8);
+            w.u64(*round);
+            w.u128(*amount);
+            w.bool(key.is_some());
+            if let Some(k) = key {
+                w.fixed(&k.0);
+            }
+        }
+        TableInput::HouseStep {
+            round,
+            cost,
+            cost_frac,
+        } => {
+            w.u8(9);
+            w.u64(*round);
+            w.u128(*cost);
+            w.u128(*cost_frac);
+        }
+        TableInput::HouseReturn { round } => {
+            w.u8(10);
+            w.u64(*round);
+        }
+        TableInput::Pool { business, call } => {
+            w.u8(11);
+            w.u32(business.0);
+            kcodec::pool_call(w, call);
+        }
+        TableInput::FwdHouseSettle { id, returned } => {
+            w.u8(12);
+            w.u64(*id);
+            w.u128(*returned);
+        }
+    }
 }
 
 fn place_holder(holder: Holder) -> PlaceHolder {
@@ -963,17 +1672,49 @@ fn table_refusal(r: TableRefusal) -> String {
 }
 
 impl Genesis {
-    /// The chain's id.
+    /// Sets custody configurations and reserves the configured treasury address at genesis.
+    pub fn with_custody(mut self, custody: mine_kernel::custody::GenesisCustody) -> Self {
+        if let Some(treasury) = &custody.treasury {
+            self.params.keys.treasury = treasury.address();
+        }
+        self.custody = custody;
+        self
+    }
+
+    fn effective_params(&self) -> Params {
+        let mut params = self.params.clone();
+        params.forward.cap_gross_payout_at_twice_margin =
+            markets::admits_forward_market(&self.bootstrap);
+        params
+    }
+
+    /// The chain's id: the hash of what genesis fixes for the life of the chain, and nothing the
+    /// binary may change later (`docs/build/UPGRADES.md` section 1). It names the network, the
+    /// frozen economics (`describe::frozen`), the project's keys, the first operators and the first
+    /// term's key. The table, node and wallet rules, the catalogue and the engines' source are not
+    /// in it: they change with a rules version, at a height, on the same chain.
     pub fn chain_id(&self) -> Hash {
+        let params = self.effective_params();
         let mut w = Writer::default();
-        w.fixed(b"draupnir/chain/v1");
+        w.fixed(b"draupnir/chain/v3");
         w.bytes(self.name.as_bytes());
-        w.fixed(&describe::rules_hash(
-            &self.params,
-            &self.table_rules,
-            self.node,
-            &self.wallet,
-        ));
+        w.fixed(&self.fork_lineage.parent_chain_id);
+        w.u32(self.fork_lineage.fork_epoch);
+        w.u64(self.fork_lineage.fork_height);
+        w.fixed(&self.fork_lineage.genesis_snapshot_root);
+        w.fixed(&describe::frozen_hash(&params));
+        w.fixed(b"draupnir/forward_cap/v1");
+        w.bool(params.forward.cap_gross_payout_at_twice_margin);
+        let keys = &params.keys;
+        w.fixed(&keys.treasury.0);
+        w.fixed(&keys.faucet_operator.0);
+        for set in [&keys.bots, &keys.fleet] {
+            w.count(set.len());
+            for account in set {
+                w.fixed(&account.0);
+            }
+        }
+        w.u64(params.genesis_ms);
         w.count(self.operators.len());
         for (key, info) in &self.operators {
             w.fixed(key);
@@ -984,23 +1725,94 @@ impl Genesis {
         }
         w.bytes(&self.output);
         w.u64(self.bootstrap_ms);
+        let custody = [
+            &self.custody.investors,
+            &self.custody.team,
+            &self.custody.treasury,
+        ];
+        if custody.iter().any(|c| c.is_some()) {
+            w.fixed(b"draupnir/custody/genesis/v1");
+            for c in custody {
+                w.bool(c.is_some());
+                if let Some(c) = c {
+                    w.bytes(&c.bytes());
+                }
+            }
+        }
+        w.fixed(b"draupnir/admin/genesis/v1");
+        let mut keys = self.admin_keys();
+        keys.sort_unstable();
+        w.count(keys.len());
+        for key in keys {
+            w.fixed(&key);
+        }
+        if !self.guardian_keys.is_empty() {
+            w.fixed(b"draupnir/guardians/genesis/v1");
+            let mut gkeys = self.guardian_keys.clone();
+            gkeys.sort_unstable();
+            w.count(gkeys.len());
+            for key in gkeys {
+                w.fixed(&key);
+            }
+        }
+        if let Some(cfg) = &self.loss_claim {
+            w.fixed(b"draupnir/loss_claim/genesis/v1");
+            w.bytes(&kcodec::loss_claim_config(cfg));
+        }
+        if !self.bootstrap.is_empty() {
+            w.fixed(b"draupnir/genesis/bootstrap/v1");
+            w.count(self.bootstrap.len());
+            for item in &self.bootstrap {
+                encode_bootstrap_item(&mut w, item);
+            }
+        }
+        if let Some(markets) = markets::commitment(&self.bootstrap) {
+            w.fixed(&markets);
+        }
         keccak256(&w.0)
+    }
+
+    fn admin_keys(&self) -> Vec<Key> {
+        if self.params.admin_keys.is_empty() {
+            self.operators
+                .iter()
+                .map(|(_, info)| info.account)
+                .collect()
+        } else {
+            self.params.admin_keys.clone()
+        }
     }
 
     /// The state before the first block of consensus.
     pub fn build(&self) -> Result<Chain, String> {
         let chain_id = self.chain_id();
         self.wallet.check()?;
+        let admin = admin::Queue::with_guardians(&self.admin_keys(), &self.guardian_keys)
+            .ok_or("invalid genesis admin or guardian keys")?;
         let output =
             dkg::decode_output(&self.output).ok_or("the first term's output does not decode")?;
-        let registry = Registry::genesis_local(
-            chain_id,
-            mine_registry::Rules::settled(),
-            self.operators.clone(),
-            dkg::group_key(output.public()),
-        )
+        let rules = mine_registry::Rules::settled();
+        let group_key = dkg::group_key(output.public());
+        let registry = if self.staged_devnet {
+            Registry::genesis_local(chain_id, rules, self.operators.clone(), group_key)
+        } else {
+            Registry::genesis(chain_id, rules, self.operators.clone(), group_key)
+        }
         .map_err(|r| format!("the registry does not begin: {r:?}"))?;
-        let mut kernel = Kernel::genesis(self.params.clone()).map_err(str::to_string)?;
+        let params = self.effective_params();
+        let mut kernel = Kernel::genesis(params.clone()).map_err(str::to_string)?;
+        kernel
+            .install_genesis_custody(&self.custody)
+            .map_err(|e| format!("genesis custody: {e:?}"))?;
+        if let Some(cfg) = self.loss_claim {
+            kernel
+                .install_genesis_loss_claim(cfg)
+                .map_err(|e| format!("genesis loss_claim: {e:?}"))?;
+        }
+        if let Some(artist) = markets::art_artist(&self.bootstrap) {
+            mine_kernel::art::open_genesis_pool(&mut kernel, artist)
+                .map_err(|why| format!("ART genesis pool was refused: {why:?}"))?;
+        }
         let mut head = Head {
             height: 0,
             term: 0,
@@ -1038,15 +1850,13 @@ impl Genesis {
         }
         let config = Config {
             chain_id,
-            rules_hash: describe::rules_hash(
-                &self.params,
-                &self.table_rules,
-                self.node,
-                &self.wallet,
-            ),
-            frozen_hash: describe::frozen_hash(&self.params),
+            fork_epoch: self.fork_lineage.fork_epoch,
+            fork_lineage: self.fork_lineage,
+            rules_hash: describe::rules_hash(&params, &self.table_rules, self.node, &self.wallet),
+            frozen_hash: describe::frozen_hash(&params),
             node: self.node,
             wallet: self.wallet.clone(),
+            markets_digest: markets::commitment(&self.bootstrap),
         };
         // The chain's identity binds every poker hand's transcript (POKER-HEADSUP §4.4); it is
         // set here, not in `table_rules`, because it derives from the genesis the rules feed.
@@ -1054,11 +1864,12 @@ impl Genesis {
         table_rules.chain_id = chain_id;
         let mut tables = Tables::new(table_rules);
         tables.take_dirty();
-        let mining = Mining::genesis(&chain_id, &Clock::of(&self.params), head.time_ms);
+        let mining = Mining::genesis(&chain_id, &Clock::of(&params), head.time_ms);
         let mut chain = Chain {
             config: Arc::new(config),
             head,
             kernel,
+            admin,
             tables,
             houses: Houses::new(),
             registry,
@@ -1087,6 +1898,230 @@ impl Chain {
         self.root
     }
 
+    /// Bridge outbox Merkle root (`[0; 32]` at genesis while cross-chain bridge is disabled).
+    #[must_use]
+    pub fn outbox_root(&self) -> Hash {
+        [0u8; 32]
+    }
+
+    /// Export this chain state into a canonical `DRPSNAP3` snapshot with Keccak-256 CSMT roots,
+    /// preserving ART release scripts & chunks on-chain (D-505b).
+    #[must_use]
+    pub fn export_drpsnap3(
+        &self,
+        mode: crate::drpsnap3::SnapshotMode,
+    ) -> crate::drpsnap3::CanonSnapshot {
+        use crate::drpsnap3::{ns, CanonSnapshot, ConservationTotals, Header, Section};
+        let mut sections: BTreeMap<u16, Section> = BTreeMap::new();
+        for (key, value) in self.leaves() {
+            let ns_id = classify_leaf_namespace(&key);
+            sections
+                .entry(ns_id)
+                .or_insert_with(|| Section::new(ns_id))
+                .records
+                .insert(key, value);
+        }
+        sections
+            .entry(ns::FULL_STATE_BLOB)
+            .or_insert_with(|| Section::new(ns::FULL_STATE_BLOB))
+            .records
+            .insert(b"chain_state".to_vec(), self.state_bytes());
+        let total_bridged_usdc: u128 = self
+            .kernel
+            .external_balances
+            .iter()
+            .filter(|((_, asset), _)| *asset == mine_kernel::AssetId::USDC)
+            .map(|(_, v)| *v)
+            .sum();
+        let mut snap = CanonSnapshot {
+            header: Header {
+                mode,
+                flags: 0,
+                schema_version: self.kernel.schema_version,
+                rules_version: self.kernel.rules_version,
+                fork_epoch: self.config.fork_epoch,
+                height: self.head.height,
+                term: self.head.term,
+                view: self.head.view,
+                time_ms: self.head.time_ms,
+                chain_id: self.config.chain_id,
+                parent_chain_id: self.config.fork_lineage.parent_chain_id,
+                block_hash: [0u8; 32],
+                live_state_root: self.root,
+                canonical_snapshot_root: [0u8; 32],
+            },
+            block_bytes: Vec::new(),
+            bls_qc_bytes: Vec::new(),
+            handoff_chain_bytes: Vec::new(),
+            totals: ConservationTotals {
+                total_mine_wei: self.kernel.params.all_mine,
+                total_bridged_usdc,
+                art_active_count: self.kernel.art_tokens.len() as u64,
+                custody_vault_count: self.kernel.custody.len() as u64,
+            },
+            sections,
+        };
+        snap.seal_root();
+        snap
+    }
+
+    /// Deterministically unwind in-flight transient games/tables/holds/orders and strip live
+    /// validator-only runtime queues so a `DRPSNAP3` Mode 1 regenesis preserves 100% of user
+    /// balances (0-wei diff) and starts cleanly at `H_cut + 1` (`SNAPSHOT-AND-FORK.md` §4).
+    #[must_use]
+    pub fn unwind_for_regenesis(&self) -> (Chain, u64) {
+        let mut unwound = self.clone();
+        let mut refunded_items: u64 = 0;
+
+        // 1. Refund any held lobby buy-ins back to players' mine/bound balances.
+        let holds = std::mem::take(&mut unwound.kernel.holds);
+        for ((_, who), hold) in &holds {
+            let mut acct = unwound
+                .kernel
+                .accounts
+                .get(who)
+                .cloned()
+                .unwrap_or_default();
+            acct.mine = acct
+                .mine
+                .saturating_add(hold.amount.saturating_sub(hold.bound));
+            acct.bound = acct.bound.saturating_add(hold.bound);
+            unwound.kernel.accounts.insert(*who, acct);
+            refunded_items += 1;
+        }
+        // 2. Refund any seated table pools back to seated payees.
+        let tables = std::mem::take(&mut unwound.kernel.tables);
+        for (_, table) in &tables {
+            if !table.seats.is_empty() && table.pool > 0 {
+                let share = table.pool / table.seats.len() as u128;
+                let rem = table.pool % table.seats.len() as u128;
+                for (i, seat) in table.seats.iter().enumerate() {
+                    let amt = share + u128::from(i == 0) * rem;
+                    if let mine_kernel::Payee::Account(who) = seat.payee {
+                        let mut acct = unwound
+                            .kernel
+                            .accounts
+                            .get(&who)
+                            .cloned()
+                            .unwrap_or_default();
+                        acct.mine = acct.mine.saturating_add(amt);
+                        unwound.kernel.accounts.insert(who, acct);
+                    }
+                }
+            }
+            refunded_items += 1;
+        }
+        // 3. Refund waiting swaps back to their owners.
+        let waiting = std::mem::take(&mut unwound.kernel.waiting);
+        unwound.kernel.waiting_sell_embers = Default::default();
+        unwound.kernel.waiting_sell_mine = Default::default();
+        for (who, w) in &waiting {
+            let mut acct = unwound
+                .kernel
+                .accounts
+                .get(who)
+                .cloned()
+                .unwrap_or_default();
+            match w.sell {
+                mine_kernel::Asset::Mine => acct.mine = acct.mine.saturating_add(w.amount),
+                mine_kernel::Asset::Ember => acct.embers = acct.embers.saturating_add(w.amount),
+            }
+            unwound.kernel.accounts.insert(*who, acct);
+            refunded_items += 1;
+        }
+        // 4. Reset transient consensus/runtime layers (tables, houses open rounds, ceremonies, seeds).
+        let table_rules = unwound.tables.rules.clone();
+        unwound.tables = Tables::new(table_rules);
+        unwound.tables.take_dirty();
+        unwound.houses = Houses::new();
+        unwound.ceremony = None;
+        unwound.seeds.clear();
+        unwound.queued.clear();
+
+        // 5. Rebuild Merkle root cleanly from unwound leaves.
+        unwound.root = unwound.rebuilt_root();
+        let mut tree = Tree::new();
+        for (key, value) in unwound.leaves() {
+            tree.set(&key, Some(&value));
+        }
+        tree.root();
+        unwound.tree = tree;
+        (unwound, refunded_items)
+    }
+
+    /// Boot a regenesis [`Chain`] from a verified `DRPSNAP3` Mode 1 snapshot on a new [`Genesis`]
+    /// whose `fork_lineage` commits to `snap`, continuing height at `H_cut` so the very first
+    /// finalized block of the new chain is `H_cut + 1` (`SNAPSHOT-AND-FORK.md` §5).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the snapshot fails root verification, is not `Mode::RegenesisCutUnwound`,
+    /// disagrees with `genesis.fork_lineage`, or fails state restoration.
+    pub fn from_drpsnap3_regenesis(
+        genesis: &Genesis,
+        snap: &crate::drpsnap3::CanonSnapshot,
+    ) -> Result<Chain, String> {
+        use crate::drpsnap3::{ns, SnapshotMode};
+        if snap.compute_csmt_root() != snap.header.canonical_snapshot_root {
+            return Err("DRPSNAP3 canonical_snapshot_root verification failed".into());
+        }
+        if snap.header.mode != SnapshotMode::RegenesisCutUnwound {
+            return Err(
+                "regenesis boot requires a DRPSNAP3 Mode 1 (RegenesisCutUnwound) snapshot".into(),
+            );
+        }
+        if genesis.fork_lineage.fork_epoch != snap.header.fork_epoch.saturating_add(1) {
+            return Err(format!(
+                "fork_epoch mismatch: genesis has {}, snapshot had {}",
+                genesis.fork_lineage.fork_epoch, snap.header.fork_epoch
+            ));
+        }
+        if genesis.fork_lineage.parent_chain_id != snap.header.chain_id {
+            return Err("genesis parent_chain_id does not match snapshot chain_id".into());
+        }
+        if genesis.fork_lineage.fork_height != snap.header.height {
+            return Err("genesis fork_height does not match snapshot height".into());
+        }
+        if genesis.fork_lineage.genesis_snapshot_root != snap.header.canonical_snapshot_root {
+            return Err(
+                "genesis_snapshot_root does not match snapshot canonical_snapshot_root".into(),
+            );
+        }
+        let fresh = genesis.build()?;
+        let state_bytes = snap
+            .sections
+            .get(&ns::FULL_STATE_BLOB)
+            .and_then(|s| s.records.get(b"chain_state".as_slice()))
+            .ok_or("DRPSNAP3 snapshot missing FULL_STATE_BLOB chain_state record")?;
+        let mut restored = fresh
+            .restore(state_bytes)
+            .ok_or("failed to restore chain state from DRPSNAP3 snapshot")?;
+        restored.config = fresh.config.clone();
+        restored.registry = fresh.registry.clone();
+        restored.outputs = fresh.outputs.clone();
+        restored.ceremony = None;
+        restored.seeds.clear();
+        restored.head = Head {
+            height: snap.header.height,
+            term: 0,
+            view: 0,
+            time_ms: snap.header.time_ms.max(genesis.bootstrap_ms),
+        };
+        restored.root = restored.rebuilt_root();
+        let mut tree = Tree::new();
+        for (key, value) in restored.leaves() {
+            tree.set(&key, Some(&value));
+        }
+        tree.root();
+        restored.tree = tree;
+        Ok(restored)
+    }
+
+    /// Administration queue at this state root.
+    pub fn admin(&self) -> &admin::Queue {
+        &self.admin
+    }
+
     /// The whole state as bytes: what a snapshot holds (`snapshot.rs`). What is fixed for the
     /// chain's life (its id, its rules, the kernel's parameters) is not in them.
     pub fn state_bytes(&self) -> Vec<u8> {
@@ -1110,6 +2145,7 @@ impl Chain {
         w.bytes(&self.seeds_leaf());
         w.bytes(&self.mining.encode());
         w.bytes(&self.houses.encode());
+        w.bytes(&self.admin.encode());
         w.0
     }
 
@@ -1158,13 +2194,15 @@ impl Chain {
         let mining = Mining::decode(r.bytes()?)?;
         let mut houses = Houses::decode(r.bytes()?)?;
         houses.take_dirty();
-        if !s.done() || !r.done() {
+        let admin = admin::Queue::decode(r.bytes()?)?;
+        if admin.keys() != self.admin.keys() || !s.done() || !r.done() {
             return None;
         }
         let mut chain = Chain {
             config: self.config.clone(),
             head,
             kernel,
+            admin,
             tables,
             houses,
             registry,
@@ -1253,6 +2291,14 @@ impl Chain {
     pub fn may_sign(&self, tx: &Tx) -> Result<(), String> {
         let (account, height) = (AccountId(tx.signer), self.head.height + 1);
         tx.check_until(height).map_err(str::to_owned)?;
+        if matches!(tx.call, Call::Kernel(TxBody::Custody(_))) {
+            if !self.kernel.custody_enabled() {
+                return Err("node/custody-inactive".into());
+            }
+            if tx.owner.is_some() || tx.session.is_some() {
+                return Err("node/custody-signer".into());
+            }
+        }
         let not_owner = || format!("kernel/{:?}", mine_kernel::Refusal::NotOwner);
         if let Some((owner, home)) = tx.proved() {
             if !matches!(
@@ -1306,10 +2352,13 @@ impl Chain {
     pub fn carriable(&self, tx: &Tx) -> Result<(), &'static str> {
         const SPENT: &str = "kernel/AllowanceSpent";
         let (account, height) = (AccountId(tx.signer), self.head.height + 1);
-        // A transaction past its expiry, missing mandatory `until`, or exceeding `MAX_TX_LIFE_BLOCKS`
+        // A transaction past its expiry, missing mandatory `until`, or exceeding its call's maximum lifetime
         // cannot be carried: execution refuses it before its nonce counts (`AUD-12`).
         tx.check_until(height)?;
         let body = match &tx.call {
+            Call::Kernel(TxBody::Custody(_)) if !self.kernel.custody_enabled() => {
+                return Err("node/custody-inactive");
+            }
             Call::Kernel(TxBody::Enter { .. }) => return Err("node/bare-enter"),
             Call::Kernel(TxBody::HouseBet { .. }) => return Err("node/bare-house-bet"),
             Call::HouseBet(bet) => {
@@ -1497,6 +2546,11 @@ impl Chain {
                 .map(|(id, a)| (key2(b"ka", &id.0), kcodec::account(a))),
         );
         out.extend(
+            k.custody
+                .iter()
+                .map(|(id, vault)| (custody_key(id), kcodec::custody(vault))),
+        );
+        out.extend(
             k.stakes
                 .iter()
                 .map(|(id, s)| (key2(b"ks", &id.0), kcodec::stake(s))),
@@ -1672,6 +2726,14 @@ impl Chain {
             rest.extend_from_slice(&n.to_be_bytes());
             (biz_key(*b, b'm', &rest), kcodec::biz_match(m))
         }));
+        if let Some(market) = k.meme_markets.get(&()) {
+            out.push((b"kM".to_vec(), kcodec::meme_market(market)));
+        }
+        out.extend(
+            k.meme_holders
+                .iter()
+                .map(|(who, holder)| (key2(b"kM", &who.0), kcodec::amount_leaf(*holder))),
+        );
         out.extend(
             k.art_releases
                 .iter()
@@ -1714,11 +2776,159 @@ impl Chain {
                 .map(|((a, id), v)| (spot_key(*a, b'l', &id.0), kcodec::amount_leaf(*v))),
         );
         out.extend(
+            k.spot_lp_rewards
+                .iter()
+                .map(|((a, id), r)| (spot_key(*a, b'r', &id.0), kcodec::spot_lp_reward(r))),
+        );
+        out.extend(
             k.spot_limits
                 .iter()
                 .map(|((a, id), l)| (spot_key(*a, b'o', &id.0), kcodec::spot_limit(l))),
         );
         out.push((mm_guard_key(), kcodec::mm_guard(&k.mm_guard)));
+        out.extend(k.external_balances.iter().map(|((id, asset), v)| {
+            (
+                kernel_key(&KernelKey::ExternalBalance(*id, *asset)),
+                kcodec::amount_leaf(*v),
+            )
+        }));
+        out.push((b"kX".to_vec(), kcodec::bridge_state(&k.bridge)));
+        out.extend(k.validator_bonds.iter().map(|(id, b)| {
+            (
+                kernel_key(&KernelKey::ValidatorBond(*id)),
+                kcodec::validator_bond(b),
+            )
+        }));
+        out.extend(k.oracle_feeds.iter().map(|(id, f)| {
+            (
+                kernel_key(&KernelKey::OracleFeed(*id)),
+                kcodec::oracle_feed(f),
+            )
+        }));
+        out.extend(k.art_burn_bitmap.iter().map(|((rel, word), bits)| {
+            (
+                kernel_key(&KernelKey::ArtBurnBitmap(*rel, *word)),
+                bits.to_vec(),
+            )
+        }));
+        out.extend(k.loss_claim_nullifiers.iter().map(|(page, bits)| {
+            (
+                kernel_key(&KernelKey::LossClaimNullifier(*page)),
+                bits.to_vec(),
+            )
+        }));
+        if let Some(cfg) = &k.season1_points {
+            out.push((
+                kernel_key(&KernelKey::Season1Points),
+                kcodec::season1_points_state(cfg),
+            ));
+        }
+        out.extend(k.season1_points_nullifiers.iter().map(|(page, bits)| {
+            (
+                kernel_key(&KernelKey::Season1PointsNullifier(*page)),
+                bits.to_vec(),
+            )
+        }));
+        out.extend(
+            k.ve_pools
+                .iter()
+                .map(|(token, pool)| (ve_pool_key(*token), kcodec::ve_pool(pool))),
+        );
+        out.extend(
+            k.ve_locks
+                .iter()
+                .map(|((token, who), lock)| (ve_lock_key(*token, who), kcodec::ve_lock(lock))),
+        );
+        out.extend(k.ve_epoch_deltas.iter().map(|((token, epoch), d)| {
+            (
+                ve_epoch_delta_key(*token, *epoch),
+                kcodec::ve_epoch_delta(d),
+            )
+        }));
+        out.extend(k.ve_epoch_snapshots.iter().map(|((token, epoch), snap)| {
+            (
+                ve_epoch_snapshot_key(*token, *epoch),
+                kcodec::ve_epoch_snapshot(snap),
+            )
+        }));
+        if k.quoting_vault != mine_kernel::ProtocolVault::default() {
+            out.push((b"kVg".to_vec(), kcodec::quoting_vault(&k.quoting_vault)));
+        }
+        out.extend(
+            k.vault_markets
+                .iter()
+                .map(|(m, vm)| (vault_market_key(*m), kcodec::vault_market(vm))),
+        );
+        out.extend(
+            k.fee_splits
+                .iter()
+                .map(|(p, b)| (fee_split_key(*p), kcodec::fee_bucket(b))),
+        );
+        out.extend(
+            k.spot_ladders
+                .iter()
+                .map(|(a, l)| (spot_ladder_key(*a), kcodec::spot_ladder(l))),
+        );
+        out.extend(
+            k.spot_quotes
+                .iter()
+                .map(|((a, id), q)| (spot_quote_key(*a, id), kcodec::maker_quote(q))),
+        );
+        out.extend(
+            k.maker_scores
+                .iter()
+                .map(|(id, sc)| (key2(b"kVs", &id.0), kcodec::maker_score(sc))),
+        );
+        if k.ndf_guard != mine_kernel::NdfVwapGuard::default() {
+            out.push((b"kVn".to_vec(), kcodec::ndf_guard(&k.ndf_guard)));
+        }
+        out.extend(
+            k.odds_markets
+                .iter()
+                .map(|(id, m)| (key2(b"kDm", &id.to_be_bytes()), kcodec::odds_market(m))),
+        );
+        out.extend(k.odds_orders.iter().map(|((mid, oid), o)| {
+            let mut rest = Vec::with_capacity(12);
+            rest.extend_from_slice(&mid.to_be_bytes());
+            rest.extend_from_slice(&oid.to_be_bytes());
+            (key2(b"kDo", &rest), kcodec::odds_order(o))
+        }));
+        out.extend(k.odds_positions.iter().map(|((mid, id), p)| {
+            let mut rest = Vec::with_capacity(36);
+            rest.extend_from_slice(&mid.to_be_bytes());
+            rest.extend_from_slice(&id.0);
+            (key2(b"kDp", &rest), kcodec::odds_position(p))
+        }));
+        out.extend(
+            k.odds_seasons
+                .iter()
+                .map(|(sid, sea)| (key2(b"kDs", &sid.to_be_bytes()), kcodec::odds_season(sea))),
+        );
+        out.extend(
+            k.drop_graduations
+                .iter()
+                .map(|(a, g)| (grad_key(*a, b'r', &[]), kcodec::drop_graduation(g))),
+        );
+        out.extend(
+            k.grad_commits
+                .iter()
+                .map(|((a, id), c)| (grad_key(*a, b'c', &id.0), kcodec::grad_commit(c))),
+        );
+        out.extend(
+            k.meme_auctions
+                .iter()
+                .map(|(t, a)| (meme_ticker_key(*t, b'a', &[]), kcodec::meme_auction(a))),
+        );
+        out.extend(
+            k.meme_tickers
+                .iter()
+                .map(|(t, m)| (meme_ticker_key(*t, b't', &[]), kcodec::meme_ticker(m))),
+        );
+        out.extend(
+            k.meme_ticker_holders.iter().map(|((t, id), &held)| {
+                (meme_ticker_key(*t, b'h', &id.0), kcodec::amount_leaf(held))
+            }),
+        );
         for key in self.houses.leaf_keys() {
             if let Some(value) = self.houses.leaf(&key) {
                 out.push((house_key(&key), value));
@@ -1758,6 +2968,7 @@ impl Chain {
         }
         out.push((b"S".to_vec(), self.seeds_leaf()));
         out.push((b"H".to_vec(), self.head_leaf()));
+        out.push((admin::LEAF_KEY.to_vec(), self.admin.encode()));
         out.extend(
             self.outputs
                 .iter()
@@ -1786,6 +2997,32 @@ impl Chain {
         let k = &self.kernel;
         let account = |rest: &[u8]| -> Option<AccountId> { Some(AccountId(rest.try_into().ok()?)) };
         match key {
+            [b'k', b'C', rest @ ..] => k.custody.get(&account(rest)?).map(kcodec::custody),
+            [b'k', b'M'] => k.meme_markets.get(&()).map(kcodec::meme_market),
+            [b'k', b'M', rest @ ..] if rest.len() == 32 => k
+                .meme_holders
+                .get(&account(rest)?)
+                .map(|&held| kcodec::amount_leaf(held)),
+            [b'k', b'M', kind @ (b'a' | b't' | b'h'), len, b0, b1, b2, b3, b4, b5, b6, b7, rest @ ..] =>
+            {
+                let ticker = mine_kernel::TickerKey::from_raw(
+                    *len,
+                    [*b0, *b1, *b2, *b3, *b4, *b5, *b6, *b7],
+                )?;
+                match *kind {
+                    b'a' if rest.is_empty() => {
+                        k.meme_auctions.get(&ticker).map(kcodec::meme_auction)
+                    }
+                    b't' if rest.is_empty() => k.meme_tickers.get(&ticker).map(kcodec::meme_ticker),
+                    b'h' => {
+                        let id = account(rest)?;
+                        k.meme_ticker_holders
+                            .get(&(ticker, id))
+                            .map(|&held| kcodec::amount_leaf(held))
+                    }
+                    _ => None,
+                }
+            }
             [b'k', b'a', rest @ ..] if rest.len() == 32 => {
                 k.accounts.get(&account(rest)?).map(kcodec::account)
             }
@@ -1864,6 +3101,127 @@ impl Chain {
             }
             [b'k', b'g'] => Some(kcodec::globals(k)),
             [b'k', b'G'] => Some(kcodec::mm_guard(&k.mm_guard)),
+            [b'k', b'X'] => Some(kcodec::bridge_state(&k.bridge)),
+            [b'k', b'B', rest @ ..] if rest.len() == 36 => {
+                let id = account(&rest[..32])?;
+                let asset = mine_kernel::AssetId(u32::from_be_bytes(rest[32..].try_into().ok()?));
+                k.external_balances
+                    .get(&(id, asset))
+                    .map(|v| kcodec::amount_leaf(*v))
+            }
+            [b'k', b'Y', rest @ ..] if rest.len() == 32 => k
+                .validator_bonds
+                .get(&account(rest)?)
+                .map(kcodec::validator_bond),
+            [b'k', b'F', rest @ ..] if rest.len() == 4 => k
+                .oracle_feeds
+                .get(&u32::from_be_bytes(rest.try_into().ok()?))
+                .map(kcodec::oracle_feed),
+            [b'k', b'a', 0x03, rest @ ..] if rest.len() == 8 => {
+                let rel = u32::from_be_bytes(rest[..4].try_into().ok()?);
+                let word = u32::from_be_bytes(rest[4..].try_into().ok()?);
+                k.art_burn_bitmap.get(&(rel, word)).map(|w| w.to_vec())
+            }
+            [b'k', b'L', 0x01, rest @ ..] if rest.len() == 2 => {
+                let page = u16::from_be_bytes(rest.try_into().ok()?);
+                k.loss_claim_nullifiers.get(&page).map(|p| p.to_vec())
+            }
+            [b'k', b'L', 0x02] => k.season1_points.as_ref().map(kcodec::season1_points_state),
+            [b'k', b'L', 0x03, rest @ ..] if rest.len() == 2 => {
+                let page = u16::from_be_bytes(rest.try_into().ok()?);
+                k.season1_points_nullifiers.get(&page).map(|p| p.to_vec())
+            }
+            [b'k', b'V', 1, tag] => mine_kernel::StakeToken::from_tag(*tag)
+                .and_then(|token| k.ve_pools.get(&token))
+                .map(kcodec::ve_pool),
+            [b'k', b'V', 2, tag, rest @ ..] if rest.len() == 32 => {
+                mine_kernel::StakeToken::from_tag(*tag)
+                    .and_then(|token| account(rest).and_then(|id| k.ve_locks.get(&(token, id))))
+                    .map(kcodec::ve_lock)
+            }
+            [b'k', b'V', 3, tag, rest @ ..] if rest.len() == 8 => {
+                let epoch = u64::from_be_bytes(rest.try_into().ok()?);
+                mine_kernel::StakeToken::from_tag(*tag)
+                    .and_then(|token| k.ve_epoch_deltas.get(&(token, epoch)))
+                    .map(kcodec::ve_epoch_delta)
+            }
+            [b'k', b'V', 4, tag, rest @ ..] if rest.len() == 8 => {
+                let epoch = u64::from_be_bytes(rest.try_into().ok()?);
+                mine_kernel::StakeToken::from_tag(*tag)
+                    .and_then(|token| k.ve_epoch_snapshots.get(&(token, epoch)))
+                    .map(kcodec::ve_epoch_snapshot)
+            }
+            [b'k', b'V', b'g'] => (k.quoting_vault != mine_kernel::ProtocolVault::default())
+                .then(|| kcodec::quoting_vault(&k.quoting_vault)),
+            [b'k', b'V', b'm', rest @ ..] => {
+                let mut r = Reader::new(rest);
+                let m = kcodec::read_quoted_market(&mut r)?;
+                r.done()
+                    .then(|| k.vault_markets.get(&m).map(kcodec::vault_market))?
+            }
+            [b'k', b'V', b'f', rest @ ..] => {
+                let mut r = Reader::new(rest);
+                let p = kcodec::read_fee_product(&mut r)?;
+                r.done()
+                    .then(|| k.fee_splits.get(&p).map(kcodec::fee_bucket))?
+            }
+            [b'k', b'V', b'l', rest @ ..] => {
+                let mut r = Reader::new(rest);
+                let a = kcodec::read_spot_asset(&mut r)?;
+                r.done()
+                    .then(|| k.spot_ladders.get(&a).map(kcodec::spot_ladder))?
+            }
+            [b'k', b'V', b'q', rest @ ..] => {
+                let mut r = Reader::new(rest);
+                let a = kcodec::read_spot_asset(&mut r)?;
+                let id = AccountId(r.arr()?);
+                r.done()
+                    .then(|| k.spot_quotes.get(&(a, id)).map(kcodec::maker_quote))?
+            }
+            [b'k', b'V', b's', rest @ ..] => {
+                k.maker_scores.get(&account(rest)?).map(kcodec::maker_score)
+            }
+            [b'k', b'V', b'n'] => (k.ndf_guard != mine_kernel::NdfVwapGuard::default())
+                .then(|| kcodec::ndf_guard(&k.ndf_guard)),
+            [b'k', b'D', b'm', rest @ ..] => k
+                .odds_markets
+                .get(&u32::from_be_bytes(rest.try_into().ok()?))
+                .map(kcodec::odds_market),
+            [b'k', b'D', b'o', rest @ ..] => {
+                let mid = u32::from_be_bytes(rest.get(0..4)?.try_into().ok()?);
+                let oid = u64::from_be_bytes(rest.get(4..12)?.try_into().ok()?);
+                (rest.len() == 12)
+                    .then(|| k.odds_orders.get(&(mid, oid)).map(kcodec::odds_order))?
+            }
+            [b'k', b'D', b'p', rest @ ..] => {
+                let mid = u32::from_be_bytes(rest.get(0..4)?.try_into().ok()?);
+                let id = account(rest.get(4..)?)?;
+                k.odds_positions.get(&(mid, id)).map(kcodec::odds_position)
+            }
+            [b'k', b'D', b's', rest @ ..] => k
+                .odds_seasons
+                .get(&u32::from_be_bytes(rest.try_into().ok()?))
+                .map(kcodec::odds_season),
+            [b'k', b'G', kind @ (b'r' | b'c'), asset_tag, b0, b1, b2, b3, rest @ ..] => {
+                let asset =
+                    match asset_tag {
+                        0 if [*b0, *b1, *b2, *b3] == [0; 4] => mine_kernel::SpotAsset::Edge,
+                        1 => mine_kernel::SpotAsset::Biz(mine_kernel::BusinessId(
+                            u32::from_be_bytes([*b0, *b1, *b2, *b3]),
+                        )),
+                        _ => return None,
+                    };
+                match *kind {
+                    b'r' if rest.is_empty() => {
+                        k.drop_graduations.get(&asset).map(kcodec::drop_graduation)
+                    }
+                    b'c' => {
+                        let id = account(rest)?;
+                        k.grad_commits.get(&(asset, id)).map(kcodec::grad_commit)
+                    }
+                    _ => None,
+                }
+            }
             [b'k', b'b'] => Some(kcodec::house_bank(&k.house)),
             [b'k', b'q', rest @ ..] => k
                 .house_rounds
@@ -1997,6 +3355,10 @@ impl Chain {
                         .spot_lp
                         .get(&(asset, account(tail)?))
                         .map(|v| kcodec::amount_leaf(*v)),
+                    b'r' if tail.len() == 32 => k
+                        .spot_lp_rewards
+                        .get(&(asset, account(tail)?))
+                        .map(kcodec::spot_lp_reward),
                     b'o' if tail.len() == 32 => k
                         .spot_limits
                         .get(&(asset, account(tail)?))
@@ -2038,6 +3400,7 @@ impl Chain {
             [b'C'] => self.ceremony.as_ref().map(Ceremony::encode),
             [b'S'] => Some(self.seeds_leaf()),
             [b'H'] => Some(self.head_leaf()),
+            admin::LEAF_KEY => Some(self.admin.encode()),
             [b'O', rest @ ..] => self
                 .outputs
                 .get(&u64::from_be_bytes(rest.try_into().ok()?))
@@ -2085,6 +3448,9 @@ impl Chain {
             tree.set(b"S", Some(&leaf));
         }
         tree.set(b"H", Some(&head_leaf));
+        if self.admin != before.admin {
+            tree.set(admin::LEAF_KEY, Some(&self.admin.encode()));
+        }
         diff(&before.outputs, &self.outputs, |term, o| {
             tree.set(&key2(b"O", &term.to_be_bytes()), o.map(|o| o.as_slice()))
         });
@@ -2107,8 +3473,7 @@ impl Chain {
     /// before it puts one in a block, so that nobody fills a lane with transactions
     /// execution will refuse.
     ///
-    /// - **A notice** comes from a place the project holds, at the stages Home and Spread.
-    ///   From the shared key on it needs the places' vote, which is not built.
+    /// - **An admin vote** comes from one of the distinct genesis admin keys.
     /// - **A claim** is for a minute that is open, from an account that has not claimed it,
     ///   inside the minute's room.
     /// - **An answer** is for an hour being proven and an account not yet answered for, names
@@ -2123,18 +3488,11 @@ impl Chain {
     pub fn sendable(&self, signer: &Key, call: &Call) -> Result<(), &'static str> {
         let rules = &self.config.node;
         match call {
-            Call::Notice { .. } => {
-                let Some(place) = self.place_of(signer) else {
-                    return Err("node/not-seated");
-                };
-                if self.registry.holder(place) != Holder::Project {
-                    return Err("node/not-a-project-place");
-                }
-                if !matches!(self.registry.stage, Stage::Home | Stage::Spread) {
-                    return Err("node/notice-needs-a-vote");
-                }
-                Ok(())
-            }
+            Call::Notice { .. } => Err("admin/queue-required"),
+            Call::Admin(call) => self
+                .admin
+                .check(signer, call, self.head.time_ms)
+                .map(|_| ()),
             Call::Claim { minute, .. } => self.mining.claimable(
                 &Clock::of(&self.kernel.params),
                 rules,
@@ -2396,6 +3754,14 @@ impl Chain {
         if !block.seeds.iter().all(|seed| checks.seed(seed)) {
             return Err("a seed is not its view's".into());
         }
+        if !self.kernel.custody_enabled()
+            && block
+                .txs
+                .iter()
+                .any(|tx| matches!(tx.call, Call::Kernel(TxBody::Custody(_))))
+        {
+            return Err("node/custody-inactive".into());
+        }
         let params = &self.kernel.params;
         let lanes = |lane: Lane| block.txs.iter().filter(|tx| tx.call.lane() == lane).count();
         if lanes(Lane::General) > params.general_lane as usize
@@ -2457,6 +3823,9 @@ impl Chain {
             .collect();
         let mut out: Vec<TableEvent> = Vec::new();
         let mut notes: Vec<Note> = Vec::new();
+        let mut admin_dispatches = Vec::new();
+        let mut admin_events = Vec::new();
+        next.admin.expire(block.timestamp, &mut admin_events);
         // Where each transaction's verdict comes from: an item of the kernel's, or decided here.
         let mut verdicts: Vec<Result<Option<usize>, String>> = Vec::with_capacity(block.txs.len());
         let mut entered: Vec<(usize, Lobby, AccountId, Commit, Option<GameId>)> = Vec::new();
@@ -2464,9 +3833,6 @@ impl Chain {
         // The accounts whose first check this block carries: one each, so that a copy of a
         // valid one under another signer costs no second proof check and no second place.
         let mut firsts: BTreeSet<Key> = BTreeSet::new();
-        let delay = HashDelay {
-            steps: rules.delay_steps,
-        };
         {
             let ctx = Ctx {
                 height: block.height,
@@ -2504,7 +3870,7 @@ impl Chain {
                 (None, None) => Item::Tx(tx),
             };
             // A transaction failing `check_until` (expired, missing mandatory `until`, or beyond
-            // `MAX_TX_LIFE_BLOCKS`) is refused before its nonce, allowance, or call counts (`AUD-12`).
+            // its call's maximum lifetime) is refused before its nonce, allowance, or call counts (`AUD-12`).
             let verdict: Result<Option<usize>, String> = if let Err(why) =
                 tx.check_until(block.height)
             {
@@ -2644,29 +4010,7 @@ impl Chain {
                                 .map_err(table_refusal)
                         }
                     }
-                    Call::Delay {
-                        table,
-                        round,
-                        value,
-                        proof,
-                    } => {
-                        let output = DelayOutput {
-                            value: *value,
-                            proof: proof.clone(),
-                        };
-                        next.tables
-                            .delay_result(
-                                *table,
-                                *round,
-                                &output,
-                                &delay,
-                                &next.kernel,
-                                &mut items,
-                                &mut out,
-                            )
-                            .map(|()| None)
-                            .map_err(table_refusal)
-                    }
+                    Call::Delay { .. } => Err("node/delay-removed".into()),
                     Call::Register(_)
                     | Call::Update { .. }
                     | Call::Probe { .. }
@@ -2803,31 +4147,25 @@ impl Chain {
                             None
                         })
                         .map_err(Into::into),
-                    // A notice of a parameter can move MINE, so who may send one is a rule of
-                    // its own (`Chain::sendable`); the kernel then holds it to its notice.
-                    Call::Notice { .. } if next.sendable(&tx.signer, &tx.call).is_err() => {
-                        Err(next
-                            .sendable(&tx.signer, &tx.call)
-                            .err()
-                            .unwrap_or_default()
-                            .into())
-                    }
-                    Call::Notice { change, epoch } => {
-                        let waits = next
-                            .kernel
-                            .notices
-                            .iter()
-                            .any(|n| n.change == *change && n.epoch == *epoch);
-                        if waits {
-                            Err("node/notice-already-waiting".into())
-                        } else {
-                            items.push(Item::Chain(ChainInput::Notice {
-                                change: *change,
-                                epoch: *epoch,
-                            }));
-                            Ok(Some(items.len() - 1))
-                        }
-                    }
+                    Call::Notice { .. } => Err("admin/queue-required".into()),
+                    Call::Admin(call) => next
+                        .admin
+                        .vote(
+                            &tx.signer,
+                            call,
+                            block.timestamp,
+                            &self.kernel,
+                            &mut items,
+                            &mut admin_events,
+                        )
+                        .map(|dispatch| {
+                            dispatch.map(|dispatch| {
+                                let item = dispatch.item;
+                                admin_dispatches.push(dispatch);
+                                item
+                            })
+                        })
+                        .map_err(Into::into),
                     Call::DealerLog { round, log } => next
                         .dealer_log(&tx.signer, *round, log, rctx, &mut notes)
                         .map(|()| None),
@@ -2845,6 +4183,12 @@ impl Chain {
             };
             verdicts.push(verdict);
         }
+        next.admin.dispatch(
+            head.time_ms,
+            &mut items,
+            &mut admin_dispatches,
+            &mut admin_events,
+        );
         {
             let ctx = Ctx {
                 height: block.height,
@@ -2900,6 +4244,13 @@ impl Chain {
                 _ => {}
             }
         }
+        next.admin
+            .finish(&next.kernel, admin_dispatches, &refused, &mut admin_events);
+        notes.extend(
+            admin_events
+                .into_iter()
+                .map(|(id, event)| Note::Admin { id, event }),
+        );
         let refused_at: BTreeSet<usize> = refused.keys().copied().collect();
         next.tables.after(&next.kernel, &refused_at);
         next.houses.after(
@@ -2965,6 +4316,15 @@ impl Chain {
         };
         next.update_root(self, &changed);
 
+        let custody_txs: BTreeMap<_, _> = block
+            .txs
+            .iter()
+            .zip(&verdicts)
+            .filter_map(|(tx, verdict)| match (&tx.call, verdict) {
+                (Call::Kernel(TxBody::Custody(_)), Ok(Some(item))) => Some((*item, tx.id())),
+                _ => None,
+            })
+            .collect();
         let receipts = block
             .txs
             .iter()
@@ -2987,7 +4347,18 @@ impl Chain {
             effects
                 .into_iter()
                 .filter(|e| !matches!(e, Effect::Refused { .. }))
-                .map(Note::Kernel),
+                .map(|effect| match effect {
+                    Effect::Custody {
+                        item,
+                        account,
+                        change,
+                    } => Note::Custody {
+                        tx: custody_txs[&(item as usize)],
+                        account,
+                        change,
+                    },
+                    _ => Note::Kernel(effect),
+                }),
         );
         Ok((next, Outcome { receipts, notes }))
     }
@@ -2998,4 +4369,37 @@ fn revenue_key(kind: u8, id: &AccountId) -> Vec<u8> {
     k.push(kind);
     k.extend_from_slice(&id.0);
     k
+}
+
+fn classify_leaf_namespace(key: &[u8]) -> u16 {
+    use crate::drpsnap3::ns;
+    match key {
+        [b'k', b'a', 0x01, ..] => ns::ART_RELEASES,
+        [b'k', b'a', 0x02 | 0x03, ..] => ns::ART_TOKENS,
+        [b'k', b'a', 0x04, ..] => ns::ART_SCRIPTS,
+        [b'k', b'a', 0x05, ..] => ns::ART_SCRIPT_CHUNKS,
+        [b'k', b'a', 0x06 | 0x07, ..] => ns::ART_DEPENDENCIES,
+        [b'k', b'a', ..] if key.len() == 34 => ns::ACCOUNTS,
+        [b'k', b'a', ..] => ns::ART_TOKENS,
+        [b'k', b'B', ..] => ns::BRIDGED_BALANCES,
+        [b'k', b's', ..] => ns::STAKING_LOCKS,
+        [b'k', b'k', ..] => ns::KEY_RINGS,
+        [b'k', b'C', ..] => ns::CUSTODY_VAULTS,
+        [b'k', b'L', 0x01 | 0x03, ..] => ns::LOSS_CLAIM_NULLIFIERS,
+        [b'k', b'L', ..] => ns::LOSS_CLAIM_CONFIG,
+        [b'k', b'X', ..] => ns::BRIDGE_CONFIG,
+        [b'k', b'Y' | b'F' | b'G', ..] => ns::BONDS_AND_GUARDS,
+        [b'k', b'l', ..] => ns::BIZ_POOLS,
+        [b'k', b'M' | b'S', ..] => ns::AMM_AND_MEME,
+        [b'k', b'b' | b'i' | b'y' | b'f', ..] => ns::BANKS_AND_HEARTH,
+        [b'k', b'w', ..] => ns::RESTING_ORDERS,
+        [b'k', b'h' | b't' | b'q' | b'j', ..] => ns::LIVE_GAMES,
+        [b'k', b'x' | b'Q', ..] => ns::PAYOUT_QUEUES,
+        [b'k', b'u' | b'p' | b'z' | b'O', ..] => ns::PERP_AND_NDF,
+        [b'R'] => ns::VALIDATOR_REGISTRY,
+        [b'G'] => ns::ADMIN_QUEUE,
+        [b'k', b'g'] => ns::CHAIN_METADATA,
+        [b'k', ..] => ns::SUPPLY_GLOBALS,
+        _ => ns::CHAIN_METADATA,
+    }
 }

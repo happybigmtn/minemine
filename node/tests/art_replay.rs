@@ -11,7 +11,7 @@ use mine_kernel::art::{
 };
 use mine_kernel::art_hash::{blake3_256, rsartb01_manifest_hashes, sha256, RSARTB01_MAGIC};
 use mine_kernel::biz::{GatesEvidence, PoolAdmin};
-use mine_kernel::{AccountId, Beacon, ChainInput, State, TxBody, MINE};
+use mine_kernel::{AccountId, Beacon, ChainInput, RuleAccount, State, TxBody, MINE};
 use mine_node::codec::{Reader, Writer};
 use mine_node::exec::{
     art_dependency_chunk_key, art_dependency_key, art_release_key, art_release_script_chunk_key,
@@ -55,6 +55,8 @@ fn sample_release() -> ArtRelease {
         open_height: 0,
         paused: false,
         reveal_delay_blocks: 300,
+        surplus_pool: 0,
+        surplus_index_scaled: 0,
     }
 }
 
@@ -70,11 +72,13 @@ fn sample_token() -> ArtToken {
         burn_height: 0,
         burn_payout: 0,
         listed: true,
+        ask_mode: mine_kernel::art::ASK_MODE_FIXED,
         ask_price: 450,
         ask_height: 15,
         ask_fee_bps: 500,
         revealed: true,
         reveal_height: 310,
+        mint_surplus_index_scaled: 0,
     }
 }
 
@@ -106,9 +110,9 @@ fn phase0_encode_release_leaf(rel: &ArtRelease) -> Vec<u8> {
     buf
 }
 
-/// Exact canonical 157-byte `ArtToken` leaf layout (148B core + 1B `revealed` + 8B `reveal_height`).
+/// Exact canonical 158-byte `ArtToken` leaf layout (148B core + 1B `revealed` + 8B `reveal_height` + 1B `ask_mode`).
 fn phase0_encode_token_leaf(tok: &ArtToken) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(157);
+    let mut buf = Vec::with_capacity(158);
     buf.extend_from_slice(&tok.release_id.to_be_bytes());
     buf.extend_from_slice(&tok.serial.to_be_bytes());
     buf.extend_from_slice(&tok.owner.0);
@@ -124,6 +128,7 @@ fn phase0_encode_token_leaf(tok: &ArtToken) -> Vec<u8> {
     buf.extend_from_slice(&tok.ask_fee_bps.to_be_bytes());
     buf.push(u8::from(tok.revealed));
     buf.extend_from_slice(&tok.reveal_height.to_be_bytes());
+    buf.push(tok.ask_mode);
     buf
 }
 
@@ -139,7 +144,7 @@ fn kcodec_ka_leaves_match_art_phase0_ledger_byte_for_byte_and_round_trip() {
         b"ka\x02\x00\x00\x00\x01\x00\x00\x00\x07"
     );
 
-    // Value bytes match canonical 194B / 157B encoding identically.
+    // Value bytes match canonical 194B / 158B encoding identically.
     let rel_bytes = kcodec::art_release(&rel);
     assert_eq!(rel_bytes.len(), 194);
     assert_eq!(rel_bytes, phase0_encode_release_leaf(&rel));
@@ -147,9 +152,10 @@ fn kcodec_ka_leaves_match_art_phase0_ledger_byte_for_byte_and_round_trip() {
     assert!(kcodec::read_art_release(&rel_bytes[..193]).is_none());
 
     let tok_bytes = kcodec::art_token(&tok);
-    assert_eq!(tok_bytes.len(), 157);
+    assert_eq!(tok_bytes.len(), 158);
     assert_eq!(tok_bytes, phase0_encode_token_leaf(&tok));
     assert_eq!(kcodec::read_art_token(&tok_bytes), Some(tok));
+    assert_eq!(kcodec::read_art_token(&tok_bytes[..157]), Some(tok));
     assert!(kcodec::read_art_token(&tok_bytes[..156]).is_none());
 
     // Round-trip every Art TxBody variant and ArtAdmin variant through kcodec.
@@ -173,6 +179,11 @@ fn kcodec_ka_leaves_match_art_phase0_ledger_byte_for_byte_and_round_trip() {
             release: 1,
             serial: 2,
             ask: 350 * MINE,
+        },
+        TxBody::ArtListCurvePlus {
+            release: 1,
+            serial: 2,
+            premium: 3 * MINE,
         },
         TxBody::ArtUnlist {
             release: 1,
@@ -297,26 +308,48 @@ fn restart_snapshot_and_phase0_replay_produce_identical_state_root() {
         window_ms: None,
     };
     let mut chain = local.chain();
-    let params = chain.kernel.params.clone();
+    let mut params = chain.kernel.params.clone();
+    params.art_burn_lockout_days = 0;
+    chain.kernel.params.art_burn_lockout_days = 0;
     let mut k = State::genesis(params.clone()).unwrap();
-    // Seed balances cleanly via genesis-compatible funding in Chain's own kernel.
     let artist = AccountId([9; 32]);
     let u1 = AccountId([1; 32]);
     let u2 = AccountId([2; 32]);
     let u3 = AccountId([3; 32]);
 
-    // Populate a Chain with ART Pool + Release 1 + tokens, snapshot, restore, and compare roots.
-    for acc in [artist, u1, u2, u3] {
+    // Use existing MINE so the replay fixture does not skip the mining and vesting rules.
+    let funded = [artist, u1, u2, u3];
+    let each = 5_000 * MINE;
+    k.rule[RuleAccount::MarketReserve.index()] -= funded.len() as u128 * each;
+    for acc in funded {
         k.accounts.insert(
             acc,
             mine_kernel::Account {
-                mine: 5_000 * MINE,
+                mine: each,
                 ..mine_kernel::Account::default()
             },
         );
         k.born.insert((0, acc));
-        k.supply.mined += 2_500 * MINE;
-        k.supply.treasury_credit += 2_500 * MINE;
+    }
+    // Mining that much vests the investors' and team's lockstep share with it (D-304): move it
+    // as an epoch would, so that the seeded state keeps the schedule invariant.
+    if params.mined_cap > 0 {
+        for (total, locked, vested) in [
+            (
+                params.investors_mine,
+                RuleAccount::Investors,
+                RuleAccount::InvestorsVested,
+            ),
+            (params.team_mine, RuleAccount::Team, RuleAccount::TeamVested),
+        ] {
+            let due = mine_kernel::num::mul_div(total, k.supply.mined, params.mined_cap);
+            k.rule[locked.index()] -= due;
+            k.rule[vested.index()] += due;
+        }
+        k.investors_vested_total =
+            mine_kernel::num::mul_div(params.investors_mine, k.supply.mined, params.mined_cap);
+        k.team_vested_total =
+            mine_kernel::num::mul_div(params.team_mine, k.supply.mined, params.mined_cap);
     }
 
     // Build a valid on-chain RSARTB01 archive and dependency to exercise snapshot/replay of scripts too.
@@ -590,7 +623,7 @@ fn restart_snapshot_and_phase0_replay_produce_identical_state_root() {
     assert_eq!(restored_chain.root(), root_a);
     assert_eq!(restored_chain.rebuilt_root(), root_a);
 
-    // Every `ka` ART leaf in `restored_chain` is directly retrievable & matches 194B/157B bytes!
+    // Every `ka` ART leaf in `restored_chain` is directly retrievable & matches 194B/158B bytes!
     let rel_leaf = restored_chain
         .leaf(&art_release_key(1))
         .expect("ka release leaf present");
@@ -599,16 +632,19 @@ fn restart_snapshot_and_phase0_replay_produce_identical_state_root() {
         rel_leaf,
         phase0_encode_release_leaf(&continuous.art_releases[&1])
     );
-    for serial in 1..=3 {
+    for serial in 1..=2 {
         let tok_leaf = restored_chain
             .leaf(&art_token_key(1, serial))
             .expect("ka token leaf present");
-        assert_eq!(tok_leaf.len(), 157);
+        assert_eq!(tok_leaf.len(), 158);
         assert_eq!(
             tok_leaf,
             phase0_encode_token_leaf(&continuous.art_tokens[&(1, serial)])
         );
     }
+    // Serial 3 was burned: D-505 art_burn_bitmap replaces tombstoned ka\x02 token leaf.
+    assert!(restored_chain.leaf(&art_token_key(1, 3)).is_none());
+    assert!(mine_kernel::art_is_burned(&restored_chain.kernel, 1, 3));
     // Verify on-chain script, chunk, and dependency leaves survive snapshot/restore identically!
     assert_eq!(
         kcodec::read_art_release_script(

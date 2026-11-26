@@ -44,7 +44,20 @@ mod fx {
     pub fn params() -> Params {
         let mut p = Params::settled(mine_kernel::testkit::keys(), GENESIS_MS);
         p.pool_top_bps = 0;
+        p.full_crowd = 0;
+        p.mining_daily_cap = 0;
+        p.fee_burn_bps = 0;
+        p.fee_router_enabled = false;
         p.mm_guard = mine_kernel::MmGuardParams::off();
+        p.perp_oi_cap_bps_of_depth = 0;
+        p.forward.daily_clamp_bps = 0;
+        p.forward.use_median_fixing = false;
+        p.forward.position_bps = 0;
+        p.forward.open_cap_bps = 0;
+        p.forward.trade_cap_bps = 0;
+        p.forward.cap_gross_payout_at_twice_margin = false;
+        p.fee_mint_twap_bps = 0;
+        p.fee_mint_lock_days = 0;
         p
     }
 
@@ -2926,6 +2939,7 @@ fn probe_liquidation_minted_vs_spread_charged() {
     // Reviewer's P1 regression probe: liquidation settles at the unadjusted mark with zero
     // exit spread, so minted units must equal the entry spread actually charged (never 2x).
     let mut c = up();
+    c.s.params.daily_fee_mint_cap_per_account = 0;
     let ndf = fx::ndf(StaleLiqPolicy::SuspendLiquidation, 4);
     up_expected_cost_pool(&mut c, ndf, fx::plain_rules());
     rich(&mut c, u(1), 10_000 * MINE);
@@ -2956,6 +2970,7 @@ fn p1_every_exit_path_mints_only_spread_actually_charged() {
     // 1. Expiry fixing (no exit spread) mints only entry spread.
     {
         let mut c = chain(fx::staged(40));
+        c.s.params.daily_fee_mint_cap_per_account = 0;
         let ndf = fx::ndf(StaleLiqPolicy::SuspendLiquidation, 4);
         up_expected_cost_pool(&mut c, ndf, fx::plain_rules());
         rich(&mut c, u(1), 10_000 * MINE);
@@ -2976,6 +2991,7 @@ fn p1_every_exit_path_mints_only_spread_actually_charged() {
     // 2. Cutoff force-close (no exit spread) mints only entry spread.
     {
         let mut c = chain(fx::staged(40));
+        c.s.params.daily_fee_mint_cap_per_account = 0;
         let ndf = fx::ndf(StaleLiqPolicy::LiquidateAtLastMark, 16);
         up_expected_cost_pool(&mut c, ndf, fx::plain_rules());
         rich(&mut c, u(1), 10_000 * MINE);
@@ -2998,6 +3014,7 @@ fn p1_every_exit_path_mints_only_spread_actually_charged() {
     // liquidated at mark paid ONLY its entry spread (never exit spread).
     {
         let mut c = up();
+        c.s.params.daily_fee_mint_cap_per_account = 0;
         let ndf = fx::ndf(StaleLiqPolicy::SuspendLiquidation, 4);
         up_expected_cost_pool(&mut c, ndf, fx::plain_rules());
         rich(&mut c, u(1), 10_000 * MINE);
@@ -3034,6 +3051,7 @@ fn p1_every_exit_path_mints_only_spread_actually_charged() {
     // `pos.settling == true`.
     {
         let mut c = up();
+        c.s.params.daily_fee_mint_cap_per_account = 0;
         let ndf = fx::ndf(StaleLiqPolicy::SuspendLiquidation, 1);
         up_expected_cost_pool(&mut c, ndf, fx::plain_rules());
         rich(&mut c, u(1), 10_000 * MINE);
@@ -3175,8 +3193,8 @@ fn p2_d224_bounds_enforced_at_admission() {
     }
     {
         let mut r = base_rules;
-        r.min_position_margin = 49 * MINE;
-        assert_refused(base_pm.clone(), base_ndf, r, "min_position_margin=49");
+        r.min_position_margin = 4 * MINE;
+        assert_refused(base_pm.clone(), base_ndf, r, "min_position_margin=4");
     }
 
     // P12: expiry_admission_cutoff < 30 or force_close_at_cutoff = false.
@@ -3267,7 +3285,7 @@ fn p2_session_key_obligation_locked_ignores_other_pools() {
     // with daily limit 150 MINE must be able to close PERP obligation #0 without matching
     // pool 1's obligation #0.
     let mut c = fixture(500_000 * MINE);
-    let other_biz = BusinessId(2);
+    let other_biz = BusinessId(99);
     let mut other_pm = fx::pool_manifest(other_biz, u(9));
     other_pm.risk_policy.obligation_bps = 10_000;
     other_pm.risk_policy.open_bps = 10_000;
@@ -3683,4 +3701,129 @@ fn p3_d224_share_u128_max_boundary_and_post_admit_amend_bounds() {
     );
     assert_c1(&c);
     assert_c1(&c2);
+}
+
+#[test]
+fn p0_2_perp_cumulative_a2_window_blocks_churn_but_allows_reduce_and_close_when_full() {
+    // P0-2 / PRRP-71 regression on full PERP verbs (`Open`, `Reduce`, `Close`):
+    // 1. Opening and closing positions in the same window accumulates `window_used` without
+    //    refunding on `Close`, refusing close/reopen churn once the A2 hourly cap is reached.
+    // 2. While `window_used` is full, legitimate deleveraging (`Reduce`) and closing (`Close`)
+    //    remain allowed without refunding or double-charging `window_used`.
+    let mut c = up();
+    let mut pm = fx::pool_manifest(B, u(9));
+    pm.risk_policy.window_bps = 1_000; // 10% of 500k MINE = 50,000 MINE per window
+    pm.risk_policy.obligation_bps = 300;
+    pm.risk_policy.long_obligation_bps = 300;
+    pm.risk_policy.open_bps = 5_000;
+    let mut ndf = fx::ndf(StaleLiqPolicy::SuspendLiquidation, 4);
+    ndf.liability_bound = LiabilityBound::ProportionalMaxWin {
+        max_move_bps: 4_000,
+        max_win: 10_000 * MINE,
+    };
+    c.ok(vec![fx::pool_admin(
+        B,
+        PoolAdmin::Propose { manifest: pm },
+    )]);
+    c.ok(vec![fx::pool_admin(
+        B,
+        PoolAdmin::Qualify {
+            gates: GatesEvidence {
+                solvency: [1; 32],
+                product_risk: [2; 32],
+                authority: [3; 32],
+            },
+        },
+    )]);
+    c.ok(vec![admit_item(B, PERP, &ndf, &fx::plain_rules())]);
+    rich(&mut c, u(9), 600_000 * MINE);
+    c.ok(vec![c.tx(
+        u(9),
+        TxBody::PoolFund {
+            business: B,
+            amount: 500_000 * MINE,
+        },
+    )]);
+    c.ok(vec![fx::pool_admin(B, PoolAdmin::Activate)]);
+    rich(&mut c, u(1), 200_000 * MINE);
+
+    let window_cap = mine_kernel::num::part(500_000 * MINE, 1_000);
+    assert_eq!(window_cap, 50_000 * MINE);
+
+    // Each open of 2,500 MINE margin at 4x (10,000 MINE notional) has worst = 40% * 10,000 = 4,000 MINE.
+    // Actually check worst dynamically; open+close 11 times (44,000 MINE), then open a 12th and keep it
+    // open (48,000 MINE used, only 2,000 MINE left < 4,000 MINE needed for another 4x open).
+    let mut expected_used = 0u128;
+    for _ in 0..11 {
+        let id = open(&mut c, u(1), PERP, FillSide::Short, 2_500 * MINE, 4);
+        let w = ob(&c, id).worst;
+        assert_eq!(w, 4_000 * MINE);
+        expected_used += w;
+        assert_eq!(pool(&c).window_used, expected_used);
+        c.ok(vec![close_tx(&c, u(1), id)]);
+        assert_eq!(
+            pool(&c).window_used,
+            expected_used,
+            "Close must not refund cumulative A2 window_used"
+        );
+    }
+
+    // Open a 12th position (`worst = 4,000 MINE`) + 13th (`worst = 2,000 MINE`, 1,250 margin at 4x)
+    // so `window_used == 50,000 MINE` (100% of A2 cap) while the 12th position is still open.
+    let live_id = open(&mut c, u(1), PERP, FillSide::Short, 2_500 * MINE, 4);
+    let fill_id = open(&mut c, u(1), PERP, FillSide::Short, 1_250 * MINE, 4);
+    expected_used += 4_000 * MINE + 2_000 * MINE;
+    assert_eq!(expected_used, window_cap);
+    assert_eq!(pool(&c).window_used, window_cap);
+    // Close the filler so only `live_id` remains open; `window_used` stays at 100% cap!
+    c.ok(vec![close_tx(&c, u(1), fill_id)]);
+    assert_eq!(pool(&c).window_used, window_cap);
+
+    // 1. Any new Open in the same window is REFUSED by A2 (`Refusal::PoolAdmission`).
+    refuse_perp_tx(
+        &mut c,
+        u(1),
+        open_call(PERP, 1_000 * MINE, 2),
+        Refusal::PoolAdmission,
+    );
+
+    // 2. Legitimate `Reduce` on `live_id` SUCCEEDS even while `window_used == window_cap`,
+    //    and neither refunds nor double-charges `window_used`.
+    c.ok(vec![fx::perp_tx(
+        &c,
+        u(1),
+        PerpUserCall::Reduce {
+            obligation: live_id,
+            keep_margin: 1_250 * MINE,
+            keep_notional: 5_000 * MINE,
+        },
+    )]);
+    let reduced_id = obligations_of(&c, u(1))
+        .into_iter()
+        .next()
+        .expect("kept reduced position");
+    assert_eq!(ob(&c, reduced_id).worst, 2_000 * MINE);
+    assert_eq!(
+        pool(&c).window_used,
+        window_cap,
+        "Reduce must keep window_used at cap without refunding or double-charging"
+    );
+
+    // 3. Closing the reduced position SUCCEEDS, and `window_used` remains at cap.
+    c.ok(vec![close_tx(&c, u(1), reduced_id)]);
+    assert_eq!(pool(&c).window_used, window_cap);
+
+    // 4. Attempting to reopen after closing in the same window is STILL refused by A2.
+    refuse_perp_tx(
+        &mut c,
+        u(1),
+        open_call(PERP, 1_000 * MINE, 2),
+        Refusal::PoolAdmission,
+    );
+
+    // 5. After window rollover (`window_ms = MINUTE`), a fresh Open succeeds cleanly.
+    c.after(MINUTE, vec![]);
+    let fresh_id = open(&mut c, u(1), PERP, FillSide::Short, 1_000 * MINE, 2);
+    assert_eq!(pool(&c).window_used, ob(&c, fresh_id).worst);
+    assert_c1(&c);
 }

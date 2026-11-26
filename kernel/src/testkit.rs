@@ -214,6 +214,10 @@ pub fn keys() -> ProjectKeys {
 pub fn quick_params() -> Params {
     let mut p = Params::settled(keys(), 1_000_000);
     p.halving_epochs = p.day_epochs * 20;
+    // Exercise both partial and full crowds in the 8-user fuzzer, with open tables & uncapped daily mining so scripts reach session-key limits.
+    p.full_crowd = 4;
+    p.epoch_pool = 15_000 * MINE;
+    p.mining_daily_cap = 0;
     p.faucet_opens_at = 100 * MINE;
     p.tables_open_at = 50 * MINE;
     p.staking_after_days = 1;
@@ -231,13 +235,15 @@ pub fn quick_params() -> Params {
     // A person's day of 100 minutes among the script's few miners is thousands of MINE: the floor
     // is raised so that the ladder moves a few times inside one script.
     p.ladder_days = 12;
-    p.ladder_floor_buy_ins = 20_000;
+    p.ladder_floor_buy_ins = 250_000;
     p.newcomer_weeks = 1;
     // A band the pool crosses inside one script: 10,000 and 20,000 MINE at the first block.
     p.pool_floor_bps = 1;
     p.pool_top_bps = 2;
     p.notice_short_days = 1;
     p.notice_long_days = 3;
+    // A rules upgrade may be named a few blocks ahead, so that a script crosses its height.
+    p.upgrade_lead_blocks = 3;
     // A session key's day and life are a few dozen blocks, so that a script crosses both.
     p.key_day_blocks = 40;
     p.key_life_blocks = 300;
@@ -270,7 +276,21 @@ pub fn quick_params() -> Params {
     p.mm_guard = crate::MmGuardParams::off();
     p.investors_mine = 0;
     p.team_mine = 0;
-    p.all_mine = p.pool_mine + 2 * p.mined_cap;
+    p.loss_claim_mine = 0;
+    p.season1_points_mine = 0;
+    p.bots_genesis_mine = 100 * MINE;
+    p.treasury_genesis_mine = 0;
+    p.spot_genesis_pool_mine = 0;
+    p.grad_treasury_mine = 0;
+    p.drop_graduation_enabled = false;
+    p.odds_active = false;
+    p.house_edge_lock_days = 1;
+    p.house_solvent_streak_days = 1;
+    p.fee_mint_lock_days = 1;
+    p.ve_warmup_epochs = 2;
+    p.ve_stream_epochs = 4;
+    p.lp_reward_warmup_epochs = 2;
+    p.all_mine = p.pool_mine + p.bots_genesis_mine + p.mined_cap;
     p
 }
 
@@ -279,7 +299,7 @@ pub fn quick_params() -> Params {
 /// daily closes, the reward index, the Hearth and jackpot pools (`tests/properties_conservation.rs`).
 pub fn quick_params_house() -> Params {
     let mut p = quick_params();
-    p.house.allocation = crate::HouseParams::settled().allocation;
+    p.house.allocation = crate::HouseParams::settled().lp_target;
     p
 }
 
@@ -292,6 +312,46 @@ pub fn quick_params_ember() -> Params {
         bank_embers: ember.bank_embers,
         incentive_embers: ember.incentive_embers,
         forward: ember.forward,
+        house: ember.house,
+        treasury_equal_credit: ember.treasury_equal_credit,
+        spot_genesis_pool_mine: 0,
+        grad_treasury_mine: 0,
+        drop_graduation_enabled: false,
+        odds_active: false,
+        lp_fee_share_bps: 0,
+        lp_reward_warmup_epochs: 0,
+        loss_claim_max_rate_bps: 0,
+        loss_claim_max_vlr: 0,
+        loss_claim_ve_lock_bps: 0,
+        odds_max_payout_bps_of_liquidity: 0,
+        odds_oi_cap_bps_of_liquidity: 0,
+        odds_skew_bps: 0,
+        table_blind_seating: false,
+        table_symmetric_stack: false,
+        fee_mint_twap_bps: 0,
+        fee_mint_lock_days: 0,
+        faucet_lifetime_refill_cap: 0,
+        faucet_pot_unlock_epochs: 0,
+        faucet_zero_product_mint: false,
+        house_max_edge_mint_bps: 0,
+        house_edge_lock_days: 0,
+        house_solvent_streak_days: 0,
+        perp_oi_cap_bps_of_depth: 0,
+        ve_stream_epochs: 0,
+        ve_warmup_epochs: 0,
+        ve_min_weight: 0,
+        fee_router_enabled: ember.fee_router_enabled,
+        faucet_top_up: ember.faucet_top_up,
+        mining_daily_cap: ember.mining_daily_cap,
+        mining_streak_boost_bps: ember.mining_streak_boost_bps,
+        mining_streak_days: ember.mining_streak_days,
+        rake_burn_bps: ember.rake_burn_bps,
+        rake_places_bps: ember.rake_places_bps,
+        rake_stakers_bps: ember.rake_stakers_bps,
+        max_months: ember.max_months,
+        bots_genesis_mine: 0,
+        faucet_reserve: 0,
+        all_mine: quick.pool_mine + 2 * quick.mined_cap,
         ..quick
     }
 }

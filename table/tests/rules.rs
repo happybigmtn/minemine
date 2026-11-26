@@ -81,7 +81,19 @@ fn a_seat_with_bound_mine_starts_at_once_with_the_project_bots() {
             },
         )],
     );
-    assert_eq!(sim.kernel.accounts[&newcomer].bound, 20 * MINE);
+    assert_eq!(
+        sim.kernel.accounts[&newcomer].mine,
+        sim.kernel.grant(false)
+    );
+    {
+        let acct = sim.kernel.accounts.get_mut(&newcomer).unwrap();
+        acct.bound += acct.mine;
+        acct.mine = 0;
+    }
+    assert_eq!(
+        sim.kernel.accounts[&newcomer].bound,
+        sim.kernel.grant(false)
+    );
     let send = sim.enter(newcomer, 0);
     sim.block(200, vec![send]);
     let entered_at = sim.tables.clock;
@@ -396,18 +408,13 @@ fn sixteen_entrants_are_split_into_two_bands_by_rating() {
 // ---- A heat ----
 
 #[test]
-fn a_heat_at_a_delay_tier_runs_ninety_one_and_a_half_seconds_and_waits_for_the_delay() {
+fn a_heat_at_a_higher_tier_runs_without_stalling_on_hash_delay() {
     let mut sim = Sim::new(8, spin);
     let sends = (0..8).map(|i| sim.enter(user(i), 2)).collect();
     sim.block(200, sends);
     let events = sim.run(121_000);
     let table = seated(&events)[0].0;
-    assert!(sim.tables.table(table).unwrap().delay);
-    let start = events
-        .iter()
-        .position(|e| matches!(e, Event::Seated { .. }))
-        .unwrap();
-    let _ = start;
+    assert!(!sim.tables.table(table).unwrap().delay);
     let begun = sim.tables.clock;
     let all = sim.play_out(
         table,
@@ -418,21 +425,26 @@ fn a_heat_at_a_delay_tier_runs_ninety_one_and_a_half_seconds_and_waits_for_the_d
         all.iter()
             .filter(|e| matches!(e, Event::DelayWanted { .. }))
             .count(),
-        6
+        0,
+        "rounds deliver directly from view + 1 threshold BLS seed with zero HashDelay stalls"
     );
+    assert!(sim.tables.delays_wanted().is_empty());
     let (_, _, split) = settled(&all, table).unwrap();
     assert_eq!(split.iter().sum::<u128>(), 800 * MINE * 98 / 100);
     // The heat was already running when `begun` was read: allow for the blocks since the tick.
     let length = sim.tables.clock - begun;
     assert!(
-        (90_000..=92_000).contains(&length),
+        (88_000..=92_000).contains(&length),
         "the heat took about {length} ms from when it was first seen"
     );
 }
 
 #[test]
-fn a_round_at_a_delay_tier_refuses_a_wrong_answer_and_an_answer_nobody_asked_for() {
-    let mut sim = Sim::new(8, spin);
+fn delay_results_are_always_refused_and_never_stall_even_if_delay_flag_is_set() {
+    let mut sim = Sim::new(8, |r| {
+        spin(r);
+        r.tiers[2].delay = true;
+    });
     let sends = (0..8).map(|i| sim.enter(user(i), 2)).collect();
     sim.block(200, sends);
     let table = seated(&sim.run(121_000))[0].0;
@@ -441,37 +453,21 @@ fn a_round_at_a_delay_tier_refuses_a_wrong_answer_and_an_answer_nobody_asked_for
     assert_eq!(
         sim.results[0],
         Err("table/bad-delay".to_string()),
-        "no round waits for a delay yet"
+        "delay calls are refused without running HashDelay"
     );
+    sim.block(200, vec![Send::Delay(table + 9, 0, DELAY.eval(&x))]);
+    assert_eq!(sim.results[0], Err("table/no-such-table".to_string()));
+    // Even with `tiers[2].delay = true`, opening a round delivers its seed directly without
+    // entering `Stage::Delay`.
     until_stage(&mut sim, table, "opening");
     let sends = (0..8).map(|i| sim.open(user(i), table, 0)).collect();
     sim.block(200, sends);
-    until_stage(&mut sim, table, "delay");
-    let (_, round, input) = sim.tables.delays_wanted()[0];
-    let mut wrong = DELAY.eval(&input);
-    wrong.value[5] ^= 1;
-    sim.block(
-        200,
-        vec![
-            Send::Delay(table, round, wrong),
-            Send::Delay(table, round + 1, DELAY.eval(&input)),
-            Send::Delay(table + 9, round, DELAY.eval(&input)),
-        ],
-    );
-    assert_eq!(
-        sim.results,
-        vec![
-            Err("table/bad-delay".to_string()),
-            Err("table/bad-delay".to_string()),
-            Err("table/no-such-table".to_string())
-        ]
-    );
-    let events = sim.block(200, vec![Send::Delay(table, round, DELAY.eval(&input))]);
-    assert_eq!(sim.results[0], Ok(()));
+    let events = sim.run(1_200);
+    assert!(sim.tables.delays_wanted().is_empty());
+    assert!(!events
+        .iter()
+        .any(|e| matches!(e, Event::DelayWanted { .. })));
     assert!(events.iter().any(|e| matches!(e, Event::RoundSeed { .. })));
-    // The first valid answer is used: a second is refused.
-    sim.block(200, vec![Send::Delay(table, round, DELAY.eval(&input))]);
-    assert_eq!(sim.results[0], Err("table/bad-delay".to_string()));
 }
 
 #[test]

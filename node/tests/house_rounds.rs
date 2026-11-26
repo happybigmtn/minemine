@@ -234,6 +234,7 @@ static FIXTURES: Registry = Registry(&[
 fn sim() -> Sim {
     mine_node::local::tune(Tuning {
         hour_ms: Some(10_000),
+        house_mine: Some(35_000_000),
         ..Tuning::default()
     });
     let local = Local {
@@ -386,9 +387,10 @@ fn a_round_whose_time_runs_out_takes_its_games_timeout_rule_and_is_never_refunde
             "timed out and settled"
         );
         assert_eq!(sim.chain.kernel.accounts[&who].mine, mine + 2 * MINE);
-        let record = &sim.chain.houses.recent(&who)[0];
+        let record = &sim.chain.houses.settled_records(&who)[0];
         assert_eq!(record.outcome, vec![1, 0, 2]);
-        assert_eq!(record.edge, edge);
+        let stake = sim.chain.houses.round(id).map_or(MINE, |r| r.quote.stake);
+        assert_eq!(record.edge, edge.min(mine_kernel::num::part(stake, 99)));
         return;
     }
     panic!("no round survived its first climb");
@@ -435,7 +437,7 @@ fn a_decided_round_outlives_the_hour_sweep_and_settles_by_its_rule() {
             "it settled by its rule"
         );
         assert!(!sim.chain.kernel.house_rounds.contains_key(&id));
-        assert_eq!(sim.chain.houses.recent(&who)[0].id, id);
+        assert_eq!(sim.chain.houses.settled_records(&who)[0].id, id);
         return;
     }
     panic!("no round survived its first climb");
@@ -488,7 +490,7 @@ fn books_of_a_shared_round_are_one_exposure_and_settle_together_losers_first() {
     assert_eq!(settled.len(), 3, "all three settled in one block");
     let outcomes: Vec<Vec<u8>> = [&a, &b, &c]
         .iter()
-        .map(|k| sim.chain.houses.recent(&account(k))[0].outcome.clone())
+        .map(|k| sim.chain.houses.settled_records(&account(k))[0].outcome.clone())
         .collect();
     assert!(outcomes.iter().all(|o| *o == outcomes[0]), "one outcome");
     assert!(sim.chain.kernel.house_shared.is_empty());
@@ -537,8 +539,12 @@ fn a_later_step_may_put_more_than_the_stake_at_risk_and_its_round_still_ends() {
     assert!(sim.chain.houses.round(id).is_none(), "it settled");
     assert!(!sim.chain.kernel.house_rounds.contains_key(&id));
     assert_eq!(sim.chain.kernel.accounts[&who].mine, mine + 4 * MINE);
-    let record = &sim.chain.houses.recent(&who)[0];
-    assert_eq!((record.id, record.edge), (id, 3 * MINE + MINE / 2));
+    let record = &sim.chain.houses.settled_records(&who)[0];
+    let stake = k.stake;
+    assert_eq!(
+        (record.id, record.edge),
+        (id, (3 * MINE + MINE / 2).min(mine_kernel::num::part(stake, 99)))
+    );
     assert_eq!(sim.chain.kernel.house.open_profit, 0);
 }
 
@@ -564,7 +570,7 @@ fn a_decided_round_whose_return_the_kernel_refuses_settles_at_its_frozen_most() 
     assert!(sim.chain.houses.round(id).is_none(), "it settled");
     assert!(!sim.chain.kernel.house_rounds.contains_key(&id));
     assert_eq!(sim.chain.kernel.accounts[&who].mine, mine + MINE + MINE / 2);
-    let record = &sim.chain.houses.recent(&who)[0];
+    let record = &sim.chain.houses.settled_records(&who)[0];
     assert_eq!(
         (record.id, record.returns.clone()),
         (id, vec![MINE + MINE / 2])
@@ -625,9 +631,9 @@ fn a_refused_book_never_lowers_its_shared_rounds_exposure() {
         }
     }
     assert_eq!(settled, 2);
-    let heads = sim.chain.houses.recent(&account(&a))[0].outcome == vec![0];
+    let heads = sim.chain.houses.settled_records(&account(&a))[0].outcome == vec![0];
     for k in [&a, &c] {
-        let r = &sim.chain.houses.recent(&account(k))[0];
+        let r = &sim.chain.houses.settled_records(&account(k))[0];
         assert_eq!(r.returns, vec![if heads { 20 * MINE } else { 0 }]);
     }
     assert_eq!(sim.chain.kernel.house.open_profit, 0);
@@ -666,7 +672,7 @@ fn a_round_whose_seed_comes_after_a_gap_settles_by_its_outcome() {
             .any(|e| matches!(e, mine_house::HouseEvent::Returned { round } if *round == id));
         until_choice(&mut sim, id);
         assert!(!returned, "a round with an outcome is never returned whole");
-        let record = &sim.chain.houses.recent(&who)[0];
+        let record = &sim.chain.houses.settled_records(&who)[0];
         assert_eq!(record.id, id, "it settled by its outcome");
         let back: u128 = record.returns.iter().sum();
         assert_eq!(sim.chain.kernel.accounts[&who].mine, before - MINE + back);

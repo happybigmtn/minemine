@@ -14,9 +14,11 @@ use mine_core::{
     SeedSource,
 };
 use mine_kernel::GameId;
-use mine_poker::PokerHu;
+use mine_poker::{PokerHu, PokerRing};
 #[cfg(all(feature = "toy", debug_assertions, poker_dev_profile))]
 use mine_poker::ID as POKER_HU_ID;
+#[cfg(all(feature = "toy", debug_assertions, poker_dev_profile))]
+use mine_poker::{PokerSix, PokerTen, RING_10_ID, RING_6_ID};
 use mine_skill::HoldTheLine as SkillHoldTheLine;
 use mine_skill::{
     Blackjack as SkillBlackjack, Craps as SkillCraps, DragonTiger as SkillDragonTiger,
@@ -569,6 +571,19 @@ impl Port for PokerHu {
 
     // A poker table seats no house seats (POKER-HEADSUP §10, `house_min: 0`), so this is never
     // called: an idle seat falls to the game's own idle move at the phase's close.
+    fn house(_s: &Self::State, _seat: Seat, _ms_in: i64, _rng: &mut Rng) -> Vec<Action> {
+        Vec::new()
+    }
+}
+
+impl<const MAX: usize> Port for PokerRing<MAX> {
+    fn state_from_json(j: &Json) -> Option<Self::State> {
+        mine_poker::ring::state_from_json(j)
+            .filter(|s| s.seats() <= MAX.min(mine_poker::ring_rules::MAX_SEATS))
+    }
+
+    // A ring seats no house seats either (POKER-HEADSUP §10; `house_min: 0`): bots are
+    // off-chain clients with their own keys.
     fn house(_s: &Self::State, _seat: Seat, _ms_in: i64, _rng: &mut Rng) -> Vec<Action> {
         Vec::new()
     }
@@ -1174,6 +1189,12 @@ fn poker_hu_options(t: Timing) -> Json {
     mine_poker::options(t.act_ms)
 }
 
+/// A ring hand's options: heads-up's provisional limits (POKER-HEADSUP §4.5).
+#[cfg(all(feature = "toy", debug_assertions, poker_dev_profile))]
+fn poker_ring_options(t: Timing) -> Json {
+    mine_poker::options(t.act_ms)
+}
+
 /// Binds a poker hand to its chain, rules, table, hand and roster: the `h0` of POKER-HEADSUP
 /// §4.4, written into the options before `configure` runs. The rules hash covers the poker
 /// crate's and the crypto crate's source plus the rules text.
@@ -1237,6 +1258,16 @@ const SKILL_HOLD_THE_LINE_RULES: &str = "Hold the Line. Six seats, six rides in 
 /// `SettlePot`. The id is stable in every build; the catalogue entry exists only where the
 /// shuffle backend does.
 pub const POKER_HU: GameId = GameId(13);
+
+/// Six-seat ring Hold'em (D-420): 2 to 6 seats, one hand, the same cards as heads-up under a key
+/// every seat holds a share of. Its catalogue entry exists only where the shuffle backend does.
+pub const POKER_6MAX: GameId = GameId(14);
+
+/// Ten-seat ring Hold'em (D-420): 2 to 10 seats.
+pub const POKER_10MAX: GameId = GameId(15);
+
+#[cfg(all(feature = "toy", debug_assertions, poker_dev_profile))]
+const POKER_RING_RULES: &str = "Ring Hold'em. Two to six seats, or to ten at the ten-seat table, one hand, the buy-in as chips, the big blind a hundredth of it and the small blind half that. The button is the hand's binding hash taken modulo the seats; heads-up it posts the small blind and acts first preflop, and from three seats on the two seats after it post the blinds and the seat after the big blind acts first. Each seat posts a key share; each shuffles and rerandomises the deck in turn, in seat order; each posts the decryption tokens for every other seat's two hole cards. Every street the action goes clockwise, past seats that folded or are all in; each may fold, check or call, or raise by at least the last full raise; an all-in short of a full raise does not reopen the betting to a seat that already acted. A street ends when every seat still able to act has answered the last bet and matched it, or at once when one seat is left. Each turn has its own clock; a seat silent when it runs out folds, and the next seat's turn begins. The flop is three cards, the turn and the river one each, each revealed when every seat, folded or not, posts its token. A seat that withholds a token it owes when its phase closes concedes and forfeits its whole stack into the pot; a card that can no longer open ends the hand, and each pot shared by the seats still in goes to them in equal parts. At showdown each seat still in posts the tokens for its own holes or mucks; the best five-card hand takes each pot it is in: the main pot, then each side pot, made of what every seat put in between two all-in levels; level hands split a pot and odd chips go clockwise from the seat after the button. A bet nobody matched comes back; a hand that never forms returns every buy-in. The rake, if the chain charges one, comes out of the pots.";
 
 #[cfg(all(feature = "toy", debug_assertions, poker_dev_profile))]
 const POKER_HU_RULES: &str = "Heads-up Hold'em. Two seats, one hand, the buy-in as chips, the big blind a hundredth of it and the small blind half that. Each seat posts a key share; each shuffles and rerandomises the deck in turn; each posts the decryption tokens for the other's two hole cards. Preflop the button acts first, then every street the other seat; each may fold, check or call, or raise by at least the last raise's size — a raise that does not cover the last full raise does not reopen the betting. A street ends when bets match, or at once on a fold. The flop is three cards, the turn and the river one each, each revealed when both seats post its tokens; a seat that withholds a token it owes when its phase closes concedes the hand. At showdown each seat posts the tokens for its own holes or mucks face-down, then the best five-card hand takes the pot; level hands split it and the odd chip goes to the seat after the button. An unmatched bet comes back; a hand that never forms returns every buy-in. The rake, if the chain charges one, comes out of the pot.";
@@ -1457,6 +1488,58 @@ static CATALOGUE: &[Game] = &[
         house_move: house_move::<PokerHu>,
         cues_hold: cues_hold::<PokerHu>,
         make: make::<PokerHu>,
+    },
+    #[cfg(all(feature = "toy", debug_assertions, poker_dev_profile))]
+    Game {
+        id: POKER_6MAX,
+        name: RING_6_ID,
+        pitch: mine_poker::ring::PITCH,
+        seats: (2, 6),
+        openings: 1,
+        round_span: 1,
+        worst_round: 0,
+        source_hash: env!("MINE_POKER_SOURCE_HASH"),
+        rules: POKER_RING_RULES,
+        options: poker_ring_options,
+        refundable: false,
+        bind: Some(poker_hu_bind),
+        house_min: 0,
+        check_view: check_view::<PokerSix>,
+        sealed_phases: false,
+        sealed_now: sealed_now::<PokerSix>,
+        preview: preview::<PokerSix>,
+        payout: payout::<PokerSix>,
+        tiebreak: tiebreak::<PokerSix>,
+        sealed_list: sealed_list::<PokerSix>,
+        house_move: house_move::<PokerSix>,
+        cues_hold: cues_hold::<PokerSix>,
+        make: make::<PokerSix>,
+    },
+    #[cfg(all(feature = "toy", debug_assertions, poker_dev_profile))]
+    Game {
+        id: POKER_10MAX,
+        name: RING_10_ID,
+        pitch: mine_poker::ring::PITCH,
+        seats: (2, 10),
+        openings: 1,
+        round_span: 1,
+        worst_round: 0,
+        source_hash: env!("MINE_POKER_SOURCE_HASH"),
+        rules: POKER_RING_RULES,
+        options: poker_ring_options,
+        refundable: false,
+        bind: Some(poker_hu_bind),
+        house_min: 0,
+        check_view: check_view::<PokerTen>,
+        sealed_phases: false,
+        sealed_now: sealed_now::<PokerTen>,
+        preview: preview::<PokerTen>,
+        payout: payout::<PokerTen>,
+        tiebreak: tiebreak::<PokerTen>,
+        sealed_list: sealed_list::<PokerTen>,
+        house_move: house_move::<PokerTen>,
+        cues_hold: cues_hold::<PokerTen>,
+        make: make::<PokerTen>,
     },
     #[cfg(feature = "testgames")]
     Game {
@@ -2175,6 +2258,33 @@ mod well_and_sprint_cues {
             assert!(<SkillSprint as Port>::cues_hold(s, phase, cues));
             let odd = Cue::new("result", 0, 100).amount(3).to_json();
             assert!(!<SkillSprint as Port>::cues_hold(s, phase, &[odd]));
+        }
+    }
+
+    #[test]
+    fn poker_games_follow_ps09_dev_gate() {
+        let poker_ids = [POKER_HU, POKER_6MAX, POKER_10MAX];
+        #[cfg(not(all(feature = "toy", debug_assertions, poker_dev_profile)))]
+        {
+            for id in poker_ids {
+                assert!(
+                    game(id).is_none(),
+                    "PS09: poker game {id:?} must be absent outside toy+debug+poker_dev_profile"
+                );
+                assert!(
+                    !catalogue().iter().any(|g| g.id == id),
+                    "PS09: poker game {id:?} must not appear in catalogue"
+                );
+            }
+        }
+        #[cfg(all(feature = "toy", debug_assertions, poker_dev_profile))]
+        {
+            for id in poker_ids {
+                assert!(
+                    game(id).is_some(),
+                    "dev/toy profile enables poker game {id:?} for test harness"
+                );
+            }
         }
     }
 }

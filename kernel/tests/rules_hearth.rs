@@ -96,7 +96,7 @@ fn a_settled_book_counts_in_its_accounts_day_and_the_close_clears_it() {
 fn the_hearth_takes_ordinary_mine_only_and_holds_what_it_is_given() {
     let mut c = house_for(2);
     c.refuse_tx(u(1), TxBody::HearthGive { amount: 0 }, Refusal::ZeroAmount);
-    // Granted (bound) MINE cannot be given: only ordinary MINE is.
+    // Bound MINE cannot be given: only ordinary MINE is.
     c.ok(vec![c.tx(
         faucet_operator(),
         TxBody::FaucetGrant {
@@ -104,6 +104,11 @@ fn the_hearth_takes_ordinary_mine_only_and_holds_what_it_is_given() {
             daily: false,
         },
     )]);
+    {
+        let acct = c.s.accounts.get_mut(&u(9)).unwrap();
+        acct.bound += acct.mine;
+        acct.mine = 0;
+    }
     assert!(c.bound_of(u(9)) > 0 && c.mine_of(u(9)) == 0);
     c.refuse_tx(
         u(9),

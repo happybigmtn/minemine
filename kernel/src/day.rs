@@ -14,6 +14,30 @@ use crate::types::{AccountId, PlaceHolder, RuleAccount};
 /// The most one account's ask for Embers is counted as, before asks are scaled to the budget.
 const ASK_CAP: Amount = 1 << 96;
 
+/// Updates a drop's 7-day EMA trailing daily ordinary fees across `passed` rolled chain days
+/// (`6/7 * prev + 1/7 * today` on the closing day, decaying `6/7` per additional idle day, capped
+/// at `64` steps for D-505 bounded block work; exact 256-bit math, zero overflow at `1e25+` wei).
+pub(crate) fn roll_trailing_daily_fees(prev: Amount, today: Amount, passed: u64) -> Amount {
+    if passed == 0 {
+        return prev;
+    }
+    let mut trailing = if prev == 0 {
+        today
+    } else {
+        let num = crate::num::add_wide(crate::num::mul_wide(prev, 6), (0, today));
+        crate::num::div_rem_wide(num.0, num.1, 7).map_or(prev, |(q, _)| q)
+    };
+    let idle_days = passed.saturating_sub(1).min(64);
+    for _ in 0..idle_days {
+        if trailing == 0 {
+            break;
+        }
+        let num = crate::num::mul_wide(trailing, 6);
+        trailing = crate::num::div_rem_wide(num.0, num.1, 7).map_or(0, |(q, _)| q);
+    }
+    trailing
+}
+
 /// A new day began, `passed` days after the last one the chain saw.
 pub(crate) fn roll(s: &mut State, passed: u64, effects: &mut Vec<Effect>) {
     s.budgets = DayBudgets::default();
@@ -34,23 +58,31 @@ pub(crate) fn roll(s: &mut State, passed: u64, effects: &mut Vec<Effect>) {
     }
     r.pending = true;
     r.pay_epoch = 0;
-    // Rake credits lose half their value every 365 days: each day they keep a fixed part.
-    let mut keep: Amount = 1_000_000_000;
-    for _ in 0..passed.min(36_500) {
-        keep = keep * s.params.credit_keep_ppb as Amount / 1_000_000_000;
+    // D-505: Rake credits decay lazily on read/write (`State::effective_credits` / `touch_credits`)
+    // via `Account::credits_day` — zero O(N) scan of `State::accounts` on day roll.
+    staking::release_due(s);
+    crate::biz::prune_receipts(s);
+    crate::biz::prune_day_roll(s);
+    // V4 Guard D: roll 7-day EMA trailing daily ordinary fees for `02 EDGE` and active business pools.
+    if s.house.fees_today > 0 || s.house.trailing_daily_fees > 0 {
+        let today = core::mem::take(&mut s.house.fees_today);
+        s.house.trailing_daily_fees =
+            roll_trailing_daily_fees(s.house.trailing_daily_fees, today, passed);
     }
-    let with_credits: Vec<AccountId> = s
-        .accounts
+    let fee_pools: Vec<crate::types::BusinessId> = s
+        .biz_pools
         .iter()
-        .filter(|(_, account)| account.credits > 0)
-        .map(|(id, _)| *id)
+        .filter(|(_, p)| p.fees_today > 0 || p.trailing_daily_fees > 0)
+        .map(|(&b, _)| b)
         .collect();
-    for id in with_credits {
-        if let Some(account) = s.accounts.get_mut(&id) {
-            account.credits = mul_div(account.credits, keep, 1_000_000_000);
+    for b in fee_pools {
+        if let Some(p) = s.biz_pools.get_mut(&b) {
+            let today = core::mem::take(&mut p.fees_today);
+            p.trailing_daily_fees =
+                roll_trailing_daily_fees(p.trailing_daily_fees, today, passed);
         }
     }
-    staking::release_due(s);
+    prune_expired_loss_claim(s);
     pay_places(s, effects);
     // Accounts past their 120th day are no longer newcomers and leave the index.
     loop {
@@ -79,6 +111,34 @@ pub(crate) fn roll(s: &mut State, passed: u64, effects: &mut Vec<Effect>) {
             s.mining.fleet_low_days = 0;
         }
     }
+}
+
+/// Bounded post-expiry pruning of D-497 loss-claim bitset nullifier pages (`<= 64` pages per call).
+/// Once all nullifier pages are pruned, clears the expired config and deterministically sweeps any
+/// remaining unclaimed `RuleAccount::LossClaim` balance into `RuleAccount::HeldBack` (preserving
+/// exact 1B MINE conservation without inflating `supply.mined` or insider vesting).
+pub(crate) fn prune_expired_loss_claim(s: &mut State) -> usize {
+    let Some(cfg) = s.loss_claim else {
+        return 0;
+    };
+    if s.height <= cfg.expires_height {
+        return 0;
+    }
+    let pages: Vec<u16> = s.loss_claim_nullifiers.keys().take(64).copied().collect();
+    let count = pages.len();
+    for p in pages {
+        s.loss_claim_nullifiers.remove(&p);
+    }
+    if s.loss_claim_nullifiers.is_empty() {
+        s.loss_claim = None;
+        let unclaimed = s.rule_balance(RuleAccount::LossClaim);
+        if unclaimed > 0 {
+            s.rule_sub(RuleAccount::LossClaim, unclaimed);
+            s.rule_add(RuleAccount::HeldBack, unclaimed);
+        }
+        return count + 1;
+    }
+    count
 }
 
 /// The ladder of tiers moves by formula (GDD 9.3; 10.7, invariant 16). Every `ladder_days` the

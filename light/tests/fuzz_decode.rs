@@ -17,7 +17,7 @@ use mine_node::{
     local::Local,
     sim::Sim,
     tree::{Proof, Tree},
-    types::{key_of, Block, Digest, Scheme, CONSENSUS_NAMESPACE},
+    types::{key_of, Block, Digest, Scheme},
 };
 use mine_registry::Handoff;
 use proptest::prelude::*;
@@ -42,11 +42,12 @@ fn local() -> Local {
 /// The first term's validators as signers, as the gateway's tests make them.
 fn signers(local: &Local) -> Vec<Scheme> {
     let (output, shares) = local.deal();
+    let ns = mine_node::types::consensus_namespace_for(&local.genesis().chain_id());
     shares
         .into_iter()
         .map(|(_, share)| {
             Scheme::signer(
-                CONSENSUS_NAMESPACE,
+                &ns,
                 local.validator_set(),
                 output.public().clone(),
                 share,

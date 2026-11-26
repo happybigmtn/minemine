@@ -18,15 +18,21 @@
 //!    carrying honest transactions where they fail.
 use crate::{
     exec::Chain,
-    types::{Block, Call, Digest, Key, Lane, Tx, CHAIN_LANE},
+    types::{
+        Block, Call, Digest, Key, Lane, Tx, CHAIN_LANE, DEFAULT_BLOCK_OVERHEAD, MAX_BLOCK_BYTES,
+    },
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// Counted transactions of one queue the mempool holds at a time.
 pub const MAX_MEMPOOL_PER_SIGNER: usize = 64;
 /// Uncounted transactions of one signer the mempool holds at a time. They carry no nonce to
 /// order or bound them, so this is their bound: a seat sends at most sixteen play calls a block.
 pub const MAX_UNCOUNTED_PER_SIGNER: usize = 64;
+/// Global hard ceiling across all counted and uncounted transactions in the mempool (OOM guard).
+pub const MAX_MEMPOOL_TOTAL: usize = 50_000;
+/// Bounded ring size for recently verified transaction IDs (avoids periodic full-clear cliffs).
+const MAX_VERIFIED_IDS: usize = 200_000;
 /// Counted transactions of one account a proposer puts in one block: a turn's length **[H]**. It
 /// is a proposer's own rule and not the chain's: a block with more is valid. With 2,000 places
 /// in the general lane, 125 accounts can each have their sixteen in one block.
@@ -73,8 +79,12 @@ pub struct Mempool {
     counted: BTreeMap<Queue, BTreeMap<u64, Tx>>,
     /// Uncounted transactions by id, with the finalized height they arrived at.
     uncounted: BTreeMap<Digest, (Tx, u64)>,
+    /// O(1) index of uncounted tx counts by `(signer, session)` (eliminates O(N^2) scans).
+    uncounted_by_signer: BTreeMap<(Key, Option<Key>), usize>,
     /// The ids of transactions whose signature has been checked.
     pub verified: BTreeSet<Digest>,
+    /// Insertion order for bounded ring eviction of `verified`.
+    verified_order: VecDeque<Digest>,
 }
 
 impl Mempool {
@@ -91,6 +101,11 @@ impl Mempool {
     /// Take a transaction in, on the final state at `height`. False: it is not taken, and
     /// nothing was counted against anybody.
     pub fn admit(&mut self, tx: Tx, state: &Chain, height: u64) -> bool {
+        if self.len() >= MAX_MEMPOOL_TOTAL
+            || tx.encode().len() > MAX_BLOCK_BYTES.saturating_sub(DEFAULT_BLOCK_OVERHEAD)
+        {
+            return false;
+        }
         let id = tx.id();
         let config = &state.config;
         if self.verified.contains(&id) || !tx.verify(&config.chain_id, &config.wallet) {
@@ -116,20 +131,29 @@ impl Mempool {
             }
             queue.insert(tx.nonce, tx);
         } else {
+            let signer_key = (tx.signer, tx.session);
             let held = self
-                .uncounted
-                .values()
-                .filter(|(held, _)| held.signer == tx.signer && held.session == tx.session)
-                .count();
+                .uncounted_by_signer
+                .get(&signer_key)
+                .copied()
+                .unwrap_or(0);
             if !admissible_uncounted(state, &tx, held) {
                 return false;
             }
-            self.uncounted.insert(id, (tx, height));
+            if self.uncounted.insert(id, (tx, height)).is_none() {
+                *self.uncounted_by_signer.entry(signer_key).or_default() += 1;
+            }
         }
-        if self.verified.len() > 200_000 {
-            self.verified.clear();
+        if self.verified.insert(id) {
+            self.verified_order.push_back(id);
+            while self.verified.len() > MAX_VERIFIED_IDS {
+                if let Some(oldest) = self.verified_order.pop_front() {
+                    self.verified.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
         }
-        self.verified.insert(id);
         true
     }
 
@@ -148,7 +172,19 @@ impl Mempool {
     ///
     /// Then the uncounted, each lane up to its space, and no more passkeys' signatures than a
     /// block may carry.
+    /// The transactions a block on `parent` would carry, bounded by [`MAX_BLOCK_BYTES`] minus
+    /// [`DEFAULT_BLOCK_OVERHEAD`]. Proposers that already hold the block's exact seed list should
+    /// call [`Mempool::pick_within`] with `MAX_BLOCK_BYTES.saturating_sub(Block::header_encoded_len(&seeds))`.
     pub fn pick(&self, parent: &Chain) -> Vec<Tx> {
+        self.pick_within(
+            parent,
+            MAX_BLOCK_BYTES.saturating_sub(DEFAULT_BLOCK_OVERHEAD),
+        )
+    }
+
+    /// The transactions a block on `parent` would carry whose cumulative encoded length is at most
+    /// `max_tx_bytes`.
+    pub fn pick_within(&self, parent: &Chain, max_tx_bytes: usize) -> Vec<Tx> {
         let params = parent.params();
         let (
             mut general,
@@ -158,6 +194,7 @@ impl Mempool {
             mut answers,
             mut passkeys,
             mut poker_shuffles,
+            mut bytes_left,
         ) = (
             params.general_lane as usize,
             params.play_lane as usize,
@@ -166,8 +203,10 @@ impl Mempool {
             parent.config.node.answers_per_block as usize,
             parent.config.node.passkeys_per_block as usize,
             parent.config.node.poker_shuffles_per_block as usize,
+            max_tx_bytes,
         );
         let mut room = |tx: &Tx| {
+            let tx_bytes = tx.encode().len();
             let left = match tx.call.lane() {
                 Lane::General => &mut general,
                 Lane::Play => &mut play,
@@ -177,12 +216,14 @@ impl Mempool {
             };
             let checks = tx.passkey_checks();
             let shuffle = usize::from(tx.is_poker_shuffle());
-            if *left == 0 || checks > passkeys || shuffle > poker_shuffles {
+            if *left == 0 || checks > passkeys || shuffle > poker_shuffles || tx_bytes > bytes_left
+            {
                 return false;
             }
             *left -= 1;
             passkeys -= checks;
             poker_shuffles -= shuffle;
+            bytes_left -= tx_bytes;
             true
         };
         // Each account's queues, its owners' strongest first and then its session keys'.
@@ -309,7 +350,15 @@ impl Mempool {
     pub fn carried(&mut self, block: &Block, after: &Chain) {
         for tx in &block.txs {
             if !tx.call.counted() {
-                self.uncounted.remove(&tx.id());
+                if let Some((removed, _)) = self.uncounted.remove(&tx.id()) {
+                    let k = (removed.signer, removed.session);
+                    if let Some(c) = self.uncounted_by_signer.get_mut(&k) {
+                        *c = c.saturating_sub(1);
+                        if *c == 0 {
+                            self.uncounted_by_signer.remove(&k);
+                        }
+                    }
+                }
                 continue;
             }
             // Carried out, or refused past its nonce: `prune` takes it.
@@ -347,7 +396,18 @@ impl Mempool {
             }
             !queue.is_empty()
         });
-        self.uncounted
-            .retain(|_, (_, at)| *at + UNCOUNTED_LIFE > height);
+        self.uncounted.retain(|_, (tx, at)| {
+            let keep = *at + UNCOUNTED_LIFE > height;
+            if !keep {
+                let k = (tx.signer, tx.session);
+                if let Some(c) = self.uncounted_by_signer.get_mut(&k) {
+                    *c = c.saturating_sub(1);
+                    if *c == 0 {
+                        self.uncounted_by_signer.remove(&k);
+                    }
+                }
+            }
+            keep
+        });
     }
 }

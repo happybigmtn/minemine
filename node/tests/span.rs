@@ -26,6 +26,7 @@ const SCALE: u128 = mine_house::round::SCALE;
 fn sim() -> Sim {
     mine_node::local::tune(Tuning {
         hour_ms: Some(10_000),
+        house_mine: Some(35_000_000),
         ..Tuning::default()
     });
     let mut sim = Sim::new(Local {
@@ -173,7 +174,7 @@ fn span_rounds_by_basic_strategy_credit_the_exact_c_and_settle_by_the_rules() {
         }
         // Settled by the rules: the record's outcome replays to its return.
         assert!(!sim.chain.kernel.house_rounds.contains_key(&id));
-        let record = sim.chain.houses.recent(&who)[0].clone();
+        let record = sim.chain.houses.settled_records(&who)[0].clone();
         assert_eq!(record.id, id);
         assert_eq!(record.outcome.last(), Some(&END));
         let t = replay(&list, &record.outcome[..record.outcome.len() - 1]).unwrap();
@@ -186,11 +187,16 @@ fn span_rounds_by_basic_strategy_credit_the_exact_c_and_settle_by_the_rules() {
             before - stake + returned,
             "the balance moves by the net"
         );
+        let cap = mine_kernel::num::part(stake, 99);
+        let (eff_cost, eff_frac) = if want.0 > cap || (want.0 == cap && want.1 > 0) {
+            (cap, 0)
+        } else {
+            (want.0, want.1)
+        };
         assert!(
-            record.edge == want.0 || record.edge == want.0 + 1,
-            "EDGE is the exact C: {} for {}",
+            record.edge == eff_cost || (eff_frac > 0 && record.edge == eff_cost + 1),
+            "EDGE is the capped C: {} for {eff_cost}",
             record.edge,
-            want.0
         );
         if t.hands[0].natural() && returned == unit * 5 / 2 {
             naturals += 1;
@@ -270,7 +276,7 @@ fn a_hand_left_alone_stands_after_thirty_seconds_and_a_wrong_choice_is_refused()
             sim.chain.houses.round(id).is_none(),
             "settled after standing"
         );
-        let record = sim.chain.houses.recent(&who)[0].clone();
+        let record = sim.chain.houses.settled_records(&who)[0].clone();
         let t = replay(&list, &record.outcome[..record.outcome.len() - 1]).unwrap();
         assert_eq!(t.hands.len(), 1);
         assert_eq!(t.hands[0].cards.len(), 2, "it stood on its two cards");

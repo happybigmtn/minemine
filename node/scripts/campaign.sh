@@ -29,7 +29,9 @@ if [ -n "${FLEET:-}" ]; then
   host_line() { echo "$1 hosts: $("$fleet" load) at=$(date -u +%H:%M:%S)"; }
   start() { # name validators [flags]
     run="$scratch/$1"; rm -rf "$run"; mkdir -p "$run"; shift
-    "$fleet" start "$@" > "$run/start.log"
+    # A measurement network on the fleet's devnet ports: the deterministic test keys, named as
+    # such, on public addresses. Never the phone devnet's directory or ports.
+    FLEET_ALLOW_PUBLIC_TEST_KEYS=1 "$fleet" start "$@" > "$run/start.log"
     "$fleet" wait
   }
   # A client of the network, given a time limit in seconds; its report comes to stdout.

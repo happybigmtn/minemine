@@ -79,7 +79,7 @@ pub struct GameId(pub u32);
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct BusinessId(pub u32);
 
-/// Canonical, collision-free `BusinessId` registry (`AUD-02`, D-305 bankruptcy-remoteness).
+/// Canonical, collision-free `BusinessId` registry (`AUD-02`, D-305 bankruptcy-remoteness, D-505).
 ///
 /// Every protocol drop owns a distinct `BusinessId` so business pools, fee routing, and FIFO
 /// claims queues never collide or share balance-sheet risk:
@@ -87,7 +87,9 @@ pub struct BusinessId(pub u32);
 /// - `1 = PERP` (sole leveraged trading house, 35M MINE genesis backing)
 /// - `2 = RAKE`
 /// - `3 = MYTH`
-/// - `4 = ART` (curated art holder pool, 0% studio cut)
+/// - `4 = ART` (curated art holder pool)
+/// - `5 = ODDS` (staged H3 module)
+/// - `6 = MEME` (MEME launch curve book)
 pub mod business_ids {
     use super::BusinessId;
 
@@ -99,8 +101,150 @@ pub mod business_ids {
     pub const RAKE: BusinessId = BusinessId(2);
     /// Drop 05 MYTH TCG pool.
     pub const MYTH: BusinessId = BusinessId(3);
-    /// Drop 06 ART curated generative art holder pool (0% studio cut).
+    /// Drop 06 ART curated generative art holder pool.
     pub const ART: BusinessId = BusinessId(4);
+    /// Drop 08 ODDS prediction market pool.
+    pub const ODDS: BusinessId = BusinessId(5);
+    /// Drop 07 MEME bonding curve pool.
+    pub const MEME: BusinessId = BusinessId(6);
+}
+
+/// Canonical unified asset identifier across native MINE, bridged external assets,
+/// protocol product ownership tokens, and MEME curve assets (D-505).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct AssetId(pub u32);
+
+impl AssetId {
+    /// Native MINE currency.
+    pub const MINE: AssetId = AssetId(0);
+    /// Bridged USDC (inert at genesis until bridge is activated).
+    pub const USDC: AssetId = AssetId(1);
+
+    /// Asset identifier for a protocol product/business pool ownership token.
+    pub const fn product(biz: BusinessId) -> AssetId {
+        AssetId(100 + biz.0)
+    }
+
+    /// Asset identifier for a MEME curve asset.
+    pub const fn meme(id: u32) -> AssetId {
+        AssetId(1000 + id)
+    }
+}
+
+/// Canonical staking token across the unified vote-escrow module (D-495): MINE plus every
+/// product's ownership token.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum StakeToken {
+    /// MINE, the platform currency (receives 50% of all fees).
+    Mine,
+    /// EDGE, the casino house book token.
+    Edge,
+    /// PERP, the SWAP/leveraged book token.
+    Perp,
+    /// RAKE, the tournament & poker book token.
+    Rake,
+    /// MYTH, the TCG book token.
+    Myth,
+    /// ART, the curated generative art book token.
+    Art,
+    /// MEME, the bonding-curve launch book token.
+    Meme,
+    /// ODDS, the prediction market book token.
+    Odds,
+}
+
+impl StakeToken {
+    /// Every stakeable token in canonical tag order.
+    pub const ALL: [StakeToken; 8] = [
+        StakeToken::Mine,
+        StakeToken::Edge,
+        StakeToken::Perp,
+        StakeToken::Rake,
+        StakeToken::Myth,
+        StakeToken::Art,
+        StakeToken::Meme,
+        StakeToken::Odds,
+    ];
+
+    /// Canonical single-byte tag (`0..=7`).
+    pub const fn tag(self) -> u8 {
+        match self {
+            StakeToken::Mine => 0,
+            StakeToken::Edge => 1,
+            StakeToken::Perp => 2,
+            StakeToken::Rake => 3,
+            StakeToken::Myth => 4,
+            StakeToken::Art => 5,
+            StakeToken::Meme => 6,
+            StakeToken::Odds => 7,
+        }
+    }
+
+    /// Reconstructs a `StakeToken` from its canonical single-byte tag.
+    pub const fn from_tag(tag: u8) -> Option<Self> {
+        match tag {
+            0 => Some(StakeToken::Mine),
+            1 => Some(StakeToken::Edge),
+            2 => Some(StakeToken::Perp),
+            3 => Some(StakeToken::Rake),
+            4 => Some(StakeToken::Myth),
+            5 => Some(StakeToken::Art),
+            6 => Some(StakeToken::Meme),
+            7 => Some(StakeToken::Odds),
+            _ => None,
+        }
+    }
+
+    /// Maps a `BusinessId` to its product `StakeToken`.
+    pub const fn from_business(b: BusinessId) -> Option<Self> {
+        match b.0 {
+            0 => Some(StakeToken::Edge),
+            1 => Some(StakeToken::Perp),
+            2 => Some(StakeToken::Rake),
+            3 => Some(StakeToken::Myth),
+            4 => Some(StakeToken::Art),
+            5 => Some(StakeToken::Odds),
+            6 => Some(StakeToken::Meme),
+            _ => None,
+        }
+    }
+
+    /// Maps a canonical [`AssetId`] (`AssetId::MINE` or `AssetId::product(...)`) to its [`StakeToken`].
+    pub const fn from_asset(asset: AssetId) -> Option<Self> {
+        if asset.0 == AssetId::MINE.0 {
+            return Some(StakeToken::Mine);
+        }
+        if asset.0 >= 100 && asset.0 < 1000 {
+            return Self::from_business(BusinessId(asset.0 - 100));
+        }
+        None
+    }
+
+    /// Returns the `BusinessId` for business-pool tokens (`None` for MINE and EDGE).
+    pub const fn business_id(self) -> Option<BusinessId> {
+        match self {
+            StakeToken::Perp => Some(business_ids::PERP),
+            StakeToken::Rake => Some(business_ids::RAKE),
+            StakeToken::Myth => Some(business_ids::MYTH),
+            StakeToken::Art => Some(business_ids::ART),
+            StakeToken::Odds => Some(business_ids::ODDS),
+            _ => None,
+        }
+    }
+
+    /// Canonical uppercase symbol.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            StakeToken::Mine => "MINE",
+            StakeToken::Edge => "EDGE",
+            StakeToken::Perp => "PERP",
+            StakeToken::Rake => "RAKE",
+            StakeToken::Myth => "MYTH",
+            StakeToken::Art => "ART",
+            StakeToken::Meme => "MEME",
+            StakeToken::Odds => "ODDS",
+        }
+    }
 }
 
 /// Canonical business pool id for the PERP bankruptcy-remote house vault (D-307, `AUD-02`).
@@ -122,8 +266,27 @@ pub enum SpotAsset {
 }
 
 impl SpotAsset {
+    /// EDGE casino house ownership token paired with MINE (`EDGE/MINE`).
+    pub const EDGE: SpotAsset = SpotAsset::Edge;
     /// Canonical PERP house ownership token paired with MINE (`PERP/MINE`, D-307).
     pub const PERP: SpotAsset = SpotAsset::Biz(PERP_BUSINESS_ID);
+    /// RAKE tournament & poker pool ownership token paired with MINE (`RAKE/MINE`).
+    pub const RAKE: SpotAsset = SpotAsset::Biz(business_ids::RAKE);
+    /// MYTH TCG pool ownership token paired with MINE (`MYTH/MINE`).
+    pub const MYTH: SpotAsset = SpotAsset::Biz(business_ids::MYTH);
+    /// ART curated art pool ownership token paired with MINE (`ART/MINE`).
+    pub const ART: SpotAsset = SpotAsset::Biz(business_ids::ART);
+    /// MEME launch book pool ownership token paired with MINE (`MEME/MINE`).
+    pub const MEME: SpotAsset = SpotAsset::Biz(business_ids::MEME);
+    /// All six product tokens seeded with Day-0 MINE/token SPOT pools at genesis.
+    pub const GENESIS_ALL: [SpotAsset; 6] = [
+        Self::EDGE,
+        Self::RAKE,
+        Self::MYTH,
+        Self::ART,
+        Self::PERP,
+        Self::MEME,
+    ];
 }
 
 /// Direction of a spot market swap or limit order against MINE.
@@ -215,11 +378,20 @@ pub enum RuleAccount {
     /// market-making and liquidity bucket (D-307). May only trade counter-trend against SPOT or
     /// NDF pools within published deviation thresholds and per-window budget caps.
     MarketMaker,
+    /// Community loss-claim reserve: 5% (50M MINE) at genesis (D-437), claimable by Hyperliquid-only
+    /// verified biggest losers (20% liquid + 80% 60m veMINE lock at 24m effective weight).
+    LossClaim,
+    /// Ring-fenced Drop Graduation Treasury: 8% (80M MINE) at genesis funding Phase-3 uniform-price
+    /// reverse Treasury auctions across experimental drops (`graduation.rs`).
+    GraduationTreasury,
+    /// Supplemental Pre-Big Bang / Season 1 points-farming pool: 10% (100M MINE) at genesis (D-437),
+    /// released linearly over 365 days from mainnet launch, strictly excluded from `supply.mined`.
+    Season1Points,
 }
 
 impl RuleAccount {
     /// Every rule-bound account, in the order their balances are stored.
-    pub const ALL: [RuleAccount; 14] = [
+    pub const ALL: [RuleAccount; 17] = [
         RuleAccount::Places,
         RuleAccount::PlacesStore,
         RuleAccount::Bench,
@@ -234,6 +406,9 @@ impl RuleAccount {
         RuleAccount::InvestorsVested,
         RuleAccount::TeamVested,
         RuleAccount::MarketMaker,
+        RuleAccount::LossClaim,
+        RuleAccount::GraduationTreasury,
+        RuleAccount::Season1Points,
     ];
 
     /// This account's position in `ALL`.
@@ -253,6 +428,9 @@ impl RuleAccount {
             RuleAccount::InvestorsVested => 11,
             RuleAccount::TeamVested => 12,
             RuleAccount::MarketMaker => 13,
+            RuleAccount::LossClaim => 14,
+            RuleAccount::GraduationTreasury => 15,
+            RuleAccount::Season1Points => 16,
         }
     }
 }

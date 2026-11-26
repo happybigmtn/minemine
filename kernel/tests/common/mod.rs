@@ -546,9 +546,9 @@ impl Chain {
         self.s.accounts.get(&who).map_or(0, |a| a.embers)
     }
 
-    /// An account's rake credits.
+    /// An account's rake credits (lazily decayed to the current day, D-505).
     pub fn credits_of(&self, who: AccountId) -> Amount {
-        self.s.accounts.get(&who).map_or(0, |a| a.credits)
+        self.s.effective_credits(&who)
     }
 
     /// What an account has staked and earning.

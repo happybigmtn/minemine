@@ -37,6 +37,10 @@ enum Action {
         token_pick: u8,
         ask_mine: u64,
     },
+    ListCurvePlus {
+        token_pick: u8,
+        premium_mine: u64,
+    },
     Unlist {
         token_pick: u8,
     },
@@ -61,6 +65,7 @@ fn action_strategy() -> impl Strategy<Value = Action> {
         ).prop_map(|(mints, burns, seed_byte)| Action::BatchMintBurn { mints, burns, seed_byte }),
         2 => (0u8..=31, 1u8..=4).prop_map(|(token_pick, to_user)| Action::Transfer { token_pick, to_user }),
         2 => (0u8..=31, 1u64..=2_000).prop_map(|(token_pick, ask_mine)| Action::List { token_pick, ask_mine }),
+        2 => (0u8..=31, 0u64..=250).prop_map(|(token_pick, premium_mine)| Action::ListCurvePlus { token_pick, premium_mine }),
         1 => (0u8..=31).prop_map(|token_pick| Action::Unlist { token_pick }),
         3 => (
             0u8..=31,
@@ -208,6 +213,13 @@ proptest! {
                     if !live.is_empty() {
                         let (serial, owner) = live[token_pick as usize % live.len()];
                         push_tx(&c, owner, TxBody::ArtList { release: 1, serial, ask: Amount::from(ask_mine) * MINE });
+                    }
+                }
+                Action::ListCurvePlus { token_pick, premium_mine } => {
+                    let live = live_tokens(&c);
+                    if !live.is_empty() {
+                        let (serial, owner) = live[token_pick as usize % live.len()];
+                        push_tx(&c, owner, TxBody::ArtListCurvePlus { release: 1, serial, premium: Amount::from(premium_mine) * MINE });
                     }
                 }
                 Action::Unlist { token_pick } => {

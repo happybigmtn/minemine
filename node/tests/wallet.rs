@@ -2,6 +2,8 @@
 //! signature as a transaction carries them, every refusal of the proof, and what the chain does
 //! with an owner's transaction. The vectors in `tests/vectors/wallet.json` are made here and
 //! checked again by `client/test/wallet-vectors.test.ts`, which is written from the document.
+mod common;
+
 use commonware_cryptography::{ed25519, Signer as _};
 use mine_core::{hex, Json};
 use mine_kernel::{
@@ -31,7 +33,7 @@ const ORIGIN: &str = "https://prrp.fun";
 fn sim() -> Sim {
     // Every network of this process has the settled site and a short wait.
     local::set_wallet(None, Some(WAIT));
-    let mut sim = Sim::new(Local {
+    let local = Local {
         validators: 4,
         players: 8,
         base_port: 0,
@@ -43,7 +45,10 @@ fn sim() -> Sim {
         hosts: Vec::new(),
         house_min: false,
         window_ms: None,
-    });
+    };
+    let mut genesis = local.genesis();
+    common::prefund_players(&local, &mut genesis);
+    let mut sim = Sim::on(local, genesis.build().expect("the genesis builds"));
     sim.check_root = true;
     sim
 }
@@ -151,7 +156,8 @@ fn a_passkey_owns_the_account_its_key_names_and_authorises_a_session_key() {
     let (mut sim, passkey, account) = with_account(7);
     let session = ed25519::PrivateKey::from_seed(9_100);
     let height = sim.chain.head.height;
-    let call = grant(public(&session), 100 * MINE, 2 * MINE, height + 1_000);
+    let (limit, tips) = sim.chain.kernel.prompt_ceilings();
+    let call = grant(public(&session), limit, tips, height + 1_000);
     let tx = prompt(&sim, account, &passkey, call.clone());
     assert_eq!(check(&sim, &tx), Ok(()));
     assert_eq!(sim.chain.may_sign(&tx), Ok(()));
@@ -170,7 +176,7 @@ fn a_passkey_owns_the_account_its_key_names_and_authorises_a_session_key() {
             .head
             .height
             .saturating_add(mine_node::types::MAX_TX_LIFE_BLOCKS),
-        transfer(public(&sim.local.player_key(1)), MINE),
+        transfer(public(&sim.local.player_key(1)), tips / 2),
     );
     assert_eq!(whys(&mut sim, vec![pay]), ["ok"]);
 
@@ -185,7 +191,7 @@ fn a_passkey_owns_the_account_its_key_names_and_authorises_a_session_key() {
     next.nonce = 1;
     assert_eq!(check(&sim, &next), Err("wallet/BadChallenge"));
     let mut other = tx.clone();
-    other.call = grant(public(&session), 100 * MINE, 2 * MINE, height + 1_001);
+    other.call = grant(public(&session), limit, tips, height + 1_001);
     assert_eq!(check(&sim, &other), Err("wallet/BadChallenge"));
     let mut moved = tx.clone();
     moved.signer = public(&sim.local.player_key(2));
@@ -1006,7 +1012,9 @@ fn the_vectors_on_file_are_what_this_node_makes() {
 /// refused for any other origin or challenge.
 #[test]
 fn what_chromium_wrote_has_the_fixed_shape() {
-    let kept = Json::parse(include_str!("vectors/chromium-clientdata.json")).unwrap();
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/chromium-clientdata.json");
+    let kept = Json::parse(&std::fs::read_to_string(path).expect("the samples")).unwrap();
     let origin = kept.get("origin").and_then(Json::as_str).unwrap();
     let samples = kept.get("samples").and_then(Json::as_arr).unwrap();
     assert!(samples.len() >= 6);

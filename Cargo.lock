@@ -1933,13 +1933,16 @@ dependencies = [
  "commonware-codec",
  "commonware-consensus",
  "commonware-cryptography",
+ "commonware-math",
  "commonware-parallel",
  "commonware-utils",
+ "getrandom 0.4.3",
  "mine-core",
  "mine-node",
  "mine-registry",
  "proptest",
  "rand 0.10.3",
+ "rand_core 0.10.1",
 ]
 
 [[package]]
@@ -1953,12 +1956,14 @@ dependencies = [
  "commonware-consensus",
  "commonware-cryptography",
  "commonware-macros",
+ "commonware-math",
  "commonware-p2p",
  "commonware-parallel",
  "commonware-runtime",
  "commonware-stream",
  "commonware-utils",
  "draupnir-mining",
+ "getrandom 0.4.3",
  "mine-core",
  "mine-edge-rules",
  "mine-house",
@@ -2036,6 +2041,7 @@ name = "mine-validator"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "commonware-codec",
  "commonware-cryptography",
  "draupnir-mining",
  "mine-core",

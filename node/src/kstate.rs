@@ -314,6 +314,230 @@ impl KernelBytes for State {
             w.bytes(&kcodec::spot_limit(l));
         }
         w.bytes(&kcodec::mm_guard(&self.mm_guard));
+        // Explicit tagged tail sections (resolving custody vs. meme_markets vs. liquidity_ext).
+        // Tags must be written in strictly ascending order:
+        //   0x01 = custody vaults
+        //   0x02 = meme_markets + meme_holders
+        //   0x03 = D-505 external_balances, bridge, bonds, oracle feeds, art burn bitmap, RSD, loss_claim
+        //   0x04 = D-495 unified vote-escrow pools & locks
+        //   0x05 = D-493/D-495 quoting_vault, markets, ladders, quotes, scores, ndf_guard, odds book
+        if !self.custody.is_empty() {
+            w.u8(0x01);
+            w.count(self.custody.len());
+            for (id, vault) in &self.custody {
+                w.fixed(&id.0);
+                w.bytes(&kcodec::custody(vault));
+            }
+        }
+        if let Some(market) = self.meme_markets.get(&()) {
+            w.u8(0x02);
+            w.bytes(&kcodec::meme_market(market));
+            w.count(self.meme_holders.len());
+            for (who, holder) in &self.meme_holders {
+                w.fixed(&who.0);
+                w.u128(*holder);
+            }
+        }
+        let has_d505 = !self.external_balances.is_empty()
+            || self.bridge != mine_kernel::BridgeState::default()
+            || !self.validator_bonds.is_empty()
+            || !self.oracle_feeds.is_empty()
+            || !self.art_burn_bitmap.is_empty()
+            || !self.storage_deposits.is_empty()
+            || self.loss_claim.is_some()
+            || !self.loss_claim_nullifiers.is_empty();
+        if has_d505 {
+            w.u8(0x03);
+            w.count(self.external_balances.len());
+            for ((id, asset), v) in &self.external_balances {
+                w.fixed(&id.0);
+                w.u32(asset.0);
+                w.u128(*v);
+            }
+            w.bytes(&kcodec::bridge_state(&self.bridge));
+            w.count(self.validator_bonds.len());
+            for (id, b) in &self.validator_bonds {
+                w.fixed(&id.0);
+                w.bytes(&kcodec::validator_bond(b));
+            }
+            w.count(self.oracle_feeds.len());
+            for (id, f) in &self.oracle_feeds {
+                w.u32(*id);
+                w.bytes(&kcodec::oracle_feed(f));
+            }
+            w.count(self.art_burn_bitmap.len());
+            for ((rel, word), bits) in &self.art_burn_bitmap {
+                w.u32(*rel);
+                w.u32(*word);
+                w.fixed(bits);
+            }
+            w.count(self.storage_deposits.len());
+            for ((kind, key), dep) in &self.storage_deposits {
+                w.u8(*kind);
+                w.bytes(key);
+                w.bytes(&kcodec::storage_deposit(dep));
+            }
+            w.bool(self.loss_claim.is_some());
+            if let Some(cfg) = &self.loss_claim {
+                w.bytes(&kcodec::loss_claim_config(cfg));
+            }
+            w.count(self.loss_claim_nullifiers.len());
+            for (page, bits) in &self.loss_claim_nullifiers {
+                w.u16(*page);
+                w.bytes(bits);
+            }
+        }
+        if !self.ve_pools.is_empty()
+            || !self.ve_locks.is_empty()
+            || !self.ve_epoch_deltas.is_empty()
+            || !self.ve_epoch_snapshots.is_empty()
+        {
+            w.u8(0x04);
+            w.count(self.ve_pools.len());
+            for (token, pool) in &self.ve_pools {
+                w.u8(token.tag());
+                w.bytes(&kcodec::ve_pool(pool));
+            }
+            w.count(self.ve_locks.len());
+            for ((token, who), lock) in &self.ve_locks {
+                w.u8(token.tag());
+                w.fixed(&who.0);
+                w.bytes(&kcodec::ve_lock(lock));
+            }
+            w.count(self.ve_epoch_deltas.len());
+            for ((token, epoch), d) in &self.ve_epoch_deltas {
+                w.u8(token.tag());
+                w.u64(*epoch);
+                w.bytes(&kcodec::ve_epoch_delta(d));
+            }
+            w.count(self.ve_epoch_snapshots.len());
+            for ((token, epoch), snap) in &self.ve_epoch_snapshots {
+                w.u8(token.tag());
+                w.u64(*epoch);
+                w.bytes(&kcodec::ve_epoch_snapshot(snap));
+            }
+        }
+        let has_liquidity_ext = self.quoting_vault != mine_kernel::ProtocolVault::default()
+            || !self.vault_markets.is_empty()
+            || !self.fee_splits.is_empty()
+            || !self.spot_ladders.is_empty()
+            || !self.spot_quotes.is_empty()
+            || !self.maker_scores.is_empty()
+            || self.ndf_guard != mine_kernel::NdfVwapGuard::default()
+            || !self.odds_markets.is_empty()
+            || !self.odds_orders.is_empty()
+            || !self.odds_positions.is_empty()
+            || !self.odds_seasons.is_empty();
+        if has_liquidity_ext {
+            w.u8(0x05);
+            w.bytes(&kcodec::quoting_vault(&self.quoting_vault));
+            w.count(self.vault_markets.len());
+            for (m, vm) in &self.vault_markets {
+                kcodec::quoted_market(&mut w, *m);
+                w.bytes(&kcodec::vault_market(vm));
+            }
+            w.count(self.fee_splits.len());
+            for (p, b) in &self.fee_splits {
+                kcodec::fee_product(&mut w, *p);
+                w.bytes(&kcodec::fee_bucket(b));
+            }
+            w.count(self.spot_ladders.len());
+            for (a, l) in &self.spot_ladders {
+                kcodec::spot_asset(&mut w, *a);
+                w.bytes(&kcodec::spot_ladder(l));
+            }
+            w.count(self.spot_quotes.len());
+            for ((a, who), q) in &self.spot_quotes {
+                kcodec::spot_asset(&mut w, *a);
+                w.fixed(&who.0);
+                w.bytes(&kcodec::maker_quote(q));
+            }
+            w.count(self.maker_scores.len());
+            for (who, sc) in &self.maker_scores {
+                w.fixed(&who.0);
+                w.bytes(&kcodec::maker_score(sc));
+            }
+            w.bytes(&kcodec::ndf_guard(&self.ndf_guard));
+            w.count(self.odds_markets.len());
+            for (id, m) in &self.odds_markets {
+                w.u32(*id);
+                w.bytes(&kcodec::odds_market(m));
+            }
+            w.count(self.odds_orders.len());
+            for ((mid, oid), o) in &self.odds_orders {
+                w.u32(*mid);
+                w.u64(*oid);
+                w.bytes(&kcodec::odds_order(o));
+            }
+            w.count(self.odds_positions.len());
+            for ((mid, who), p) in &self.odds_positions {
+                w.u32(*mid);
+                w.fixed(&who.0);
+                w.bytes(&kcodec::odds_position(p));
+            }
+            w.count(self.odds_seasons.len());
+            for (sid, sea) in &self.odds_seasons {
+                w.u32(*sid);
+                w.bytes(&kcodec::odds_season(sea));
+            }
+        }
+        if !self.spot_lp_rewards.is_empty() {
+            w.u8(0x06);
+            w.count(self.spot_lp_rewards.len());
+            for ((a, who), rew) in &self.spot_lp_rewards {
+                kcodec::spot_asset(&mut w, *a);
+                w.fixed(&who.0);
+                w.bytes(&kcodec::spot_lp_reward(rew));
+            }
+        }
+        if !self.drop_graduations.is_empty() || !self.grad_commits.is_empty() {
+            w.u8(0x07);
+            w.count(self.drop_graduations.len());
+            for (a, g) in &self.drop_graduations {
+                kcodec::spot_asset(&mut w, *a);
+                w.bytes(&kcodec::drop_graduation(g));
+            }
+            w.count(self.grad_commits.len());
+            for ((a, who), c) in &self.grad_commits {
+                kcodec::spot_asset(&mut w, *a);
+                w.fixed(&who.0);
+                w.bytes(&kcodec::grad_commit(c));
+            }
+        }
+        if !self.meme_auctions.is_empty()
+            || !self.meme_tickers.is_empty()
+            || !self.meme_ticker_holders.is_empty()
+        {
+            w.u8(0x08);
+            w.count(self.meme_auctions.len());
+            for (t, a) in &self.meme_auctions {
+                kcodec::ticker_key(&mut w, *t);
+                w.bytes(&kcodec::meme_auction(a));
+            }
+            w.count(self.meme_tickers.len());
+            for (t, m) in &self.meme_tickers {
+                kcodec::ticker_key(&mut w, *t);
+                w.bytes(&kcodec::meme_ticker(m));
+            }
+            w.count(self.meme_ticker_holders.len());
+            for ((t, who), held) in &self.meme_ticker_holders {
+                kcodec::ticker_key(&mut w, *t);
+                w.fixed(&who.0);
+                w.u128(*held);
+            }
+        }
+        if self.season1_points.is_some() || !self.season1_points_nullifiers.is_empty() {
+            w.u8(0x09);
+            w.bool(self.season1_points.is_some());
+            if let Some(cfg) = &self.season1_points {
+                w.bytes(&kcodec::season1_points_state(cfg));
+            }
+            w.count(self.season1_points_nullifiers.len());
+            for (page, bits) in &self.season1_points_nullifiers {
+                w.u16(*page);
+                w.bytes(bits);
+            }
+        }
         w.0
     }
 
@@ -604,6 +828,259 @@ impl KernelBytes for State {
             );
         }
         s.mm_guard = kcodec::read_mm_guard(r.bytes()?)?;
+        let mut last_tag = 0u8;
+        while !r.done() {
+            let tag = r.u8()?;
+            if tag <= last_tag {
+                return None;
+            }
+            last_tag = tag;
+            match tag {
+                0x01 => {
+                    let count = r.count_of(36)?;
+                    if count == 0 {
+                        return None;
+                    }
+                    for _ in 0..count {
+                        let id = AccountId(r.arr()?);
+                        if !s.accounts.contains_key(&id) || s.custody.contains_key(&id) {
+                            return None;
+                        }
+                        s.custody.insert(id, kcodec::read_custody(r.bytes()?)?);
+                    }
+                }
+                0x02 => {
+                    s.meme_markets
+                        .insert((), kcodec::read_meme_market(r.bytes()?)?);
+                    for _ in 0..r.count_of(48)? {
+                        let who = AccountId(r.arr()?);
+                        let holder = r.u128()?;
+                        s.meme_holders.insert(who, holder);
+                    }
+                }
+                0x03 => {
+                    for _ in 0..r.count_of(52)? {
+                        let id = AccountId(r.arr()?);
+                        let asset = mine_kernel::AssetId(r.u32()?);
+                        let v = r.u128()?;
+                        s.external_balances.insert((id, asset), v);
+                    }
+                    s.bridge = kcodec::read_bridge_state(r.bytes()?)?;
+                    for _ in 0..r.count_of(36)? {
+                        let id = AccountId(r.arr()?);
+                        s.validator_bonds
+                            .insert(id, kcodec::read_validator_bond(r.bytes()?)?);
+                    }
+                    for _ in 0..r.count_of(8)? {
+                        let id = r.u32()?;
+                        s.oracle_feeds
+                            .insert(id, kcodec::read_oracle_feed(r.bytes()?)?);
+                    }
+                    for _ in 0..r.count_of(40)? {
+                        let rel = r.u32()?;
+                        let word = r.u32()?;
+                        let bits: [u8; 32] = r.arr()?;
+                        s.art_burn_bitmap.insert((rel, word), bits);
+                    }
+                    for _ in 0..r.count_of(9)? {
+                        let kind = r.u8()?;
+                        let key = r.bytes()?.to_vec();
+                        let dep = kcodec::read_storage_deposit(r.bytes()?)?;
+                        s.storage_deposits.insert((kind, key), dep);
+                    }
+                    s.loss_claim = if r.bool()? {
+                        Some(kcodec::read_loss_claim_config(r.bytes()?)?)
+                    } else {
+                        None
+                    };
+                    for _ in 0..r.count_of(6)? {
+                        let page = r.u16()?;
+                        let raw = r.bytes()?;
+                        let bits: [u8; 4096] = raw.try_into().ok()?;
+                        s.loss_claim_nullifiers.insert(page, bits);
+                    }
+                }
+                0x04 => {
+                    for _ in 0..r.count_of(5)? {
+                        let token = mine_kernel::StakeToken::from_tag(r.u8()?)?;
+                        s.ve_pools.insert(token, kcodec::read_ve_pool(r.bytes()?)?);
+                    }
+                    for _ in 0..r.count_of(37)? {
+                        let token = mine_kernel::StakeToken::from_tag(r.u8()?)?;
+                        let who = AccountId(r.arr()?);
+                        s.ve_locks
+                            .insert((token, who), kcodec::read_ve_lock(r.bytes()?)?);
+                    }
+                    for _ in 0..r.count_of(13)? {
+                        let token = mine_kernel::StakeToken::from_tag(r.u8()?)?;
+                        let epoch = r.u64()?;
+                        s.ve_epoch_deltas
+                            .insert((token, epoch), kcodec::read_ve_epoch_delta(r.bytes()?)?);
+                    }
+                    for _ in 0..r.count_of(13)? {
+                        let token = mine_kernel::StakeToken::from_tag(r.u8()?)?;
+                        let epoch = r.u64()?;
+                        s.ve_epoch_snapshots.insert(
+                            (token, epoch),
+                            kcodec::read_ve_epoch_snapshot(r.bytes()?)?,
+                        );
+                    }
+                }
+                0x05 => {
+                    s.quoting_vault = kcodec::read_quoting_vault(r.bytes()?)?;
+                    for _ in 0..r.count_of(5)? {
+                        let m = kcodec::read_quoted_market(&mut r)?;
+                        s.vault_markets
+                            .insert(m, kcodec::read_vault_market(r.bytes()?)?);
+                    }
+                    for _ in 0..r.count_of(5)? {
+                        let p = kcodec::read_fee_product(&mut r)?;
+                        s.fee_splits
+                            .insert(p, kcodec::read_fee_bucket(r.bytes()?)?);
+                    }
+                    for _ in 0..r.count_of(5)? {
+                        let a = kcodec::read_spot_asset(&mut r)?;
+                        s.spot_ladders
+                            .insert(a, kcodec::read_spot_ladder(r.bytes()?)?);
+                    }
+                    for _ in 0..r.count_of(37)? {
+                        let a = kcodec::read_spot_asset(&mut r)?;
+                        let who = AccountId(r.arr()?);
+                        s.spot_quotes
+                            .insert((a, who), kcodec::read_maker_quote(r.bytes()?)?);
+                    }
+                    for _ in 0..r.count_of(36)? {
+                        let who = AccountId(r.arr()?);
+                        s.maker_scores
+                            .insert(who, kcodec::read_maker_score(r.bytes()?)?);
+                    }
+                    s.ndf_guard = kcodec::read_ndf_guard(r.bytes()?)?;
+                    for _ in 0..r.count_of(8)? {
+                        let id = r.u32()?;
+                        s.odds_markets
+                            .insert(id, kcodec::read_odds_market(r.bytes()?)?);
+                    }
+                    for _ in 0..r.count_of(16)? {
+                        let mid = r.u32()?;
+                        let oid = r.u64()?;
+                        s.odds_orders
+                            .insert((mid, oid), kcodec::read_odds_order(r.bytes()?)?);
+                    }
+                    for _ in 0..r.count_of(40)? {
+                        let mid = r.u32()?;
+                        let who = AccountId(r.arr()?);
+                        s.odds_positions
+                            .insert((mid, who), kcodec::read_odds_position(r.bytes()?)?);
+                    }
+                    for _ in 0..r.count_of(8)? {
+                        let sid = r.u32()?;
+                        s.odds_seasons
+                            .insert(sid, kcodec::read_odds_season(r.bytes()?)?);
+                    }
+                }
+                0x06 => {
+                    for _ in 0..r.count_of(37)? {
+                        let a = kcodec::read_spot_asset(&mut r)?;
+                        let who = AccountId(r.arr()?);
+                        s.spot_lp_rewards
+                            .insert((a, who), kcodec::read_spot_lp_reward(r.bytes()?)?);
+                    }
+                }
+                0x07 => {
+                    s.drop_graduations = Map::new();
+                    for _ in 0..r.count_of(9)? {
+                        let a = kcodec::read_spot_asset(&mut r)?;
+                        s.drop_graduations
+                            .insert(a, kcodec::read_drop_graduation(r.bytes()?)?);
+                    }
+                    s.grad_commits = Map::new();
+                    for _ in 0..r.count_of(37)? {
+                        let a = kcodec::read_spot_asset(&mut r)?;
+                        let who = AccountId(r.arr()?);
+                        s.grad_commits
+                            .insert((a, who), kcodec::read_grad_commit(r.bytes()?)?);
+                    }
+                }
+                0x08 => {
+                    s.meme_auctions = Map::new();
+                    for _ in 0..r.count_of(13)? {
+                        let t = kcodec::read_ticker_key(&mut r)?;
+                        s.meme_auctions
+                            .insert(t, kcodec::read_meme_auction(r.bytes()?)?);
+                    }
+                    s.meme_tickers = Map::new();
+                    for _ in 0..r.count_of(13)? {
+                        let t = kcodec::read_ticker_key(&mut r)?;
+                        s.meme_tickers
+                            .insert(t, kcodec::read_meme_ticker(r.bytes()?)?);
+                    }
+                    s.meme_ticker_holders = Map::new();
+                    for _ in 0..r.count_of(57)? {
+                        let t = kcodec::read_ticker_key(&mut r)?;
+                        let who = AccountId(r.arr()?);
+                        let held = r.u128()?;
+                        s.meme_ticker_holders.insert((t, who), held);
+                    }
+                }
+                0x09 => {
+                    s.season1_points = if r.bool()? {
+                        Some(kcodec::read_season1_points_state(r.bytes()?)?)
+                    } else {
+                        None
+                    };
+                    s.season1_points_nullifiers = Map::new();
+                    for _ in 0..r.count_of(6)? {
+                        let page = r.u16()?;
+                        let raw = r.bytes()?;
+                        let bits: [u8; 4096] = raw.try_into().ok()?;
+                        s.season1_points_nullifiers.insert(page, bits);
+                    }
+                }
+                _ => return None,
+            }
+        }
+        // Rebuild derived O(log N) indices cleanly from primary maps (D-505).
+        for (id, st) in &s.stakes {
+            if st.leaving > 0 {
+                s.stake_expiries.insert((st.leave_day, *id));
+            }
+            if st.lock_end_day > 0 {
+                s.stake_expiries.insert((st.lock_end_day, *id));
+            }
+        }
+        for (id, t) in &s.house_days {
+            s.house_day_active.insert((t.day, *id));
+        }
+        for (id, a) in &s.house_edge {
+            for (d, _) in &a.pending {
+                s.house_pending_accounts.insert((*d, *id));
+            }
+        }
+        for ((b, id), a) in &s.biz_accounts {
+            for (p, _) in &a.pending {
+                s.biz_pending_accounts.insert((*b, *p, *id));
+            }
+        }
+        for (key, rec) in &s.biz_receipts {
+            s.biz_receipt_expiries.insert((rec.height, *key));
+        }
+        for ((asset, id), l) in &s.spot_limits {
+            s.spot_limit_index
+                .insert((*asset, l.side, l.price_key, *id));
+        }
+        for ((asset, id), rew) in &s.spot_lp_rewards {
+            if rew.pending_shares > 0 {
+                s.spot_lp_maturities
+                    .insert((*asset, rew.pending_eligible_epoch, *id));
+            }
+        }
+        if s.custody_beneficiaries
+            .iter()
+            .flatten()
+            .any(|id| !s.custody.contains_key(id))
+        {
+            return None;
+        }
         r.done().then_some(s)
     }
 }

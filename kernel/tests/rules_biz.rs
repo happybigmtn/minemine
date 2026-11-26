@@ -1294,22 +1294,37 @@ fn rake_attribution_sums_exactly() {
         count(&effects, |e| matches!(e, Effect::PoolAttributed { .. })),
         3
     );
-    let m = match_of(&c, B, P, 42);
-    assert_eq!((m.charged, m.attributed, m.fees), (6, 6, 6));
-    assert_eq!(m.records.len(), 3);
-    for (i, r) in m.records.iter().enumerate() {
-        assert_eq!(r.business, B);
-        assert_eq!(r.product, P);
-        assert_eq!(r.match_id, 42);
-        assert_eq!(r.account, u(1 + i as u8));
-        assert_eq!(r.format, AttributionFormat::Settlement);
-        assert_eq!(r.attributed, attributed[i]);
-        assert_eq!(r.charged, 6);
-        assert_eq!(r.policy_version, 1);
+    let recorded: Vec<_> = effects
+        .iter()
+        .filter_map(|e| match e {
+            Effect::MatchRakeRecorded {
+                business,
+                product,
+                match_id,
+                account,
+                attributed,
+                charged,
+                commitment,
+            } => Some((*business, *product, *match_id, *account, *attributed, *charged, *commitment)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(recorded.len(), 3);
+    for (i, r) in recorded.iter().enumerate() {
+        assert_eq!(r.0, B);
+        assert_eq!(r.1, P);
+        assert_eq!(r.2, 42);
+        assert_eq!(r.3, u(1 + i as u8));
+        assert_eq!(r.4, attributed[i]);
+        assert_eq!(r.5, 6);
+        assert_ne!(r.6, [0u8; 32]);
     }
+    // Completed match is pruned from consensus `biz_matches` and committed in `matches_commitment` (D-505).
+    assert!(!c.s.biz_matches.contains_key(&(B, P, 42)));
     // Issuance is the attributed share at rate 1:1 — 1 + 2 + 3 units, nothing more.
     let p = ledger(&c, B);
     assert_eq!(p.issued, 6);
+    assert_eq!(p.matches_commitment, recorded[2].6);
     assert_eq!(c.s.biz_payables.get(&(B, PAYEE)).copied(), Some(3));
 }
 
@@ -1327,7 +1342,7 @@ fn side_pots_attributed() {
         accept_on(B, u(2), P, 10, 0),
         accept_on(B, u(3), P, 10, 0),
     ]);
-    c.ok(vec![
+    let effects = c.ok(vec![
         settle_r(
             B,
             0,
@@ -1350,11 +1365,16 @@ fn side_pots_attributed() {
             Some(rake_report(7, attributed[2], 7)),
         ),
     ]);
-    let m = match_of(&c, B, P, 7);
-    assert_eq!((m.charged, m.attributed, m.fees), (7, 7, 7));
-    let got: Vec<Amount> = m.records.iter().map(|r| r.attributed).collect();
+    let got: Vec<Amount> = effects
+        .iter()
+        .filter_map(|e| match e {
+            Effect::MatchRakeRecorded { attributed, .. } => Some(*attributed),
+            _ => None,
+        })
+        .collect();
     assert_eq!(got, attributed);
     assert_eq!(got[2], 4, "the seat that contributed most attributes most");
+    assert!(!c.s.biz_matches.contains_key(&(B, P, 7)));
 }
 
 #[test]
@@ -1403,7 +1423,8 @@ fn apportion_dust_deterministic() {
     a.ok(items.clone());
     b.ok(items);
     assert_eq!(a.s, b.s);
-    assert_eq!(match_of(&a, B, P, 3).attributed, 4);
+    assert_ne!(ledger(&a, B).matches_commitment, [0u8; 32]);
+    assert_eq!(ledger(&a, B).issued, 4);
 }
 
 #[test]
@@ -1432,10 +1453,17 @@ fn unmatched_and_dead_hand_earn_nothing() {
     c.ok(vec![settle_r(B, 0, 10, vec![], None)]);
     assert!(c.s.biz_matches.is_empty());
     // A dead hand: a zero report — `charged == 0`, no legs, no units.
-    c.ok(vec![settle_r(B, 1, 10, vec![], Some(rake_report(9, 0, 0)))]);
-    let m = match_of(&c, B, P, 9);
-    assert_eq!((m.charged, m.attributed, m.fees), (0, 0, 0));
-    assert_eq!(m.records[0].attributed, 0);
+    let fx = c.ok(vec![settle_r(B, 1, 10, vec![], Some(rake_report(9, 0, 0)))]);
+    assert!(fx.iter().any(|e| matches!(
+        e,
+        Effect::MatchRakeRecorded {
+            match_id: 9,
+            attributed: 0,
+            charged: 0,
+            ..
+        }
+    )));
+    assert!(!c.s.biz_matches.contains_key(&(B, P, 9)));
     assert_eq!(ledger(&c, B).issued, 0);
 }
 
@@ -1530,8 +1558,17 @@ fn no_self_funded_loop() {
     assert_eq!(p.backing, backing_before - 4);
     assert_eq!(c.s.biz_payables.get(&(B, PAYEE)).copied(), Some(5));
     assert_eq!(p.issued, 1, "only escrow-funded participation issues");
-    let m = match_of(&c, B, P, 3);
-    assert_eq!((m.charged, m.attributed, m.fees), (1, 1, 1));
+    assert!(effects.iter().any(|e| matches!(
+        e,
+        Effect::MatchRakeRecorded {
+            business,
+            product,
+            match_id: 3,
+            charged: 1,
+            attributed: 1,
+            ..
+        } if *business == B && *product == P
+    )));
     assert!(effects
         .iter()
         .any(|e| matches!(e, Effect::PoolAttributed { .. })));
@@ -1620,6 +1657,11 @@ fn d224_rake_empty_payee_set_and_bound_mine_chip_dump_blocked() {
             daily: false,
         },
     );
+    {
+        let acct = c.s.accounts.get_mut(&u(7)).unwrap();
+        acct.bound += acct.mine;
+        acct.mine = 0;
+    }
     assert!(c.bound_of(u(7)) >= buy_in);
     c.run(u(7), enter(LOWEST));
     c.run(u(8), enter(LOWEST));
@@ -1677,16 +1719,25 @@ fn two_formats_isolated() {
     ]);
     // Both products settle a match numbered 9 — the ids never collide across products, and
     // each record carries its own product's declared format (the report cannot claim one).
-    c.ok(vec![
+    let fx = c.ok(vec![
         settle_r(B, 0, 8, vec![vault(2)], Some(rake_report(9, 2, 4))),
         settle_r(B, 1, 7, vec![vault(3)], Some(rake_report(9, 3, 3))),
     ]);
     let settlement = match_of(&c, B, P, 9);
-    let entry = match_of(&c, B, P2, 9);
     assert_eq!(settlement.records[0].format, AttributionFormat::Settlement);
-    assert_eq!(entry.records[0].format, AttributionFormat::Entry);
     assert_eq!((settlement.charged, settlement.attributed), (4, 2));
-    assert_eq!((entry.charged, entry.attributed), (3, 3));
+    // Product P2's match 9 completed (`3 == 3`) so it is pruned from `biz_matches` and emitted.
+    assert!(!c.s.biz_matches.contains_key(&(B, P2, 9)));
+    assert!(fx.iter().any(|e| matches!(
+        e,
+        Effect::MatchRakeRecorded {
+            product,
+            match_id: 9,
+            attributed: 3,
+            charged: 3,
+            ..
+        } if *product == P2
+    )));
     assert_eq!(ledger(&c, B).issued, 5);
 }
 
@@ -1814,9 +1865,18 @@ fn funded_match_fees_can_back_a_later_seats_share() {
     )]);
     let m = match_of(&c, B, P, 1);
     assert_eq!((m.attributed, m.fees, ledger(&c, B).issued), (1, 4, 1));
-    c.ok(vec![settle_r(B, 1, 10, vec![], Some(rake_report(1, 3, 4)))]);
-    let m = match_of(&c, B, P, 1);
-    assert_eq!((m.attributed, m.fees, ledger(&c, B).issued), (4, 4, 4));
+    let fx = c.ok(vec![settle_r(B, 1, 10, vec![], Some(rake_report(1, 3, 4)))]);
+    assert!(fx.iter().any(|e| matches!(
+        e,
+        Effect::MatchRakeRecorded {
+            match_id: 1,
+            attributed: 3,
+            charged: 4,
+            ..
+        }
+    )));
+    assert!(!c.s.biz_matches.contains_key(&(B, P, 1)));
+    assert_eq!(ledger(&c, B).issued, 4);
 }
 
 #[test]
@@ -2026,14 +2086,23 @@ fn attribution_never_from_time() {
     assert_eq!(ledger(&c, B).issued, 0);
     // Only the settle moves them — and a match that completes its attribution must also
     // complete its fee routing (§5.3).
-    c.ok(vec![settle_r(
+    let fx = c.ok(vec![settle_r(
         B,
         0,
         6,
         vec![vault(4)],
         Some(rake_report(1, 4, 4)),
     )]);
-    assert_eq!(match_of(&c, B, P, 1).attributed, 4);
+    assert!(fx.iter().any(|e| matches!(
+        e,
+        Effect::MatchRakeRecorded {
+            match_id: 1,
+            attributed: 4,
+            charged: 4,
+            ..
+        }
+    )));
+    assert_ne!(ledger(&c, B).matches_commitment, [0u8; 32]);
     assert_eq!(ledger(&c, B).issued, 4);
 }
 

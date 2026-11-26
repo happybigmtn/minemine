@@ -460,6 +460,9 @@ impl PoolManifest {
     /// The static checks of spec §1 — refuse `BadParam` on any of them. Only what the kernel can
     /// check is checked; a wrong-but-well-formed manifest is the authority's own.
     pub fn check(&self, params: &crate::Params) -> Result<(), Refusal> {
+        if params.receipts_non_transferable && self.ownership_asset.transferable {
+            return Err(Refusal::BadParam);
+        }
         // 1: the version counts from 1.
         if self.policy_version == 0 {
             return Err(Refusal::BadParam);
@@ -572,6 +575,10 @@ pub struct PoolLedger {
     pub paid: Amount,
     /// Revenue ever routed to payees (C1).
     pub payables_in: Amount,
+    /// Cumulative MINE burned from ART venue fees or a pool's distributable share (D-469).
+    pub burned: Amount,
+    /// Cumulative MINE routed directly to the D-495 50/50 fee router.
+    pub routed: Amount,
     /// The issue counters.
     pub issued: u128,
     /// The eligible supply S.
@@ -608,6 +615,35 @@ pub struct PoolLedger {
     pub pending_amend: Option<(u64, PoolManifest)>,
     /// The epoch a noticed wind-down takes effect, if announced.
     pub wind_down_epoch: Option<u64>,
+    /// Rolling SHA-256 commitment over every receipt recorded for this pool (D-505).
+    pub receipts_commitment: [u8; 32],
+    /// Rolling SHA-256 commitment over every match rake attribution recorded for this pool (D-505).
+    pub matches_commitment: [u8; 32],
+    /// Papertrade Contract Set 2 auxiliary bucket parking incoming loss/funding proceeds while
+    /// `queue_debt > 0` until harvested FIFO oldest-first (`0` after harvest at block boundary).
+    pub side_bucket: Amount,
+    /// Block timestamp (ms) when signed `tracked_lp < 0` began; `None` whenever `tracked_lp >= 0`.
+    pub insolvent_since_ms: Option<u64>,
+    /// Active external-artist royalty escrow tranches `(payee, unlock_day, amount)` for
+    /// `art_royalty_escrow_days` (`P1-4`), pruned on day roll once `unlock_day <= s.day`.
+    pub escrowed_payables: Vec<(PayeeRef, u64, Amount)>,
+    /// Active ART 1-close burn-lockout serial windows `(release_id, first_serial, last_serial, unlock_day)`
+    /// for `art_burn_lockout_days` (`P1-4`), pruned on day roll once `unlock_day <= s.day`.
+    pub art_burn_unlocks: Vec<(u32, u32, u32, u64)>,
+    /// Ordinary MINE fees routed for this drop on the current chain day (V4 Guard D).
+    pub fees_today: Amount,
+    /// Exponentially smoothed 7-day trailing daily ordinary fees for this drop (V4 Guard D).
+    pub trailing_daily_fees: Amount,
+    /// Deterministic 7-day EMA of daily gross inflows (`period_won`), driving adaptive `perp_k_min` (V4.2 R4).
+    pub ema7_daily_gross_wins: Amount,
+    /// Deterministic 30-day EMA of daily gross inflows (`period_won`), driving ratcheting `perp_lp_target` (V4.2 R4).
+    pub ema30_daily_gross_wins: Amount,
+    /// Upward-only ratcheted `effective_lp_target` high-water mark for `PERP` (`100k..=5M MINE`, V4.2 R4).
+    pub ratcheted_lp_target: Amount,
+    /// Consecutive healthy daily closes (`equity >= effective_floor && queue_debt == 0`) for `PERP` (V4.2 R5/R19).
+    pub solvent_streak_days: u64,
+    /// Exclusive upper bound on close periods whose pending `PERP` units have activated into eligible supply (V4.2 R5/R19).
+    pub activated_through_period: u64,
 }
 
 impl Default for PoolManifest {
@@ -796,6 +832,10 @@ pub struct HolderAccount {
     /// has accrued under — one stream per `(num, den)`, as a pool's amendment
     /// history may change the rate's spelling.
     pub issue_rem: Vec<IssueRem>,
+    /// Chain day (`State::day`) for which `minted_today` counts (`daily_fee_mint_cap_per_account`).
+    pub minted_day: u64,
+    /// Participation units issued to this account in this pool on `minted_day` (`P1-1`).
+    pub minted_today: Amount,
 }
 
 /// The exact remainder one reduced issuance rate `num/den` carries on a holder
@@ -1039,9 +1079,93 @@ pub enum PoolAdmin {
 
 // ---- Internal helpers ----
 
-/// The capacity `K` the gates judge against: `backing` (spec §1.6).
-fn capacity(p: &PoolLedger) -> Amount {
-    p.backing
+/// Effective crowd-scaled ratcheting `lp_target` for `PERP` (`100k..=5M MINE`, V4.2 R4).
+/// Returns `0` for non-PERP pools or when `params.perp_lp_target == 0`.
+pub fn effective_perp_lp_target(params: &crate::Params, p: &PoolLedger) -> Amount {
+    if p.manifest.business_id != crate::types::PERP_BUSINESS_ID || params.perp_lp_target == 0 {
+        return 0;
+    }
+    crate::vault::adaptive_lp_target(
+        params.perp_lp_target,
+        p.ratcheted_lp_target,
+        p.ema30_daily_gross_wins,
+    )
+}
+
+/// Effective protected floor for `PERP` (`effective_lp_target / 20`, starting at `5,000 MINE`, V4.2 R4/R5).
+pub fn effective_perp_floor(params: &crate::Params, p: &PoolLedger) -> Amount {
+    let target = effective_perp_lp_target(params, p);
+    if target > 0 {
+        target / 20
+    } else {
+        p.manifest.distribution_rule.floor
+    }
+}
+
+/// Effective crowd-scaled capacity floor `effective_k_min` for `PERP` at timestamp `now_ms` (V4.2 R4).
+pub fn effective_perp_k_min_at(params: &crate::Params, p: &PoolLedger, now_ms: u64) -> Amount {
+    if p.manifest.business_id == crate::types::PERP_BUSINESS_ID && params.perp_lp_target > 0 {
+        crate::vault::adaptive_k_min(
+            params.perp_k_min,
+            p.ema7_daily_gross_wins,
+            p.queue_debt,
+            p.insolvent_since_ms,
+            now_ms,
+        )
+    } else {
+        params.perp_k_min
+    }
+}
+
+/// The capacity `K` the gates judge against at block timestamp `now_ms` (with queue-age throttling).
+pub fn capacity_at(params: &crate::Params, p: &PoolLedger, now_ms: u64) -> Amount {
+    if p.manifest.business_id == crate::types::PERP_BUSINESS_ID && params.perp_lp_target > 0 {
+        let k_min = effective_perp_k_min_at(params, p, now_ms);
+        p.backing.saturating_sub(p.queue_debt).max(k_min)
+    } else {
+        p.backing
+    }
+}
+
+/// The capacity `K` the gates judge against (spec §1.6 + zero-bankroll PERP adaptive `k_min`).
+pub fn capacity(params: &crate::Params, p: &PoolLedger) -> Amount {
+    capacity_at(params, p, 0)
+}
+
+/// Activation cutoff for `settled_with_cutoff`: `p.activated_through_period` for adaptive `PERP`,
+/// `u64::MAX` for all other pools.
+pub(crate) fn activation_cutoff(params: &crate::Params, p: &PoolLedger) -> u64 {
+    if p.manifest.business_id == crate::types::PERP_BUSINESS_ID && params.perp_lp_target > 0 {
+        p.activated_through_period
+    } else {
+        u64::MAX
+    }
+}
+
+/// Prunes expired daily royalty-escrow and ART burn-lockout tranches on day roll (`day.rs`).
+pub(crate) fn prune_day_roll(s: &mut State) {
+    let day = s.day;
+    let dirty: Vec<BusinessId> = s
+        .biz_pools
+        .iter()
+        .filter(|(_, p)| {
+            p.escrowed_payables
+                .iter()
+                .any(|(_, unlock_day, _)| *unlock_day <= day)
+                || p.art_burn_unlocks
+                    .iter()
+                    .any(|(_, _, _, unlock_day)| *unlock_day <= day)
+        })
+        .map(|(&b, _)| b)
+        .collect();
+    for b in dirty {
+        if let Some(p) = s.biz_pools.get_mut(&b) {
+            p.escrowed_payables
+                .retain(|(_, unlock_day, _)| *unlock_day > day);
+            p.art_burn_unlocks
+                .retain(|(_, _, _, unlock_day)| *unlock_day > day);
+        }
+    }
 }
 
 /// `part` of `x` in basis points.
@@ -1118,14 +1242,14 @@ fn accrue(units: u128, delta: u128) -> (Amount, u128) {
 /// An account's holding brought up to date with every close since its last touch — `house.rs`'s
 /// `settled` generalised: a pending entry's key is the close its units join the supply at (the
 /// issue period plus skew plus the delay frozen at accept), so each collecting the index from
-/// the close before it, and everything eligible collecting the index since the checkpoint.
-///
-/// A pure function of the account's record, the index and the closes it names.
-pub(crate) fn settled(
+/// Settles a holder account up to `index`, activating pending tranches strictly below
+/// `activated_through_period` (mirroring `house::settled_with_cutoff` for twin PERP activation, V4.2 R5/R19).
+pub(crate) fn settled_with_cutoff(
     a: &HolderAccount,
     index: u128,
     closes: &Map<(BusinessId, u64), u128>,
     b: BusinessId,
+    activated_through_period: u64,
 ) -> HolderAccount {
     let mut a = a.clone();
     let add_accrual = |a: &mut HolderAccount, (q, r): (Amount, u128)| {
@@ -1141,17 +1265,18 @@ pub(crate) fn settled(
     a.checkpoint = index;
     let mut still = Vec::new();
     for (at_close, units) in std::mem::take(&mut a.pending) {
-        match (
-            closes.get(&(b, at_close)),
-            at_close.checked_sub(1).and_then(|c| closes.get(&(b, c))),
-        ) {
-            (Some(_), Some(at)) => {
+        if at_close < activated_through_period {
+            if let (Some(_), Some(at)) = (
+                closes.get(&(b, at_close)),
+                at_close.checked_sub(1).and_then(|c| closes.get(&(b, c))),
+            ) {
                 let since = accrue(units, index - at);
                 add_accrual(&mut a, since);
                 a.eligible = add(a.eligible, units);
+                continue;
             }
-            _ => still.push((at_close, units)),
         }
+        still.push((at_close, units));
     }
     a.pending = still;
     a
@@ -1164,17 +1289,119 @@ pub fn account_of(s: &State, b: BusinessId, who: AccountId) -> HolderAccount {
         return HolderAccount::default();
     };
     let a = s.biz_accounts.get(&(b, who)).cloned().unwrap_or_default();
-    settled(&a, p.index, &s.biz_closes, b)
+    settled_with_cutoff(&a, p.index, &s.biz_closes, b, activation_cutoff(&s.params, p))
 }
 
 /// Writes an account's settled holding back, if it has any (`house.settle_account`).
 fn settle_account(s: &mut State, b: BusinessId, who: AccountId) {
-    if let Some(a) = s.biz_accounts.get(&(b, who)) {
-        let Some(index) = s.biz_pools.get(&b).map(|p| p.index) else {
+    if let Some(raw) = s.biz_accounts.get(&(b, who)) {
+        let Some((index, cutoff)) = s
+            .biz_pools
+            .get(&b)
+            .map(|p| (p.index, activation_cutoff(&s.params, p)))
+        else {
             return;
         };
-        let a = settled(a, index, &s.biz_closes, b);
+        let old_periods: Vec<u64> = raw.pending.iter().map(|(p, _)| *p).collect();
+        let a = settled_with_cutoff(raw, index, &s.biz_closes, b, cutoff);
+        for period in old_periods {
+            if !a.pending.iter().any(|(pp, _)| *pp == period) {
+                s.biz_pending_accounts.remove(&(b, period, who));
+            }
+        }
         s.biz_accounts.insert((b, who), a);
+    }
+}
+
+/// Folds a recorded receipt into a pool's rolling SHA-256 `receipts_commitment` (D-505).
+fn fold_receipt_commitment(prev: [u8; 32], r: &Receipt) -> [u8; 32] {
+    let mut buf = Vec::with_capacity(96);
+    buf.extend_from_slice(b"draupnir/biz/receipt/v1");
+    buf.extend_from_slice(&prev);
+    buf.extend_from_slice(&r.key.business.0.to_be_bytes());
+    buf.extend_from_slice(&r.key.product.0.to_be_bytes());
+    buf.extend_from_slice(&r.key.activity.to_be_bytes());
+    buf.extend_from_slice(&r.amount.to_be_bytes());
+    buf.extend_from_slice(&r.height.to_be_bytes());
+    buf.extend_from_slice(&r.item.to_be_bytes());
+    crate::art_hash::sha256(&buf)
+}
+
+/// Folds a match rake attribution into a pool's rolling SHA-256 `matches_commitment` (D-505).
+#[allow(clippy::too_many_arguments)]
+fn fold_match_commitment(
+    prev: [u8; 32],
+    b: BusinessId,
+    product: ProductId,
+    match_id: u64,
+    account: AccountId,
+    attributed: Amount,
+    charged: Amount,
+    height: u64,
+    item: u32,
+) -> [u8; 32] {
+    let mut buf = Vec::with_capacity(144);
+    buf.extend_from_slice(b"draupnir/biz/match/v1");
+    buf.extend_from_slice(&prev);
+    buf.extend_from_slice(&b.0.to_be_bytes());
+    buf.extend_from_slice(&product.0.to_be_bytes());
+    buf.extend_from_slice(&match_id.to_be_bytes());
+    buf.extend_from_slice(&account.0);
+    buf.extend_from_slice(&attributed.to_be_bytes());
+    buf.extend_from_slice(&charged.to_be_bytes());
+    buf.extend_from_slice(&height.to_be_bytes());
+    buf.extend_from_slice(&item.to_be_bytes());
+    crate::art_hash::sha256(&buf)
+}
+
+/// Inserts a receipt into the 24-hour idempotency map, updates the pool's rolling SHA-256
+/// `receipts_commitment`, and emits `Effect::BizReceiptRecorded` (D-505).
+fn record_receipt_entry(s: &mut State, receipt: Receipt, fx: &mut Vec<Effect>) {
+    let key = receipt.key;
+    let height = receipt.height;
+    let amount = receipt.amount;
+    s.biz_receipts.insert(key, receipt);
+    s.biz_receipt_expiries.insert((height, key));
+    let commitment = {
+        let p = s.biz_pools.get_mut(&key.business).unwrap();
+        p.receipts_commitment = fold_receipt_commitment(p.receipts_commitment, &receipt);
+        p.receipts_commitment
+    };
+    fx.push(Effect::BizReceiptRecorded {
+        business: key.business,
+        product: key.product,
+        activity: key.activity,
+        amount,
+        commitment,
+    });
+}
+
+/// Bounded pruning (`<= 256` entries per call) of `biz_receipts` older than the 24-hour
+/// idempotency window (`RECEIPT_RETENTION_BLOCKS`, D-505).
+pub(crate) fn prune_receipts(s: &mut State) {
+    if s.biz_receipt_expiries.is_empty() {
+        return;
+    }
+    let Some(max_old_height) = s
+        .height
+        .checked_sub(crate::state::RECEIPT_RETENTION_BLOCKS.saturating_add(1))
+    else {
+        return;
+    };
+    let bound = (
+        max_old_height,
+        ReceiptKey {
+            business: BusinessId(u32::MAX),
+            product: ProductId(u32::MAX),
+            activity: u64::MAX,
+        },
+    );
+    let stale = s.biz_receipt_expiries.first_up_to(&bound, 256);
+    for (h, key) in stale {
+        s.biz_receipt_expiries.remove(&(h, key));
+        if s.biz_receipts.get(&key).is_some_and(|r| r.height == h) {
+            s.biz_receipts.remove(&key);
+        }
     }
 }
 
@@ -1271,23 +1498,40 @@ fn issue(
     s: &mut State,
     b: BusinessId,
     who: AccountId,
+    raw_basis: Amount,
     basis: Amount,
     frac: u128,
     skew: u64,
     rule: &IssuanceRule,
     delay: u64,
+    fx: Option<&mut Vec<Effect>>,
 ) -> Amount {
-    if basis == 0 && frac == 0 {
+    if (basis == 0 && frac == 0) || s.params.keys.bots.contains(&who) {
         return 0;
     }
     settle_account(s, b, who);
-    let (period, index) = {
+    let (period, index, trailing_daily_fees) = {
         let Some(p) = s.biz_pools.get(&b) else {
             return 0;
         };
+        // V4 Guard B + V4.2 R6: enforce `fee_mint_lock_days` in true elapsed days across cadences
+        // (so `Cadence::Epochs(n)` closes cannot collapse the 60-day earn-lock).
+        let lock_closes = if s.params.fee_mint_lock_days > 0 {
+            match p.manifest.distribution_rule.cadence {
+                Cadence::Daily | Cadence::Manual => s.params.fee_mint_lock_days,
+                Cadence::Epochs(n) => s
+                    .params
+                    .fee_mint_lock_days
+                    .saturating_mul(s.params.day_epochs.div_ceil(n.max(1))),
+            }
+        } else {
+            0
+        };
+        let eff_delay = delay.max(lock_closes);
         (
-            issue_period(p).saturating_add(skew).saturating_add(delay),
+            issue_period(p).saturating_add(skew).saturating_add(eff_delay),
             p.index,
+            p.trailing_daily_fees,
         )
     };
     let mut a = s
@@ -1298,7 +1542,11 @@ fn issue(
             checkpoint: index,
             ..HolderAccount::default()
         });
-    let units = match (rule.basis, rule.curve) {
+    if a.minted_day != s.day {
+        a.minted_day = s.day;
+        a.minted_today = 0;
+    }
+    let mut units = match (rule.basis, rule.curve) {
         (IssuanceBasis::CumulativeCurve, Some(curve)) => {
             let old_cum = a.cum_basis;
             // Carry sub-unit basis into the curve's input, not into the units it issues.
@@ -1321,11 +1569,55 @@ fn issue(
         }
         _ => rate_issue(&mut a, rule.rate.num, rule.rate.den, basis, frac),
     };
+    let requested = units;
+    // V4.2 R10: apply `fee_mint_twap_bps / TWAP` uniformly across ALL issuance bases
+    // (`AttributedRevenue`, `ExpectedCost`, `SettledLoss`, `CumulativeCurve`) against unboosted
+    // `raw_basis` whenever a live seeded SpotPool establishes a positive TWAP (`twap > 0`).
+    if s.params.fee_mint_twap_bps > 0 && units > 0 {
+        if let Some(pool) = s.spot_pools.get(&crate::types::SpotAsset::Biz(b)) {
+            let twap = pool.twap_price_at(s.time_ms);
+            if twap > 0 {
+                let discounted_basis = part(raw_basis, u32::from(s.params.fee_mint_twap_bps));
+                let cap_units =
+                    checked_mul_div(discounted_basis, crate::params::PRICE_ONE, twap).unwrap_or(0);
+                units = units.min(cap_units);
+            }
+        }
+    }
+    // V4.2 R2: MINE-denominated daily basis cap (`PERP` uses ceiling directly; non-house drops keep adaptive thin/pre-grad cap).
+    let is_pre_grad =
+        crate::graduation::is_in_pre_graduation(s, crate::types::SpotAsset::Biz(b));
+    let is_perp = b == crate::types::PERP_BUSINESS_ID;
+    let eff_cap = s.params.effective_daily_fee_mint_cap_for(
+        trailing_daily_fees,
+        is_pre_grad,
+        is_perp,
+    );
+    let mut basis_consumed = raw_basis;
+    if eff_cap > 0 && units > 0 && raw_basis > 0 {
+        let room = eff_cap.saturating_sub(a.minted_today);
+        if raw_basis > room {
+            basis_consumed = room;
+            units = checked_mul_div(units, room, raw_basis).unwrap_or(0);
+        }
+    }
+    if units < requested {
+        if let Some(fx_out) = fx {
+            fx_out.push(Effect::MintClipped {
+                account: who,
+                drop: crate::types::SpotAsset::Biz(b),
+                requested,
+                minted: units,
+            });
+        }
+    }
     if units > 0 {
+        a.minted_today = add(a.minted_today, basis_consumed);
         match a.pending.binary_search_by_key(&period, |(p, _)| *p) {
             Ok(i) => a.pending[i].1 = add(a.pending[i].1, units),
             Err(i) => a.pending.insert(i, (period, units)),
         }
+        s.biz_pending_accounts.insert((b, period, who));
         let pending = s.biz_pending.get(&(b, period)).copied().unwrap_or(0);
         s.biz_pending.insert((b, period), add(pending, units));
         let p = s.biz_pools.get_mut(&b).unwrap();
@@ -1337,13 +1629,18 @@ fn issue(
 
 /// The admission gates (spec §1.6, A1–A4): which one refuses, as `house::admission` returns.
 /// Reads `p` and the product bucket as they are; charges nothing.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit admission parameters kept flat for zero-clone restructure checks"
+)]
 fn admission(
     s: &State,
     p: &PoolLedger,
     product: ProductId,
     now: u64,
     whole: Amount,
-    added: Amount,
+    window_added: Amount,
+    open_added: Amount,
     long: bool,
 ) -> Option<u8> {
     let product_open = s
@@ -1351,21 +1648,38 @@ fn admission(
         .get(&(p.manifest.business_id, product))
         .copied()
         .unwrap_or(0);
-    admission_with_product_open(p, product_open, now, whole, added, long)
+    admission_with_product_open(
+        &s.params,
+        p,
+        s.time_ms,
+        product_open,
+        now,
+        whole,
+        window_added,
+        open_added,
+        long,
+    )
 }
 
 /// Core A0–A4 admission check against an explicit `product_open` exposure, shared by `accept`
 /// and `check_restructure_pair` so post-settle checks never need to clone `State`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit admission parameters kept flat for zero-clone restructure checks"
+)]
 fn admission_with_product_open(
+    params: &crate::Params,
     p: &PoolLedger,
+    now_ms: u64,
     product_open: Amount,
     now: u64,
     whole: Amount,
-    added: Amount,
+    window_added: Amount,
+    open_added: Amount,
     long: bool,
 ) -> Option<u8> {
     let m = &p.manifest.risk_policy;
-    let k = capacity(p);
+    let k = capacity_at(params, p, now_ms);
     if k < m.min_capacity {
         return Some(0);
     }
@@ -1381,13 +1695,13 @@ fn admission_with_product_open(
         return Some(1);
     }
     let charged = if p.window == now { p.window_used } else { 0 };
-    if add(charged, added) > part(k, m.window_bps) {
+    if window_added > 0 && add(charged, window_added) > part(k, m.window_bps) {
         return Some(2);
     }
-    if add(product_open, added) > part(k, m.open_bps) {
+    if add(product_open, open_added) > part(k, m.open_bps) {
         return Some(3);
     }
-    if add(p.exposure_open, added) > part(k, m.open_bps) {
+    if add(p.exposure_open, open_added) > part(k, m.open_bps) {
         return Some(4);
     }
     None
@@ -1466,9 +1780,6 @@ pub(crate) fn check_restructure_pair(
     post_p.escrow_open = sub(post_p.escrow_open, ob.locked);
     post_p.exposure_open = sub(post_p.exposure_open, ob.worst);
     let now_window = window_at(&post_p, s.time_ms);
-    if ob.window == now_window {
-        post_p.window_used = post_p.window_used.saturating_sub(ob.worst);
-    }
     if ob.account == who {
         credit_who(stake_back);
     }
@@ -1513,11 +1824,18 @@ pub(crate) fn check_restructure_pair(
     } else {
         old_product_open
     };
+    // Restructure re-accepts an already-admitted obligation: settlement never refunds
+    // `window_used`, and A2 charges only net incremental worst-case exposure so pure size
+    // reductions (`Reduce`) succeed even when the hourly window cap is full.
+    let window_added = terms_new.worst.saturating_sub(ob.worst);
     if admission_with_product_open(
+        &s.params,
         &post_p,
+        s.time_ms,
         post_product_open,
         now_window,
         add(terms_new.locked, terms_new.worst),
+        window_added,
         terms_new.worst,
         terms_new.long,
     )
@@ -1539,6 +1857,19 @@ fn changes_curve(old: &IssuanceRule, new: &IssuanceRule) -> bool {
         && (old.basis != new.basis || old.curve != new.curve)
 }
 
+/// Whether amending distribution cadence from `old` to `new` increases close frequency (which
+/// could shorten a close-counted earn-lock window under `fee_mint_lock_days`, V4.2 R19).
+fn cadence_shortened(old: Cadence, new: Cadence, day_epochs: u64) -> bool {
+    let span = |c: Cadence| -> u64 {
+        match c {
+            Cadence::Daily => day_epochs.max(1),
+            Cadence::Epochs(n) => n.max(1),
+            Cadence::Manual => u64::MAX,
+        }
+    };
+    span(new) < span(old)
+}
+
 /// `biz::accept` (spec §4.1): escrow in, gates, frozen terms. Returns the obligation's id.
 /// Refuse-before-mutate everywhere.
 pub fn accept(
@@ -1548,7 +1879,22 @@ pub fn accept(
     product: ProductId,
     terms: AcceptTerms,
 ) -> Result<u64, Refusal> {
-    accept_inner(s, b, who, product, terms, None)
+    accept_inner(s, b, who, product, terms, None, terms.worst)
+}
+
+/// Kernel-internal restructure re-accept: replaces an immediately-settled obligation whose
+/// worst-case exposure `prior_worst` was already admitted, charging A2 only for any net
+/// incremental worst-case exposure (`terms.worst.saturating_sub(prior_worst)`).
+pub(crate) fn accept_restructured(
+    s: &mut State,
+    b: BusinessId,
+    who: AccountId,
+    product: ProductId,
+    terms: AcceptTerms,
+    prior_worst: Amount,
+) -> Result<u64, Refusal> {
+    let window_charge = terms.worst.saturating_sub(prior_worst);
+    accept_inner(s, b, who, product, terms, None, window_charge)
 }
 
 /// `biz::accept_from_hold` (RAKE D8): the obligation opens on a hold's escrowed buy-in —
@@ -1583,10 +1929,11 @@ pub fn accept_from_hold(
     if terms.locked != hold.amount {
         return Err(Refusal::BadParam);
     }
-    accept_inner(s, b, who, product, terms, Some((lobby, key)))
+    accept_inner(s, b, who, product, terms, Some((lobby, key)), terms.worst)
 }
 
-/// `accept`'s body; `hold` names the `(lobby, key)` whose escrow replaces the `debit`.
+/// `accept`'s body; `hold` names the `(lobby, key)` whose escrow replaces the `debit`, and
+/// `window_charge` is the incremental worst-case exposure charged against the A2 window cap.
 fn accept_inner(
     s: &mut State,
     b: BusinessId,
@@ -1594,6 +1941,7 @@ fn accept_inner(
     product: ProductId,
     terms: AcceptTerms,
     hold: Option<(Lobby, AccountId)>,
+    window_charge: Amount,
 ) -> Result<u64, Refusal> {
     let AcceptTerms {
         locked,
@@ -1624,7 +1972,16 @@ fn accept_inner(
         return Err(Refusal::ZeroAmount);
     }
     let window = window_at(p, s.time_ms);
-    if let Some(_rule) = admission(s, p, product, window, add(locked, worst), worst, long) {
+    if let Some(_rule) = admission(
+        s,
+        p,
+        product,
+        window,
+        add(locked, worst),
+        window_charge,
+        worst,
+        long,
+    ) {
         return Err(Refusal::PoolAdmission);
     }
     let fee_permitted = p
@@ -1642,24 +1999,34 @@ fn accept_inner(
         }
         None => s.debit(who, locked)?,
     }
-    let (id, policy_version, issuance_rule, delay_closes) = {
+    let (id, policy_version, issuance_rule, delay_closes, window_advanced) = {
         let p = s.biz_pools.get_mut(&b).unwrap();
         let id = p.next_obligation;
         p.next_obligation += 1;
         p.escrow_open = add(p.escrow_open, locked);
         p.exposure_open = add(p.exposure_open, worst);
-        if p.window != window {
+        let advanced = p.window != window;
+        if advanced {
             p.window = window;
             p.window_used = 0;
         }
-        p.window_used = add(p.window_used, worst);
+        p.window_used = add(p.window_used, window_charge);
         (
             id,
             p.manifest.policy_version,
             p.manifest.issuance_rule,
             p.manifest.eligibility_rule.delay_closes,
+            advanced,
         )
     };
+    if window_advanced && window >= 2 {
+        let stale = s
+            .biz_windows
+            .keys_in_range(&(b, product, 0), &(b, product, window - 2), 64);
+        for k in stale {
+            s.biz_windows.remove(&k);
+        }
+    }
     let exposure = s.biz_exposure.get(&(b, product)).copied().unwrap_or(0);
     s.biz_exposure.insert((b, product), add(exposure, worst));
     let wb = s
@@ -1667,7 +2034,8 @@ fn accept_inner(
         .get(&(b, product, window))
         .copied()
         .unwrap_or(0);
-    s.biz_windows.insert((b, product, window), add(wb, worst));
+    s.biz_windows
+        .insert((b, product, window), add(wb, window_charge));
     s.biz_obligations.insert(
         (b, id),
         Obligation {
@@ -1691,35 +2059,48 @@ fn accept_inner(
             b,
             who,
             basis,
+            basis,
             basis_frac,
             0,
             &issuance_rule,
             delay_closes,
+            None,
         );
     }
     Ok(id)
 }
 
-/// The queue's drain (spec §4.2, `house::harvest`): pays the oldest entries first while backing
-/// stands; a partial head payment is allowed. `queue_debt > 0` never stands with `backing > 0`.
+/// The queue's three-bucket drain (spec §4.2, Papertrade Contract Set 2): pays the oldest entries
+/// first from `side_bucket`, then any `backing`; partial head payments are allowed. Releases any
+/// remaining `side_bucket` into `backing` ONLY once `queue_debt == 0`, and synchronizes
+/// `insolvent_since_ms`. `queue_debt > 0` never stands with `backing > 0` or `side_bucket > 0`.
 fn harvest(s: &mut State, b: BusinessId, fx: &mut Vec<Effect>) {
     loop {
-        let (mut backing, mut debt, head) = {
+        let (from_side, avail, head) = {
             let Some(p) = s.biz_pools.get(&b) else {
                 return;
             };
-            if p.queue_debt == 0 || p.backing == 0 || p.queue_head == p.queue_tail {
-                return;
+            if p.queue_debt == 0 || p.queue_head == p.queue_tail {
+                break;
             }
-            (p.backing, p.queue_debt, p.queue_head)
+            if p.side_bucket > 0 {
+                (true, p.side_bucket, p.queue_head)
+            } else if p.backing > 0 {
+                (false, p.backing, p.queue_head)
+            } else {
+                break;
+            }
         };
-        let _ = (&mut backing, &mut debt);
         let Some(q) = s.biz_queue.get(&(b, head)).copied() else {
-            return;
+            break;
         };
-        let pay = q.owed.min(backing);
+        let pay = q.owed.min(avail);
         let p = s.biz_pools.get_mut(&b).unwrap();
-        p.backing = sub(p.backing, pay);
+        if from_side {
+            p.side_bucket = sub(p.side_bucket, pay);
+        } else {
+            p.backing = sub(p.backing, pay);
+        }
         p.paid = add(p.paid, pay);
         p.queue_debt = sub(p.queue_debt, pay);
         let owed = q.owed - pay;
@@ -1735,6 +2116,15 @@ fn harvest(s: &mut State, b: BusinessId, fx: &mut Vec<Effect>) {
             account: q.account,
             amount: pay,
         });
+    }
+    let now_ms = s.time_ms;
+    if let Some(p) = s.biz_pools.get_mut(&b) {
+        if p.queue_debt == 0 && p.side_bucket > 0 {
+            p.backing = add(p.backing, p.side_bucket);
+            p.side_bucket = 0;
+        }
+        let tracked = crate::vault::tracked_lp(p.backing, p.side_bucket, p.queue_debt);
+        crate::vault::sync_insolvency_clock(tracked, &mut p.insolvent_since_ms, now_ms);
     }
 }
 
@@ -1887,26 +2277,31 @@ fn settle(
     let exposure = s.biz_exposure.get(&(b, ob.product)).copied().unwrap_or(0);
     s.biz_exposure
         .insert((b, ob.product), exposure - ob.worst.min(exposure));
-    // Give the window its charge back only while the same window stands (`house.hour_profit`).
-    let charged_window = ob.window;
-    let now_window = window_at(p, s.time_ms);
-    if charged_window == now_window {
-        p.window_used = p.window_used.saturating_sub(ob.worst);
-        let wb = s
-            .biz_windows
-            .get(&(b, ob.product, charged_window))
-            .copied()
-            .unwrap_or(0);
-        s.biz_windows
-            .insert((b, ob.product, charged_window), wb.saturating_sub(ob.worst));
-    }
+    // A2 cumulative window cap: normal settlement never refunds `window_used` or `biz_windows`.
+    // Only pre-risk cancellation (`give_back` / `RefundObligation`) releases a window charge;
+    // settled obligations keep counting against `window_bps` until the window rolls over
+    // (matching `house::settle`).
+    let (tracked_before, queue_debt_before, insolvent_before) = {
+        let p = s.biz_pools.get(&b).unwrap();
+        (
+            crate::vault::tracked_lp(p.backing, p.side_bucket, p.queue_debt),
+            p.queue_debt,
+            p.insolvent_since_ms,
+        )
+    };
+    let now_ms = s.time_ms;
     s.credit_winnings(ob.account, stake_back);
-    // Forfeited margin + vault fees land in backing and drain the FIFO queue IMMEDIATELY before
-    // any pool-funded external payable leg can draw on backing (D-305/D-307; C6, F3).
+    // Forfeited margin + vault fees park in `side_bucket` while `queue_debt > 0` (else free
+    // `backing`) and drain the FIFO queue IMMEDIATELY before any pool-funded external payable
+    // leg can draw on backing (D-305/D-307 + Papertrade Contract Set 2; C6, F3).
     {
         let p = s.biz_pools.get_mut(&b).unwrap();
         p.won = add(p.won, revenue);
-        p.backing = add(p.backing, revenue);
+        if p.queue_debt > 0 {
+            p.side_bucket = add(p.side_bucket, revenue);
+        } else {
+            p.backing = add(p.backing, revenue);
+        }
         p.period_won = add(p.period_won, revenue);
     }
     harvest(s, b, fx);
@@ -1973,36 +2368,103 @@ fn settle(
                 queued_no = Some(n);
             }
         }
+        let tracked = crate::vault::tracked_lp(p.backing, p.side_bucket, p.queue_debt);
+        crate::vault::sync_insolvency_clock(tracked, &mut p.insolvent_since_ms, now_ms);
     }
     if paid_now > 0 {
         s.credit_winnings(ob.account, paid_now);
     }
     // Participation, per the terms frozen at accept — a manifest amendment never moves an
     // accepted obligation's issuance (F1; spec §1.5's pinned contract).
+    // V5.1: PERP mints strictly on actual protocol fees paid to the vault (`ExpectedCost`, `50%`
+    // steady-state base rate, boosted up to `2.0x` <= `100%` pre-graduation while
+    // `tracked < lp_target` or `queue_debt > 0`, and strictly `1.0x` + TWAP-capped post-graduation).
     let rule = ob.issuance_rule;
     if rule.timing == IssuanceTiming::AtSettle || rule.timing == IssuanceTiming::AtPeriodClose {
-        let (basis, frac) = match rule.basis {
-            IssuanceBasis::ExpectedCost | IssuanceBasis::CumulativeCurve => match settled_basis {
-                Some(actual) => (actual, 0),
-                None => (ob.basis, ob.basis_frac),
+        let perp_lp_target = s
+            .biz_pools
+            .get(&b)
+            .map_or(0, |p| effective_perp_lp_target(&s.params, p));
+        let twap_active = crate::spot::has_live_twap(s, crate::types::SpotAsset::Biz(b));
+        let can_boost = !twap_active
+            && perp_lp_target > 0
+            && (tracked_before < perp_lp_target as i128
+                || queue_debt_before > 0
+                || insolvent_before.is_some());
+        let tracked_for_boost = if queue_debt_before > 0 {
+            tracked_before.min(-1)
+        } else {
+            tracked_before
+        };
+        let (raw_basis, basis, frac) = match rule.basis {
+            IssuanceBasis::ExpectedCost => {
+                let vault_fee_legs: Amount = fees
+                    .iter()
+                    .filter(|l| l.payee.is_none())
+                    .fold(0, |acc, l| add(acc, l.amount));
+                let (raw_fee, raw_frac) = match settled_basis {
+                    Some(actual) => (actual, 0),
+                    None if b == crate::types::PERP_BUSINESS_ID => (
+                        add(ob.basis, vault_fee_legs),
+                        if vault_fee_legs > 0 { 0 } else { ob.basis_frac },
+                    ),
+                    None => (ob.basis, ob.basis_frac),
+                };
+                if b == crate::types::PERP_BUSINESS_ID && can_boost && raw_fee > 0 {
+                    let m_bps = crate::vault::bootstrap_accrual_bps(
+                        tracked_for_boost,
+                        perp_lp_target,
+                        insolvent_before,
+                        now_ms,
+                    );
+                    (raw_fee, part(raw_fee, m_bps), 0)
+                } else {
+                    (raw_fee, raw_fee, raw_frac)
+                }
+            }
+            IssuanceBasis::CumulativeCurve => match settled_basis {
+                Some(actual) => (actual, actual, 0),
+                None => (ob.basis, ob.basis, ob.basis_frac),
             },
-            IssuanceBasis::SettledLoss => (margin, 0),
+            IssuanceBasis::SettledLoss => {
+                if can_boost && margin > 0 {
+                    let m_bps = crate::vault::bootstrap_accrual_bps(
+                        tracked_for_boost,
+                        perp_lp_target,
+                        insolvent_before,
+                        now_ms,
+                    );
+                    (margin, part(margin, m_bps), 0)
+                } else {
+                    (margin, margin, 0)
+                }
+            }
             // D1: the basis is the report's attributed share (0 when the activity bears no
             // rake), never the pool's raw revenue and never elapsed time.
-            IssuanceBasis::AttributedRevenue => (rake.map_or(0, |r| r.attributed), 0),
+            IssuanceBasis::AttributedRevenue => {
+                let attr = rake.map_or(0, |r| r.attributed);
+                (attr, attr, 0)
+            }
         };
         // `AtPeriodClose` books the units into the period that is still open when the settle
         // runs plus one — they mint as it closes (spec §1.5).
         let skew = u64::from(rule.timing == IssuanceTiming::AtPeriodClose);
-        issue(s, b, ob.account, basis, frac, skew, &rule, ob.delay_closes);
+        issue(
+            s,
+            b,
+            ob.account,
+            raw_basis,
+            basis,
+            frac,
+            skew,
+            &rule,
+            ob.delay_closes,
+            Some(fx),
+        );
     }
-    // The receipt is written in the same state transition (spec §3.2.1).
-    s.biz_receipts.insert(
-        ReceiptKey {
-            business: b,
-            product: ob.product,
-            activity: ob.activity,
-        },
+    // The receipt is written in the same state transition (spec §3.2.1; 24h TTL + rolling commitment, D-505).
+    record_receipt_entry(
+        s,
         Receipt {
             key: ReceiptKey {
                 business: b,
@@ -2019,9 +2481,10 @@ fn settle(
                 product: ob.product,
             },
         },
+        fx,
     );
-    // RAKE D2: the match's running sums and this participant's immutable record, written in
-    // the same transition as the settlement they describe.
+    // RAKE D2 + D-505: update rolling `matches_commitment` + emit `MatchRakeRecorded`; keep only
+    // in-flight partial matches in `biz_matches` and prune immediately once `attributed == charged`.
     if let Some(r) = rake {
         let key = (b, ob.product, r.match_id);
         let mut m = s.biz_matches.get(&key).cloned().unwrap_or_default();
@@ -2045,7 +2508,36 @@ fn settle(
             height: s.height,
             item,
         });
-        s.biz_matches.insert(key, m);
+        let completed = m.attributed == m.charged;
+        if completed {
+            s.biz_matches.remove(&key);
+        } else {
+            s.biz_matches.insert(key, m);
+        }
+        let commitment = {
+            let p = s.biz_pools.get_mut(&b).unwrap();
+            p.matches_commitment = fold_match_commitment(
+                p.matches_commitment,
+                b,
+                ob.product,
+                r.match_id,
+                ob.account,
+                r.attributed,
+                r.charged,
+                s.height,
+                item,
+            );
+            p.matches_commitment
+        };
+        fx.push(Effect::MatchRakeRecorded {
+            business: b,
+            product: ob.product,
+            match_id: r.match_id,
+            account: ob.account,
+            attributed: r.attributed,
+            charged: r.charged,
+            commitment,
+        });
         fx.push(Effect::PoolAttributed {
             business: b,
             product: ob.product,
@@ -2064,6 +2556,11 @@ fn settle(
         claim: claim_no,
         queued: queued_no,
     });
+    if let Some(r) = rake {
+        crate::odds_book::on_biz_settled(
+            s, b, ob.product, r.match_id, ob.account, ob.locked, returned, fx,
+        );
+    }
     Ok(())
 }
 
@@ -2108,6 +2605,7 @@ fn give_back(
         account: ob.account,
         amount: ob.locked,
     });
+    crate::odds_book::on_biz_refunded(s, b, ob.product, ob.account, fx);
     Ok(())
 }
 
@@ -2195,12 +2693,16 @@ fn record_revenue(
     s.debit(account, receipt.amount)?;
     let p = s.biz_pools.get_mut(&b).unwrap();
     p.won = add(p.won, receipt.amount);
-    p.backing = add(p.backing, receipt.amount);
+    if p.queue_debt > 0 {
+        p.side_bucket = add(p.side_bucket, receipt.amount);
+    } else {
+        p.backing = add(p.backing, receipt.amount);
+    }
     p.period_won = add(p.period_won, receipt.amount);
     let mut stored = receipt;
     stored.height = s.height;
     stored.item = item;
-    s.biz_receipts.insert(receipt.key, stored);
+    record_receipt_entry(s, stored, fx);
     harvest(s, b, fx);
     let (rule, delay) = {
         let p = s.biz_pools.get(&b).unwrap();
@@ -2212,7 +2714,18 @@ fn record_revenue(
     if rule.timing != IssuanceTiming::AtAccept && rule.basis == IssuanceBasis::AttributedRevenue {
         if let Some(account) = receipt.account {
             let skew = u64::from(rule.timing == IssuanceTiming::AtPeriodClose);
-            issue(s, b, account, receipt.amount, 0, skew, &rule, delay);
+            issue(
+                s,
+                b,
+                account,
+                receipt.amount,
+                receipt.amount,
+                0,
+                skew,
+                &rule,
+                delay,
+                Some(fx),
+            );
         }
     }
     fx.push(Effect::PoolRevenue {
@@ -2264,16 +2777,58 @@ pub(crate) fn closes(s: &mut State, fx: &mut Vec<Effect>) {
 /// close, retire if the wind-down is done.
 fn close(s: &mut State, b: BusinessId, period: u64, fx: &mut Vec<Effect>) {
     harvest(s, b, fx);
+    let is_adaptive_perp =
+        b == crate::types::PERP_BUSINESS_ID && s.params.perp_lp_target > 0;
+    let (eff_lp_target, eff_floor) = {
+        let p = s.biz_pools.get(&b).unwrap();
+        if is_adaptive_perp {
+            (
+                effective_perp_lp_target(&s.params, p),
+                effective_perp_floor(&s.params, p),
+            )
+        } else {
+            (0, p.manifest.distribution_rule.floor)
+        }
+    };
     // Pending entries are keyed by the close their units join the supply at — the delay each
-    // obligation froze at accept is already inside the key.
+    // obligation froze at accept is already inside the key. For twin adaptive PERP (`R5`/`R19`),
+    // enforce the exact same 7-close healthy activation streak (`pre_equity >= eff_floor && queue_debt == 0`)
+    // as `02 EDGE`.
     let mut activated = false;
-    if let Some(units) = s.biz_pending.remove(&(b, period)) {
+    if is_adaptive_perp {
+        let streak_ok = {
+            let p = s.biz_pools.get_mut(&b).unwrap();
+            let pre_equity = p.backing.saturating_sub(p.queue_debt);
+            if pre_equity >= eff_floor && p.queue_debt == 0 {
+                p.solvent_streak_days = p.solvent_streak_days.saturating_add(1);
+            } else {
+                p.solvent_streak_days = 0;
+            }
+            s.params.house_solvent_streak_days == 0
+                || p.solvent_streak_days >= s.params.house_solvent_streak_days
+        };
+        if streak_ok {
+            let due_keys = s
+                .biz_pending
+                .keys_in_range(&(b, 0), &(b, period), usize::MAX);
+            for key in due_keys {
+                if let Some(units) = s.biz_pending.remove(&key) {
+                    let p = s.biz_pools.get_mut(&b).unwrap();
+                    p.supply = add(p.supply, units);
+                    activated = true;
+                }
+            }
+            let p = s.biz_pools.get_mut(&b).unwrap();
+            p.activated_through_period = period.saturating_add(1);
+        }
+    } else if let Some(units) = s.biz_pending.remove(&(b, period)) {
         let p = s.biz_pools.get_mut(&b).unwrap();
         p.supply = add(p.supply, units);
         activated = true;
     }
     let p = s.biz_pools.get_mut(&b).unwrap();
     let equity = p.backing.saturating_sub(p.queue_debt);
+    let gross_wins_today = p.period_won;
     let earnings = p.period_won.saturating_sub(p.period_lost);
     // W2-13 (`ECON-ISSUE04-MEMO` §4.1): for non-risk 100%-sharing pools (`floor == 0`,
     // `min_capacity == 0`, flat `1:1` share), earnings arriving while `supply < min_sharing`
@@ -2288,55 +2843,265 @@ fn close(s: &mut State, b: BusinessId, period: u64, fx: &mut Vec<Effect>) {
     p.period_won = 0;
     p.period_lost = 0;
     let (mut holders, mut released, mut step) = (0, 0, 0);
+    let mut burned = 0;
+    let mut to_mine_stakers: Amount = 0;
+    let d495_split = s.quoting_vault.enabled;
     if p.queue_debt == 0 && earnings > 0 {
         // The share fills from the equity the period began with, as `house::close` splits from
-        // equity less earnings.
-        holders = share(
-            &p.manifest.distribution_rule.share,
-            equity.saturating_sub(earnings),
-            earnings,
-        );
-        let floor = p.manifest.distribution_rule.floor;
+        // equity less earnings. Adaptive PERP splits at `effective_lp_target / 2` (50%) and
+        // `effective_lp_target` (100%), mirroring `02 EDGE` (V4.2 R4).
+        let adaptive_share;
+        let share_rule = if is_adaptive_perp && eff_lp_target > 0 {
+            adaptive_share = ShareRule::Tiered(vec![
+                TierEdge {
+                    from: 0,
+                    rate: Rate { num: 0, den: 1 },
+                },
+                TierEdge {
+                    from: eff_lp_target / 2,
+                    rate: Rate { num: 1, den: 2 },
+                },
+                TierEdge {
+                    from: eff_lp_target,
+                    rate: Rate { num: 1, den: 1 },
+                },
+            ]);
+            &adaptive_share
+        } else {
+            &p.manifest.distribution_rule.share
+        };
+        holders = share(share_rule, equity.saturating_sub(earnings), earnings);
+        let floor = eff_floor;
         released = holders.min(equity.saturating_sub(floor));
         let supply = p.supply;
-        holders = if supply < p.manifest.distribution_rule.min_sharing {
+        if s.params.fee_router_enabled {
+            if let Some(product) = crate::types::StakeToken::from_business(b) {
+                if released > 0 {
+                    p.backing = sub(p.backing, released);
+                    p.routed = add(p.routed, released);
+                    holders = released;
+                    crate::fee_router::route(s, product, released, fx)
+                        .expect("validated business token");
+                } else {
+                    holders = 0;
+                }
+            } else if released > 0
+                && s.params.drop_graduation_enabled
+                && s.drop_graduations
+                    .contains_key(&crate::types::SpotAsset::Biz(b))
+            {
+                p.backing = sub(p.backing, released);
+                p.routed = add(p.routed, released);
+                holders = released;
+                let asset = crate::types::SpotAsset::Biz(b);
+                if crate::graduation::route_phase1_fee(s, asset, None, released, fx).is_none() {
+                    crate::fee_router::route(s, crate::types::StakeToken::Mine, released, fx)
+                        .expect("Mine is valid StakeToken");
+                }
+            } else {
+                holders = 0;
+            }
+        } else if supply < p.manifest.distribution_rule.min_sharing {
             if carry_forward {
                 p.period_won = earnings;
             }
-            0
-        } else {
-            released
-        };
-        if holders > 0 {
-            let (hi, lo) = mul_wide(holders, SCALE);
-            let (lo, carried) = lo.overflowing_add(p.carry);
-            let hi = hi + u128::from(carried);
-            match div_rem_wide(hi, lo, supply) {
-                Some((q, r)) if p.index.checked_add(q).is_some() => {
-                    step = q;
-                    p.index += q;
-                    p.carry = r;
-                    p.backing = sub(p.backing, holders);
-                    p.committed = add(p.committed, holders);
+            holders = 0;
+        } else if released > 0 && d495_split {
+            // D-495: zero fee burn; 50% to staked holders of this product, 50% to MINE stakers.
+            let (for_product, for_mine) = crate::fee_split::split_staker_fees(released);
+            if for_product > 0 {
+                let (hi, lo) = mul_wide(for_product, SCALE);
+                let (lo, carried) = lo.overflowing_add(p.carry);
+                let hi = hi + u128::from(carried);
+                match div_rem_wide(hi, lo, supply) {
+                    Some((q, r)) if p.index.checked_add(q).is_some() => {
+                        step = q;
+                        p.index += q;
+                        p.carry = r;
+                        p.backing = sub(p.backing, add(for_product, for_mine));
+                        p.committed = add(p.committed, for_product);
+                        p.paid = add(p.paid, for_mine);
+                        holders = for_product;
+                        to_mine_stakers = for_mine;
+                    }
+                    _ => holders = 0,
                 }
-                _ => holders = 0,
+            } else if for_mine > 0 {
+                p.backing = sub(p.backing, for_mine);
+                p.paid = add(p.paid, for_mine);
+                holders = 0;
+                to_mine_stakers = for_mine;
+            } else {
+                holders = 0;
+            }
+        } else if released > 0 {
+            // ART's pool fee is already net of the burn collected at settlement.
+            let burn = if b == crate::types::business_ids::ART {
+                0
+            } else {
+                part(released, s.params.fee_burn_bps)
+            };
+            let to_holders = sub(released, burn);
+            if to_holders > 0 {
+                let (hi, lo) = mul_wide(to_holders, SCALE);
+                let (lo, carried) = lo.overflowing_add(p.carry);
+                let hi = hi + u128::from(carried);
+                match div_rem_wide(hi, lo, supply) {
+                    Some((q, r)) if p.index.checked_add(q).is_some() => {
+                        step = q;
+                        p.index += q;
+                        p.carry = r;
+                        p.backing = sub(p.backing, add(to_holders, burn));
+                        p.committed = add(p.committed, to_holders);
+                        p.burned = add(p.burned, burn);
+                        holders = to_holders;
+                        burned = burn;
+                    }
+                    _ => holders = 0,
+                }
+            } else if burn > 0 {
+                p.backing = sub(p.backing, burn);
+                p.burned = add(p.burned, burn);
+                holders = 0;
+                burned = burn;
+            } else {
+                holders = 0;
+            }
+        } else {
+            holders = 0;
+        }
+    }
+    // Papertrade Contract Set 2 excess LP sweep for PERP: once `tracked_lp > eff_lp_target` and
+    // `queue_debt == 0`, 100% of surplus above `eff_lp_target` sweeps through `fee_router`.
+    let mut swept_excess: Amount = 0;
+    if is_adaptive_perp && s.params.fee_router_enabled && eff_lp_target > 0 {
+        let excess = {
+            let p = s.biz_pools.get_mut(&b).unwrap();
+            if p.queue_debt == 0 {
+                let ceiling = eff_lp_target.max(eff_floor);
+                let ex = p.backing.saturating_sub(ceiling);
+                if ex > 0 {
+                    p.backing = sub(p.backing, ex);
+                    p.routed = add(p.routed, ex);
+                }
+                ex
+            } else {
+                0
+            }
+        };
+        if excess > 0 {
+            swept_excess = excess;
+            holders = add(holders, excess);
+            released = add(released, excess);
+            crate::fee_router::route(s, crate::types::StakeToken::Perp, excess, fx)
+                .expect("Perp is valid StakeToken");
+        }
+    }
+    if is_adaptive_perp {
+        let max_target = s.params.perp_lp_target;
+        let p = s.biz_pools.get_mut(&b).unwrap();
+        if gross_wins_today > 0 || p.ema7_daily_gross_wins > 0 {
+            p.ema7_daily_gross_wins =
+                crate::vault::update_ema(p.ema7_daily_gross_wins, gross_wins_today, 7);
+        }
+        if gross_wins_today > 0 || p.ema30_daily_gross_wins > 0 {
+            p.ema30_daily_gross_wins =
+                crate::vault::update_ema(p.ema30_daily_gross_wins, gross_wins_today, 30);
+        }
+        p.ratcheted_lp_target = crate::vault::adaptive_lp_target(
+            max_target,
+            p.ratcheted_lp_target,
+            p.ema30_daily_gross_wins,
+        );
+    }
+    if burned > 0 {
+        s.supply.burned = add(s.supply.burned, burned);
+        fx.push(Effect::FeeBurned {
+            source: crate::effect::FeeBurnSource::Biz(b),
+            amount: burned,
+        });
+    }
+    let p = s.biz_pools.get_mut(&b).unwrap();
+    s.biz_closes.insert((b, period), p.index);
+    p.closed = period + 1;
+    let close_supply = p.supply;
+    let should_retire = p.manifest.lifecycle.state == PoolState::WindingDown
+        && p.queue_debt == 0
+        && !s.biz_obligations.keys().any(|(bb, _)| *bb == b);
+    let now_window = window_at(p, s.time_ms);
+    // Cap `biz_closes` for pool `b` to the latest `MAX_CLOSES_RETAINED` closes (D-505): settle
+    // any account whose pending bucket references a close about to be pruned BEFORE deleting it.
+    // Never prune past the oldest still-unactivated `biz_pending` bucket (twin PERP streak gate).
+    if period + 1 > crate::state::MAX_CLOSES_RETAINED {
+        let raw_cutoff = period + 1 - crate::state::MAX_CLOSES_RETAINED;
+        let oldest_pending = s
+            .biz_pending
+            .keys_in_range(&(b, 0), &(b, u64::MAX), 1)
+            .first()
+            .map_or(u64::MAX, |(_, pd)| *pd);
+        let cutoff = raw_cutoff.min(oldest_pending);
+        if cutoff > 0 {
+            let to_settle = s.biz_pending_accounts.in_range(
+                &(b, 0, AccountId([0; 32])),
+                &(b, cutoff, AccountId([0xff; 32])),
+                usize::MAX,
+            );
+            for (bb, old_p, who) in to_settle {
+                settle_account(s, bb, who);
+                s.biz_pending_accounts.remove(&(bb, old_p, who));
+            }
+            let stale = s
+                .biz_closes
+                .keys_in_range(&(b, 0), &(b, cutoff - 1), usize::MAX);
+            for k in stale {
+                s.biz_closes.remove(&k);
             }
         }
     }
-    s.biz_closes.insert((b, period), p.index);
-    p.closed = period + 1;
+    // Prune stale `biz_windows` buckets (`w < current_window.saturating_sub(1)`) for pool `b`.
+    if now_window >= 2 {
+        let win_cutoff = now_window - 1;
+        let candidates = s.biz_windows.keys_in_range(
+            &(b, ProductId(0), 0),
+            &(b, ProductId(u32::MAX), u64::MAX),
+            256,
+        );
+        for k in candidates {
+            if k.2 < win_cutoff {
+                s.biz_windows.remove(&k);
+            }
+        }
+    }
     // Automatic retire: a winding-down pool with no obligations and no queue debt is done.
-    if p.manifest.lifecycle.state == PoolState::WindingDown
-        && p.queue_debt == 0
-        && !s.biz_obligations.keys().any(|(bb, _)| *bb == b)
-    {
+    if should_retire {
+        let p = s.biz_pools.get_mut(&b).unwrap();
         p.manifest.lifecycle.state = PoolState::Retired;
         fx.push(Effect::PoolLifecycle {
             business: b,
             state: PoolState::Retired,
         });
     }
-    if earnings == 0 && !activated {
+    if to_mine_stakers > 0 {
+        if s.params.fee_router_enabled {
+            let _ = crate::fee_router::route(
+                s,
+                crate::types::StakeToken::Mine,
+                to_mine_stakers,
+                fx,
+            );
+        } else {
+            s.revenue.mine_today = add(s.revenue.mine_today, to_mine_stakers);
+        }
+        let product = if b == crate::types::business_ids::PERP {
+            crate::fee_split::FeeProduct::Perp
+        } else if b == crate::types::business_ids::ART {
+            crate::fee_split::FeeProduct::Art
+        } else {
+            crate::fee_split::FeeProduct::Spot(crate::types::SpotAsset::Biz(b))
+        };
+        crate::fee_split::record_staker_split(s, product, holders, to_mine_stakers);
+    }
+    if earnings == 0 && !activated && swept_excess == 0 {
         return;
     }
     fx.push(Effect::PoolClosed {
@@ -2347,7 +3112,7 @@ fn close(s: &mut State, b: BusinessId, period: u64, fx: &mut Vec<Effect>) {
         shared: holders,
         released,
         step,
-        supply: p.supply,
+        supply: close_supply,
     });
 }
 
@@ -2416,7 +3181,11 @@ pub fn fund(
     s.debit(who, amount)?;
     let p = s.biz_pools.get_mut(&b).unwrap();
     p.allocation = add(p.allocation, amount);
-    p.backing = add(p.backing, amount);
+    if p.queue_debt > 0 {
+        p.side_bucket = add(p.side_bucket, amount);
+    } else {
+        p.backing = add(p.backing, amount);
+    }
     harvest(s, b, fx);
     fx.push(Effect::PoolFunded {
         business: b,
@@ -2443,7 +3212,13 @@ pub fn claim(
     let Some(a) = s.biz_accounts.get(&(b, who)) else {
         return Err(Refusal::ZeroAmount);
     };
-    let a = settled(a, p.index, &s.biz_closes, b);
+    let a = settled_with_cutoff(
+        a,
+        p.index,
+        &s.biz_closes,
+        b,
+        activation_cutoff(&s.params, p),
+    );
     let amount = a.accrued.min(p.committed - p.claimed);
     if amount == 0 {
         return Err(Refusal::ZeroAmount);
@@ -2650,9 +3425,26 @@ pub fn admin(
             {
                 return Err(Refusal::PoolAdmission);
             }
+            // V4.2 R19 / Fable #30: prevent a pool admin from collapsing the 60-day earn-lock
+            // by shortening distribution cadence (e.g. `Daily` -> `Epochs(1)`) while earn-lock is active.
+            if s.params.fee_mint_lock_days > 0
+                && cadence_shortened(
+                    p.manifest.distribution_rule.cadence,
+                    manifest.distribution_rule.cadence,
+                    s.params.day_epochs,
+                )
+            {
+                return Err(Refusal::PoolAdmission);
+            }
             if s.perp_markets.values().any(|m| {
                 m.business == b
-                    && !crate::perp::d224_bounds_ok(m.source, &m.manifest, &m.rules, &manifest)
+                    && !crate::perp::d224_bounds_ok(
+                        &s.params,
+                        m.source,
+                        &m.manifest,
+                        &m.rules,
+                        &manifest,
+                    )
             }) {
                 return Err(Refusal::PoolAdmission);
             }
@@ -2815,7 +3607,11 @@ pub fn admin(
             let activity = {
                 let p = s.biz_pools.get_mut(&b).unwrap();
                 p.allocation = add(p.allocation, amount);
-                p.backing = add(p.backing, amount);
+                if p.queue_debt > 0 {
+                    p.side_bucket = add(p.side_bucket, amount);
+                } else {
+                    p.backing = add(p.backing, amount);
+                }
                 let activity = p.next_obligation;
                 p.next_obligation += 1;
                 activity
@@ -2825,11 +3621,12 @@ pub fn admin(
                 product: ProductId(u32::MAX),
                 activity,
             };
-            s.biz_receipts.insert(
-                key,
+            let policy_version = s.biz_pools.get(&b).unwrap().manifest.policy_version;
+            record_receipt_entry(
+                s,
                 Receipt {
                     key,
-                    policy_version: s.biz_pools.get(&b).unwrap().manifest.policy_version,
+                    policy_version,
                     account: Some(funder),
                     height: s.height,
                     item,
@@ -2837,6 +3634,7 @@ pub fn admin(
                     asset: Asset::Mine,
                     kind: RevenueSource::Grant,
                 },
+                fx,
             );
             harvest(s, b, fx);
             fx.push(Effect::PoolFunded {
@@ -2873,8 +3671,8 @@ pub fn admin(
 /// Routes exact, already-collected venue fee legs into an active or settling business pool:
 /// - `artist_fee` accrues into frozen `PayeeRef::account(artist)` in `biz_payables` (`K8`
 ///   Mechanism 1, drained permissionlessly via `PoolPayPayable`).
-/// - `pool_fee` enters the pool's `Vault` (`won`, `backing`, `period_won`), drains any FIFO queue,
-///   and issues participation units strictly on `pool_fee` paid (never principal or gross volume).
+/// - The pool fee issues participation units on the fee paid. The D-469 burn happens at
+///   settlement. The remainder backs claims and the next holder distribution.
 ///
 /// The caller must already have debited `artist_fee + pool_fee` from the payer or isolated reserve
 /// so global MINE conservation holds identically.
@@ -2893,33 +3691,127 @@ pub(crate) fn credit_venue_fees(
     if !may_settle(p.manifest.lifecycle.state) {
         return Err(Refusal::PoolNotActive);
     }
+    let router_product = if s.params.fee_router_enabled {
+        if let Some(tok) = crate::types::StakeToken::from_business(b) {
+            Some(Some(tok))
+        } else if s.params.drop_graduation_enabled
+            && s.drop_graduations
+                .contains_key(&crate::types::SpotAsset::Biz(b))
+        {
+            Some(None)
+        } else {
+            return Err(Refusal::NoSuchProduct);
+        }
+    } else {
+        None
+    };
     if artist_fee > 0 {
         if s.is_service_key(&artist) {
             return Err(Refusal::NotAllowed);
         }
         let payee = PayeeRef::account(artist);
+        let escrow_days = if b == crate::types::business_ids::ART {
+            s.params.art_royalty_escrow_days
+        } else {
+            0
+        };
+        let unlock_day = s.day.saturating_add(escrow_days);
         let p = s.biz_pools.get_mut(&b).unwrap();
         p.payables_in = add(p.payables_in, artist_fee);
         p.payables_unpaid = add(p.payables_unpaid, artist_fee);
+        if escrow_days > 0 {
+            if let Some((_, _, amt)) = p
+                .escrowed_payables
+                .iter_mut()
+                .find(|(pr, ud, _)| *pr == payee && *ud == unlock_day)
+            {
+                *amt = add(*amt, artist_fee);
+            } else {
+                p.escrowed_payables.push((payee, unlock_day, artist_fee));
+            }
+        }
         let owed = s.biz_payables.get(&(b, payee)).copied().unwrap_or(0);
         s.biz_payables.insert((b, payee), add(owed, artist_fee));
     }
     if pool_fee > 0 {
-        let (rule, delay) = {
-            let p = s.biz_pools.get_mut(&b).unwrap();
-            p.won = add(p.won, pool_fee);
-            p.backing = add(p.backing, pool_fee);
-            p.period_won = add(p.period_won, pool_fee);
-            (
-                p.manifest.issuance_rule,
-                p.manifest.eligibility_rule.delay_closes,
-            )
-        };
-        harvest(s, b, fx);
-        if rule.timing != IssuanceTiming::AtAccept && rule.basis == IssuanceBasis::AttributedRevenue
-        {
-            let skew = u64::from(rule.timing == IssuanceTiming::AtPeriodClose);
-            issue(s, b, fee_payer, pool_fee, 0, skew, &rule, delay);
+        if let Some(product_opt) = router_product {
+            let (rule, delay) = {
+                let p = s.biz_pools.get_mut(&b).unwrap();
+                p.won = add(p.won, pool_fee);
+                p.routed = add(p.routed, pool_fee);
+                (
+                    p.manifest.issuance_rule,
+                    p.manifest.eligibility_rule.delay_closes,
+                )
+            };
+            match product_opt {
+                Some(product) => {
+                    crate::fee_router::route(s, product, pool_fee, fx)?;
+                }
+                None => {
+                    let asset = crate::types::SpotAsset::Biz(b);
+                    if crate::graduation::route_phase1_fee(s, asset, None, pool_fee, fx).is_none()
+                    {
+                        crate::fee_router::route(s, crate::types::StakeToken::Mine, pool_fee, fx)?;
+                    }
+                }
+            }
+            if rule.timing != IssuanceTiming::AtAccept
+                && rule.basis == IssuanceBasis::AttributedRevenue
+            {
+                let skew = u64::from(rule.timing == IssuanceTiming::AtPeriodClose);
+                issue(
+                    s,
+                    b,
+                    fee_payer,
+                    pool_fee,
+                    pool_fee,
+                    0,
+                    skew,
+                    &rule,
+                    delay,
+                    Some(fx),
+                );
+            }
+        } else {
+            let burn = part(pool_fee, s.params.fee_burn_bps);
+            let net = sub(pool_fee, burn);
+            let (rule, delay) = {
+                let p = s.biz_pools.get_mut(&b).unwrap();
+                p.won = add(p.won, pool_fee);
+                p.backing = add(p.backing, net);
+                p.period_won = add(p.period_won, net);
+                p.burned = add(p.burned, burn);
+                (
+                    p.manifest.issuance_rule,
+                    p.manifest.eligibility_rule.delay_closes,
+                )
+            };
+            if burn > 0 {
+                s.supply.burned = add(s.supply.burned, burn);
+                fx.push(Effect::FeeBurned {
+                    source: crate::effect::FeeBurnSource::Biz(b),
+                    amount: burn,
+                });
+            }
+            harvest(s, b, fx);
+            if rule.timing != IssuanceTiming::AtAccept
+                && rule.basis == IssuanceBasis::AttributedRevenue
+            {
+                let skew = u64::from(rule.timing == IssuanceTiming::AtPeriodClose);
+                issue(
+                    s,
+                    b,
+                    fee_payer,
+                    pool_fee,
+                    pool_fee,
+                    0,
+                    skew,
+                    &rule,
+                    delay,
+                    Some(fx),
+                );
+            }
         }
     }
     Ok(())
@@ -2960,16 +3852,32 @@ pub fn pay_payable(
             .and_then(|e| e.owner)
             .ok_or(Refusal::NotAllowed)?,
     };
-    s.biz_payables.remove(&(b, payee));
+    let locked: Amount = p
+        .escrowed_payables
+        .iter()
+        .filter(|(pr, ud, _)| *pr == payee && *ud > s.day)
+        .fold(0, |acc, (_, _, amt)| add(acc, *amt));
+    let claimable = owed.saturating_sub(locked);
+    if claimable == 0 {
+        return Err(Refusal::NotAllowed);
+    }
+    let remaining = sub(owed, claimable);
+    if remaining == 0 {
+        s.biz_payables.remove(&(b, payee));
+    } else {
+        s.biz_payables.insert((b, payee), remaining);
+    }
+    let day = s.day;
     let p = s.biz_pools.get_mut(&b).unwrap();
-    p.payables_unpaid = sub(p.payables_unpaid, owed);
-    p.paid = add(p.paid, owed);
-    s.credit_winnings(owner, owed);
+    p.escrowed_payables.retain(|(_, ud, _)| *ud > day);
+    p.payables_unpaid = sub(p.payables_unpaid, claimable);
+    p.paid = add(p.paid, claimable);
+    s.credit_winnings(owner, claimable);
     fx.push(Effect::PoolPayable {
         business: b,
         payee,
         account: owner,
-        amount: owed,
+        amount: claimable,
     });
     Ok(())
 }
@@ -2986,15 +3894,19 @@ pub(crate) fn lock_units_to_spot(
     if amount == 0 {
         return Err(Refusal::ZeroAmount);
     }
+    if !crate::graduation::is_transferable(s, crate::types::SpotAsset::Biz(b)) {
+        return Err(Refusal::NotAllowed);
+    }
     let p = s.biz_pools.get(&b).ok_or(Refusal::NoSuchPool)?;
     if !p.manifest.ownership_asset.transferable {
         return Err(Refusal::NotAllowed);
     }
     let index = p.index;
+    let cutoff = activation_cutoff(&s.params, p);
     let Some(raw) = s.biz_accounts.get(&(b, who)) else {
         return Err(Refusal::Insufficient);
     };
-    let mut a = settled(raw, index, &s.biz_closes, b);
+    let mut a = settled_with_cutoff(raw, index, &s.biz_closes, b, cutoff);
     if a.eligible < amount {
         return Err(Refusal::Insufficient);
     }
@@ -3014,13 +3926,17 @@ pub(crate) fn unlock_units_from_spot(s: &mut State, b: BusinessId, who: AccountI
     if amount == 0 {
         return;
     }
-    let Some(index) = s.biz_pools.get(&b).map(|p| p.index) else {
+    let Some((index, cutoff)) = s
+        .biz_pools
+        .get(&b)
+        .map(|p| (p.index, activation_cutoff(&s.params, p)))
+    else {
         return;
     };
     let mut a = s
         .biz_accounts
         .get(&(b, who))
-        .map(|raw| settled(raw, index, &s.biz_closes, b))
+        .map(|raw| settled_with_cutoff(raw, index, &s.biz_closes, b, cutoff))
         .unwrap_or(HolderAccount {
             checkpoint: index,
             ..HolderAccount::default()
@@ -3034,16 +3950,83 @@ pub(crate) fn unlock_units_from_spot(s: &mut State, b: BusinessId, who: AccountI
     p.supply = add(p.supply, amount);
 }
 
+/// Settles `who` against `b`'s reward index and locks `amount` eligible units into vote-escrow
+/// custody (excluded from active `p.supply`). Works regardless of transferability (D-495).
+pub(crate) fn lock_units_to_ve(
+    s: &mut State,
+    b: BusinessId,
+    who: AccountId,
+    amount: Amount,
+) -> Result<(), Refusal> {
+    if amount == 0 {
+        return Err(Refusal::ZeroAmount);
+    }
+    let p = s.biz_pools.get(&b).ok_or(Refusal::NoSuchPool)?;
+    let index = p.index;
+    let cutoff = activation_cutoff(&s.params, p);
+    let Some(raw) = s.biz_accounts.get(&(b, who)) else {
+        return Err(Refusal::Insufficient);
+    };
+    let mut a = settled_with_cutoff(raw, index, &s.biz_closes, b, cutoff);
+    if a.eligible < amount {
+        return Err(Refusal::Insufficient);
+    }
+    a.eligible -= amount;
+    s.biz_accounts.insert((b, who), a);
+    let p = s
+        .biz_pools
+        .get_mut(&b)
+        .expect("biz pool verified present above");
+    p.supply = sub(p.supply, amount);
+    Ok(())
+}
+
+/// Settles `who` at `b`'s current reward index and returns `amount` units from vote-escrow custody
+/// back into `who`'s eligible balance and active `p.supply`.
+pub(crate) fn unlock_units_from_ve(s: &mut State, b: BusinessId, who: AccountId, amount: Amount) {
+    unlock_units_from_spot(s, b, who, amount);
+}
+
+/// Transfers `amount` eligible units of `b` from `from` to `to` (D-496(c)).
+pub(crate) fn transfer_units(
+    s: &mut State,
+    b: BusinessId,
+    from: AccountId,
+    to: AccountId,
+    amount: Amount,
+) -> Result<(), Refusal> {
+    if !crate::graduation::is_transferable(s, crate::types::SpotAsset::Biz(b)) {
+        return Err(Refusal::NotAllowed);
+    }
+    let p = s.biz_pools.get(&b).ok_or(Refusal::NoSuchPool)?;
+    if !p.manifest.ownership_asset.transferable {
+        return Err(Refusal::NotAllowed);
+    }
+    lock_units_to_ve(s, b, from, amount)?;
+    unlock_units_from_spot(s, b, to, amount);
+    Ok(())
+}
+
 /// Credits MINE swap fees from `b`'s spot pool directly into the business pool's revenue
-/// (draining any queued winner debt first, then sharing with holders at period close; 0% studio cut).
+/// (or to the D-495 50/50 fee router when active).
 pub(crate) fn credit_spot_fee(s: &mut State, b: BusinessId, fee: Amount, fx: &mut Vec<Effect>) {
     if fee == 0 {
+        return;
+    }
+    if s.params.fee_router_enabled {
+        let product =
+            crate::types::StakeToken::from_business(b).unwrap_or(crate::types::StakeToken::Mine);
+        let _ = crate::fee_router::route(s, product, fee, fx);
         return;
     }
     let Some(p) = s.biz_pools.get_mut(&b) else {
         return;
     };
-    p.backing = add(p.backing, fee);
+    if p.queue_debt > 0 {
+        p.side_bucket = add(p.side_bucket, fee);
+    } else {
+        p.backing = add(p.backing, fee);
+    }
     p.won = add(p.won, fee);
     p.period_won = add(p.period_won, fee);
     harvest(s, b, fx);

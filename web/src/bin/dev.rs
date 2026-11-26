@@ -29,12 +29,21 @@ mod native {
         light::Light,
     };
     use mine_kernel::{AccountId, TxBody};
-    use mine_node::{local::Local, types::dec};
+    use mine_node::{genesis_file::GenesisFile, local::Local, types::dec};
     use mine_web::harness;
-    use std::{net::SocketAddr, sync::Arc, thread};
+    use std::{net::SocketAddr, path::PathBuf, sync::Arc, thread};
 
     #[derive(Parser)]
     struct Cli {
+        /// Path to a file-backed genesis JSON (`mine-validator --genesis`).
+        #[arg(long)]
+        genesis: Option<PathBuf>,
+        /// Accepted for parity with `net.sh` local test flags.
+        #[arg(long)]
+        insecure_test_keys: bool,
+        /// Accepted for parity with `mine-validator` local test flags.
+        #[arg(long)]
+        allow_public_test_keys: bool,
         #[arg(long, default_value_t = 4)]
         validators: usize,
         #[arg(long, default_value_t = 256)]
@@ -166,6 +175,12 @@ mod native {
             mine_node::wallet::WalletRules::parse(text).expect("--passkey names rpId=origin pairs")
         });
         mine_node::local::set_wallet(sites, cli.owner_wait);
+        let genesis_file = cli.genesis.as_deref().map(|path| {
+            GenesisFile::load(path).unwrap_or_else(|e| {
+                eprintln!("error: {e}");
+                std::process::exit(2);
+            })
+        });
         let local = Local {
             validators: cli.validators,
             players: cli.players,
@@ -179,9 +194,16 @@ mod native {
             ceremony_blocks: cli.ceremony_blocks,
             takeover_blocks: cli.takeover_blocks,
         };
+        let (genesis, gw_addrs) = match &genesis_file {
+            Some(gf) => (
+                gf.to_genesis().expect("file-backed genesis builds"),
+                gf.gateways(),
+            ),
+            None => (local.genesis(), gateways(&local)),
+        };
         match cli.command {
             Command::Anchor => {
-                let anchor = Light::anchor_of(&local.genesis()).expect("the genesis builds");
+                let anchor = Light::anchor_of(&genesis).expect("the genesis builds");
                 println!("{}", hex(&anchor.encode()));
             }
             Command::Grant {
@@ -196,13 +218,20 @@ mod native {
                             .and_then(|bytes| dec(&bytes))
                             .expect("the key file holds 32 bytes of hex")
                     }
-                    None => local.faucet_key(),
+                    None => {
+                        if genesis_file.is_some() {
+                            eprintln!("error: --key-file is required when --genesis is used");
+                            std::process::exit(2);
+                        }
+                        local.faucet_key()
+                    }
                 };
-                let granted = Agent::new(&local.genesis(), gateways(&local), index, key, false)
-                    .kernel(TxBody::FaucetGrant {
+                let granted = Agent::new(&genesis, gw_addrs, index, key, false).kernel(
+                    TxBody::FaucetGrant {
                         to: address(&to),
                         daily: false,
-                    });
+                    },
+                );
                 println!("{}", if granted { "granted" } else { "refused" });
                 if !granted {
                     std::process::exit(1);
@@ -214,20 +243,29 @@ mod native {
                 from,
                 index,
             } => {
+                if genesis_file.is_some() {
+                    eprintln!("error: `pay` uses Local test players and is disabled with --genesis");
+                    std::process::exit(2);
+                }
                 let key = local.player_key(from);
-                let paid = Agent::new(&local.genesis(), gateways(&local), index, key, false)
-                    .kernel(TxBody::Transfer {
+                let paid = Agent::new(&genesis, gw_addrs, index, key, false).kernel(
+                    TxBody::Transfer {
                         to: address(&to),
                         asset: mine_kernel::Asset::Mine,
                         amount: u128::from(mine) * mine_kernel::MINE,
                         tag: 0,
-                    });
+                    },
+                );
                 println!("{}", if paid { "paid" } else { "refused" });
                 if !paid {
                     std::process::exit(1);
                 }
             }
             Command::FaucetKey { out } => {
+                if genesis_file.is_some() {
+                    eprintln!("error: `faucet-key` writes Local seed 9001 and is disabled with --genesis; use `mine-validator genesis-keygen`");
+                    std::process::exit(2);
+                }
                 use std::{io::Write as _, os::unix::fs::OpenOptionsExt as _};
                 let mut file = std::fs::OpenOptions::new()
                     .write(true)
@@ -240,7 +278,11 @@ mod native {
                 println!("{}", out.display());
             }
             Command::House { seats, heats } => {
-                let genesis = Arc::new(local.genesis());
+                if genesis_file.is_some() {
+                    eprintln!("error: `house` uses Local bot seeds and is disabled with --genesis");
+                    std::process::exit(2);
+                }
+                let genesis = Arc::new(genesis);
                 let threads: Vec<_> = (0..seats)
                     .map(|i| {
                         let (local, genesis) = (local.clone(), genesis.clone());
@@ -264,7 +306,7 @@ mod native {
                 }
             }
             Command::Account { address, index } => {
-                let mut conn = Conn::open(&gateways(&local)[index..=index], 0);
+                let mut conn = Conn::open(&gw_addrs[index..=index], 0);
                 conn.send(Json::obj([
                     ("t", Json::from("account")),
                     ("address", Json::from(address.as_str())),

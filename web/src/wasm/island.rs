@@ -31,6 +31,41 @@ impl WebSession {
         js(self.0.fwd_close(way, shares, least, nonce as u64))
     }
 
+    /// A signed order on the MINE/USDC leveraged listing.
+    pub fn perp_open(
+        &mut self,
+        way: &str,
+        margin: &str,
+        leverage: u32,
+        expect: &str,
+        nonce: f64,
+    ) -> Result<String, JsError> {
+        js(self
+            .0
+            .perp_open(way, margin, leverage, expect, nonce as u64))
+    }
+
+    /// A signed close of one leveraged position.
+    pub fn perp_close(
+        &mut self,
+        obligation: &str,
+        expect: &str,
+        nonce: f64,
+    ) -> Result<String, JsError> {
+        js(self.0.perp_close(obligation, expect, nonce as u64))
+    }
+
+    /// A signed MEME trade.
+    pub fn meme_swap(
+        &mut self,
+        way: &str,
+        input: &str,
+        min_out: &str,
+        nonce: f64,
+    ) -> Result<String, JsError> {
+        js(self.0.meme_swap(way, input, min_out, nonce as u64))
+    }
+
     /// A signed claim of what the forward owes the account.
     pub fn fwd_claim(&mut self, nonce: f64) -> String {
         self.0.fwd_claim(nonce as u64)

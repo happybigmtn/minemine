@@ -11,7 +11,7 @@ use common::*;
 use mine_core::Hash;
 use mine_table::{
     entropy::{mix, round_seed},
-    Delay, Event,
+    Event,
 };
 
 /// A table of eight at `tier`, played up to the first opening window, with every seat's bets
@@ -261,66 +261,44 @@ fn the_other_seats_openings_tell_a_seat_nothing_about_the_result() {
     }
 }
 
-// ---- 3. Someone who knows the chain's seed ----
+// ---- 3. Higher tiers deliver directly from the view + 1 threshold BLS VRF seed ----
 
 #[test]
-fn at_a_delay_tier_the_round_s_value_is_not_its_seed() {
-    // A thief of shares knows every seed in advance. At the tiers of 100 and 1,000 MINE the value
-    // it can compute from the seed, the links and the bets is only the delay's input.
+fn at_higher_tiers_the_round_seed_comes_directly_from_next_view_without_hash_delay() {
+    // D-505: the non-succinct `HashDelay` waiting stage is removed from active round execution;
+    // the `view + 1` threshold BLS VRF seed eliminates last-revealer bias without stalling.
     let (mut sim, table) = at_first_opening(2);
-    assert!(sim.tables.table(table).unwrap().delay);
+    assert!(!sim.tables.table(table).unwrap().delay);
     let actions_root = sim.tables.table(table).unwrap().actions_root();
-    assert!(
-        sim.tables.delays_wanted().is_empty(),
-        "there is nothing to compute while the window is open"
-    );
+    assert!(sim.tables.delays_wanted().is_empty());
     let opening_view = close_window(&mut sim, table, None, 0);
-    assert!(
-        sim.tables.delays_wanted().is_empty(),
-        "nor before the seed of the next view is on the chain"
-    );
-    sim.run(400);
-    let (_, round, input) = sim.tables.delays_wanted()[0];
-    let links: Vec<Option<Hash>> = (0..8)
-        .map(|seat| {
-            let key = sim.tables.table(table).unwrap().seats[seat].key;
-            mine_table::link_at(&secret(&key, 0), 0)
-        })
-        .collect();
+    let (seed, links) = round_seed_event(&sim.run(600)).unwrap();
+    assert!(sim.tables.delays_wanted().is_empty());
     assert_eq!(
-        input,
-        mix(table, 0, &seed_of(opening_view + 1), &links, &actions_root)
+        seed,
+        round_seed(&mix(
+            table,
+            0,
+            &seed_of(opening_view + 1),
+            &links,
+            &actions_root
+        ))
     );
-    // The heat does not move until the delay's answer is on the chain, however long that takes.
-    assert!(round_seed_event(&sim.run(5_000)).is_none());
-    let answer = DELAY.eval(&input);
-    let events = sim.block(200, vec![Send::Delay(table, round, answer.clone())]);
-    let (seed, _) = round_seed_event(&events).unwrap();
-    assert_eq!(seed, round_seed(&answer.value));
-    assert_ne!(seed, round_seed(&input));
 }
 
 #[test]
-fn the_delay_s_input_changes_with_any_one_link_so_it_cannot_be_started_before_the_last_link_is_public(
-) {
-    // To decide whether to open, a seat that knows the chain's seed would have to finish the
-    // delay for both of its choices before the window closes. It cannot start either until every
-    // other seat's link is public, and the delay is longer than the window.
-    let mut inputs = Vec::new();
+fn the_round_seed_changes_with_any_one_link_and_settled_rules_disable_hash_delay() {
+    let mut seeds = Vec::new();
     for left_out in [None, Some(1), Some(5)] {
         let (mut sim, table) = at_first_opening(2);
         close_window(&mut sim, table, left_out, 0);
-        sim.run(400);
-        inputs.push(sim.tables.delays_wanted()[0].2);
+        seeds.push(round_seed_event(&sim.run(600)).unwrap().0);
     }
-    assert_ne!(inputs[0], inputs[1]);
-    assert_ne!(inputs[0], inputs[2]);
-    assert_ne!(inputs[1], inputs[2]);
+    assert_ne!(seeds[0], seeds[1]);
+    assert_ne!(seeds[0], seeds[2]);
+    assert_ne!(seeds[1], seeds[2]);
     let rules = mine_table::Rules::settled(mine_kernel::MINE);
-    // The design's figures: a delay of 3.0 s inside a wheel of 4.25 s, against a window of 0.75 s.
-    assert!(rules.tiers[2].delay && rules.tiers[3].delay);
-    assert!(!rules.tiers[0].delay && !rules.tiers[1].delay);
-    assert!(rules.tiers[2].timing.show_ms - rules.tiers[0].timing.show_ms > rules.window_ms);
+    assert!(rules.tiers.iter().all(|t| !t.delay));
 }
 
 #[test]

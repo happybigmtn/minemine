@@ -47,23 +47,59 @@ pub enum PerpUnderlier {
     Spot(SpotAsset),
 }
 
+/// Signed `tracked_lp` of the canonical PERP house vault (`(backing + side_bucket) as i128 - queue_debt as i128`).
+pub fn perp_tracked_lp(s: &State) -> i128 {
+    s.biz_pools.get(&PERP_BUSINESS_ID).map_or(0, |p| {
+        crate::vault::tracked_lp(p.backing, p.side_bucket, p.queue_debt)
+    })
+}
+
+/// Current PERP bootstrap / insolvency accrual multiplier in basis points (`10_000` = `1x` to
+/// `20_000` = `2x` pre-graduation; strictly `10_000` = `1x` once graduated with live TWAP, V5.1).
+pub fn current_accrual_bps(s: &State) -> u32 {
+    if crate::spot::has_live_twap(s, SpotAsset::PERP) {
+        return crate::vault::ACCRUAL_BASE_BPS;
+    }
+    let Some(p) = s.biz_pools.get(&PERP_BUSINESS_ID) else {
+        return crate::vault::ACCRUAL_BASE_BPS;
+    };
+    let target = crate::biz::effective_perp_lp_target(&s.params, p);
+    crate::vault::bootstrap_accrual_bps(
+        perp_tracked_lp(s),
+        target,
+        p.insolvent_since_ms,
+        s.time_ms,
+    )
+}
+
 /// Initializes the canonical PERP bankruptcy-remote house pool (`PERP_BUSINESS_ID = BusinessId(1)`)
-/// at genesis with `s.params.perp_house_mine` (35,000,000 MINE under D-307).
+/// at genesis with `s.params.perp_house_mine` (`0 MINE` in zero-bankroll Papertrade settled mode).
 ///
 /// Properties:
 /// - Sole trading house under D-307 (NDF and SPOT are pure passive AMMs).
-/// - Transferable ownership asset (`PERP`), enabling the `PERP/MINE` spot pool.
-/// - `IssuanceTiming::AtSettle` + `IssuanceBasis::SettledLoss` (1:1 PERP issued to losers:
-///   losing to the house makes you an owner).
-/// - Daily closes with tiered principal protection (`0% < 10M`, `50% < 35M`, `100% >= 35M`,
-///   protected floor `2M`, scaled down proportionally in small test fixtures).
+/// - Non-transferable earn-only before graduation (`D-434`), transferable once graduated.
+/// - `IssuanceTiming::AtSettle` + `IssuanceBasis::ExpectedCost` at `50%` (`1/2`) steady-state base
+///   on actual protocol fees paid to the vault (entry spread + exit spread + funding + vault fees),
+///   boosted up to `2.0x` (`<= 100%` of protocol fees) pre-graduation while `tracked_lp < lp_target`
+///   or `queue_debt > 0`, and strictly TWAP-capped (`r_mint / TWAP`) post-graduation (V5.1).
+/// - Daily closes with tiered principal protection (`0% < 2.5M`, `50% < 5M`, `100% >= 5M` and
+///   excess LP sweep above `5M` through `fee_router` once queue clear).
 pub(crate) fn genesis(s: &mut State) {
     let backing = s.params.perp_house_mine;
-    if backing == 0 {
-        return;
-    }
+    let lp_target = s.params.perp_lp_target;
     let full = 35_000_000 * crate::MINE;
-    let (floor, tier2, tier3, min_capacity) = if backing >= full {
+    let (floor, tier2, tier3, min_capacity) = if backing == 0 {
+        if lp_target > 0 {
+            let floor = (lp_target / 20).max(1);
+            let tier2 = (lp_target / 2).max(floor + 1);
+            let tier3 = lp_target.max(tier2 + 1);
+            // Bootstrap admission capacity floor comes from `Params::perp_k_min` (`25,000 MINE`)
+            // while `min_capacity = 0` allows Day-0 PERP trades to open from `0 MINE` cash.
+            (floor, tier2, tier3, 0)
+        } else {
+            (0, 1, 2, 0)
+        }
+    } else if backing >= full {
         (
             2_000_000 * crate::MINE,
             10_000_000 * crate::MINE,
@@ -74,7 +110,11 @@ pub(crate) fn genesis(s: &mut State) {
         let floor = (backing / 10).max(1);
         let tier2 = (backing / 3).max(floor + 1);
         let tier3 = backing.max(tier2 + 1);
-        let min_cap = (backing / 100).max(1);
+        let min_cap = if backing >= D224_MIN_CAPACITY {
+            (backing / 20).max(D224_MIN_CAPACITY)
+        } else {
+            (backing / 100).max(1)
+        };
         (floor, tier2, tier3, min_cap)
     };
     let products = vec![
@@ -125,12 +165,13 @@ pub(crate) fn genesis(s: &mut State) {
         },
         ownership_asset: OwnershipAsset {
             kind: AssetKind::EconomicOnly,
-            transferable: true,
+            // D-469 / Drop Graduation RFC: non-transferable while earn-only before graduation.
+            transferable: !s.params.receipts_non_transferable && !s.params.drop_graduation_enabled,
         },
         issuance_rule: IssuanceRule {
             timing: IssuanceTiming::AtSettle,
-            basis: IssuanceBasis::SettledLoss,
-            rate: Rate { num: 1, den: 1 },
+            basis: IssuanceBasis::ExpectedCost,
+            rate: Rate { num: 1, den: 2 },
             curve: None,
         },
         eligibility_rule: EligibilityRule {
@@ -199,14 +240,23 @@ const D224_MAX_BAND_BPS: u32 = 45;
 const D224_MIN_MEDIAN_WINDOW: u32 = 7;
 /// P5/P8: proportional liability cap (≤ 40% of notional, ≤ 10,000 MINE per position).
 const D224_MAX_MOVE_BPS: u32 = 4_000;
+/// D-493 maintenance margin as a share of position notional.
+pub const LAUNCH_MAINTENANCE_BPS: u32 = 4_800;
+/// One launch position per account, with at most this much notional.
+pub const LAUNCH_POSITION_CAP: Amount = 20_000 * crate::MINE;
+
 const D224_MAX_WIN: Amount = 10_000 * crate::MINE;
 /// P6: spread floor above the NDF busy bank move (45 + 45 = 90 bps > 80 bps).
 const D224_MIN_SPREAD_BPS: u32 = 45;
 /// P9: launch leverage ceiling.
 const D224_MAX_LEVERAGE: u32 = 5;
-/// P11/P16: starvation trigger floor and dust-margin floor.
+/// P11/P16: starvation trigger floor and dust-margin floor (Fable V4.2 R18: lowered from 50 to 5 MINE).
 const D224_MIN_STOP_TRIGGER: u32 = 25;
-const D224_MIN_MARGIN: Amount = 50 * crate::MINE;
+const D224_MIN_MARGIN: Amount = 5 * crate::MINE;
+/// Minimum graduated SPOT pool MINE reserve required to activate the spot-PERP OI floor (R18).
+pub const SPOT_PERP_OI_FLOOR_MIN_RESERVE: Amount = 5_000 * crate::MINE;
+/// Floor on spot-referenced PERP OI cap once a graduated pool holds `>= 5,000 MINE` (R18).
+pub const SPOT_PERP_OI_FLOOR: Amount = 250 * crate::MINE;
 /// P12: 30-day cutoff with forced close before expiry.
 const D224_MIN_CUTOFF_DAYS: u64 = 30;
 /// B2: protected floor and tiered principal protection (0% < 500K, ≤ 50% < 750K).
@@ -247,6 +297,7 @@ fn d224_share_ok(share: &ShareRule) -> bool {
 /// Checks every D-224 (as amended) launch bound against the listing manifest, product rules,
 /// and hosting pool manifest before admission, re-admission, or pool amendment.
 pub(crate) fn d224_bounds_ok(
+    params: &crate::Params,
     source: PerpUnderlier,
     manifest: &NdfManifest,
     rules: &PerpRules,
@@ -279,6 +330,10 @@ pub(crate) fn d224_bounds_ok(
     };
     let risk = &pool.risk_policy;
     let dist = &pool.distribution_rule;
+    let min_cap_ok = risk.min_capacity >= D224_MIN_CAPACITY
+        || (params.perp_lp_target > 0
+            && params.perp_k_min > 0
+            && pool.business_id == PERP_BUSINESS_ID);
     transform_ok
         && bound_ok
         && !rules.allow_increase
@@ -290,7 +345,7 @@ pub(crate) fn d224_bounds_ok(
         && cutoff_ok
         && dist.floor >= D224_MIN_FLOOR
         && d224_share_ok(&dist.share)
-        && risk.min_capacity >= D224_MIN_CAPACITY
+        && min_cap_ok
         && risk.obligation_bps <= D224_MAX_OBLIGATION_BPS
         && risk.long_obligation_bps <= D224_MAX_OBLIGATION_BPS
         && risk.window_bps <= D224_MAX_WINDOW_BPS
@@ -630,10 +685,18 @@ fn head_window_of(manifest: &NdfManifest) -> usize {
     }
 }
 
-/// The `Observer::observe` merge, run over the market's persisted windows (§3.4): the same
-/// `(height, source)` dedup, gap-fill classification and window maintenance, writing
-/// `mkt.samples`/`mkt.head_quotes`/`mkt.seen` instead of an in-memory tracker. A restart
-/// loses nothing — the leaf is the tracker.
+/// Clamps a spot-backed PERP mark to `±clamp_bps` around `reference` (`P0-2` daily clamp).
+pub fn clamp_spot_mark(raw: Amount, reference: Amount, clamp_bps: u16) -> Amount {
+    if clamp_bps == 0 || reference == 0 {
+        return raw;
+    }
+    let delta = part(reference, u32::from(clamp_bps));
+    raw.clamp(
+        reference.saturating_sub(delta).max(1),
+        reference.saturating_add(delta),
+    )
+}
+
 fn merge_windows(s: &State, mkt: &mut PerpMarket, head_fx: &[Effect]) {
     if let PerpUnderlier::Spot(asset) = mkt.source {
         let live_price = s
@@ -641,19 +704,22 @@ fn merge_windows(s: &State, mkt: &mut PerpMarket, head_fx: &[Effect]) {
             .get(&asset)
             .filter(|p| p.active)
             .and_then(crate::spot::spot_price);
-        if let Some(price) = live_price {
+        if let Some(raw_price) = live_price {
+            let clamp_bps = s.params.perp_mark_daily_clamp_bps;
             if !mkt.seen {
                 mkt.seen = true;
                 mkt.samples.push(DailySample {
                     day: s.day,
-                    price,
+                    price: raw_price,
                     height: s.height,
                     gap_filled: false,
                 });
             } else if mkt.samples.last().is_none_or(|last| last.day < s.day) {
+                let prev = mkt.samples.last().map_or(raw_price, |d| d.price);
+                let clamped = clamp_spot_mark(raw_price, prev, clamp_bps);
                 mkt.samples.push(DailySample {
                     day: s.day,
-                    price,
+                    price: clamped,
                     height: s.height,
                     gap_filled: false,
                 });
@@ -663,9 +729,11 @@ fn merge_windows(s: &State, mkt: &mut PerpMarket, head_fx: &[Effect]) {
             }
             let head_window = head_window_of(&mkt.manifest);
             if head_window > 0 {
+                let anchor = mkt.samples.last().map_or(raw_price, |d| d.price);
+                let clamped_head = clamp_spot_mark(raw_price, anchor, clamp_bps);
                 mkt.head_quotes.push(HeadQuote {
                     height: s.height,
-                    price,
+                    price: clamped_head,
                 });
                 while mkt.head_quotes.len() > head_window {
                     mkt.head_quotes.remove(0);
@@ -774,14 +842,16 @@ fn merge_windows(s: &State, mkt: &mut PerpMarket, head_fx: &[Effect]) {
 fn observation_of(s: &State, mkt: &PerpMarket, events: Vec<Effect>) -> NdfObservation {
     if let PerpUnderlier::Spot(asset) = mkt.source {
         let pool = s.spot_pools.get(&asset);
-        let live_price = pool.filter(|p| p.active).and_then(crate::spot::spot_price);
-        let live = live_price.is_some();
+        let raw_live_price = pool.filter(|p| p.active).and_then(crate::spot::spot_price);
+        let live = raw_live_price.is_some();
         let reference = mkt
             .samples
             .last()
             .map(|d| d.price)
-            .or(live_price)
+            .or(raw_live_price)
             .unwrap_or(0);
+        let live_price = raw_live_price
+            .map(|p| clamp_spot_mark(p, reference, s.params.perp_mark_daily_clamp_bps));
         return NdfObservation {
             height: s.height,
             contract: 0,
@@ -1018,13 +1088,18 @@ fn fee_legs(
     locked: Amount,
     worst: Amount,
     returned: Amount,
+    free_backing: Amount,
 ) -> Vec<FeeLeg> {
     let _ = conv;
     let mut room = add(locked, worst).saturating_sub(returned);
     let mut escrow_left = locked.saturating_sub(returned);
     let mut legs = Vec::new();
     if let Some(payee) = mkt.rules.payee {
-        let amount = part(locked, mkt.rules.payee_bps).min(room);
+        // Fable V4.2 R19: payee legs require funded cash (`escrow_left + free_backing`). Cap
+        // against available cash so winners' closes never revert with `PoolNotFunded` on a
+        // zero-bankroll or queued PERP vault.
+        let cash_room = add(escrow_left, free_backing);
+        let amount = part(locked, mkt.rules.payee_bps).min(room).min(cash_room);
         if amount > 0 {
             room -= amount;
             escrow_left = escrow_left.saturating_sub(amount);
@@ -1135,12 +1210,24 @@ fn terminate(
         .ok_or(Refusal::ObligationSettled)?;
     let accrued = accrued_of(mkt, &pos, ob.locked, s.height);
     let returned = settle_return(conv, ob.locked, ob.worst, accrued, &pos, exit);
-    let fees = fee_legs(conv, mkt, ob.locked, ob.worst, returned);
+    let free_backing = s
+        .biz_pools
+        .get(&b)
+        .map_or(0, |p| p.backing.saturating_sub(p.queue_debt));
+    let fees = fee_legs(conv, mkt, ob.locked, ob.worst, returned, free_backing);
     let spec = spec_of(mkt, s);
-    let settled_basis = match exit_spread_mode {
+    let spread_fee = match exit_spread_mode {
         ExitSpread::Charged => add(ob.basis, exit_spread(&spec, pos.notional)),
         ExitSpread::None => ob.basis,
     };
+    // V5.1: actual protocol fees paid to the vault = entry spread + exit spread + funding paid + vault fee legs.
+    let pre_accrued_return = settle_return(conv, ob.locked, ob.worst, 0, &pos, exit);
+    let funding_paid = pre_accrued_return.saturating_sub(returned);
+    let vault_fee: Amount = fees
+        .iter()
+        .filter(|l| l.payee.is_none())
+        .fold(0, |acc, l| add(acc, l.amount));
+    let settled_basis = add(add(spread_fee, funding_paid), vault_fee);
     biz::settle_with_basis(
         s,
         b,
@@ -1244,6 +1331,19 @@ fn put_market(s: &mut State, product: ProductId, mkt: PerpMarket) {
 // §4.2 — the user verbs
 // ===============================================================================================
 
+/// The account's active MINE/USDC launch position, if any.
+pub fn launch_position(s: &State, who: AccountId) -> Option<(u64, &PerpPosition, Amount)> {
+    s.perp_positions
+        .iter()
+        .find_map(|(&(business, id), position)| {
+            if business != crate::PERP_BUSINESS_ID || position.market != ProductId(1) {
+                return None;
+            }
+            let escrow = s.biz_obligations.get(&(business, id))?;
+            (escrow.account == who).then_some((id, position, escrow.locked))
+        })
+}
+
 /// The `Open` verb (§4.2.1): listing gates, the head mark, the slippage guard, the margin and
 /// budget bounds, then the pool's `accept` and the product leaf in one transition.
 fn open(
@@ -1267,9 +1367,9 @@ fn open(
         return Err(Refusal::PerpShut);
     };
     if !issuance_ok(s, &mkt)
-        || s.biz_pools
-            .get(&mkt.business)
-            .is_none_or(|p| !d224_bounds_ok(mkt.source, &mkt.manifest, &mkt.rules, &p.manifest))
+        || s.biz_pools.get(&mkt.business).is_none_or(|p| {
+            !d224_bounds_ok(&s.params, mkt.source, &mkt.manifest, &mkt.rules, &p.manifest)
+        })
     {
         return Err(Refusal::PerpShut);
     }
@@ -1297,6 +1397,13 @@ fn open(
     if leverage == 0 || leverage > mkt.record.admitted_leverage || entry == 0 {
         return Err(Refusal::PerpTerms);
     }
+    // Fable V4.2 R15: enforce <= 2x leverage unconditionally pre-Big-Bang under settled profile.
+    if !s.ending.done
+        && (s.quoting_vault.enabled || s.params.forward.cap_gross_payout_at_twice_margin)
+        && leverage > 2
+    {
+        return Err(Refusal::PerpTerms);
+    }
     let notional = margin
         .checked_mul(leverage as Amount)
         .ok_or(Refusal::PerpTerms)?;
@@ -1306,12 +1413,44 @@ fn open(
     {
         return Err(Refusal::PerpTerms);
     }
+    // The launch market's 200k MINE per-side budget and 50 MINE minimum margin bound
+    // this lookup to at most 8,000 open positions across both sides.
+    if s.params.forward.cap_gross_payout_at_twice_margin
+        && mkt.source == PerpUnderlier::Ndf
+        && mkt.manifest.liquidation_buffer_bps == LAUNCH_MAINTENANCE_BPS
+        && (notional > LAUNCH_POSITION_CAP || launch_position(s, who).is_some())
+    {
+        return Err(Refusal::PerpTerms);
+    }
     let oi_side = match side {
         FillSide::Long => mkt.oi_long,
         FillSide::Short => mkt.oi_short,
     };
     if add(oi_side, notional) > spec.budgets.market_budget {
         return Err(Refusal::PerpTerms);
+    }
+    if s.params.perp_oi_cap_bps_of_depth > 0 {
+        let depth_oi_cap = match mkt.source {
+            PerpUnderlier::Ndf => {
+                let depth = add(add(s.forward.maker, s.forward.pot), s.forward.bank.mine)
+                    .max(s.forward.pool_in)
+                    .max(s.params.forward.depth_least);
+                part(depth, s.params.perp_oi_cap_bps_of_depth as u32)
+            }
+            PerpUnderlier::Spot(asset) => {
+                let reserve = s.spot_pools.get(&asset).map_or(0, |p| p.mine_reserve);
+                let raw = part(reserve, s.params.perp_oi_cap_bps_of_depth as u32);
+                // Fable V4.2 R18: floor spot-PERP OI cap at 250 MINE once pool >= 5,000 MINE.
+                if reserve >= SPOT_PERP_OI_FLOOR_MIN_RESERVE {
+                    raw.max(SPOT_PERP_OI_FLOOR)
+                } else {
+                    raw
+                }
+            }
+        };
+        if add(add(mkt.oi_long, mkt.oi_short), notional) > depth_oi_cap {
+            return Err(Refusal::PerpTerms);
+        }
     }
     let Some(worst) = worst_of(conv, &spec, entry, side, notional) else {
         return Err(Refusal::PerpTerms);
@@ -1473,9 +1612,9 @@ fn restructure(
         return Err(Refusal::PerpShut);
     };
     if !issuance_ok(s, &mkt)
-        || s.biz_pools
-            .get(&mkt.business)
-            .is_none_or(|p| !d224_bounds_ok(mkt.source, &mkt.manifest, &mkt.rules, &p.manifest))
+        || s.biz_pools.get(&mkt.business).is_none_or(|p| {
+            !d224_bounds_ok(&s.params, mkt.source, &mkt.manifest, &mkt.rules, &p.manifest)
+        })
     {
         return Err(Refusal::PerpShut);
     }
@@ -1616,7 +1755,7 @@ fn restructure(
     )?;
     index_remove(s, &pos, obligation);
     s.perp_positions.remove(&(b, obligation));
-    let id = biz::accept(s, b, who, pos.market, terms_new)?;
+    let id = biz::accept_restructured(s, b, who, pos.market, terms_new, ob.worst)?;
     let rules_version = s
         .biz_obligations
         .get(&(b, id))
@@ -1808,14 +1947,30 @@ fn admit(
     if rules.payee_bps > 0 && rules.payee.is_none() {
         return Err(Refusal::BadParam);
     }
+    // Pre-Big-Bang leverage ceiling (`01-liquidity-bootstrap` #5): <= 2× until Big Bang.
+    if !s.ending.done
+        && (s.quoting_vault.enabled || s.params.forward.cap_gross_payout_at_twice_margin)
+        && manifest.max_leverage > 2
+    {
+        return Err(Refusal::BadParam);
+    }
+    // Protocol vault listing gate: when the shared vault is active, every listed PERP market
+    // must be registered with its per-market inventory cap.
+    if s.quoting_vault.enabled {
+        crate::quoting_vault::ensure_can_deploy(
+            s,
+            crate::quoting_vault::QuotedMarket::Perp(product),
+            0,
+        )?;
+    }
     // D-224 (as amended): enforce launch bounds on the listing manifest, product rules, and
     // hosting pool manifest (including any queued amendment) at admission rather than leaving
     // them to fixtures alone.
-    if !d224_bounds_ok(source, manifest, rules, &pool.manifest)
+    if !d224_bounds_ok(&s.params, source, manifest, rules, &pool.manifest)
         || pool
             .pending_amend
             .as_ref()
-            .is_some_and(|(_, next)| !d224_bounds_ok(source, manifest, rules, next))
+            .is_some_and(|(_, next)| !d224_bounds_ok(&s.params, source, manifest, rules, next))
     {
         return Err(Refusal::PoolAdmission);
     }
@@ -1907,11 +2062,10 @@ fn readmit(
     let Some(pool) = s.biz_pools.get(&mkt.business) else {
         return Err(Refusal::NoSuchPool);
     };
-    if !d224_bounds_ok(mkt.source, &mkt.manifest, &mkt.rules, &pool.manifest)
-        || pool
-            .pending_amend
-            .as_ref()
-            .is_some_and(|(_, next)| !d224_bounds_ok(mkt.source, &mkt.manifest, &mkt.rules, next))
+    if !d224_bounds_ok(&s.params, mkt.source, &mkt.manifest, &mkt.rules, &pool.manifest)
+        || pool.pending_amend.as_ref().is_some_and(|(_, next)| {
+            !d224_bounds_ok(&s.params, mkt.source, &mkt.manifest, &mkt.rules, next)
+        })
     {
         return Err(Refusal::PoolAdmission);
     }

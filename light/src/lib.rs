@@ -14,5 +14,6 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+pub mod eip2537;
 pub mod light;
 pub mod mining;

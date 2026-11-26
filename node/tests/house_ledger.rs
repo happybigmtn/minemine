@@ -4,7 +4,7 @@
 //! settlements and closes, under the root, read back through a snapshot.
 use commonware_cryptography::{ed25519, Signer as _};
 use mine_house::games::{dt, DRAGON_TIGER, ROULETTE};
-use mine_house::ledger::{band, decode_closes, decode_edge_days, decode_game, decode_today, BANDS};
+use mine_house::ledger::{band, decode_closes, decode_game, decode_today, BANDS};
 use mine_house::{Bet, HouseBet};
 use mine_kernel::{AccountId, GameId, MINE};
 use mine_node::{
@@ -126,7 +126,10 @@ fn the_ledger_counts_every_settlement_and_close_from_the_kernel() {
     assert_eq!(r.today.staked, 9 * MINE);
     assert_eq!(d.today.staked, 12 * MINE);
     assert_eq!(r.today.edge + d.today.edge, t.books.edge);
-    assert_eq!(t.books.edge, k.house.issued);
+    assert_eq!(
+        2 * sim.chain.kernel.params.spot_genesis_pool_mine + t.books.edge,
+        k.house.issued
+    );
     assert_eq!(r.all, r.today);
     // The largest win and loss are single books.
     assert!(t.best.amount <= 35 * MINE && t.worst.amount <= 3 * MINE);
@@ -149,7 +152,7 @@ fn the_ledger_counts_every_settlement_and_close_from_the_kernel() {
 
     // The day closes: it becomes a row, with the kernel's close of it.
     let (won, lost) = (t.won, t.lost);
-    let committed = sim.chain.kernel.house.committed;
+    let committed = sim.chain.kernel.house.committed + sim.chain.kernel.house.routed;
     let day_ms = sim.chain.kernel.params.day_epochs * sim.chain.kernel.params.epoch_ms;
     sim.block(day_ms, vec![]);
     let k = &sim.chain.kernel;
@@ -166,7 +169,7 @@ fn the_ledger_counts_every_settlement_and_close_from_the_kernel() {
     );
     assert_eq!(row.books.rounds, 12);
     assert_eq!(row.earnings, won.saturating_sub(lost));
-    assert_eq!(row.holders, k.house.committed - committed);
+    assert_eq!(row.holders, (k.house.committed + k.house.routed) - committed);
     assert!(row.house + row.holders + row.retained <= row.earnings);
     assert_eq!(row.index, k.house_closes[&day]);
     assert_eq!((c.days, c.won, c.lost), (1, won, lost));
@@ -177,18 +180,11 @@ fn the_ledger_counts_every_settlement_and_close_from_the_kernel() {
         decode_closes(&proven(&sim, mine_house::ledger::CLOSES_KEY)).as_ref(),
         Some(c)
     );
-    // Each account's EDGE by day gives its EDGE at the close: what became eligible there.
+    // D-505 removed per-account UI edge_days leaves from Houses consensus state; kernel EDGE
+    // accrual and proven edge_key remain live and exact.
     for w in &who {
-        let e = l.edge_days(w).expect("its books earned EDGE");
-        // EDGE earned on a day shares from the close of the day after.
-        assert_eq!(
-            e.before_day(day),
-            mine_kernel::house::edge_of(k, w).eligible
-        );
-        assert_eq!(
-            decode_edge_days(&proven(&sim, &mine_house::ledger::edge_key(w))).as_ref(),
-            Some(e)
-        );
+        assert!(l.edge_days(w).is_none());
+        assert!(sim.chain.prove(&mine_node::exec::house_key(&mine_house::ledger::edge_key(w))).0.is_none());
     }
     assert_eq!(row.eligible, k.house.supply);
     // Days with no book add no row.
@@ -197,11 +193,10 @@ fn the_ledger_counts_every_settlement_and_close_from_the_kernel() {
     let l = sim.chain.houses.ledger();
     assert_eq!(l.closes().rows.len(), 1);
     for w in &who {
-        let e = l.edge_days(w).unwrap();
-        assert!(e.before_day(day + 1) > 0);
-        assert_eq!(
-            e.before_day(day + 1),
-            mine_kernel::house::edge_of(&sim.chain.kernel, w).eligible
+        assert!(l.edge_days(w).is_none());
+        let edge = mine_kernel::house::edge_of(&sim.chain.kernel, w);
+        assert!(
+            edge.eligible + edge.pending.iter().map(|(_, u)| *u).sum::<u128>() > 0
         );
     }
 }

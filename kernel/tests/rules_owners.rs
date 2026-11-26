@@ -4,7 +4,7 @@
 mod common;
 
 use common::*;
-use mine_kernel::keys::EVERY_SCOPE;
+use mine_kernel::keys::{EVERY_SCOPE, PLAY};
 use mine_kernel::state::Instructions;
 use mine_kernel::{
     AccountId, Amount, Asset, Authority, Effect, Item, KeyGrant, Lobby, Owner, OwnerChange, Params,
@@ -449,6 +449,82 @@ fn a_passkey_grants_a_session_key_only_inside_the_ceilings() {
     c.written(u(1), device);
     let over = grant(k(3), limit + 1, 0, last(&c));
     c.refuse_by(u(1), device, authorise(over), Refusal::OverCeiling);
+}
+
+#[test]
+fn a_passkey_can_authorise_a_permanent_session_key_inside_spend_ceilings() {
+    let mut c = chain();
+    let (limit, tips) = c.ceiling();
+    let who = u(3);
+    let me = named(who);
+
+    // Passkey grants `expires == 0` (permanent until revoked) within limit and tips ceilings.
+    let perm = grant(k(1), limit, tips, 0);
+    c.run_by(who, me, authorise(perm));
+    assert_eq!(c.s.keys[&who].get(&k(1)).unwrap().expires, 0);
+
+    // Spend and tip ceilings still apply even when `expires == 0`.
+    let over_limit = grant(k(2), limit + 1, tips, 0);
+    c.refuse_by(who, me, authorise(over_limit), Refusal::OverCeiling);
+    let over_tips = grant(k(2), limit, tips + 1, 0);
+    c.refuse_by(who, me, authorise(over_tips), Refusal::OverCeiling);
+
+    // Non-zero expiry over `prompt_life_blocks` is still rejected with `OverCeiling`.
+    let over_life = grant(k(2), limit, tips, c.s.height + 1 + PROMPT_LIFE + 1);
+    c.refuse_by(who, me, authorise(over_life), Refusal::OverCeiling);
+
+    // Permanent passkey-granted session key signs cleanly 10 billion blocks later.
+    let far_future = c.s.height + 10_000_000_000;
+    assert_eq!(c.s.key_may(&who, &k(1), PLAY, far_future), Ok(()));
+    c.s.height = far_future;
+    c.ok(vec![Item::Session {
+        key: k(1),
+        tx: Tx {
+            signer: who,
+            nonce: 0,
+            body: transfer(u(2), MINE),
+        },
+    }]);
+
+    // Explicit revocation immediately invalidates the permanent key.
+    c.run_by(
+        who,
+        me,
+        TxBody::RevokeKey {
+            by: Authority::AccountKey,
+            key: k(1),
+        },
+    );
+    assert_eq!(
+        c.s.key_may(&who, &k(1), PLAY, c.s.height + 1),
+        Err(Refusal::NoSuchKey)
+    );
+    c.refuse_item(
+        Item::Session {
+            key: k(1),
+            tx: Tx {
+                signer: who,
+                nonce: 1,
+                body: transfer(u(2), MINE),
+            },
+        },
+        Refusal::NoSuchKey,
+    );
+
+    // AuthoriseLater also supports permanent (`expires == 0`) terms above prompt ceilings.
+    let wide_perm = grant(k(3), limit + 50 * MINE, tips + 5 * MINE, 0);
+    c.run_by(who, me, TxBody::AuthoriseLater { grant: wide_perm });
+    c.skip(WAIT);
+    assert_eq!(c.s.key_may(&who, &k(3), PLAY, c.s.height + 10_000_000_000), Ok(()));
+    c.ok(vec![Item::Session {
+        key: k(3),
+        tx: Tx {
+            signer: who,
+            nonce: 1,
+            body: transfer(u(2), tips + MINE),
+        },
+    }]);
+    assert_eq!(c.s.keys[&who].get(&k(3)).unwrap().expires, 0);
 }
 
 #[test]

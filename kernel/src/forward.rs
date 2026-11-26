@@ -256,6 +256,8 @@ pub fn day_price(units: Amount, mine: Amount) -> Option<Amount> {
 
 /// The plain mean of daily prices, rounded down, and never under the floor. With no price it
 /// is `otherwise`.
+/// The plain arithmetic mean of the recorded daily prices, or `otherwise` when none have
+/// closed yet. Never below `floor`.
 pub fn mean(prices: &[Amount], floor: Amount, otherwise: Amount) -> Amount {
     if prices.is_empty() {
         return otherwise.max(floor);
@@ -265,6 +267,24 @@ pub fn mean(prices: &[Amount], floor: Amount, otherwise: Amount) -> Amount {
         sum = sum.saturating_add((*price).min(PRICE_MOST));
     }
     (sum / prices.len() as Amount).max(floor)
+}
+
+/// Robust integer median of the recorded daily prices, or `otherwise` when empty. Never below
+/// `floor` (`ndf_fixing_manipulation`, Fix 8).
+pub fn median_price(prices: &[Amount], floor: Amount, otherwise: Amount) -> Amount {
+    if prices.is_empty() {
+        return otherwise.max(floor);
+    }
+    let mut sorted: Vec<Amount> = prices.iter().map(|p| (*p).min(PRICE_MOST)).collect();
+    sorted.sort_unstable();
+    let mid = sorted.len() / 2;
+    let raw = if sorted.len().is_multiple_of(2) {
+        (sorted[mid - 1] / 2).saturating_add(sorted[mid] / 2)
+            + ((sorted[mid - 1] % 2) + (sorted[mid] % 2)) / 2
+    } else {
+        sorted[mid]
+    };
+    raw.max(floor)
 }
 
 /// The result of a step of the forward's bookkeeping. An arithmetic failure is `FwdFault`:
@@ -363,9 +383,10 @@ impl State {
 struct Saved {
     forward: crate::state::Forward,
     rewards: Amount,
-    rule: [Amount; 14],
+    rule: [Amount; 17],
     mm_ndf_buy: Amount,
     mm_ndf_sell: Amount,
+    ndf_guard: crate::quoting_vault::NdfVwapGuard,
     account: Option<(AccountId, Option<crate::state::Account>)>,
     position: Option<(AccountId, Option<Position>)>,
     records: Vec<(u32, Option<Settled>)>,
@@ -389,6 +410,7 @@ impl Saved {
             rule: s.rule,
             mm_ndf_buy: s.mm_guard.ndf_buy,
             mm_ndf_sell: s.mm_guard.ndf_sell,
+            ndf_guard: s.ndf_guard.clone(),
             account: who.map(|id| (id, s.accounts.get(&id).cloned())),
             position,
             records: contracts
@@ -405,6 +427,7 @@ impl Saved {
         s.rule = self.rule;
         s.mm_guard.ndf_buy = self.mm_ndf_buy;
         s.mm_guard.ndf_sell = self.mm_ndf_sell;
+        s.ndf_guard = self.ndf_guard;
         if let Some((id, Some(account))) = self.account {
             s.accounts.insert(id, account);
         }
@@ -687,6 +710,8 @@ fn list(s: &mut State, price: Amount, effects: &mut Vec<Effect>) -> Res<bool> {
     f.depth_due = 0;
     f.day_units = 0;
     f.day_mine = 0;
+    f.day_twap_sum = 0;
+    f.day_twap_count = 0;
     f.prices.clear();
     let depth = depth_target(s);
     // Twice the floor: both sides of the pool are equal.
@@ -841,9 +866,24 @@ fn position(s: &mut State, who: AccountId) -> Res<&mut Position> {
     s.positions.get_mut(&who).ok_or(Refusal::FwdFault)
 }
 
-/// Adds a trade to the day's two sums (GDD 9.5, "The fixing, as integers").
+/// Adds a trade to the day's sums (GDD 9.5 + Fable V4.2 R17 volume-weighted daily fixing).
 fn count(s: &mut State, side: Side, shares: Amount, mine: Amount) {
     let f = &mut s.forward;
+    let sample = price_of(f.floor, f.pool_buy, f.pool_sell);
+    let weight = mine.max(1);
+    let (p_hi, p_lo) = crate::num::mul_wide(sample, weight);
+    let (lo, c1) = f.day_twap_sum.overflowing_add(p_lo);
+    let (hi, c2) = f.day_twap_sum_hi.overflowing_add(p_hi);
+    let (hi, c3) = hi.overflowing_add(u128::from(c1));
+    if c2 || c3 {
+        f.day_twap_sum_hi = u128::MAX;
+        f.day_twap_sum = u128::MAX;
+    } else {
+        f.day_twap_sum_hi = hi;
+        f.day_twap_sum = lo;
+    }
+    f.day_twap_weight = f.day_twap_weight.saturating_add(weight);
+    f.day_twap_count = f.day_twap_count.saturating_add(1);
     f.day_units = f.day_units.saturating_add(shares);
     let notional = match side {
         // A Sell share costs `1 / K`: the MINE paid for it.
@@ -852,6 +892,33 @@ fn count(s: &mut State, side: Side, shares: Amount, mine: Amount) {
         Side::Buy => shares.saturating_mul(f.set).saturating_sub(mine),
     };
     f.day_mine = f.day_mine.saturating_add(notional);
+}
+
+/// Routes a forward trading fee: under D-495, sends 100% through the 50/50 fee router
+/// (`StakeToken::Perp` / `StakeToken::Mine`) with zero burn. Legacy mode burns `fee_burn_bps` and
+/// credits the remainder to the NDF maker vault (`maker`, `vault_income`).
+fn book_fee(s: &mut State, fee: Amount, effects: &mut Vec<Effect>) -> Res<()> {
+    if fee == 0 {
+        return Ok(());
+    }
+    if s.params.fee_router_enabled {
+        crate::fee_router::route(s, crate::types::StakeToken::Perp, fee, effects)?;
+        return Ok(());
+    }
+    let burn = part(fee, s.params.fee_burn_bps);
+    let keep = csub(fee, burn)?;
+    if keep > 0 {
+        s.forward.maker = cadd(s.forward.maker, keep)?;
+        s.forward.vault_income = cadd(s.forward.vault_income, keep)?;
+    }
+    if burn > 0 {
+        s.supply.burned = cadd(s.supply.burned, burn)?;
+        effects.push(Effect::FeeBurned {
+            source: crate::effect::FeeBurnSource::Forward,
+            amount: burn,
+        });
+    }
+    Ok(())
 }
 
 /// An account opens a position: it posts MINE, which mints whole sets, and takes shares of one
@@ -864,6 +931,7 @@ pub(crate) fn trade(
     least: Amount,
     effects: &mut Vec<Effect>,
 ) -> Res<()> {
+    let mut routed_fee: Amount = 0;
     guarded(s, Some(who), effects, |s, effects| {
         may_open(s, &who)?;
         if mine == 0 {
@@ -885,6 +953,46 @@ pub(crate) fn trade(
         if opening.shares < least {
             return Err(Refusal::FwdUnmet);
         }
+        let opposing = s
+            .positions
+            .get(&who)
+            .filter(|pos| pos.contract == f.contract)
+            .map_or(0, |pos| match side {
+                Side::Buy => pos.sell,
+                Side::Sell => pos.buy,
+            });
+        if s.params.forward.cap_gross_payout_at_twice_margin
+            && opening.shares.saturating_sub(opening.sets) > opening.sets
+        {
+            // Each share can pay as much as a set. Covering an existing opposite position
+            // takes risk off the book and must still be possible.
+            if opening.shares > opposing {
+                return Err(Refusal::FwdLimit);
+            }
+        }
+        // NDF OI cap as a fraction of trailing eligible spot volume (`01-liquidity-bootstrap` #5).
+        // Purely reducing an opposing position is always permitted.
+        if s.ndf_guard.oi_cap_bps > 0 && opening.shares > opposing {
+            let trailing_vol = s.ndf_guard.trailing_eligible_volume();
+            let oi_cap = part(trailing_vol, s.ndf_guard.oi_cap_bps);
+            let mid = price_of(f.floor, opening.pool_buy, opening.pool_sell);
+            let net_add = opening.shares - opposing;
+            let next_buy = match side {
+                Side::Buy => add(f.held_buy, net_add),
+                Side::Sell => f.held_buy.saturating_sub(opposing),
+            };
+            let next_sell = match side {
+                Side::Sell => add(f.held_sell, net_add),
+                Side::Buy => f.held_sell.saturating_sub(opposing),
+            };
+            let next_oi = add(
+                buy_pay(next_buy, f.set, f.floor, mid),
+                sell_pay(next_sell, f.set, f.floor, mid),
+            );
+            if next_oi > oi_cap {
+                return Err(Refusal::FwdLimit);
+            }
+        }
         if s.params.forward.trade_cap_bps > 0 {
             let backing = total_backing(f).max(s.params.forward.k_min);
             if opening.cost > part(backing, s.params.forward.trade_cap_bps) {
@@ -898,15 +1006,21 @@ pub(crate) fn trade(
         // What the forward already owes the account is paid before its position changes.
         pay_out(s, who, effects)?;
         s.debit(who, taken)?;
+        let route_d495 = s.quoting_vault.enabled;
+        let is_contracted = s.ndf_guard.is_contracted(&who);
         let f = &mut s.forward;
         f.pot = cadd(f.pot, opening.cost)?;
         f.sets = cadd(f.sets, opening.sets)?;
         f.pool_buy = opening.pool_buy;
         f.pool_sell = opening.pool_sell;
-        // The fee is NDF house income: routed through the FIFO waterfall (`harvest` below).
-        f.maker = cadd(f.maker, opening.fee)?;
-        f.vault_income = cadd(f.vault_income, opening.fee)?;
-        count(s, side, opening.shares, opening.cost);
+        if route_d495 {
+            routed_fee = opening.fee;
+        } else {
+            book_fee(s, opening.fee, effects)?;
+        }
+        if !is_contracted {
+            count(s, side, opening.shares, opening.cost);
+        }
         let pos = position(s, who)?;
         match side {
             Side::Buy => pos.buy = cadd(pos.buy, opening.shares)?,
@@ -946,6 +1060,16 @@ pub(crate) fn trade(
         });
         Ok(())
     })?;
+    if routed_fee > 0 {
+        crate::fee_split::route_fee(
+            s,
+            crate::fee_split::FeeProduct::Ndf,
+            Some(crate::quoting_vault::QuotedMarket::Ndf),
+            routed_fee,
+            true,
+            effects,
+        );
+    }
     harvest(s, effects);
     Ok(())
 }
@@ -961,6 +1085,7 @@ pub(crate) fn close_shares(
     least: Amount,
     effects: &mut Vec<Effect>,
 ) -> Res<()> {
+    let mut routed_fee: Amount = 0;
     guarded(s, Some(who), effects, |s, effects| {
         may_close(s, &who)?;
         if shares == 0 {
@@ -999,6 +1124,8 @@ pub(crate) fn close_shares(
             return Err(Refusal::FwdUnmet);
         }
         pay_out(s, who, effects)?;
+        let route_d495 = s.quoting_vault.enabled;
+        let is_contracted = s.ndf_guard.is_contracted(&who);
         let f = &mut s.forward;
         f.pot = csub(f.pot, closing.gross)?;
         f.sets = csub(f.sets, closing.sets)?;
@@ -1008,11 +1135,14 @@ pub(crate) fn close_shares(
             Side::Buy => f.held_buy = csub(f.held_buy, shares)?,
             Side::Sell => f.held_sell = csub(f.held_sell, shares)?,
         }
-        f.maker = cadd(f.maker, closing.fee)?;
-        f.vault_income = cadd(f.vault_income, closing.fee)?;
+        if route_d495 {
+            routed_fee = closing.fee;
+        } else {
+            book_fee(s, closing.fee, effects)?;
+        }
         // The last of a position, under the least a trade may be, is not a price: one share
         // of rounding is too much of it. It does not enter the day's sums.
-        if !small {
+        if !small && !is_contracted {
             count(s, side, shares, closing.gross);
         }
         let pos = position(s, who)?;
@@ -1034,6 +1164,16 @@ pub(crate) fn close_shares(
         });
         Ok(())
     })?;
+    if routed_fee > 0 {
+        crate::fee_split::route_fee(
+            s,
+            crate::fee_split::FeeProduct::Ndf,
+            Some(crate::quoting_vault::QuotedMarket::Ndf),
+            routed_fee,
+            true,
+            effects,
+        );
+    }
     harvest(s, effects);
     Ok(())
 }
@@ -1147,8 +1287,6 @@ fn bank_trade(s: &mut State, value: &[u8; 32], effects: &mut Vec<Effect>) -> Res
     f.sets = cadd(f.sets, opening.sets)?;
     f.pool_buy = opening.pool_buy;
     f.pool_sell = opening.pool_sell;
-    f.maker = cadd(f.maker, opening.fee)?;
-    f.vault_income = cadd(f.vault_income, opening.fee)?;
     match side {
         Side::Buy => f.bank.buy = cadd(f.bank.buy, opening.shares)?,
         Side::Sell => f.bank.sell = cadd(f.bank.sell, opening.shares)?,
@@ -1161,7 +1299,10 @@ fn bank_trade(s: &mut State, value: &[u8; 32], effects: &mut Vec<Effect>) -> Res
     f.sets = csub(f.sets, pairs)?;
     f.pot = csub(f.pot, back)?;
     f.bank.mine = cadd(f.bank.mine, back)?;
-    count(s, side, opening.shares, opening.cost);
+    book_fee(s, opening.fee, effects)?;
+    if !s.quoting_vault.enabled && !s.ndf_guard.use_spot_vwap {
+        count(s, side, opening.shares, opening.cost);
+    }
     effects.push(Effect::FwdTraded {
         account: None,
         side,
@@ -1248,8 +1389,13 @@ fn settle(s: &mut State, effects: &mut Vec<Effect>) -> Res<()> {
         return Ok(());
     }
     let showing = s.forward_price();
+    let use_median = s.params.forward.use_median_fixing;
     let f = &mut s.forward;
-    let price = mean(&f.prices, f.floor, showing).min(PRICE_MOST);
+    let price = if use_median {
+        median_price(&f.prices, f.floor, showing).min(PRICE_MOST)
+    } else {
+        mean(&f.prices, f.floor, showing).min(PRICE_MOST)
+    };
     // The maker takes its pool back; its shares and the bank's are paid like anyone's.
     f.kept_buy = cadd(f.kept_buy, f.pool_buy)?;
     f.kept_sell = cadd(f.kept_sell, f.pool_sell)?;
@@ -1300,6 +1446,10 @@ fn settle(s: &mut State, effects: &mut Vec<Effect>) -> Res<()> {
     f.open = false;
     f.day_units = 0;
     f.day_mine = 0;
+    f.day_twap_sum_hi = 0;
+    f.day_twap_sum = 0;
+    f.day_twap_weight = 0;
+    f.day_twap_count = 0;
     f.depth_due = 0;
     f.step_due = false;
     f.step_days = 0;
@@ -1465,33 +1615,137 @@ fn close_days(s: &mut State, passed: u64, today: u64, effects: &mut Vec<Effect>)
     let window = p.window_days as usize;
     let showing = s.forward_price();
     let was = s.forward.day;
-    let f = &mut s.forward;
-    let first = day_price(f.day_units, f.day_mine)
-        .unwrap_or(showing)
-        .max(f.floor);
-    f.day_units = 0;
-    f.day_mine = 0;
-    f.prices.push(first);
-    for _ in 0..(passed - 1).min(window as u64) {
-        f.prices.push(showing);
-    }
-    if f.prices.len() > window {
-        let extra = f.prices.len() - window;
-        f.prices.drain(..extra);
-    }
-    f.day = today;
-    effects.push(Effect::FwdDay {
-        day: was,
-        price: first,
-    });
-    // Expiry, in a staged launch: the contract settles and the next opens at its price.
-    if p.life_days > 0 && today >= s.forward.opened_day + p.life_days {
-        settle(s, effects)?;
-        let price = s.forward.last_price;
-        if !s.ending.done && s.forward.vault_status.is_active() {
-            list(s, price, effects)?;
+    if s.ndf_guard.use_spot_vwap {
+        let eligible_units = core::mem::take(&mut s.ndf_guard.day_eligible_units);
+        let eligible_mine = core::mem::take(&mut s.ndf_guard.day_eligible_mine);
+        s.ndf_guard.day_excluded_mine = 0;
+        let floor_vol = s.ndf_guard.daily_volume_floor_mine;
+        let trail_window = s.ndf_guard.trailing_window_days.max(1) as usize;
+        s.ndf_guard.trailing_daily_volumes.push(eligible_mine);
+        for _ in 0..(passed - 1).min(trail_window as u64) {
+            s.ndf_guard.trailing_daily_volumes.push(0);
         }
-        return Ok(());
+        if s.ndf_guard.trailing_daily_volumes.len() > trail_window {
+            let extra = s.ndf_guard.trailing_daily_volumes.len() - trail_window;
+            s.ndf_guard.trailing_daily_volumes.drain(..extra);
+        }
+        s.forward.day_units = 0;
+        s.forward.day_mine = 0;
+        let twap_sum_hi = core::mem::take(&mut s.forward.day_twap_sum_hi);
+        let twap_sum = core::mem::take(&mut s.forward.day_twap_sum);
+        let twap_weight = core::mem::take(&mut s.forward.day_twap_weight);
+        let _twap_count = core::mem::take(&mut s.forward.day_twap_count);
+        s.forward.day = today;
+        let raw_eligible_price = if eligible_mine >= floor_vol {
+            if p.daily_clamp_bps > 0 && twap_weight > 0 {
+                let vwap = crate::num::div_wide(twap_sum_hi, twap_sum, twap_weight)
+                    .unwrap_or(PRICE_MOST)
+                    .min(PRICE_MOST);
+                Some(vwap.max(s.forward.floor))
+            } else {
+                day_price(eligible_units, eligible_mine).map(|px| px.max(s.forward.floor))
+            }
+        } else {
+            None
+        };
+        let eligible_price = raw_eligible_price.map(|raw| {
+            if p.daily_clamp_bps > 0 {
+                let prev = s
+                    .forward
+                    .prices
+                    .last()
+                    .copied()
+                    .unwrap_or(s.forward.listed);
+                let delta = part(prev, u32::from(p.daily_clamp_bps));
+                raw.clamp(prev.saturating_sub(delta), add(prev, delta))
+                    .max(s.forward.floor)
+            } else {
+                raw
+            }
+        });
+        if let Some(vwap) = eligible_price {
+            s.forward.prices.push(vwap);
+            if s.forward.prices.len() > window {
+                let extra = s.forward.prices.len() - window;
+                s.forward.prices.drain(..extra);
+            }
+            effects.push(Effect::FwdDay {
+                day: was,
+                price: vwap,
+            });
+        } else {
+            s.ndf_guard.dropped_days = s.ndf_guard.dropped_days.saturating_add(1);
+            effects.push(Effect::FwdDayDropped {
+                day: was,
+                eligible_volume: eligible_mine,
+                floor: floor_vol,
+            });
+        }
+        if passed > 1 && floor_vol > 0 {
+            let skipped = (passed - 1).min(trail_window as u64);
+            s.ndf_guard.dropped_days = s.ndf_guard.dropped_days.saturating_add(skipped);
+        }
+        // Under spot VWAP mode, expiry extends if zero eligible days have cleared yet.
+        if p.life_days > 0
+            && today >= s.forward.opened_day + p.life_days
+            && !s.forward.prices.is_empty()
+        {
+            settle(s, effects)?;
+            let price = s.forward.last_price;
+            if !s.ending.done && s.forward.vault_status.is_active() {
+                list(s, price, effects)?;
+            }
+            return Ok(());
+        }
+    } else {
+        let f = &mut s.forward;
+        let twap_sum_hi = core::mem::take(&mut f.day_twap_sum_hi);
+        let twap_sum = core::mem::take(&mut f.day_twap_sum);
+        let twap_weight = core::mem::take(&mut f.day_twap_weight);
+        let _twap_count = core::mem::take(&mut f.day_twap_count);
+        let raw_first = if p.daily_clamp_bps > 0 && twap_weight > 0 {
+            crate::num::div_wide(twap_sum_hi, twap_sum, twap_weight)
+                .unwrap_or(PRICE_MOST)
+                .min(PRICE_MOST)
+                .max(f.floor)
+        } else {
+            day_price(f.day_units, f.day_mine)
+                .unwrap_or(showing)
+                .max(f.floor)
+        };
+        let first = if p.daily_clamp_bps > 0 {
+            let prev = f.prices.last().copied().unwrap_or(f.listed);
+            let delta = part(prev, u32::from(p.daily_clamp_bps));
+            raw_first
+                .clamp(prev.saturating_sub(delta), add(prev, delta))
+                .max(f.floor)
+        } else {
+            raw_first
+        };
+        f.day_units = 0;
+        f.day_mine = 0;
+        f.prices.push(first);
+        for _ in 0..(passed - 1).min(window as u64) {
+            f.prices.push(showing);
+        }
+        if f.prices.len() > window {
+            let extra = f.prices.len() - window;
+            f.prices.drain(..extra);
+        }
+        f.day = today;
+        effects.push(Effect::FwdDay {
+            day: was,
+            price: first,
+        });
+        // Expiry, in a staged launch: the contract settles and the next opens at its price.
+        if p.life_days > 0 && today >= s.forward.opened_day + p.life_days {
+            settle(s, effects)?;
+            let price = s.forward.last_price;
+            if !s.ending.done && s.forward.vault_status.is_active() {
+                list(s, price, effects)?;
+            }
+            return Ok(());
+        }
     }
     let left = s.forward_days_left();
     let in_window = left <= u64::from(p.window_days);
@@ -1617,7 +1871,7 @@ pub(crate) fn mm_trade(
         return Err(Refusal::MmGuardBound);
     }
     let mut out = (0 as Amount, 0 as Amount);
-    guarded(s, None, effects, |s, _fx| {
+    guarded(s, None, effects, |s, fx| {
         let f = &s.forward;
         let opening = open(
             f.pool_buy,
@@ -1638,8 +1892,7 @@ pub(crate) fn mm_trade(
         f.sets = cadd(f.sets, opening.sets)?;
         f.pool_buy = opening.pool_buy;
         f.pool_sell = opening.pool_sell;
-        f.maker = cadd(f.maker, opening.fee)?;
-        f.vault_income = cadd(f.vault_income, opening.fee)?;
+        book_fee(s, opening.fee, fx)?;
         match side {
             Side::Buy => s.mm_guard.ndf_buy = cadd(s.mm_guard.ndf_buy, opening.shares)?,
             Side::Sell => s.mm_guard.ndf_sell = cadd(s.mm_guard.ndf_sell, opening.shares)?,
@@ -1653,7 +1906,9 @@ pub(crate) fn mm_trade(
             s.forward.pot = csub(s.forward.pot, back)?;
             s.rule_add(RuleAccount::MarketMaker, back);
         }
-        count(s, side, opening.shares, opening.cost);
+        if !s.quoting_vault.enabled && !s.ndf_guard.use_spot_vwap {
+            count(s, side, opening.shares, opening.cost);
+        }
         out = (spent, opening.shares);
         Ok(())
     })?;

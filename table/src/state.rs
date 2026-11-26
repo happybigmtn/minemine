@@ -1080,36 +1080,36 @@ impl Tables {
                 let Some(seed) = ctx.seeds.get(&target) else {
                     return;
                 };
+                // The `view + 1` threshold BLS VRF seed eliminates last-revealer bias directly;
+                // active rounds never stall in `Stage::Delay` waiting on non-succinct `HashDelay`.
                 let value = mix(id, round, seed, &table.opened_now, &table.actions_root);
-                if table.delay {
-                    table.stage = Stage::Delay {
-                        round,
-                        input: value,
-                        window_end,
-                    };
-                    out.push(Event::DelayWanted {
-                        table: id,
-                        round,
-                        input: value,
-                    });
-                    self.touch_table(id);
-                } else {
-                    self.deliver(
-                        id,
-                        round,
-                        round_seed(&value),
-                        window_end,
-                        kernel,
-                        items,
-                        out,
-                    );
-                }
+                self.deliver(
+                    id,
+                    round,
+                    round_seed(&value),
+                    window_end,
+                    kernel,
+                    items,
+                    out,
+                );
             }
-            Stage::Opening { .. }
-            | Stage::Reveal { .. }
-            | Stage::Delay { .. }
-            | Stage::Done
-            | Stage::Broken => {}
+            Stage::Delay {
+                round,
+                input,
+                window_end,
+            } => {
+                // Legacy snapshot compatibility: never stall waiting on `HashDelay`.
+                self.deliver(
+                    id,
+                    round,
+                    round_seed(&input),
+                    window_end,
+                    kernel,
+                    items,
+                    out,
+                );
+            }
+            Stage::Opening { .. } | Stage::Reveal { .. } | Stage::Done | Stage::Broken => {}
         }
     }
 
@@ -1743,6 +1743,20 @@ impl Tables {
         }
     }
 
+    /// The batched seating rules for one game: the tier's, never past the game's own range. A
+    /// six-seat game is seated at tables of six, an eight-seat game at six to eight, ten-seat
+    /// Hold'em at six to ten (D-420). Before this a six-seat game's tick of seven or eight made a
+    /// table its engine refused, and its people rolled until their buy-ins were released.
+    fn seating_for(&self, play: &Game) -> SeatingRules {
+        let tier = self.rules.seating;
+        let max_seats = tier.max_seats.min(play.seats.1).max(play.seats.0);
+        SeatingRules {
+            min_seats: tier.min_seats.min(max_seats).max(play.seats.0),
+            max_seats,
+            ..tier
+        }
+    }
+
     /// How many house seats a table of `play` keeps at a batched tier: the game's minimum, where
     /// the chain seats house seats and public tables keep the minimum, and never so many that
     /// fewer than two seats are left for people.
@@ -1751,7 +1765,7 @@ impl Tables {
             return 0;
         }
         play.house_min
-            .min(self.rules.seating.max_seats.saturating_sub(2))
+            .min(self.seating_for(play).max_seats.saturating_sub(2))
     }
 
     /// A batched tier (GDD section 11): on a tick the entrants are frozen; when the seed of the
@@ -1825,10 +1839,11 @@ impl Tables {
                 // 62): the people of a tick are seated at tables that many seats smaller, and
                 // each table is then given house seats the chain bought in when the tick froze.
                 let house = self.house_at_batched(play);
+                let own = self.seating_for(play);
                 let rules = SeatingRules {
-                    min_seats: self.rules.seating.min_seats.saturating_sub(house).max(1),
-                    max_seats: self.rules.seating.max_seats.saturating_sub(house).max(1),
-                    ..self.rules.seating
+                    min_seats: own.min_seats.saturating_sub(house).max(1),
+                    max_seats: own.max_seats.saturating_sub(house).max(1),
+                    ..own
                 };
                 let seating = seat(&frozen, &keccak256(&tagged), &rules);
                 rolled.extend(seating.rolled);
@@ -1932,7 +1947,7 @@ impl Tables {
                     if house == 0 {
                         continue;
                     }
-                    let least = self.rules.seating.min_seats.saturating_sub(house).max(1);
+                    let least = self.seating_for(play).min_seats.saturating_sub(house).max(1);
                     self.buy_house(lobby, play, (people / least) * house, kernel, items);
                 }
             }
@@ -2071,53 +2086,27 @@ impl Tables {
         }
     }
 
-    /// Step 2 of a block: the answer of the delay for a round that waits for one. The first valid
-    /// one is used (GDD 10.5, step 6).
+    /// Step 2 of a block: legacy delay result entry point kept for API compatibility.
+    /// Active rounds never enter `Stage::Delay`, so any submitted delay answer is refused
+    /// immediately without running non-succinct verification work.
     #[allow(clippy::too_many_arguments)]
     pub fn delay_result(
         &mut self,
         id: u64,
-        round: u32,
-        output: &DelayOutput,
-        delay: &dyn Delay,
-        kernel: &Kernel,
-        items: &mut Vec<Item>,
-        out: &mut Vec<Event>,
+        _round: u32,
+        _output: &DelayOutput,
+        _delay: &dyn Delay,
+        _kernel: &Kernel,
+        _items: &mut Vec<Item>,
+        _out: &mut Vec<Event>,
     ) -> Result<(), Refusal> {
-        let table = self.tables.get(&id).ok_or(Refusal::NoSuchTable)?;
-        let Stage::Delay {
-            round: waiting,
-            input,
-            window_end,
-        } = table.stage
-        else {
-            return Err(Refusal::BadDelay);
-        };
-        if waiting != round || !delay.verify(&input, output) {
-            return Err(Refusal::BadDelay);
-        }
-        self.deliver(
-            id,
-            round,
-            round_seed(&output.value),
-            window_end,
-            kernel,
-            items,
-            out,
-        );
-        Ok(())
+        let _ = self.tables.get(&id).ok_or(Refusal::NoSuchTable)?;
+        Err(Refusal::BadDelay)
     }
 
-    /// The rounds that wait for the delay: (table, round, input). A validator's delay job reads
-    /// this.
+    /// Legacy query kept for API compatibility: no active table round waits for `HashDelay`.
     pub fn delays_wanted(&self) -> Vec<(u64, u32, Hash)> {
-        self.tables
-            .values()
-            .filter_map(|t| match t.stage {
-                Stage::Delay { round, input, .. } => Some((t.id, round, input)),
-                _ => None,
-            })
-            .collect()
+        Vec::new()
     }
 
     /// Step 3 of a block: every opening window that is over closes. This block is the opening

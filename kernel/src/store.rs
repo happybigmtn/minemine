@@ -30,14 +30,28 @@ type Was<K, V> = std::collections::BTreeMap<K, Option<V>>;
 type Was<K, V> = core::marker::PhantomData<(K, V)>;
 
 #[cfg(not(any(kani, feature = "sorted-store")))]
-type Inner<K, V> = std::collections::BTreeMap<K, V>;
+type RawInner<K, V> = std::collections::BTreeMap<K, V>;
+#[cfg(all(not(kani), feature = "sorted-store"))]
+type RawInner<K, V> = sorted::SortedMap<K, V>;
+#[cfg(kani)]
+type RawInner<K, V> = fixed::FixedMap<K, V>;
+
+#[cfg(not(any(kani, feature = "sorted-store")))]
+type Inner<K, V> = std::sync::Arc<std::collections::BTreeMap<K, V>>;
 #[cfg(all(not(kani), feature = "sorted-store"))]
 type Inner<K, V> = sorted::SortedMap<K, V>;
 #[cfg(kani)]
 type Inner<K, V> = fixed::FixedMap<K, V>;
 
 #[cfg(not(any(kani, feature = "sorted-store")))]
-type InnerSet<K> = std::collections::BTreeSet<K>;
+type RawInnerSet<K> = std::collections::BTreeSet<K>;
+#[cfg(all(not(kani), feature = "sorted-store"))]
+type RawInnerSet<K> = sorted::SortedSet<K>;
+#[cfg(kani)]
+type RawInnerSet<K> = fixed::FixedSet<K>;
+
+#[cfg(not(any(kani, feature = "sorted-store")))]
+type InnerSet<K> = std::sync::Arc<std::collections::BTreeSet<K>>;
 #[cfg(all(not(kani), feature = "sorted-store"))]
 type InnerSet<K> = sorted::SortedSet<K>;
 #[cfg(kani)]
@@ -55,8 +69,12 @@ pub struct Map<K, V> {
 
 impl<K, V> Default for Map<K, V> {
     fn default() -> Self {
+        #[cfg(not(any(kani, feature = "sorted-store")))]
+        let inner = std::sync::Arc::new(std::collections::BTreeMap::new());
+        #[cfg(any(kani, feature = "sorted-store"))]
+        let inner = Inner::new();
         Map {
-            inner: Inner::new(),
+            inner,
             recording: false,
             was: Was::default(),
         }
@@ -65,7 +83,14 @@ impl<K, V> Default for Map<K, V> {
 
 impl<K: PartialEq, V: PartialEq> PartialEq for Map<K, V> {
     fn eq(&self, other: &Self) -> bool {
-        self.inner == other.inner
+        #[cfg(not(any(kani, feature = "sorted-store")))]
+        {
+            std::sync::Arc::ptr_eq(&self.inner, &other.inner) || *self.inner == *other.inner
+        }
+        #[cfg(any(kani, feature = "sorted-store"))]
+        {
+            self.inner == other.inner
+        }
     }
 }
 
@@ -73,24 +98,45 @@ impl<K: Eq, V: Eq> Eq for Map<K, V> {}
 
 impl<K: core::fmt::Debug, V: core::fmt::Debug> core::fmt::Debug for Map<K, V> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        self.inner.fmt(f)
+        #[cfg(not(any(kani, feature = "sorted-store")))]
+        {
+            (*self.inner).fmt(f)
+        }
+        #[cfg(any(kani, feature = "sorted-store"))]
+        {
+            self.inner.fmt(f)
+        }
     }
 }
 
 /// Reading goes straight to the store beneath: `get`, `contains_key`, `len`, `is_empty`, `iter`,
 /// `keys`, `values` and indexing by key.
 impl<K, V> core::ops::Deref for Map<K, V> {
-    type Target = Inner<K, V>;
-    fn deref(&self) -> &Inner<K, V> {
-        &self.inner
+    type Target = RawInner<K, V>;
+    fn deref(&self) -> &RawInner<K, V> {
+        #[cfg(not(any(kani, feature = "sorted-store")))]
+        {
+            &self.inner
+        }
+        #[cfg(any(kani, feature = "sorted-store"))]
+        {
+            &self.inner
+        }
     }
 }
 
 impl<'a, K, V> IntoIterator for &'a Map<K, V> {
     type Item = (&'a K, &'a V);
-    type IntoIter = <&'a Inner<K, V> as IntoIterator>::IntoIter;
+    type IntoIter = <&'a RawInner<K, V> as IntoIterator>::IntoIter;
     fn into_iter(self) -> Self::IntoIter {
-        IntoIterator::into_iter(&self.inner)
+        #[cfg(not(any(kani, feature = "sorted-store")))]
+        {
+            IntoIterator::into_iter(self.inner.as_ref())
+        }
+        #[cfg(any(kani, feature = "sorted-store"))]
+        {
+            IntoIterator::into_iter(&self.inner)
+        }
     }
 }
 
@@ -98,6 +144,24 @@ impl<K: Ord + Clone, V: Clone + PartialEq> Map<K, V> {
     /// An empty map.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    #[inline]
+    fn inner_mut(&mut self) -> &mut RawInner<K, V> {
+        #[cfg(not(any(kani, feature = "sorted-store")))]
+        {
+            std::sync::Arc::make_mut(&mut self.inner)
+        }
+        #[cfg(any(kani, feature = "sorted-store"))]
+        {
+            &mut self.inner
+        }
+    }
+
+    /// Whether two maps share the exact same copy-on-write backing allocation.
+    #[cfg(not(any(kani, feature = "sorted-store")))]
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.inner, &other.inner)
     }
 
     /// Keeps what `key` holds now, if this is its first change since recording began.
@@ -126,35 +190,59 @@ impl<K: Ord + Clone, V: Clone + PartialEq> Map<K, V> {
         }
     }
 
+    /// Up to `limit` keys in the inclusive range `[start, end]`, in ascending order.
+    pub fn keys_in_range(&self, start: &K, end: &K, limit: usize) -> Vec<K> {
+        if start > end || limit == 0 {
+            return Vec::new();
+        }
+        #[cfg(not(any(kani, feature = "sorted-store")))]
+        {
+            self.inner
+                .range(start..=end)
+                .take(limit)
+                .map(|(k, _)| k.clone())
+                .collect()
+        }
+        #[cfg(any(kani, feature = "sorted-store"))]
+        {
+            self.inner
+                .keys()
+                .filter(|k| *k >= start && *k <= end)
+                .take(limit)
+                .cloned()
+                .collect()
+        }
+    }
+
     /// The value of a key, to change.
     pub fn get_mut(&mut self, key: &K) -> Option<&mut V> {
         self.note(key);
-        self.inner.get_mut(key)
+        self.inner_mut().get_mut(key)
     }
 
     /// Sets the value of a key and returns what it held.
     pub fn insert(&mut self, key: K, value: V) -> Option<V> {
         self.note(&key);
-        self.inner.insert(key, value)
+        self.inner_mut().insert(key, value)
     }
 
     /// Removes a key and returns what it held.
     pub fn remove(&mut self, key: &K) -> Option<V> {
         self.note(key);
-        self.inner.remove(key)
+        self.inner_mut().remove(key)
     }
 
     /// Calls `change` on every entry, in order of key.
     pub fn for_each_mut(&mut self, mut change: impl FnMut(&K, &mut V)) {
         #[cfg(not(kani))]
         if self.recording {
-            for (key, value) in &self.inner {
+            for (key, value) in self.inner.iter() {
                 if !self.was.contains_key(key) {
                     self.was.insert(key.clone(), Some(value.clone()));
                 }
             }
         }
-        for (key, value) in self.inner.iter_mut() {
+        for (key, value) in self.inner_mut().iter_mut() {
             change(key, value);
         }
     }
@@ -225,38 +313,76 @@ impl<K: Ord + Clone, V: Clone + PartialEq> FromIterator<(K, V)> for Map<K, V> {
 }
 
 /// An ordered set of keys.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct Set<K> {
     inner: InnerSet<K>,
 }
 
+impl<K: PartialEq> PartialEq for Set<K> {
+    fn eq(&self, other: &Self) -> bool {
+        #[cfg(not(any(kani, feature = "sorted-store")))]
+        {
+            std::sync::Arc::ptr_eq(&self.inner, &other.inner) || *self.inner == *other.inner
+        }
+        #[cfg(any(kani, feature = "sorted-store"))]
+        {
+            self.inner == other.inner
+        }
+    }
+}
+
+impl<K: Eq> Eq for Set<K> {}
+
 impl<K> Default for Set<K> {
     fn default() -> Self {
-        Set {
-            inner: InnerSet::new(),
-        }
+        #[cfg(not(any(kani, feature = "sorted-store")))]
+        let inner = std::sync::Arc::new(std::collections::BTreeSet::new());
+        #[cfg(any(kani, feature = "sorted-store"))]
+        let inner = InnerSet::new();
+        Set { inner }
     }
 }
 
 impl<K: core::fmt::Debug> core::fmt::Debug for Set<K> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        self.inner.fmt(f)
+        #[cfg(not(any(kani, feature = "sorted-store")))]
+        {
+            (*self.inner).fmt(f)
+        }
+        #[cfg(any(kani, feature = "sorted-store"))]
+        {
+            self.inner.fmt(f)
+        }
     }
 }
 
 /// Reading goes straight to the store beneath: `contains`, `len`, `is_empty` and `iter`.
 impl<K> core::ops::Deref for Set<K> {
-    type Target = InnerSet<K>;
-    fn deref(&self) -> &InnerSet<K> {
-        &self.inner
+    type Target = RawInnerSet<K>;
+    fn deref(&self) -> &RawInnerSet<K> {
+        #[cfg(not(any(kani, feature = "sorted-store")))]
+        {
+            &self.inner
+        }
+        #[cfg(any(kani, feature = "sorted-store"))]
+        {
+            &self.inner
+        }
     }
 }
 
 impl<'a, K> IntoIterator for &'a Set<K> {
     type Item = &'a K;
-    type IntoIter = <&'a InnerSet<K> as IntoIterator>::IntoIter;
+    type IntoIter = <&'a RawInnerSet<K> as IntoIterator>::IntoIter;
     fn into_iter(self) -> Self::IntoIter {
-        IntoIterator::into_iter(&self.inner)
+        #[cfg(not(any(kani, feature = "sorted-store")))]
+        {
+            IntoIterator::into_iter(self.inner.as_ref())
+        }
+        #[cfg(any(kani, feature = "sorted-store"))]
+        {
+            IntoIterator::into_iter(&self.inner)
+        }
     }
 }
 
@@ -266,14 +392,32 @@ impl<K: Ord + Clone> Set<K> {
         Self::default()
     }
 
+    #[inline]
+    fn inner_mut(&mut self) -> &mut RawInnerSet<K> {
+        #[cfg(not(any(kani, feature = "sorted-store")))]
+        {
+            std::sync::Arc::make_mut(&mut self.inner)
+        }
+        #[cfg(any(kani, feature = "sorted-store"))]
+        {
+            &mut self.inner
+        }
+    }
+
+    /// Whether two sets share the exact same copy-on-write backing allocation.
+    #[cfg(not(any(kani, feature = "sorted-store")))]
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
     /// Adds a key. Returns whether it was new.
     pub fn insert(&mut self, key: K) -> bool {
-        self.inner.insert(key)
+        self.inner_mut().insert(key)
     }
 
     /// Removes a key. Returns whether it was there.
     pub fn remove(&mut self, key: &K) -> bool {
-        self.inner.remove(key)
+        self.inner_mut().remove(key)
     }
 
     /// The lowest `most` keys that are not above `bound`, rising.
@@ -295,6 +439,52 @@ impl<K: Ord + Clone> Set<K> {
             .take(most)
             .cloned()
             .collect()
+    }
+
+    /// Up to `most` keys in the inclusive range `[start, end]`, rising.
+    pub fn in_range(&self, start: &K, end: &K, most: usize) -> Vec<K> {
+        if start > end || most == 0 {
+            return Vec::new();
+        }
+        #[cfg(not(any(kani, feature = "sorted-store")))]
+        {
+            self.inner.range(start..=end).take(most).cloned().collect()
+        }
+        #[cfg(any(kani, feature = "sorted-store"))]
+        {
+            self.inner
+                .iter()
+                .filter(|k| *k >= start && *k <= end)
+                .take(most)
+                .cloned()
+                .collect()
+        }
+    }
+
+    /// Up to `most` keys in the inclusive range `[start, end]`, falling.
+    pub fn in_range_rev(&self, start: &K, end: &K, most: usize) -> Vec<K> {
+        if start > end || most == 0 {
+            return Vec::new();
+        }
+        #[cfg(not(any(kani, feature = "sorted-store")))]
+        {
+            self.inner
+                .range(start..=end)
+                .rev()
+                .take(most)
+                .cloned()
+                .collect()
+        }
+        #[cfg(any(kani, feature = "sorted-store"))]
+        {
+            self.inner
+                .iter()
+                .rev()
+                .filter(|k| *k >= start && *k <= end)
+                .take(most)
+                .cloned()
+                .collect()
+        }
     }
 }
 
@@ -348,7 +538,45 @@ mod tests {
         assert_eq!(set.first_up_to(&6, 2), vec![1, 3]);
         assert_eq!(set.last_from(&3, 10), vec![9, 7, 5, 3]);
         assert_eq!(set.last_from(&4, 2), vec![9, 7]);
+        assert_eq!(set.in_range(&3, &8, 10), vec![3, 5, 7]);
+        assert_eq!(set.in_range_rev(&3, &8, 2), vec![7, 5]);
         assert!(set.remove(&9) && !set.remove(&9));
         assert_eq!(set.iter().copied().collect::<Vec<_>>(), vec![1, 3, 5, 7]);
+    }
+
+    #[cfg(not(any(kani, feature = "sorted-store")))]
+    #[test]
+    fn cow_map_and_set_share_arc_until_write_and_diverge_cleanly() {
+        let parent: Map<u32, u64> = [(1, 100), (2, 200), (3, 300)].into_iter().collect();
+        let mut child = parent.clone();
+        assert!(
+            parent.ptr_eq(&child),
+            "cloning Map must share underlying Arc in O(1)"
+        );
+        assert_eq!(parent, child);
+        // Reads keep sharing the Arc.
+        assert_eq!(child.get(&2), Some(&200));
+        assert!(parent.ptr_eq(&child));
+        // Mutating child triggers Arc::make_mut and leaves parent untouched.
+        child.insert(2, 222);
+        child.insert(4, 400);
+        assert!(!parent.ptr_eq(&child));
+        assert_eq!(parent.get(&2), Some(&200));
+        assert_eq!(parent.get(&4), None);
+        assert_eq!(child.get(&2), Some(&222));
+        assert_eq!(child.get(&4), Some(&400));
+
+        let mut set_parent: Set<u32> = Set::new();
+        set_parent.insert(10);
+        set_parent.insert(20);
+        let mut set_child = set_parent.clone();
+        assert!(
+            set_parent.ptr_eq(&set_child),
+            "cloning Set must share underlying Arc in O(1)"
+        );
+        set_child.insert(30);
+        assert!(!set_parent.ptr_eq(&set_child));
+        assert!(!set_parent.contains(&30));
+        assert!(set_child.contains(&30));
     }
 }

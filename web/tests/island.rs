@@ -32,7 +32,10 @@ struct Trader {
 impl Trader {
     /// Player 0 of a local network holds ordinary MINE, sent by the treasury at genesis.
     fn new() -> Trader {
-        let world = World::new(local());
+        Self::from_world(World::new(local()))
+    }
+
+    fn from_world(world: World) -> Trader {
         let key = world.sim.local.player_key(0);
         let mut page = Page::new(&world.anchor(), &key_hex(&key)).unwrap();
         page.describe(&world.description().canonical()).unwrap();
@@ -121,7 +124,7 @@ fn a_buy_and_a_close_are_in_by_proven_state_and_receive_what_the_page_quoted() {
     let mine0 = amount(&block, &["account", "mine"]);
     // Half of the ordinary MINE player 0 holds, in whole MINE, on Buy. The quote is the kernel's.
     let posted = mine0 / 2 / MINE * MINE;
-    assert!(posted >= 10 * MINE, "player 0 holds ordinary MINE: {mine0}");
+    assert!(posted >= 5 * MINE, "player 0 holds ordinary MINE: {mine0}");
     let quote = Json::parse(&t.page.fwd_quote("buy", &posted.to_string()).unwrap()).unwrap();
     let (shares, cost) = (amount(&quote, &["shares"]), amount(&quote, &["cost"]));
     // The fee is 0.25% of the sets' MINE, on top of it, and the two are within the offer.
@@ -238,8 +241,9 @@ fn a_trade_of_more_than_the_account_holds_is_refused_and_a_grants_mine_cannot_be
         Some("kernel/Insufficient")
     );
 
-    // A newcomer with only the faucet's grant: 20 MINE that buys seats. The proven leaf shows
-    // it as the grant's, with no ordinary MINE, and the kernel will not sell it.
+    // A newcomer with only the faucet's one-time 10 MINE starter grant (PRRP-44 / PRRP-69):
+    // starter grants credit unrestricted ordinary MINE (`mine == first_grant`, `bound == 0`), so
+    // trading more than the grant is refused while the proven leaf still holds the exact grant.
     let world = &mut t.world;
     let newcomer = world.sim.local.newcomer_key(0);
     let id = AccountId(key_of(&newcomer.public_key()));
@@ -267,23 +271,27 @@ fn a_trade_of_more_than_the_account_holds_is_refused_and_a_grants_mine_cannot_be
     };
     take(world, &mut page, grant);
     let block = take(world, &mut page, Vec::new());
-    assert_eq!(amount(&block, &["account", "mine"]), 0);
-    assert_eq!(amount(&block, &["account", "grant"]), 20 * MINE);
-    assert_eq!(amount(&block, &["account", "bound"]), 20 * MINE);
+    let expected_grant = world.sim.chain.kernel.params.first_grant;
+    assert_eq!(amount(&block, &["account", "mine"]), expected_grant);
+    assert_eq!(amount(&block, &["account", "grant"]), 0);
+    assert_eq!(amount(&block, &["account", "bound"]), 0);
+    let too_much = expected_grant + 5 * MINE;
     let signed = page
-        .fwd_open("buy", &(5 * MINE).to_string(), "1", 0)
+        .fwd_open("buy", &too_much.to_string(), "1", 0)
         .unwrap();
     let block = take(world, &mut page, vec![Trader::tx(&signed)]);
     let verdict = &field(&block, &["mine"]).as_arr().unwrap()[0];
     assert_eq!(field(verdict, &["ok"]).as_bool(), Some(false));
     assert_eq!(field(verdict, &["proven"]).as_bool(), Some(true));
-    assert_eq!(amount(&block, &["account", "grant"]), 20 * MINE);
+    assert_eq!(amount(&block, &["account", "mine"]), expected_grant);
     assert_eq!(amount(&block, &["account", "embers"]), 0);
 }
 
 #[test]
 fn a_stake_while_staking_is_shut_is_refused_by_proven_state() {
-    let mut t = Trader::new();
+    // V3 opens staking at day 0 by default; override staking_after_days = 7 to verify the
+    // proven StakingShut refusal path explicitly.
+    let mut t = Trader::from_world(World::with_staking_after_days(local(), 7));
     let block = t.next(Vec::new(), |_| {});
     // A local network's tables opened in its bootstrap; staking opens seven days after.
     assert_eq!(

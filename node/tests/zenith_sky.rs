@@ -31,6 +31,7 @@ use mine_table::SeedId;
 fn sim() -> Sim {
     mine_node::local::tune(Tuning {
         hour_ms: Some(10_000),
+        house_mine: Some(35_000_000),
         ..Tuning::default()
     });
     let mut sim = Sim::new(Local {
@@ -107,7 +108,7 @@ fn play(sim: &mut Sim, key: &ed25519::PrivateKey, bets: &[Bet], views: u64) -> P
         sim.block(200, vec![]);
     }
     assert!(sim.chain.houses.round(id).is_none(), "settled");
-    let record = sim.chain.houses.recent(&who)[0].clone();
+    let record = sim.chain.houses.settled_records(&who)[0].clone();
     assert_eq!(record.id, id);
     (record, before, id)
 }
@@ -155,11 +156,16 @@ fn check(sim: &Sim, key: &ed25519::PrivateKey, bets: &[Bet], played: &Played) ->
     // EDGE is the book's exact C rounded down, or one unit more where the account's carry of the
     // remainders below 10^-18 crosses a unit (the house's `cost_of` and the kernel's carry).
     let q = round::quote(BACCARAT, bets).unwrap();
+    let cap = mine_kernel::num::part(staked, 99);
+    let (eff_cost, eff_frac) = if q.cost > cap || (q.cost == cap && q.cost_frac > 0) {
+        (cap, 0)
+    } else {
+        (q.cost, q.cost_frac)
+    };
     assert!(
-        record.edge == q.cost || (q.cost_frac > 0 && record.edge == q.cost + 1),
-        "EDGE is the book's C: {} against {}",
+        record.edge == eff_cost || (eff_frac > 0 && record.edge == eff_cost + 1),
+        "EDGE is the book's capped C: {} against {eff_cost}",
         record.edge,
-        q.cost
     );
     h
 }

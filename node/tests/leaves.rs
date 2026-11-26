@@ -10,6 +10,8 @@
 //! The list cannot fall behind the kernel. Each struct of the kernel's state is taken apart
 //! here with every field named and no `..`, so a field the kernel gains does not compile until
 //! it is given a change below, or is named as not a leaf with the reason.
+use mine_kernel::custody::{Action, Config, Custody, GenesisCustody, Policy, Proposal, Quorum};
+use mine_kernel::meme_curve::{Curve, Market, MemeAuction, TickerKey, TickerMarket, Trade};
 use mine_kernel::spot::{SpotLimit, SpotPool};
 use mine_kernel::{
     biz::{
@@ -32,10 +34,12 @@ use mine_kernel::{
     Account, AccountId, ArtDependency, ArtRelease, ArtReleaseScript, ArtToken, Asset, Authoriser,
     BusinessId, Change, DayTally, EdgeAccount, EmberRule, Exposure, Forward, FwdBank,
     FwdObligation, GameId, Hearth, HouseBank, HouseRound, Instructions, JackpotPool, KeyRing,
-    Lobby, MmGuardState, MmVenue, MmVenueState, Payee, PlaceHolder, PoolEnd, PoolTerms, Position,
-    ProductId, Queued, RuleAccount, SessionKey, Settled, SharedRound, Side, SpotAsset, SpotSide,
-    Stake, State, TableId, TableKind, VaultStatus, MINE,
+    Lobby, MmGuardState, MmVenue, MmVenueState, Payee, PendingUpgrade, PlaceHolder, PoolEnd,
+    PoolTerms, Position, ProductId, Queued, RuleAccount, SessionKey, Settled, SharedRound, Side,
+    SpotAsset, SpotSide, Stake, StakeToken, State, TableId, TableKind, VaultStatus, MINE,
 };
+use mine_kernel::graduation::{DropGraduation, GradCommit, GradStage};
+use mine_kernel::staking::{VeEpochDelta, VeEpochSnapshot, VeLock, VePool};
 use mine_node::{exec::Chain, kstate::KernelBytes, local::Local};
 
 type Mutation = (&'static str, Box<dyn Fn(&mut State)>);
@@ -254,8 +258,37 @@ fn populated() -> Chain {
         house_min: false,
         window_ms: None,
     };
-    let mut chain = local.chain();
+    let config = Config {
+        main: Quorum {
+            signers: vec![a(1)],
+            threshold: 1,
+        },
+        policy: Policy::default(),
+        salt: [7; 32],
+    };
+    let mut chain = local
+        .genesis()
+        .with_custody(GenesisCustody {
+            investors: Some(config),
+            ..GenesisCustody::default()
+        })
+        .build()
+        .unwrap();
     let s = &mut chain.kernel;
+    let vault = custody(s);
+    vault.next_nonce = 1;
+    vault.proposals[0] = Some(Proposal {
+        nonce: 0,
+        expires_ms: 1_800_000_010_000,
+        action: Action::Transfer {
+            asset: mine_kernel::AssetId::MINE,
+            to: a(2),
+            amount: MINE,
+        },
+        approvals: 1,
+        cancellations: 0,
+        ready_ms: Some(1_800_000_000_000),
+    });
     s.accounts.insert(
         a(1),
         Account {
@@ -457,6 +490,8 @@ fn populated() -> Chain {
                 q: 3,
                 r: 4,
             }],
+            minted_day: 0,
+            minted_today: 0,
         },
     );
     s.biz_pending.insert((BIZ, 0), 3);
@@ -544,6 +579,222 @@ fn populated() -> Chain {
             volume_mine: 500,
         },
     );
+    s.meme_markets.insert(
+        (),
+        Market {
+            opens_at: 1,
+            curve: Curve {
+                mine_reserve: 10 * MINE,
+                meme_supply: 2 * MINE,
+            },
+            product_fees: MINE,
+            mine_fees: MINE,
+            last_trade: Some(Trade {
+                side: Side::Buy,
+                height: 3,
+                mine: 12 * MINE,
+                meme: 2 * MINE,
+            }),
+        },
+    );
+    s.meme_holders.insert(a(1), 2 * MINE);
+    s.ve_pools.insert(
+        StakeToken::Mine,
+        VePool {
+            total_locked: 100 * MINE,
+            pending_fees: 5 * MINE,
+            settled_fees: 20 * MINE,
+            claimed_fees: 3 * MINE,
+            last_settled_epoch: 2,
+            last_total_weight: 9_000 * MINE,
+            odd_to_mine: true,
+            stream_reservoir: 50 * MINE,
+            stream_per_epoch: MINE,
+            next_settle_epoch: 3,
+            active_bias: [11, 12, 13, 14],
+            active_slope: [21, 22, 23, 24],
+            acc_r: [31, 32, 33, 34],
+            acc_er: [41, 42, 43, 44],
+            materialized_fees: 10 * MINE,
+        },
+    );
+    s.ve_locks.insert(
+        (StakeToken::Mine, a(1)),
+        VeLock {
+            amount: 100 * MINE,
+            unlock_ms: 1_900_000_000_000,
+            auto_extend: false,
+            eligible_epoch: 1,
+            claimable_mine: 2 * MINE,
+            pending_amount: 10 * MINE,
+            pending_eligible_epoch: 72,
+            next_earn_epoch: 3,
+            origin: mine_kernel::LockOrigin::Standard,
+            loss_claim_amount: 0,
+        },
+    );
+    s.ve_epoch_deltas.insert(
+        (StakeToken::Mine, 4),
+        VeEpochDelta {
+            bias_add: [1, 2, 3, 4],
+            bias_sub: [5, 6, 7, 8],
+            slope_add: [9, 10, 11, 12],
+            slope_sub: [13, 14, 15, 16],
+            snapshot_refs: 2,
+        },
+    );
+    s.ve_epoch_snapshots.insert(
+        (StakeToken::Mine, 2),
+        VeEpochSnapshot {
+            acc_r: [101, 102, 103, 104],
+            acc_er: [201, 202, 203, 204],
+            refs: 3,
+        },
+    );
+    s.quoting_vault = mine_kernel::ProtocolVault {
+        enabled: true,
+        initial_capital: 100 * MINE,
+        vault_fee_bps: 2_000,
+        maker_rebate_bps: 5_000,
+        maker_rebate_pool: 5 * MINE,
+        fees_earned: 10 * MINE,
+        realized_profit: 3 * MINE,
+        realized_loss: MINE,
+        rebate_epoch: 1,
+        rebates_paid_total: 2 * MINE,
+        last_sample_ms: 1_000,
+    };
+    s.vault_markets.insert(
+        mine_kernel::QuotedMarket::Ndf,
+        mine_kernel::VaultMarket {
+            max_mine_inventory: 50 * MINE,
+            max_base_inventory: 10 * MINE,
+            deployed_mine: 10 * MINE,
+            base_inventory: 2 * MINE,
+            min_quote_mine: MINE,
+            fees_earned: MINE,
+            realized_profit: 2 * MINE,
+            realized_loss: MINE,
+            active: true,
+        },
+    );
+    s.fee_splits.insert(
+        mine_kernel::FeeProduct::Odds,
+        mine_kernel::FeeBucket {
+            product_stakers_total: 4 * MINE,
+            mine_stakers_total: 4 * MINE,
+            vault_fees_total: 2 * MINE,
+            maker_rebates_total: 3 * MINE,
+        },
+    );
+    s.spot_ladders.insert(
+        SpotAsset::Edge,
+        mine_kernel::SpotLadder {
+            anchor_price: mine_kernel::params::PRICE_ONE,
+            order_size_base: MINE,
+            levels_per_side: 2,
+            refresh_ms: 3_000,
+            last_refresh_ms: 1_000,
+            bid_mine_escrow: 5 * MINE,
+            ask_token_escrow: 5 * MINE,
+            fee_bps: 25,
+            bids: vec![mine_kernel::LadderRung {
+                price: mine_kernel::params::PRICE_ONE * 1_000 / 1_003,
+                size_base: MINE,
+                escrow_mine: MINE,
+            }],
+            asks: vec![mine_kernel::LadderRung {
+                price: mine_kernel::params::PRICE_ONE * 1_003 / 1_000,
+                size_base: MINE,
+                escrow_mine: 0,
+            }],
+            active: true,
+        },
+    );
+    s.spot_quotes.insert(
+        (SpotAsset::Edge, a(1)),
+        mine_kernel::MakerQuote {
+            bid_mine: 3 * MINE,
+            bid_price: mine_kernel::params::PRICE_ONE - 10,
+            ask_tokens: 3 * MINE,
+            ask_price: mine_kernel::params::PRICE_ONE + 10,
+            placed_height: 4,
+        },
+    );
+    s.maker_scores.insert(
+        a(1),
+        mine_kernel::MakerScore {
+            depth_score_sum: 100,
+            samples: 2,
+            maker_volume: 50 * MINE,
+        },
+    );
+    s.ndf_guard = mine_kernel::NdfVwapGuard {
+        use_spot_vwap: true,
+        daily_volume_floor_mine: 10 * MINE,
+        oi_cap_bps: 5_000,
+        trailing_window_days: 30,
+        day_eligible_units: 1_000,
+        day_eligible_mine: 20 * MINE,
+        day_excluded_mine: 5 * MINE,
+        trailing_daily_volumes: vec![15 * MINE],
+        dropped_days: 1,
+        contracted_makers: [a(9)].into_iter().collect(),
+    };
+    s.odds_markets.insert(
+        1,
+        mine_kernel::OddsMarket {
+            id: 1,
+            source: mine_kernel::OddsSource::SeasonCheckpoint {
+                season_id: 1,
+                checkpoint_height: 500,
+                is_final: false,
+            },
+            opened_height: 1,
+            trade_until_height: 490,
+            resolve_by_height: 500,
+            taker_fee_bps: 100,
+            collateral_escrow: 10 * MINE,
+            open_interest: 10 * MINE,
+            volume_mine: 10 * MINE,
+            next_order_id: 3,
+            vault_yes: 5 * MINE,
+            vault_no: 5 * MINE,
+            vault_cost_basis: 5 * MINE,
+            resolution: None,
+            resolved_height: 0,
+        },
+    );
+    s.odds_orders.insert(
+        (1, 1),
+        mine_kernel::OddsOrder {
+            id: 1,
+            market_id: 1,
+            owner: mine_kernel::OddsOrderOwner::Vault,
+            side: mine_kernel::OddsSide::Buy,
+            outcome: mine_kernel::OddsOutcome::Yes,
+            price_bps: 4_800,
+            remaining_shares: 5 * MINE,
+            escrowed_mine: 2 * MINE,
+            placed_height: 1,
+        },
+    );
+    s.odds_positions.insert(
+        (1, a(1)),
+        mine_kernel::OddsPosition {
+            yes_shares: 5 * MINE,
+            no_shares: 5 * MINE,
+        },
+    );
+    s.odds_seasons.insert(
+        1,
+        mine_kernel::OddsSeason {
+            team_a_score: 12,
+            team_b_score: 9,
+            updated_height: 5,
+            finalized: false,
+        },
+    );
     s.art_releases.insert(
         1,
         ArtRelease {
@@ -569,6 +820,8 @@ fn populated() -> Chain {
             open_height: 5,
             paused: false,
             reveal_delay_blocks: 300,
+            surplus_pool: 0,
+            surplus_index_scaled: 0,
         },
     );
     s.art_tokens.insert(
@@ -584,11 +837,13 @@ fn populated() -> Chain {
             burn_height: 0,
             burn_payout: 0,
             listed: true,
+            ask_mode: 0,
             ask_price: 250 * MINE,
             ask_height: 7,
             ask_fee_bps: 500,
             revealed: true,
             reveal_height: 306,
+            mint_surplus_index_scaled: 0,
         },
     );
     s.art_dependencies.insert(
@@ -608,6 +863,52 @@ fn populated() -> Chain {
         },
     );
     s.art_dep_chunks.insert((1, 0), b"code".to_vec());
+    s.drop_graduations
+        .insert(SpotAsset::Edge, DropGraduation::default());
+    s.grad_commits.insert(
+        (SpotAsset::Edge, a(1)),
+        GradCommit {
+            commit_hash: [0x55; 32],
+            locked_qty: 100,
+            revealed: false,
+            ask_price: 2 * MINE,
+            bond_mine: 5 * MINE,
+        },
+    );
+    let doge = TickerKey::normalize("DOGE").unwrap();
+    let pepe = TickerKey::normalize("PEPE").unwrap();
+    s.meme_auctions.insert(
+        doge,
+        MemeAuction {
+            opener: a(1),
+            high_bidder: a(2),
+            high_bid: 10 * MINE,
+            opened_ms: 1_000,
+            close_ms: 301_000,
+            bid_count: 2,
+        },
+    );
+    s.meme_tickers.insert(
+        pepe,
+        TickerMarket {
+            winner: a(1),
+            winning_bid: 100 * MINE,
+            opens_at: 2,
+            curve: Curve {
+                mine_reserve: 95 * MINE,
+                meme_supply: 9_410 * MINE,
+            },
+            product_fees: 2 * MINE,
+            mine_fees: 3 * MINE,
+            last_trade: Some(Trade {
+                side: Side::Buy,
+                height: 2,
+                mine: 95 * MINE,
+                meme: 9_410 * MINE,
+            }),
+        },
+    );
+    s.meme_ticker_holders.insert((pepe, a(1)), 9_410 * MINE);
     s.art_release_scripts.insert(
         1,
         ArtReleaseScript {
@@ -630,7 +931,52 @@ fn populated() -> Chain {
         },
     );
     s.art_release_script_chunks.insert((1, 0), b"gzip".to_vec());
+    sync_derived_indices(s);
     chain
+}
+
+fn sync_derived_indices(s: &mut State) {
+    s.stake_expiries = mine_kernel::store::Set::new();
+    for (id, st) in &s.stakes {
+        if st.leaving > 0 {
+            s.stake_expiries.insert((st.leave_day, *id));
+        }
+        if st.lock_end_day > 0 {
+            s.stake_expiries.insert((st.lock_end_day, *id));
+        }
+    }
+    s.house_day_active = mine_kernel::store::Set::new();
+    for (id, t) in &s.house_days {
+        s.house_day_active.insert((t.day, *id));
+    }
+    s.house_pending_accounts = mine_kernel::store::Set::new();
+    for (id, a) in &s.house_edge {
+        for (d, _) in &a.pending {
+            s.house_pending_accounts.insert((*d, *id));
+        }
+    }
+    s.biz_pending_accounts = mine_kernel::store::Set::new();
+    for ((b, id), a) in &s.biz_accounts {
+        for (p, _) in &a.pending {
+            s.biz_pending_accounts.insert((*b, *p, *id));
+        }
+    }
+    s.biz_receipt_expiries = mine_kernel::store::Set::new();
+    for (key, rec) in &s.biz_receipts {
+        s.biz_receipt_expiries.insert((rec.height, *key));
+    }
+    s.spot_limit_index = mine_kernel::store::Set::new();
+    for ((asset, id), l) in &s.spot_limits {
+        s.spot_limit_index
+            .insert((*asset, l.side, l.price_key, *id));
+    }
+    s.spot_lp_maturities = mine_kernel::store::Set::new();
+    for ((asset, id), rew) in &s.spot_lp_rewards {
+        if rew.pending_shares > 0 {
+            s.spot_lp_maturities
+                .insert((*asset, rew.pending_eligible_epoch, *id));
+        }
+    }
 }
 
 /// The listing the populated PERP market's leaf holds — every economic value explicit, as a
@@ -898,6 +1244,12 @@ fn biz_attribution(s: &mut State) -> &mut RakeAttribution {
     &mut biz_match(s).records[0]
 }
 
+fn meme_market(s: &mut State) -> &mut Market {
+    s.meme_markets.get_mut(&()).unwrap()
+}
+fn meme_trade(s: &mut State) -> &mut Trade {
+    meme_market(s).last_trade.as_mut().unwrap()
+}
 fn art_rel(s: &mut State) -> &mut ArtRelease {
     s.art_releases.get_mut(&1).unwrap()
 }
@@ -914,6 +1266,15 @@ fn art_dep(s: &mut State) -> &mut ArtDependency {
     s.art_dependencies.get_mut(&1).unwrap()
 }
 
+fn custody(s: &mut State) -> &mut Custody {
+    let account = s.custody_beneficiaries[0].unwrap();
+    s.custody.get_mut(&account).unwrap()
+}
+
+fn proposal(s: &mut State) -> &mut Proposal {
+    custody(s).proposals[0].as_mut().unwrap()
+}
+
 fn mutations() -> Vec<Mutation> {
     let mut all = Vec::new();
     all.extend(fields!(State {
@@ -928,6 +1289,8 @@ fn mutations() -> Vec<Mutation> {
             s.accounts.remove(&a(1));
             s.born.remove(&(0, a(1)));
         },
+        custody => |s| custody(s).spent += 1,
+        custody_beneficiaries => |s| s.custody_beneficiaries.swap(0, 1),
         shares => |s| {
             s.shares.remove(&(7, a(1)));
         },
@@ -1069,6 +1432,49 @@ fn mutations() -> Vec<Mutation> {
             let m = biz_match(s).clone();
             s.biz_matches.insert((BIZ, ProductId(9), 7), m);
         },
+        meme_markets => |s| {
+            s.meme_markets.remove(&());
+            s.meme_holders.remove(&a(1));
+        },
+        meme_holders => |s| {
+            s.meme_holders.remove(&a(1));
+        },
+        ve_pools => |s| {
+            s.ve_pools.insert(
+                StakeToken::Edge,
+                VePool {
+                    total_locked: MINE,
+                    ..VePool::default()
+                },
+            );
+        },
+        ve_locks => |s| {
+            s.ve_locks.insert(
+                (StakeToken::Edge, a(2)),
+                VeLock {
+                    amount: MINE,
+                    ..VeLock::default()
+                },
+            );
+        },
+        ve_epoch_deltas => |s| {
+            s.ve_epoch_deltas.insert(
+                (StakeToken::Edge, 10),
+                VeEpochDelta {
+                    snapshot_refs: 1,
+                    ..VeEpochDelta::default()
+                },
+            );
+        },
+        ve_epoch_snapshots => |s| {
+            s.ve_epoch_snapshots.insert(
+                (StakeToken::Edge, 5),
+                VeEpochSnapshot {
+                    refs: 1,
+                    ..VeEpochSnapshot::default()
+                },
+            );
+        },
         art_releases => |s| {
             let mut rel = *art_rel(s);
             rel.release_id = 2;
@@ -1106,11 +1512,21 @@ fn mutations() -> Vec<Mutation> {
                     holder_fee_bps: 20,
                     fees_to_holders: 5,
                     active: true,
+                    ..SpotPool::default()
                 },
             );
         },
         spot_lp => |s| {
             s.spot_lp.insert((SpotAsset::Edge, a(1)), 70);
+        },
+        spot_lp_rewards => |s| {
+            s.spot_lp_rewards.insert(
+                (SpotAsset::Edge, a(1)),
+                mine_kernel::SpotLpReward {
+                    eligible_shares: 70,
+                    ..mine_kernel::SpotLpReward::default()
+                },
+            );
         },
         spot_limits => |s| {
             s.spot_limits.insert(
@@ -1126,10 +1542,269 @@ fn mutations() -> Vec<Mutation> {
         mm_guard => |s| {
             s.mm_guard.total_actions += 1;
         },
+        quoting_vault => |s| {
+            s.quoting_vault.fees_earned += 1;
+        },
+        vault_markets => |s| {
+            s.vault_markets
+                .get_mut(&mine_kernel::QuotedMarket::Ndf)
+                .unwrap()
+                .fees_earned += 1;
+        },
+        fee_splits => |s| {
+            s.fee_splits
+                .get_mut(&mine_kernel::FeeProduct::Odds)
+                .unwrap()
+                .product_stakers_total += 1;
+        },
+        spot_ladders => |s| {
+            s.spot_ladders
+                .get_mut(&SpotAsset::Edge)
+                .unwrap()
+                .last_refresh_ms += 1;
+        },
+        spot_quotes => |s| {
+            s.spot_quotes
+                .get_mut(&(SpotAsset::Edge, a(1)))
+                .unwrap()
+                .bid_mine += 1;
+        },
+        maker_scores => |s| {
+            s.maker_scores.get_mut(&a(1)).unwrap().samples += 1;
+        },
+        ndf_guard => |s| {
+            s.ndf_guard.dropped_days += 1;
+        },
+        odds_markets => |s| {
+            s.odds_markets.get_mut(&1).unwrap().volume_mine += 1;
+        },
+        odds_orders => |s| {
+            s.odds_orders.get_mut(&(1, 1)).unwrap().escrowed_mine += 1;
+        },
+        odds_positions => |s| {
+            s.odds_positions
+                .get_mut(&(1, a(1)))
+                .unwrap()
+                .yes_shares += 1;
+        },
+        odds_seasons => |s| {
+            s.odds_seasons.get_mut(&1).unwrap().team_a_score += 1;
+        },
         last_beacon => |s| {
             s.last_beacon[0] ^= 1;
         },
-    } not leaves: waiting_sell_embers, waiting_sell_mine, born, batch, art_mint_batch, art_burn_batch, art_buy_batch, art_unrevealed, spot_batch));
+        investors_vested_total => |s| {
+            s.investors_vested_total += 1;
+        },
+        team_vested_total => |s| {
+            s.team_vested_total += 1;
+        },
+        rules_version => |s| {
+            s.rules_version += 1;
+        },
+        schema_version => |s| {
+            s.schema_version += 1;
+        },
+        pending_upgrade => |s| {
+            s.pending_upgrade = Some(PendingUpgrade {
+                rules_version: 2,
+                height: 500,
+                not_before_ms: 0,
+            });
+        },
+        external_balances => |s| {
+            s.external_balances
+                .insert((a(1), mine_kernel::AssetId::USDC), 42);
+        },
+        bridge => |s| {
+            s.bridge.mint_cap = 1_000;
+        },
+        validator_bonds => |s| {
+            s.validator_bonds.insert(
+                a(1),
+                mine_kernel::ValidatorBond {
+                    mine_bond: 100,
+                    ..Default::default()
+                },
+            );
+        },
+        oracle_feeds => |s| {
+            s.oracle_feeds.insert(
+                1,
+                mine_kernel::OracleFeedState {
+                    price: 500,
+                    ..Default::default()
+                },
+            );
+        },
+        art_burn_bitmap => |s| {
+            s.art_burn_bitmap.insert((1, 0), [1; 32]);
+        },
+        loss_claim_nullifiers => |s| {
+            s.loss_claim_nullifiers.insert(0, [1; 4096]);
+        },
+        season1_points => |s| {
+            s.season1_points = Some(mine_kernel::Season1PointsState {
+                merkle_root: [0x55; 32],
+                current_epoch: 1,
+                launch_ms: 1_800_000_000_000,
+                pool_cap: 100_000_000 * MINE,
+                claimed_total: 0,
+                expires_height: 0,
+            });
+        },
+        season1_points_nullifiers => |s| {
+            s.season1_points_nullifiers.insert(0, [1; 4096]);
+        },
+        drop_graduations => |s| {
+            s.drop_graduations
+                .insert(SpotAsset::RAKE, DropGraduation::default());
+        },
+        grad_commits => |s| {
+            s.grad_commits.insert(
+                (SpotAsset::Edge, a(2)),
+                GradCommit {
+                    commit_hash: [0x77; 32],
+                    locked_qty: 50,
+                    revealed: true,
+                    ask_price: MINE,
+                    bond_mine: 0,
+                },
+            );
+        },
+        meme_auctions => |s| {
+            s.meme_auctions.remove(&TickerKey::normalize("DOGE").unwrap());
+        },
+        meme_tickers => |s| {
+            let pepe = TickerKey::normalize("PEPE").unwrap();
+            s.meme_tickers.remove(&pepe);
+            s.meme_ticker_holders.remove(&(pepe, a(1)));
+        },
+        meme_ticker_holders => |s| {
+            let pepe = TickerKey::normalize("PEPE").unwrap();
+            s.meme_ticker_holders.insert((pepe, a(2)), 2 * MINE);
+        },
+        meme_trailing_clearing_price => |s| {
+            s.meme_trailing_clearing_price += MINE;
+        },
+        meme_last_settled_ms => |s| {
+            s.meme_last_settled_ms += 1_000;
+        },
+    } not leaves: waiting_sell_embers, waiting_sell_mine, born, batch, art_mint_batch, art_burn_batch, art_buy_batch, art_unrevealed, spot_batch, stake_expiries, house_day_active, house_pending_accounts, biz_pending_accounts, biz_receipt_expiries, spot_limit_index, spot_lp_maturities, storage_deposits, loss_claim, meme_batch, meme_ticker_batch));
+    all.extend(fields!(MemeAuction {
+        opener => |s| s.meme_auctions.get_mut(&TickerKey::normalize("DOGE").unwrap()).unwrap().opener = a(3),
+        high_bidder => |s| s.meme_auctions.get_mut(&TickerKey::normalize("DOGE").unwrap()).unwrap().high_bidder = a(3),
+        high_bid => |s| s.meme_auctions.get_mut(&TickerKey::normalize("DOGE").unwrap()).unwrap().high_bid += 1,
+        opened_ms => |s| s.meme_auctions.get_mut(&TickerKey::normalize("DOGE").unwrap()).unwrap().opened_ms += 1,
+        close_ms => |s| s.meme_auctions.get_mut(&TickerKey::normalize("DOGE").unwrap()).unwrap().close_ms += 1,
+        bid_count => |s| s.meme_auctions.get_mut(&TickerKey::normalize("DOGE").unwrap()).unwrap().bid_count += 1,
+    }));
+    all.extend(fields!(TickerMarket {
+        winner => |s| s.meme_tickers.get_mut(&TickerKey::normalize("PEPE").unwrap()).unwrap().winner = a(3),
+        winning_bid => |s| s.meme_tickers.get_mut(&TickerKey::normalize("PEPE").unwrap()).unwrap().winning_bid += 1,
+        opens_at => |s| s.meme_tickers.get_mut(&TickerKey::normalize("PEPE").unwrap()).unwrap().opens_at += 1,
+        curve => |s| s.meme_tickers.get_mut(&TickerKey::normalize("PEPE").unwrap()).unwrap().curve.mine_reserve += 1,
+        product_fees => |s| s.meme_tickers.get_mut(&TickerKey::normalize("PEPE").unwrap()).unwrap().product_fees += 1,
+        mine_fees => |s| s.meme_tickers.get_mut(&TickerKey::normalize("PEPE").unwrap()).unwrap().mine_fees += 1,
+        last_trade => |s| s.meme_tickers.get_mut(&TickerKey::normalize("PEPE").unwrap()).unwrap().last_trade = None,
+    }));
+    all.extend(fields!(DropGraduation {
+        stage => |s| s.drop_graduations.get_mut(&SpotAsset::Edge).unwrap().stage = GradStage::AuctionCommit,
+        base_f_trigger => |s| s.drop_graduations.get_mut(&SpotAsset::Edge).unwrap().base_f_trigger += 1,
+        current_f_trigger => |s| s.drop_graduations.get_mut(&SpotAsset::Edge).unwrap().current_f_trigger += 1,
+        auction_budget => |s| s.drop_graduations.get_mut(&SpotAsset::Edge).unwrap().auction_budget += 1,
+        cum_net_fees => |s| s.drop_graduations.get_mut(&SpotAsset::Edge).unwrap().cum_net_fees += 1,
+        grad_escrow_mine => |s| s.drop_graduations.get_mut(&SpotAsset::Edge).unwrap().grad_escrow_mine += 1,
+        grad_escrow_bps_rem => |s| s.drop_graduations.get_mut(&SpotAsset::Edge).unwrap().grad_escrow_bps_rem += 1,
+        ve_mine_bps_rem => |s| s.drop_graduations.get_mut(&SpotAsset::Edge).unwrap().ve_mine_bps_rem += 1,
+        commit_end_epoch => |s| s.drop_graduations.get_mut(&SpotAsset::Edge).unwrap().commit_end_epoch += 1,
+        reveal_end_epoch => |s| s.drop_graduations.get_mut(&SpotAsset::Edge).unwrap().reveal_end_epoch += 1,
+        commit_epochs => |s| s.drop_graduations.get_mut(&SpotAsset::Edge).unwrap().commit_epochs += 1,
+        reveal_epochs => |s| s.drop_graduations.get_mut(&SpotAsset::Edge).unwrap().reveal_epochs += 1,
+        p_min => |s| s.drop_graduations.get_mut(&SpotAsset::Edge).unwrap().p_min += 1,
+        p_max => |s| s.drop_graduations.get_mut(&SpotAsset::Edge).unwrap().p_max += 1,
+        k_min => |s| s.drop_graduations.get_mut(&SpotAsset::Edge).unwrap().k_min += 1,
+        hhi_max_bps => |s| s.drop_graduations.get_mut(&SpotAsset::Edge).unwrap().hhi_max_bps += 1,
+        max_award_bps => |s| s.drop_graduations.get_mut(&SpotAsset::Edge).unwrap().max_award_bps += 1,
+        fill_min_bps => |s| s.drop_graduations.get_mut(&SpotAsset::Edge).unwrap().fill_min_bps += 1,
+        unrevealed_slash_bps => |s| s.drop_graduations.get_mut(&SpotAsset::Edge).unwrap().unrevealed_slash_bps += 1,
+        rollover_step_bps => |s| s.drop_graduations.get_mut(&SpotAsset::Edge).unwrap().rollover_step_bps += 1,
+        commit_count => |s| s.drop_graduations.get_mut(&SpotAsset::Edge).unwrap().commit_count += 1,
+        escrowed_drop => |s| s.drop_graduations.get_mut(&SpotAsset::Edge).unwrap().escrowed_drop += 1,
+        burned_drop => |s| s.drop_graduations.get_mut(&SpotAsset::Edge).unwrap().burned_drop += 1,
+        rollover_count => |s| s.drop_graduations.get_mut(&SpotAsset::Edge).unwrap().rollover_count += 1,
+        clearing_price => |s| s.drop_graduations.get_mut(&SpotAsset::Edge).unwrap().clearing_price += 1,
+        cleared_tokens => |s| s.drop_graduations.get_mut(&SpotAsset::Edge).unwrap().cleared_tokens += 1,
+        cleared_mine => |s| s.drop_graduations.get_mut(&SpotAsset::Edge).unwrap().cleared_mine += 1,
+    }));
+    all.extend(fields!(GradCommit {
+        commit_hash => |s| s.grad_commits.get_mut(&(SpotAsset::Edge, a(1))).unwrap().commit_hash[0] ^= 1,
+        locked_qty => |s| s.grad_commits.get_mut(&(SpotAsset::Edge, a(1))).unwrap().locked_qty += 1,
+        revealed => |s| s.grad_commits.get_mut(&(SpotAsset::Edge, a(1))).unwrap().revealed = true,
+        ask_price => |s| s.grad_commits.get_mut(&(SpotAsset::Edge, a(1))).unwrap().ask_price += 1,
+        bond_mine => |s| s.grad_commits.get_mut(&(SpotAsset::Edge, a(1))).unwrap().bond_mine += 1,
+    }));
+    all.extend(fields!(Custody {
+        config => |s| custody(s).config.policy.epoch_limit = Some(3 * MINE),
+        next_nonce => |s| custody(s).next_nonce += 1,
+        proposals => |s| custody(s).proposals[0] = None,
+        spend_epoch => |s| custody(s).spend_epoch += 1,
+        spent => |s| custody(s).spent += 2,
+        spend_day => |s| custody(s).spend_day += 1,
+        day_spent => |s| custody(s).day_spent += 3,
+    }));
+    all.extend(fields!(Proposal {
+        nonce => |s| proposal(s).nonce += 1,
+        expires_ms => |s| proposal(s).expires_ms += 1,
+        action => |s| proposal(s).action = Action::Transfer {
+            asset: mine_kernel::AssetId::MINE,
+            to: a(3),
+            amount: MINE,
+        },
+        approvals => |s| proposal(s).approvals = 0,
+        cancellations => |s| proposal(s).cancellations = 1,
+        ready_ms => |s| proposal(s).ready_ms = None,
+    }));
+    all.extend(fields!(PendingUpgrade {
+        rules_version => |s| {
+            s.pending_upgrade = Some(PendingUpgrade {
+                rules_version: 3,
+                height: 500,
+                not_before_ms: 0,
+            });
+        },
+        not_before_ms => |s| {
+            s.pending_upgrade = Some(PendingUpgrade {
+                rules_version: 2,
+                height: 500,
+                not_before_ms: 123,
+            });
+        },
+        height => |s| {
+            s.pending_upgrade = Some(PendingUpgrade {
+                rules_version: 2,
+                height: 501,
+                not_before_ms: 0,
+            });
+        },
+    }));
+    all.extend(fields!(Market {
+        opens_at => |s| meme_market(s).opens_at += 1,
+        curve => |s| meme_market(s).curve = Curve::default(),
+        product_fees => |s| meme_market(s).product_fees += 1,
+        mine_fees => |s| meme_market(s).mine_fees += 1,
+        last_trade => |s| meme_market(s).last_trade = None,
+    }));
+    all.extend(fields!(Curve {
+        mine_reserve => |s| meme_market(s).curve.mine_reserve += 1,
+        meme_supply => |s| meme_market(s).curve.meme_supply += 1,
+    }));
+    all.extend(fields!(Trade {
+        side => |s| meme_trade(s).side = Side::Sell,
+        height => |s| meme_trade(s).height += 1,
+        mine => |s| meme_trade(s).mine += 1,
+        meme => |s| meme_trade(s).meme += 1,
+    }));
     all.extend(fields!(MmGuardState {
         window => |s| s.mm_guard.window += 1,
         window_used => |s| s.mm_guard.window_used += 1,
@@ -1176,6 +1851,8 @@ fn mutations() -> Vec<Mutation> {
         open_height => |s| art_rel(s).open_height += 1,
         paused => |s| art_rel(s).paused = !art_rel(s).paused,
         reveal_delay_blocks => |s| art_rel(s).reveal_delay_blocks += 1,
+        surplus_pool => |s| art_rel(s).surplus_pool += 1,
+        surplus_index_scaled => |s| art_rel(s).surplus_index_scaled += 1,
     }));
     all.extend(fields!(ArtToken {
         release_id => |s| art_tok(s).release_id += 1,
@@ -1188,6 +1865,7 @@ fn mutations() -> Vec<Mutation> {
         burn_height => |s| art_tok(s).burn_height += 1,
         burn_payout => |s| art_tok(s).burn_payout += 1,
         listed => |s| art_tok(s).listed = !art_tok(s).listed,
+        ask_mode => |s| art_tok(s).ask_mode = mine_kernel::art::ASK_MODE_CURVE_PLUS,
         ask_price => |s| art_tok(s).ask_price += 1,
         ask_height => |s| art_tok(s).ask_height += 1,
         ask_fee_bps => |s| art_tok(s).ask_fee_bps += 1,
@@ -1199,6 +1877,7 @@ fn mutations() -> Vec<Mutation> {
             }
         },
         reveal_height => |s| art_tok(s).reveal_height += 1,
+        mint_surplus_index_scaled => |s| art_tok(s).mint_surplus_index_scaled += 1,
     }));
     all.extend(fields!(ArtDependency {
         dep_id => |s| art_dep(s).dep_id += 1,
@@ -1243,6 +1922,8 @@ fn mutations() -> Vec<Mutation> {
         won => |s| biz_ledger(s).won += 1,
         paid => |s| biz_ledger(s).paid += 1,
         payables_in => |s| biz_ledger(s).payables_in += 1,
+        burned => |s| biz_ledger(s).burned += 1,
+        routed => |s| biz_ledger(s).routed += 1,
         issued => |s| biz_ledger(s).issued += 1,
         supply => |s| biz_ledger(s).supply += 1,
         index => |s| biz_ledger(s).index += 1,
@@ -1261,6 +1942,19 @@ fn mutations() -> Vec<Mutation> {
         gates => |s| biz_ledger(s).gates = None,
         pending_amend => |s| biz_ledger(s).pending_amend = Some((9, biz_manifest())),
         wind_down_epoch => |s| biz_ledger(s).wind_down_epoch = Some(9),
+        receipts_commitment => |s| biz_ledger(s).receipts_commitment[0] ^= 1,
+        matches_commitment => |s| biz_ledger(s).matches_commitment[0] ^= 1,
+        side_bucket => |s| biz_ledger(s).side_bucket += 1,
+        insolvent_since_ms => |s| biz_ledger(s).insolvent_since_ms = Some(99),
+        escrowed_payables => |s| biz_ledger(s).escrowed_payables.push((PAYEE, 5, 10)),
+        art_burn_unlocks => |s| biz_ledger(s).art_burn_unlocks.push((1, 2, 3, 4)),
+        fees_today => |s| biz_ledger(s).fees_today += 1,
+        trailing_daily_fees => |s| biz_ledger(s).trailing_daily_fees += 1,
+        ema7_daily_gross_wins => |s| biz_ledger(s).ema7_daily_gross_wins += 1,
+        ema30_daily_gross_wins => |s| biz_ledger(s).ema30_daily_gross_wins += 1,
+        ratcheted_lp_target => |s| biz_ledger(s).ratcheted_lp_target += 1,
+        solvent_streak_days => |s| biz_ledger(s).solvent_streak_days += 1,
+        activated_through_period => |s| biz_ledger(s).activated_through_period += 1,
     }));
     all.extend(fields!(PoolManifest {
         business_id => |s| biz_ledger(s).manifest.business_id = BusinessId(9),
@@ -1399,6 +2093,8 @@ fn mutations() -> Vec<Mutation> {
             q: 3,
             r: 4,
         }),
+        minted_day => |s| biz_holder(s).minted_day += 1,
+        minted_today => |s| biz_holder(s).minted_today += 1,
     }));
     all.extend(fields!(Receipt {
         key => |s| biz_receipt(s).key.activity += 1,
@@ -1512,10 +2208,21 @@ fn mutations() -> Vec<Mutation> {
         carry => |s| s.house.carry += 1,
         committed => |s| s.house.committed += 1,
         claimed => |s| s.house.claimed += 1,
+        burned => |s| s.house.burned += 1,
+        routed => |s| s.house.routed += 1,
         games => |s| s.house.games ^= 4,
         hour => |s| s.house.hour += 1,
         hour_profit => |s| s.house.hour_profit += 1,
         status => |s| s.house.status = VaultStatus::WindingDown,
+        solvent_streak_days => |s| s.house.solvent_streak_days += 1,
+        activated_through_day => |s| s.house.activated_through_day += 1,
+        side_bucket => |s| s.house.side_bucket += 1,
+        insolvent_since_ms => |s| s.house.insolvent_since_ms = Some(99),
+        fees_today => |s| s.house.fees_today += 1,
+        trailing_daily_fees => |s| s.house.trailing_daily_fees += 1,
+        ema7_daily_gross_wins => |s| s.house.ema7_daily_gross_wins += 1,
+        ema30_daily_gross_wins => |s| s.house.ema30_daily_gross_wins += 1,
+        ratcheted_lp_target => |s| s.house.ratcheted_lp_target += 1,
     }));
     all.extend(fields!(HouseRound {
         account => |s| house_round(s).account = a(30),
@@ -1599,6 +2306,8 @@ fn mutations() -> Vec<Mutation> {
         accrued => |s| edge(s).accrued += 1,
         accrued_frac => |s| edge(s).accrued_frac += 1,
         claimed => |s| edge(s).claimed += 1,
+        minted_day => |s| edge(s).minted_day += 1,
+        minted_today => |s| edge(s).minted_today += 1,
     }));
     all.extend(fields!(Forward {
         contract => |s| s.forward.contract += 1,
@@ -1629,6 +2338,10 @@ fn mutations() -> Vec<Mutation> {
         bank => |s| s.forward.bank.mine += 1,
         day_units => |s| s.forward.day_units += 1,
         day_mine => |s| s.forward.day_mine += 1,
+        day_twap_sum_hi => |s| s.forward.day_twap_sum_hi += 1,
+        day_twap_sum => |s| s.forward.day_twap_sum += 1,
+        day_twap_weight => |s| s.forward.day_twap_weight += 1,
+        day_twap_count => |s| s.forward.day_twap_count += 1,
         prices => |s| s.forward.prices[0] += 1,
         last_price => |s| s.forward.last_price += 1,
         last_floor => |s| s.forward.last_floor += 1,
@@ -1728,6 +2441,7 @@ fn mutations() -> Vec<Mutation> {
         open_shares => |s| account(s).open_shares += 1,
         embers => |s| account(s).embers += 1,
         credits => |s| account(s).credits += 1,
+        credits_day => |s| account(s).credits_day += 1,
         inviter => |s| account(s).inviter = None,
         born_day => |s| {
             account(s).born_day = 1;
@@ -1747,6 +2461,123 @@ fn mutations() -> Vec<Mutation> {
         lost_to_pool => |s| account(s).lost_to_pool += 1,
         won_from_pool => |s| account(s).won_from_pool += 1,
         repaid => |s| account(s).repaid += 1,
+        mining_days_mask => |s| account(s).mining_days_mask ^= 1,
+        mining_last_day => |s| account(s).mining_last_day += 1,
+        faucet_refills_total => |s| account(s).faucet_refills_total += 1,
+        verified_losses => |s| account(s).verified_losses += 1,
+        checked_mining_epochs => |s| account(s).checked_mining_epochs += 1,
+        mining_allowance => |s| account(s).mining_allowance += 1,
+        mining_allowance_min => |s| account(s).mining_allowance_min += 1,
+    }));
+    all.extend(fields!(VePool {
+        total_locked => |s| {
+            s.ve_pools.get_mut(&StakeToken::Mine).unwrap().total_locked += 1;
+        },
+        pending_fees => |s| {
+            s.ve_pools.get_mut(&StakeToken::Mine).unwrap().pending_fees += 1;
+        },
+        settled_fees => |s| {
+            s.ve_pools.get_mut(&StakeToken::Mine).unwrap().settled_fees += 1;
+        },
+        claimed_fees => |s| {
+            s.ve_pools.get_mut(&StakeToken::Mine).unwrap().claimed_fees += 1;
+        },
+        last_settled_epoch => |s| {
+            s.ve_pools.get_mut(&StakeToken::Mine).unwrap().last_settled_epoch += 1;
+        },
+        last_total_weight => |s| {
+            s.ve_pools.get_mut(&StakeToken::Mine).unwrap().last_total_weight += 1;
+        },
+        odd_to_mine => |s| {
+            let p = s.ve_pools.get_mut(&StakeToken::Mine).unwrap();
+            p.odd_to_mine = !p.odd_to_mine;
+        },
+        stream_reservoir => |s| {
+            s.ve_pools.get_mut(&StakeToken::Mine).unwrap().stream_reservoir += 1;
+        },
+        stream_per_epoch => |s| {
+            s.ve_pools.get_mut(&StakeToken::Mine).unwrap().stream_per_epoch += 1;
+        },
+        next_settle_epoch => |s| {
+            s.ve_pools.get_mut(&StakeToken::Mine).unwrap().next_settle_epoch += 1;
+        },
+        active_bias => |s| {
+            s.ve_pools.get_mut(&StakeToken::Mine).unwrap().active_bias[0] += 1;
+        },
+        active_slope => |s| {
+            s.ve_pools.get_mut(&StakeToken::Mine).unwrap().active_slope[0] += 1;
+        },
+        acc_r => |s| {
+            s.ve_pools.get_mut(&StakeToken::Mine).unwrap().acc_r[0] += 1;
+        },
+        acc_er => |s| {
+            s.ve_pools.get_mut(&StakeToken::Mine).unwrap().acc_er[0] += 1;
+        },
+        materialized_fees => |s| {
+            s.ve_pools.get_mut(&StakeToken::Mine).unwrap().materialized_fees += 1;
+        },
+    }));
+    all.extend(fields!(VeLock {
+        amount => |s| {
+            s.ve_locks.get_mut(&(StakeToken::Mine, a(1))).unwrap().amount += 1;
+        },
+        unlock_ms => |s| {
+            s.ve_locks.get_mut(&(StakeToken::Mine, a(1))).unwrap().unlock_ms += 1;
+        },
+        auto_extend => |s| {
+            let l = s.ve_locks.get_mut(&(StakeToken::Mine, a(1))).unwrap();
+            l.auto_extend = !l.auto_extend;
+        },
+        eligible_epoch => |s| {
+            s.ve_locks.get_mut(&(StakeToken::Mine, a(1))).unwrap().eligible_epoch += 1;
+        },
+        claimable_mine => |s| {
+            s.ve_locks.get_mut(&(StakeToken::Mine, a(1))).unwrap().claimable_mine += 1;
+        },
+        pending_amount => |s| {
+            s.ve_locks.get_mut(&(StakeToken::Mine, a(1))).unwrap().pending_amount += 1;
+        },
+        pending_eligible_epoch => |s| {
+            s.ve_locks.get_mut(&(StakeToken::Mine, a(1))).unwrap().pending_eligible_epoch += 1;
+        },
+        next_earn_epoch => |s| {
+            s.ve_locks.get_mut(&(StakeToken::Mine, a(1))).unwrap().next_earn_epoch += 1;
+        },
+        origin => |s| {
+            s.ve_locks.get_mut(&(StakeToken::Mine, a(1))).unwrap().origin =
+                mine_kernel::LockOrigin::LossClaim;
+        },
+        loss_claim_amount => |s| {
+            s.ve_locks.get_mut(&(StakeToken::Mine, a(1))).unwrap().loss_claim_amount += 1;
+        },
+    }));
+    all.extend(fields!(VeEpochDelta {
+        bias_add => |s| {
+            s.ve_epoch_deltas.get_mut(&(StakeToken::Mine, 4)).unwrap().bias_add[0] += 1;
+        },
+        bias_sub => |s| {
+            s.ve_epoch_deltas.get_mut(&(StakeToken::Mine, 4)).unwrap().bias_sub[0] += 1;
+        },
+        slope_add => |s| {
+            s.ve_epoch_deltas.get_mut(&(StakeToken::Mine, 4)).unwrap().slope_add[0] += 1;
+        },
+        slope_sub => |s| {
+            s.ve_epoch_deltas.get_mut(&(StakeToken::Mine, 4)).unwrap().slope_sub[0] += 1;
+        },
+        snapshot_refs => |s| {
+            s.ve_epoch_deltas.get_mut(&(StakeToken::Mine, 4)).unwrap().snapshot_refs += 1;
+        },
+    }));
+    all.extend(fields!(VeEpochSnapshot {
+        acc_r => |s| {
+            s.ve_epoch_snapshots.get_mut(&(StakeToken::Mine, 2)).unwrap().acc_r[0] += 1;
+        },
+        acc_er => |s| {
+            s.ve_epoch_snapshots.get_mut(&(StakeToken::Mine, 2)).unwrap().acc_er[0] += 1;
+        },
+        refs => |s| {
+            s.ve_epoch_snapshots.get_mut(&(StakeToken::Mine, 2)).unwrap().refs += 1;
+        },
     }));
     // The authoriser is the owner the account is named by, or its written owners with what
     // waits: both are in the leaf (`kcodec::keys`).
@@ -1956,6 +2787,10 @@ fn mutations() -> Vec<Mutation> {
         },
         Change::CreditKeepPpb(5),
         Change::BoostExtraBps(6),
+        Change::RulesUpgrade {
+            rules_version: 2,
+            height: 999,
+        },
     ] {
         all.push((
             "Notice::change, each kind",
@@ -1982,6 +2817,7 @@ fn every_field_of_the_kernels_state_changes_the_root_and_comes_back_from_the_byt
     for (name, change) in list {
         let mut changed = base.clone();
         change(&mut changed.kernel);
+        sync_derived_indices(&mut changed.kernel);
         assert_ne!(changed.kernel, base.kernel, "{name}: the change changes");
         assert_ne!(
             changed.rebuilt_root(),

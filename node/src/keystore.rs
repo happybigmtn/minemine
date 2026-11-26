@@ -59,6 +59,20 @@ fn hex_digit(c: u8) -> Option<u8> {
 /// The 32-byte key in a key file: the file's 32 bytes, or 64 hex digits with white space
 /// around them.
 pub fn read_key_file(path: &Path) -> io::Result<[u8; 32]> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(path)?.permissions().mode();
+        if mode & 0o077 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "{} is group/world-readable: a share sealing key must be mode 0600 or stricter",
+                    path.display()
+                ),
+            ));
+        }
+    }
     let bytes = fs::read(path)?;
     if let Ok(key) = <[u8; 32]>::try_from(bytes.as_slice()) {
         return Ok(key);
@@ -129,17 +143,21 @@ impl KeyStore {
         // for each write cannot plausibly repeat one under the same key.
         let mut nonce = [0u8; NONCE];
         fs::File::open("/dev/urandom")?.read_exact(&mut nonce)?;
-        let plain = share.encode();
+        let mut plain = share.encode().to_vec();
         let sealed = self
             .cipher
             .encrypt(
                 (&nonce).into(),
                 Payload {
-                    msg: plain.as_ref(),
+                    msg: plain.as_slice(),
                     aad: &self.aad(term),
                 },
             )
-            .map_err(|_| io::Error::other("the share could not be sealed"))?;
+            .map_err(|_| io::Error::other("the share could not be sealed"));
+        // Wipe plaintext share bytes before returning or propagating error.
+        plain.fill(0);
+        std::hint::black_box(&plain);
+        let sealed = sealed?;
         let path = self.path(term);
         let tmp = path.with_extension("tmp");
         let mut options = fs::OpenOptions::new();
@@ -164,7 +182,7 @@ impl KeyStore {
         let bytes = fs::read(self.path(term)).ok()?;
         let rest = bytes.strip_prefix(MAGIC)?;
         let (nonce, sealed) = rest.split_first_chunk::<NONCE>()?;
-        let plain = self
+        let mut plain = self
             .cipher
             .decrypt(
                 nonce.into(),
@@ -174,7 +192,10 @@ impl KeyStore {
                 },
             )
             .ok()?;
-        dec::<Share>(&plain)
+        let decoded = dec::<Share>(&plain);
+        plain.fill(0);
+        std::hint::black_box(&plain);
+        decoded
     }
 
     /// Every share that opens, by term, and the terms whose file is there and does not open:

@@ -10,7 +10,8 @@ use mine_kernel::{AccountId, GameId, Lobby};
 pub struct TierRules {
     /// The time between two ticks of the tier's lobby; zero at the lowest tier, which has none.
     pub tick_ms: i64,
-    /// Whether a round's value is put through the delay before it becomes the seed.
+    /// Legacy flag retained for wire/JSON compatibility. Active rounds always deliver directly
+    /// from the `view + 1` threshold BLS VRF seed and never stall on `HashDelay`.
     pub delay: bool,
     /// How long each part of a round lasts.
     pub timing: Timing,
@@ -83,12 +84,15 @@ impl Rules {
             tiers: vec![
                 tier(0, false, quick),
                 tier(60_000, false, quick),
-                tier(120_000, true, slow),
-                tier(300_000, true, slow),
+                tier(120_000, false, slow),
+                tier(300_000, false, slow),
             ],
+            // A batched table seats between six and ten, and never more than its game plays:
+            // eight at the eight-seat games, six at the six-seat RAKE games, ten at ten-seat
+            // Hold'em (D-420; `Tables::seating_for`).
             seating: SeatingRules {
                 min_seats: 6,
-                max_seats: 8,
+                max_seats: 10,
                 band_from: 12,
             },
             window_ms: 750,

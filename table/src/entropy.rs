@@ -9,9 +9,9 @@
 //! - the check of one link against the last one seen ([`Links::open`]);
 //! - the mix of every seat's link, or a fixed marker where one is missing, with the actions as
 //!   they stood at the close and the chain's seed ([`mix`]);
-//! - a delay with a proof, for the tiers that take one ([`Delay`]). [`HashDelay`] stands in for
-//!   the 3.37 million squarings: it is sequential, and it is **not** succinctly verifiable, so a
-//!   validator checks a result by having computed it too.
+//! - a legacy delay interface ([`Delay`], [`HashDelay`]) kept as a no-op for wire/node
+//!   compatibility: active table rounds deliver directly from the `view + 1` threshold BLS VRF
+//!   seed without stalling on non-succinct iterated Keccak.
 use mine_core::{keccak256, Hash};
 
 /// How many links a chain has. A heat may open at most this many times.
@@ -166,28 +166,29 @@ pub struct DelayOutput {
     pub proof: Vec<u8>,
 }
 
-/// The stand-in delay: the input hashed `steps` times in a row. It cannot be done in parallel,
-/// and it can only be checked by doing it again.
+/// Deprecated no-op stand-in delay kept for API compatibility. Active table rounds no longer
+/// stall on non-succinct iterated Keccak (`view + 1` threshold BLS VRF seed eliminates
+/// last-revealer bias without per-validator CPU DoS).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HashDelay {
-    /// How many hashes.
+    /// Retained for config compatibility; ignored (no Keccak loop is executed).
     pub steps: u32,
 }
 
 impl Delay for HashDelay {
     fn eval(&self, input: &Hash) -> DelayOutput {
         DelayOutput {
-            value: hashed(*input, self.steps),
+            value: *input,
             proof: Vec::new(),
         }
     }
 
     fn verify(&self, input: &Hash, output: &DelayOutput) -> bool {
-        output.proof.is_empty() && hashed(*input, self.steps) == output.value
+        output.proof.is_empty() && output.value == *input
     }
 
     fn name(&self) -> &'static str {
-        "stand-in: iterated keccak256, checked by recomputing"
+        "no-op: delay removed; view + 1 threshold BLS VRF seed"
     }
 }
 
@@ -275,9 +276,11 @@ mod tests {
 
     #[test]
     fn the_stand_in_delay_checks_only_its_own_answer() {
-        let delay = HashDelay { steps: 1000 };
+        // Even with a large `steps` count, HashDelay is a zero-work no-op (no 200k-Keccak DoS).
+        let delay = HashDelay { steps: 200_000 };
         let x = secret(20);
         let out = delay.eval(&x);
+        assert_eq!(out.value, x);
         assert!(delay.verify(&x, &out));
         assert!(!delay.verify(&secret(21), &out));
         let mut wrong = out.clone();

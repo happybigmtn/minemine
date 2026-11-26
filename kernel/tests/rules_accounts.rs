@@ -31,7 +31,7 @@ fn genesis_is_the_pool_the_bank_and_the_unpaid_embers_and_nothing_else() {
             (0, 0, 0, 0)
         );
     }
-    assert_eq!(s.rule, [0; 14]);
+    assert_eq!(s.rule, [0; 17]);
     assert!(s.holds.is_empty() && s.tables.is_empty() && s.sessions.is_empty());
     assert!(s.stakes.is_empty() && s.waiting.is_empty() && s.batch.is_empty());
     assert_eq!((s.revenue.mine_today, s.revenue.embers_today), (0, 0));
@@ -320,17 +320,18 @@ fn the_faucet_is_shut_until_its_account_first_holds_its_opening_balance() {
     c.refuse_tx(faucet_operator(), grant(u(9), false), Refusal::FaucetShut);
     c.mine(&[(fleet(0), ALL_MINUTES)]);
     c.run(faucet_operator(), grant(u(9), false));
-    assert_eq!(c.bound_of(u(9)), 20 * MINE);
+    assert_eq!(c.mine_of(u(9)), 20 * MINE);
+    assert_eq!(c.bound_of(u(9)), 0);
 }
 
 #[test]
-fn a_first_grant_is_twenty_bound_mine_from_the_faucets_account_once_an_account() {
+fn a_first_grant_is_twenty_unrestricted_mine_from_the_faucets_account_once_an_account() {
     let mut c = Chain::settled();
     c.open_tables();
     let effects = c.run(faucet_operator(), grant(u(9), false));
     assert_eq!(effects, vec![]);
     let made = &c.s.accounts[&u(9)];
-    assert_eq!((made.mine, made.bound, made.granted), (0, 20 * MINE, true));
+    assert_eq!((made.mine, made.bound, made.granted), (20 * MINE, 0, true));
     assert_eq!(c.rule(RuleAccount::Faucet), 148_400 * MINE - 20 * MINE);
     assert_eq!(c.s.budgets.first_grants, 1);
     c.refuse_tx(
@@ -345,11 +346,11 @@ fn a_first_grant_is_twenty_bound_mine_from_the_faucets_account_once_an_account()
         grant(u(9), false),
         Refusal::AlreadyGranted,
     );
-    assert_eq!(c.bound_of(u(9)), 20 * MINE);
+    assert_eq!(c.mine_of(u(9)), 20 * MINE);
 }
 
 #[test]
-fn a_daily_light_is_two_bound_mine_once_a_day_to_an_account_that_had_its_first_grant() {
+fn a_daily_light_is_two_unrestricted_mine_once_a_day_to_an_account_that_had_its_first_grant() {
     let mut c = Chain::settled();
     c.open_tables();
     // No light before a first grant.
@@ -361,7 +362,7 @@ fn a_daily_light_is_two_bound_mine_once_a_day_to_an_account_that_had_its_first_g
     c.run(faucet_operator(), grant(u(9), false));
     let faucet = c.rule(RuleAccount::Faucet);
     c.run(faucet_operator(), grant(u(9), true));
-    assert_eq!(c.bound_of(u(9)), 22 * MINE);
+    assert_eq!(c.mine_of(u(9)), 22 * MINE);
     assert_eq!(c.rule(RuleAccount::Faucet), faucet - 2 * MINE);
     assert_eq!(c.s.budgets.lights, 1);
     c.refuse_tx(
@@ -378,8 +379,8 @@ fn a_daily_light_is_two_bound_mine_once_a_day_to_an_account_that_had_its_first_g
     );
     c.after(1, vec![]);
     c.run(faucet_operator(), grant(u(9), true));
-    assert_eq!(c.bound_of(u(9)), 24 * MINE);
-    assert_eq!(c.mine_of(u(9)), 0);
+    assert_eq!(c.mine_of(u(9)), 24 * MINE);
+    assert_eq!(c.bound_of(u(9)), 0);
 }
 
 #[test]
@@ -412,9 +413,60 @@ fn the_faucet_is_shut_for_the_day_once_the_days_grants_are_made() {
     c.run(faucet_operator(), grant(u(9), false));
     c.run(faucet_operator(), grant(u(8), true));
     assert_eq!(
-        (c.bound_of(u(7)), c.bound_of(u(8)), c.bound_of(u(9))),
+        (c.mine_of(u(7)), c.mine_of(u(8)), c.mine_of(u(9))),
         (22 * MINE, 22 * MINE, 20 * MINE)
     );
+}
+
+#[test]
+fn a_fresh_starter_grant_can_be_used_across_edge_swap_and_staking() {
+    let mut p = settled();
+    p.house.allocation = 1_000_000 * MINE;
+    let mut c = Chain::new(p);
+    c.open_tables();
+    c.open_staking();
+    c.fund(&[(u(1), 1)]);
+    c.run(faucet_operator(), grant(u(9), false));
+    assert_eq!((c.mine_of(u(9)), c.bound_of(u(9))), (20 * MINE, 0));
+
+    // Immediately usable at EDGE (HouseBet) with zero `Insufficient` refusal.
+    let round = c.s.house.next_round;
+    c.run(
+        u(9),
+        TxBody::HouseBet {
+            hand: None,
+            round,
+            game: mine_kernel::GameId(100),
+            stake: 2 * MINE,
+            most_stake: 2 * MINE,
+            max_profit: 2 * MINE,
+            cost: 2 * MINE / 20,
+            cost_frac: 0,
+            long: false,
+            shared: None,
+            returns: Vec::new(),
+            feed: 0,
+        },
+    );
+    assert_eq!(c.mine_of(u(9)), 18 * MINE);
+
+    // Immediately usable in SWAP (`TxBody::Swap`), staking (`TxBody::Stake`), and transfers.
+    c.run(u(9), swap(Asset::Mine, 3 * MINE, 0));
+    assert!(c.embers_of(u(9)) > 0);
+    assert_eq!(c.mine_of(u(9)), 15 * MINE);
+
+    c.run(
+        u(9),
+        TxBody::Stake {
+            amount: 5 * MINE,
+            months: 0,
+        },
+    );
+    assert_eq!(c.staked_of(u(9)), 5 * MINE);
+    assert_eq!(c.mine_of(u(9)), 10 * MINE);
+
+    c.run(u(9), transfer(u(1), 2 * MINE));
+    assert_eq!(c.mine_of(u(9)), 8 * MINE);
 }
 
 #[test]
@@ -423,6 +475,11 @@ fn bound_mine_can_only_become_a_buy_in_at_the_public_lowest_tier() {
     c.open_tables();
     c.fund(&[(u(1), 1)]);
     c.run(faucet_operator(), grant(u(9), false));
+    {
+        let acct = c.s.accounts.get_mut(&u(9)).unwrap();
+        acct.bound += acct.mine;
+        acct.mine = 0;
+    }
     // It cannot be sent, invited with, swapped, set aside for a key, or left to wait.
     c.refuse_tx(u(9), transfer(u(1), MINE), Refusal::Insufficient);
     c.refuse_tx(
@@ -475,6 +532,11 @@ fn bound_mine_cannot_be_staked() {
     let mut c = Chain::settled();
     c.open_tables();
     c.run(faucet_operator(), grant(u(9), false));
+    {
+        let acct = c.s.accounts.get_mut(&u(9)).unwrap();
+        acct.bound += acct.mine;
+        acct.mine = 0;
+    }
     c.open_staking();
     c.refuse_tx(
         u(9),
@@ -492,6 +554,11 @@ fn what_a_bound_buy_in_wins_is_ordinary_mine() {
     c.open_tables();
     c.fund(&[(u(1), 1)]);
     c.run(faucet_operator(), grant(u(9), false));
+    {
+        let acct = c.s.accounts.get_mut(&u(9)).unwrap();
+        acct.bound += acct.mine;
+        acct.mine = 0;
+    }
     c.seat(0, 1, LOWEST, &[u(9), u(1)]);
     // 2 MINE in the pool; 98% of it is paid.
     c.settle(0, vec![196 * MINE / 100, 0]);
@@ -920,7 +987,7 @@ fn an_accounts_allowance_grows_with_the_mine_it_has_at_stake_as_the_hour_began()
         },
     );
     let held = c.s.accounts.get(&u(1)).unwrap().clone();
-    assert!(held.mine > 10 * MINE && held.bound > 0 && held.fresh == 0);
+    assert!(held.mine > 10 * MINE && held.granted && held.fresh == 0);
     assert_eq!(c.s.allowance_of(&u(1)), base);
     // Ordinary MINE counts, one transaction for each ten: mined MINE among it, from the hour
     // after it came in.

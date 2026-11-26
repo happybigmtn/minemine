@@ -17,10 +17,13 @@ use mine_node::{
     describe,
     exec::Genesis,
     tree::Proof,
-    types::{dec, Block, Digest, Key, Scheme, CONSENSUS_NAMESPACE},
+    types::{consensus_namespace_for, dec, Block, BlockHeader, Digest, Key, Scheme},
 };
 use mine_registry::{Handoff, HandoffError, KeyChain};
-use rand::{rngs::StdRng, SeedableRng};
+use rand::{
+    rngs::{StdRng, SysRng},
+    SeedableRng,
+};
 use std::collections::BTreeMap;
 
 /// Why the light client refused something.
@@ -137,12 +140,16 @@ pub struct Light {
     verifiers: BTreeMap<u64, Scheme>,
     /// State roots of verified blocks, by height.
     roots: BTreeMap<u64, Hash>,
+    /// Events roots of verified blocks, by height (`BlockHeader.events_root`).
+    events_roots: BTreeMap<u64, Hash>,
+    /// Outbox roots of verified blocks, by height (`BlockHeader.outbox_root`).
+    outbox_roots: BTreeMap<u64, Hash>,
     /// Digests of verified blocks, by height.
     digests: BTreeMap<u64, Digest>,
     /// Times of verified blocks, by height: a figure worked out at a proven height takes its
     /// clock from here, never from a gateway's word or the device's clock.
     times: BTreeMap<u64, u64>,
-    held: BTreeMap<Digest, Block>,
+    held: BTreeMap<Digest, BlockHeader>,
     rng: StdRng,
     /// Certificates checked.
     pub certificates: u64,
@@ -160,10 +167,13 @@ impl Light {
             keys: KeyChain::new(chain.config.chain_id, first.key.clone(), first.set.clone()),
             verifiers: BTreeMap::new(),
             roots: BTreeMap::new(),
+            events_roots: BTreeMap::new(),
+            outbox_roots: BTreeMap::new(),
             digests: BTreeMap::new(),
             times: BTreeMap::new(),
             held: BTreeMap::new(),
-            rng: StdRng::seed_from_u64(1),
+            rng: StdRng::try_from_rng(&mut SysRng)
+                .map_err(|e| format!("OS CSPRNG unavailable: {e}"))?,
             certificates: 0,
         })
     }
@@ -177,10 +187,12 @@ impl Light {
             keys: KeyChain::new(anchor.chain_id, anchor.key.clone(), anchor.set.clone()),
             verifiers: BTreeMap::new(),
             roots: BTreeMap::new(),
+            events_roots: BTreeMap::new(),
+            outbox_roots: BTreeMap::new(),
             digests: BTreeMap::new(),
             times: BTreeMap::new(),
             held: BTreeMap::new(),
-            rng: StdRng::seed_from_u64(1),
+            rng: StdRng::try_from_rng(&mut SysRng).expect("OS CSPRNG is available"),
             certificates: 0,
         }
     }
@@ -233,6 +245,16 @@ impl Light {
         self.roots.get(&height).copied()
     }
 
+    /// The verified events root at a height.
+    pub fn events_root_at(&self, height: u64) -> Option<Hash> {
+        self.events_roots.get(&height).copied()
+    }
+
+    /// The verified outbox root at a height.
+    pub fn outbox_root_at(&self, height: u64) -> Option<Hash> {
+        self.outbox_roots.get(&height).copied()
+    }
+
     /// The time of the verified block at a height.
     pub fn time_at(&self, height: u64) -> Option<u64> {
         self.times.get(&height).copied()
@@ -257,18 +279,40 @@ impl Light {
         if let std::collections::btree_map::Entry::Vacant(slot) = self.verifiers.entry(term) {
             let identity = dec::<<MinSig as Variant>::Public>(key)
                 .ok_or(LightError::NoKeyForHeight(height))?;
-            slot.insert(Scheme::certificate_verifier(CONSENSUS_NAMESPACE, identity));
+            let ns = consensus_namespace_for(&self.chain_id);
+            slot.insert(Scheme::certificate_verifier(&ns, identity));
         }
         Ok((term, &self.verifiers[&term]))
+    }
+
+    /// Take a compact 300-byte [`BlockHeader`] v1 with its finality certificate (if present).
+    pub fn header(
+        &mut self,
+        header: &[u8],
+        certificate: Option<&[u8]>,
+    ) -> Result<Seen, LightError> {
+        let header = BlockHeader::decode(header).ok_or(LightError::NotABlock)?;
+        self.accept_header(header, certificate)
     }
 
     /// Take a block as a gateway streamed it, with its certificate if it has one.
     pub fn block(&mut self, block: &[u8], certificate: Option<&[u8]>) -> Result<Seen, LightError> {
         let block = Block::decode(block).ok_or(LightError::NotABlock)?;
-        let digest = block.digest();
+        self.accept_header(block.header(), certificate)
+    }
+
+    fn accept_header(
+        &mut self,
+        header: BlockHeader,
+        certificate: Option<&[u8]>,
+    ) -> Result<Seen, LightError> {
+        if header.chain_id != self.chain_id {
+            return Err(LightError::CertificateForAnother);
+        }
+        let digest = header.digest();
         let Some(certificate) = certificate else {
             if self.held.len() < 256 {
-                self.held.insert(digest, block);
+                self.held.insert(digest, header);
             }
             return Ok(Seen::Held);
         };
@@ -276,15 +320,15 @@ impl Light {
             dec::<Finalization<Scheme, Digest>>(certificate).ok_or(LightError::NotACertificate)?;
         let round = finalization.proposal.round;
         if finalization.proposal.payload != digest
-            || round.epoch().get() != block.term
-            || round.view().get() != block.view
+            || round.epoch().get() != header.term
+            || round.view().get() != header.view
         {
             return Err(LightError::CertificateForAnother);
         }
         // The key is the one the chain of handoffs gives the block's height, whatever term the
         // block claims: a block of an old term's key above that term's last height is refused.
-        let (term, verifier) = self.verifier(block.height)?;
-        if term != block.term {
+        let (term, verifier) = self.verifier(header.height)?;
+        if term != header.term {
             return Err(LightError::WrongTerm);
         }
         let verifier = verifier.clone();
@@ -292,23 +336,31 @@ impl Light {
             return Err(LightError::BadCertificate);
         }
         self.certificates += 1;
-        // The block is final, and so is every held block it descends from.
-        let mut heights = vec![block.height];
-        self.roots.insert(block.height, block.state_root);
-        self.digests.insert(block.height, digest);
-        self.times.insert(block.height, block.timestamp);
-        let mut parent = block.parent;
+        // The header is final, and so is every held header it descends from.
+        let mut heights = vec![header.height];
+        self.roots.insert(header.height, header.state_root);
+        self.events_roots.insert(header.height, header.events_root);
+        self.outbox_roots.insert(header.height, header.outbox_root);
+        self.digests.insert(header.height, digest);
+        self.times.insert(header.height, header.timestamp);
+        let mut parent = header.parent;
         while let Some(ancestor) = self.held.remove(&parent) {
             heights.push(ancestor.height);
             self.roots.insert(ancestor.height, ancestor.state_root);
+            self.events_roots
+                .insert(ancestor.height, ancestor.events_root);
+            self.outbox_roots
+                .insert(ancestor.height, ancestor.outbox_root);
             self.digests.insert(ancestor.height, parent);
             self.times.insert(ancestor.height, ancestor.timestamp);
             parent = ancestor.parent;
         }
-        let newest = block.height;
+        let newest = header.height;
         self.held.retain(|_, b| b.height > newest);
         while self.roots.len() > 4_096 {
             self.roots.pop_first();
+            self.events_roots.pop_first();
+            self.outbox_roots.pop_first();
             self.digests.pop_first();
             self.times.pop_first();
         }

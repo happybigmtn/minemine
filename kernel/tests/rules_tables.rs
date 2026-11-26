@@ -166,6 +166,11 @@ fn a_bound_buy_in_released_or_left_returns_as_bound_mine() {
             daily: false,
         },
     );
+    {
+        let acct = c.s.accounts.get_mut(&u(9)).unwrap();
+        acct.bound += acct.mine;
+        acct.mine = 0;
+    }
     c.run(u(9), enter(LOWEST));
     assert_eq!((c.mine_of(u(9)), c.bound_of(u(9))), (0, 19 * MINE));
     c.run(u(9), leave(LOWEST));
@@ -490,6 +495,11 @@ fn a_fault_with_no_round_completed_returns_every_buy_in_in_full_and_suspends_the
             daily: false,
         },
     );
+    {
+        let acct = c.s.accounts.get_mut(&u(9)).unwrap();
+        acct.bound += acct.mine;
+        acct.mine = 0;
+    }
     c.seat(0, 42, LOWEST, &[u(9), u(1), u(2)]);
     assert_eq!((c.mine_of(u(9)), c.bound_of(u(9))), (0, 19 * MINE));
     let (burned, places) = (c.s.supply.burned, c.rule(RuleAccount::Places));
@@ -668,11 +678,11 @@ fn rake_credits_lose_a_fixed_part_each_day() {
     // One day: 998,102,795 parts in a billion are kept.
     c.goto(1, 0, vec![]);
     assert_eq!(c.credits_of(u(1)), 9_981_027_950_000_000_000);
-    // Two more days in one step: the same part twice, 996,209,189 in a billion of what was left.
+    // Three total days of lazy decay from day 0: 998_102_795^3 / 1e18 = 994_319_175 in a billion.
     c.goto(3, 0, vec![]);
     assert_eq!(
         c.credits_of(u(1)),
-        9_981_027_950_000_000_000u128 * 996_209_189 / 1_000_000_000
+        10 * MINE * 994_319_175 / 1_000_000_000
     );
     assert_eq!(c.credits_of(u(1)), c.credits_of(u(2)));
 }

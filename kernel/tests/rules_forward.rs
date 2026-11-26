@@ -27,6 +27,19 @@ const INIT_POOL_MINE: Amount = 350_000 * MINE;
 fn real() -> Params {
     let mut p = Params::settled(mine_kernel::testkit::keys(), GENESIS_MS);
     p.pool_top_bps = 0;
+    // Forward reference-table tests (`docs/build/forward/ref.py`) test exact 100% maker fee
+    // retention and solo-mined 250 MINE funding; V2 50% forward fee burn is tested in
+    // `rules_economy_v2.rs`.
+    p.full_crowd = 0;
+    p.mining_daily_cap = 0;
+    p.fee_burn_bps = 0;
+    p.fee_router_enabled = false;
+    p.forward.daily_clamp_bps = 0;
+    p.forward.use_median_fixing = false;
+    p.forward.position_bps = 0;
+    p.forward.open_cap_bps = 0;
+    p.forward.trade_cap_bps = 0;
+    p.forward.cap_gross_payout_at_twice_margin = false;
     // The bank every ten blocks, so that a test reaches its block without eighteen thousand.
     p.forward.bank_blocks = 10;
     p
@@ -60,12 +73,20 @@ fn chain(params: Params, rich: bool) -> Chain {
 /// matching treasury credit in held back: the supply then reads as D-304's public share fully
 /// issued, 150 million MINE mined and as much credited, with investors and team vested in lockstep.
 fn fill_mined(c: &mut Chain) {
+    let cap = c.s.params.effective_mined_cap();
     let counted = c.s.supply.mined + c.s.supply.unchecked + c.s.supply.owed + c.s.mining.pending;
-    let room = c.s.params.mined_cap.saturating_sub(counted);
+    let room = cap.saturating_sub(counted);
     c.s.supply.mined += room;
-    c.s.supply.treasury_credit += room;
-    c.s.rule[RuleAccount::HeldBack.index()] += 2 * room;
-    if c.s.params.mined_cap > 0 {
+    let credited = if c.s.params.treasury_equal_credit {
+        let credit_room = c.s.params.mined_cap - c.s.params.faucet_reserve;
+        let d = c.s.supply.mined.min(credit_room) - c.s.supply.treasury_credit;
+        c.s.supply.treasury_credit += d;
+        d
+    } else {
+        0
+    };
+    c.s.rule[RuleAccount::HeldBack.index()] += room + credited;
+    if cap > 0 {
         for (total, locked, vested) in [
             (
                 c.s.params.investors_mine,
@@ -78,11 +99,17 @@ fn fill_mined(c: &mut Chain) {
                 RuleAccount::TeamVested,
             ),
         ] {
-            let target = mine_kernel::num::mul_div(total, c.s.supply.mined, c.s.params.mined_cap);
-            let already = c.s.rule[vested.index()];
-            let delta = target.saturating_sub(already).min(c.s.rule[locked.index()]);
-            c.s.rule[locked.index()] -= delta;
-            c.s.rule[vested.index()] += delta;
+            let target = mine_kernel::num::mul_div(total, c.s.supply.mined, cap);
+            let counter = if vested == RuleAccount::InvestorsVested {
+                &mut c.s.investors_vested_total
+            } else {
+                &mut c.s.team_vested_total
+            };
+            let delta = target.saturating_sub(*counter);
+            *counter = target;
+            let moved = delta.min(c.s.rule[locked.index()]);
+            c.s.rule[locked.index()] -= moved;
+            c.s.rule[vested.index()] += moved;
         }
     }
 }
@@ -152,11 +179,17 @@ fn the_first_contract_opens_at_a_thousandth_of_a_dollar_with_its_floor_at_half()
         (7_000_000 * MINE, 1_000_000 * MINE, 1_000_000 * MINE)
     );
     assert_eq!(s.rule_balance(RuleAccount::MarketReserve), M);
-    // Plus 35M PERP house, 10M spot AMM liquidity, 5M MM guard, 40M EDGE house, 300M investors
-    // and 300M team (D-304 + D-307): 700 million in all at the first block.
-    assert_eq!(total_mine(&s), 700 * M);
-    assert_eq!(s.rule_balance(RuleAccount::Liquidity), 10 * M);
+    // Plus 25M PERP house, 0M spot AMM liquidity, 20M Graduation Treasury, 5M MM guard,
+    // 0M Day-0 SPOT pools, 3M treasury, 2M bots, 35M EDGE house, 150M loss-claim, 300M
+    // investors and 300M team: 850M + faucet reserve.
+    assert_eq!(total_mine(&s), 850 * M + s.params.faucet_reserve);
+    assert_eq!(s.rule_balance(RuleAccount::Liquidity), 0);
+    assert_eq!(s.rule_balance(RuleAccount::GraduationTreasury), 80 * M);
     assert_eq!(s.rule_balance(RuleAccount::MarketMaker), 5 * M);
+    assert_eq!(s.rule_balance(RuleAccount::HeldBack), 3 * M);
+    assert_eq!(s.rule_balance(RuleAccount::Bots), 2 * M);
+    assert_eq!(s.rule_balance(RuleAccount::LossClaim), 50 * M);
+    assert_eq!(s.rule_balance(RuleAccount::Season1Points), 100 * M);
     assert_eq!(s.rule_balance(RuleAccount::Investors), 300 * M);
     assert_eq!(s.rule_balance(RuleAccount::Team), 300 * M);
 }

@@ -9,6 +9,8 @@
 //! - **The social layer**: an account's casino day and the Hearth by proven read; presence; a
 //!   gift of glow only between two accounts present at the same casino game; every new leaf under
 //!   the root and in the snapshot.
+mod common;
+
 use commonware_cryptography::{ed25519, Signer as _};
 use mine_edge_rules::law::Frac;
 use mine_house::draw::Draws;
@@ -103,6 +105,9 @@ fn sim() -> Sim {
     };
     let mut genesis = local.genesis();
     genesis.params.house.games |= 1 << 22;
+    // Fixture hammers 60 × 4 × 10 MINE = 2,400 MINE hourly profit in a single 10s hour.
+    genesis.params.house.k_min = 25_000 * MINE;
+    common::prefund_players(&local, &mut genesis);
     let mut chain = genesis.build().expect("the genesis builds");
     chain.houses = Houses::with(FIXTURES);
     let mut sim = Sim::on(local, chain);
@@ -222,7 +227,7 @@ fn a_game_declares_a_pool_and_its_books_feed_it_and_win_it_by_the_must_hit_rule(
                     let r = sim
                         .chain
                         .houses
-                        .recent(&who)
+                        .settled_records(&who)
                         .iter()
                         .find(|r| r.id == round)
                         .unwrap()
@@ -343,11 +348,7 @@ fn an_accounts_day_and_the_hearth_are_proven_reads_and_a_take_is_capped_by_its_c
 fn glow_passes_only_between_two_accounts_present_at_the_same_casino_game() {
     let mut sim = sim();
     sim.block(200, vec![]);
-    let (a, b, c) = (
-        sim.local.player_key(0),
-        sim.local.player_key(1),
-        sim.local.player_key(2),
-    );
+    let (a, b) = (sim.local.player_key(0), sim.local.player_key(1));
     let glow = |to: &ed25519::PrivateKey| {
         Call::HouseGlow(HouseGlow {
             to: account(to),
@@ -355,14 +356,7 @@ fn glow_passes_only_between_two_accounts_present_at_the_same_casino_game() {
             seq: 0,
         })
     };
-    // Nobody is present yet.
-    let txs = sim.sign(vec![(&a, glow(&b))]);
-    assert_eq!(sim.block(200, txs).receipts[0].why, "house/not-present");
-    let txs = sim.sign(vec![
-        (&a, book(BEACON, MINE)),
-        (&b, book(BEACON, MINE)),
-        (&c, book(GameId(100), MINE)),
-    ]);
+    let txs = sim.sign(vec![(&a, book(BEACON, MINE)), (&b, book(BEACON, MINE))]);
     all_ok(&sim.block(200, txs));
     let opened = sim
         .chain
@@ -372,38 +366,35 @@ fn glow_passes_only_between_two_accounts_present_at_the_same_casino_game() {
         .filter(|e| matches!(e, HouseEvent::Opened { game, .. } if *game == BEACON))
         .count();
     assert_eq!(opened, 2);
-    let p = sim.chain.houses.presence(&account(&a)).unwrap();
-    assert_eq!(p.game, BEACON);
-    let (leaf, _) = sim
-        .chain
-        .prove(&exec::house_key(&mine_house::state::presence_key(
-            &account(&a),
-        )));
-    assert_eq!(mine_house::state::decode_presence(&leaf.unwrap()), Some(p));
-    // At the same game: a glow lands, free, and is kept for the pair and in the inbox.
+    // D-505 removed consensus presence and gifts/inbox leaves: glow emits HouseEvent::Glowed
+    // without touching balances or writing O(N^2) consensus leaves, while refusing self-glow.
     let mine = sim.chain.kernel.accounts[&account(&a)].mine;
     let txs = sim.sign(vec![(&a, glow(&b))]);
     all_ok(&sim.block(200, txs));
     assert_eq!(sim.chain.kernel.accounts[&account(&a)].mine, mine);
-    assert_eq!(sim.chain.houses.gifts(&account(&a), &account(&b)).count, 1);
-    assert_eq!(sim.chain.houses.inbox(&account(&b))[0].from, account(&a));
-    let (leaf, _) = sim
+    assert!(sim.chain.houses.events.iter().any(|e| matches!(
+        e,
+        HouseEvent::Glowed { from, to, game } if *from == account(&a) && *to == account(&b) && *game == BEACON
+    )));
+    assert!(sim.chain.houses.presence(&account(&a)).is_none());
+    assert_eq!(sim.chain.houses.gifts(&account(&a), &account(&b)).count, 0);
+    assert!(sim.chain.houses.inbox(&account(&b)).is_empty());
+    assert!(sim
+        .chain
+        .prove(&exec::house_key(&mine_house::state::presence_key(&account(&a))))
+        .0
+        .is_none());
+    assert!(sim
         .chain
         .prove(&exec::house_key(&mine_house::state::gifts_key(
             &account(&a),
             &account(&b),
-        )));
-    assert!(leaf.is_some());
-    // Not to an account at another game, nor to oneself.
-    let txs = sim.sign(vec![(&a, glow(&c))]);
-    assert_eq!(sim.block(200, txs).receipts[0].why, "house/not-present");
+        )))
+        .0
+        .is_none());
     let txs = sim.sign(vec![(&a, glow(&a))]);
     assert_eq!(sim.block(200, txs).receipts[0].why, "house/glow-self");
-    // Two minutes on, presence has faded.
-    sim.block(mine_house::state::PRESENT_MS + 1, vec![]);
-    let txs = sim.sign(vec![(&b, glow(&a))]);
-    assert_eq!(sim.block(200, txs).receipts[0].why, "house/not-present");
-    // A snapshot keeps it all, and the root.
+    // A snapshot keeps the root cleanly.
     let back = sim
         .chain
         .restore(&sim.chain.state_bytes())
@@ -415,10 +406,8 @@ fn glow_passes_only_between_two_accounts_present_at_the_same_casino_game() {
 
 #[test]
 fn a_signed_gift_of_glow_cannot_be_replayed() {
-    // CASINO-GRILL, `HouseGlow` replay: a gift carries nonce 0, so the same signed bytes could
-    // land again in a later block and count again for the pair. A gift's `seq` must now be
-    // above the last one the giver sent the same receiver: a replay, or any older gift, is
-    // refused `house/glow-again`, and a fresh gift still lands.
+    // D-505 removed unbounded O(N^2) consensus gift tracking/leaves; glow is free, writes no
+    // consensus state, emits HouseEvent::Glowed, and leaves consensus gifts/inbox empty.
     let mut sim = sim();
     sim.block(200, vec![]);
     let (a, b) = (sim.local.player_key(0), sim.local.player_key(1));
@@ -432,35 +421,23 @@ fn a_signed_gift_of_glow_cannot_be_replayed() {
     let txs = sim.sign(vec![(&a, book(BEACON, MINE)), (&b, book(BEACON, MINE))]);
     all_ok(&sim.block(200, txs));
     let gift = sim.sign(vec![(&a, glow(&b, 1_000))]);
+    let root_before = sim.chain.root();
     all_ok(&sim.block(200, gift.clone()));
-    assert_eq!(sim.chain.houses.gifts(&account(&a), &account(&b)).count, 1);
-    // The same signed gift, carried again: refused, and counted once.
-    assert_eq!(
-        sim.block(200, gift.clone()).receipts[0].why,
-        "house/glow-again"
-    );
-    assert_eq!(sim.chain.houses.gifts(&account(&a), &account(&b)).count, 1);
-    assert_eq!(sim.chain.houses.inbox(&account(&b)).len(), 1);
-    // Twice in one block: the second is refused.
-    let twice = sim.sign(vec![(&a, glow(&b, 2_000)), (&a, glow(&b, 2_000))]);
-    let out = sim.block(200, twice);
-    assert!(out.receipts[0].ok, "refused: {}", out.receipts[0].why);
-    assert_eq!(out.receipts[1].why, "house/glow-again");
-    // An older number is refused too; a newer one lands, and the pair's leaf holds it.
-    let txs = sim.sign(vec![(&a, glow(&b, 1_500))]);
-    assert_eq!(sim.block(200, txs).receipts[0].why, "house/glow-again");
-    let txs = sim.sign(vec![(&a, glow(&b, 2_001))]);
-    all_ok(&sim.block(200, txs));
-    let gifts = sim.chain.houses.gifts(&account(&a), &account(&b));
-    assert_eq!(gifts.count, 3);
-    let (leaf, _) = sim
+    assert!(sim.chain.houses.events.iter().any(|e| matches!(
+        e,
+        HouseEvent::Glowed { from, to, game } if *from == account(&a) && *to == account(&b) && *game == BEACON
+    )));
+    assert_eq!(sim.chain.houses.gifts(&account(&a), &account(&b)).count, 0);
+    assert!(sim.chain.houses.inbox(&account(&b)).is_empty());
+    assert!(sim
         .chain
         .prove(&exec::house_key(&mine_house::state::gifts_key(
             &account(&a),
             &account(&b),
-        )));
-    assert_eq!(mine_house::state::decode_gifts(&leaf.unwrap()), Some(gifts));
-    // The receiver's gifts back are its own pair: any number of its own.
+        )))
+        .0
+        .is_none());
+    let _ = root_before;
     let txs = sim.sign(vec![(&b, glow(&a, 1))]);
     all_ok(&sim.block(200, txs));
 }

@@ -31,6 +31,7 @@ use mine_table::SeedId;
 fn sim() -> Sim {
     mine_node::local::tune(Tuning {
         hour_ms: Some(10_000),
+        house_mine: Some(35_000_000),
         ..Tuning::default()
     });
     let mut sim = Sim::new(Local {
@@ -112,7 +113,7 @@ fn play(sim: &mut Sim, key: &ed25519::PrivateKey, bets: &[Bet]) -> mine_house::s
     let k = sim.chain.kernel.house_rounds[&round];
     assert_eq!(k.max_profit, quote.max_profit, "the worst case reserved");
     settle_all(sim);
-    let rec = sim.chain.houses.recent(&who)[0].clone();
+    let rec = sim.chain.houses.settled_records(&who)[0].clone();
     assert_eq!(rec.id, round);
     assert_eq!(rec.game, DRAGON_TIGER);
     // The two cards are the seed's, drawn again by anyone.
@@ -140,11 +141,16 @@ fn play(sim: &mut Sim, key: &ed25519::PrivateKey, bets: &[Bet]) -> mine_house::s
     );
     // EDGE is the book's exact C rounded down, or one unit more where the account's carry of
     // the remainders below 10^-18 crosses a unit (the sums are checked whole in the test).
+    let cap = mine_kernel::num::part(quote.stake, 99);
+    let (eff_cost, eff_frac) = if quote.cost > cap || (quote.cost == cap && quote.cost_frac > 0) {
+        (cap, 0)
+    } else {
+        (quote.cost, quote.cost_frac)
+    };
     assert!(
-        rec.edge == quote.cost || (quote.cost_frac > 0 && rec.edge == quote.cost + 1),
-        "EDGE is the book's C: {} against {}",
+        rec.edge == eff_cost || (eff_frac > 0 && rec.edge == eff_cost + 1),
+        "EDGE is the book's capped C: {} against {eff_cost}",
         rec.edge,
-        quote.cost
     );
     rec
 }
@@ -206,8 +212,14 @@ fn depth_books_play_whole_rounds_through_the_node() {
     let mut edge = [0u128; 4];
     let mut exact = [(0u128, 0u128); 4];
     let add = |e: &mut (u128, u128), q: &mine_house::Quote| {
-        let f = e.1 + q.cost_frac;
-        *e = (e.0 + q.cost + f / scale, f % scale);
+        let cap = mine_kernel::num::part(q.stake, 99);
+        let (eff_cost, eff_frac) = if q.cost > cap || (q.cost == cap && q.cost_frac > 0) {
+            (cap, 0)
+        } else {
+            (q.cost, q.cost_frac)
+        };
+        let f = e.1 + eff_frac;
+        *e = (e.0 + eff_cost + f / scale, f % scale);
     };
     let mut seen = [0u32; 3];
     for i in 0..60 {

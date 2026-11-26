@@ -8,7 +8,7 @@ use mine_kernel::{
 };
 
 /// The rule-bound balances, in `RuleAccount::ALL` order.
-fn rules(c: &Chain) -> [Amount; 14] {
+fn rules(c: &Chain) -> [Amount; 17] {
     RuleAccount::ALL.map(|account| c.rule(account))
 }
 
@@ -148,7 +148,7 @@ fn a_minute_nobody_mined_mints_nothing_for_miners_or_the_treasury() {
     );
     assert_eq!(c.s.supply, before.supply);
     assert_eq!(c.s.accounts, before.accounts);
-    assert_eq!(rules(&c), [0; 14]);
+    assert_eq!(rules(&c), [0; 17]);
     // The hour is passed over all the same: it cannot be closed again.
     assert_eq!(c.s.mining.next_epoch, 1);
     // An hour with 59 empty minutes mints one minute's pool, not the hour's.

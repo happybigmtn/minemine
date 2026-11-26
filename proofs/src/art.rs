@@ -1,6 +1,6 @@
 //! Kani model-checker proof harnesses for curated ART (`mine_kernel::art`):
 //!
-//! 1. Exact fee partition (`A6`) and zero studio cut for every `base <= ALL_MINE` and legal bps.
+//! 1. Exact fee partition (`A6`) for every `base <= ALL_MINE` and legal bps.
 //! 2. Monotonicity and `[P0, P_cap]` bounds of the Linear bonding curve.
 //! 3. Exact single-step mint+burn reserve conservation (`A1`) with zero dust.
 //! 4. Kani-safe flat `ArtRelease` and `ArtToken` map insertion (confirming zero 128-bit enum
@@ -39,14 +39,16 @@ fn linear_release(p0: u128, p_cap: u128, max_active: u32) -> ArtRelease {
         open_height: 0,
         paused: false,
         reveal_delay_blocks: 300,
+        surplus_pool: 0,
+        surplus_index_scaled: 0,
     }
 }
 
 /// Invariant A6: for any base amount up to ALL_MINE and any legal fee bps,
-/// `artist_fee + pool_fee == total_fee <= base` (zero dust, 0% studio cut).
+/// `artist_fee + pool_fee == total_fee <= base` (zero dust).
 #[kani::proof]
 #[kani::stub(mine_kernel::num::checked_mul_div, checked_ratio)]
-fn art_fee_partition_is_exact_and_zero_studio_cut() {
+fn art_fee_partition_is_exact() {
     let base: u128 = kani::any();
     let total_bps: u16 = kani::any();
     let artist_bps: u16 = kani::any();
@@ -131,11 +133,13 @@ fn art_flat_leaves_are_kani_safe_in_map() {
         burn_height: 0,
         burn_payout: 0,
         listed: false,
+        ask_mode: 0,
         ask_price: 0,
         ask_height: 0,
         ask_fee_bps: 0,
         revealed: true,
         reveal_height: 301,
+        mint_surplus_index_scaled: 0,
     };
     tokens.insert((1, 1), tok);
     assert!(releases.get(&1).is_some_and(|r| r.p0 == 100));

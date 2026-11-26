@@ -5,7 +5,7 @@
 use crate::{
     describe::NodeRules,
     dkg,
-    exec::{Chain, Genesis},
+    exec::{markets::MarketLaunch, Chain, Genesis},
     types::{key_of, Key},
 };
 use commonware_codec::Encode;
@@ -130,6 +130,36 @@ impl Tuning {
 static TUNING: std::sync::OnceLock<Tuning> = std::sync::OnceLock::new();
 static WALLET: std::sync::OnceLock<crate::wallet::WalletRules> = std::sync::OnceLock::new();
 static OWNER_WAIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+static UPGRADE_LEAD: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+static MARKETS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+
+/// Sets the market launch lines for this process's local network, once, before anything builds a
+/// genesis.
+///
+/// # Errors
+///
+/// Returns an error if `lines` fail [`MarketLaunch::from_lines`] validation or conflict with an
+/// already-installed market launch.
+pub fn set_markets(lines: Vec<String>) -> Result<(), String> {
+    let _ = MarketLaunch::from_lines(&lines)?;
+    match MARKETS.set(lines) {
+        Ok(()) => Ok(()),
+        Err(rejected) => {
+            if MARKETS.get() == Some(&rejected) {
+                Ok(())
+            } else {
+                Err("local markets already set to a different launch list".into())
+            }
+        }
+    }
+}
+
+/// Sets how many blocks ahead a rules upgrade must be named on this process's local network, if
+/// not the settled week (`Params::upgrade_lead_blocks`). Like [`tune`]: once, before anything
+/// builds a genesis. Tests use it to cross an upgrade's height in a few blocks.
+pub fn set_upgrade_lead(blocks: u64) -> bool {
+    UPGRADE_LEAD.set(blocks).is_ok() || UPGRADE_LEAD.get() == Some(&blocks)
+}
 
 /// Sets which sites' passkeys this process's local network takes, where it is not served from
 /// the settled site, and how many blocks a change of owners waits there, if not the settled
@@ -157,6 +187,11 @@ impl Local {
     /// Validator `index`'s identity key.
     pub fn validator_key(&self, index: usize) -> ed25519::PrivateKey {
         ed25519::PrivateKey::from_seed(1000 + index as u64)
+    }
+
+    /// A local-only Ed25519 admin key, separate from the validator and player keys.
+    pub fn admin_key(&self, index: usize) -> ed25519::PrivateKey {
+        ed25519::PrivateKey::from_seed(3_000_000 + index as u64)
     }
 
     /// Player `index`'s key.
@@ -231,6 +266,9 @@ impl Local {
         };
         let mut p = Params::settled(keys, 0);
         p.genesis_ms = self.start_ms - 5 * p.epoch_ms;
+        // Local test networks bootstrap with a small set of test accounts rather than 36,000.
+        p.full_crowd = 0;
+        p.mining_daily_cap = 0;
         p.faucet_opens_at = 100 * MINE;
         p.tables_open_at = 50 * MINE;
         // The forward is staged on a test network (GDD 9.5, "Staged"): the settled rules on a
@@ -248,18 +286,23 @@ impl Local {
             p.genesis_ms = self.start_ms - 5 * p.epoch_ms;
             p.minutes = t.minutes.unwrap_or(p.minutes);
             if let Some(n) = t.house_mine {
-                // The settled house scaled: tier 2 from a third, tier 3 from the allocation, the
-                // floor a twentieth, the least capacity 1.75% (1,750,000 of 100,000,000).
+                // D-469 / MINE V2 house tiers scaled: tier 2 from the allocation (keeps 50%
+                // until 2x allocation), tier 3 from 2x allocation, floor 5%, least capacity 1.75%.
+                // Explicit pre-funded local test house disables zero-bankroll Papertrade bootstrap.
                 let a = u128::from(n) * MINE;
                 p.house.allocation = a;
-                p.house.tier2_from = a / 3 + MINE;
-                p.house.tier3_from = a;
+                p.house.lp_target = 0;
+                p.house.tier2_from = a;
+                p.house.tier3_from = a * 2;
                 p.house.floor = a / 20;
                 p.house.k_min = a * 7 / 400;
             }
         }
         if let Some(wait) = OWNER_WAIT.get() {
             p.owner_wait_blocks = *wait;
+        }
+        if let Some(lead) = UPGRADE_LEAD.get() {
+            p.upgrade_lead_blocks = *lead;
         }
         p
     }
@@ -282,17 +325,23 @@ impl Local {
 
     /// The genesis every process builds.
     pub fn genesis(&self) -> Genesis {
-        let params = self.params();
+        let mut params = self.params();
+        params.admin_keys = (0..self.validators.clamp(2, 32))
+            .map(|i| key_of(&self.admin_key(i).public_key()))
+            .collect();
         // Two kinds of account a real chain has: players from `FUNDED` on mine the bootstrap's
         // hours beside the fleet and hold mined MINE, which is ordinary MINE (GDD 9.1; decision
         // 150). The first `FUNDED` do not mine: the treasury, which is credited one for one with what is
         // mined and keeps half as ordinary MINE, sends each of them ordinary MINE by a transfer,
         // inside its allowance of transactions for the hour.
         let player = |i: usize| AccountId(key_of(&self.player_key(i).public_key()));
-        let funded = self
-            .players
-            .min(FUNDED)
-            .min(params.general_allowance as usize);
+        let funded = if params.treasury_equal_credit {
+            self.players
+                .min(FUNDED)
+                .min(params.general_allowance as usize)
+        } else {
+            0
+        };
         let mut miners: Vec<AccountId> = (funded..self.players)
             .map(player)
             .chain(params.keys.fleet.iter().copied())
@@ -321,7 +370,10 @@ impl Local {
             // with it.
             // A minute's pool is divided equally and its remainder is not minted, so a hundredth
             // is left aside.
-            let minted = 3 * params.minutes as u128 * params.minute_pool(0) / 100 * 99;
+            let n = miners.len() as u128;
+            let denom = n.max(u128::from(params.full_crowd)).max(1);
+            let per_min = (params.minute_pool(0) / denom) * n;
+            let minted = 3 * params.minutes as u128 * per_min / 100 * 99;
             let kept = minted * (10_000 - params.treasury_shares.total() as u128) / 10_000;
             let each = (kept / funded as u128 / MINE * MINE).min(2_500 * MINE);
             bootstrap.extend((0..funded).map(|i| {
@@ -363,8 +415,19 @@ impl Local {
             node.claims_per_minute = t.claims_per_minute.unwrap_or(node.claims_per_minute);
             node.answers_per_block = t.answers_per_block.unwrap_or(node.answers_per_block);
         }
+        if let Some(lines) = MARKETS.get() {
+            let launch = MarketLaunch::from_lines(lines)
+                .expect("the market launch list must be valid")
+                .expect("configured local markets must be non-empty");
+            launch.append_to(&mut bootstrap);
+        }
         Genesis {
             name: "draupnir-local".into(),
+            custody: Default::default(),
+            loss_claim: None,
+            guardian_keys: Vec::new(),
+            staged_devnet: true,
+            fork_lineage: Default::default(),
             params,
             table_rules: self.table_rules(),
             node,

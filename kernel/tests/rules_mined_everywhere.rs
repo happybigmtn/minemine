@@ -54,6 +54,14 @@ fn mined() -> Chain {
     // The forward open, as at genesis (`rules_forward.rs`, `real`).
     let mut p = Params::settled(mine_kernel::testkit::keys(), GENESIS_MS);
     p.pool_top_bps = 0;
+    p.full_crowd = 0;
+    p.mining_daily_cap = 0;
+    p.fee_router_enabled = false;
+    p.epoch_pool = 5_000 * MINE;
+    p.halving_epochs = 15_000;
+    p.tiers = vec![MINE, 10 * MINE, 100 * MINE, 1_000 * MINE];
+    p.first_grant = 20 * MINE;
+    p.daily_light = 2 * MINE;
     p.house.allocation = 1_000_000 * MINE;
     let mut c = Chain::new(p);
     c.open_tables();
@@ -172,8 +180,23 @@ fn a_void_takes_back_what_is_left_and_what_got_away_is_owed_never_more_than_was_
 }
 
 #[test]
-fn a_grants_bound_mine_is_still_refused_by_the_house_trade_and_a_transfer() {
+fn a_starter_grant_is_unrestricted_while_legacy_bound_mine_stays_restricted() {
     let mut c = mined();
+    // Fresh starter grant lands in ordinary `account.mine` and works across House, Trade, Transfer, and Lowest tables.
+    c.ok(vec![c.tx(
+        faucet_operator(),
+        TxBody::FaucetGrant {
+            to: u(8),
+            daily: false,
+        },
+    )]);
+    assert!(c.mine_of(u(8)) > 0 && c.bound_of(u(8)) == 0);
+    assert_eq!(c.run(u(8), bet(c.s.house.next_round, MINE)), vec![]);
+    assert!(refusals(&c.run(u(8), trade(MINE))).is_empty());
+    assert_eq!(c.run(u(8), transfer(u(1), MINE)), vec![]);
+    assert_eq!(c.run(u(8), enter(LOWEST)), vec![]);
+
+    // Legacy `account.bound` balances remain restricted to lowest-tier public tables.
     c.ok(vec![c.tx(
         faucet_operator(),
         TxBody::FaucetGrant {
@@ -181,6 +204,11 @@ fn a_grants_bound_mine_is_still_refused_by_the_house_trade_and_a_transfer() {
             daily: false,
         },
     )]);
+    {
+        let acct = c.s.accounts.get_mut(&u(9)).unwrap();
+        acct.bound += acct.mine;
+        acct.mine = 0;
+    }
     let bound = c.bound_of(u(9));
     assert!(bound > 0 && c.mine_of(u(9)) == 0);
     c.refuse_tx(u(9), bet(c.s.house.next_round, MINE), Refusal::Insufficient);

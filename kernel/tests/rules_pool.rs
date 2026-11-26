@@ -157,10 +157,11 @@ fn over_its_top_the_faucets_rule_pays_the_excess_equally_to_checked_accounts_tha
     assert!(excess > 50_000 * MINE);
     let each = excess / 2;
     assert_eq!(pool_paid(&effects), (excess, 2 * each, 2, true));
-    // It is a grant of bound MINE, to each of the two.
-    assert_eq!(c.bound_of(u(3)), 19 * MINE + each);
-    assert_eq!(c.bound_of(u(4)), 19 * MINE + each);
-    assert_eq!(c.bound_of(u(5)), 20 * MINE);
+    // The excess payout itself is credited as bound MINE to each of the two checked players.
+    assert_eq!(c.bound_of(u(3)), each);
+    assert_eq!(c.bound_of(u(4)), each);
+    assert_eq!(c.bound_of(u(5)), 0);
+    assert_eq!(c.mine_of(u(5)), 20 * MINE);
     assert_eq!((c.bound_of(u(1)), c.bound_of(u(2))), (0, 0));
     assert_eq!(c.rule(RuleAccount::Bots), top + excess - 2 * each);
     // Stakers keep the day's revenue: the pool, over its top, takes none of it.
@@ -349,7 +350,7 @@ fn revenue_taken_from_stakers_is_never_paid_out_as_the_pools_excess() {
     assert!(to_pool <= gap && paid == taken - to_pool);
     assert_eq!(count(&effects, |e| matches!(e, Effect::PoolPaid { .. })), 0);
     assert!(c.rule(RuleAccount::Bots) <= top);
-    assert_eq!((c.bound_of(u(3)), c.bound_of(u(4))), (19 * MINE, 19 * MINE));
+    assert_eq!((c.bound_of(u(3)), c.bound_of(u(4))), (0, 0));
 }
 
 #[test]
@@ -358,6 +359,11 @@ fn a_table_kept_waiting_sits_only_at_the_lowest_tier_beside_a_grants_bound_mine(
     c.open_tables();
     c.fund(&[(u(1), 4)]);
     c.run(faucet_operator(), grant(u(9)));
+    {
+        let acct = c.s.accounts.get_mut(&u(9)).unwrap();
+        acct.bound += acct.mine;
+        acct.mine = 0;
+    }
     let bots: Vec<AccountId> = (0..3).map(bot).collect();
     // Three house seats, the most a game's minimum asks for, sit beside anyone, at any tier.
     c.ok(c.txs(&[

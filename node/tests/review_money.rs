@@ -6,6 +6,7 @@
 
 #[path = "../../house/tests/support/bolt.rs"]
 mod bolt;
+mod common;
 
 use commonware_cryptography::{ed25519, Signer as _};
 use mine_house::games::craps::{k, IDLE_MS};
@@ -21,6 +22,7 @@ use mine_node::{
 fn local() -> Local {
     mine_node::local::tune(Tuning {
         hour_ms: Some(10_000),
+        house_mine: Some(35_000_000),
         ..Tuning::default()
     });
     Local {
@@ -39,7 +41,10 @@ fn local() -> Local {
 }
 
 fn sim(check_root: bool) -> Sim {
-    let mut sim = Sim::new(local());
+    let local = local();
+    let mut genesis = local.genesis();
+    common::prefund_players(&local, &mut genesis);
+    let mut sim = Sim::on(local, genesis.build().expect("the genesis builds"));
     sim.check_root = check_root;
     sim
 }
@@ -75,6 +80,7 @@ fn act(round: u64, step: u32, action: u8) -> Call {
 fn a_come_alone_comes_down_by_itself_and_gives_its_exposure_and_hour_back() {
     let local = local();
     let mut genesis = local.genesis();
+    common::prefund_players(&local, &mut genesis);
     // Keep the timeout in its acceptance hour so this really checks the A2 refund.
     genesis.params.house.hour_ms = 60_000;
     genesis.params.epoch_ms = 60_000;
@@ -120,7 +126,7 @@ fn a_come_alone_comes_down_by_itself_and_gives_its_exposure_and_hour_back() {
     assert_eq!(sim.chain.kernel.accounts[&who].mine, before);
     assert_eq!(sim.chain.kernel.house.open_profit, open_before);
     assert!(sim.chain.kernel.house_edge.get(&who).is_none());
-    let rec = &sim.chain.houses.recent(&who)[0];
+    let rec = &sim.chain.houses.settled_records(&who)[0];
     assert_eq!((rec.id, rec.returns.clone()), (id, vec![stake]));
     let state = &sim.chain.kernel;
     assert_eq!(
@@ -147,6 +153,7 @@ fn a_come_alone_comes_down_by_itself_and_gives_its_exposure_and_hour_back() {
 fn an_old_hours_come_refund_does_not_release_a_new_books_risk() {
     let local = local();
     let mut genesis = local.genesis();
+    common::prefund_players(&local, &mut genesis);
     genesis.params.house.hour_ms = 10_000;
     genesis.params.epoch_ms = 10_000;
     genesis.params.genesis_ms = local.start_ms - 5 * genesis.params.epoch_ms;
@@ -228,7 +235,7 @@ fn an_old_hours_come_refund_does_not_release_a_new_books_risk() {
     assert_eq!(table.hour_profit, 3 * stake);
     assert_eq!(table.open, 3 * stake);
     assert!(state.house_edge.get(&old_who).is_none());
-    let rec = &sim.chain.houses.recent(&old_who)[0];
+    let rec = &sim.chain.houses.settled_records(&old_who)[0];
     assert_eq!((rec.id, rec.returns.clone()), (old_id, vec![stake]));
 }
 
@@ -476,6 +483,7 @@ fn a_session_key_cannot_raise_a_round_it_did_not_open() {
 fn keyed(limit: u128, day_blocks: u64) -> (Sim, ed25519::PrivateKey, ed25519::PrivateKey) {
     let local = local();
     let mut genesis = local.genesis();
+    common::prefund_players(&local, &mut genesis);
     genesis.params.key_day_blocks = day_blocks;
     let chain = genesis.build().expect("the genesis builds");
     let mut sim = Sim::on(local, chain);
@@ -732,7 +740,7 @@ fn lightning_through_the_node() {
         }
         for (i, key) in keys.iter().enumerate() {
             let who = account(key);
-            let rec = sim.chain.houses.recent(&who)[0].clone();
+            let rec = sim.chain.houses.settled_records(&who)[0].clone();
             assert_eq!(rec.id, ids[i]);
             let seed = sim.chain.seeds[&targets[i]];
             let strikes = mine_house::draw::strikes(&seed, rec.id, &TEMPERS);
@@ -749,7 +757,10 @@ fn lightning_through_the_node() {
                 sim.chain.kernel.accounts[&who].mine,
                 before[i] - 2 * MINE + returned
             );
-            assert_eq!(rec.edge, quote.cost);
+            assert_eq!(
+                rec.edge,
+                quote.cost.min(mine_kernel::num::part(quote.stake, 99))
+            );
             if strikes.iter().any(|m| *m > 1) && returned > 2 * MINE * 171 / 100 {
                 struck_wins += 1;
             }
@@ -896,8 +907,9 @@ fn a_transaction_past_its_last_height_is_refused_and_spends_nothing() {
     let out = sim.block(200, vec![no_until]);
     assert_eq!(out.receipts[0].why, "node/missing-until");
     assert_eq!(sim.chain.kernel.accounts[&who].nonce, nonce);
-    // An overly distant `until > height + MAX_TX_LIFE_BLOCKS` is also refused.
-    let too_far_height = sim.chain.head.height + 1 + mine_node::types::MAX_TX_LIFE_BLOCKS + 1;
+    // An overly distant institutional `until > height + MAX_INSTITUTIONAL_TX_LIFE_BLOCKS` is also refused.
+    let too_far_height =
+        sim.chain.head.height + 1 + mine_node::types::MAX_INSTITUTIONAL_TX_LIFE_BLOCKS + 1;
     let too_far = Tx::sign_until(&id, &from, nonce, too_far_height, pay(3 * MINE));
     assert_eq!(
         sim.chain.may_sign(&too_far),

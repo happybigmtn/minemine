@@ -460,6 +460,7 @@ pub fn hand(h: &Hand) -> Json {
         ("game", Json::Int(i64::from(h.game.0))),
         ("beganMs", Json::Str(h.began_ms.to_string())),
         ("beganHeight", Json::Str(h.began_height.to_string())),
+        ("lastActiveMs", Json::Str(h.last_active_ms.to_string())),
         ("events", Json::Str(hex(&h.events))),
         ("throws", Json::Int(h.events.len() as i64)),
         (

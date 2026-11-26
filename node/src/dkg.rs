@@ -31,7 +31,10 @@ use commonware_cryptography::{
 use commonware_parallel::Sequential;
 use commonware_utils::{ordered::Set, N3f1, TryCollect, NZU32};
 use mine_core::Hash;
-use rand::{rngs::StdRng, SeedableRng};
+use rand::{
+    rngs::{StdRng, SysRng},
+    SeedableRng,
+};
 use std::collections::BTreeMap;
 
 /// A validator's identity key.
@@ -118,8 +121,9 @@ pub fn conclude(info: &DkgInfo, logs: &BTreeMap<Key, Vec<u8>>) -> Observed {
         }
         all.record(dealer, log);
     }
-    // The generator only blinds the batch check of signatures; the output does not depend on it.
-    let mut rng = StdRng::seed_from_u64(0);
+    // Blinding scalars for batch signature verification MUST come from an unpredictable OS CSPRNG
+    // (D-504: fixed seeds allow crafted cancelling forgery vectors under known weights).
+    let mut rng = StdRng::try_from_rng(&mut SysRng).expect("OS CSPRNG is available");
     let output = observe::<MinSig, Pk, N3f1>(&mut rng, all, &Sequential).ok();
     Observed {
         output,

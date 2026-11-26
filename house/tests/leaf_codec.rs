@@ -87,6 +87,7 @@ fn hand() -> Hand {
         game: GameId(102),
         began_ms: 1_000,
         began_height: 4,
+        last_active_ms: 2_500,
         events: vec![3, 1, 4, 1, 5],
         rounds: vec![5, 6, 7],
         pending: Some((mine_table::SeedId { term: 1, view: 2 }, 3)),
@@ -387,48 +388,7 @@ fn snapshot() -> Vec<u8> {
         w.u32(game.0);
         w.bytes(&state::encode_cycle(&cycle));
     }
-    // Totals.
-    w.u32(1);
-    w.fixed(&account(1).0);
-    w.u32(100);
-    w.fixed(&state::encode_totals(&mine_house::Totals {
-        rounds: 1,
-        staked: 2,
-        returned: 1,
-        edge: 3,
-    }));
-    // Recent records.
-    w.u32(1);
-    w.fixed(&account(1).0);
-    w.bytes(&state::encode_records(&[record()]));
-    // Presence.
-    w.u32(1);
-    w.fixed(&account(1).0);
-    w.bytes(&state::encode_presence(&Presence {
-        game: GameId(100),
-        accepted_ms: 1,
-        accepted_height: 2,
-        settled_height: 3,
-        seen_ms: 4,
-    }));
-    // Inbox.
-    w.u32(1);
-    w.fixed(&account(1).0);
-    w.bytes(&state::encode_inbox(&[mine_house::Glow {
-        from: account(2),
-        game: GameId(100),
-        height: 5,
-    }]));
-    // Gifts.
-    w.u32(1);
-    w.fixed(&account(1).0);
-    w.fixed(&account(2).0);
-    w.bytes(&state::encode_gifts(&mine_house::Gifts {
-        count: 1,
-        height: 6,
-        seq: 7,
-    }));
-    // The ledger: a game, today, the closes, an account's EDGE days.
+    // The ledger: a game, today, the closes (per-account `Be` removed per D-505).
     w.u32(1);
     w.u32(100);
     w.bytes(&ledger::encode_game(&GameLedger {
@@ -443,22 +403,9 @@ fn snapshot() -> Vec<u8> {
     }));
     w.bytes(&ledger::encode_today(&Today::default()));
     w.bytes(&ledger::encode_closes(&Closes::default()));
-    w.u32(1);
-    w.fixed(&account(9).0);
-    w.bytes(&ledger::encode_edge_days(&EdgeDays {
-        before: 1,
-        days: vec![(2, 3)],
-    }));
-    // Open hands and finished hands.
+    // Open hands (finished hands removed per D-505).
     w.u32(1);
     w.bytes(&state::encode_hand(&hand()));
-    w.u32(1);
-    w.bytes(&state::encode_hand(&Hand {
-        pending: None,
-        over: true,
-        until_ms: None,
-        ..hand()
-    }));
     w.0
 }
 
@@ -474,17 +421,17 @@ fn the_whole_snapshot_round_trips() {
     let mut bad = bytes.clone();
     bad.push(0);
     assert!(Houses::decode(&bad).is_none());
-    // And the leaves it holds are the ones written.
+    // And the leaves it holds are the ones written (UI-only maps absent per D-505).
     assert!(h.round(42).is_some());
     assert!(h.round(43).is_some());
     assert!(h.shared(8).is_some());
     assert!(h.hand(5).is_some());
-    assert!(h.last_hand(&account(3)).is_some());
-    assert_eq!(h.totals(&account(1), GameId(100)).rounds, 1);
-    assert_eq!(h.recent(&account(1)).len(), 1);
-    assert!(h.presence(&account(1)).is_some());
-    assert_eq!(h.inbox(&account(1)).len(), 1);
-    assert_eq!(h.gifts(&account(1), &account(2)).count, 1);
+    assert!(h.last_hand(&account(3)).is_none());
+    assert_eq!(h.totals(&account(1), GameId(100)).rounds, 0);
+    assert!(h.recent(&account(1)).is_empty());
+    assert!(h.presence(&account(1)).is_none());
+    assert!(h.inbox(&account(1)).is_empty());
+    assert_eq!(h.gifts(&account(1), &account(2)).count, 0);
 }
 
 /// A deterministic generator, so the fuzz below is the same every run.

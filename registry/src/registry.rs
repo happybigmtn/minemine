@@ -33,6 +33,11 @@ pub const GENESIS_PLACES: usize = 7;
 /// The domain of a lot ticket (GDD 10.3, "The lot").
 pub const LOT_DOMAIN: &[u8] = b"draupnir/lot";
 
+/// Consecutive void or failed ceremonies below [`Stage::Minority`] after which a silent operator
+/// is automatically dropped from the next ceremony's set so a single silent validator at
+/// [`Stage::SharedKey`] (or earlier) cannot permanently veto rekeys.
+pub const MAX_CONSECUTIVE_VOID_CEREMONIES: u32 = 2;
+
 /// A figure in basis points may not exceed this.
 const BPS: u16 = 10_000;
 
@@ -317,6 +322,9 @@ pub enum Removal {
     Slashed,
     /// Its share was revealed by at least `f + 1` different dealers in each of two ceremonies.
     Revealed,
+    /// It was silent across [`MAX_CONSECUTIVE_VOID_CEREMONIES`] consecutive void ceremonies below
+    /// [`Stage::Minority`], blocking rekey progress.
+    Silent,
 }
 
 /// Where an operator stands.
@@ -409,6 +417,7 @@ impl Operator {
             }
             Status::Removed(Removal::Slashed) => w.u8(2),
             Status::Removed(Removal::Revealed) => w.u8(3),
+            Status::Removed(Removal::Silent) => w.u8(4),
         }
         w.u64(self.joined_day);
         w.count(self.availability.len());
@@ -436,6 +445,7 @@ impl Operator {
             },
             2 => Status::Removed(Removal::Slashed),
             3 => Status::Removed(Removal::Revealed),
+            4 => Status::Removed(Removal::Silent),
             _ => return None,
         };
         let joined_day = r.u64()?;
@@ -817,6 +827,15 @@ pub enum Event {
         /// Its round.
         round: u64,
     },
+    /// A silent operator was automatically dropped from the next ceremony's set after being
+    /// silent across [`MAX_CONSECUTIVE_VOID_CEREMONIES`] consecutive void ceremonies below
+    /// [`Stage::Minority`].
+    SilentDropped {
+        /// The operator dropped from the next ceremony's set.
+        operator: OperatorId,
+        /// How many consecutive void ceremonies it was silent across.
+        void_ceremonies: u32,
+    },
     /// The stage advanced.
     StageBegan {
         /// The new stage.
@@ -1025,6 +1044,9 @@ pub struct Registry {
     pub last_rekey_week: u64,
     /// The last day closed.
     pub closed_day: u64,
+    /// Consecutive void/failed ceremonies below [`Stage::Minority`] in which each operator was
+    /// silent (its share was revealed). Cleared on any successful ceremony.
+    pub void_ceremonies: BTreeMap<OperatorId, u32>,
 }
 
 impl Registry {
@@ -1082,6 +1104,7 @@ impl Registry {
             clean_rehearsals: 0,
             last_rekey_week: 0,
             closed_day: 0,
+            void_ceremonies: BTreeMap::new(),
         })
     }
 
@@ -2153,7 +2176,54 @@ impl Registry {
         for state in self.motions.values_mut() {
             state.votes.remove(&operator);
         }
+        self.void_ceremonies.remove(&operator);
         Event::Removed { operator, removal }
+    }
+
+    /// Tracks consecutive silent/void ceremonies below [`Stage::Minority`] per operator.
+    ///
+    /// An operator whose share is revealed in [`MAX_CONSECUTIVE_VOID_CEREMONIES`] consecutive
+    /// void or failed ceremonies below [`Stage::Minority`] is automatically dropped from the next
+    /// ceremony's set (subject to [`Self::may_remove`]), preventing a single silent validator at
+    /// [`Stage::SharedKey`] from permanently vetoing rekeys.
+    fn record_void_below_minority(&mut self, reveals: &[(OperatorId, u32)]) -> Vec<Event> {
+        let silent: BTreeSet<OperatorId> = reveals
+            .iter()
+            .filter(|(_, by)| *by > 0)
+            .map(|(player, _)| *player)
+            .collect();
+        if silent.is_empty() {
+            return Vec::new();
+        }
+        // Any operator not silent in this ceremony breaks its consecutive streak.
+        self.void_ceremonies.retain(|id, _| silent.contains(id));
+        let mut events = Vec::new();
+        for operator in silent {
+            if self.operators.get(&operator).is_none_or(Operator::removed) {
+                self.void_ceremonies.remove(&operator);
+                continue;
+            }
+            let count = {
+                let entry = self.void_ceremonies.entry(operator).or_insert(0);
+                *entry = entry.saturating_add(1);
+                *entry
+            };
+            if count >= MAX_CONSECUTIVE_VOID_CEREMONIES {
+                if self.may_remove(&operator) {
+                    events.push(self.remove(operator, Removal::Silent));
+                    events.push(Event::SilentDropped {
+                        operator,
+                        void_ceremonies: count,
+                    });
+                } else {
+                    events.push(Event::RemovalHeld {
+                        operator,
+                        removal: Removal::Silent,
+                    });
+                }
+            }
+        }
+        events
     }
 
     // ------------------------------------------------------------- ceremonies
@@ -2206,21 +2276,26 @@ impl Registry {
             }
         }
 
+        let projection = self.projection();
+        let stage = if projection.advancing {
+            self.target()
+        } else {
+            self.stage
+        };
+
         self.ceremony_round += 1;
         if !outcome.ok {
-            return Ok(vec![Event::CeremonyFailed { round }]);
+            let mut events = vec![Event::CeremonyFailed { round }];
+            if stage < Stage::Minority {
+                events.extend(self.record_void_below_minority(&outcome.reveals));
+            }
+            return Ok(events);
         }
 
         // A reshare is dealt by the old set and a rekey by the new one.
         let dealers = match outcome.kind {
             Kind::Reshare => self.places.iter().flatten().count(),
             _ => outcome.new_set.len(),
-        };
-        let projection = self.projection();
-        let stage = if projection.advancing {
-            self.target()
-        } else {
-            self.stage
         };
         // Below the Minority stage a ceremony counts only if no share at all was published in
         // it; from Minority on, at most f players may have a published share (GDD 10.4).
@@ -2229,9 +2304,11 @@ impl Registry {
         } else {
             faults(outcome.new_set.len()) as usize
         };
-        let mut events = if published > allowed {
+        let void = published > allowed;
+        let mut events = if void {
             vec![Event::CeremonyVoid { round }]
         } else {
+            self.void_ceremonies.clear();
             self.begin_term(ctx, projection, &outcome)
         };
 
@@ -2245,6 +2322,9 @@ impl Registry {
             op.reveal_ceremonies = op.reveal_ceremonies.saturating_add(1);
         }
         events.extend(self.remove_revealed());
+        if void && stage < Stage::Minority {
+            events.extend(self.record_void_below_minority(&outcome.reveals));
+        }
         Ok(events)
     }
 
@@ -2435,6 +2515,11 @@ impl Registry {
         w.u32(self.clean_rehearsals);
         w.u64(self.last_rekey_week);
         w.u64(self.closed_day);
+        w.count(self.void_ceremonies.len());
+        for (id, count) in &self.void_ceremonies {
+            w.fixed(id);
+            w.u32(*count);
+        }
         w.0
     }
 
@@ -2518,6 +2603,19 @@ impl Registry {
         for _ in 0..r.count(68)? {
             rtt.insert((r.arr()?, r.arr()?), r.u32()?);
         }
+        let ceremony_round = r.u64()?;
+        let clean_rehearsals = r.u32()?;
+        let last_rekey_week = r.u64()?;
+        let closed_day = r.u64()?;
+        let mut void_ceremonies = BTreeMap::new();
+        for _ in 0..r.count(36)? {
+            let id = r.arr()?;
+            let count = r.u32()?;
+            if count == 0 {
+                return None;
+            }
+            void_ceremonies.insert(id, count);
+        }
         let registry = Registry {
             chain_id,
             rules,
@@ -2529,10 +2627,11 @@ impl Registry {
             motions,
             probes,
             rtt,
-            ceremony_round: r.u64()?,
-            clean_rehearsals: r.u32()?,
-            last_rekey_week: r.u64()?,
-            closed_day: r.u64()?,
+            ceremony_round,
+            clean_rehearsals,
+            last_rekey_week,
+            closed_day,
+            void_ceremonies,
         };
         (r.done() && registry.encode() == bytes).then_some(registry)
     }

@@ -1,0 +1,445 @@
+{
+  "crate": "mine-kernel",
+  "manifest_path": "chain/kernel/Cargo.toml",
+  "kani_version": "0.68.0",
+  "cbmc_version": "6.11.0",
+  "last_verified_commit": "55e281d0964a6d40f5076663a8d080808d852c31",
+  "harness_count": 18,
+  "source_sha256": {
+    "chain/kernel/src/apply.rs": "d86d85ea0331e642deeb5b9cd1c9c56e010fa39537bd24d70eea5d569e29725c",
+    "chain/kernel/src/art.rs": "da180e8225892913f000958d296b195028c0c23c5078c22a512c178a990ed829",
+    "chain/kernel/src/custody.rs": "7e2fc314a23ba324ba2c28b6861f1c9ad8b90f4a23aba3bc4881e440ed215fae",
+    "chain/kernel/src/fee_router.rs": "28c011fe19bd7ed60c8c51f45e2b5fc6c4cd705776805a03beb3566aeb65e7a4",
+    "chain/kernel/src/fee_split.rs": "5219070e19a9ed295c9eae34e4c828b7f61f987a2ef75151af11e99fb18a7b09",
+    "chain/kernel/src/house.rs": "720b58771d4ddc28efb4d2b4d5641987c43d590e6671b6229303afeada98193f",
+    "chain/kernel/src/kani_proofs.rs": "b1ac3f38e556d969d1734c2143f2c0c9195ce101eefbebe624cce12a712ea4f4",
+    "chain/kernel/src/ledger.rs": "211e4196df848565571c57b46cb56162abfb5a209841c1822b1c5c09cb6e80a6",
+    "chain/kernel/src/mining.rs": "f4aa679f7552526c45b0ccec44f6912dbd4679af8e3bf487e2bd31cf9b741628",
+    "chain/kernel/src/num.rs": "d6144ddf48b0c54feed1e804263ea27d0897d1beb50bef6b1fa17cd731340680",
+    "chain/kernel/src/params.rs": "a896ce1f24fb2e5df31c8a371559c3c7d45d055cd49328049635e2a0a859b0e2",
+    "chain/kernel/src/quoting_vault.rs": "32495b1a2e30cda7486bc414af62966bc1d71d752f4430d6951c06bc59c56c37",
+    "chain/kernel/src/rules.rs": "88d5080ff7616b273b353bfcd70efd9444cd962a7f296a71da099de8223f8e9e",
+    "chain/kernel/src/spot.rs": "183e005619610f91ce67ff92e10cbcd628a716dc204fb0d2468a84d17b621167",
+    "chain/kernel/src/staking.rs": "c1828a1cac47551eb3f006c8660b126256f1a35f041a722ab9eec7c479f811cd",
+    "chain/kernel/src/vault.rs": "9bcef5d19c8b9a95f7475772af701a079e2cd78bc41af4b8c52dabcd54e886e5"
+  },
+  "harnesses": [
+    {
+      "name": "mine_debit_credit_conserves_supply_and_unchecked_bounds",
+      "boundary": "MINE supply conservation & overflow freedom",
+      "source_files": [
+        "chain/kernel/src/ledger.rs",
+        "chain/kernel/src/num.rs",
+        "chain/kernel/src/kani_proofs.rs"
+      ],
+      "covered_symbols": [
+        "ledger::debit_account",
+        "State::credit",
+        "ledger::spendable_unchecked"
+      ],
+      "property": "Debiting and crediting ordinary MINE preserves exact sum, fresh <= mine, in_play <= checked, leaves bound untouched, and refuses insufficient or unchecked-overrun debits without mutation.",
+      "assumptions": [
+        "Balances and transfer amount <= ALL_MINE / 4",
+        "fresh <= mine and in_play <= checked on input account"
+      ],
+      "unwind": null,
+      "command": "cd chain/kernel && cargo kani -Z stubbing --harness mine_debit_credit_conserves_supply_and_unchecked_bounds",
+      "status": "PASS",
+      "solver_seconds": 25
+    },
+    {
+      "name": "fee_waterfall_d495_zero_burn_exact_conservation",
+      "boundary": "MINE supply conservation & overflow freedom",
+      "source_files": [
+        "chain/kernel/src/fee_split.rs",
+        "chain/kernel/src/num.rs",
+        "chain/kernel/src/kani_proofs.rs"
+      ],
+      "covered_symbols": [
+        "FeeWaterfall::compute",
+        "split_staker_fees",
+        "FEE_BURN_BPS"
+      ],
+      "property": "D-495 fee waterfall burns zero MINE (FEE_BURN_BPS == 0), conserves gross_fee == vault_share + maker_rebate + product_stakers + mine_stakers, enforces <=50% vault and <=90% rebate caps, and keeps staker split within 1 wei.",
+      "assumptions": [
+        "gross_fee <= ALL_MINE; unrestricted u32 vault_fee_bps and maker_rebate_bps",
+        "-Z stubbing checked_mul_div -> kani_checked_mul_div_bps_model (sound D-495 <=50% vault / <=90% rebate upper bounds)"
+      ],
+      "unwind": null,
+      "command": "cd chain/kernel && cargo kani -Z stubbing --harness fee_waterfall_d495_zero_burn_exact_conservation",
+      "status": "PASS",
+      "solver_seconds": 25
+    },
+    {
+      "name": "fee_router_d495_50_50_conservation_and_alternating_parity",
+      "boundary": "MINE supply conservation & overflow freedom",
+      "source_files": [
+        "chain/kernel/src/fee_router.rs",
+        "chain/kernel/src/staking.rs",
+        "chain/kernel/src/kani_proofs.rs"
+      ],
+      "covered_symbols": [
+        "fee_router::route_pools"
+      ],
+      "property": "Two consecutive D-495 fee routings conserve total MINE into ve_pools (stream_reservoir or pending_fees) with zero burn, <=1 wei split difference per call, and <=1 wei cumulative parity across consecutive odd fees.",
+      "assumptions": [
+        "fee1, fee2 <= ALL_MINE / 4",
+        "stream_epochs <= 1_008",
+        "lp_fee_share_bps == 0",
+        "StakeToken::Mine or StakeToken::Edge"
+      ],
+      "unwind": null,
+      "command": "cd chain/kernel && cargo kani -Z stubbing --harness fee_router_d495_50_50_conservation_and_alternating_parity",
+      "status": "PASS",
+      "solver_seconds": 24
+    },
+    {
+      "name": "treasury_credit_shares_exact_conservation_no_overflow",
+      "boundary": "MINE supply conservation & overflow freedom",
+      "source_files": [
+        "chain/kernel/src/mining.rs",
+        "chain/kernel/src/params.rs",
+        "chain/kernel/src/num.rs",
+        "chain/kernel/src/kani_proofs.rs"
+      ],
+      "covered_symbols": [
+        "mining::split_treasury_shares",
+        "Params::settled"
+      ],
+      "property": "The 8 rule-bound treasury shares plus the builders remainder equal amount identically without overflow at full ALL_MINE scale.",
+      "assumptions": [
+        "amount <= ALL_MINE across Params::settled().treasury_shares (total 9_000 bps)",
+        "-Z stubbing checked_mul_div -> kani_checked_mul_div_treasury (sound k/64 shift upper bounds with sum(k_i) = 62 <= 64)"
+      ],
+      "unwind": null,
+      "command": "cd chain/kernel && cargo kani -Z stubbing --harness treasury_credit_shares_exact_conservation_no_overflow",
+      "status": "PASS",
+      "solver_seconds": 913
+    },
+    {
+      "name": "loss_claim_bitset_injective_and_rejects_overflow_index",
+      "boundary": "Loss-claim & vesting isolation",
+      "source_files": [
+        "chain/kernel/src/apply.rs",
+        "chain/kernel/src/kani_proofs.rs"
+      ],
+      "covered_symbols": [
+        "apply::loss_claim_slot"
+      ],
+      "property": "Bitset mapping refuses indices >= 2^31 (preventing u16 truncation collision), maps valid indices within 4096-byte pages with single-bit masks, and is strictly injective across all distinct indices < 2^31.",
+      "assumptions": [
+        "Unbounded symbolic u32 indices"
+      ],
+      "unwind": null,
+      "command": "cd chain/kernel && cargo kani -Z stubbing --harness loss_claim_bitset_injective_and_rejects_overflow_index",
+      "status": "PASS",
+      "solver_seconds": 13
+    },
+    {
+      "name": "loss_claim_eligibility_and_vesting_isolation",
+      "boundary": "Loss-claim & vesting isolation",
+      "source_files": [
+        "chain/kernel/src/apply.rs",
+        "chain/kernel/src/staking.rs",
+        "chain/kernel/src/params.rs",
+        "chain/kernel/src/num.rs",
+        "chain/kernel/src/kani_proofs.rs"
+      ],
+      "covered_symbols": [
+        "apply::verify_loss_claim_eligibility",
+        "apply::apply_loss_claim_accounting",
+        "staking::apply_ve_lock_allocation"
+      ],
+      "property": "Accepted loss claims satisfy rate and VLR bounds, debit RuleAccount::LossClaim into liquid + VE-locked MINE without touching insider vesting accounts, and reject any second claim at the same index.",
+      "assumptions": [
+        "Eligibility inputs <= 2^32, max_rate_bps <= 1000, max_vlr <= 15",
+        "Claim amount <= 2^48 <= loss_claim_bal <= ALL_MINE / 4, index < 2^31",
+        "-Z stubbing checked_mul_div -> kani_checked_mul_div_u64"
+      ],
+      "unwind": null,
+      "command": "cd chain/kernel && cargo kani -Z stubbing --harness loss_claim_eligibility_and_vesting_isolation",
+      "status": "PASS",
+      "solver_seconds": 65
+    },
+    {
+      "name": "insider_vesting_lockstep_pro_rata_bound",
+      "boundary": "Loss-claim & vesting isolation",
+      "source_files": [
+        "chain/kernel/src/mining.rs",
+        "chain/kernel/src/num.rs",
+        "chain/kernel/src/kani_proofs.rs"
+      ],
+      "covered_symbols": [
+        "mining::vest_amount"
+      ],
+      "property": "Lockstep vesting across two mining checkpoints equals exact floor(total * mined / cap) <= total, preserves locked + vested_counter == total, and prevents double-vesting even after spending from the vested account.",
+      "assumptions": [
+        "0 < total, cap <= 31; mined1 <= mined2 <= cap",
+        "-Z stubbing checked_mul_div -> kani_checked_mul_div_u16"
+      ],
+      "unwind": null,
+      "command": "cd chain/kernel && cargo kani -Z stubbing --harness insider_vesting_lockstep_pro_rata_bound",
+      "status": "PASS",
+      "solver_seconds": 20
+    },
+    {
+      "name": "art_curve_monotonicity_mint_burn_and_no_arb",
+      "boundary": "ART bonding curve & listing settlement",
+      "source_files": [
+        "chain/kernel/src/art.rs",
+        "chain/kernel/src/num.rs",
+        "chain/kernel/src/kani_proofs.rs"
+      ],
+      "covered_symbols": [
+        "art::price_at",
+        "art::quote_mint_one",
+        "art::quote_burn_one",
+        "art::fee_split",
+        "art::fp_pow"
+      ],
+      "property": "Linear, Exponential, and Rational Sigmoid curves are monotone non-decreasing, partition fees exactly into ART pool and artist share (zero per-trade studio fee) with zero underflow/overflow, and satisfy burn_net_proceeds(s+1) <= mint_gross_cost(s).",
+      "assumptions": [
+        "max_active in 2..=3, s_idx < max_active - 1 (s_idx == 0 for Exponential), p0 <= p_cap <= 64",
+        "Exponential step in {1.00, 1.01, 1.05, 1.10}*SCALE, Sigmoid midpoint in 1..=2, fee_bps in {0, 100, 250, 500}",
+        "-Z stubbing checked_mul_div -> kani_checked_mul_div_art_curve"
+      ],
+      "unwind": 4,
+      "command": "cd chain/kernel && cargo kani -Z stubbing --harness art_curve_monotonicity_mint_burn_and_no_arb",
+      "status": "PASS",
+      "solver_seconds": 190
+    },
+    {
+      "name": "art_listing_fixed_and_curve_plus_settlement_conservation",
+      "boundary": "ART bonding curve & listing settlement",
+      "source_files": [
+        "chain/kernel/src/art.rs",
+        "chain/kernel/src/num.rs",
+        "chain/kernel/src/kani_proofs.rs"
+      ],
+      "covered_symbols": [
+        "art::effective_ask_price",
+        "art::current_curve_sell_bid",
+        "art::fee_split"
+      ],
+      "property": "Fixed listings reject zero ask, CurvePlus listings floor at current_curve_sell_bid(r) + premium, and Vickrey settlement conserves buyer_max_price == surplus + seller_proceeds + artist_fee + art_pool_fee + mine_staker_fee.",
+      "assumptions": [
+        "p0 <= p_cap <= 64, active_supply in 1..=8, ask_price <= 64, buyer_max_price <= 128, fee_bps in {0, 100, 250, 500}",
+        "-Z stubbing checked_mul_div -> kani_checked_mul_div_u16"
+      ],
+      "unwind": null,
+      "command": "cd chain/kernel && cargo kani -Z stubbing --harness art_listing_fixed_and_curve_plus_settlement_conservation",
+      "status": "PASS",
+      "solver_seconds": 29
+    },
+    {
+      "name": "custody_quorum_distinct_owners_and_vote_lifecycle",
+      "boundary": "Custody & governance safety",
+      "source_files": [
+        "chain/kernel/src/custody.rs",
+        "chain/kernel/src/kani_proofs.rs"
+      ],
+      "covered_symbols": [
+        "custody::Quorum::valid",
+        "custody::Quorum::bit",
+        "custody::Quorum::met",
+        "custody::apply_approval",
+        "custody::apply_withdraw"
+      ],
+      "property": "Quorum validation rejects duplicate signers and out-of-range thresholds, distinct approvals increment vote count by 1, repeated approvals are refused, and approval withdrawal below threshold clears ready_ms.",
+      "assumptions": [
+        "5-signer quorum fixture (D-489 size)"
+      ],
+      "unwind": 8,
+      "command": "cd chain/kernel && cargo kani -Z stubbing --harness custody_quorum_distinct_owners_and_vote_lifecycle",
+      "status": "PASS",
+      "solver_seconds": 43
+    },
+    {
+      "name": "custody_rotate_48h_delay_expiry_window_and_2pct_daily_cap",
+      "boundary": "Custody & governance safety",
+      "source_files": [
+        "chain/kernel/src/custody.rs",
+        "chain/kernel/src/num.rs",
+        "chain/kernel/src/kani_proofs.rs"
+      ],
+      "covered_symbols": [
+        "custody::required_delay",
+        "custody::validate_proposal_expiry",
+        "custody::check_day_limit"
+      ],
+      "property": "Main Rotate enforces 48h delay and Recovery enforces 7d delay; proposal expiry accepts iff in [now+delay+15m, now+delay+24h]; D-489 200 bps daily cap refuses any cumulative daily spend > floor(2% * vault_bal).",
+      "assumptions": [
+        "now <= u64::MAX / 2",
+        "prev_day, amount, vault_bal <= 2^18",
+        "-Z stubbing checked_mul_div -> kani_checked_mul_div_u32"
+      ],
+      "unwind": 4,
+      "command": "cd chain/kernel && cargo kani -Z stubbing --harness custody_rotate_48h_delay_expiry_window_and_2pct_daily_cap",
+      "status": "PASS",
+      "solver_seconds": 22
+    },
+    {
+      "name": "custody_guardian_pause_only_and_terminal_proposal_no_revival",
+      "boundary": "Custody & governance safety",
+      "source_files": [
+        "chain/kernel/src/custody.rs",
+        "chain/kernel/src/apply.rs",
+        "chain/kernel/src/kani_proofs.rs"
+      ],
+      "covered_symbols": [
+        "custody::check_slot_action_permitted",
+        "custody::check_proposal_live",
+        "apply::check_bridge_active",
+        "apply::bridge_burn_accounting"
+      ],
+      "property": "Recovery guardians can only propose Rotate (never Transfer/Stake/Unstake/ClaimFees); paused bridge blocks all mint/burn/external transfers without state mutation; cleared or expired proposals cannot be revived.",
+      "assumptions": [
+        "Symbolic burn amount <= ALL_MINE / 4 over paused/disabled BridgeState and cleared/expired proposal slots"
+      ],
+      "unwind": null,
+      "command": "cd chain/kernel && cargo kani -Z stubbing --harness custody_guardian_pause_only_and_terminal_proposal_no_revival",
+      "status": "PASS",
+      "solver_seconds": 11
+    },
+    {
+      "name": "house_and_vault_settlement_ceiling_and_fifo_conservation",
+      "boundary": "House / table / vault settlement ceiling",
+      "source_files": [
+        "chain/kernel/src/house.rs",
+        "chain/kernel/src/vault.rs",
+        "chain/kernel/src/kani_proofs.rs"
+      ],
+      "covered_symbols": [
+        "house::check_settlement_ceiling",
+        "Vault::settle_stake_first",
+        "Vault::conserved"
+      ],
+      "property": "Settled payouts above stake + max_profit are refused; accepted settlements return stake first, satisfy stake_returned + profit_paid + profit_queued == returned <= stake + max_profit, keep queue_debt > 0 => backing == 0, and preserve Vault::conserved().",
+      "assumptions": [
+        "stake, max_profit, allocation, income, paid, distributed, existing_queued <= 2^48; returned <= 2^50",
+        "0 or 1 pre-existing queued FIFO claim in Map (CAPACITY = 4)"
+      ],
+      "unwind": 2,
+      "command": "cd chain/kernel && cargo kani -Z stubbing --harness house_and_vault_settlement_ceiling_and_fifo_conservation",
+      "status": "PASS",
+      "solver_seconds": 156
+    },
+    {
+      "name": "table_pool_division_exact_conservation",
+      "boundary": "House / table / vault settlement ceiling",
+      "source_files": [
+        "chain/kernel/src/rules.rs",
+        "chain/kernel/src/num.rs",
+        "chain/kernel/src/kani_proofs.rs"
+      ],
+      "covered_symbols": [
+        "rules::divide_pool",
+        "rules::divide",
+        "rules::rake_of"
+      ],
+      "property": "For every 8-seat table settlement accepted by divide_pool, paid + burned + dust + places + stakers == pool and dust <= 8 * dust_per_seat without overflow.",
+      "assumptions": [
+        "pool <= 2^18, burn+places+stakers <= 10_000 bps, dust_per_seat <= 16, 8-seat split",
+        "-Z stubbing checked_mul_div -> kani_checked_mul_div_u32"
+      ],
+      "unwind": 10,
+      "command": "cd chain/kernel && cargo kani -Z stubbing --harness table_pool_division_exact_conservation",
+      "status": "PASS",
+      "solver_seconds": 27
+    },
+    {
+      "name": "quoting_vault_liquidity_cap_and_pnl_accounting",
+      "boundary": "House / table / vault settlement ceiling",
+      "source_files": [
+        "chain/kernel/src/quoting_vault.rs",
+        "chain/kernel/src/kani_proofs.rs"
+      ],
+      "covered_symbols": [
+        "quoting_vault::check_market_deploy",
+        "quoting_vault::deploy_market_mine",
+        "quoting_vault::apply_market_return"
+      ],
+      "property": "Disabled, inactive, over-cap, or under-funded deploys return Err(VaultCap) without mutating RuleAccount::Liquidity or deployed_mine; valid deploys conserve Liquidity + deployed_mine; apply_market_return preserves exact PnL balance.",
+      "assumptions": [
+        "Balances, caps, and deltas <= ALL_MINE / 4"
+      ],
+      "unwind": null,
+      "command": "cd chain/kernel && cargo kani -Z stubbing --harness quoting_vault_liquidity_cap_and_pnl_accounting",
+      "status": "PASS",
+      "solver_seconds": 18
+    },
+    {
+      "name": "spot_genesis_1pct_depth_and_2pct_implied_mcap",
+      "boundary": "Day-0 SPOT AMM (spot.rs) & LP conservation",
+      "source_files": [
+        "chain/kernel/src/spot.rs",
+        "chain/kernel/src/params.rs",
+        "chain/kernel/src/num.rs",
+        "chain/kernel/src/kani_proofs.rs"
+      ],
+      "covered_symbols": [
+        "spot::spot_price",
+        "Params::spot_genesis_total_mine",
+        "SpotAsset::GENESIS_ALL"
+      ],
+      "property": "Canonical Params::settled disables Day-0 SPOT pools under D-434 earn-first graduation (spot_genesis_pool_mine, spot_liquidity_mine, and spot_genesis_total_mine are exactly zero); the legacy non-zero genesis construction preserves pool_mine == 1% of total_mine_supply and implied_mcap == 2% of total_mine_supply for any seed > MINIMUM_LIQUIDITY, with protocol-locked LP leaving MINIMUM_LIQUIDITY permanently locked.",
+      "assumptions": [
+        "Symbolic seed in (MINIMUM_LIQUIDITY, 2^62]",
+        "-Z stubbing checked_mul_div -> kani_checked_mul_div_u128"
+      ],
+      "unwind": null,
+      "command": "cd chain/kernel && cargo kani -Z stubbing --harness spot_genesis_1pct_depth_and_2pct_implied_mcap",
+      "status": "PASS",
+      "solver_seconds": 18
+    },
+    {
+      "name": "spot_swap_k_monotonicity_and_fee_conservation",
+      "boundary": "Day-0 SPOT AMM (spot.rs) & LP conservation",
+      "source_files": [
+        "chain/kernel/src/spot.rs",
+        "chain/kernel/src/num.rs",
+        "chain/kernel/src/kani_proofs.rs"
+      ],
+      "covered_symbols": [
+        "spot::quote_swap",
+        "spot::split_mine_fee"
+      ],
+      "property": "Every accepted SellMine and SellToken swap splits MINE fees strictly between holders and LPs, never drains reserves below zero, and preserves constant product k_after >= k_before.",
+      "assumptions": [
+        "0 < mine_reserve, token_reserve, amount <= 64",
+        "fee_bps in {0, 25, 100, 500}, holder_fee_bps in {0, fee_bps/2, fee_bps}",
+        "-Z stubbing checked_mul_div -> kani_checked_mul_div_u16"
+      ],
+      "unwind": null,
+      "command": "cd chain/kernel && cargo kani -Z stubbing --harness spot_swap_k_monotonicity_and_fee_conservation",
+      "status": "PASS",
+      "solver_seconds": 181
+    },
+    {
+      "name": "spot_lp_add_remove_conservation_min_liquidity_and_anti_jit_warmup",
+      "boundary": "Day-0 SPOT AMM (spot.rs) & LP conservation",
+      "source_files": [
+        "chain/kernel/src/spot.rs",
+        "chain/kernel/src/num.rs",
+        "chain/kernel/src/kani_proofs.rs"
+      ],
+      "covered_symbols": [
+        "spot::compute_add_liquidity",
+        "spot::apply_add_liquidity_pool",
+        "spot::apply_mature_lp",
+        "spot::apply_lp_fee_reward",
+        "spot::apply_claim_lp_rewards",
+        "spot::apply_remove_liquidity"
+      ],
+      "property": "Liquidity addition conserves MINE and drop tokens; anti-JIT 72-epoch warmup blocks zero-epoch LP fee-sniping and early claims; post-warmup rewards accrue <= fee_mine; liquidity removal keeps lp_supply >= MINIMUM_LIQUIDITY and conserves pool and reward reserves.",
+      "assumptions": [
+        "Pool reserves and lp_supply in (MINIMUM_LIQUIDITY, 2_048]; add_mine, add_tok in 1..=2_048; fee_mine in 1..=18",
+        "-Z stubbing checked_mul_div -> kani_checked_mul_div_spot_lp; isqrt_product -> kani_isqrt_product_unreachable"
+      ],
+      "unwind": null,
+      "command": "cd chain/kernel && cargo kani -Z stubbing --harness spot_lp_add_remove_conservation_min_liquidity_and_anti_jit_warmup",
+      "status": "PASS",
+      "solver_seconds": 54
+    }
+  ]
+}

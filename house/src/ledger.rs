@@ -44,7 +44,8 @@ pub struct EdgeDays {
 }
 
 impl EdgeDays {
-    fn add(&mut self, day: u64, edge: u128) {
+    /// Records `edge` earned on `day`, folding older days beyond [`EDGE_DAYS`] into `before`.
+    pub fn add(&mut self, day: u64, edge: u128) {
         match self.days.last_mut() {
             Some((d, e)) if *d == day => *e = e.saturating_add(edge),
             _ => self.days.push((day, edge)),
@@ -58,7 +59,7 @@ impl EdgeDays {
     /// A take from the Hearth or a close's share of the light left cancelled `edge` of what
     /// `day` earned. A take's day is the last kept; a share's can be an earlier kept day or one
     /// already rolled into `before` (catch-up closes).
-    fn cancel(&mut self, day: u64, edge: u128) {
+    pub fn cancel(&mut self, day: u64, edge: u128) {
         if let Some((_, e)) = self.days.iter_mut().find(|(d, _)| *d == day) {
             *e = e.saturating_sub(edge);
         } else {
@@ -199,7 +200,6 @@ pub struct Ledger {
     games: BTreeMap<GameId, GameLedger>,
     today: Today,
     closes: Closes,
-    edge: BTreeMap<mine_kernel::AccountId, EdgeDays>,
 }
 
 /// The key of a game's ledger, under `B`.
@@ -247,9 +247,10 @@ impl Ledger {
         &self.closes
     }
 
-    /// An account's EDGE by day, if any book of it has settled.
-    pub fn edge_days(&self, who: &mine_kernel::AccountId) -> Option<&EdgeDays> {
-        self.edge.get(who)
+    /// An account's EDGE by day. Removed from consensus state per D-505 (served by indexer from
+    /// block effects/events); returns `None` for API compatibility.
+    pub fn edge_days(&self, _who: &mine_kernel::AccountId) -> Option<&EdgeDays> {
+        None
     }
 
     /// The kernel's block: its closes and its settlements counted. Returns the leaves it changed.
@@ -264,34 +265,6 @@ impl Ledger {
         // What each account's books in this block moved its day by.
         let mut moved: BTreeMap<mine_kernel::AccountId, (u128, u128)> = BTreeMap::new();
         for e in effects {
-            // A take from the Hearth cancels the day's EDGE it hands back, and a close's share
-            // of the light left cancels the EDGE of the day it closes (the kernel's
-            // `house::cancel_today`/`cancel_day`): the account's days follow, so a share worked
-            // out from them is the kernel's. A game's counts keep the EDGE its books issued.
-            if let Effect::HearthTaken { account, edge, .. } = e {
-                if *edge > 0 {
-                    if let Some(d) = self.edge.get_mut(account) {
-                        d.cancel(day, *edge);
-                        dirty.insert(edge_key(account));
-                    }
-                }
-                continue;
-            }
-            if let Effect::HearthShared {
-                day: shared,
-                account,
-                edge,
-                ..
-            } = e
-            {
-                if *edge > 0 {
-                    if let Some(d) = self.edge.get_mut(account) {
-                        d.cancel(*shared, *edge);
-                        dirty.insert(edge_key(account));
-                    }
-                }
-                continue;
-            }
             let Effect::HouseSettled {
                 account,
                 game,
@@ -329,10 +302,6 @@ impl Ledger {
                         game: game.0,
                     };
                 }
-            }
-            if edge > 0 {
-                self.edge.entry(*account).or_default().add(day, edge);
-                dirty.insert(edge_key(account));
             }
             let m = moved.entry(*account).or_default();
             m.0 = m.0.saturating_add(stake);
@@ -431,7 +400,6 @@ impl Ledger {
     pub fn leaf_keys(&self) -> Vec<Vec<u8>> {
         let mut keys = vec![TODAY_KEY.to_vec(), CLOSES_KEY.to_vec()];
         keys.extend(self.games.keys().map(|g| game_key(*g)));
-        keys.extend(self.edge.keys().map(edge_key));
         keys
     }
 
@@ -443,10 +411,6 @@ impl Ledger {
             [b't', rest @ ..] if rest.len() == 4 => {
                 let game = GameId(u32::from_be_bytes(rest.try_into().ok()?));
                 Some(self.games.get(&game).map(encode_game))
-            }
-            [b'e', rest @ ..] if rest.len() == 32 => {
-                let who = mine_kernel::AccountId(rest.try_into().ok()?);
-                Some(self.edge.get(&who).map(encode_edge_days))
             }
             _ => None,
         }
@@ -461,11 +425,6 @@ impl Ledger {
         }
         w.bytes(&encode_today(&self.today));
         w.bytes(&encode_closes(&self.closes));
-        w.u32(self.edge.len() as u32);
-        for (a, e) in &self.edge {
-            w.fixed(&a.0);
-            w.bytes(&encode_edge_days(e));
-        }
     }
 
     /// What [`Ledger::encode`] wrote.
@@ -477,10 +436,6 @@ impl Ledger {
         }
         l.today = decode_today(r.bytes()?)?;
         l.closes = decode_closes(r.bytes()?)?;
-        for _ in 0..r.count(36)? {
-            let a = mine_kernel::AccountId(r.arr()?);
-            l.edge.insert(a, decode_edge_days(r.bytes()?)?);
-        }
         Some(l)
     }
 }

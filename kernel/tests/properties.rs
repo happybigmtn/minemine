@@ -183,20 +183,37 @@ fn the_generator_reaches_every_rule() {
 
 #[test]
 fn genesis_is_the_first_block_of_the_design() {
-    // GDD 9.1, D-304 revised + D-307: of the one billion, 100 million market making & liquidity
-    // (40M EDGE house, 35M PERP bankruptcy-remote house, 10M passive NDF AMM: 7M maker, 1M bank,
-    // 1M rewards, 1M market reserve; 10M spot AMM liquidity in RuleAccount::Liquidity; and 5M
-    // rule-bound MM guard in RuleAccount::MarketMaker), 300 million investors' and 300 million
-    // team's, all rule-bound. The public's 300 million — 150 million mined by work and the
-    // treasury's equal credit — is not yet issued. No Ember exists (decision 97).
+    // GDD 9.1, D-304 + D-307 + D-497: of the one billion, 100M LP/Treasury/Bots
+    // (40M EDGE house, 35M PERP house, 10M passive NDF AMM, 5M spot AMM liquidity in
+    // RuleAccount::Liquidity, 5M rule-bound MM guard in RuleAccount::MarketMaker, 3M treasury
+    // in RuleAccount::HeldBack, 2M bots in RuleAccount::Bots), 300M investors', 300M team's,
+    // 150M loss-claim/community-play reserves, and 1M one-time starter faucet reserve in
+    // RuleAccount::Faucet (PRRP-69: 100,000 × 10 MINE); the remaining 149M is mineable by work. No Ember exists.
     let m = 1_000_000 * mine_kernel::MINE;
     let s = State::genesis(settled()).unwrap();
     check_state(&s).unwrap();
-    assert_eq!(total_mine(&s), 700 * m);
-    assert_eq!(s.house.cash, 40 * m);
-    assert_eq!(s.biz_pools[&mine_kernel::PERP_BUSINESS_ID].backing, 35 * m);
-    assert_eq!(s.rule_balance(mine_kernel::RuleAccount::Liquidity), 10 * m);
+    assert_eq!(total_mine(&s), 850 * m + 1_000_000 * mine_kernel::MINE);
+    assert_eq!(
+        s.rule_balance(mine_kernel::RuleAccount::Faucet),
+        1_000_000 * mine_kernel::MINE
+    );
+    assert_eq!(s.house.cash, 0);
+    assert_eq!(s.biz_pools[&mine_kernel::PERP_BUSINESS_ID].backing, 0);
+    assert_eq!(s.rule_balance(mine_kernel::RuleAccount::Liquidity), 0);
+    assert_eq!(
+        s.rule_balance(mine_kernel::RuleAccount::GraduationTreasury),
+        80 * m
+    );
     assert_eq!(s.rule_balance(mine_kernel::RuleAccount::MarketMaker), 5 * m);
+    assert_eq!(s.rule_balance(mine_kernel::RuleAccount::HeldBack), 3 * m);
+    assert_eq!(s.rule_balance(mine_kernel::RuleAccount::Bots), 2 * m);
+    let spot_pools_gen: u128 = s.spot_pools.values().map(|p| p.mine_reserve).sum();
+    assert_eq!(spot_pools_gen, 0);
+    assert_eq!(s.rule_balance(mine_kernel::RuleAccount::LossClaim), 50 * m);
+    assert_eq!(
+        s.rule_balance(mine_kernel::RuleAccount::Season1Points),
+        100 * m
+    );
     assert_eq!(s.rule_balance(mine_kernel::RuleAccount::Investors), 300 * m);
     assert_eq!(s.rule_balance(mine_kernel::RuleAccount::Team), 300 * m);
     assert_eq!(total_embers(&s), 0);

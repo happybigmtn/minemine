@@ -90,13 +90,14 @@ fn closed(effects: &[Effect]) -> Vec<Effect> {
 #[test]
 fn the_house_holds_its_genesis_allocation() {
     let c = Chain::new(Params::settled(mine_kernel::testkit::keys(), GENESIS_MS));
-    assert_eq!(c.s.house.cash, 40_000_000 * MINE);
-    assert_eq!(house::equity(&c.s), 40_000_000 * MINE);
-    assert_eq!(house::tier(&c.s, house::equity(&c.s)), 3);
-    // The genesis shares: the NDF/TRADE pool's 35 million, the spot AMM liquidity's 25 million,
-    // the EDGE house's 40 million, the investors' 300 million and the team's 300 million (D-304
-    // revised).
-    assert_eq!(c.s.supply.genesis, 700_000_000 * MINE);
+    assert_eq!(c.s.house.cash, 0);
+    assert_eq!(house::equity(&c.s), 0);
+    // Zero-bankroll Papertrade genesis: house starts at tier 1 (`0 < 2.5M`) with 5M LP target.
+    assert_eq!(house::tier(&c.s, house::equity(&c.s)), 1);
+    assert_eq!(
+        c.s.supply.genesis,
+        850_000_000 * MINE + c.s.params.faucet_reserve
+    );
 }
 
 #[test]
@@ -663,6 +664,11 @@ fn a_grants_bound_mine_is_never_staked_and_mined_mine_is_at_once() {
             daily: false,
         },
     )]);
+    {
+        let acct = c.s.accounts.get_mut(&u(9)).unwrap();
+        acct.bound += acct.mine;
+        acct.mine = 0;
+    }
     let bound = c.bound_of(u(9));
     assert!(bound > 0 && c.mine_of(u(9)) == 0);
     c.refuse_tx(
@@ -1636,8 +1642,11 @@ fn a_hearth_take_cancels_whole_units_and_keeps_the_exact_remainder() {
 #[test]
 fn aud09_house_hour_ms_stays_60m_under_20m_mining_epochs() {
     let mut p = Params::settled(mine_kernel::testkit::keys(), GENESIS_MS);
+    p.full_crowd = 0;
+    p.mining_daily_cap = 0;
     p.house.allocation = 1_000_000 * MINE;
     let mut c = house_with(p);
+    c.fund(&[(u(1), 2)]);
     assert_eq!(c.s.params.epoch_ms, 1_200_000);
     assert_eq!(c.s.params.house.hour_ms, 3_600_000);
 

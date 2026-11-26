@@ -4,12 +4,17 @@
 //! defines one here. Every leaf of the kernel's state is written field by field in the order the
 //! kernel declares it; nothing is taken from a debug format.
 use crate::codec::{Reader, Writer};
+pub use crate::custody_codec::{custody, read_custody};
+use crate::custody_codec::{custody_call, read_custody_call};
 use mine_kernel::{
-    state::{Hold, LaneUse, Notice, Seat, Session, Share, Table, Waiting},
-    Account, AccountId, Asset, Authoriser, Authority, Change, EmberRule, Forward, FwdBank,
-    FwdObligation, GameId, Instructions, KeyGrant, KeyRing, Lobby, Owner, OwnerChange, OwnerSet,
-    Payee, Pending, PlaceHolder, Position, Prompted, SessionKey, Settled, Side, Stake, State,
-    TableKind, TxBody, VaultStatus,
+    state::{
+        BridgeIssuerMode, BridgeState, Hold, LaneUse, LossClaimConfig, Notice, OracleFeedState,
+        Season1PointsState, Seat, Session, Share, StorageDeposit, Table, ValidatorBond, Waiting,
+    },
+    Account, AccountId, Asset, AssetId, Authoriser, Authority, Change, EmberRule, Forward,
+    FwdBank, FwdObligation, GameId, Instructions, KeyGrant, KeyRing, Lobby, Owner, OwnerChange,
+    OwnerSet, Payee, Pending, PlaceHolder, Position, Prompted, SessionKey, Settled, Side, Stake,
+    StakeToken, State, TableKind, TxBody, VaultStatus,
 };
 
 /// The version of the leaf that holds an account's session keys. A leaf that begins with
@@ -306,6 +311,10 @@ fn read_instructions(r: &mut Reader<'_>) -> Option<Instructions> {
 /// A kernel transaction's body as bytes.
 pub fn tx_body(w: &mut Writer, body: &TxBody) {
     match body {
+        TxBody::Custody(call) => {
+            w.u8(50);
+            custody_call(w, call);
+        }
         TxBody::Transfer {
             to,
             asset: a,
@@ -647,12 +656,450 @@ pub fn tx_body(w: &mut Writer, body: &TxBody) {
             w.u8(48);
             spot_asset(w, *a);
         }
+        TxBody::SpotClaimLpRewards { asset: a } => {
+            w.u8(81);
+            spot_asset(w, *a);
+        }
+        TxBody::MemeSwap {
+            side: way,
+            amount,
+            min_out,
+        } => {
+            w.u8(64);
+            side(w, *way);
+            w.u128(*amount);
+            w.u128(*min_out);
+        }
         TxBody::ArtReveal { release, serial } => {
             w.u8(49);
             w.u32(*release);
             w.u32(*serial);
         }
+        TxBody::TransferAsset { asset, to, amount } => {
+            w.u8(51);
+            w.u32(asset.0);
+            w.fixed(&to.0);
+            w.u128(*amount);
+        }
+        TxBody::BridgeBurn {
+            asset,
+            amount,
+            l1_recipient,
+        } => {
+            w.u8(52);
+            w.u32(asset.0);
+            w.u128(*amount);
+            w.fixed(l1_recipient);
+        }
+        TxBody::ClaimLossAirdrop {
+            index,
+            amount,
+            verified_volume,
+            verified_loss,
+            proof,
+        } => {
+            w.u8(53);
+            w.u32(*index);
+            w.u128(*amount);
+            w.u128(*verified_volume);
+            w.u128(*verified_loss);
+            w.count(proof.len());
+            for node in proof {
+                w.fixed(node);
+            }
+        }
+        TxBody::SweepExpired { kind, key } => {
+            w.u8(54);
+            w.u8(*kind);
+            w.bytes(key);
+        }
+        TxBody::VeLock {
+            token,
+            amount,
+            months,
+            auto_extend,
+        } => {
+            w.u8(66);
+            w.u8(token.tag());
+            w.u128(*amount);
+            w.u8(*months);
+            w.bool(*auto_extend);
+        }
+        TxBody::VeExtend { token, months } => {
+            w.u8(67);
+            w.u8(token.tag());
+            w.u8(*months);
+        }
+        TxBody::VeSetAutoExtend { token, enabled } => {
+            w.u8(68);
+            w.u8(token.tag());
+            w.bool(*enabled);
+        }
+        TxBody::VeWithdraw { token } => {
+            w.u8(69);
+            w.u8(token.tag());
+        }
+        TxBody::VeClaim { token } => {
+            w.u8(70);
+            w.u8(token.tag());
+        }
+        TxBody::TransferToken { token, to, amount } => {
+            w.u8(71);
+            w.u8(token.tag());
+            w.fixed(&to.0);
+            w.u128(*amount);
+        }
+        TxBody::VaultFund { amount } => {
+            w.u8(72);
+            w.u128(*amount);
+        }
+        TxBody::SpotLadderTrade {
+            asset: a,
+            side: s,
+            amount,
+            min_out,
+        } => {
+            w.u8(73);
+            spot_asset(w, *a);
+            spot_side(w, *s);
+            w.u128(*amount);
+            w.u128(*min_out);
+        }
+        TxBody::SpotSetQuote {
+            asset: a,
+            bid_mine,
+            bid_price,
+            ask_tokens,
+            ask_price,
+        } => {
+            w.u8(74);
+            spot_asset(w, *a);
+            w.u128(*bid_mine);
+            w.u128(*bid_price);
+            w.u128(*ask_tokens);
+            w.u128(*ask_price);
+        }
+        TxBody::SpotCancelQuote { asset: a } => {
+            w.u8(75);
+            spot_asset(w, *a);
+        }
+        TxBody::SpotTakeQuote {
+            asset: a,
+            maker,
+            side: s,
+            amount,
+            min_out,
+        } => {
+            w.u8(76);
+            spot_asset(w, *a);
+            w.fixed(&maker.0);
+            spot_side(w, *s);
+            w.u128(*amount);
+            w.u128(*min_out);
+        }
+        TxBody::OddsPlaceOrder {
+            market_id,
+            side: s,
+            outcome,
+            price_bps,
+            shares,
+        } => {
+            w.u8(77);
+            w.u32(*market_id);
+            odds_side(w, *s);
+            odds_outcome(w, *outcome);
+            w.u32(*price_bps);
+            w.u128(*shares);
+        }
+        TxBody::OddsCancelOrder {
+            market_id,
+            order_id,
+        } => {
+            w.u8(78);
+            w.u32(*market_id);
+            w.u64(*order_id);
+        }
+        TxBody::OddsClaim { market_id } => {
+            w.u8(79);
+            w.u32(*market_id);
+        }
+        TxBody::ArtListCurvePlus {
+            release,
+            serial,
+            premium,
+        } => {
+            w.u8(80);
+            w.u32(*release);
+            w.u32(*serial);
+            w.u128(*premium);
+        }
+        TxBody::GradCommitAsk {
+            asset: a,
+            commit_hash,
+            lock_qty,
+        } => {
+            w.u8(82);
+            spot_asset(w, *a);
+            w.fixed(commit_hash);
+            w.u128(*lock_qty);
+        }
+        TxBody::GradRevealAsk {
+            asset: a,
+            ask_price,
+            qty,
+            salt,
+        } => {
+            w.u8(83);
+            spot_asset(w, *a);
+            w.u128(*ask_price);
+            w.u128(*qty);
+            w.fixed(salt);
+        }
+        TxBody::MemeOpenAuction {
+            ticker,
+            opening_bid_wei,
+        } => {
+            w.u8(84);
+            w.bytes(ticker.as_bytes());
+            w.u128(*opening_bid_wei);
+        }
+        TxBody::MemeBid { ticker, bid_wei } => {
+            w.u8(85);
+            w.bytes(ticker.as_bytes());
+            w.u128(*bid_wei);
+        }
+        TxBody::MemeFinalizeAuction { ticker } => {
+            w.u8(86);
+            w.bytes(ticker.as_bytes());
+        }
+        TxBody::MemeTickerSwap {
+            ticker,
+            side: s,
+            amount,
+            min_out,
+        } => {
+            w.u8(87);
+            w.bytes(ticker.as_bytes());
+            side(w, *s);
+            w.u128(*amount);
+            w.u128(*min_out);
+        }
+        TxBody::ClaimSeason1Points {
+            index,
+            amount,
+            proof,
+        } => {
+            w.u8(88);
+            w.u32(*index);
+            w.u128(*amount);
+            w.count(proof.len());
+            for node in proof {
+                w.fixed(node);
+            }
+        }
     }
+}
+
+fn u256_limbs(w: &mut Writer, v: [u64; 4]) {
+    for limb in v {
+        w.u64(limb);
+    }
+}
+
+fn read_u256_limbs(r: &mut Reader<'_>) -> Option<[u64; 4]> {
+    Some([r.u64()?, r.u64()?, r.u64()?, r.u64()?])
+}
+
+/// Encodes a [`VePool`] leaf.
+pub fn ve_pool(p: &mine_kernel::staking::VePool) -> Vec<u8> {
+    let mine_kernel::staking::VePool {
+        total_locked,
+        pending_fees,
+        settled_fees,
+        claimed_fees,
+        last_settled_epoch,
+        last_total_weight,
+        odd_to_mine,
+        stream_reservoir,
+        stream_per_epoch,
+        next_settle_epoch,
+        active_bias,
+        active_slope,
+        acc_r,
+        acc_er,
+        materialized_fees,
+    } = *p;
+    let mut w = Writer::default();
+    w.u128(total_locked);
+    w.u128(pending_fees);
+    w.u128(settled_fees);
+    w.u128(claimed_fees);
+    w.u64(last_settled_epoch);
+    w.u128(last_total_weight);
+    w.bool(odd_to_mine);
+    w.u128(stream_reservoir);
+    w.u128(stream_per_epoch);
+    w.u64(next_settle_epoch);
+    u256_limbs(&mut w, active_bias);
+    u256_limbs(&mut w, active_slope);
+    u256_limbs(&mut w, acc_r);
+    u256_limbs(&mut w, acc_er);
+    w.u128(materialized_fees);
+    w.0
+}
+
+/// Reads a [`VePool`] leaf.
+pub fn read_ve_pool(bytes: &[u8]) -> Option<mine_kernel::staking::VePool> {
+    let mut r = Reader::new(bytes);
+    let total_locked = r.u128()?;
+    let pending_fees = r.u128()?;
+    let settled_fees = r.u128()?;
+    let claimed_fees = r.u128()?;
+    let last_settled_epoch = r.u64()?;
+    let last_total_weight = r.u128()?;
+    let odd_to_mine = r.bool()?;
+    let stream_reservoir = if r.done() { 0 } else { r.u128()? };
+    let stream_per_epoch = if r.done() { 0 } else { r.u128()? };
+    let next_settle_epoch = if r.done() { 0 } else { r.u64()? };
+    let active_bias = if r.done() { [0; 4] } else { read_u256_limbs(&mut r)? };
+    let active_slope = if r.done() { [0; 4] } else { read_u256_limbs(&mut r)? };
+    let acc_r = if r.done() { [0; 4] } else { read_u256_limbs(&mut r)? };
+    let acc_er = if r.done() { [0; 4] } else { read_u256_limbs(&mut r)? };
+    let materialized_fees = if r.done() { 0 } else { r.u128()? };
+    let p = mine_kernel::staking::VePool {
+        total_locked,
+        pending_fees,
+        settled_fees,
+        claimed_fees,
+        last_settled_epoch,
+        last_total_weight,
+        odd_to_mine,
+        stream_reservoir,
+        stream_per_epoch,
+        next_settle_epoch,
+        active_bias,
+        active_slope,
+        acc_r,
+        acc_er,
+        materialized_fees,
+    };
+    r.done().then_some(p)
+}
+
+/// Encodes a [`VeLock`] leaf.
+pub fn ve_lock(l: &mine_kernel::staking::VeLock) -> Vec<u8> {
+    let mine_kernel::staking::VeLock {
+        amount,
+        unlock_ms,
+        auto_extend,
+        eligible_epoch,
+        claimable_mine,
+        pending_amount,
+        pending_eligible_epoch,
+        next_earn_epoch,
+        origin,
+        loss_claim_amount,
+    } = *l;
+    let mut w = Writer::default();
+    w.u128(amount);
+    w.u64(unlock_ms);
+    w.bool(auto_extend);
+    w.u64(eligible_epoch);
+    w.u128(claimable_mine);
+    w.u128(pending_amount);
+    w.u64(pending_eligible_epoch);
+    w.u64(next_earn_epoch);
+    w.u8(origin.as_u8());
+    w.u128(loss_claim_amount);
+    w.0
+}
+
+/// Reads a [`VeLock`] leaf.
+pub fn read_ve_lock(bytes: &[u8]) -> Option<mine_kernel::staking::VeLock> {
+    let mut r = Reader::new(bytes);
+    let amount = r.u128()?;
+    let unlock_ms = r.u64()?;
+    let auto_extend = r.bool()?;
+    let eligible_epoch = r.u64()?;
+    let claimable_mine = r.u128()?;
+    let pending_amount = if r.done() { 0 } else { r.u128()? };
+    let pending_eligible_epoch = if r.done() { 0 } else { r.u64()? };
+    let next_earn_epoch = if r.done() { 0 } else { r.u64()? };
+    let origin = if r.done() {
+        mine_kernel::LockOrigin::Standard
+    } else {
+        mine_kernel::LockOrigin::from_u8(r.u8()?)?
+    };
+    let loss_claim_amount = if r.done() { 0 } else { r.u128()? };
+    let l = mine_kernel::staking::VeLock {
+        amount,
+        unlock_ms,
+        auto_extend,
+        eligible_epoch,
+        claimable_mine,
+        pending_amount,
+        pending_eligible_epoch,
+        next_earn_epoch,
+        origin,
+        loss_claim_amount,
+    };
+    r.done().then_some(l)
+}
+
+/// Encodes a [`VeEpochDelta`] leaf.
+pub fn ve_epoch_delta(d: &mine_kernel::staking::VeEpochDelta) -> Vec<u8> {
+    let mine_kernel::staking::VeEpochDelta {
+        bias_add,
+        bias_sub,
+        slope_add,
+        slope_sub,
+        snapshot_refs,
+    } = *d;
+    let mut w = Writer::default();
+    u256_limbs(&mut w, bias_add);
+    u256_limbs(&mut w, bias_sub);
+    u256_limbs(&mut w, slope_add);
+    u256_limbs(&mut w, slope_sub);
+    w.u64(snapshot_refs);
+    w.0
+}
+
+/// Reads a [`VeEpochDelta`] leaf.
+pub fn read_ve_epoch_delta(bytes: &[u8]) -> Option<mine_kernel::staking::VeEpochDelta> {
+    let mut r = Reader::new(bytes);
+    let d = mine_kernel::staking::VeEpochDelta {
+        bias_add: read_u256_limbs(&mut r)?,
+        bias_sub: read_u256_limbs(&mut r)?,
+        slope_add: read_u256_limbs(&mut r)?,
+        slope_sub: read_u256_limbs(&mut r)?,
+        snapshot_refs: r.u64()?,
+    };
+    r.done().then_some(d)
+}
+
+/// Encodes a [`VeEpochSnapshot`] leaf.
+pub fn ve_epoch_snapshot(s: &mine_kernel::staking::VeEpochSnapshot) -> Vec<u8> {
+    let mine_kernel::staking::VeEpochSnapshot {
+        acc_r,
+        acc_er,
+        refs,
+    } = *s;
+    let mut w = Writer::default();
+    u256_limbs(&mut w, acc_r);
+    u256_limbs(&mut w, acc_er);
+    w.u64(refs);
+    w.0
+}
+
+/// Reads a [`VeEpochSnapshot`] leaf.
+pub fn read_ve_epoch_snapshot(bytes: &[u8]) -> Option<mine_kernel::staking::VeEpochSnapshot> {
+    let mut r = Reader::new(bytes);
+    let s = mine_kernel::staking::VeEpochSnapshot {
+        acc_r: read_u256_limbs(&mut r)?,
+        acc_er: read_u256_limbs(&mut r)?,
+        refs: r.u64()?,
+    };
+    r.done().then_some(s)
 }
 
 fn side(w: &mut Writer, s: Side) {
@@ -703,6 +1150,10 @@ pub fn forward(s: &State) -> Vec<u8> {
         bank,
         day_units,
         day_mine,
+        day_twap_sum_hi,
+        day_twap_sum,
+        day_twap_weight,
+        day_twap_count,
         prices,
         last_price,
         last_floor,
@@ -780,6 +1231,10 @@ pub fn forward(s: &State) -> Vec<u8> {
     w.u64(*queue_head);
     w.u64(*queue_tail);
     w.u64(*next_obligation);
+    w.u128(*day_twap_sum);
+    w.u64(*day_twap_count);
+    w.u128(*day_twap_sum_hi);
+    w.u128(*day_twap_weight);
     w.0
 }
 
@@ -826,6 +1281,10 @@ pub fn read_forward(leaf: &[u8]) -> Option<(Forward, u128)> {
     let queue_head = r.u64()?;
     let queue_tail = r.u64()?;
     let next_obligation = r.u64()?;
+    let day_twap_sum = if r.done() { 0 } else { r.u128()? };
+    let day_twap_count = if r.done() { 0 } else { r.u64()? };
+    let day_twap_sum_hi = if r.done() { 0 } else { r.u128()? };
+    let day_twap_weight = if r.done() { 0 } else { r.u128()? };
     let f = Forward {
         started,
         listed,
@@ -867,6 +1326,10 @@ pub fn read_forward(leaf: &[u8]) -> Option<(Forward, u128)> {
         bank,
         day_units,
         day_mine,
+        day_twap_sum_hi,
+        day_twap_sum,
+        day_twap_weight,
+        day_twap_count,
         prices,
         last_price,
         last_floor,
@@ -1148,10 +1611,167 @@ pub fn read_tx_body(r: &mut Reader<'_>) -> Option<TxBody> {
         48 => TxBody::SpotCancelLimit {
             asset: read_spot_asset(r)?,
         },
+        50 => TxBody::Custody(read_custody_call(r)?),
+        64 => TxBody::MemeSwap {
+            side: read_side(r)?,
+            amount: r.u128()?,
+            min_out: r.u128()?,
+        },
         49 => TxBody::ArtReveal {
             release: r.u32()?,
             serial: r.u32()?,
         },
+        51 => TxBody::TransferAsset {
+            asset: AssetId(r.u32()?),
+            to: AccountId(r.arr()?),
+            amount: r.u128()?,
+        },
+        52 => TxBody::BridgeBurn {
+            asset: AssetId(r.u32()?),
+            amount: r.u128()?,
+            l1_recipient: r.arr()?,
+        },
+        53 => {
+            let index = r.u32()?;
+            let amount = r.u128()?;
+            let verified_volume = r.u128()?;
+            let verified_loss = r.u128()?;
+            let n = r.count_of(32)?;
+            if n > 64 {
+                return None;
+            }
+            let mut proof = Vec::with_capacity(n);
+            for _ in 0..n {
+                proof.push(r.arr()?);
+            }
+            TxBody::ClaimLossAirdrop {
+                index,
+                amount,
+                verified_volume,
+                verified_loss,
+                proof,
+            }
+        }
+        54 => TxBody::SweepExpired {
+            kind: r.u8()?,
+            key: r.bytes()?.to_vec(),
+        },
+        66 => TxBody::VeLock {
+            token: StakeToken::from_tag(r.u8()?)?,
+            amount: r.u128()?,
+            months: r.u8()?,
+            auto_extend: r.bool()?,
+        },
+        67 => TxBody::VeExtend {
+            token: StakeToken::from_tag(r.u8()?)?,
+            months: r.u8()?,
+        },
+        68 => TxBody::VeSetAutoExtend {
+            token: StakeToken::from_tag(r.u8()?)?,
+            enabled: r.bool()?,
+        },
+        69 => TxBody::VeWithdraw {
+            token: StakeToken::from_tag(r.u8()?)?,
+        },
+        70 => TxBody::VeClaim {
+            token: StakeToken::from_tag(r.u8()?)?,
+        },
+        71 => TxBody::TransferToken {
+            token: StakeToken::from_tag(r.u8()?)?,
+            to: AccountId(r.arr()?),
+            amount: r.u128()?,
+        },
+        72 => TxBody::VaultFund { amount: r.u128()? },
+        73 => TxBody::SpotLadderTrade {
+            asset: read_spot_asset(r)?,
+            side: read_spot_side(r)?,
+            amount: r.u128()?,
+            min_out: r.u128()?,
+        },
+        74 => TxBody::SpotSetQuote {
+            asset: read_spot_asset(r)?,
+            bid_mine: r.u128()?,
+            bid_price: r.u128()?,
+            ask_tokens: r.u128()?,
+            ask_price: r.u128()?,
+        },
+        75 => TxBody::SpotCancelQuote {
+            asset: read_spot_asset(r)?,
+        },
+        76 => TxBody::SpotTakeQuote {
+            asset: read_spot_asset(r)?,
+            maker: AccountId(r.arr()?),
+            side: read_spot_side(r)?,
+            amount: r.u128()?,
+            min_out: r.u128()?,
+        },
+        77 => TxBody::OddsPlaceOrder {
+            market_id: r.u32()?,
+            side: read_odds_side(r)?,
+            outcome: read_odds_outcome(r)?,
+            price_bps: r.u32()?,
+            shares: r.u128()?,
+        },
+        78 => TxBody::OddsCancelOrder {
+            market_id: r.u32()?,
+            order_id: r.u64()?,
+        },
+        79 => TxBody::OddsClaim {
+            market_id: r.u32()?,
+        },
+        80 => TxBody::ArtListCurvePlus {
+            release: r.u32()?,
+            serial: r.u32()?,
+            premium: r.u128()?,
+        },
+        81 => TxBody::SpotClaimLpRewards {
+            asset: read_spot_asset(r)?,
+        },
+        82 => TxBody::GradCommitAsk {
+            asset: read_spot_asset(r)?,
+            commit_hash: r.arr()?,
+            lock_qty: r.u128()?,
+        },
+        83 => TxBody::GradRevealAsk {
+            asset: read_spot_asset(r)?,
+            ask_price: r.u128()?,
+            qty: r.u128()?,
+            salt: r.arr()?,
+        },
+        84 => TxBody::MemeOpenAuction {
+            ticker: r.string()?,
+            opening_bid_wei: r.u128()?,
+        },
+        85 => TxBody::MemeBid {
+            ticker: r.string()?,
+            bid_wei: r.u128()?,
+        },
+        86 => TxBody::MemeFinalizeAuction {
+            ticker: r.string()?,
+        },
+        87 => TxBody::MemeTickerSwap {
+            ticker: r.string()?,
+            side: read_side(r)?,
+            amount: r.u128()?,
+            min_out: r.u128()?,
+        },
+        88 => {
+            let index = r.u32()?;
+            let amount = r.u128()?;
+            let n = r.count_of(32)?;
+            if n > 64 {
+                return None;
+            }
+            let mut proof = Vec::with_capacity(n);
+            for _ in 0..n {
+                proof.push(r.arr()?);
+            }
+            TxBody::ClaimSeason1Points {
+                index,
+                amount,
+                proof,
+            }
+        }
         _ => return None,
     })
 }
@@ -1189,6 +1809,7 @@ pub fn account(a: &Account) -> Vec<u8> {
         open_shares,
         embers,
         credits,
+        credits_day,
         inviter,
         born_day,
         granted,
@@ -1204,6 +1825,13 @@ pub fn account(a: &Account) -> Vec<u8> {
         lost_to_pool,
         won_from_pool,
         repaid,
+        mining_days_mask,
+        mining_last_day,
+        faucet_refills_total,
+        verified_losses,
+        checked_mining_epochs,
+        mining_allowance,
+        mining_allowance_min,
     } = a;
     let mut w = Writer::default();
     w.u64(*nonce);
@@ -1247,12 +1875,22 @@ pub fn account(a: &Account) -> Vec<u8> {
     for v in [lost_to_pool, won_from_pool, repaid] {
         w.u128(*v);
     }
+    w.u64(*credits_day);
+    w.u32(*mining_days_mask);
+    w.u64(*mining_last_day);
+    w.u128(*faucet_refills_total);
+    w.u128(*verified_losses);
+    w.u64(*checked_mining_epochs);
+    w.u128(*mining_allowance);
+    w.u64(*mining_allowance_min);
     w.0
 }
 
 /// Where an account's mining fields begin in its leaf, counted from the end: `fresh`, `in_play`,
-/// `checked`, `debt` and what follows them are of fixed length.
-const ACCOUNT_TAIL: usize = 4 * 16 + 4 + 8 + 1 + 4 + 16 + 16 + 8 + 3 * 16;
+/// `checked`, `debt` and what follows them are of fixed length (including trailing `credits_day`,
+/// `mining_days_mask`, `mining_last_day`, `faucet_refills_total`, `verified_losses`,
+/// `checked_mining_epochs`).
+const ACCOUNT_TAIL: usize = 4 * 16 + 4 + 8 + 1 + 4 + 16 + 16 + 8 + 3 * 16 + 8 + 4 + 8 + 16 + 16 + 8;
 
 /// What a client reads of an account's unchecked MINE from its leaf: `fresh` (the part of its
 /// ordinary MINE whose hour is not final), `in_play` (unchecked MINE it has spent) and `checked`
@@ -1429,7 +2067,7 @@ fn market_from(r: &mut Reader<'_>) -> Option<Market> {
 }
 
 /// How many rule-bound accounts the globals leaf carries a balance for (`State::rule`).
-const RULE_ACCOUNTS: usize = 14;
+const RULE_ACCOUNTS: usize = 17;
 
 /// A stake's leaf.
 pub fn stake(s: &Stake) -> Vec<u8> {
@@ -1587,6 +2225,14 @@ fn change(w: &mut Writer, c: &Change) {
             w.u8(5);
             w.u32(*bps);
         }
+        Change::RulesUpgrade {
+            rules_version,
+            height,
+        } => {
+            w.u8(6);
+            w.u32(*rules_version);
+            w.u64(*height);
+        }
     }
 }
 
@@ -1607,6 +2253,10 @@ pub fn read_change(r: &mut Reader<'_>) -> Option<Change> {
         },
         4 => Change::CreditKeepPpb(r.u64()?),
         5 => Change::BoostExtraBps(r.u32()?),
+        6 => Change::RulesUpgrade {
+            rules_version: r.u32()?,
+            height: r.u64()?,
+        },
         _ => return None,
     })
 }
@@ -1627,6 +2277,8 @@ pub fn globals(s: &State) -> Vec<u8> {
         day,
         supply,
         accounts: _,
+        custody: _,
+        custody_beneficiaries,
         shares: _,
         rule,
         mining,
@@ -1696,6 +2348,8 @@ pub fn globals(s: &State) -> Vec<u8> {
         biz_matches: _,
         // Curated ART releases, tokens, on-chain scripts, and dependencies are leaves of their own
         // (`ka\x01`, `ka\x02`, `ka\x04..=\x07`); the three in-block clearing batches are always empty between blocks.
+        meme_markets: _,
+        meme_holders: _,
         art_releases: _,
         art_tokens: _,
         art_release_scripts: _,
@@ -1710,11 +2364,61 @@ pub fn globals(s: &State) -> Vec<u8> {
         // and `spot_batch` is transient within a block.
         spot_pools: _,
         spot_lp: _,
+        spot_lp_rewards: _,
+        spot_lp_maturities: _,
         spot_limits: _,
         spot_batch,
-        // The rule-bound MM guard is a leaf of its own (`mm_guard`, key `kG`).
+        // The rule-bound MM guard is a leaf of its own (`mm_guard`, key `kG`), and vote-escrow
+        // pools, locks, deltas, and snapshots live under `kV\x01..=\x04`.
         mm_guard: _,
+        ve_pools: _,
+        ve_locks: _,
+        ve_epoch_deltas: _,
+        ve_epoch_snapshots: _,
+        // Shared protocol quoting vault, HIP-2 ladders, D-495 fee splits, maker scores, NDF guard,
+        // and ODDS v1 order book each have dedicated leaves (`kVg..kVn`, `kDm..kDs`).
+        quoting_vault: _,
+        vault_markets: _,
+        fee_splits: _,
+        spot_ladders: _,
+        spot_quotes: _,
+        maker_scores: _,
+        ndf_guard: _,
+        odds_markets: _,
+        odds_orders: _,
+        odds_positions: _,
+        odds_seasons: _,
+        drop_graduations: _,
+        grad_commits: _,
+        meme_auctions: _,
+        meme_tickers: _,
+        meme_ticker_holders: _,
+        meme_ticker_batch: _,
+        meme_trailing_clearing_price,
+        meme_last_settled_ms,
         last_beacon,
+        investors_vested_total,
+        team_vested_total,
+        rules_version,
+        schema_version,
+        pending_upgrade,
+        external_balances: _,
+        bridge: _,
+        validator_bonds: _,
+        oracle_feeds: _,
+        stake_expiries: _,
+        house_day_active: _,
+        house_pending_accounts: _,
+        biz_pending_accounts: _,
+        biz_receipt_expiries: _,
+        spot_limit_index: _,
+        art_burn_bitmap: _,
+        storage_deposits: _,
+        loss_claim: _,
+        loss_claim_nullifiers: _,
+        season1_points: _,
+        season1_points_nullifiers: _,
+        meme_batch: _,
     } = s;
     let mut w = Writer::default();
     w.u64(*height);
@@ -1865,6 +2569,37 @@ pub fn globals(s: &State) -> Vec<u8> {
     w.u64(params.credit_keep_ppb);
     w.u32(params.boost_extra_bps);
     w.fixed(last_beacon);
+    w.u128(*investors_vested_total);
+    w.u128(*team_vested_total);
+    // The versions sit at the tail, so that every prefix reader (the market, the ladder, the
+    // indexer) reads today's leaves and these alike (`docs/build/UPGRADES.md` section 4).
+    w.u32(*schema_version);
+    w.u32(*rules_version);
+    match pending_upgrade {
+        None => w.u8(0),
+        Some(u) => {
+            w.u8(if u.not_before_ms == 0 { 1 } else { 2 });
+            w.u32(u.rules_version);
+            w.u64(u.height);
+            if u.not_before_ms != 0 {
+                w.u64(u.not_before_ms);
+            }
+        }
+    }
+    if custody_beneficiaries.iter().any(Option::is_some)
+        || *meme_trailing_clearing_price != 0
+        || *meme_last_settled_ms != 0
+    {
+        for id in custody_beneficiaries {
+            opt_account(&mut w, id);
+        }
+        if *meme_trailing_clearing_price != 0 || *meme_last_settled_ms != 0 {
+            w.u128(*meme_trailing_clearing_price);
+            if *meme_last_settled_ms != 0 {
+                w.u64(*meme_last_settled_ms);
+            }
+        }
+    }
     w.0
 }
 
@@ -1916,6 +2651,14 @@ pub fn read_account(leaf: &[u8]) -> Option<Account> {
         lost_to_pool: r.u128()?,
         won_from_pool: r.u128()?,
         repaid: r.u128()?,
+        credits_day: if r.done() { 0 } else { r.u64()? },
+        mining_days_mask: if r.done() { 0 } else { r.u32()? },
+        mining_last_day: if r.done() { 0 } else { r.u64()? },
+        faucet_refills_total: if r.done() { 0 } else { r.u128()? },
+        verified_losses: if r.done() { 0 } else { r.u128()? },
+        checked_mining_epochs: if r.done() { 0 } else { r.u64()? },
+        mining_allowance: if r.done() { 0 } else { r.u128()? },
+        mining_allowance_min: if r.done() { 0 } else { r.u64()? },
     };
     r.done().then_some(account)
 }
@@ -2109,6 +2852,54 @@ pub fn read_globals(s: &mut State, leaf: &[u8]) -> bool {
         s.params.credit_keep_ppb = r.u64()?;
         s.params.boost_extra_bps = r.u32()?;
         s.last_beacon = r.arr()?;
+        s.investors_vested_total = r.u128()?;
+        s.team_vested_total = r.u128()?;
+        s.schema_version = r.u32()?;
+        s.rules_version = r.u32()?;
+        s.pending_upgrade = match r.u8()? {
+            0 => None,
+            tag @ (1 | 2) => {
+                let rules_version = r.u32()?;
+                let height = r.u64()?;
+                let not_before_ms = if tag == 2 {
+                    let ms = r.u64()?;
+                    if ms == 0 {
+                        return None;
+                    }
+                    ms
+                } else {
+                    0
+                };
+                Some(mine_kernel::PendingUpgrade {
+                    rules_version,
+                    height,
+                    not_before_ms,
+                })
+            }
+            _ => return None,
+        };
+        s.meme_trailing_clearing_price = 0;
+        s.meme_last_settled_ms = 0;
+        if !r.done() {
+            s.custody_beneficiaries = [
+                read_opt_account(r)?,
+                read_opt_account(r)?,
+                read_opt_account(r)?,
+            ];
+            if !r.done() {
+                s.meme_trailing_clearing_price = r.u128()?;
+                if !r.done() {
+                    s.meme_last_settled_ms = r.u64()?;
+                    if s.meme_last_settled_ms == 0 {
+                        return None;
+                    }
+                } else if s.meme_trailing_clearing_price == 0 {
+                    return None;
+                }
+            } else if s.custody_beneficiaries.iter().all(Option::is_none) {
+                return None;
+            }
+        }
         r.done().then_some(())
     }
     go(s, &mut Reader::new(leaf)).is_some()
@@ -2145,6 +2936,23 @@ pub fn house_bank(b: &mine_kernel::HouseBank) -> Vec<u8> {
     w.u64(b.hour);
     w.u128(b.hour_profit);
     w.u8(b.status.as_u8());
+    w.u128(b.burned);
+    w.u128(b.routed);
+    w.u64(b.solvent_streak_days);
+    w.u64(b.activated_through_day);
+    w.u128(b.side_bucket);
+    match b.insolvent_since_ms {
+        None => w.u8(0),
+        Some(ts) => {
+            w.u8(1);
+            w.u64(ts);
+        }
+    }
+    w.u128(b.fees_today);
+    w.u128(b.trailing_daily_fees);
+    w.u128(b.ema7_daily_gross_wins);
+    w.u128(b.ema30_daily_gross_wins);
+    w.u128(b.ratcheted_lp_target);
     w.0
 }
 
@@ -2175,6 +2983,25 @@ pub fn read_house_bank(bytes: &[u8]) -> Option<mine_kernel::HouseBank> {
         hour: r.u64()?,
         hour_profit: r.u128()?,
         status: VaultStatus::from_u8(r.u8()?)?,
+        burned: if r.done() { 0 } else { r.u128()? },
+        routed: if r.done() { 0 } else { r.u128()? },
+        solvent_streak_days: if r.done() { 0 } else { r.u64()? },
+        activated_through_day: if r.done() { 0 } else { r.u64()? },
+        side_bucket: if r.done() { 0 } else { r.u128()? },
+        insolvent_since_ms: if r.done() {
+            None
+        } else {
+            match r.u8()? {
+                0 => None,
+                1 => Some(r.u64()?),
+                _ => return None,
+            }
+        },
+        fees_today: if r.done() { 0 } else { r.u128()? },
+        trailing_daily_fees: if r.done() { 0 } else { r.u128()? },
+        ema7_daily_gross_wins: if r.done() { 0 } else { r.u128()? },
+        ema30_daily_gross_wins: if r.done() { 0 } else { r.u128()? },
+        ratcheted_lp_target: if r.done() { 0 } else { r.u128()? },
     };
     r.done().then_some(b)
 }
@@ -2357,6 +3184,8 @@ pub fn edge_account(a: &mine_kernel::EdgeAccount) -> Vec<u8> {
     ] {
         w.u128(v);
     }
+    w.u64(a.minted_day);
+    w.u128(a.minted_today);
     w.0
 }
 
@@ -2375,6 +3204,8 @@ pub fn read_edge_account(bytes: &[u8]) -> Option<mine_kernel::EdgeAccount> {
         accrued: r.u128()?,
         accrued_frac: r.u128()?,
         claimed: r.u128()?,
+        minted_day: if r.done() { 0 } else { r.u64()? },
+        minted_today: if r.done() { 0 } else { r.u128()? },
     };
     r.done().then_some(a)
 }
@@ -3050,6 +3881,38 @@ pub fn biz_pool(p: &PoolLedger) -> Vec<u8> {
             w.u64(e);
         }
     }
+    w.u128(p.burned);
+    w.fixed(&p.receipts_commitment);
+    w.fixed(&p.matches_commitment);
+    w.u128(p.routed);
+    w.u128(p.side_bucket);
+    match p.insolvent_since_ms {
+        None => w.u8(0),
+        Some(ts) => {
+            w.u8(1);
+            w.u64(ts);
+        }
+    }
+    w.count(p.escrowed_payables.len());
+    for (payee, unlock_day, amount) in &p.escrowed_payables {
+        payee_ref(&mut w, payee);
+        w.u64(*unlock_day);
+        w.u128(*amount);
+    }
+    w.count(p.art_burn_unlocks.len());
+    for (artist, release, token, unlock_day) in &p.art_burn_unlocks {
+        w.u32(*artist);
+        w.u32(*release);
+        w.u32(*token);
+        w.u64(*unlock_day);
+    }
+    w.u128(p.fees_today);
+    w.u128(p.trailing_daily_fees);
+    w.u128(p.ema7_daily_gross_wins);
+    w.u128(p.ema30_daily_gross_wins);
+    w.u128(p.ratcheted_lp_target);
+    w.u64(p.solvent_streak_days);
+    w.u64(p.activated_through_period);
     w.0
 }
 
@@ -3103,6 +3966,49 @@ pub fn read_biz_pool(bytes: &[u8]) -> Option<PoolLedger> {
             1 => Some(r.u64()?),
             _ => return None,
         },
+        burned: if r.done() { 0 } else { r.u128()? },
+        receipts_commitment: if r.done() { [0; 32] } else { r.arr()? },
+        matches_commitment: if r.done() { [0; 32] } else { r.arr()? },
+        routed: if r.done() { 0 } else { r.u128()? },
+        side_bucket: if r.done() { 0 } else { r.u128()? },
+        insolvent_since_ms: if r.done() {
+            None
+        } else {
+            match r.u8()? {
+                0 => None,
+                1 => Some(r.u64()?),
+                _ => return None,
+            }
+        },
+        escrowed_payables: if r.done() {
+            Vec::new()
+        } else {
+            let mut v = Vec::new();
+            for _ in 0..r.count_of(57)? {
+                let payee = PayeeRef {
+                    kind: r.u8()?,
+                    id: r.arr()?,
+                };
+                v.push((payee, r.u64()?, r.u128()?));
+            }
+            v
+        },
+        art_burn_unlocks: if r.done() {
+            Vec::new()
+        } else {
+            let mut v = Vec::new();
+            for _ in 0..r.count_of(20)? {
+                v.push((r.u32()?, r.u32()?, r.u32()?, r.u64()?));
+            }
+            v
+        },
+        fees_today: if r.done() { 0 } else { r.u128()? },
+        trailing_daily_fees: if r.done() { 0 } else { r.u128()? },
+        ema7_daily_gross_wins: if r.done() { 0 } else { r.u128()? },
+        ema30_daily_gross_wins: if r.done() { 0 } else { r.u128()? },
+        ratcheted_lp_target: if r.done() { 0 } else { r.u128()? },
+        solvent_streak_days: if r.done() { 0 } else { r.u64()? },
+        activated_through_period: if r.done() { 0 } else { r.u64()? },
     };
     r.done().then_some(p)
 }
@@ -3209,6 +4115,8 @@ pub fn biz_holder(a: &HolderAccount) -> Vec<u8> {
         w.u128(e.q);
         w.u128(e.r);
     }
+    w.u64(a.minted_day);
+    w.u128(a.minted_today);
     w.0
 }
 
@@ -3245,6 +4153,8 @@ pub fn read_biz_holder(bytes: &[u8]) -> Option<HolderAccount> {
         claimed: a_claimed,
         cum_basis: a_cum_basis,
         issue_rem,
+        minted_day: if r.done() { 0 } else { r.u64()? },
+        minted_today: if r.done() { 0 } else { r.u128()? },
     };
     r.done().then_some(a)
 }
@@ -3743,6 +4653,16 @@ pub fn spot_pool(p: &mine_kernel::spot::SpotPool) -> Vec<u8> {
         holder_fee_bps,
         fees_to_holders,
         active,
+        twap_cur_sum,
+        twap_cur_ms,
+        twap_prev_sum,
+        twap_prev_ms,
+        twap_bucket_start_ms,
+        last_twap_ms,
+        last_twap_price,
+        lp_reward_index,
+        lp_reward_reserve,
+        lp_eligible_shares,
     } = *p;
     let mut w = Writer::default();
     w.u128(mine_reserve);
@@ -3752,6 +4672,16 @@ pub fn spot_pool(p: &mine_kernel::spot::SpotPool) -> Vec<u8> {
     w.u32(holder_fee_bps);
     w.u128(fees_to_holders);
     w.bool(active);
+    w.u128(twap_cur_sum);
+    w.u64(twap_cur_ms);
+    w.u128(twap_prev_sum);
+    w.u64(twap_prev_ms);
+    w.u64(twap_bucket_start_ms);
+    w.u64(last_twap_ms);
+    w.u128(last_twap_price);
+    w.u128(lp_reward_index);
+    w.u128(lp_reward_reserve);
+    w.u128(lp_eligible_shares);
     w.0
 }
 
@@ -3766,8 +4696,42 @@ pub fn read_spot_pool(leaf: &[u8]) -> Option<mine_kernel::spot::SpotPool> {
         holder_fee_bps: r.u32()?,
         fees_to_holders: r.u128()?,
         active: r.bool()?,
+        twap_cur_sum: if r.done() { 0 } else { r.u128()? },
+        twap_cur_ms: if r.done() { 0 } else { r.u64()? },
+        twap_prev_sum: if r.done() { 0 } else { r.u128()? },
+        twap_prev_ms: if r.done() { 0 } else { r.u64()? },
+        twap_bucket_start_ms: if r.done() { 0 } else { r.u64()? },
+        last_twap_ms: if r.done() { 0 } else { r.u64()? },
+        last_twap_price: if r.done() { 0 } else { r.u128()? },
+        lp_reward_index: if r.done() { 0 } else { r.u128()? },
+        lp_reward_reserve: if r.done() { 0 } else { r.u128()? },
+        lp_eligible_shares: if r.done() { 0 } else { r.u128()? },
     };
     r.done().then_some(p)
+}
+
+/// Encodes a permissionless [`SpotLpReward`] leaf (`State::spot_lp_rewards`).
+pub fn spot_lp_reward(r: &mine_kernel::SpotLpReward) -> Vec<u8> {
+    let mut w = Writer::default();
+    w.u128(r.eligible_shares);
+    w.u128(r.pending_shares);
+    w.u64(r.pending_eligible_epoch);
+    w.u128(r.reward_index);
+    w.u128(r.accrued_mine);
+    w.0
+}
+
+/// Decodes a [`SpotLpReward`] leaf.
+pub fn read_spot_lp_reward(bytes: &[u8]) -> Option<mine_kernel::SpotLpReward> {
+    let mut r = Reader::new(bytes);
+    let rew = mine_kernel::SpotLpReward {
+        eligible_shares: r.u128()?,
+        pending_shares: r.u128()?,
+        pending_eligible_epoch: r.u64()?,
+        reward_index: r.u128()?,
+        accrued_mine: r.u128()?,
+    };
+    r.done().then_some(rew)
 }
 fn read_liability_bound(r: &mut Reader<'_>) -> Option<LiabilityBound> {
     Some(match r.u8()? {
@@ -4457,6 +5421,8 @@ pub fn art_release(rel: &mine_kernel::ArtRelease) -> Vec<u8> {
         open_height,
         paused,
         reveal_delay_blocks,
+        surplus_pool,
+        surplus_index_scaled,
     } = *rel;
     let mut w = Writer::default();
     w.u32(release_id);
@@ -4481,41 +5447,79 @@ pub fn art_release(rel: &mine_kernel::ArtRelease) -> Vec<u8> {
     w.u64(open_height);
     w.bool(paused);
     w.u64(reveal_delay_blocks);
+    if surplus_pool != 0 || surplus_index_scaled != 0 {
+        w.u128(surplus_pool);
+        w.u128(surplus_index_scaled);
+    }
     w.0
 }
 
 /// The `ArtRelease` its canonical 194-byte `ka\x01` leaf holds.
 pub fn read_art_release(bytes: &[u8]) -> Option<mine_kernel::ArtRelease> {
     let mut r = Reader::new(bytes);
+    let release_id = r.u32()?;
+    let artist = AccountId(r.arr()?);
+    let code_hash = r.arr()?;
+    let curve_kind = r.u8()?;
+    let p0 = r.u128()?;
+    let p_cap = r.u128()?;
+    let param_a = r.u128()?;
+    let param_b = r.u128()?;
+    let max_active = r.u32()?;
+    let max_mints = r.u32()?;
+    let active_supply = r.u32()?;
+    let next_serial = r.u32()?;
+    let reserve = r.u128()?;
+    let mint_fee_bps = r.u16()?;
+    let burn_fee_bps = r.u16()?;
+    let artist_mint_bps = r.u16()?;
+    let artist_burn_bps = r.u16()?;
+    let secondary_fee_bps = r.u16()?;
+    let artist_secondary_bps = r.u16()?;
+    let open_height = r.u64()?;
+    let paused = r.bool()?;
+    let reveal_delay_blocks = r.u64()?;
+    let (surplus_pool, surplus_index_scaled) = if r.done() {
+        (0, 0)
+    } else {
+        let sp = r.u128()?;
+        let si = r.u128()?;
+        if sp == 0 && si == 0 {
+            return None;
+        }
+        (sp, si)
+    };
     let rel = mine_kernel::ArtRelease {
-        release_id: r.u32()?,
-        artist: AccountId(r.arr()?),
-        code_hash: r.arr()?,
-        curve_kind: r.u8()?,
-        p0: r.u128()?,
-        p_cap: r.u128()?,
-        param_a: r.u128()?,
-        param_b: r.u128()?,
-        max_active: r.u32()?,
-        max_mints: r.u32()?,
-        active_supply: r.u32()?,
-        next_serial: r.u32()?,
-        reserve: r.u128()?,
-        mint_fee_bps: r.u16()?,
-        burn_fee_bps: r.u16()?,
-        artist_mint_bps: r.u16()?,
-        artist_burn_bps: r.u16()?,
-        secondary_fee_bps: r.u16()?,
-        artist_secondary_bps: r.u16()?,
-        open_height: r.u64()?,
-        paused: r.bool()?,
-        reveal_delay_blocks: r.u64()?,
+        release_id,
+        artist,
+        code_hash,
+        curve_kind,
+        p0,
+        p_cap,
+        param_a,
+        param_b,
+        max_active,
+        max_mints,
+        active_supply,
+        next_serial,
+        reserve,
+        mint_fee_bps,
+        burn_fee_bps,
+        artist_mint_bps,
+        artist_burn_bps,
+        secondary_fee_bps,
+        artist_secondary_bps,
+        open_height,
+        paused,
+        reveal_delay_blocks,
+        surplus_pool,
+        surplus_index_scaled,
     };
     r.done().then_some(rel)
 }
 
-/// Curated ART token leaf (`State::art_tokens`, `ka\x02<release_id><serial>`): 157-byte big-endian
-/// layout (148-byte core + 1-byte `revealed` + 8-byte `reveal_height` for `AUD-03`).
+/// Curated ART token leaf (`State::art_tokens`, `ka\x02<release_id><serial>`): 158-byte big-endian
+/// layout (148-byte core + 1-byte `revealed` + 8-byte `reveal_height` + 1-byte `ask_mode`).
 pub fn art_token(tok: &mine_kernel::ArtToken) -> Vec<u8> {
     let mine_kernel::ArtToken {
         release_id,
@@ -4528,11 +5532,13 @@ pub fn art_token(tok: &mine_kernel::ArtToken) -> Vec<u8> {
         burn_height,
         burn_payout,
         listed,
+        ask_mode,
         ask_price,
         ask_height,
         ask_fee_bps,
         revealed,
         reveal_height,
+        mint_surplus_index_scaled,
     } = *tok;
     let mut w = Writer::default();
     w.u32(release_id);
@@ -4550,28 +5556,67 @@ pub fn art_token(tok: &mine_kernel::ArtToken) -> Vec<u8> {
     w.u16(ask_fee_bps);
     w.bool(revealed);
     w.u64(reveal_height);
+    w.u8(ask_mode);
+    if mint_surplus_index_scaled != 0 {
+        w.u128(mint_surplus_index_scaled);
+    }
     w.0
 }
 
-/// The `ArtToken` its canonical 157-byte `ka\x02` leaf holds.
+/// The `ArtToken` its canonical 158-byte `ka\x02` leaf holds (also decodes legacy 157-byte leaves).
 pub fn read_art_token(bytes: &[u8]) -> Option<mine_kernel::ArtToken> {
     let mut r = Reader::new(bytes);
+    let release_id = r.u32()?;
+    let serial = r.u32()?;
+    let owner = AccountId(r.arr()?);
+    let seed = r.arr()?;
+    let mint_height = r.u64()?;
+    let mint_price = r.u128()?;
+    let burned = r.bool()?;
+    let burn_height = r.u64()?;
+    let burn_payout = r.u128()?;
+    let listed = r.bool()?;
+    let ask_price = r.u128()?;
+    let ask_height = r.u64()?;
+    let ask_fee_bps = r.u16()?;
+    let revealed = r.bool()?;
+    let reveal_height = r.u64()?;
+    let ask_mode = if r.done() {
+        mine_kernel::art::ASK_MODE_FIXED
+    } else {
+        let mode = r.u8()?;
+        if mode > mine_kernel::art::ASK_MODE_CURVE_PLUS {
+            return None;
+        }
+        mode
+    };
+    let mint_surplus_index_scaled = if r.done() {
+        0
+    } else {
+        let v = r.u128()?;
+        if v == 0 {
+            return None;
+        }
+        v
+    };
     let tok = mine_kernel::ArtToken {
-        release_id: r.u32()?,
-        serial: r.u32()?,
-        owner: AccountId(r.arr()?),
-        seed: r.arr()?,
-        mint_height: r.u64()?,
-        mint_price: r.u128()?,
-        burned: r.bool()?,
-        burn_height: r.u64()?,
-        burn_payout: r.u128()?,
-        listed: r.bool()?,
-        ask_price: r.u128()?,
-        ask_height: r.u64()?,
-        ask_fee_bps: r.u16()?,
-        revealed: r.bool()?,
-        reveal_height: r.u64()?,
+        release_id,
+        serial,
+        owner,
+        seed,
+        mint_height,
+        mint_price,
+        burned,
+        burn_height,
+        burn_payout,
+        listed,
+        ask_mode,
+        ask_price,
+        ask_height,
+        ask_fee_bps,
+        revealed,
+        reveal_height,
+        mint_surplus_index_scaled,
     };
     r.done().then_some(tok)
 }
@@ -4955,4 +6000,1096 @@ pub fn read_mm_guard(bytes: &[u8]) -> Option<mine_kernel::MmGuardState> {
         venues,
     };
     r.done().then_some(g)
+}
+
+/// Encodes the MEME market leaf.
+pub fn meme_market(m: &mine_kernel::meme_curve::Market) -> Vec<u8> {
+    let mut w = Writer::default();
+    w.u64(m.opens_at);
+    w.u128(m.curve.mine_reserve);
+    w.u128(m.curve.meme_supply);
+    w.u128(m.product_fees);
+    w.u128(m.mine_fees);
+    match m.last_trade {
+        None => w.u8(0),
+        Some(t) => {
+            w.u8(1);
+            side(&mut w, t.side);
+            w.u64(t.height);
+            w.u128(t.mine);
+            w.u128(t.meme);
+        }
+    }
+    w.0
+}
+
+/// Reads the MEME market leaf.
+pub fn read_meme_market(bytes: &[u8]) -> Option<mine_kernel::meme_curve::Market> {
+    use mine_kernel::meme_curve::{Curve, Market, Trade};
+    let mut r = Reader::new(bytes);
+    let opens_at = r.u64()?;
+    let curve = Curve {
+        mine_reserve: r.u128()?,
+        meme_supply: r.u128()?,
+    };
+    let product_fees = r.u128()?;
+    let mine_fees = r.u128()?;
+    let last_trade = match r.u8()? {
+        0 => None,
+        1 => Some(Trade {
+            side: read_side(&mut r)?,
+            height: r.u64()?,
+            mine: r.u128()?,
+            meme: r.u128()?,
+        }),
+        _ => return None,
+    };
+    r.done().then_some(Market {
+        opens_at,
+        curve,
+        product_fees,
+        mine_fees,
+        last_trade,
+    })
+}
+
+/// Global bridge state leaf (`kX`, D-505).
+pub fn bridge_state(b: &BridgeState) -> Vec<u8> {
+    let mut w = Writer::default();
+    w.u8(b.issuer_mode as u8);
+    w.bool(b.paused);
+    for v in [
+        b.mint_cap,
+        b.hourly_in_cap,
+        b.hourly_out_cap,
+        b.daily_out_cap,
+        b.total_minted,
+        b.total_burned,
+        b.hour_in,
+        b.hour_out,
+        b.day_out,
+    ] {
+        w.u128(v);
+    }
+    w.u64(b.last_hour);
+    w.u64(b.last_day);
+    w.0
+}
+
+/// Reads the global bridge state leaf (`kX`).
+pub fn read_bridge_state(bytes: &[u8]) -> Option<BridgeState> {
+    let mut r = Reader::new(bytes);
+    let issuer_mode = match r.u8()? {
+        0 => BridgeIssuerMode::Disabled,
+        1 => BridgeIssuerMode::CanonicalVault,
+        2 => BridgeIssuerMode::NativeCctp,
+        _ => return None,
+    };
+    let b = BridgeState {
+        issuer_mode,
+        paused: r.bool()?,
+        mint_cap: r.u128()?,
+        hourly_in_cap: r.u128()?,
+        hourly_out_cap: r.u128()?,
+        daily_out_cap: r.u128()?,
+        total_minted: r.u128()?,
+        total_burned: r.u128()?,
+        hour_in: r.u128()?,
+        hour_out: r.u128()?,
+        day_out: r.u128()?,
+        last_hour: r.u64()?,
+        last_day: r.u64()?,
+    };
+    r.done().then_some(b)
+}
+
+/// Encodes a [`mine_kernel::QuotedMarket`].
+pub fn quoted_market(w: &mut Writer, m: mine_kernel::QuotedMarket) {
+    match m {
+        mine_kernel::QuotedMarket::Ndf => w.u8(0),
+        mine_kernel::QuotedMarket::Spot(a) => {
+            w.u8(1);
+            spot_asset(w, a);
+        }
+        mine_kernel::QuotedMarket::Perp(p) => {
+            w.u8(2);
+            w.u32(p.0);
+        }
+        mine_kernel::QuotedMarket::Odds(id) => {
+            w.u8(3);
+            w.u32(id);
+        }
+    }
+}
+
+/// Decodes a [`mine_kernel::QuotedMarket`].
+pub fn read_quoted_market(r: &mut Reader<'_>) -> Option<mine_kernel::QuotedMarket> {
+    Some(match r.u8()? {
+        0 => mine_kernel::QuotedMarket::Ndf,
+        1 => mine_kernel::QuotedMarket::Spot(read_spot_asset(r)?),
+        2 => mine_kernel::QuotedMarket::Perp(mine_kernel::ProductId(r.u32()?)),
+        3 => mine_kernel::QuotedMarket::Odds(r.u32()?),
+        _ => return None,
+    })
+}
+
+/// Encodes a [`mine_kernel::FeeProduct`].
+pub fn fee_product(w: &mut Writer, p: mine_kernel::FeeProduct) {
+    match p {
+        mine_kernel::FeeProduct::Meme => w.u8(0),
+        mine_kernel::FeeProduct::Odds => w.u8(1),
+        mine_kernel::FeeProduct::Perp => w.u8(2),
+        mine_kernel::FeeProduct::Ndf => w.u8(3),
+        mine_kernel::FeeProduct::Art => w.u8(4),
+        mine_kernel::FeeProduct::Spot(a) => {
+            w.u8(5);
+            spot_asset(w, a);
+        }
+    }
+}
+
+/// Decodes a [`mine_kernel::FeeProduct`].
+pub fn read_fee_product(r: &mut Reader<'_>) -> Option<mine_kernel::FeeProduct> {
+    Some(match r.u8()? {
+        0 => mine_kernel::FeeProduct::Meme,
+        1 => mine_kernel::FeeProduct::Odds,
+        2 => mine_kernel::FeeProduct::Perp,
+        3 => mine_kernel::FeeProduct::Ndf,
+        4 => mine_kernel::FeeProduct::Art,
+        5 => mine_kernel::FeeProduct::Spot(read_spot_asset(r)?),
+        _ => return None,
+    })
+}
+
+/// Encodes an [`mine_kernel::OddsSide`].
+pub fn odds_side(w: &mut Writer, s: mine_kernel::OddsSide) {
+    w.u8(match s {
+        mine_kernel::OddsSide::Buy => 0,
+        mine_kernel::OddsSide::Sell => 1,
+    });
+}
+
+/// Decodes an [`mine_kernel::OddsSide`].
+pub fn read_odds_side(r: &mut Reader<'_>) -> Option<mine_kernel::OddsSide> {
+    match r.u8()? {
+        0 => Some(mine_kernel::OddsSide::Buy),
+        1 => Some(mine_kernel::OddsSide::Sell),
+        _ => None,
+    }
+}
+
+/// Encodes an [`mine_kernel::OddsOutcome`].
+pub fn odds_outcome(w: &mut Writer, o: mine_kernel::OddsOutcome) {
+    w.u8(match o {
+        mine_kernel::OddsOutcome::Yes => 0,
+        mine_kernel::OddsOutcome::No => 1,
+    });
+}
+
+/// Decodes an [`mine_kernel::OddsOutcome`].
+pub fn read_odds_outcome(r: &mut Reader<'_>) -> Option<mine_kernel::OddsOutcome> {
+    match r.u8()? {
+        0 => Some(mine_kernel::OddsOutcome::Yes),
+        1 => Some(mine_kernel::OddsOutcome::No),
+        _ => None,
+    }
+}
+
+fn odds_resolution(w: &mut Writer, res: mine_kernel::OddsResolution) {
+    w.u8(match res {
+        mine_kernel::OddsResolution::Yes => 0,
+        mine_kernel::OddsResolution::No => 1,
+        mine_kernel::OddsResolution::Void => 2,
+    });
+}
+
+fn read_odds_resolution(r: &mut Reader<'_>) -> Option<mine_kernel::OddsResolution> {
+    match r.u8()? {
+        0 => Some(mine_kernel::OddsResolution::Yes),
+        1 => Some(mine_kernel::OddsResolution::No),
+        2 => Some(mine_kernel::OddsResolution::Void),
+        _ => None,
+    }
+}
+
+/// Encodes an [`mine_kernel::OddsSource`].
+pub fn odds_source(w: &mut Writer, src: &mine_kernel::OddsSource) {
+    use mine_kernel::{HousePredicate, OddsSource};
+    match src {
+        OddsSource::HouseRound {
+            round,
+            game,
+            predicate,
+            excluded,
+        } => {
+            w.u8(0);
+            w.u64(*round);
+            w.u32(game.0);
+            w.u8(match predicate {
+                HousePredicate::FinishesAhead => 0,
+                HousePredicate::UnderHalfStake => 1,
+            });
+            w.count(excluded.len());
+            for a in excluded {
+                w.fixed(&a.0);
+            }
+        }
+        OddsSource::TableMatch {
+            table,
+            seat_index,
+            excluded,
+        } => {
+            w.u8(1);
+            w.u64(table.0);
+            w.u8(*seat_index);
+            w.count(excluded.len());
+            for a in excluded {
+                w.fixed(&a.0);
+            }
+        }
+        OddsSource::BizMatch {
+            business,
+            product,
+            match_id,
+            seat_account,
+            excluded,
+        } => {
+            w.u8(2);
+            w.u32(business.0);
+            w.u32(product.0);
+            w.u64(*match_id);
+            w.fixed(&seat_account.0);
+            w.count(excluded.len());
+            for a in excluded {
+                w.fixed(&a.0);
+            }
+        }
+        OddsSource::SeasonCheckpoint {
+            season_id,
+            checkpoint_height,
+            is_final,
+        } => {
+            w.u8(3);
+            w.u32(*season_id);
+            w.u64(*checkpoint_height);
+            w.u8(u8::from(*is_final));
+        }
+    }
+}
+
+/// Decodes an [`mine_kernel::OddsSource`].
+pub fn read_odds_source(r: &mut Reader<'_>) -> Option<mine_kernel::OddsSource> {
+    use mine_kernel::{BusinessId, GameId, HousePredicate, OddsSource, ProductId, TableId};
+    Some(match r.u8()? {
+        0 => {
+            let round = r.u64()?;
+            let game = GameId(r.u32()?);
+            let predicate = match r.u8()? {
+                0 => HousePredicate::FinishesAhead,
+                1 => HousePredicate::UnderHalfStake,
+                _ => return None,
+            };
+            let n = r.count_of(32)?;
+            let mut excluded = Vec::with_capacity(n);
+            for _ in 0..n {
+                excluded.push(AccountId(r.arr()?));
+            }
+            OddsSource::HouseRound {
+                round,
+                game,
+                predicate,
+                excluded,
+            }
+        }
+        1 => {
+            let table = TableId(r.u64()?);
+            let seat_index = r.u8()?;
+            let n = r.count_of(32)?;
+            let mut excluded = Vec::with_capacity(n);
+            for _ in 0..n {
+                excluded.push(AccountId(r.arr()?));
+            }
+            OddsSource::TableMatch {
+                table,
+                seat_index,
+                excluded,
+            }
+        }
+        2 => {
+            let business = BusinessId(r.u32()?);
+            let product = ProductId(r.u32()?);
+            let match_id = r.u64()?;
+            let seat_account = AccountId(r.arr()?);
+            let n = r.count_of(32)?;
+            let mut excluded = Vec::with_capacity(n);
+            for _ in 0..n {
+                excluded.push(AccountId(r.arr()?));
+            }
+            OddsSource::BizMatch {
+                business,
+                product,
+                match_id,
+                seat_account,
+                excluded,
+            }
+        }
+        3 => OddsSource::SeasonCheckpoint {
+            season_id: r.u32()?,
+            checkpoint_height: r.u64()?,
+            is_final: match r.u8()? {
+                0 => false,
+                1 => true,
+                _ => return None,
+            },
+        },
+        _ => return None,
+    })
+}
+
+/// Encodes `State::quoting_vault` (`kVg`).
+pub fn quoting_vault(v: &mine_kernel::ProtocolVault) -> Vec<u8> {
+    let mut w = Writer::default();
+    w.u8(u8::from(v.enabled));
+    w.u128(v.initial_capital);
+    w.u32(v.vault_fee_bps);
+    w.u32(v.maker_rebate_bps);
+    w.u128(v.maker_rebate_pool);
+    w.u128(v.fees_earned);
+    w.u128(v.realized_profit);
+    w.u128(v.realized_loss);
+    w.u64(v.rebate_epoch);
+    w.u128(v.rebates_paid_total);
+    w.u64(v.last_sample_ms);
+    w.0
+}
+
+/// Decodes `State::quoting_vault` (`kVg`).
+pub fn read_quoting_vault(bytes: &[u8]) -> Option<mine_kernel::ProtocolVault> {
+    let mut r = Reader::new(bytes);
+    let enabled = match r.u8()? {
+        0 => false,
+        1 => true,
+        _ => return None,
+    };
+    let v = mine_kernel::ProtocolVault {
+        enabled,
+        initial_capital: r.u128()?,
+        vault_fee_bps: r.u32()?,
+        maker_rebate_bps: r.u32()?,
+        maker_rebate_pool: r.u128()?,
+        fees_earned: r.u128()?,
+        realized_profit: r.u128()?,
+        realized_loss: r.u128()?,
+        rebate_epoch: r.u64()?,
+        rebates_paid_total: r.u128()?,
+        last_sample_ms: r.u64()?,
+    };
+    r.done().then_some(v)
+}
+
+/// Encodes a [`mine_kernel::VaultMarket`] leaf (`kVm`).
+pub fn vault_market(m: &mine_kernel::VaultMarket) -> Vec<u8> {
+    let mut w = Writer::default();
+    w.u128(m.max_mine_inventory);
+    w.u128(m.max_base_inventory);
+    w.u128(m.deployed_mine);
+    w.u128(m.base_inventory);
+    w.u128(m.min_quote_mine);
+    w.u128(m.fees_earned);
+    w.u128(m.realized_profit);
+    w.u128(m.realized_loss);
+    w.u8(u8::from(m.active));
+    w.0
+}
+
+/// Decodes a [`mine_kernel::VaultMarket`] leaf (`kVm`).
+pub fn read_vault_market(bytes: &[u8]) -> Option<mine_kernel::VaultMarket> {
+    let mut r = Reader::new(bytes);
+    let m = mine_kernel::VaultMarket {
+        max_mine_inventory: r.u128()?,
+        max_base_inventory: r.u128()?,
+        deployed_mine: r.u128()?,
+        base_inventory: r.u128()?,
+        min_quote_mine: r.u128()?,
+        fees_earned: r.u128()?,
+        realized_profit: r.u128()?,
+        realized_loss: r.u128()?,
+        active: match r.u8()? {
+            0 => false,
+            1 => true,
+            _ => return None,
+        },
+    };
+    r.done().then_some(m)
+}
+
+/// Encodes a [`mine_kernel::FeeBucket`] leaf (`kVf`).
+pub fn fee_bucket(b: &mine_kernel::FeeBucket) -> Vec<u8> {
+    let mut w = Writer::default();
+    w.u128(b.product_stakers_total);
+    w.u128(b.mine_stakers_total);
+    w.u128(b.vault_fees_total);
+    w.u128(b.maker_rebates_total);
+    w.0
+}
+
+/// Decodes a [`mine_kernel::FeeBucket`] leaf (`kVf`).
+pub fn read_fee_bucket(bytes: &[u8]) -> Option<mine_kernel::FeeBucket> {
+    let mut r = Reader::new(bytes);
+    let b = mine_kernel::FeeBucket {
+        product_stakers_total: r.u128()?,
+        mine_stakers_total: r.u128()?,
+        vault_fees_total: r.u128()?,
+        maker_rebates_total: r.u128()?,
+    };
+    r.done().then_some(b)
+}
+
+/// Validator economic bond leaf (`kY`, D-505).
+pub fn validator_bond(b: &ValidatorBond) -> Vec<u8> {
+    let mut w = Writer::default();
+    w.u128(b.mine_bond);
+    w.fixed(&b.l1_bond_commitment);
+    w.u64(b.jailed_until);
+    w.0
+}
+
+/// Reads a validator economic bond leaf (`kY`).
+pub fn read_validator_bond(bytes: &[u8]) -> Option<ValidatorBond> {
+    let mut r = Reader::new(bytes);
+    let b = ValidatorBond {
+        mine_bond: r.u128()?,
+        l1_bond_commitment: r.arr()?,
+        jailed_until: r.u64()?,
+    };
+    r.done().then_some(b)
+}
+
+/// External oracle price feed leaf (`kF`, D-505).
+pub fn oracle_feed(f: &OracleFeedState) -> Vec<u8> {
+    let mut w = Writer::default();
+    w.u128(f.price);
+    w.u128(f.conf);
+    w.u64(f.publish_time_ms);
+    w.bool(f.degraded);
+    w.0
+}
+
+/// Reads an external oracle price feed leaf (`kF`).
+pub fn read_oracle_feed(bytes: &[u8]) -> Option<OracleFeedState> {
+    let mut r = Reader::new(bytes);
+    let f = OracleFeedState {
+        price: r.u128()?,
+        conf: r.u128()?,
+        publish_time_ms: r.u64()?,
+        degraded: r.bool()?,
+    };
+    r.done().then_some(f)
+}
+
+/// Refundable storage deposit record (D-505).
+pub fn storage_deposit(d: &StorageDeposit) -> Vec<u8> {
+    let mut w = Writer::default();
+    w.fixed(&d.owner.0);
+    w.u128(d.deposit);
+    w.u64(d.expires_height);
+    w.0
+}
+
+/// Reads a refundable storage deposit record.
+pub fn read_storage_deposit(bytes: &[u8]) -> Option<StorageDeposit> {
+    let mut r = Reader::new(bytes);
+    let d = StorageDeposit {
+        owner: AccountId(r.arr()?),
+        deposit: r.u128()?,
+        expires_height: r.u64()?,
+    };
+    r.done().then_some(d)
+}
+
+/// D-497 bitset loss-claim airdrop configuration.
+pub fn loss_claim_config(c: &LossClaimConfig) -> Vec<u8> {
+    let mut w = Writer::default();
+    w.fixed(&c.merkle_root);
+    w.u128(c.pool_cap);
+    w.u128(c.claimed_total);
+    w.u64(c.expires_height);
+    w.u64(c.snapshot_cutoff_ms);
+    w.u16(c.max_rate_bps);
+    w.u16(c.max_vlr);
+    w.u16(c.ve_lock_bps);
+    w.0
+}
+
+/// Reads a D-497 bitset loss-claim airdrop configuration.
+pub fn read_loss_claim_config(bytes: &[u8]) -> Option<LossClaimConfig> {
+    let mut r = Reader::new(bytes);
+    let c = LossClaimConfig {
+        merkle_root: r.arr()?,
+        pool_cap: r.u128()?,
+        claimed_total: r.u128()?,
+        expires_height: r.u64()?,
+        snapshot_cutoff_ms: if r.done() { 0 } else { r.u64()? },
+        max_rate_bps: if r.done() { 0 } else { r.u16()? },
+        max_vlr: if r.done() { 0 } else { r.u16()? },
+        ve_lock_bps: if r.done() { 0 } else { r.u16()? },
+    };
+    r.done().then_some(c)
+}
+
+/// D-437 Season 1 1-year linear points-farming state leaf (`kL\x02`).
+pub fn season1_points_state(c: &Season1PointsState) -> Vec<u8> {
+    let mut w = Writer::default();
+    w.fixed(&c.merkle_root);
+    w.u32(c.current_epoch);
+    w.u64(c.launch_ms);
+    w.u128(c.pool_cap);
+    w.u128(c.claimed_total);
+    w.u64(c.expires_height);
+    w.0
+}
+
+/// Reads a D-437 Season 1 1-year linear points-farming state leaf (`kL\x02`).
+pub fn read_season1_points_state(bytes: &[u8]) -> Option<Season1PointsState> {
+    let mut r = Reader::new(bytes);
+    let c = Season1PointsState {
+        merkle_root: r.arr()?,
+        current_epoch: r.u32()?,
+        launch_ms: r.u64()?,
+        pool_cap: r.u128()?,
+        claimed_total: r.u128()?,
+        expires_height: r.u64()?,
+    };
+    r.done().then_some(c)
+}
+
+/// Encodes a [`mine_kernel::SpotLadder`] leaf (`kVl`).
+pub fn spot_ladder(l: &mine_kernel::SpotLadder) -> Vec<u8> {
+    let mut w = Writer::default();
+    w.u128(l.anchor_price);
+    w.u128(l.order_size_base);
+    w.u8(l.levels_per_side);
+    w.u64(l.refresh_ms);
+    w.u64(l.last_refresh_ms);
+    w.u128(l.bid_mine_escrow);
+    w.u128(l.ask_token_escrow);
+    w.u32(l.fee_bps);
+    w.count(l.bids.len());
+    for rung in &l.bids {
+        w.u128(rung.price);
+        w.u128(rung.size_base);
+        w.u128(rung.escrow_mine);
+    }
+    w.count(l.asks.len());
+    for rung in &l.asks {
+        w.u128(rung.price);
+        w.u128(rung.size_base);
+        w.u128(rung.escrow_mine);
+    }
+    w.u8(u8::from(l.active));
+    w.0
+}
+
+/// Decodes a [`mine_kernel::SpotLadder`] leaf (`kVl`).
+pub fn read_spot_ladder(bytes: &[u8]) -> Option<mine_kernel::SpotLadder> {
+    let mut r = Reader::new(bytes);
+    let anchor_price = r.u128()?;
+    let order_size_base = r.u128()?;
+    let levels_per_side = r.u8()?;
+    let refresh_ms = r.u64()?;
+    let last_refresh_ms = r.u64()?;
+    let bid_mine_escrow = r.u128()?;
+    let ask_token_escrow = r.u128()?;
+    let fee_bps = r.u32()?;
+    let bn = r.count_of(48)?;
+    let mut bids = Vec::with_capacity(bn);
+    for _ in 0..bn {
+        bids.push(mine_kernel::LadderRung {
+            price: r.u128()?,
+            size_base: r.u128()?,
+            escrow_mine: r.u128()?,
+        });
+    }
+    let an = r.count_of(48)?;
+    let mut asks = Vec::with_capacity(an);
+    for _ in 0..an {
+        asks.push(mine_kernel::LadderRung {
+            price: r.u128()?,
+            size_base: r.u128()?,
+            escrow_mine: r.u128()?,
+        });
+    }
+    let active = match r.u8()? {
+        0 => false,
+        1 => true,
+        _ => return None,
+    };
+    r.done().then_some(mine_kernel::SpotLadder {
+        anchor_price,
+        order_size_base,
+        levels_per_side,
+        refresh_ms,
+        last_refresh_ms,
+        bid_mine_escrow,
+        ask_token_escrow,
+        fee_bps,
+        bids,
+        asks,
+        active,
+    })
+}
+
+/// Encodes a [`mine_kernel::MakerQuote`] leaf (`kVq`).
+pub fn maker_quote(q: &mine_kernel::MakerQuote) -> Vec<u8> {
+    let mut w = Writer::default();
+    w.u128(q.bid_mine);
+    w.u128(q.bid_price);
+    w.u128(q.ask_tokens);
+    w.u128(q.ask_price);
+    w.u64(q.placed_height);
+    w.0
+}
+
+/// Decodes a [`mine_kernel::MakerQuote`] leaf (`kVq`).
+pub fn read_maker_quote(bytes: &[u8]) -> Option<mine_kernel::MakerQuote> {
+    let mut r = Reader::new(bytes);
+    let q = mine_kernel::MakerQuote {
+        bid_mine: r.u128()?,
+        bid_price: r.u128()?,
+        ask_tokens: r.u128()?,
+        ask_price: r.u128()?,
+        placed_height: r.u64()?,
+    };
+    r.done().then_some(q)
+}
+
+/// Encodes a [`mine_kernel::MakerScore`] leaf (`kVs`).
+pub fn maker_score(s: &mine_kernel::MakerScore) -> Vec<u8> {
+    let mut w = Writer::default();
+    w.u128(s.depth_score_sum);
+    w.u32(s.samples);
+    w.u128(s.maker_volume);
+    w.0
+}
+
+/// Decodes a [`mine_kernel::MakerScore`] leaf (`kVs`).
+pub fn read_maker_score(bytes: &[u8]) -> Option<mine_kernel::MakerScore> {
+    let mut r = Reader::new(bytes);
+    let s = mine_kernel::MakerScore {
+        depth_score_sum: r.u128()?,
+        samples: r.u32()?,
+        maker_volume: r.u128()?,
+    };
+    r.done().then_some(s)
+}
+
+/// Encodes `State::ndf_guard` (`kVn`).
+pub fn ndf_guard(g: &mine_kernel::NdfVwapGuard) -> Vec<u8> {
+    let mut w = Writer::default();
+    w.u8(u8::from(g.use_spot_vwap));
+    w.u128(g.daily_volume_floor_mine);
+    w.u32(g.oi_cap_bps);
+    w.u32(g.trailing_window_days);
+    w.u128(g.day_eligible_units);
+    w.u128(g.day_eligible_mine);
+    w.u128(g.day_excluded_mine);
+    w.count(g.trailing_daily_volumes.len());
+    for &v in &g.trailing_daily_volumes {
+        w.u128(v);
+    }
+    w.u64(g.dropped_days);
+    w.count(g.contracted_makers.len());
+    for a in &g.contracted_makers {
+        w.fixed(&a.0);
+    }
+    w.0
+}
+
+/// Decodes `State::ndf_guard` (`kVn`).
+pub fn read_ndf_guard(bytes: &[u8]) -> Option<mine_kernel::NdfVwapGuard> {
+    let mut r = Reader::new(bytes);
+    let use_spot_vwap = match r.u8()? {
+        0 => false,
+        1 => true,
+        _ => return None,
+    };
+    let daily_volume_floor_mine = r.u128()?;
+    let oi_cap_bps = r.u32()?;
+    let trailing_window_days = r.u32()?;
+    let day_eligible_units = r.u128()?;
+    let day_eligible_mine = r.u128()?;
+    let day_excluded_mine = r.u128()?;
+    let vn = r.count_of(16)?;
+    let mut trailing_daily_volumes = Vec::with_capacity(vn);
+    for _ in 0..vn {
+        trailing_daily_volumes.push(r.u128()?);
+    }
+    let dropped_days = r.u64()?;
+    let cn = r.count_of(32)?;
+    let mut contracted_makers = std::collections::BTreeSet::new();
+    for _ in 0..cn {
+        contracted_makers.insert(AccountId(r.arr()?));
+    }
+    r.done().then_some(mine_kernel::NdfVwapGuard {
+        use_spot_vwap,
+        daily_volume_floor_mine,
+        oi_cap_bps,
+        trailing_window_days,
+        day_eligible_units,
+        day_eligible_mine,
+        day_excluded_mine,
+        trailing_daily_volumes,
+        dropped_days,
+        contracted_makers,
+    })
+}
+
+/// Encodes an [`mine_kernel::OddsMarket`] leaf (`kDm`).
+pub fn odds_market(m: &mine_kernel::OddsMarket) -> Vec<u8> {
+    let mut w = Writer::default();
+    w.u32(m.id);
+    odds_source(&mut w, &m.source);
+    w.u64(m.opened_height);
+    w.u64(m.trade_until_height);
+    w.u64(m.resolve_by_height);
+    w.u32(m.taker_fee_bps);
+    w.u128(m.collateral_escrow);
+    w.u128(m.open_interest);
+    w.u128(m.volume_mine);
+    w.u64(m.next_order_id);
+    w.u128(m.vault_yes);
+    w.u128(m.vault_no);
+    w.u128(m.vault_cost_basis);
+    match m.resolution {
+        None => w.u8(0),
+        Some(res) => {
+            w.u8(1);
+            odds_resolution(&mut w, res);
+        }
+    }
+    w.u64(m.resolved_height);
+    w.0
+}
+
+/// Decodes an [`mine_kernel::OddsMarket`] leaf (`kDm`).
+pub fn read_odds_market(bytes: &[u8]) -> Option<mine_kernel::OddsMarket> {
+    let mut r = Reader::new(bytes);
+    let id = r.u32()?;
+    let source = read_odds_source(&mut r)?;
+    let opened_height = r.u64()?;
+    let trade_until_height = r.u64()?;
+    let resolve_by_height = r.u64()?;
+    let taker_fee_bps = r.u32()?;
+    let collateral_escrow = r.u128()?;
+    let open_interest = r.u128()?;
+    let volume_mine = r.u128()?;
+    let next_order_id = r.u64()?;
+    let vault_yes = r.u128()?;
+    let vault_no = r.u128()?;
+    let vault_cost_basis = r.u128()?;
+    let resolution = match r.u8()? {
+        0 => None,
+        1 => Some(read_odds_resolution(&mut r)?),
+        _ => return None,
+    };
+    let resolved_height = r.u64()?;
+    r.done().then_some(mine_kernel::OddsMarket {
+        id,
+        source,
+        opened_height,
+        trade_until_height,
+        resolve_by_height,
+        taker_fee_bps,
+        collateral_escrow,
+        open_interest,
+        volume_mine,
+        next_order_id,
+        vault_yes,
+        vault_no,
+        vault_cost_basis,
+        resolution,
+        resolved_height,
+    })
+}
+
+/// Encodes an [`mine_kernel::OddsOrder`] leaf (`kDo`).
+pub fn odds_order(o: &mine_kernel::OddsOrder) -> Vec<u8> {
+    let mut w = Writer::default();
+    w.u64(o.id);
+    w.u32(o.market_id);
+    match o.owner {
+        mine_kernel::OddsOrderOwner::Account(a) => {
+            w.u8(0);
+            w.fixed(&a.0);
+        }
+        mine_kernel::OddsOrderOwner::Vault => w.u8(1),
+    }
+    odds_side(&mut w, o.side);
+    odds_outcome(&mut w, o.outcome);
+    w.u32(o.price_bps);
+    w.u128(o.remaining_shares);
+    w.u128(o.escrowed_mine);
+    w.u64(o.placed_height);
+    w.0
+}
+
+/// Decodes an [`mine_kernel::OddsOrder`] leaf (`kDo`).
+pub fn read_odds_order(bytes: &[u8]) -> Option<mine_kernel::OddsOrder> {
+    let mut r = Reader::new(bytes);
+    let id = r.u64()?;
+    let market_id = r.u32()?;
+    let owner = match r.u8()? {
+        0 => mine_kernel::OddsOrderOwner::Account(AccountId(r.arr()?)),
+        1 => mine_kernel::OddsOrderOwner::Vault,
+        _ => return None,
+    };
+    let side = read_odds_side(&mut r)?;
+    let outcome = read_odds_outcome(&mut r)?;
+    let price_bps = r.u32()?;
+    let remaining_shares = r.u128()?;
+    let escrowed_mine = r.u128()?;
+    let placed_height = r.u64()?;
+    r.done().then_some(mine_kernel::OddsOrder {
+        id,
+        market_id,
+        owner,
+        side,
+        outcome,
+        price_bps,
+        remaining_shares,
+        escrowed_mine,
+        placed_height,
+    })
+}
+
+/// Encodes an [`mine_kernel::OddsPosition`] leaf (`kDp`).
+pub fn odds_position(p: &mine_kernel::OddsPosition) -> Vec<u8> {
+    let mut w = Writer::default();
+    w.u128(p.yes_shares);
+    w.u128(p.no_shares);
+    w.0
+}
+
+/// Decodes an [`mine_kernel::OddsPosition`] leaf (`kDp`).
+pub fn read_odds_position(bytes: &[u8]) -> Option<mine_kernel::OddsPosition> {
+    let mut r = Reader::new(bytes);
+    let p = mine_kernel::OddsPosition {
+        yes_shares: r.u128()?,
+        no_shares: r.u128()?,
+    };
+    r.done().then_some(p)
+}
+
+/// Encodes a [`mine_kernel::OddsSeason`] leaf (`kDs`).
+pub fn odds_season(s: &mine_kernel::OddsSeason) -> Vec<u8> {
+    let mut w = Writer::default();
+    w.u64(s.team_a_score);
+    w.u64(s.team_b_score);
+    w.u64(s.updated_height);
+    w.u8(u8::from(s.finalized));
+    w.0
+}
+
+/// Decodes an [`mine_kernel::OddsSeason`] leaf (`kDs`).
+pub fn read_odds_season(bytes: &[u8]) -> Option<mine_kernel::OddsSeason> {
+    let mut r = Reader::new(bytes);
+    let s = mine_kernel::OddsSeason {
+        team_a_score: r.u64()?,
+        team_b_score: r.u64()?,
+        updated_height: r.u64()?,
+        finalized: match r.u8()? {
+            0 => false,
+            1 => true,
+            _ => return None,
+        },
+    };
+    r.done().then_some(s)
+}
+
+/// Encodes a [`mine_kernel::DropGraduation`] leaf (`kGr`).
+pub fn drop_graduation(g: &mine_kernel::DropGraduation) -> Vec<u8> {
+    let mut w = Writer::default();
+    w.u8(g.stage.tag());
+    w.u128(g.base_f_trigger);
+    w.u128(g.current_f_trigger);
+    w.u128(g.auction_budget);
+    w.u128(g.cum_net_fees);
+    w.u128(g.grad_escrow_mine);
+    w.u16(g.grad_escrow_bps_rem);
+    w.u16(g.ve_mine_bps_rem);
+    w.u64(g.commit_end_epoch);
+    w.u64(g.reveal_end_epoch);
+    w.u64(g.commit_epochs);
+    w.u64(g.reveal_epochs);
+    w.u128(g.p_min);
+    w.u128(g.p_max);
+    w.u32(g.k_min);
+    w.u16(g.hhi_max_bps);
+    w.u16(g.max_award_bps);
+    w.u16(g.fill_min_bps);
+    w.u16(g.unrevealed_slash_bps);
+    w.u16(g.rollover_step_bps);
+    w.u32(g.commit_count);
+    w.u128(g.escrowed_drop);
+    w.u128(g.burned_drop);
+    w.u32(g.rollover_count);
+    w.u128(g.clearing_price);
+    w.u128(g.cleared_tokens);
+    w.u128(g.cleared_mine);
+    w.0
+}
+
+/// Decodes a [`mine_kernel::DropGraduation`] leaf (`kGr`).
+pub fn read_drop_graduation(bytes: &[u8]) -> Option<mine_kernel::DropGraduation> {
+    let mut r = Reader::new(bytes);
+    let g = mine_kernel::DropGraduation {
+        stage: mine_kernel::GradStage::from_tag(r.u8()?)?,
+        base_f_trigger: r.u128()?,
+        current_f_trigger: r.u128()?,
+        auction_budget: r.u128()?,
+        cum_net_fees: r.u128()?,
+        grad_escrow_mine: r.u128()?,
+        grad_escrow_bps_rem: r.u16()?,
+        ve_mine_bps_rem: r.u16()?,
+        commit_end_epoch: r.u64()?,
+        reveal_end_epoch: r.u64()?,
+        commit_epochs: r.u64()?,
+        reveal_epochs: r.u64()?,
+        p_min: r.u128()?,
+        p_max: r.u128()?,
+        k_min: r.u32()?,
+        hhi_max_bps: r.u16()?,
+        max_award_bps: r.u16()?,
+        fill_min_bps: r.u16()?,
+        unrevealed_slash_bps: r.u16()?,
+        rollover_step_bps: r.u16()?,
+        commit_count: r.u32()?,
+        escrowed_drop: r.u128()?,
+        burned_drop: r.u128()?,
+        rollover_count: r.u32()?,
+        clearing_price: r.u128()?,
+        cleared_tokens: r.u128()?,
+        cleared_mine: r.u128()?,
+    };
+    r.done().then_some(g)
+}
+
+/// Encodes a [`mine_kernel::GradCommit`] leaf (`kGc`).
+pub fn grad_commit(c: &mine_kernel::GradCommit) -> Vec<u8> {
+    let mut w = Writer::default();
+    w.fixed(&c.commit_hash);
+    w.u128(c.locked_qty);
+    w.bool(c.revealed);
+    w.u128(c.ask_price);
+    w.u128(c.bond_mine);
+    w.0
+}
+
+/// Decodes a [`mine_kernel::GradCommit`] leaf (`kGc`).
+pub fn read_grad_commit(bytes: &[u8]) -> Option<mine_kernel::GradCommit> {
+    let mut r = Reader::new(bytes);
+    let c = mine_kernel::GradCommit {
+        commit_hash: r.arr()?,
+        locked_qty: r.u128()?,
+        revealed: r.bool()?,
+        ask_price: r.u128()?,
+        bond_mine: if r.done() { 0 } else { r.u128()? },
+    };
+    r.done().then_some(c)
+}
+
+/// Encodes a [`mine_kernel::TickerKey`] inline (1-byte len + 8-byte canonical payload).
+pub fn ticker_key(w: &mut Writer, t: mine_kernel::TickerKey) {
+    w.u8(t.len);
+    w.fixed(&t.bytes);
+}
+
+/// Decodes a [`mine_kernel::TickerKey`] inline.
+pub fn read_ticker_key(r: &mut Reader<'_>) -> Option<mine_kernel::TickerKey> {
+    let len = r.u8()?;
+    let bytes: [u8; 8] = r.arr()?;
+    mine_kernel::TickerKey::from_raw(len, bytes)
+}
+
+/// Encodes a [`mine_kernel::MemeAuction`] leaf (`kMa`).
+pub fn meme_auction(a: &mine_kernel::MemeAuction) -> Vec<u8> {
+    let mut w = Writer::default();
+    w.fixed(&a.opener.0);
+    w.fixed(&a.high_bidder.0);
+    w.u128(a.high_bid);
+    w.u64(a.opened_ms);
+    w.u64(a.close_ms);
+    w.u32(a.bid_count);
+    w.0
+}
+
+/// Decodes a [`mine_kernel::MemeAuction`] leaf (`kMa`).
+pub fn read_meme_auction(bytes: &[u8]) -> Option<mine_kernel::MemeAuction> {
+    let mut r = Reader::new(bytes);
+    let a = mine_kernel::MemeAuction {
+        opener: AccountId(r.arr()?),
+        high_bidder: AccountId(r.arr()?),
+        high_bid: r.u128()?,
+        opened_ms: r.u64()?,
+        close_ms: r.u64()?,
+        bid_count: r.u32()?,
+    };
+    r.done().then_some(a)
+}
+
+/// Encodes a [`mine_kernel::TickerMarket`] leaf (`kMt`).
+pub fn meme_ticker(m: &mine_kernel::TickerMarket) -> Vec<u8> {
+    let mut w = Writer::default();
+    w.fixed(&m.winner.0);
+    w.u128(m.winning_bid);
+    w.u64(m.opens_at);
+    w.u128(m.curve.mine_reserve);
+    w.u128(m.curve.meme_supply);
+    w.u128(m.product_fees);
+    w.u128(m.mine_fees);
+    match m.last_trade {
+        None => w.u8(0),
+        Some(t) => {
+            w.u8(1);
+            side(&mut w, t.side);
+            w.u64(t.height);
+            w.u128(t.mine);
+            w.u128(t.meme);
+        }
+    }
+    w.0
+}
+
+/// Decodes a [`mine_kernel::TickerMarket`] leaf (`kMt`).
+pub fn read_meme_ticker(bytes: &[u8]) -> Option<mine_kernel::TickerMarket> {
+    use mine_kernel::meme_curve::{Curve, TickerMarket, Trade};
+    let mut r = Reader::new(bytes);
+    let winner = AccountId(r.arr()?);
+    let winning_bid = r.u128()?;
+    let opens_at = r.u64()?;
+    let curve = Curve {
+        mine_reserve: r.u128()?,
+        meme_supply: r.u128()?,
+    };
+    let product_fees = r.u128()?;
+    let mine_fees = r.u128()?;
+    let last_trade = match r.u8()? {
+        0 => None,
+        1 => Some(Trade {
+            side: read_side(&mut r)?,
+            height: r.u64()?,
+            mine: r.u128()?,
+            meme: r.u128()?,
+        }),
+        _ => return None,
+    };
+    r.done().then_some(TickerMarket {
+        winner,
+        winning_bid,
+        opens_at,
+        curve,
+        product_fees,
+        mine_fees,
+        last_trade,
+    })
 }

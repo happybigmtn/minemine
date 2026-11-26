@@ -20,8 +20,8 @@ use mine_kernel::{
 use mine_poker::rules::settle as settle_hand;
 use mine_table::apportion;
 
-/// RAKE's reserved business id (§3); poker-hu's product slot.
-const BIZ: BusinessId = BusinessId(2);
+/// Custom test business id (outside Day-0 genesis SPOT pools 1..=6); poker-hu's product slot.
+const BIZ: BusinessId = BusinessId(102);
 const POKE: ProductId = ProductId(13);
 
 /// The manifest a test admits: every schedule value is the fixture's own — K1–K8 stay `[OPEN]`.
@@ -50,7 +50,7 @@ fn manifest(funder: AccountId) -> PoolManifest {
         },
         ownership_asset: OwnershipAsset {
             kind: AssetKind::EconomicOnly,
-            transferable: true,
+            transferable: false,
         },
         issuance_rule: IssuanceRule {
             timing: IssuanceTiming::AtSettle,
@@ -226,16 +226,31 @@ fn poker_hand_settles_into_exact_attribution() {
         2
     );
 
-    // The pool's verify: Σ attributed == charged == Σ fees, per match, exactly.
-    let m = &sim.kernel.biz_matches[&(BIZ, POKE, 1)];
-    assert_eq!((m.charged, m.attributed, m.fees), (60, 60, 60));
-    assert_eq!(m.records.len(), 2);
-    for (i, r) in m.records.iter().enumerate() {
-        assert_eq!(r.account, [user(1), user(2)][i]);
-        assert_eq!(r.attributed, attributed[i]);
-        assert_eq!(r.charged, charged);
-        assert_eq!(r.format, AttributionFormat::PotWeighted);
-        assert_eq!(r.product, POKE);
+    // The pool's verify: Σ attributed == charged == Σ fees, per match, emitted via D-505 events.
+    let recorded: Vec<_> = effects
+        .iter()
+        .filter_map(|e| match e {
+            mine_kernel::Effect::MatchRakeRecorded {
+                business,
+                product,
+                match_id,
+                account,
+                attributed,
+                charged,
+                ..
+            } => Some((*business, *product, *match_id, *account, *attributed, *charged)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(recorded.iter().map(|r| r.4).sum::<u128>(), 60);
+    for (i, r) in recorded.iter().enumerate() {
+        assert_eq!(r.0, BIZ);
+        assert_eq!(r.1, POKE);
+        assert_eq!(r.2, 1);
+        assert_eq!(r.3, [user(1), user(2)][i]);
+        assert_eq!(r.4, attributed[i]);
+        assert_eq!(r.5, charged);
     }
     // `AttributedRevenue` at rate 1:1 issued each seat its share — 30 units apiece.
     assert_eq!(sim.kernel.biz_pools.get(&BIZ).unwrap().issued, 60);

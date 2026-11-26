@@ -143,6 +143,17 @@ fn every_catalogued_game_has_a_place_vector_or_a_pot_settlement_contract() {
         assert!(!fields.contains_key(poker.name));
         have.push(poker.name);
     }
+    // So do the ring tables (D-420; table/tests/poker_ring.rs).
+    for (id, name, most) in [
+        (games::POKER_6MAX, "poker-6max", 6),
+        (games::POKER_10MAX, "poker-10max", 10),
+    ] {
+        if let Some(ring) = games::game(id) {
+            assert_eq!((ring.name, ring.seats), (name, (2, most)));
+            assert!(!fields.contains_key(ring.name));
+            have.push(ring.name);
+        }
+    }
     let mut want = named.clone();
     have.sort_unstable();
     want.sort_unstable();

@@ -9,7 +9,8 @@
 //!   A request may carry an `id`; its answer then carries the same `id`, and a request the hub
 //!   has no answer for is answered `refused` with `gateway/bad-request`, so that a page can pair
 //!   every answer with its question. `sub` is answered `subscribed`. Block messages carry no id.
-//! - **HTTP**: `GET /describe` is the chain's description; `POST` with one JSON request as the
+//! - **HTTP**: `GET /health` and `GET /v0/health` return the gateway's JSON health summary;
+//!   `GET /describe` is the chain's description; `POST` with one JSON request as the
 //!   body is that request's answer; `OPTIONS` is the preflight. Every answer allows any origin:
 //!   everything served is public chain state, and nothing here reads a cookie.
 //!
@@ -24,15 +25,18 @@ use std::{
     collections::{HashMap, VecDeque},
     io::{BufRead, BufReader, Read, Write},
     net::{IpAddr, TcpListener, TcpStream},
-    sync::{atomic::Ordering, Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc, Mutex,
+    },
     thread,
     time::{Duration, Instant},
 };
 
 /// The most bytes of one request's head.
 const MAX_HEAD: usize = 8 * 1024;
-/// The most bytes of one message from a client: a transaction is a few hundred.
-pub const MAX_MESSAGE: usize = 64 * 1024;
+/// The most bytes of one message from a client, including hex-encoded admin payloads.
+pub const MAX_MESSAGE: usize = 100 * 1024;
 /// How long a client has to send its request's head, all of it: one deadline, not a timeout
 /// that each byte starts again.
 const HEAD_TIMEOUT: Duration = Duration::from_secs(10);
@@ -58,90 +62,180 @@ pub struct WebLimits {
     /// and the connection is counted against the peer's address as soon as it is accepted;
     /// only a connection from a proxy waits for its head to be counted.
     pub forwarded_by: Vec<IpAddr>,
+    /// Trusted client addresses exempt from the per-address, share and opening limits and from
+    /// the HTTP per-address read quota. The total connection bound still applies to them, and
+    /// their heads, bodies and frames stay bounded. From a trusted proxy this is the forwarded
+    /// client's address, never the proxy's own.
+    pub allow_ips: Vec<IpAddr>,
+}
+
+impl WebLimits {
+    /// The limits a gateway gets when it binds a public address and its operator has not chosen
+    /// narrower ones: bounded in all, bounded by address, and bounded against opening storms.
+    pub fn production() -> WebLimits {
+        WebLimits {
+            connections: 512,
+            per_address: 32,
+            opens_per_ten_seconds: 60,
+            forwarded_by: Vec::new(),
+            allow_ips: Vec::new(),
+        }
+    }
+}
+
+/// One address's connections and windows. `opens` counts new connections; `reads` persists
+/// across the one-request HTTP connections so closing a connection cannot launder a read burst.
+struct Address {
+    open: usize,
+    opens: Allowance,
+    reads: Allowance,
+}
+
+impl Address {
+    fn new(now: Instant) -> Address {
+        Address {
+            open: 0,
+            opens: Allowance::new(now),
+            reads: Allowance::new(now),
+        }
+    }
 }
 
 /// The connections open now, in all and by address.
 #[derive(Default)]
 struct Open {
     all: usize,
-    by_address: HashMap<IpAddr, (usize, Allowance)>,
+    by_address: HashMap<IpAddr, Address>,
 }
 
-struct Doors {
+pub(crate) struct Doors {
     limits: WebLimits,
     open: Mutex<Open>,
 }
 
+/// Whether a connection is still waiting for its client address, is counted against one, or is
+/// trusted and so has no per-address count to return when it ends.
+#[derive(Clone, Copy)]
+enum DoorState {
+    Pending,
+    Counted(IpAddr),
+    Trusted,
+}
+
 /// One connection's place in [`Open`], given back when the connection ends.
-struct Ticket {
+pub(crate) struct Ticket {
     doors: Arc<Doors>,
-    address: Option<IpAddr>,
+    state: DoorState,
 }
 
 impl Drop for Ticket {
     fn drop(&mut self) {
         let mut open = self.doors.open.lock().unwrap();
-        open.all -= 1;
-        if let Some(entry) = self.address.and_then(|a| open.by_address.get_mut(&a)) {
-            entry.0 -= 1;
+        open.all = open.all.saturating_sub(1);
+        if let DoorState::Counted(address) = self.state {
+            if let Some(entry) = open.by_address.get_mut(&address) {
+                entry.open = entry.open.saturating_sub(1);
+            }
         }
     }
 }
 
 impl Doors {
+    pub(crate) fn new(limits: WebLimits) -> Arc<Doors> {
+        Arc::new(Doors {
+            limits,
+            open: Mutex::new(Open::default()),
+        })
+    }
+
     /// A place for a connection just accepted from `peer`, unless as many are open as the limit
     /// allows. A peer that is not a trusted proxy is the client: it is counted against its own
     /// address here, before it has sent a byte, and turned away if that address is at its limit.
-    fn enter(self: &Arc<Self>, peer: IpAddr, now: Instant) -> Option<Ticket> {
-        let direct = !self.limits.forwarded_by.contains(&peer);
+    /// An allowlisted direct peer is bounded only by the total number of connections.
+    pub(crate) fn enter(self: &Arc<Self>, peer: IpAddr, now: Instant) -> Option<Ticket> {
+        let proxied = self.limits.forwarded_by.contains(&peer);
         let mut open = self.open.lock().unwrap();
         if self.limits.connections > 0 && open.all >= self.limits.connections {
             return None;
         }
-        if direct && !self.count(&mut open, peer, now) {
-            return None;
-        }
+        let state = if proxied {
+            DoorState::Pending
+        } else if self.limits.allow_ips.contains(&peer) {
+            DoorState::Trusted
+        } else {
+            if !self.count(&mut open, peer, now) {
+                return None;
+            }
+            DoorState::Counted(peer)
+        };
         open.all += 1;
         Some(Ticket {
             doors: self.clone(),
-            address: direct.then_some(peer),
+            state,
         })
+    }
+
+    /// Drop address entries with no connections when the map grows past its bound. Their
+    /// allowances may then restart, the trade for keeping memory bounded under an address spray.
+    fn prune(open: &mut Open) {
+        if open.by_address.len() > 10_000 {
+            open.by_address.retain(|_, entry| entry.open > 0);
+        }
     }
 
     /// Take one of `address`'s places and one of its opens, if it has both left.
     fn count(&self, open: &mut Open, address: IpAddr, now: Instant) -> bool {
-        if open.by_address.len() > 10_000 {
-            open.by_address.retain(|_, (n, _)| *n > 0);
-        }
-        let (n, opens) = open
+        Self::prune(open);
+        let entry = open
             .by_address
             .entry(address)
-            .or_insert_with(|| (0, Allowance::new(now)));
+            .or_insert_with(|| Address::new(now));
         let share_cap = (self.limits.connections / ADDRESS_SHARE_DIVISOR).max(1);
-        if (self.limits.connections > 0 && *n >= share_cap)
-            || (self.limits.per_address > 0 && *n >= self.limits.per_address)
+        if (self.limits.connections > 0 && entry.open >= share_cap)
+            || (self.limits.per_address > 0 && entry.open >= self.limits.per_address)
             || (self.limits.opens_per_ten_seconds > 0
-                && !opens.take(self.limits.opens_per_ten_seconds, now))
+                && !entry.opens.take(self.limits.opens_per_ten_seconds, now))
         {
             return false;
         }
-        *n += 1;
+        entry.open += 1;
         true
     }
 
     /// Count a connection that came through a proxy against the client's address the proxy
     /// forwarded: false if that address has as many open as it may, or has opened as many as
-    /// it may in this window. A connection already counted at [`Doors::enter`] passes.
+    /// it may in this window. A connection already counted or trusted at [`Doors::enter`] passes.
     fn admit(&self, ticket: &mut Ticket, address: IpAddr, now: Instant) -> bool {
-        if ticket.address.is_some() {
+        match ticket.state {
+            DoorState::Counted(_) | DoorState::Trusted => return true,
+            DoorState::Pending => {}
+        }
+        if self.limits.allow_ips.contains(&address) {
+            ticket.state = DoorState::Trusted;
             return true;
         }
         let mut open = self.open.lock().unwrap();
         if !self.count(&mut open, address, now) {
             return false;
         }
-        ticket.address = Some(address);
+        ticket.state = DoorState::Counted(address);
         true
+    }
+
+    /// Take one HTTP read from `address`'s persistent window. An allowlisted address has no
+    /// per-address read window; every other address is limited even though each HTTP answer
+    /// closes its connection.
+    fn take_read(&self, address: IpAddr, limit: u32, now: Instant) -> bool {
+        if self.limits.allow_ips.contains(&address) {
+            return true;
+        }
+        let mut open = self.open.lock().unwrap();
+        Self::prune(&mut open);
+        open.by_address
+            .entry(address)
+            .or_insert_with(|| Address::new(now))
+            .reads
+            .take(limit, now)
     }
 
     /// The client's address: the peer's, or, from a trusted proxy, the last entry of every
@@ -476,8 +570,12 @@ fn send(out: &Mutex<TcpStream>, bytes: &[u8]) -> bool {
 
 /// Map REST read paths under `/v1/art/...` onto the hub's JSON request dialect so a node
 /// gateway and `chain-api.prrp.fun` share the exact same URL contract for on-chain ART scripts.
-fn parse_art_rest_path(path: &str) -> Option<Json> {
-    let trimmed = path.strip_prefix("/v1/art/")?.trim_end_matches('/');
+fn parse_art_rest_path(raw_path: &str) -> Option<Json> {
+    let (path_only, query) = match raw_path.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (raw_path, None),
+    };
+    let trimmed = path_only.strip_prefix("/v1/art/")?.trim_end_matches('/');
     let segs: Vec<&str> = trimmed.split('/').collect();
     match segs.as_slice() {
         ["releases", id] => {
@@ -493,6 +591,30 @@ fn parse_art_rest_path(path: &str) -> Option<Json> {
                 ("t", Json::from("artReleaseScript")),
                 ("releaseId", Json::Int(i64::from(release_id))),
             ]))
+        }
+        ["releases", id, "listings"] => {
+            let release_id = id.parse::<u32>().ok()?;
+            Some(Json::obj([
+                ("t", Json::from("artListings")),
+                ("releaseId", Json::Int(i64::from(release_id))),
+            ]))
+        }
+        ["releases", id, "tokens"] => {
+            let release_id = id.parse::<u32>().ok()?;
+            let owner = query.and_then(|q| {
+                q.split('&')
+                    .filter_map(|pair| pair.split_once('='))
+                    .find(|(k, _)| *k == "owner")
+                    .map(|(_, v)| v)
+            });
+            let mut fields = vec![
+                ("t", Json::from("artTokens")),
+                ("releaseId", Json::Int(i64::from(release_id))),
+            ];
+            if let Some(o) = owner.filter(|s| !s.is_empty()) {
+                fields.push(("owner", Json::from(o)));
+            }
+            Some(Json::obj(fields))
         }
         ["releases", id, "tokens", serial] => {
             let release_id = id.parse::<u32>().ok()?;
@@ -525,10 +647,7 @@ impl Hub {
     /// `gateway/busy` and closed.
     pub fn serve_web_with(self: &Arc<Self>, listener: TcpListener, limits: WebLimits) {
         let hub = self.clone();
-        let doors = Arc::new(Doors {
-            limits,
-            open: Mutex::new(Open::default()),
-        });
+        let doors = Doors::new(limits);
         thread::spawn(move || {
             for mut stream in listener.incoming().flatten() {
                 let Some(ticket) = stream
@@ -568,13 +687,33 @@ impl Hub {
         };
         let Ok(peer) = stream.peer_addr() else { return };
         let doors = ticket.doors.clone();
-        if !doors.admit(&mut ticket, doors.client(peer.ip(), &head), Instant::now()) {
+        let client = doors.client(peer.ip(), &head);
+        if !doors.admit(&mut ticket, client, Instant::now()) {
             return respond(
                 &mut stream,
                 "429 Too Many Requests",
                 &refused("gateway/busy").canonical(),
             );
         }
+        // HTTP is one request on a connection that closes, so the hub's per-connection window
+        // cannot bound reads here. Count every non-submission answer against the client address's
+        // persistent window instead; a missing `t` is not counted because the hub returns before
+        // its own quota check, and submissions already have their own windows.
+        let read_limit = self.read_limit();
+        let read_doors = doors.clone();
+        let countered = self.clone();
+        let read_allowed = move |request: &Json, now: Instant| {
+            if request.get("t").and_then(Json::as_str).is_none()
+                || crate::hub::is_submission(request)
+            {
+                return true;
+            }
+            let admitted = read_doors.take_read(client, read_limit, now);
+            if !admitted {
+                countered.counters.throttled.fetch_add(1, Ordering::Relaxed);
+            }
+            admitted
+        };
         let upgrade = head
             .header("upgrade")
             .is_some_and(|u| u.eq_ignore_ascii_case("websocket"));
@@ -608,9 +747,33 @@ impl Hub {
                         .as_bytes(),
                 );
             }
+            ("GET", false)
+                if matches!(
+                    head.path.split('?').next().unwrap_or(&head.path),
+                    "/health" | "/v0/health"
+                ) =>
+            {
+                let now = Instant::now();
+                let ask = Json::obj([("t", Json::from("health"))]);
+                if !read_allowed(&ask, now) {
+                    return respond(
+                        &mut stream,
+                        "429 Too Many Requests",
+                        &refused("gateway/quota").canonical(),
+                    );
+                }
+                respond(&mut stream, "200 OK", &self.health().canonical());
+            }
             ("GET", false) if head.path == "/describe" || head.path == "/" => {
                 let now = Instant::now();
                 let ask = Json::obj([("t", Json::from("describe"))]);
+                if !read_allowed(&ask, now) {
+                    return respond(
+                        &mut stream,
+                        "429 Too Many Requests",
+                        &refused("gateway/quota").canonical(),
+                    );
+                }
                 let body = self
                     .answer(
                         &ask,
@@ -622,8 +785,7 @@ impl Hub {
                 respond(&mut stream, "200 OK", &body.canonical());
             }
             ("GET", false) if head.path.starts_with("/v1/art/") => {
-                let path = head.path.split('?').next().unwrap_or(&head.path);
-                let ask = parse_art_rest_path(path);
+                let ask = parse_art_rest_path(&head.path);
                 let Some(ask) = ask else {
                     return respond(
                         &mut stream,
@@ -632,6 +794,13 @@ impl Hub {
                     );
                 };
                 let now = Instant::now();
+                if !read_allowed(&ask, now) {
+                    return respond(
+                        &mut stream,
+                        "429 Too Many Requests",
+                        &refused("gateway/quota").canonical(),
+                    );
+                }
                 let body = self
                     .answer(
                         &ask,
@@ -666,6 +835,10 @@ impl Hub {
                 };
                 // One request, one answer: a stream needs a socket that stays open.
                 let now = Instant::now();
+                if !read_allowed(&request, now) {
+                    let reply = with_id(refused("gateway/quota"), request.get("id"));
+                    return respond(&mut stream, "429 Too Many Requests", &reply.canonical());
+                }
                 let reply = self
                     .answer(
                         &request,
@@ -692,24 +865,36 @@ impl Hub {
         let out = Arc::new(Mutex::new(stream));
         let subscription = Arc::new(Mutex::new(Subscription::default()));
         let receiver = self.subscribe();
+        let alive = Arc::new(AtomicBool::new(true));
         {
-            let (out, subscription, hub) = (out.clone(), subscription.clone(), self.clone());
+            let (out, subscription, hub, alive) = (
+                out.clone(),
+                subscription.clone(),
+                self.clone(),
+                alive.clone(),
+            );
             let _ = thread::Builder::new()
                 .stack_size(256 * 1024)
-                .spawn(move || {
-                    for published in receiver {
-                        let sub = subscription.lock().unwrap().clone();
-                        if !sub.on {
-                            continue;
-                        }
-                        let text = block_message(&published, &sub).canonical();
-                        hub.counters.streamed.fetch_add(1, Ordering::Relaxed);
-                        hub.counters
-                            .streamed_bytes
-                            .fetch_add(text.len() as u64, Ordering::Relaxed);
-                        if !send(&out, &frame(1, text.as_bytes())) {
-                            break;
-                        }
+                .spawn(move || loop {
+                    if !alive.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let published = match receiver.recv_timeout(Duration::from_secs(1)) {
+                        Ok(published) => published,
+                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    };
+                    let sub = subscription.lock().unwrap().clone();
+                    if !sub.on {
+                        continue;
+                    }
+                    let text = block_message(&published, &sub).canonical();
+                    hub.counters.streamed.fetch_add(1, Ordering::Relaxed);
+                    hub.counters
+                        .streamed_bytes
+                        .fetch_add(text.len() as u64, Ordering::Relaxed);
+                    if !send(&out, &frame(1, text.as_bytes())) {
+                        break;
                     }
                 });
         }
@@ -762,7 +947,7 @@ impl Hub {
             }
             let index = pending
                 .iter()
-                .position(|(_, r)| r.get("t").and_then(Json::as_str) == Some("submit"))
+                .position(|(_, r)| crate::hub::is_submission(r))
                 .or_else(|| (!pending.is_empty()).then_some(0));
             let Some(index) = index else {
                 // No complete frame was buffered, so wait for the next one.
@@ -815,7 +1000,9 @@ impl Hub {
                 break;
             }
         }
-        // The closing frame; the stream's thread ends at its next block, when its write fails.
+        // The closing frame; the stream's thread is also told directly, so even a connection
+        // that never subscribed cannot leave a receiver thread parked after the socket is gone.
+        alive.store(false, Ordering::Relaxed);
         let _ = send(&out, &frame(8, &[]));
         let _ = out.lock().unwrap().shutdown(std::net::Shutdown::Both);
     }
@@ -952,15 +1139,13 @@ mod tests {
 
     #[test]
     fn a_public_gateway_counts_connections_by_the_address_its_proxy_forwards() {
-        let proxy: IpAddr = "100.80.38.4".parse().unwrap();
-        let doors = Arc::new(Doors {
-            limits: WebLimits {
-                connections: 30,
-                per_address: 2,
-                opens_per_ten_seconds: 3,
-                forwarded_by: vec![proxy],
-            },
-            open: Mutex::new(Open::default()),
+        let proxy: IpAddr = "198.51.100.4".parse().unwrap();
+        let doors = Doors::new(WebLimits {
+            connections: 30,
+            per_address: 2,
+            opens_per_ten_seconds: 3,
+            forwarded_by: vec![proxy],
+            allow_ips: Vec::new(),
         });
         let head = |xff: Option<&str>| Head {
             method: "GET".into(),
@@ -1005,7 +1190,7 @@ mod tests {
         // A client that is its own peer is counted when it is accepted, before its head.
         let direct: IpAddr = "192.0.2.50".parse().unwrap();
         let held = doors.enter(direct, now).unwrap();
-        assert_eq!(held.address, Some(direct));
+        assert!(matches!(held.state, DoorState::Counted(address) if address == direct));
         let also = doors.enter(direct, now).unwrap();
         assert!(
             doors.enter(direct, now).is_none(),

@@ -61,7 +61,9 @@ pub fn presence_events(p: &Published) -> Vec<Json> {
                 out.push(event(*game, "settled", account, None))
             }
             HouseEvent::Glowed { from, to, game } => out.push(event(*game, "glow", from, Some(to))),
-            HouseEvent::Stepped { .. } | HouseEvent::Returned { .. } => {}
+            HouseEvent::Stepped { .. }
+            | HouseEvent::Returned { .. }
+            | HouseEvent::HandFinished { .. } => {}
         }
     }
     for n in &p.outcome.notes {
@@ -269,7 +271,7 @@ impl Casino {
                     t.earned += *stake as i128 - *returned as i128;
                     let outcome = chain
                         .houses
-                        .recent(account)
+                        .settled_records(account)
                         .iter()
                         .find(|r| r.id == *round)
                         .map(|r| r.outcome.clone());
@@ -415,7 +417,7 @@ impl Casino {
                 Json::Arr(
                     chain
                         .houses
-                        .recent(&who)
+                        .settled_records(&who)
                         .iter()
                         .map(mine_house::view::record)
                         .collect(),

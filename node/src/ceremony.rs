@@ -24,9 +24,12 @@ use commonware_cryptography::{
 };
 use commonware_parallel::Sequential;
 use commonware_utils::{N3f1, NZU32};
-use mine_core::{keccak256, Hash};
+use mine_core::Hash;
 use mine_registry::{handoff, Handoff};
-use rand::{rngs::StdRng, SeedableRng};
+use rand::{
+    rngs::{StdRng, SysRng},
+    SeedableRng,
+};
 use std::collections::BTreeMap;
 
 /// A message between two validators during a ceremony. It travels over the encrypted,
@@ -122,7 +125,6 @@ impl Wire {
 pub struct Party {
     round: u64,
     info: DkgInfo,
-    me: Key,
     dealer: Option<Dealer<MinSig, ed25519::PrivateKey>>,
     player: Option<Player<MinSig, ed25519::PrivateKey>>,
     /// What this dealer sends each player, kept so that it can be sent again.
@@ -136,11 +138,10 @@ impl Party {
     /// Join a round. `share` is this validator's share of the current key, which a reshare's
     /// dealer deals from; a rekey's dealer passes none.
     ///
-    /// The dealer's randomness is drawn from a seed derived from its identity key, the chain and
-    /// the round, so that a dealer that restarts deals the same polynomial again and never signs
-    /// two different logs for one round (which the registry removes an operator for).
+    /// Dealer polynomials are drawn from OS CSPRNG entropy (`SysRng`) so every ceremony run
+    /// produces fresh, independent key material and a retried round never re-deals a prior secret.
     pub fn join(
-        chain_id: &Hash,
+        _chain_id: &Hash,
         round: u64,
         info: DkgInfo,
         key: &ed25519::PrivateKey,
@@ -152,14 +153,7 @@ impl Party {
         let mut dealer = None;
         let mut dealings = Vec::new();
         if dealers.contains(&me) {
-            let mut seed_input = chain_id.to_vec();
-            seed_input.extend_from_slice(&round.to_be_bytes());
-            let seed = keccak256(
-                key.sign(b"DRAUPNIR_DKG_SEED", &seed_input)
-                    .encode()
-                    .as_ref(),
-            );
-            let rng = StdRng::from_seed(seed);
+            let rng = StdRng::try_from_rng(&mut SysRng).expect("OS CSPRNG is available");
             if let Ok((d, public, private)) =
                 Dealer::start::<N3f1>(rng, info.clone(), key.clone(), share)
             {
@@ -182,7 +176,6 @@ impl Party {
         Party {
             round,
             info,
-            me,
             dealer,
             player,
             dealings,
@@ -273,9 +266,9 @@ impl Party {
                 all.record(dealer, log);
             }
         }
-        let mut rng = StdRng::seed_from_u64(u64::from_be_bytes(
-            self.me[..8].try_into().expect("eight bytes"),
-        ));
+        // Blinding scalars for DKG batch verification MUST use unpredictable OS CSPRNG entropy
+        // (D-504: never derive batch-verifier randomness from public identity bytes).
+        let mut rng = StdRng::try_from_rng(&mut SysRng).expect("OS CSPRNG is available");
         player.finalize::<N3f1>(&mut rng, all, &Sequential).ok()
     }
 }

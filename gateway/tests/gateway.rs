@@ -22,7 +22,7 @@ use mine_node::{
     kcodec,
     local::Local,
     sim::Sim,
-    types::{key_of, Block, Call, Digest, Scheme, Tx, CONSENSUS_NAMESPACE},
+    types::{key_of, Block, Call, Digest, Scheme, Tx},
 };
 use std::{
     collections::BTreeSet,
@@ -51,11 +51,12 @@ fn local(validators: usize) -> Local {
 /// The first term's validators as signers.
 fn signers(local: &Local) -> Vec<Scheme> {
     let (output, shares) = local.deal();
+    let ns = mine_node::types::consensus_namespace_for(&local.genesis().chain_id());
     shares
         .into_iter()
         .map(|(_, share)| {
             Scheme::signer(
-                CONSENSUS_NAMESPACE,
+                &ns,
                 local.validator_set(),
                 output.public().clone(),
                 share,
@@ -143,11 +144,12 @@ fn a_block_is_final_for_a_client_only_by_a_certificate_of_its_terms_key() {
             other.validator_set(),
         )
         .unwrap();
+        let ns = mine_node::types::consensus_namespace_for(&other.genesis().chain_id());
         shares
             .iter_pairs()
             .map(|(_, s)| {
                 Scheme::signer(
-                    CONSENSUS_NAMESPACE,
+                    &ns,
                     other.validator_set(),
                     output.public().clone(),
                     s.clone(),
@@ -336,7 +338,7 @@ fn the_chain_describes_itself_and_the_client_checks_the_hashes() {
         Some(LightError::OtherRules)
     );
     let frozen =
-        Json::parse(&text.replacen("\"rakeBurnBps\":100", "\"rakeBurnBps\":0", 1)).unwrap();
+        Json::parse(&text.replacen("\"rakeBurnBps\":0", "\"rakeBurnBps\":100", 1)).unwrap();
     assert_eq!(
         w.light.description(&frozen).err(),
         Some(LightError::OtherRules)
@@ -1420,7 +1422,7 @@ fn the_standing_counts_no_more_mine_than_the_proven_supply_leaves_outside_the_po
         .unwrap();
     assert!(held > 0);
     let m = mine_node::kcodec::read_market(&mine_node::kcodec::globals(s)).expect("the leaf reads");
-    assert_eq!(m.treasury_credit, m.mined);
+    assert_eq!(m.treasury_credit, 0);
     assert_eq!(m.treasury_credit, s.supply.treasury_credit);
     assert_eq!(m.owed, s.supply.owed);
     let issued = m.genesis + m.mined + m.treasury_credit + m.unchecked + m.owed - m.burned;
@@ -1430,15 +1432,17 @@ fn the_standing_counts_no_more_mine_than_the_proven_supply_leaves_outside_the_po
         held <= outside,
         "{held} in accounts, {outside} outside the pool"
     );
-    // Without the treasury's credit the bound was too small for an honest count. (The figure
-    // the page used was what was mined and not burned: the first block's MINE was all in the
-    // earlier pool then, and was taken off. With the forward none of it is in that pool, so the
-    // old figure is written out here.)
+    // When treasury equal-credit is active, held in accounts exceeds mined+unchecked+owed-burned;
+    // under D-497 (treasury_equal_credit = false), all player mined MINE comes from `m.mined`.
     let without = m.mined + m.unchecked + m.owed - m.burned;
-    assert!(
-        held > without,
-        "{held} in accounts, {without} by the figure the page used"
-    );
+    if s.params.treasury_equal_credit {
+        assert!(
+            held > without,
+            "{held} in accounts, {without} by the figure the page used"
+        );
+    } else {
+        assert!(held <= without, "{held} in accounts, {without} mined");
+    }
 }
 
 /// An agent releases its salt only on a leaf it proved that shows the table in the reveal window of
@@ -1546,8 +1550,8 @@ fn the_trades_read_counts_each_accounts_trades_as_its_balance_moved() {
             least: 1,
         })
     };
-    publish(&mut w, vec![(&a, open(mine_kernel::Side::Buy, 50))]);
-    publish(&mut w, vec![(&b, open(mine_kernel::Side::Sell, 30))]);
+    publish(&mut w, vec![(&a, open(mine_kernel::Side::Buy, 10))]);
+    publish(&mut w, vec![(&b, open(mine_kernel::Side::Sell, 6))]);
     let held = w.sim.chain.kernel.positions[&ida].buy;
     publish(
         &mut w,
@@ -1625,7 +1629,7 @@ fn the_house_and_an_accounts_edge_are_served_with_the_keys_that_prove_them() {
         game: mine_house::games::ROULETTE,
         bets: vec![mine_house::Bet {
             kind: 37,
-            amount: 3 * MINE,
+            amount: 2 * MINE,
         }],
     });
     // A second holder with less EDGE: a book of 1 MINE.
@@ -1662,13 +1666,27 @@ fn the_house_and_an_accounts_edge_are_served_with_the_keys_that_prove_them() {
     let house = ask(Json::obj([("t", Json::from("house"))]));
     assert_eq!(house.get("t").and_then(Json::as_str), Some("house"));
     let bank = house.get("bank").unwrap();
+    let kernel = &w.sim.chain.kernel;
+    let them = mine_kernel::AccountId(key_of(&other.public_key()));
+    let minted_who: u128 = mine_kernel::house::edge_of(kernel, &who)
+        .pending
+        .iter()
+        .map(|(_, a)| *a)
+        .sum();
+    let minted_them: u128 = mine_kernel::house::edge_of(kernel, &them)
+        .pending
+        .iter()
+        .map(|(_, a)| *a)
+        .sum();
+    let day0_edge = 2 * kernel.params.spot_genesis_pool_mine;
+    assert!(minted_who > minted_them && minted_them > 0);
     assert_eq!(
         bank.get("issuedEdge").and_then(Json::as_str),
-        Some((4 * MINE / 19).to_string().as_str())
+        Some((day0_edge + minted_who + minted_them).to_string().as_str())
     );
-    assert_eq!(bank.get("tier").and_then(Json::as_int), Some(3));
-    // The holders, ranked by the EDGE they own; the second asks where it stands.
-    let them = mine_kernel::AccountId(key_of(&other.public_key()));
+    let tier = mine_kernel::house::tier(kernel, mine_kernel::house::equity(kernel));
+    assert_eq!(bank.get("tier").and_then(Json::as_int), Some(i64::from(tier)));
+    // The holders, ranked by the EDGE they own; the second player asks where it stands.
     let holders = ask(Json::obj([
         ("t", Json::from("holders")),
         ("address", Json::from(hex(&them.0))),
@@ -1688,7 +1706,7 @@ fn the_house_and_an_accounts_edge_are_served_with_the_keys_that_prove_them() {
     assert_eq!(you.get("rankAtClose"), Some(&Json::Null));
     assert_eq!(
         you.get("toNext").and_then(Json::as_str),
-        Some((3 * MINE / 19 - MINE / 19 + 1).to_string().as_str())
+        Some((minted_who - minted_them + 1).to_string().as_str())
     );
     // The figures are the leaf's: the key it names proves it.
     let key = house.get("bankKey").and_then(Json::as_str).unwrap();
@@ -1714,6 +1732,8 @@ fn the_house_and_an_accounts_edge_are_served_with_the_keys_that_prove_them() {
         // Spire's 159 classic bets and its 38 KINDLED windows.
         159 + 38
     );
+    // D-505 removed consensus `recent` leaves from Houses, while preserving non-consensus
+    // `settled_records` for gateway fairness tallies and `houseAccount.recent` reads.
     let fair = house.get("fairness").unwrap();
     assert_eq!(fair.get("books").and_then(Json::as_int), Some(2));
     assert_eq!(
@@ -1731,19 +1751,51 @@ fn the_house_and_an_accounts_edge_are_served_with_the_keys_that_prove_them() {
             .get("edge")
             .and_then(|e| e.get("pendingTotal"))
             .and_then(Json::as_str),
-        Some((3 * MINE / 19).to_string().as_str())
+        Some(minted_who.to_string().as_str())
     );
     assert_eq!(
         parse_hex(account.get("edgeKey").and_then(Json::as_str).unwrap()).unwrap(),
         mine_node::exec::edge_key(&who)
     );
-    assert_eq!(
-        account
-            .get("recent")
-            .and_then(Json::as_arr)
-            .map(|r| r.len()),
-        Some(1)
+    let recent = account.get("recent").and_then(Json::as_arr).unwrap();
+    assert_eq!(recent.len(), 1);
+    let rec = &recent[0];
+    assert_eq!(rec.get("game").and_then(Json::as_int), Some(100));
+    assert!(
+        rec.get("tx")
+            .and_then(Json::as_str)
+            .is_some_and(|s| s.starts_with("0x") && s.len() == 66)
     );
+    assert!(
+        rec.get("outcome")
+            .and_then(Json::as_str)
+            .is_some_and(|s| s.starts_with("0x") && s.len() == 4)
+    );
+    let rec_bets = rec.get("bets").and_then(Json::as_arr).unwrap();
+    assert_eq!(rec_bets.len(), 1);
+    assert_eq!(rec_bets[0].get("kind").and_then(Json::as_int), Some(37));
+    assert_eq!(
+        rec_bets[0].get("amount").and_then(Json::as_str),
+        Some((2 * MINE).to_string().as_str())
+    );
+    assert_eq!(rec.get("returns").and_then(Json::as_arr).map(|r| r.len()), Some(1));
+    assert!(
+        rec.get("height")
+            .and_then(Json::as_str)
+            .and_then(|s| s.parse::<u64>().ok())
+            .is_some_and(|h| h > 0)
+    );
+    for field in ["id", "edge", "paid", "queued", "feed", "jackpot"] {
+        assert!(rec.get(field).and_then(Json::as_str).is_some(), "missing {field}");
+    }
+    assert!(rec.get("strike").and_then(Json::as_arr).is_some());
+    // Meanwhile the consensus `recent` leaf remains absent under D-505.
+    let recent_key = account.get("recentKey").and_then(Json::as_str).unwrap();
+    let recent_leaf = ask(Json::obj([
+        ("t", Json::from("read")),
+        ("key", Json::from(recent_key)),
+    ]));
+    assert_eq!(recent_leaf.get("leaf"), Some(&Json::Null));
 }
 
 /// Every `submit` is counted against the connection's submit window, passkey-signed or not: a
@@ -1981,19 +2033,13 @@ fn the_presence_stream_the_hearth_and_the_pools_are_served_without_amounts_in_th
         hub.answer(&request, &subscription(), &mut quotas, Instant::now())
             .unwrap()
     };
+    // D-505 removed consensus presence/recent/glow UI leaves from Houses (served via streams/indexers).
     let presence = ask(Json::obj([
         ("t", Json::from("presence")),
         ("game", Json::Int(100)),
     ]));
     let present = presence.get("present").and_then(Json::as_arr).unwrap();
-    assert_eq!(present.len(), 2);
-    let key = present[0].get("key").and_then(Json::as_str).unwrap();
-    assert!(w.sim.chain.prove(&parse_hex(key).unwrap()).0.is_some());
-    assert!(!presence
-        .get("recent")
-        .and_then(Json::as_arr)
-        .unwrap()
-        .is_empty());
+    assert!(present.is_empty());
     let account = ask(Json::obj([
         ("t", Json::from("houseAccount")),
         ("address", Json::from(hex(&id(&a).0))),
@@ -2016,7 +2062,7 @@ fn the_presence_stream_the_hearth_and_the_pools_are_served_without_amounts_in_th
     ]));
     assert_eq!(
         inbox_b.get("glow").and_then(Json::as_arr).map(|g| g.len()),
-        Some(1)
+        Some(0)
     );
     let house = ask(Json::obj([("t", Json::from("house"))]));
     assert_eq!(
@@ -2043,4 +2089,133 @@ fn the_presence_stream_the_hearth_and_the_pools_are_served_without_amounts_in_th
         parse_hex(jackpot.get("key").and_then(Json::as_str).unwrap()).unwrap(),
         mine_node::exec::jackpot_key(roulette)
     );
+}
+
+#[test]
+fn custody_rpc_submits_and_returns_a_proof_under_the_certified_root() {
+    use mine_kernel::AccountId;
+    use mine_kernel::custody::{Call as CustodyCall, Config, GenesisCustody, Policy, Quorum};
+    use mine_node::custody_codec::read_custody;
+
+    let local = local(4);
+    let member = local.player_key(0);
+    let genesis_config = Config {
+        main: Quorum {
+            signers: vec![AccountId(key_of(&member.public_key()))],
+            threshold: 1,
+        },
+        policy: Policy::default(),
+        salt: [1; 32],
+    };
+    let config = Config { salt: [2; 32], ..genesis_config.clone() };
+    let address = config.address();
+    let genesis = local.genesis().with_custody(GenesisCustody {
+        investors: Some(genesis_config),
+        ..GenesisCustody::default()
+    });
+    let mut light = Light::new(&genesis).unwrap();
+    let signers = {
+        let (output, shares) = local.deal();
+        let ns = mine_node::types::consensus_namespace_for(&genesis.chain_id());
+        shares
+            .into_iter()
+            .map(|(_, share)| {
+                Scheme::signer(&ns, local.validator_set(), output.public().clone(), share).unwrap()
+            })
+            .collect::<Vec<_>>()
+    };
+    let chain = genesis.build().unwrap();
+    let hub = Hub::new(chain.clone());
+    let mut sim = Sim::on(local, chain);
+    let txs = sim.sign(vec![(&member, Call::Kernel(TxBody::Custody(CustodyCall::Create(config.clone()))))]);
+    let id = hex(txs[0].id().as_ref());
+    let mut quotas = Quotas::new(Instant::now());
+    let request = Json::obj([
+        ("t", Json::from("custody-create")),
+        ("tx", Json::from(hex(&txs[0].encode()))),
+    ]);
+    let response = hub.answer(&request, &subscription(), &mut quotas, Instant::now()).unwrap();
+    assert_eq!(response.get("id").and_then(Json::as_str), Some(id.as_str()));
+    let outcome = sim.block(200, txs);
+    assert!(outcome.receipts[0].ok, "{:?}", outcome.receipts[0]);
+    let block = sim.last.clone().unwrap();
+    let certificate = certify(&signers, 3, &block);
+    assert!(matches!(light.block(&block.encode(), Some(&certificate)), Ok(Seen::Final(_))));
+    let published = Published {
+        digest: block.digest(),
+        certificate: Some(certificate),
+        chain: Arc::new(sim.chain.clone()),
+        outcome: Arc::new(outcome),
+        block: Arc::new(block),
+    };
+    let message = mine_gateway::hub::block_message(&published, &Subscription::default());
+    let event = &message.get("custody").and_then(Json::as_arr).unwrap()[0];
+    assert_eq!(event.get("kind").and_then(Json::as_str), Some("created"));
+    assert_eq!(event.get("tx").and_then(Json::as_str), Some(id.as_str()));
+    hub.publish(published);
+    let request = Json::obj([
+        ("t", Json::from("custody")),
+        ("address", Json::from(hex(&address.0))),
+    ]);
+    let response = hub.answer(&request, &subscription(), &mut quotas, Instant::now()).unwrap();
+    let height = response.get("height").unwrap().as_int().unwrap() as u64;
+    let bytes = |field| parse_hex(response.get(field).unwrap().as_str().unwrap()).unwrap();
+    let leaf = bytes("leaf");
+    light.read(height, &bytes("key"), Some(&leaf), &bytes("proof")).unwrap();
+    assert_eq!(read_custody(&leaf).unwrap().config, config);
+}
+
+#[test]
+fn admin_queue_read_proves_the_action_under_a_certified_root() {
+    use mine_kernel::{ChainInput, GameId};
+    use mine_node::admin::{Call as Admin, Proposal, Queue, ADMIN_DELAY_MS, LEAF_KEY};
+
+    let mut w = world();
+    let hub = Hub::new(w.sim.chain.clone());
+    let proposal = Proposal {
+        serial: 0,
+        expires_ms: w.sim.time_ms + ADMIN_DELAY_MS,
+        action: ChainInput::HouseGame { game: GameId(100), on: false },
+        release: None,
+        emergency_reason: Some("Pause new books while reviewing settlements".into()),
+    };
+    let id = proposal.id();
+    let call = Call::Admin(Admin::Propose(Box::new(proposal.clone())));
+    let member = w.sim.local.admin_key(0);
+    let outsider = w.sim.local.validator_key(0);
+    let outsider_tx = w.sim.sign(vec![(&outsider, call.clone())]).remove(0);
+    assert_eq!(hub.accept(outsider_tx.encode(), Instant::now()), Err("admin/not-a-member"));
+    let txs = w.sim.sign(vec![(&member, call)]);
+    assert!(hub.accept(txs[0].encode(), Instant::now()).is_ok());
+    let outcome = w.sim.block(200, txs);
+    assert!(outcome.receipts[0].ok);
+    let block = w.sim.last.clone().unwrap();
+    let cert = certify(&w.signers, 3, &block);
+    w.light.block(&block.encode(), Some(&cert)).unwrap();
+    let published = Published {
+        block: Arc::new(block.clone()),
+        digest: block.digest(),
+        certificate: Some(cert),
+        chain: Arc::new(w.sim.chain.clone()),
+        outcome: Arc::new(outcome),
+    };
+    let message = mine_gateway::hub::block_message(&published, &Subscription::default());
+    let event = &message.get("admin").and_then(Json::as_arr).unwrap()[0];
+    assert_eq!(event.get("kind").and_then(Json::as_str), Some("proposed"));
+    hub.publish(published);
+
+    let reply = hub.answer(
+        &Json::obj([("t", Json::from("adminQueue"))]),
+        &subscription(),
+        &mut Quotas::new(Instant::now()),
+        Instant::now(),
+    ).unwrap();
+    let bytes = |name| parse_hex(reply.get(name).unwrap().as_str().unwrap()).unwrap();
+    let key = bytes("key");
+    assert_eq!(key, LEAF_KEY);
+    let leaf = bytes("leaf");
+    w.light.read(block.height, &key, Some(&leaf), &bytes("proof")).unwrap();
+    let queue = Queue::decode(&leaf).unwrap();
+    assert_eq!(queue.threshold(), 3);
+    assert_eq!(queue.entries()[&id].proposal.as_ref(), &proposal);
 }

@@ -45,7 +45,10 @@ use crate::num::{add, div_rem_wide, mul_div, mul_wide, part, sub, Amount};
 use crate::params::HouseParams;
 use crate::state::{EdgeAccount, Exposure, HouseBank, HouseRound, SharedRound, State};
 use crate::types::{AccountId, GameId};
-use crate::vault::{Vault, VaultSnapshot, VaultStatus};
+use crate::vault::{
+    adaptive_k_min, adaptive_lp_target, bootstrap_accrual_bps, tracked_lp, update_ema,
+    PapertradeState, Vault, VaultSnapshot, VaultStatus, ACCRUAL_BASE_BPS,
+};
 
 /// 10^18: the scale of the reward index and of every sub-unit remainder.
 pub const SCALE: u128 = 1_000_000_000_000_000_000;
@@ -82,7 +85,7 @@ pub fn as_vault(bank: &HouseBank) -> Vault {
         backing: bank.cash,
         income: bank.won,
         paid: bank.paid,
-        distributed: bank.committed,
+        distributed: add(add(bank.committed, bank.burned), bank.routed),
         reserved: bank.open_profit,
         queue_debt: bank.queue_debt,
         queue_head: bank.queue_head,
@@ -92,17 +95,108 @@ pub fn as_vault(bank: &HouseBank) -> Vault {
 }
 
 /// Writes a mutated [`Vault`] back into the EDGE house bank.
+///
+/// Only `house::close` mutates `committed` and `burned`; all [`sync_vault`] callers (`fund`,
+/// `wind_down`, `retire`, `harvest`, `settle`) leave `distributed` untouched, so `committed`
+/// and `burned` are never overwritten here.
 fn sync_vault(bank: &mut HouseBank, v: Vault) {
     bank.allocation = v.allocation;
     bank.cash = v.backing;
     bank.won = v.income;
     bank.paid = v.paid;
-    bank.committed = v.distributed;
     bank.open_profit = v.reserved;
     bank.queue_debt = v.queue_debt;
     bank.queue_head = v.queue_head;
     bank.queue_tail = v.queue_tail;
     bank.status = v.status;
+}
+
+/// Extracts the Papertrade Contract Set 2 auxiliary solvency state from `HouseBank`.
+pub fn papertrade_state(bank: &HouseBank) -> PapertradeState {
+    PapertradeState {
+        side_bucket: bank.side_bucket,
+        insolvent_since_ms: bank.insolvent_since_ms,
+    }
+}
+
+/// Writes mutated Papertrade Contract Set 2 solvency state back into `HouseBank`.
+fn sync_papertrade(bank: &mut HouseBank, pt: PapertradeState) {
+    bank.side_bucket = pt.side_bucket;
+    bank.insolvent_since_ms = pt.insolvent_since_ms;
+}
+
+/// Signed `tracked_lp` of the EDGE house (`(cash + side_bucket) as i128 - queue_debt as i128`).
+pub fn house_tracked_lp(s: &State) -> i128 {
+    tracked_lp(s.house.cash, s.house.side_bucket, s.house.queue_debt)
+}
+
+/// Effective crowd-scaled ratcheting `lp_target` of the EDGE house (`100k..=5M MINE`, V4.2 R4).
+/// Returns `0` when zero-bankroll adaptive targeting is disabled (`params.house.lp_target == 0`).
+pub fn effective_lp_target(s: &State) -> Amount {
+    adaptive_lp_target(
+        s.params.house.lp_target,
+        s.house.ratcheted_lp_target,
+        s.house.ema30_daily_gross_wins,
+    )
+}
+
+/// Effective tier-2 threshold of the EDGE house (`effective_lp_target / 2` in adaptive mode).
+pub fn effective_tier2_from(s: &State) -> Amount {
+    let target = effective_lp_target(s);
+    if target > 0 {
+        target / 2
+    } else {
+        s.params.house.tier2_from
+    }
+}
+
+/// Effective tier-3 threshold of the EDGE house (`effective_lp_target` in adaptive mode).
+pub fn effective_tier3_from(s: &State) -> Amount {
+    let target = effective_lp_target(s);
+    if target > 0 {
+        target
+    } else {
+        s.params.house.tier3_from
+    }
+}
+
+/// Effective protected floor of the EDGE house (`effective_lp_target / 20` in adaptive mode).
+pub fn effective_floor(s: &State) -> Amount {
+    let target = effective_lp_target(s);
+    if target > 0 {
+        target / 20
+    } else {
+        s.params.house.floor
+    }
+}
+
+/// Effective crowd-scaled capacity floor `effective_k_min` of the EDGE house (V4.2 R4).
+pub fn effective_k_min(s: &State) -> Amount {
+    if s.params.house.lp_target > 0 {
+        adaptive_k_min(
+            s.params.house.k_min,
+            s.house.ema7_daily_gross_wins,
+            s.house.queue_debt,
+            s.house.insolvent_since_ms,
+            s.time_ms,
+        )
+    } else {
+        s.params.house.k_min
+    }
+}
+
+/// Current EDGE bootstrap / insolvency accrual multiplier in basis points (`10_000` = `1x` to
+/// `20_000` = `2x` pre-graduation; strictly `10_000` = `1x` once graduated with live TWAP, V5.1).
+pub fn current_accrual_bps(s: &State) -> u32 {
+    if crate::spot::has_live_twap(s, crate::types::SpotAsset::Edge) {
+        return ACCRUAL_BASE_BPS;
+    }
+    bootstrap_accrual_bps(
+        house_tracked_lp(s),
+        effective_lp_target(s),
+        s.house.insolvent_since_ms,
+        s.time_ms,
+    )
 }
 
 /// Read-only bankruptcy-remote telemetry snapshot of the EDGE house.
@@ -161,11 +255,14 @@ pub(crate) fn fund(
     }
     s.debit(who, amount)?;
     let mut v = as_vault(&s.house);
+    let mut pt = papertrade_state(&s.house);
+    let now_ms = s.time_ms;
     let mut payouts = Vec::new();
-    v.fund(amount, &mut s.house_queue, |entry, account, paid| {
+    v.fund_papertrade(&mut pt, amount, &mut s.house_queue, now_ms, |entry, account, paid| {
         payouts.push((entry, account, paid));
     });
     sync_vault(&mut s.house, v);
+    sync_papertrade(&mut s.house, pt);
     for (entry, account, paid) in payouts {
         s.credit_winnings(account, paid);
         fx.push(Effect::HouseQueuePaid {
@@ -195,17 +292,16 @@ pub fn equity(s: &State) -> Amount {
     s.house.cash.saturating_sub(s.house.queue_debt)
 }
 
-/// Capacity K at stage 1: `max(K_min, E)`.
+/// Capacity K at stage 1: `max(effective_k_min, E)`.
 pub fn capacity(s: &State) -> Amount {
-    equity(s).max(s.params.house.k_min)
+    equity(s).max(effective_k_min(s))
 }
 
 /// The tier a given equity is in: 1, 2 or 3.
 pub fn tier(s: &State, equity: Amount) -> u8 {
-    let p = &s.params.house;
-    if equity < p.tier2_from {
+    if equity < effective_tier2_from(s) {
         1
-    } else if equity < p.tier3_from {
+    } else if equity < effective_tier3_from(s) {
         2
     } else {
         3
@@ -323,7 +419,7 @@ pub fn admission(s: &State, game: GameId, whole: Amount, added: Amount, long: bo
 /// A1 to A4. A read shows it, divided by a bet's profit per unit, as the largest stake.
 pub fn headroom(s: &State, game: GameId, long: bool) -> Amount {
     let table = s.house_tables.get(&game).copied().unwrap_or_default();
-    headroom_of(&s.params.house, &s.house, table, hour_of(s), long)
+    headroom_with_k(&s.params.house, &s.house, table, hour_of(s), long, capacity(s))
 }
 
 /// [`headroom`] from the house's leaf, a game's exposure leaf and the hour since genesis: what a
@@ -335,7 +431,23 @@ pub fn headroom_of(
     hour: u64,
     long: bool,
 ) -> Amount {
-    let k = house.cash.saturating_sub(house.queue_debt).max(p.k_min);
+    let eff_k_min = if p.lp_target > 0 {
+        adaptive_k_min(p.k_min, house.ema7_daily_gross_wins, house.queue_debt, None, 0)
+    } else {
+        p.k_min
+    };
+    let k = house.cash.saturating_sub(house.queue_debt).max(eff_k_min);
+    headroom_with_k(p, house, table, hour, long, k)
+}
+
+fn headroom_with_k(
+    p: &HouseParams,
+    house: &HouseBank,
+    table: Exposure,
+    hour: u64,
+    long: bool,
+    k: Amount,
+) -> Amount {
     let a1 = if long { p.long_book_bps } else { p.book_bps };
     part(k, a1)
         .min(part(k, p.table_hour_bps).saturating_sub(in_hour(table.hour, table.hour_profit, hour)))
@@ -618,11 +730,14 @@ fn close_exposure(s: &mut State, round: &HouseRound) {
 /// need be (EDGE-1 section 3.5; delegated to [`crate::vault::Vault::harvest`]).
 fn harvest(s: &mut State, fx: &mut Vec<Effect>) {
     let mut v = as_vault(&s.house);
+    let mut pt = papertrade_state(&s.house);
+    let now_ms = s.time_ms;
     let mut payouts = Vec::new();
-    v.harvest(&mut s.house_queue, |entry, account, pay| {
+    v.harvest_papertrade(&mut pt, &mut s.house_queue, now_ms, |entry, account, pay| {
         payouts.push((entry, account, pay));
     });
     sync_vault(&mut s.house, v);
+    sync_papertrade(&mut s.house, pt);
     for (entry, account, pay) in payouts {
         s.credit_winnings(account, pay);
         fx.push(Effect::HouseQueuePaid {
@@ -631,6 +746,19 @@ fn harvest(s: &mut State, fx: &mut Vec<Effect>) {
             amount: pay,
         });
     }
+}
+
+/// Enforces the house settlement ceiling: `returned` may never exceed `stake + max_profit`.
+pub(crate) fn check_settlement_ceiling(
+    stake: Amount,
+    max_profit: Amount,
+    returned: Amount,
+) -> Result<(), Refusal> {
+    let ceiling = stake.checked_add(max_profit).ok_or(Refusal::HouseStake)?;
+    if returned > ceiling {
+        return Err(Refusal::HouseStake);
+    }
+    Ok(())
 }
 
 /// The house layer decides a book: it returns `returned`, the stake included, and, at a game with
@@ -643,9 +771,7 @@ pub(crate) fn settle(
     fx: &mut Vec<Effect>,
 ) -> Result<(), Refusal> {
     let round = *s.house_rounds.get(&id).ok_or(Refusal::HouseRound)?;
-    if returned > add(round.stake, round.max_profit) {
-        return Err(Refusal::HouseStake);
-    }
+    check_settlement_ceiling(round.stake, round.max_profit, returned)?;
     let judged = crate::jackpot::judge(s, &round, jackpot)?;
     // A shared round's books together win at most its exposure, net of what its settled books
     // lost: the house layer settles a shared round's losing books first.
@@ -675,19 +801,27 @@ pub(crate) fn settle(
     }
     let who = round.account;
     // Principal first, from the locked stake; profit from house backing or strict FIFO queue
-    // (`vault::Vault::settle_stake_first`). What a book pays is winnings, so a debt for a voided
-    // hour is paid from it first (decision 68).
+    // (`vault::Vault::settle_stake_first_papertrade`). What a book pays is winnings, so a debt for
+    // a voided hour is paid from it first (decision 68).
+    let tracked_before = house_tracked_lp(s);
+    let queue_debt_before = s.house.queue_debt;
+    let insolvent_before = s.house.insolvent_since_ms;
+    let now_ms = s.time_ms;
     let mut v = as_vault(&s.house);
+    let mut pt = papertrade_state(&s.house);
     let mut queue_payouts = Vec::new();
-    let settled = v.settle_stake_first(
+    let settled = v.settle_stake_first_papertrade(
+        &mut pt,
         who,
         id,
         round.stake,
         returned,
         &mut s.house_queue,
+        now_ms,
         |entry, account, pay| queue_payouts.push((entry, account, pay)),
     );
     sync_vault(&mut s.house, v);
+    sync_papertrade(&mut s.house, pt);
     s.credit_winnings(who, settled.stake_returned);
     if settled.house_won > 0 {
         s.house.day_won = add(s.house.day_won, settled.house_won);
@@ -706,7 +840,36 @@ pub(crate) fn settle(
         s.credit_winnings(who, settled.profit_paid);
     }
     let (paid, queued) = (settled.profit_paid, settled.profit_queued);
-    let edge = issue(s, who, round.cost, round.cost_frac);
+    let (eff_cost, eff_frac) = if s.params.house_max_edge_mint_bps > 0 {
+        let cap = part(round.stake, u32::from(s.params.house_max_edge_mint_bps));
+        if round.cost > cap || (round.cost == cap && round.cost_frac > 0) {
+            (cap, 0)
+        } else {
+            (round.cost, round.cost_frac)
+        }
+    } else {
+        (round.cost, round.cost_frac)
+    };
+    // V4.2 R1 + V5.1: boost ONLY capped expected cost `eff_cost` (`<= 99 bps` of stake), capped at
+    // `2.0x` (`20_000 bps`) pre-graduation and strictly `1.0x` once graduated (TWAP active).
+    let lp_target = effective_lp_target(s);
+    let twap_active = crate::spot::has_live_twap(s, crate::types::SpotAsset::Edge);
+    let boost_bps = if !twap_active
+        && lp_target > 0
+        && (tracked_before < lp_target as i128
+            || queue_debt_before > 0
+            || insolvent_before.is_some())
+    {
+        let tracked_for_boost = if queue_debt_before > 0 {
+            tracked_before.min(-1)
+        } else {
+            tracked_before
+        };
+        bootstrap_accrual_bps(tracked_for_boost, lp_target, insolvent_before, now_ms)
+    } else {
+        ACCRUAL_BASE_BPS
+    };
+    let edge = issue(s, who, eff_cost, eff_frac, boost_bps, fx);
     crate::hearth::count(s, who, round.stake, returned, round.cost, round.cost_frac);
     let jackpot = judged.map_or(0, |j| crate::jackpot::feed(s, id, &round, j, fx));
     fx.push(Effect::HouseSettled {
@@ -721,6 +884,7 @@ pub(crate) fn settle(
         edge,
         jackpot,
     });
+    crate::odds_book::on_house_settled(s, id, round.game, round.stake, returned, fx);
     Ok(())
 }
 
@@ -784,6 +948,7 @@ fn return_one(s: &mut State, id: u64, why: Returned, fx: &mut Vec<Effect>) {
         stake: round.stake,
         why,
     });
+    crate::odds_book::on_house_returned(s, id, fx);
 }
 
 /// Returns every open book of which no outcome exists across a gap, and any such book open past
@@ -829,6 +994,17 @@ fn accrue(units: Amount, delta: u128) -> (Amount, u128) {
 /// account reads nothing else and copies no state (the claim finding of `CASINO-GRILL.md`). Its
 /// work is one step for each pending entry, and an account has at most one entry a day.
 pub fn settled(a: &EdgeAccount, index: u128, closes: &crate::store::Map<u64, u128>) -> EdgeAccount {
+    settled_with_cutoff(a, index, closes, u64::MAX)
+}
+
+/// Settles an account's EDGE up to `index` while activating pending tranches strictly below
+/// `activated_through_day` (`house_edge_lock_days` / `house_solvent_streak_days`, Fix 7).
+pub fn settled_with_cutoff(
+    a: &EdgeAccount,
+    index: u128,
+    closes: &crate::store::Map<u64, u128>,
+    activated_through_day: u64,
+) -> EdgeAccount {
     let mut a = a.clone();
     // `accrue` answers `u128::MAX` when `units x delta / 10^18` has no 128-bit answer. No honest
     // close reaches it (a whole account's accrual is inside what the index committed, far below
@@ -846,14 +1022,15 @@ pub fn settled(a: &EdgeAccount, index: u128, closes: &crate::store::Map<u64, u12
     a.checkpoint = index;
     let mut still = Vec::new();
     for (day, units) in std::mem::take(&mut a.pending) {
-        match (closes.get(&(day + 1)), closes.get(&day)) {
-            (Some(_), Some(at)) => {
+        if day < activated_through_day {
+            if let (Some(_), Some(at)) = (closes.get(&(day + 1)), closes.get(&day)) {
                 let since = accrue(units, index - at);
                 add_accrual(&mut a, since);
                 a.eligible = add(a.eligible, units);
+                continue;
             }
-            _ => still.push((day, units)),
         }
+        still.push((day, units));
     }
     a.pending = still;
     a
@@ -861,31 +1038,100 @@ pub fn settled(a: &EdgeAccount, index: u128, closes: &crate::store::Map<u64, u12
 
 /// Writes an account's settled EDGE back, if it has any.
 fn settle_account(s: &mut State, who: AccountId) {
-    if let Some(a) = s.house_edge.get(&who) {
-        let a = settled(a, s.house.index, &s.house_closes);
+    if let Some(raw) = s.house_edge.get(&who) {
+        let old_days: Vec<u64> = raw.pending.iter().map(|(d, _)| *d).collect();
+        let a = settled_with_cutoff(raw, s.house.index, &s.house_closes, s.house.activated_through_day);
+        for d in old_days {
+            if !a.pending.iter().any(|(pd, _)| *pd == d) {
+                s.house_pending_accounts.remove(&(d, who));
+            }
+        }
         s.house_edge.insert(who, a);
     }
 }
 
-/// Issues `kappa x C` EDGE to an account for a settled book; returns the whole units issued.
-fn issue(s: &mut State, who: AccountId, cost: Amount, frac: u128) -> Amount {
-    if cost == 0 && frac == 0 {
+/// Issues `kappa x C` EDGE (scaled by `boost_bps` under R1, TWAP-capped under R10, and
+/// MINE-basis-capped under R2) to an account for a settled book; returns the whole units issued.
+fn issue(
+    s: &mut State,
+    who: AccountId,
+    cost: Amount,
+    frac: u128,
+    boost_bps: u32,
+    fx: &mut Vec<Effect>,
+) -> Amount {
+    if (cost == 0 && frac == 0) || s.params.keys.bots.contains(&who) {
         return 0;
     }
     settle_account(s, who);
-    let day = s.day;
+    // V4 Guard B: enforce `house_edge_lock_days` (`180d`) uniformly pre- and post-graduation.
+    let day = s.day.saturating_add(s.params.house_edge_lock_days);
     let mut a = s.house_edge.get(&who).cloned().unwrap_or(EdgeAccount {
         checkpoint: s.house.index,
         ..EdgeAccount::default()
     });
-    a.frac += frac;
-    let units = add(cost, a.frac / SCALE);
-    a.frac %= SCALE;
+    if a.minted_day != s.day {
+        a.minted_day = s.day;
+        a.minted_today = 0;
+    }
+    let basis_mine = if boost_bps > ACCRUAL_BASE_BPS {
+        // R1: when bootstrap boost applies, clear fractional carry and multiply capped expected cost.
+        a.frac = 0;
+        cost
+    } else {
+        a.frac += frac;
+        let whole = add(cost, a.frac / SCALE);
+        a.frac %= SCALE;
+        whole
+    };
+    let mut units = if boost_bps > ACCRUAL_BASE_BPS {
+        part(basis_mine, boost_bps)
+    } else {
+        basis_mine
+    };
+    let requested = units;
+    // V4.2 R10: enforce `fee_mint_twap_bps / TWAP` uniformly against unboosted real expected cost
+    // whenever a live seeded SpotPool establishes a positive TWAP (`twap > 0`).
+    if s.params.fee_mint_twap_bps > 0 && units > 0 {
+        if let Some(pool) = s.spot_pools.get(&crate::types::SpotAsset::Edge) {
+            let twap = pool.twap_price_at(s.time_ms);
+            if twap > 0 {
+                let discounted = part(basis_mine, u32::from(s.params.fee_mint_twap_bps));
+                let cap_units =
+                    crate::num::checked_mul_div(discounted, crate::params::PRICE_ONE, twap)
+                        .unwrap_or(0);
+                units = units.min(cap_units);
+            }
+        }
+    }
+    // V4.2 R2: MINE-denominated daily basis ceiling (`daily_fee_mint_cap_per_account`, no thin/pre-grad throttle).
+    let is_pre_grad = crate::graduation::is_in_pre_graduation(s, crate::types::SpotAsset::Edge);
+    let eff_cap = s
+        .params
+        .effective_daily_fee_mint_cap_for(s.house.trailing_daily_fees, is_pre_grad, true);
+    let mut basis_consumed = basis_mine;
+    if eff_cap > 0 && units > 0 && basis_mine > 0 {
+        let room = eff_cap.saturating_sub(a.minted_today);
+        if basis_mine > room {
+            basis_consumed = room;
+            units = crate::num::checked_mul_div(units, room, basis_mine).unwrap_or(0);
+        }
+    }
+    if units < requested {
+        fx.push(Effect::MintClipped {
+            account: who,
+            drop: crate::types::SpotAsset::Edge,
+            requested,
+            minted: units,
+        });
+    }
     if units > 0 {
+        a.minted_today = add(a.minted_today, basis_consumed);
         match a.pending.last_mut() {
             Some((d, u)) if *d == day => *u = add(*u, units),
             _ => a.pending.push((day, units)),
         }
+        s.house_pending_accounts.insert((day, who));
         let pending = s.house_pending.get(&day).copied().unwrap_or(0);
         s.house_pending.insert(day, add(pending, units));
         s.house.issued = add(s.house.issued, units);
@@ -916,29 +1162,42 @@ pub(crate) fn cancel_day(s: &mut State, who: AccountId, day: u64, amount: Amount
         return 0;
     };
     let mut left = amount;
-    if let Some(entry) = a.pending.iter_mut().find(|(d, _)| *d == day) {
-        let cut = entry.1.min(left);
-        entry.1 -= cut;
-        left -= cut;
-        a.pending.retain(|(_, u)| *u > 0);
-        let count = s
-            .house_pending
-            .get(&day)
-            .copied()
-            .unwrap_or(0)
-            .saturating_sub(cut);
-        if count == 0 {
-            s.house_pending.remove(&day);
-        } else {
-            s.house_pending.insert(day, count);
+    let lock_day = day.saturating_add(s.params.house_edge_lock_days);
+    let match_day = a
+        .pending
+        .iter()
+        .find(|(d, _)| *d == lock_day || *d == day)
+        .map(|(d, _)| *d);
+    if let Some(target_day) = match_day {
+        if let Some(entry) = a.pending.iter_mut().find(|(d, _)| *d == target_day) {
+            let cut = entry.1.min(left);
+            entry.1 -= cut;
+            left -= cut;
+            a.pending.retain(|(_, u)| *u > 0);
+            let count = s
+                .house_pending
+                .get(&target_day)
+                .copied()
+                .unwrap_or(0)
+                .saturating_sub(cut);
+            if count == 0 {
+                s.house_pending.remove(&target_day);
+            } else {
+                s.house_pending.insert(target_day, count);
+            }
+            s.house.issued -= cut;
         }
-        s.house.issued -= cut;
     }
     if left > 0 {
         // A close can already have folded the day's units into eligible (a share of a past day
         // during a catch-up close): the account is brought up to date and the units are cut
         // there, from the supply the split counts and from the house's issued.
-        a = settled(&a, s.house.index, &s.house_closes);
+        a = settled_with_cutoff(
+            &a,
+            s.house.index,
+            &s.house_closes,
+            s.house.activated_through_day,
+        );
         let cut = a.eligible.min(left);
         a.eligible -= cut;
         s.house.supply = s.house.supply.saturating_sub(cut);
@@ -952,11 +1211,10 @@ pub(crate) fn cancel_day(s: &mut State, who: AccountId, day: u64, amount: Amount
 /// The tiers' split of earnings `x` from equity `e`: (house, stakers), `house + stakers = x`.
 /// Each row fills the house to its upper edge at its rate before the next applies.
 pub fn split(s: &State, e: Amount, x: Amount) -> (Amount, Amount) {
-    let p = &s.params.house;
     // (upper edge, house share numerator, denominator); the last row is unbounded.
     let rows = [
-        (p.tier2_from, 1u128, 1u128),
-        (p.tier3_from, 1, 2),
+        (effective_tier2_from(s), 1u128, 1u128),
+        (effective_tier3_from(s), 1, 2),
         (Amount::MAX, 0, 1),
     ];
     let (mut h, mut left) = (e, x);
@@ -1004,15 +1262,33 @@ pub(crate) fn closes(s: &mut State, from: u64, to: u64, fx: &mut Vec<Effect>) {
 fn close(s: &mut State, day: u64, first: bool, fx: &mut Vec<Effect>) {
     let p = s.params.house;
     harvest(s, fx);
-    // Units finalized the day before join S, before the split.
+    let eff_floor = effective_floor(s);
+    let eff_lp_target = effective_lp_target(s);
+    let pre_equity = equity(s);
+    // V4.2 R5: test 7-close healthy activation streak against adaptive `effective_floor` (`lp_target / 20`).
+    if pre_equity >= eff_floor && s.house.queue_debt == 0 {
+        s.house.solvent_streak_days = s.house.solvent_streak_days.saturating_add(1);
+    } else {
+        s.house.solvent_streak_days = 0;
+    }
+    let streak_ok = s.params.house_solvent_streak_days == 0
+        || s.house.solvent_streak_days >= s.params.house_solvent_streak_days;
+    // Units whose lock/streak gate passed by `day - 1` join S, before the split.
     let mut activated = false;
-    if day >= 1 {
-        if let Some(units) = s.house_pending.remove(&(day - 1)) {
-            s.house.supply = add(s.house.supply, units);
-            activated = true;
+    if day >= 1 && streak_ok {
+        let due_days = s
+            .house_pending
+            .keys_in_range(&0, &(day - 1), usize::MAX);
+        for d in due_days {
+            if let Some(units) = s.house_pending.remove(&d) {
+                s.house.supply = add(s.house.supply, units);
+                activated = true;
+            }
         }
+        s.house.activated_through_day = day;
     }
     let equity = equity(s);
+    let gross_wins_today = if first { s.house.day_won } else { 0 };
     let earnings = if first {
         s.house.day_won.saturating_sub(s.house.day_lost)
     } else {
@@ -1033,39 +1309,113 @@ fn close(s: &mut State, day: u64, first: bool, fx: &mut Vec<Effect>) {
         // below judges what the house holds now.
         (house, stakers) = split(s, equity.saturating_sub(earnings), earnings);
         // The floor's gate: no staker share is paid that would leave the house below K0 + R.
-        let floor = add(p.floor, s.house.retained);
+        let floor = add(eff_floor, s.house.retained);
         let paid = stakers.min(equity.saturating_sub(floor));
         // The holders' part goes pro rata to players' eligible EDGE alone (the owner, 2026-11-15:
         // the genesis stake no longer shares). With less than `MIN_SHARING` eligible, none at all
         // on the first day, it stays in the house as retained capital.
         let supply = s.house.supply;
-        holders = if supply < MIN_SHARING { 0 } else { paid };
-        if holders > 0 {
-            // pay = holders x 10^18 + carry; step = pay / S; carry = pay - step x S.
-            let (hi, lo) = mul_wide(holders, SCALE);
-            let (lo, carried) = lo.overflowing_add(s.house.carry);
-            let hi = hi + u128::from(carried);
-            match div_rem_wide(hi, lo, supply) {
-                Some((q, r)) if s.house.index.checked_add(q).is_some() => {
-                    step = q;
-                    s.house.index += q;
-                    s.house.carry = r;
-                    s.house.cash -= holders;
-                    s.house.committed = add(s.house.committed, holders);
+        let mut burned = 0;
+        if s.params.fee_router_enabled {
+            if paid > 0 {
+                s.house.cash -= paid;
+                s.house.routed = add(s.house.routed, paid);
+                holders = paid;
+                crate::fee_router::route(s, crate::types::StakeToken::Edge, paid, fx)
+                    .expect("Edge is valid StakeToken");
+            }
+        } else if supply >= MIN_SHARING && paid > 0 {
+            let burn = part(paid, s.params.fee_burn_bps);
+            let to_holders = sub(paid, burn);
+            if to_holders > 0 {
+                // pay = to_holders x 10^18 + carry; step = pay / S; carry = pay - step x S.
+                let (hi, lo) = mul_wide(to_holders, SCALE);
+                let (lo, carried) = lo.overflowing_add(s.house.carry);
+                let hi = hi + u128::from(carried);
+                match div_rem_wide(hi, lo, supply) {
+                    Some((q, r)) if s.house.index.checked_add(q).is_some() => {
+                        step = q;
+                        s.house.index += q;
+                        s.house.carry = r;
+                        s.house.cash -= add(to_holders, burn);
+                        s.house.committed = add(s.house.committed, to_holders);
+                        s.house.burned = add(s.house.burned, burn);
+                        s.supply.burned = add(s.supply.burned, burn);
+                        holders = to_holders;
+                        burned = burn;
+                    }
+                    // An index step that would overflow keeps the cash in the house (EDGE-1 3.2).
+                    _ => {}
                 }
-                // An index step that would overflow keeps the cash in the house (EDGE-1 3.2).
-                _ => holders = 0,
+            } else if burn > 0 {
+                // 100% fee burn (`fee_burn_bps == 10_000`): burn the entire distributable share.
+                s.house.cash -= burn;
+                s.house.burned = add(s.house.burned, burn);
+                s.supply.burned = add(s.supply.burned, burn);
+                burned = burn;
+            }
+            if burned > 0 {
+                fx.push(Effect::FeeBurned {
+                    source: crate::effect::FeeBurnSource::House,
+                    amount: burned,
+                });
             }
         }
         // What no eligible EDGE could take (or an index step that would overflow) is retained
         // capital; what the gate trimmed stays with the house as house cash.
-        retained = paid - holders;
+        retained = sub(paid, add(holders, burned));
         s.house.retained = add(s.house.retained, retained);
+    }
+    // Papertrade Contract Set 2 excess LP sweep: once `tracked_lp > effective_lp_target` and `queue_debt == 0`,
+    // 100% of surplus above `effective_lp_target` sweeps through `fee_router` (respecting `eff_floor + retained`).
+    let mut swept_excess: Amount = 0;
+    if s.params.fee_router_enabled && eff_lp_target > 0 && s.house.queue_debt == 0 {
+        let ceiling = eff_lp_target.max(add(eff_floor, s.house.retained));
+        let excess = s.house.cash.saturating_sub(ceiling);
+        if excess > 0 {
+            s.house.cash = sub(s.house.cash, excess);
+            s.house.routed = add(s.house.routed, excess);
+            swept_excess = excess;
+            crate::fee_router::route(s, crate::types::StakeToken::Edge, excess, fx)
+                .expect("Edge is valid StakeToken");
+        }
+    }
+    // V4.2 R4: update 7-day and 30-day gross-win EMAs and ratchet `ratcheted_lp_target` upward only.
+    if p.lp_target > 0 {
+        if gross_wins_today > 0 || s.house.ema7_daily_gross_wins > 0 {
+            s.house.ema7_daily_gross_wins =
+                update_ema(s.house.ema7_daily_gross_wins, gross_wins_today, 7);
+        }
+        if gross_wins_today > 0 || s.house.ema30_daily_gross_wins > 0 {
+            s.house.ema30_daily_gross_wins =
+                update_ema(s.house.ema30_daily_gross_wins, gross_wins_today, 30);
+        }
+        s.house.ratcheted_lp_target = adaptive_lp_target(
+            p.lp_target,
+            s.house.ratcheted_lp_target,
+            s.house.ema30_daily_gross_wins,
+        );
     }
     s.house_closes.insert(day, s.house.index);
     s.house.closed = day + 1;
-    // A close that earned nothing and activated nothing changed nothing worth a record.
-    if earnings == 0 && !activated {
+    // Cap `house_closes` to the latest `MAX_CLOSES_RETAINED` closes (D-505): settle any account
+    // whose pending EDGE references a day about to leave the window BEFORE pruning that close.
+    if day + 1 > crate::state::MAX_CLOSES_RETAINED {
+        let cutoff = day + 1 - crate::state::MAX_CLOSES_RETAINED;
+        let to_settle = s
+            .house_pending_accounts
+            .first_up_to(&(cutoff - 1, AccountId([0xff; 32])), usize::MAX);
+        for (old_day, who) in to_settle {
+            settle_account(s, who);
+            s.house_pending_accounts.remove(&(old_day, who));
+        }
+        let stale = s.house_closes.keys_in_range(&0, &(cutoff - 1), usize::MAX);
+        for d in stale {
+            s.house_closes.remove(&d);
+        }
+    }
+    // A close that earned nothing, activated nothing, and swept nothing changed nothing worth a record.
+    if earnings == 0 && !activated && swept_excess == 0 {
         return;
     }
     fx.push(Effect::HouseClosed {
@@ -1082,10 +1432,16 @@ fn close(s: &mut State, day: u64, first: bool, fx: &mut Vec<Effect>) {
 }
 
 /// An account takes what the index has accrued to its EDGE, into its ordinary MINE. It costs
-/// one settlement of the account's own record (`settled`) and nothing else.
+/// one settlement of the account's own record (`settled_with_cutoff`) and nothing else.
 pub(crate) fn claim(s: &mut State, who: AccountId, fx: &mut Vec<Effect>) -> Result<(), Refusal> {
-    let a = s.house_edge.get(&who).ok_or(Refusal::ZeroAmount)?;
-    let mut a = settled(a, s.house.index, &s.house_closes);
+    let raw = s.house_edge.get(&who).ok_or(Refusal::ZeroAmount)?;
+    let old_days: Vec<u64> = raw.pending.iter().map(|(d, _)| *d).collect();
+    let mut a = settled_with_cutoff(
+        raw,
+        s.house.index,
+        &s.house_closes,
+        s.house.activated_through_day,
+    );
     // What the index committed, less what was claimed, is the most any account can be paid: an
     // accrual past it (`accrue` saturating at `u128::MAX`) is reachable only through an index no
     // honest close produces, and pays what is left rather than panicking on `claimed > committed`.
@@ -1095,6 +1451,11 @@ pub(crate) fn claim(s: &mut State, who: AccountId, fx: &mut Vec<Effect>) -> Resu
     // A refused claim changes nothing, not even the account's checkpoint.
     if amount == 0 {
         return Err(Refusal::ZeroAmount);
+    }
+    for d in old_days {
+        if !a.pending.iter().any(|(pd, _)| *pd == d) {
+            s.house_pending_accounts.remove(&(d, who));
+        }
     }
     a.accrued = 0;
     a.claimed = add(a.claimed, amount);
@@ -1108,11 +1469,18 @@ pub(crate) fn claim(s: &mut State, who: AccountId, fx: &mut Vec<Effect>) -> Resu
     Ok(())
 }
 
-/// An account's EDGE as it stands now, with every close applied: what a read shows.
+/// An account's EDGE as it stands now, with every activated close applied: what a read shows.
 pub fn edge_of(s: &State, who: &AccountId) -> EdgeAccount {
     s.house_edge
         .get(who)
-        .map(|a| settled(a, s.house.index, &s.house_closes))
+        .map(|a| {
+            settled_with_cutoff(
+                a,
+                s.house.index,
+                &s.house_closes,
+                s.house.activated_through_day,
+            )
+        })
         .unwrap_or_default()
 }
 
@@ -1124,15 +1492,29 @@ pub(crate) fn lock_edge_to_spot(
     who: AccountId,
     amount: Amount,
 ) -> Result<(), Refusal> {
+    if !crate::graduation::is_transferable(s, crate::types::SpotAsset::Edge) {
+        return Err(Refusal::NotAllowed);
+    }
     if amount == 0 {
         return Err(Refusal::ZeroAmount);
     }
     let Some(raw) = s.house_edge.get(&who) else {
         return Err(Refusal::Insufficient);
     };
-    let mut a = settled(raw, s.house.index, &s.house_closes);
+    let old_days: Vec<u64> = raw.pending.iter().map(|(d, _)| *d).collect();
+    let mut a = settled_with_cutoff(
+        raw,
+        s.house.index,
+        &s.house_closes,
+        s.house.activated_through_day,
+    );
     if a.eligible < amount {
         return Err(Refusal::Insufficient);
+    }
+    for d in old_days {
+        if !a.pending.iter().any(|(pd, _)| *pd == d) {
+            s.house_pending_accounts.remove(&(d, who));
+        }
     }
     a.eligible -= amount;
     s.house.supply = sub(s.house.supply, amount);
@@ -1146,27 +1528,117 @@ pub(crate) fn unlock_edge_from_spot(s: &mut State, who: AccountId, amount: Amoun
     if amount == 0 {
         return;
     }
+    let old_days: Vec<u64> = s
+        .house_edge
+        .get(&who)
+        .map(|raw| raw.pending.iter().map(|(d, _)| *d).collect())
+        .unwrap_or_default();
     let mut a = s
         .house_edge
         .get(&who)
-        .map(|raw| settled(raw, s.house.index, &s.house_closes))
+        .map(|raw| {
+            settled_with_cutoff(
+                raw,
+                s.house.index,
+                &s.house_closes,
+                s.house.activated_through_day,
+            )
+        })
         .unwrap_or(EdgeAccount {
             checkpoint: s.house.index,
             ..EdgeAccount::default()
         });
+    for d in old_days {
+        if !a.pending.iter().any(|(pd, _)| *pd == d) {
+            s.house_pending_accounts.remove(&(d, who));
+        }
+    }
     a.eligible = add(a.eligible, amount);
     s.house.supply = add(s.house.supply, amount);
     s.house_edge.insert(who, a);
 }
 
+/// Settles `who` against the current reward index and locks `amount` eligible EDGE into
+/// vote-escrow custody (leaving active `house.supply`). Pending EDGE is never touched.
+pub(crate) fn lock_edge_to_ve(
+    s: &mut State,
+    who: AccountId,
+    amount: Amount,
+) -> Result<(), Refusal> {
+    if amount == 0 {
+        return Err(Refusal::ZeroAmount);
+    }
+    let Some(raw) = s.house_edge.get(&who) else {
+        return Err(Refusal::Insufficient);
+    };
+    let old_days: Vec<u64> = raw.pending.iter().map(|(d, _)| *d).collect();
+    let mut a = settled_with_cutoff(
+        raw,
+        s.house.index,
+        &s.house_closes,
+        s.house.activated_through_day,
+    );
+    if a.eligible < amount {
+        return Err(Refusal::Insufficient);
+    }
+    for d in old_days {
+        if !a.pending.iter().any(|(pd, _)| *pd == d) {
+            s.house_pending_accounts.remove(&(d, who));
+        }
+    }
+    a.eligible -= amount;
+    s.house.supply = sub(s.house.supply, amount);
+    s.house_edge.insert(who, a);
+    Ok(())
+}
+
+/// Settles `who` at the current reward index and returns `amount` EDGE from vote-escrow custody
+/// back into `who`'s eligible balance and active `house.supply`.
+pub(crate) fn unlock_edge_from_ve(s: &mut State, who: AccountId, amount: Amount) {
+    unlock_edge_from_spot(s, who, amount);
+}
+
+/// Transfers `amount` eligible EDGE directly from `from` to `to` (D-496(c)).
+pub(crate) fn transfer_edge(
+    s: &mut State,
+    from: AccountId,
+    to: AccountId,
+    amount: Amount,
+) -> Result<(), Refusal> {
+    if !crate::graduation::is_transferable(s, crate::types::SpotAsset::Edge) {
+        return Err(Refusal::NotAllowed);
+    }
+    lock_edge_to_ve(s, from, amount)?;
+    unlock_edge_from_spot(s, to, amount);
+    Ok(())
+}
+
 /// Credits MINE swap fees from the EDGE/MINE spot pool directly to the house's daily revenue
-/// (paying queued winners first, then flowing through the daily close to EDGE holders; 0% studio cut).
+/// (or to the D-495 50/50 fee router when active).
 pub(crate) fn credit_spot_fee(s: &mut State, fee: Amount, fx: &mut Vec<Effect>) {
     if fee == 0 {
         return;
     }
-    s.house.cash = add(s.house.cash, fee);
-    s.house.won = add(s.house.won, fee);
+    if s.params.fee_router_enabled {
+        let _ = crate::fee_router::route(s, crate::types::StakeToken::Edge, fee, fx);
+        return;
+    }
+    let now_ms = s.time_ms;
+    let mut v = as_vault(&s.house);
+    let mut pt = papertrade_state(&s.house);
+    let mut payouts = Vec::new();
+    v.credit_income_papertrade(&mut pt, fee, &mut s.house_queue, now_ms, |entry, account, pay| {
+        payouts.push((entry, account, pay));
+    });
+    sync_vault(&mut s.house, v);
+    sync_papertrade(&mut s.house, pt);
     s.house.day_won = add(s.house.day_won, fee);
-    harvest(s, fx);
+    for (entry, account, pay) in payouts {
+        s.credit_winnings(account, pay);
+        fx.push(Effect::HouseQueuePaid {
+            entry,
+            account,
+            amount: pay,
+        });
+    }
 }

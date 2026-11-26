@@ -25,6 +25,8 @@ const TRADERS: u8 = 4;
 fn params() -> Params {
     let mut p = Params::settled(mine_kernel::testkit::keys(), GENESIS_MS);
     p.pool_top_bps = 0;
+    p.full_crowd = 4;
+    p.mining_daily_cap = 0;
     p.forward.day_ms = HOUR;
     p.forward.life_days = 40;
     p.forward.window_days = 4;
@@ -166,8 +168,8 @@ fn play(data: &[u8]) -> Walked {
                 _ => {}
             }
         }
-        // No MINE is made or lost, whatever the script did.
-        assert_eq!(total_mine(&c.s), total);
+        // No MINE is made or lost outside declared fee burns, whatever the script did.
+        assert_eq!(total_mine(&c.s) + c.s.supply.burned, total);
     }
     // At the end everyone is paid what they are owed, and what the forward still owes for
     // steps is exactly nothing.
@@ -181,7 +183,7 @@ fn play(data: &[u8]) -> Walked {
         walked.faults, 0,
         "a part of the clock could not be carried out on a sound state"
     );
-    assert_eq!(total_mine(&c.s), total);
+    assert_eq!(total_mine(&c.s) + c.s.supply.burned, total);
     walked
 }
 

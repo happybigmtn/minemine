@@ -112,6 +112,10 @@ pub(crate) fn set_waiting(
 pub(crate) fn cancel_waiting(s: &mut State, who: AccountId) -> Result<(), Refusal> {
     let w = s.waiting.remove(&who).ok_or(Refusal::WaitingState)?;
     index_remove(s, who, &w);
+    let _ = s.release_storage_deposit(
+        crate::state::RSD_KIND_WAITING,
+        crate::state::rsd_waiting_key(who),
+    );
     match w.sell {
         Asset::Mine => s.credit(who, w.amount),
         Asset::Ember => s.credit_embers(who, w.amount),
@@ -340,6 +344,10 @@ pub(crate) fn clear(s: &mut State, effects: &mut Vec<Effect>) {
                 if let Some(w) = s.waiting.remove(&id) {
                     index_remove(s, id, &w);
                 }
+                let _ = s.release_storage_deposit(
+                    crate::state::RSD_KIND_WAITING,
+                    crate::state::rsd_waiting_key(id),
+                );
                 Some(id)
             }
         };
@@ -361,7 +369,11 @@ pub(crate) fn clear(s: &mut State, effects: &mut Vec<Effect>) {
     s.pool.embers = sub(x1, embers_out);
     s.pool.mine = sub(y1, mine_out);
     // Fees go only to the stakers' account for the day, in the asset sold.
-    s.revenue.mine_today = add(s.revenue.mine_today, fee_mine);
+    if s.params.fee_router_enabled {
+        let _ = crate::fee_router::route(s, crate::types::StakeToken::Mine, fee_mine, effects);
+    } else {
+        s.revenue.mine_today = add(s.revenue.mine_today, fee_mine);
+    }
     s.revenue.embers_today = add(s.revenue.embers_today, fee_embers);
     // A block in which nothing happened but waiting swaps going on waiting reports nothing.
     if cleared == 0 && unmet == still_waiting {

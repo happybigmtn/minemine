@@ -173,6 +173,11 @@ fn a_newcomers_waiting_table_still_starts_at_once_with_seven_house_seats() {
         daily: false,
     };
     sim.block(200, vec![Send::Kernel(faucet_operator(), grant)]);
+    {
+        let acct = sim.kernel.accounts.get_mut(&newcomer).unwrap();
+        acct.bound += acct.mine;
+        acct.mine = 0;
+    }
     let send = sim.enter(newcomer, 0);
     sim.block(200, vec![send]);
     let events = sim.run(400);
@@ -239,6 +244,11 @@ fn a_lone_newcomers_craps_table_is_seated_at_once_and_plays_to_settlement_with_h
         daily: false,
     };
     sim.block(200, vec![Send::Kernel(faucet_operator(), grant)]);
+    {
+        let acct = sim.kernel.accounts.get_mut(&newcomer).unwrap();
+        acct.bound += acct.mine;
+        acct.mine = 0;
+    }
     let pool = sim.kernel.rule_balance(RuleAccount::Bots);
     sim.block(200, vec![sim.enter_game(newcomer, 0, SKILL_CRAPS)]);
     let events = sim.run(400);
@@ -306,6 +316,11 @@ fn a_lone_newcomers_well_table_is_seated_at_once_and_plays_to_settlement() {
         daily: false,
     };
     sim.block(200, vec![Send::Kernel(faucet_operator(), grant)]);
+    {
+        let acct = sim.kernel.accounts.get_mut(&newcomer).unwrap();
+        acct.bound += acct.mine;
+        acct.mine = 0;
+    }
     let pool = sim.kernel.rule_balance(RuleAccount::Bots);
     sim.block(200, vec![sim.enter_game(newcomer, 0, SKILL_THE_WELL)]);
     let events = sim.run(400);

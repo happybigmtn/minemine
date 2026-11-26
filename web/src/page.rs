@@ -5,6 +5,7 @@ use crate::session::{Error, Sealing, Session, SignFn, Signed, Signer, Taken};
 use mine_core::{hex, parse_hex, Json};
 use mine_node::types::Key;
 
+mod art;
 mod casino;
 mod island;
 mod mining;
@@ -634,6 +635,12 @@ pub mod owner {
             Call::Kernel(TxBody::Stake { .. }) => "stake",
             Call::Kernel(TxBody::Unstake { .. }) => "unstake",
             Call::Kernel(TxBody::Transfer { .. }) => "transfer",
+            Call::Kernel(TxBody::ArtMint { .. }) => "artMint",
+            Call::Kernel(TxBody::ArtBurn { .. }) => "artBurn",
+            Call::Kernel(TxBody::ArtList { .. }) => "artList",
+            Call::Kernel(TxBody::ArtListCurvePlus { .. }) => "artListCurvePlus",
+            Call::Kernel(TxBody::ArtUnlist { .. }) => "artUnlist",
+            Call::Kernel(TxBody::ArtBuy { .. }) => "artBuy",
             _ => "owner",
         }
     }
@@ -734,6 +741,180 @@ pub mod owner {
             asset: mine_kernel::Asset::Mine,
             amount: amount.parse().map_err(|_| "not an amount".to_string())?,
             tag: 0,
+        }))
+    }
+
+    /// Blind-mint `count` editions on curated ART release `release`.
+    pub fn art_mint(release: u32, count: u8, max_cost: &str) -> Result<String, String> {
+        Ok(kernel(TxBody::ArtMint {
+            release,
+            count,
+            max_cost: max_cost.trim().parse().map_err(|_| "not an amount".to_string())?,
+        }))
+    }
+
+    /// Burn an owned ART edition back to the curve reserve.
+    pub fn art_burn(release: u32, serial: u32, min_proceeds: &str) -> Result<String, String> {
+        Ok(kernel(TxBody::ArtBurn {
+            release,
+            serial,
+            min_proceeds: min_proceeds
+                .trim()
+                .parse()
+                .map_err(|_| "not an amount".to_string())?,
+        }))
+    }
+
+    /// List an owned ART edition at a fixed MINE ask.
+    pub fn art_list_fixed(release: u32, serial: u32, ask: &str) -> Result<String, String> {
+        Ok(kernel(TxBody::ArtList {
+            release,
+            serial,
+            ask: ask.trim().parse().map_err(|_| "not an amount".to_string())?,
+        }))
+    }
+
+    /// List an owned ART edition at `current_curve_sell_bid + premium`.
+    pub fn art_list_curve_plus(
+        release: u32,
+        serial: u32,
+        premium: &str,
+    ) -> Result<String, String> {
+        Ok(kernel(TxBody::ArtListCurvePlus {
+            release,
+            serial,
+            premium: premium.trim().parse().map_err(|_| "not an amount".to_string())?,
+        }))
+    }
+
+    /// Cancel an active ART P2P listing.
+    pub fn art_unlist(release: u32, serial: u32) -> String {
+        kernel(TxBody::ArtUnlist { release, serial })
+    }
+
+    /// Submit a secondary P2P buy bid on a listed ART edition.
+    pub fn art_buy(release: u32, serial: u32, max_price: &str) -> Result<String, String> {
+        Ok(kernel(TxBody::ArtBuy {
+            release,
+            serial,
+            max_price: max_price
+                .trim()
+                .parse()
+                .map_err(|_| "not an amount".to_string())?,
+        }))
+    }
+
+    fn stake_token(text: &str) -> Result<mine_kernel::StakeToken, String> {
+        match text.trim().to_ascii_uppercase().as_str() {
+            "MINE" => Ok(mine_kernel::StakeToken::Mine),
+            "EDGE" => Ok(mine_kernel::StakeToken::Edge),
+            "SWAP" | "PERP" => Ok(mine_kernel::StakeToken::Perp),
+            "RAKE" => Ok(mine_kernel::StakeToken::Rake),
+            "MYTH" => Ok(mine_kernel::StakeToken::Myth),
+            "ART" => Ok(mine_kernel::StakeToken::Art),
+            "MEME" => Ok(mine_kernel::StakeToken::Meme),
+            "ODDS" => Ok(mine_kernel::StakeToken::Odds),
+            _ => Err("unknown stake token".to_string()),
+        }
+    }
+
+    fn side(text: &str) -> Result<mine_kernel::Side, String> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "buy" => Ok(mine_kernel::Side::Buy),
+            "sell" => Ok(mine_kernel::Side::Sell),
+            _ => Err("not a side: buy or sell".to_string()),
+        }
+    }
+
+    /// Lock MINE or a drop token in unified vote-escrow (`VeLock`).
+    pub fn ve_lock(
+        token: &str,
+        amount: &str,
+        months: u8,
+        auto_extend: bool,
+    ) -> Result<String, String> {
+        Ok(kernel(TxBody::VeLock {
+            token: stake_token(token)?,
+            amount: amount.trim().parse().map_err(|_| "not an amount".to_string())?,
+            months,
+            auto_extend,
+        }))
+    }
+
+    /// Extend an existing vote-escrow lock (`VeExtend`).
+    pub fn ve_extend(token: &str, months: u8) -> Result<String, String> {
+        Ok(kernel(TxBody::VeExtend {
+            token: stake_token(token)?,
+            months,
+        }))
+    }
+
+    /// Toggle `auto_extend` on an existing vote-escrow lock (`VeSetAutoExtend`).
+    pub fn ve_set_auto_extend(token: &str, enabled: bool) -> Result<String, String> {
+        Ok(kernel(TxBody::VeSetAutoExtend {
+            token: stake_token(token)?,
+            enabled,
+        }))
+    }
+
+    /// Withdraw principal from an expired vote-escrow lock (`VeWithdraw`).
+    pub fn ve_withdraw(token: &str) -> Result<String, String> {
+        Ok(kernel(TxBody::VeWithdraw {
+            token: stake_token(token)?,
+        }))
+    }
+
+    /// Claim accrued MINE fees from a vote-escrow lock (`VeClaim`).
+    pub fn ve_claim(token: &str) -> Result<String, String> {
+        Ok(kernel(TxBody::VeClaim {
+            token: stake_token(token)?,
+        }))
+    }
+
+    /// Open a canonical `07 MEME` English ticker auction (`MemeOpenAuction`).
+    pub fn meme_open_auction(ticker: &str, opening_bid_wei: &str) -> Result<String, String> {
+        Ok(kernel(TxBody::MemeOpenAuction {
+            ticker: ticker.trim().to_string(),
+            opening_bid_wei: opening_bid_wei
+                .trim()
+                .parse()
+                .map_err(|_| "not an amount".to_string())?,
+        }))
+    }
+
+    /// Place a higher bid on an open canonical `07 MEME` ticker auction (`MemeBid`).
+    pub fn meme_bid(ticker: &str, bid_wei: &str) -> Result<String, String> {
+        Ok(kernel(TxBody::MemeBid {
+            ticker: ticker.trim().to_string(),
+            bid_wei: bid_wei
+                .trim()
+                .parse()
+                .map_err(|_| "not an amount".to_string())?,
+        }))
+    }
+
+    /// Permissionlessly finalize an expired `07 MEME` ticker auction (`MemeFinalizeAuction`).
+    pub fn meme_finalize_auction(ticker: &str) -> String {
+        kernel(TxBody::MemeFinalizeAuction {
+            ticker: ticker.trim().to_string(),
+        })
+    }
+
+    /// Buy or sell a canonical `07 MEME` ticker on its locked bonding curve (`MemeTickerSwap`).
+    pub fn meme_ticker_swap(
+        ticker: &str,
+        way: &str,
+        amount: &str,
+        min_out: &str,
+    ) -> Result<String, String> {
+        Ok(kernel(TxBody::MemeTickerSwap {
+            ticker: ticker.trim().to_string(),
+            side: side(way)?,
+            amount: amount.trim().parse().map_err(|_| "not an amount".to_string())?,
+            min_out: min_out
+                .trim()
+                .parse()
+                .map_err(|_| "not an amount".to_string())?,
         }))
     }
 

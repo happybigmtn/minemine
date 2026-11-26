@@ -75,6 +75,9 @@ pub fn due(t: &DayTally) -> Amount {
     t.cost.min(bad_luck).saturating_sub(t.taken)
 }
 
+/// Maximum stale `house_days` / `house_day_active` entries pruned per close (D-505).
+pub const MAX_HOUSE_DAYS_PRUNE_PER_CLOSE: usize = 256;
+
 /// A settled book is counted in its account's day.
 pub(crate) fn count(
     s: &mut State,
@@ -85,6 +88,7 @@ pub(crate) fn count(
     cost_frac: u128,
 ) {
     let t = counted(today(s, &who), stake, returned, cost, cost_frac);
+    s.house_day_active.insert((t.day, who));
     s.house_days.insert(who, t);
 }
 
@@ -196,85 +200,112 @@ pub(crate) fn leave(
 /// that day — its pending units for `day`, which a take from the Hearth already cut — and its cap
 /// is [`light_cap`]. What no cap can take stays in `hearth.left` for the next close.
 pub(crate) fn share(s: &mut State, day: u64, fx: &mut Vec<Effect>) {
-    if s.hearth.left == 0 {
-        return;
-    }
-    // (account, weight, cap), weight the day's pending EDGE units.
-    let mut q: Vec<(AccountId, Amount, Amount)> = Vec::new();
-    for (a, t) in s.house_days.iter() {
-        if t.day != day {
-            continue;
-        }
-        let cap = light_cap(t);
-        if cap == 0 {
-            continue;
-        }
-        let w = s
-            .house_edge
-            .get(a)
-            .and_then(|e| e.pending.iter().find(|(d, _)| *d == day))
-            .map_or(0, |(_, u)| *u);
-        if w > 0 {
-            q.push((*a, w, cap));
-        }
-    }
-    if q.is_empty() {
-        return;
-    }
-    // Water-filling: `min(cap, lambda x weight)` for the largest lambda the pool covers, the
-    // smallest `cap / weight` filled to its cap first. `cap / weight` compared as
-    // `cap_a x weight_b` against `cap_b x weight_a` in 256 bits.
-    q.sort_by(|x, y| {
-        let (h1, l1) = crate::num::mul_wide(x.2, y.1);
-        let (h2, l2) = crate::num::mul_wide(y.2, x.1);
-        (h1, l1).cmp(&(h2, l2))
-    });
-    let mut pool = s.hearth.left;
-    let mut wsum = q.iter().fold(0u128, |a, e| a.saturating_add(e.1));
-    let mut pays: Vec<Amount> = vec![0; q.len()];
-    let mut i = 0;
-    while i < q.len() && pool > 0 && wsum > 0 {
-        let share = {
-            let (hi, lo) = crate::num::mul_wide(pool, q[i].1);
-            crate::num::div_rem_wide(hi, lo, wsum).map_or(0, |(v, _)| v)
-        };
-        if share >= q[i].2 {
-            pays[i] = q[i].2;
-            pool = pool.saturating_sub(q[i].2);
-            wsum = wsum.saturating_sub(q[i].1);
-            i += 1;
-        } else {
-            // lambda x weight is below every remaining cap: the rest split it pro rata.
-            for (j, p) in pays.iter_mut().enumerate().skip(i) {
-                let (hi, lo) = crate::num::mul_wide(pool, q[j].1);
-                *p = crate::num::div_rem_wide(hi, lo, wsum)
-                    .map_or(0, |(v, _)| v)
-                    .min(q[j].2);
+    if s.hearth.left > 0 {
+        // D-505: iterate ONLY accounts active on `day` via `house_day_active` (zero full scan of `house_days`).
+        let active = s.house_day_active.in_range(
+            &(day, AccountId([0; 32])),
+            &(day, AccountId([0xff; 32])),
+            usize::MAX,
+        );
+        // (account, weight, cap), weight the day's pending EDGE units.
+        let mut q: Vec<(AccountId, Amount, Amount)> = Vec::new();
+        for (_, a) in active {
+            let Some(t) = s.house_days.get(&a) else {
+                continue;
+            };
+            if t.day != day {
+                continue;
             }
-            break;
+            let cap = light_cap(t);
+            if cap == 0 {
+                continue;
+            }
+            let w = s
+                .house_edge
+                .get(&a)
+                .and_then(|e| e.pending.iter().find(|(d, _)| *d == day))
+                .map_or(0, |(_, u)| *u);
+            if w > 0 {
+                q.push((a, w, cap));
+            }
+        }
+        if !q.is_empty() {
+            // Water-filling: `min(cap, lambda x weight)` for the largest lambda the pool covers, the
+            // smallest `cap / weight` filled to its cap first. `cap / weight` compared as
+            // `cap_a x weight_b` against `cap_b x weight_a` in 256 bits.
+            q.sort_by(|x, y| {
+                let (h1, l1) = crate::num::mul_wide(x.2, y.1);
+                let (h2, l2) = crate::num::mul_wide(y.2, x.1);
+                (h1, l1).cmp(&(h2, l2))
+            });
+            let mut pool = s.hearth.left;
+            let mut wsum = q.iter().fold(0u128, |a, e| a.saturating_add(e.1));
+            let mut pays: Vec<Amount> = vec![0; q.len()];
+            let mut i = 0;
+            while i < q.len() && pool > 0 && wsum > 0 {
+                let share = {
+                    let (hi, lo) = crate::num::mul_wide(pool, q[i].1);
+                    crate::num::div_rem_wide(hi, lo, wsum).map_or(0, |(v, _)| v)
+                };
+                if share >= q[i].2 {
+                    pays[i] = q[i].2;
+                    pool = pool.saturating_sub(q[i].2);
+                    wsum = wsum.saturating_sub(q[i].1);
+                    i += 1;
+                } else {
+                    // lambda x weight is below every remaining cap: the rest split it pro rata.
+                    for (j, p) in pays.iter_mut().enumerate().skip(i) {
+                        let (hi, lo) = crate::num::mul_wide(pool, q[j].1);
+                        *p = crate::num::div_rem_wide(hi, lo, wsum)
+                            .map_or(0, |(v, _)| v)
+                            .min(q[j].2);
+                    }
+                    break;
+                }
+            }
+            for ((a, _, _), p) in q.iter().zip(pays) {
+                if p == 0 {
+                    continue;
+                }
+                s.credit(*a, p);
+                s.hearth.left = s.hearth.left.saturating_sub(p);
+                s.hearth.left_paid = add(s.hearth.left_paid, p);
+                // A share is the take's hand-back made by the close: it counts against the day's `due`,
+                // one bound over takes and shares, and it cancels as much of the day's EDGE — the MINE
+                // came back, so the EDGE its expected cost earned does not also stand (`house::cancel_day`,
+                // the money path review, finding 3).
+                if let Some(mut t) = s.house_days.get(a).copied() {
+                    t.taken = add(t.taken, p);
+                    s.house_days.insert(*a, t);
+                }
+                let edge = crate::house::cancel_day(s, *a, day, p);
+                fx.push(Effect::HearthShared {
+                    day,
+                    account: *a,
+                    amount: p,
+                    edge,
+                });
+            }
         }
     }
-    for ((a, _, _), p) in q.iter().zip(pays) {
-        if p == 0 {
-            continue;
+    // Bounded pruning (`<= 256` per close) of `house_day_active` and stale `house_days` entries
+    // strictly older than `s.day.saturating_sub(1)` (and `<= day` so catch-up closes still see
+    // their own day before pruning it).
+    let prune_before = s.day.saturating_sub(1);
+    if prune_before > 0 {
+        let max_prune_day = day.min(prune_before - 1);
+        let stale = s.house_day_active.first_up_to(
+            &(max_prune_day, AccountId([0xff; 32])),
+            MAX_HOUSE_DAYS_PRUNE_PER_CLOSE,
+        );
+        for (old_day, who) in stale {
+            s.house_day_active.remove(&(old_day, who));
+            if s.house_days
+                .get(&who)
+                .is_some_and(|t| t.day < prune_before)
+            {
+                s.house_days.remove(&who);
+            }
         }
-        s.credit(*a, p);
-        s.hearth.left = s.hearth.left.saturating_sub(p);
-        s.hearth.left_paid = add(s.hearth.left_paid, p);
-        // A share is the take's hand-back made by the close: it counts against the day's `due`,
-        // one bound over takes and shares, and it cancels as much of the day's EDGE — the MINE
-        // came back, so the EDGE its expected cost earned does not also stand (`house::cancel_day`,
-        // the money path review, finding 3).
-        if let Some(mut t) = s.house_days.get(a).copied() {
-            t.taken = add(t.taken, p);
-            s.house_days.insert(*a, t);
-        }
-        let edge = crate::house::cancel_day(s, *a, day, p);
-        fx.push(Effect::HearthShared {
-            day,
-            account: *a,
-            amount: p,
-            edge,
-        });
     }
 }

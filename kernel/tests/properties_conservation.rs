@@ -19,7 +19,7 @@
 use mine_kernel::invariants::{issued_mine, total_mine};
 use mine_kernel::num::Amount;
 use mine_kernel::testkit::{play, quick_params_house, Reached};
-use mine_kernel::{Effect, State, MINE};
+use mine_kernel::{Effect, State};
 use proptest::collection::vec;
 use proptest::prelude::*;
 
@@ -34,7 +34,9 @@ fn ruled(effects: &[Effect]) -> (Amount, Amount, Amount) {
     for effect in effects {
         match effect {
             Effect::Mined { miners, .. } => mined += miners,
-            Effect::TablePaid { burned: b, .. } | Effect::PotPaid { burned: b, .. } => burned += b,
+            Effect::TablePaid { burned: b, .. }
+            | Effect::PotPaid { burned: b, .. }
+            | Effect::FeeBurned { amount: b, .. } => burned += b,
             Effect::LastBatch {
                 embers_destroyed, ..
             } => destroyed += embers_destroyed,
@@ -73,7 +75,16 @@ fn conserved(before: &State, after: &State, effects: &[Effect]) -> Result<(), St
             after.height
         ));
     }
-    if s1.mined != s0.mined + mined || s1.treasury_credit != s0.treasury_credit + mined {
+    let expected_credit = if after.params.treasury_equal_credit {
+        let room = after
+            .params
+            .mined_cap
+            .saturating_sub(after.params.faucet_reserve);
+        s1.mined.min(room).saturating_sub(s0.mined.min(room))
+    } else {
+        0
+    };
+    if s1.mined != s0.mined + mined || s1.treasury_credit != s0.treasury_credit + expected_credit {
         return Err(format!(
             "height {}: mined moved by {}, the effects say {}; the treasury's credit moved otherwise",
             after.height,
@@ -144,8 +155,10 @@ proptest! {
 #[test]
 fn the_generator_reaches_the_house_flows() {
     let mut all = Reached::default();
-    let mut thin = quick_params_house();
-    thin.house.allocation = 1_000 * MINE;
+    let mut funded = quick_params_house();
+    funded.fee_router_enabled = false;
+    let mut thin = funded.clone();
+    thin.house.allocation = 0;
     let mut seed = 0x243f6a8885a308d3u64;
     for script in 0..400 {
         let data: Vec<u8> = (0..90_000)
@@ -157,7 +170,7 @@ fn the_generator_reaches_the_house_flows() {
             })
             .collect();
         let params = if script % 2 == 0 {
-            quick_params_house()
+            funded.clone()
         } else {
             thin.clone()
         };

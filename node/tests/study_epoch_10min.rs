@@ -8,7 +8,7 @@
 
 use commonware_cryptography::{ed25519, Signer as _};
 use draupnir_mining::{entropy::beacon, miner::HourWork, minute, piece};
-use mine_kernel::{AccountId, Effect, Params, MINE};
+use mine_kernel::{AccountId, Effect, Params};
 use mine_node::{
     describe::NodeRules,
     exec::{Chain, Note, Unchecked},
@@ -189,7 +189,14 @@ fn ten_min_epoch_full_lifecycle_with_checks_2_and_verified_state_roots() {
     // At epoch ep0 + 2 (exactly 10 minutes after epoch end, 20 min after epoch start), ep0 finalizes!
     let fin_t = sim.chain.kernel.params.genesis_ms + (ep0 + 2) * 10 * MINUTE_MS;
     let out = sim.block(fin_t - sim.time_ms, Vec::new());
-    let expected_each_miner = 10 * (250 * MINE / 4); // 625 MINE each (4 claimants per minute)
+    let denom = 4u128.max(u128::from(sim.chain.kernel.params.full_crowd));
+    let p = &sim.chain.kernel.params;
+    let per_min_cap = if p.mining_daily_cap > 0 {
+        p.mining_daily_cap / (u128::from(p.day_epochs) * u128::from(p.minutes))
+    } else {
+        u128::MAX
+    };
+    let expected_each_miner = 10 * (p.minute_pool(ep0) / denom).min(per_min_cap);
     assert!(out.notes.iter().any(|n| matches!(
         n,
         Note::Kernel(Effect::Mined {
@@ -320,7 +327,14 @@ fn twenty_min_default_full_lifecycle_with_checks_2_and_verified_state_roots() {
     // At ep0 + 2 (40 min from epoch start, 20 min after epoch end), ep0 finalizes!
     let fin_t = sim.chain.kernel.params.genesis_ms + (ep0 + 2) * 20 * MINUTE_MS;
     let out = sim.block(fin_t - sim.time_ms, Vec::new());
-    let expected_each_miner = 20 * (250 * MINE / 4); // 1,250 MINE each
+    let denom = 4u128.max(u128::from(sim.chain.kernel.params.full_crowd));
+    let p = &sim.chain.kernel.params;
+    let per_min_cap = if p.mining_daily_cap > 0 {
+        p.mining_daily_cap / (u128::from(p.day_epochs) * u128::from(p.minutes))
+    } else {
+        u128::MAX
+    };
+    let expected_each_miner = 20 * (p.minute_pool(ep0) / denom).min(per_min_cap);
     assert!(out.notes.iter().any(|n| matches!(
         n,
         Note::Kernel(Effect::Mined {

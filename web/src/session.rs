@@ -41,6 +41,7 @@ use mine_table::{
 };
 use std::collections::BTreeMap;
 
+pub mod art;
 pub mod island;
 pub mod mining;
 

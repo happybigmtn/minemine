@@ -32,5 +32,5 @@ pub use round::{Quote, Settled};
 pub use rules::{Charge, Entry, Game, Sharing, Step, Timeout, Worst};
 pub use state::{
     Gifts, Glow, Hand, HouseAct, HouseBet, HouseEvent, HouseGlow, Houses, Joining, LadderCycle,
-    Presence, Record, Round, Shared, Stage, Totals,
+    Presence, Record, Round, Shared, Stage, Totals, RIDGE_MAX_IDLE_MS,
 };

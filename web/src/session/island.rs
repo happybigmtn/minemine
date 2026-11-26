@@ -11,7 +11,10 @@
 //! way, and the gateway's cap on watched leaves leaves room for both.
 use super::{AccountHead, Checked, Session, Signed};
 use mine_core::Json;
-use mine_kernel::{forward, Asset, Forward, Position, Side, Stake, TxBody};
+use mine_kernel::{
+    forward, perp::PerpUserCall, underlier::FillSide, Asset, Forward, Position, ProductId, Side,
+    Stake, TxBody,
+};
 use mine_node::{
     exec::{forward_key, globals_key, position_key, stake_key},
     kcodec::{self, Market},
@@ -226,6 +229,56 @@ impl Session {
         self.sign(nonce, Call::Kernel(body), "close", nonce)
     }
 
+    /// Open the MINE/USDC listing at the signed expected fill.
+    pub fn perp_open(
+        &mut self,
+        side: Side,
+        margin: u128,
+        leverage: u32,
+        expect: u128,
+        nonce: u64,
+    ) -> Signed {
+        let side = match side {
+            Side::Buy => FillSide::Long,
+            Side::Sell => FillSide::Short,
+        };
+        let body = TxBody::Perp {
+            call: PerpUserCall::Open {
+                market: ProductId(1),
+                side,
+                margin,
+                leverage,
+                expect: Some(expect),
+            },
+        };
+        self.sign(nonce, Call::Kernel(body), "perp-open", nonce)
+    }
+
+    /// Close the specified position at the signed expected fill.
+    pub fn perp_close(&mut self, obligation: u64, expect: u128, nonce: u64) -> Signed {
+        let body = TxBody::Perp {
+            call: PerpUserCall::Close {
+                obligation,
+                expect: Some(expect),
+            },
+        };
+        self.sign(nonce, Call::Kernel(body), "perp-close", nonce)
+    }
+
+    /// Trade the genesis MEME curve at a minimum acceptable output.
+    pub fn meme_swap(&mut self, side: Side, amount: u128, min_out: u128, nonce: u64) -> Signed {
+        self.sign(
+            nonce,
+            Call::Kernel(TxBody::MemeSwap {
+                side,
+                amount,
+                min_out,
+            }),
+            "meme-swap",
+            nonce,
+        )
+    }
+
     /// Take what the forward owes the account.
     pub fn fwd_claim(&mut self, nonce: u64) -> Signed {
         self.sign(nonce, Call::Kernel(TxBody::FwdClaim), "collect", nonce)
@@ -431,6 +484,15 @@ pub(super) fn verdict(
         })
     };
     match *body {
+        TxBody::MemeSwap { .. } => ("meme-swap", said, false),
+        TxBody::Perp { ref call } => {
+            let kind = match call {
+                PerpUserCall::Open { .. } => "perp-open",
+                PerpUserCall::Close { .. } => "perp-close",
+                _ => "perp",
+            };
+            (kind, said, false)
+        }
         // A position opened: the account's ordinary MINE fell and its shares changed (shares
         // of the side opened rose, or shares of the other side, paired with them, fell). A
         // refusal moved neither.

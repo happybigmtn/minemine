@@ -2,12 +2,31 @@
 //! checks; nothing in the kernel reads them back.
 
 use crate::num::Amount;
-use crate::types::{AccountId, Asset, BusinessId, GameId, ProductId, Side, SpotAsset, TableId};
+use crate::types::{
+    AccountId, Asset, AssetId, BusinessId, GameId, ProductId, Side, SpotAsset, TableId,
+};
+
+/// Which non-table book burned a fee share (`Params::fee_burn_bps`, D-469 / MINE V2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FeeBurnSource {
+    /// EDGE house daily close (burned from the holders' distributable share).
+    House,
+    /// NDF forward trade fee (burned from `swap_fee_bps` at trade execution).
+    Forward,
+    /// ART venue settlement or a business pool period close.
+    Biz(BusinessId),
+}
 
 /// Why the kernel refused something. A refusal changes nothing but, for a transaction whose nonce
 /// was right, the signer's nonce and allowance.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refusal {
+    /// The custody signer set, action, or policy is invalid.
+    CustodyConfig,
+    /// Wrong proposal identity or sequence, expired proposal, or duplicate vote.
+    CustodyProposal,
+    /// Approval or the required timelock is still pending.
+    CustodyNotReady,
     /// The block's height is not the next one.
     WrongHeight,
     /// The block's time is before the last block's.
@@ -228,6 +247,25 @@ pub enum Refusal {
     ArtRevealTooEarly,
     /// The ART edition has already been revealed (`AUD-03`).
     ArtAlreadyRevealed,
+    /// The block's active rules version is newer than this binary supports (`docs/build/UPGRADES.md`).
+    UnsupportedRulesVersion,
+    /// The external asset bridge is disabled or paused (D-505).
+    BridgeDisabled,
+    /// The requested staged module requires a higher `State::rules_version` than currently active (D-505 H3).
+    RulesVersionInactive,
+    /// The D-497 loss-claim airdrop is inactive, expired, already claimed, exceeds cap, or failed proof verification.
+    LossClaimInvalid,
+    /// No expired optional object or storage deposit is eligible to sweep at the given `(kind, key)` (D-505).
+    NothingToSweep,
+    /// The shared protocol quoting vault cannot quote this market or hit its per-market inventory cap.
+    VaultCap,
+    /// The ODDS v1 market does not exist, is closed for trading, or is not yet resolved.
+    OddsClosed,
+    /// A canonical resource with the same unique key (e.g. a `07 MEME` ticker) already exists (D-435).
+    AlreadyExists,
+    /// The D-437 Season 1 points pool is inactive, expired, already claimed, exceeds the 365-day linear
+    /// release ceiling or pool cap, or failed Merkle proof verification.
+    Season1PointsInvalid,
 }
 
 /// Why a table's buy-ins went back in full.
@@ -246,6 +284,24 @@ pub enum Returned {
 /// One thing a block did.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Effect {
+    /// A native custody call succeeded.
+    Custody {
+        /// Position in the block inputs.
+        item: u32,
+        /// Custody account.
+        account: AccountId,
+        /// Applied transition.
+        change: crate::custody::Change,
+    },
+    /// A mining close credited released MINE directly to a genesis custodian.
+    CustodyRelease {
+        /// Finalized mining epoch.
+        epoch: u64,
+        /// Genesis custody destination.
+        account: AccountId,
+        /// Amount credited.
+        amount: Amount,
+    },
     /// The whole block was refused and the state is unchanged.
     BlockRefused(Refusal),
     /// An item was refused.
@@ -472,6 +528,27 @@ pub enum Effect {
     },
     /// An announced change of a parameter came into force.
     Changed(crate::input::Change),
+    /// A height-gated kernel rules upgrade was scheduled via notice (`docs/build/UPGRADES.md`).
+    UpgradeScheduled {
+        /// The rules version that will activate at `height`.
+        rules_version: u32,
+        /// The exact block height at which `rules_version` becomes active.
+        height: u64,
+    },
+    /// A waiting rules upgrade was cancelled by a notice naming the active version.
+    UpgradeCancelled {
+        /// The rules version that will no longer activate.
+        rules_version: u32,
+        /// The height it was to activate at.
+        height: u64,
+    },
+    /// A scheduled height-gated kernel rules upgrade activated at `height`.
+    RulesActivated {
+        /// The newly active rules version.
+        rules_version: u32,
+        /// The block height at which it activated.
+        height: u64,
+    },
     /// A trade with the forward's pool (GDD 9.5).
     FwdTraded {
         /// Who traded; `None` is the bank.
@@ -1019,7 +1096,7 @@ pub enum Effect {
         /// The new owner.
         to: AccountId,
     },
-    /// An ART edition was listed for fixed-price P2P sale.
+    /// An ART edition was listed for P2P sale (fixed price or curve sell bid + premium).
     ArtListed {
         /// The release id.
         release_id: u32,
@@ -1027,8 +1104,10 @@ pub enum Effect {
         serial: u32,
         /// The listing seller.
         seller: AccountId,
-        /// The fixed ask price in MINE.
+        /// Fixed ask price (`ask_mode == 0`) or curve-relative premium (`ask_mode == 1`) in MINE.
         ask: Amount,
+        /// Pricing mode (`0 = Fixed`, `1 = CurvePlus`).
+        ask_mode: u8,
     },
     /// An ART edition listing was cancelled by its owner.
     ArtUnlisted {
@@ -1051,12 +1130,14 @@ pub enum Effect {
         seller: AccountId,
         /// The uniform/second-price clearing price in MINE.
         clearing_price: Amount,
-        /// Total secondary fee (`artist_fee + pool_fee`).
+        /// Total secondary fee (`artist_fee + pool_fee + mine_staker_fee`).
         total_fee: Amount,
         /// Artist royalty accrued to frozen `K8` payable.
         artist_fee: Amount,
-        /// Platform fee routed to the ART Business Pool (`BusinessId(4)`) vault.
+        /// Half of protocol secondary fee routed to the ART Business Pool (`BusinessId(4)`).
         pool_fee: Amount,
+        /// Half of protocol secondary fee routed to staked MINE holders (`D-495`, zero burn).
+        mine_staker_fee: Amount,
         /// Net proceeds credited to the seller (`clearing_price - total_fee`).
         seller_proceeds: Amount,
     },
@@ -1090,7 +1171,7 @@ pub enum Effect {
         asset: SpotAsset,
         /// Total swap fee in basis points.
         fee_bps: u32,
-        /// Share of `fee_bps` routed in MINE to the drop's holders (0% studio cut).
+        /// Share of `fee_bps` routed in MINE to the drop's holders.
         holder_fee_bps: u32,
     },
     /// Liquidity was added to a spot pool (`spot.rs`).
@@ -1119,6 +1200,15 @@ pub enum Effect {
         /// LP redemption shares burned.
         lp_burned: u128,
     },
+    /// Permissionless SPOT LP fee-share MINE rewards were claimed (`spot.rs`).
+    SpotLpRewardsClaimed {
+        /// The drop asset paired with MINE.
+        asset: SpotAsset,
+        /// The LP claimant.
+        account: AccountId,
+        /// Ordinary MINE rewards claimed.
+        amount: Amount,
+    },
     /// One spot pool's uniform-price batch cleared (`spot.rs`).
     SpotBatchCleared {
         /// The drop asset paired with MINE.
@@ -1131,7 +1221,7 @@ pub enum Effect {
         mine_out: Amount,
         /// Drop tokens paid to buyers.
         token_out: Amount,
-        /// MINE fees routed to the drop's holder pool (0% studio cut).
+        /// MINE fees routed to the drop's holder pool.
         fee_holders: Amount,
         /// MINE fees retained in `mine_reserve` for LPs.
         fee_lp: Amount,
@@ -1170,6 +1260,13 @@ pub enum Effect {
         /// net of accrued charges.
         returned: Amount,
     },
+    /// The two reserved staking shares of a settled MEME fee (D-495).
+    MemeFeesAccrued {
+        /// To staked MEME book ownership.
+        product: Amount,
+        /// To staked MINE.
+        mine: Amount,
+    },
     /// The rule-bound market-maker rebalancing guard executed a counter-trend damping trade on a
     /// passive SPOT or NDF AMM (`mm_guard.rs`, D-307). Logged on CHAIN.
     MmGuardRebalanced {
@@ -1193,5 +1290,531 @@ pub enum Effect {
         window_budget: Amount,
         /// Whether an open PERP liquidation cluster sat within the proximity band.
         near_liquidation: bool,
+    },
+    /// Non-table book fee share burned (`Params::fee_burn_bps`, D-469 / MINE V2).
+    FeeBurned {
+        /// Which book burned the fee.
+        source: FeeBurnSource,
+        /// MINE permanently burned and added to `supply.burned`.
+        amount: Amount,
+    },
+    /// A bridged external asset was burned for L1 withdrawal (D-505).
+    BridgeBurned {
+        /// The bridged asset burned.
+        asset: AssetId,
+        /// The on-chain account whose balance was burned.
+        account: AccountId,
+        /// Amount burned.
+        amount: Amount,
+        /// Target 32-byte L1 recipient address.
+        l1_recipient: [u8; 32],
+    },
+    /// A claimant received MINE from the D-437 Hyperliquid-only bitset loss-claim airdrop.
+    LossClaimed {
+        /// Zero-based leaf/nullifier index claimed.
+        index: u32,
+        /// The recipient account.
+        account: AccountId,
+        /// MINE credited from the reserve.
+        amount: Amount,
+    },
+    /// A claimant received MINE from the D-437 Season 1 1-year linear points-farming pool.
+    Season1PointsClaimed {
+        /// Zero-based leaf/nullifier index claimed.
+        index: u32,
+        /// The recipient account.
+        account: AccountId,
+        /// MINE credited from `RuleAccount::Season1Points`.
+        amount: Amount,
+    },
+    /// An expired optional state object was swept by a keeper (D-505).
+    ExpiredSwept {
+        /// Optional object kind (`RSD_KIND_*`).
+        kind: u8,
+        /// Canonical object key bytes.
+        key: Vec<u8>,
+        /// Owner who received the 90% storage deposit refund.
+        owner: AccountId,
+        /// Keeper who received the 10% bounty.
+        keeper: AccountId,
+        /// Refund credited to `owner`.
+        refund: Amount,
+        /// Bounty credited to `keeper`.
+        bounty: Amount,
+    },
+    /// A business-pool receipt was recorded and folded into `PoolLedger::receipts_commitment` (D-505).
+    BizReceiptRecorded {
+        /// The business pool.
+        business: BusinessId,
+        /// The product id.
+        product: ProductId,
+        /// The activity id.
+        activity: u64,
+        /// Amount recorded by the receipt.
+        amount: Amount,
+        /// Updated rolling SHA-256 commitment for this pool's receipts.
+        commitment: [u8; 32],
+    },
+    /// A match rake attribution was recorded and folded into `PoolLedger::matches_commitment` (D-505).
+    MatchRakeRecorded {
+        /// The business pool.
+        business: BusinessId,
+        /// The product id.
+        product: ProductId,
+        /// The match id.
+        match_id: u64,
+        /// Participant account attributed.
+        account: AccountId,
+        /// Attributed rake share.
+        attributed: Amount,
+        /// Total match charged rake.
+        charged: Amount,
+        /// Updated rolling SHA-256 commitment for this pool's matches.
+        commitment: [u8; 32],
+    },
+    /// The block's MEME curve batch cleared at one uniform buy price and one uniform sell price (D-505).
+    MemeBatchCleared {
+        /// Total gross MINE from cleared buys.
+        mine_in: Amount,
+        /// Total MEME from cleared sells.
+        meme_in: Amount,
+        /// Total net MINE paid to sellers.
+        mine_out: Amount,
+        /// Total MEME minted to buyers.
+        meme_out: Amount,
+        /// Total MINE fees earmarked for staked MEME book ownership.
+        product_fees: Amount,
+        /// Total MINE fees earmarked for staked MINE.
+        mine_fees: Amount,
+        /// Number of orders cleared.
+        cleared: u32,
+        /// Number of unmet orders refunded.
+        unmet: u32,
+    },
+    /// Every fee routed 50/50 between the originating product's ve-stakers and MINE ve-stakers (D-495).
+    FeeRouted {
+        /// Originating product token (`StakeToken::Mine` routes 100% to MINE stakers).
+        product: crate::types::StakeToken,
+        /// Share placed in `product`'s pending fee bucket.
+        product_share: Amount,
+        /// Share placed in MINE's pending fee bucket.
+        mine_share: Amount,
+    },
+    /// Tokens locked or added to a vote-escrow position (D-495).
+    VeLocked {
+        /// Account holding the lock.
+        account: AccountId,
+        /// Token locked.
+        token: crate::types::StakeToken,
+        /// Principal added in this transaction.
+        amount: Amount,
+        /// Unlock timestamp in milliseconds.
+        unlock_ms: u64,
+        /// Whether auto-extend at max term is engaged.
+        auto_extend: bool,
+    },
+    /// Vote-escrow lock extended or auto-extend toggled (D-495).
+    VeUpdated {
+        /// Account holding the lock.
+        account: AccountId,
+        /// Token locked.
+        token: crate::types::StakeToken,
+        /// Updated unlock timestamp in milliseconds.
+        unlock_ms: u64,
+        /// Whether auto-extend at max term is engaged.
+        auto_extend: bool,
+    },
+    /// Matured vote-escrow principal withdrawn back to owner (D-495).
+    VeWithdrawn {
+        /// Account withdrawing principal.
+        account: AccountId,
+        /// Token withdrawn.
+        token: crate::types::StakeToken,
+        /// Principal returned.
+        amount: Amount,
+    },
+    /// Settled fee proceeds claimed from a vote-escrow position into liquid MINE (D-495).
+    VeClaimed {
+        /// Account claiming fees.
+        account: AccountId,
+        /// Token pool claimed from.
+        token: crate::types::StakeToken,
+        /// MINE credited to `account`.
+        amount: Amount,
+    },
+    /// Epoch boundary fee distribution across eligible vote-escrow locks (D-495).
+    VeEpochSettled {
+        /// Token pool settled.
+        token: crate::types::StakeToken,
+        /// Epoch just closed (`epoch_boundary - 1`).
+        epoch: u64,
+        /// Whole MINE allocated to eligible positions' `claimable_mine`.
+        distributed: Amount,
+        /// Undistributed remainder kept in `pending_fees`.
+        carried: Amount,
+        /// Total eligible voting weight at the boundary.
+        total_weight: u128,
+    },
+    /// Eligible product token transferred directly between accounts (D-496(c)).
+    TokenTransferred {
+        /// Token transferred.
+        token: crate::types::StakeToken,
+        /// Sender account.
+        from: AccountId,
+        /// Recipient account.
+        to: AccountId,
+        /// Amount moved.
+        amount: Amount,
+    },
+    /// D-495 zero-burn fee waterfall routed fees across vault, depth rebates, and 50/50 stakers.
+    FeeSplitRouted {
+        /// Product venue that collected the fee.
+        product: crate::fee_split::FeeProduct,
+        /// Total gross fee collected.
+        gross_fee: Amount,
+        /// Published vault fee share credited to `RuleAccount::Liquidity`.
+        vault_share: Amount,
+        /// Two-sided depth maker rebate allocation (`<= 90%` of net fees).
+        maker_rebate: Amount,
+        /// 50% share of remaining fees for staked product token holders.
+        product_stakers: Amount,
+        /// 50% share of remaining fees for staked MINE holders.
+        mine_stakers: Amount,
+    },
+    /// Shared protocol quoting vault was activated or updated.
+    VaultConfigured {
+        /// Published vault fee share in basis points.
+        vault_fee_bps: u32,
+        /// Published maker rebate share of net fees in basis points (`<= 9_000`).
+        maker_rebate_bps: u32,
+        /// Committed vault capital baseline.
+        initial_capital: Amount,
+    },
+    /// A listed market was registered with its per-market protocol vault inventory caps.
+    VaultMarketRegistered {
+        /// Registered market.
+        market: crate::quoting_vault::QuotedMarket,
+        /// Hard MINE inventory cap.
+        max_mine_inventory: Amount,
+        /// Hard base/outcome inventory cap.
+        max_base_inventory: Amount,
+        /// Minimum standing quote size.
+        min_quote_mine: Amount,
+    },
+    /// External MINE was added to the shared protocol quoting vault.
+    VaultFunded {
+        /// Funder account.
+        account: AccountId,
+        /// Ordinary MINE contributed.
+        amount: Amount,
+    },
+    /// A contracted maker address was added or removed from the NDF VWAP exclusion set.
+    ContractedMakerSet {
+        /// Maker account.
+        account: AccountId,
+        /// Whether excluded from NDF VWAP.
+        contracted: bool,
+    },
+    /// NDF VWAP settlement and open-interest guard settings were updated.
+    NdfGuardConfigured {
+        /// Whether daily VWAP settles on eligible SPOT prints.
+        use_spot_vwap: bool,
+        /// Published daily eligible MINE volume floor.
+        daily_volume_floor_mine: Amount,
+        /// Open-interest cap in basis points of trailing eligible spot volume.
+        oi_cap_bps: u32,
+        /// Rolling window length in days.
+        trailing_window_days: u32,
+    },
+    /// An NDF day fell below the published eligible SPOT volume floor and was dropped from VWAP.
+    FwdDayDropped {
+        /// Forward day number dropped.
+        day: u64,
+        /// Eligible MINE volume recorded that day.
+        eligible_volume: Amount,
+        /// Published daily volume floor that was not met.
+        floor: Amount,
+    },
+    /// A HIP-2 SPOT ladder rebuilt its 0.3% geometric grid (`>= 3s` refresh cadence).
+    SpotLadderRefreshed {
+        /// Drop asset paired with MINE.
+        asset: SpotAsset,
+        /// Anchor mid price at `PRICE_ONE` scale.
+        anchor_price: Amount,
+        /// Active bid levels funded by seeded quote MINE.
+        bid_levels: u8,
+        /// Active ask levels funded by escrowed base tokens.
+        ask_levels: u8,
+    },
+    /// A trade executed against a HIP-2 SPOT ladder.
+    SpotLadderTraded {
+        /// Drop asset paired with MINE.
+        asset: SpotAsset,
+        /// Trader account.
+        account: AccountId,
+        /// Direction sold by trader.
+        side: crate::types::SpotSide,
+        /// Net MINE moved.
+        mine_amount: Amount,
+        /// Drop tokens moved.
+        token_amount: Amount,
+        /// Taker fee routed through the D-495 waterfall.
+        fee: Amount,
+    },
+    /// An external maker placed, updated, or cancelled a resting SPOT quote.
+    SpotQuoteUpdated {
+        /// Drop asset paired with MINE.
+        asset: SpotAsset,
+        /// Maker account.
+        maker: AccountId,
+        /// Escrowed MINE on bid side.
+        bid_mine: Amount,
+        /// Bid limit price at `PRICE_ONE` scale.
+        bid_price: Amount,
+        /// Escrowed dormant tokens on ask side.
+        ask_tokens: Amount,
+        /// Ask limit price at `PRICE_ONE` scale.
+        ask_price: Amount,
+    },
+    /// A taker crossed an external maker's resting SPOT quote.
+    SpotQuoteFilled {
+        /// Drop asset paired with MINE.
+        asset: SpotAsset,
+        /// Taker account.
+        taker: AccountId,
+        /// Resting maker account.
+        maker: AccountId,
+        /// Direction sold by taker.
+        side: crate::types::SpotSide,
+        /// MINE moved.
+        mine_amount: Amount,
+        /// Drop tokens moved.
+        token_amount: Amount,
+        /// Taker fee routed through the D-495 waterfall.
+        fee: Amount,
+    },
+    /// Epoch two-sided depth maker rebates were distributed from net trading fees.
+    MakerRebatesDistributed {
+        /// Settled epoch number.
+        epoch: u64,
+        /// Total MINE paid to two-sided depth makers.
+        total_paid: Amount,
+        /// Number of makers paid.
+        makers_paid: u32,
+        /// Unallocated pool routed to stakers (never burned).
+        unallocated_to_stakers: Amount,
+    },
+    /// A curated ODDS v1 house order-book market opened with vault quotes.
+    OddsMarketOpened {
+        /// Market identifier.
+        market_id: u32,
+        /// Last trading height.
+        trade_until_height: u64,
+        /// Hard resolution/void height.
+        resolve_by_height: u64,
+        /// Initial vault seed deployed from `RuleAccount::Liquidity`.
+        vault_seed_mine: Amount,
+    },
+    /// On-chain standings for a dated ODDS v1 season were updated.
+    OddsSeasonUpdated {
+        /// Dated season identifier.
+        season_id: u32,
+        /// Team A cumulative score.
+        team_a_score: u64,
+        /// Team B cumulative score.
+        team_b_score: u64,
+        /// Whether standings are final.
+        finalized: bool,
+    },
+    /// An order was placed and matched/rested on an ODDS v1 binary order book.
+    OddsOrderPlaced {
+        /// Market identifier.
+        market_id: u32,
+        /// Trader account.
+        account: AccountId,
+        /// Resting order id (`0` if fully filled).
+        order_id: u64,
+        /// Buy or Sell.
+        side: crate::odds_book::OddsSide,
+        /// Yes or No outcome share.
+        outcome: crate::odds_book::OddsOutcome,
+        /// Limit price in basis points.
+        price_bps: u32,
+        /// Shares filled immediately.
+        filled_shares: Amount,
+        /// Shares left resting on the order book.
+        resting_shares: Amount,
+        /// Taker fees routed via D-495 waterfall.
+        fees: Amount,
+    },
+    /// A resting ODDS v1 order was cancelled.
+    OddsOrderCancelled {
+        /// Market identifier.
+        market_id: u32,
+        /// Order owner.
+        account: AccountId,
+        /// Cancelled order id.
+        order_id: u64,
+    },
+    /// An ODDS v1 market resolved atomically from native chain state.
+    OddsResolved {
+        /// Market identifier.
+        market_id: u32,
+        /// Immutable outcome (`Yes`, `No`, or `Void`).
+        resolution: crate::odds_book::OddsResolution,
+        /// MINE returned to `RuleAccount::Liquidity` from vault orders and winning shares.
+        vault_payout: Amount,
+    },
+    /// Winning or void shares were redeemed from a resolved ODDS v1 market.
+    OddsClaimed {
+        /// Market identifier.
+        market_id: u32,
+        /// Claiming account.
+        account: AccountId,
+        /// MINE paid out from market collateral escrow.
+        payout: Amount,
+    },
+    /// Phase-1 Hybrid Design B fee routed across `grad_escrow`, `veMINE`, and `veDROP`.
+    GradFeeEscrowed {
+        /// Originating drop asset.
+        asset: SpotAsset,
+        /// MINE added to `grad_escrow_mine`.
+        to_escrow: Amount,
+        /// MINE routed to `veMINE`.
+        to_vemine: Amount,
+        /// MINE routed to `veDROP`.
+        to_vedrop: Amount,
+        /// Cumulative `grad_escrow_mine` after this routing step.
+        escrow_total: Amount,
+        /// Cumulative net ordinary-MINE fees routed through this drop.
+        cum_net_fees: Amount,
+    },
+    /// A drop entered or advanced within the 4-Phase Drop Graduation state machine.
+    GradAuctionOpened {
+        /// Drop asset.
+        asset: SpotAsset,
+        /// Stage entered (`EarnOnly`, `AuctionCommit`, or `AuctionReveal`).
+        stage: crate::graduation::GradStage,
+        /// Active net-fee trigger threshold.
+        f_trigger: Amount,
+        /// Active reverse-auction budget `B`.
+        budget: Amount,
+    },
+    /// A Phase-1 earner locked drop tokens and committed a sealed reverse-auction ask.
+    GradAskCommitted {
+        /// Drop asset.
+        asset: SpotAsset,
+        /// Seller account.
+        account: AccountId,
+        /// Locked DROP quantity.
+        locked_qty: Amount,
+    },
+    /// A seller revealed a valid sealed reverse-auction ask.
+    GradAskRevealed {
+        /// Drop asset.
+        asset: SpotAsset,
+        /// Seller account.
+        account: AccountId,
+        /// Revealed ask price (`PRICE_ONE` scale).
+        ask_price: Amount,
+        /// Revealed quantity.
+        qty: Amount,
+    },
+    /// Phase-3 uniform-price reverse Treasury auction cleared and seeded a protocol-owned `SpotPool`.
+    GradAuctionCleared {
+        /// Drop asset.
+        asset: SpotAsset,
+        /// Uniform marginal clearing price `P*`.
+        clearing_price: Amount,
+        /// Total DROP units `Q*` acquired and seeded into the AMM.
+        tokens_acquired: Amount,
+        /// Total MINE paid to winning earners (`<= B`).
+        mine_paid: Amount,
+        /// Matching MINE seeded into the `SpotPool`.
+        amm_mine_seeded: Amount,
+        /// Number of distinct winning earners.
+        distinct_winners: u32,
+        /// Exact integer HHI in basis points (`0..=10_000`).
+        hhi_bps: u16,
+    },
+    /// A reverse auction failed a dispersion or depth gate and rolled safely back to `EarnOnly`.
+    GradAuctionRolledOver {
+        /// Drop asset.
+        asset: SpotAsset,
+        /// Updated net-fee trigger threshold (`+25%`).
+        new_f_trigger: Amount,
+        /// Cumulative rollover count for this drop.
+        rollover_count: u32,
+    },
+    /// A canonical `07 MEME` ticker English auction opened (`meme_curve.rs`, D-435).
+    MemeAuctionOpened {
+        /// Normalized canonical ticker key (`2..=8` uppercase `[A-Z0-9]`).
+        ticker: crate::meme_curve::TickerKey,
+        /// Account that opened the auction and posted the opening bid.
+        opener: AccountId,
+        /// Opening bid locked in ordinary MINE wei.
+        opening_bid: Amount,
+        /// Initial deterministic close timestamp (`ms`).
+        close_ms: u64,
+    },
+    /// A higher bid displaced the leader on an open canonical ticker auction (D-435).
+    MemeAuctionBid {
+        /// Normalized canonical ticker key.
+        ticker: crate::meme_curve::TickerKey,
+        /// New leading bidder.
+        bidder: AccountId,
+        /// New escrowed high bid in ordinary MINE wei.
+        bid: Amount,
+        /// Previous leading bidder refunded immediately in the same block.
+        refunded_bidder: AccountId,
+        /// Previous high bid refunded (`0` wei drift).
+        refunded_amount: Amount,
+        /// Updated deterministic close timestamp (`ms`), extended `+60s` on anti-snipe trigger.
+        close_ms: u64,
+    },
+    /// A canonical ticker auction finalized atomically into its locked bonding curve (D-435).
+    MemeAuctionFinalized {
+        /// Normalized canonical ticker key.
+        ticker: crate::meme_curve::TickerKey,
+        /// Auction winner who received the opening curve tokens and `07 MEME` earn-first units.
+        winner: AccountId,
+        /// Winning auction bid in ordinary MINE wei.
+        winning_bid: Amount,
+        /// `5%` (`500 bps`) protocol fee routed into `BusinessId(6)` (`07 MEME`, `Hybrid Design B`).
+        protocol_fee: Amount,
+        /// `95%` base reserve locked atomically into the ticker's canonical bonding curve.
+        curve_reserve: Amount,
+        /// Canonical ticker tokens minted to the winner from the opening curve buy.
+        opening_tokens: Amount,
+    },
+    /// One canonical ticker's in-block curve batch cleared at uniform buy/sell prices (D-435).
+    MemeTickerBatchCleared {
+        /// Normalized canonical ticker key.
+        ticker: crate::meme_curve::TickerKey,
+        /// Total gross MINE from cleared buys.
+        mine_in: Amount,
+        /// Total canonical ticker tokens from cleared sells.
+        meme_in: Amount,
+        /// Total net MINE paid to sellers.
+        mine_out: Amount,
+        /// Total canonical ticker tokens minted to buyers.
+        meme_out: Amount,
+        /// Total `1%` (`100 bps`) fees routed into `BusinessId(6)` (`07 MEME`).
+        fees: Amount,
+        /// Number of orders cleared.
+        cleared: u32,
+        /// Number of orders refunded unmet.
+        unmet: u32,
+    },
+    /// A drop participation mint was clipped by a daily basis cap or TWAP mint cap (`R2`/`R10`).
+    MintClipped {
+        /// Account whose participation mint was clipped.
+        account: AccountId,
+        /// Drop asset (`SpotAsset::Edge` or `SpotAsset::Biz(b)`).
+        drop: SpotAsset,
+        /// Participation units requested before clipping.
+        requested: Amount,
+        /// Participation units actually minted after clipping (`< requested`).
+        minted: Amount,
     },
 }

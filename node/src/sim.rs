@@ -178,6 +178,8 @@ impl Sim {
         };
         let set = self.chain.registry.term_at(height).set.clone();
         let mut block = Block {
+            chain_id: self.chain.config.chain_id,
+            fork_epoch: self.chain.config.fork_epoch,
             parent: self.digest,
             height,
             term,
@@ -192,10 +194,14 @@ impl Sim {
                 .map(|id| self.seed(id))
                 .collect(),
             state_root: [0; 32],
+            events_root: [0; 32],
+            outbox_root: [0; 32],
             txs,
         };
         let (next, outcome) = self.chain.execute(&block, &TxAll(&self.chain.config))?;
         block.state_root = next.root();
+        block.events_root = outcome.events_root();
+        block.outbox_root = next.outbox_root();
         Ok((block, next, outcome))
     }
 
@@ -299,22 +305,8 @@ impl Sim {
                         }
                     }
                 }
-                Stage::Delay { round, input, .. } => {
-                    use mine_table::Delay as _;
-                    let out = mine_table::HashDelay {
-                        steps: self.chain.config.node.delay_steps,
-                    }
-                    .eval(&input);
-                    let (k, _) = by_key.values().next().expect("someone plays");
-                    calls.push((
-                        k,
-                        Call::Delay {
-                            table,
-                            round,
-                            value: out.value,
-                            proof: out.proof,
-                        },
-                    ));
+                Stage::Delay { .. } => {
+                    // Legacy HashDelay stand-in removed (D-505); threshold VRF seeds supply entropy.
                 }
                 _ => {}
             }

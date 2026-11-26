@@ -18,6 +18,7 @@ use mine_node::{
 fn sim() -> Sim {
     mine_node::local::tune(Tuning {
         hour_ms: Some(10_000),
+        house_mine: Some(35_000_000),
         ..Tuning::default()
     });
     let mut sim = Sim::new(Local {
@@ -191,7 +192,7 @@ fn a_ridge_round_rolls_by_the_player_credits_c_per_working_roll_and_settles_by_i
         }
         // Settled: by the table's returns, its record's outcome the events then SETTLE.
         assert!(!sim.chain.kernel.house_rounds.contains_key(&id));
-        let record = sim.chain.houses.recent(&who)[0].clone();
+        let record = sim.chain.houses.settled_records(&who)[0].clone();
         assert_eq!(record.id, id);
         assert_eq!(record.outcome.last(), Some(&SETTLE));
         let t = craps::replay(&list, &record.outcome[..record.outcome.len() - 1]).unwrap();
@@ -206,9 +207,11 @@ fn a_ridge_round_rolls_by_the_player_credits_c_per_working_roll_and_settles_by_i
         // The account's EDGE carries its 10^-18 remainders from round to round: a round issues its
         // whole units, and one more when the carry passes a unit.
         let c = credited(&list, &t.events).0;
+        let cap = mine_kernel::num::part(stake, 99);
+        let eff_c = c.min(cap);
         assert!(
-            record.edge == c || record.edge == c + 1,
-            "EDGE is the C of every roll, exactly: {} for {c}",
+            record.edge == eff_c || (eff_c == c && record.edge == c + 1),
+            "EDGE is the capped C: {} for {eff_c}",
             record.edge
         );
         played += 1;
@@ -264,7 +267,7 @@ fn a_round_whose_last_bet_comes_down_settles_at_once_and_a_wrong_choice_is_refus
             sim.block(200, vec![]);
         }
         assert!(sim.chain.houses.round(id).is_none());
-        let record = sim.chain.houses.recent(&who)[0].clone();
+        let record = sim.chain.houses.settled_records(&who)[0].clone();
         assert_eq!(record.returns, vec![11 * MINE]);
         assert!(
             record.edge.abs_diff(11 * MINE / 132) <= 1,
@@ -328,7 +331,7 @@ fn next_on_a_middle_total_and_the_bonus_bets_ride_a_hand_through_the_node() {
             );
             assert_eq!(send(&mut sim, &player, act(id, step, ROLL)), "");
         }
-        let record = sim.chain.houses.recent(&who)[0].clone();
+        let record = sim.chain.houses.settled_records(&who)[0].clone();
         assert_eq!(record.id, id);
         let t = craps::replay(&list, &record.outcome[..record.outcome.len() - 1]).unwrap();
         assert_eq!(record.returns, t.returns().unwrap());
@@ -340,9 +343,11 @@ fn next_on_a_middle_total_and_the_bonus_bets_ride_a_hand_through_the_node() {
             "the balance moves by the net"
         );
         let c = credited(&list, &t.events).0;
+        let cap = mine_kernel::num::part(staked, 99);
+        let eff_c = c.min(cap);
         assert!(
-            record.edge == c || record.edge == c + 1,
-            "EDGE {} for {c}",
+            record.edge == eff_c || (eff_c == c && record.edge == c + 1),
+            "EDGE {} for {eff_c}",
             record.edge
         );
     }
@@ -452,9 +457,12 @@ fn new_total_bets_play_whole_hands_with_proven_roll_history() {
                 assert_eq!(send(&mut sim, &player, act(id, step, ROLL)), "");
             }
         }
-        let leaf = proven_leaf(&sim, mine_house::state::recent_key(&who));
-        let records = mine_house::state::decode_records(&leaf).unwrap();
-        let record = &records[0];
+        assert!(sim
+            .chain
+            .prove(&mine_node::exec::house_key(&mine_house::state::recent_key(&who)))
+            .0
+            .is_none());
+        let record = &sim.chain.houses.settled_records(&who)[0];
         assert_eq!(record.id, id);
         assert_eq!(record.bets, list);
         assert!(record.outcome.starts_with(&earlier));
@@ -467,7 +475,9 @@ fn new_total_bets_play_whole_hands_with_proven_roll_history() {
             before - stake + record.returns.iter().sum::<u128>()
         );
         let cost = credited(&list, &table.events).0;
-        assert!(record.edge == cost || record.edge == cost + 1);
+        let cap = mine_kernel::num::part(stake, 99);
+        let eff_cost = cost.min(cap);
+        assert!(record.edge == eff_cost || (eff_cost == cost && record.edge == cost + 1));
     }
     assert!(longest > 1, "a hand had more than one roll");
     assert!(odds_taken > 0, "a contract took odds");
@@ -509,7 +519,7 @@ fn prebooked_come_and_dont_come_take_odds_after_their_points_through_the_node() 
                 assert_eq!(send(&mut sim, &player, act(id, step, ROLL)), "");
             }
         }
-        let record = &sim.chain.houses.recent(&who)[0];
+        let record = &sim.chain.houses.settled_records(&who)[0];
         assert_eq!(record.id, id);
         assert_eq!(game_returns(&list, &record.outcome), record.returns);
         assert_eq!(

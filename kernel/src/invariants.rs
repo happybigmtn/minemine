@@ -96,6 +96,12 @@ pub enum Breach {
     Art(&'static str),
     /// Drop-token spot markets (docs/build/TRADE-SPOT-MARKETS.md; `spot.rs`): which of S1–S7 does not hold.
     Spot(&'static str),
+    /// Multi-asset external balances, bridge supply accounting, or loss-claim bounds (D-505).
+    Assets(&'static str),
+    /// Unified vote-escrow staking (`staking.rs`, D-495): conservation, lock monotonicity, or zero-burn breach.
+    VeStaking(&'static str),
+    /// 4-Phase Drop Graduation state machine (`graduation.rs`): escrow, commit, or clearing breach.
+    Graduation(&'static str),
 }
 
 /// All MINE the state holds, wherever it is.
@@ -141,9 +147,9 @@ pub fn total_mine(s: &State) -> Amount {
     for ob in s.fwd_obligations.values() {
         total = add(total, ob.margin);
     }
-    // House cash, every open book's locked stake, and what the index committed to holders and
-    // they have not yet claimed.
-    total = add(total, s.house.cash);
+    // House cash (+ side_bucket), every open book's locked stake, and what the index committed
+    // to holders and they have not yet claimed.
+    total = add(total, add(s.house.cash, s.house.side_bucket));
     total = add(
         total,
         s.house.committed - s.house.claimed.min(s.house.committed),
@@ -160,13 +166,41 @@ pub fn total_mine(s: &State) -> Amount {
     // (docs/build/BUSINESS-POOL.md section 2.3). The queue's debt is a liability, not cash, and
     // stays out, as the house queue's does.
     for p in s.biz_pools.values() {
-        total = add(total, p.backing);
+        total = add(total, add(p.backing, p.side_bucket));
         total = add(total, p.claims_unpaid);
         total = add(total, p.committed - p.claimed.min(p.committed));
         total = add(total, p.payables_unpaid);
     }
     for o in s.biz_obligations.values() {
         total = add(total, o.locked);
+    }
+    for market in s.meme_markets.values() {
+        total = add(total, market.curve.mine_reserve);
+        total = add(total, add(market.product_fees, market.mine_fees));
+    }
+    for o in &s.meme_batch {
+        if o.side == crate::types::Side::Buy {
+            total = add(total, o.amount);
+        }
+    }
+    for auction in s.meme_auctions.values() {
+        total = add(total, auction.high_bid);
+    }
+    for market in s.meme_tickers.values() {
+        total = add(total, market.curve.mine_reserve);
+        total = add(total, add(market.product_fees, market.mine_fees));
+    }
+    for o in &s.meme_ticker_batch {
+        if o.side == crate::types::Side::Buy {
+            total = add(total, o.amount);
+        }
+    }
+    // Refundable storage deposits and validator MINE bonds (D-505).
+    for dep in s.storage_deposits.values() {
+        total = add(total, dep.deposit);
+    }
+    for bond in s.validator_bonds.values() {
+        total = add(total, bond.mine_bond);
     }
     // Curated ART bonding-curve reserves and any in-block ART batch escrows (A5).
     for r in s.art_releases.values() {
@@ -178,9 +212,10 @@ pub fn total_mine(s: &State) -> Amount {
     for o in &s.art_buy_batch {
         total = add(total, o.max_price);
     }
-    // Drop-token spot pools: AMM MINE reserves, resting MINE limit orders, and in-flight MINE batch orders.
+    // Drop-token spot pools: AMM MINE reserves, LP reward reserves, resting MINE limits, and batch.
     for pool in s.spot_pools.values() {
         total = add(total, pool.mine_reserve);
+        total = add(total, pool.lp_reward_reserve);
     }
     for lim in s.spot_limits.values() {
         if lim.side == crate::types::SpotSide::SellMine {
@@ -194,6 +229,30 @@ pub fn total_mine(s: &State) -> Amount {
             total = add(total, o.amount);
         }
     }
+    if let Some(mine_ve) = s.ve_pools.get(&crate::types::StakeToken::Mine) {
+        total = add(total, mine_ve.total_locked);
+    }
+    for vp in s.ve_pools.values() {
+        total = add(total, vp.pending_fees);
+        total = add(total, vp.settled_fees - vp.claimed_fees.min(vp.settled_fees));
+        total = add(total, vp.stream_reservoir);
+    }
+    // Shared protocol quoting vault: maker rebate escrow, HIP-2 SPOT ladder bid escrows, external
+    // maker SPOT quote bid escrows, and ODDS v1 collateral & resting Buy order escrows.
+    total = add(total, s.quoting_vault.maker_rebate_pool);
+    for ladder in s.spot_ladders.values() {
+        total = add(total, ladder.bid_mine_escrow);
+    }
+    for quote in s.spot_quotes.values() {
+        total = add(total, quote.bid_mine);
+    }
+    for market in s.odds_markets.values() {
+        total = add(total, market.collateral_escrow);
+    }
+    for order in s.odds_orders.values() {
+        total = add(total, order.escrowed_mine);
+    }
+    total = add(total, crate::graduation::total_escrowed_mine(s));
     add(
         add(total, add(s.pool.mine, s.bank.mine)),
         add(s.revenue.mine_today, s.revenue.mine_closed),
@@ -276,7 +335,7 @@ fn check_house(s: &State) -> Result<(), Breach> {
         return bad("a book names a shared round that is not open");
     }
     crate::house::as_vault(bank)
-        .check_invariants(&s.house_queue, open)
+        .check_invariants_papertrade(&crate::house::papertrade_state(bank), &s.house_queue, open)
         .map_err(Breach::House)?;
     if bank.status == crate::vault::VaultStatus::Retired && !s.house_rounds.is_empty() {
         return bad("a retired house still has open rounds");
@@ -303,10 +362,19 @@ fn check_house(s: &State) -> Result<(), Breach> {
     }
     let pending = s.house_pending.values().fold(0, |a: Amount, b| add(a, *b));
     let spot_edge = crate::spot::escrowed_tokens(s, crate::types::SpotAsset::Edge);
-    if add(add(bank.supply, pending), spot_edge) != bank.issued
-        || s.house_pending.keys().any(|day| day + 1 < bank.closed)
+    let ve_edge = s
+        .ve_pools
+        .get(&crate::types::StakeToken::Edge)
+        .map_or(0, |vp| vp.total_locked);
+    let grad_edge =
+        crate::graduation::escrowed_and_burned_tokens(s, crate::types::SpotAsset::Edge);
+    if add(
+        add(add(add(bank.supply, pending), spot_edge), ve_edge),
+        grad_edge,
+    ) != bank.issued
+        || s.house_pending.keys().any(|day| *day < bank.activated_through_day)
     {
-        return bad("EDGE issued is not the eligible supply, pending, and spot custody");
+        return bad("EDGE issued is not the eligible supply, pending, spot custody, and ve custody");
     }
     check_pools(s)?;
     check_hearth(s)
@@ -335,10 +403,10 @@ fn check_biz(s: &State) -> Result<(), Breach> {
         // C1.
         if add(
             add(
-                add(p.backing, p.claims_unpaid),
+                add(add(p.backing, p.side_bucket), p.claims_unpaid),
                 add(p.committed, p.payables_unpaid),
             ),
-            p.paid,
+            add(add(p.paid, p.burned), p.routed),
         ) != add(add(p.allocation, p.won), p.payables_in)
         {
             return bad("a pool's compartments are not its ledger identity");
@@ -385,8 +453,12 @@ fn check_biz(s: &State) -> Result<(), Breach> {
             }
             debt = add(debt, q.owed);
         }
-        if debt != p.queue_debt || (debt > 0 && p.backing > 0) {
+        if debt != p.queue_debt || (debt > 0 && (p.backing > 0 || p.side_bucket > 0)) {
             return bad("the queue's debt is not its entries', or backing waits beside it");
+        }
+        let tracked = crate::vault::tracked_lp(p.backing, p.side_bucket, p.queue_debt);
+        if (tracked < 0) != p.insolvent_since_ms.is_some() {
+            return bad("pool insolvency clock disagrees with signed tracked_lp");
         }
         // C7.
         let mut exposure: Amount = 0;
@@ -412,7 +484,13 @@ fn check_biz(s: &State) -> Result<(), Breach> {
             if bb != b {
                 continue;
             }
-            let a = crate::biz::settled(held, p.index, &s.biz_closes, *b);
+            let a = crate::biz::settled_with_cutoff(
+                held,
+                p.index,
+                &s.biz_closes,
+                *b,
+                crate::biz::activation_cutoff(&s.params, p),
+            );
             eligible = add(eligible, a.eligible);
             accrued = add(accrued, a.accrued);
             fracs = fracs.saturating_add(a.accrued_frac);
@@ -434,8 +512,17 @@ fn check_biz(s: &State) -> Result<(), Breach> {
             buckets = add(buckets, *units);
         }
         let spot_biz = crate::spot::escrowed_tokens(s, crate::types::SpotAsset::Biz(*b));
+        let ve_biz = crate::types::StakeToken::from_business(*b)
+            .filter(|t| t.business_id() == Some(*b) || *b == crate::types::business_ids::MEME)
+            .and_then(|t| s.ve_pools.get(&t))
+            .map_or(0, |vp| vp.total_locked);
+        let grad_biz =
+            crate::graduation::escrowed_and_burned_tokens(s, crate::types::SpotAsset::Biz(*b));
         if !pending.is_empty()
-            || add(add(eligible, buckets), spot_biz) != p.issued
+            || add(
+                add(add(add(eligible, buckets), spot_biz), ve_biz),
+                grad_biz,
+            ) != p.issued
             || eligible != p.supply
         {
             return bad("units issued are not the eligible supply and what is pending");
@@ -477,16 +564,66 @@ fn check_biz(s: &State) -> Result<(), Breach> {
     Ok(())
 }
 
-/// Curated ART single-state invariants (`ART-VERTICAL.md` §4.2, `art.rs`):
+/// Multi-asset external balance, bridge supply, and D-497 loss-claim cap invariants (D-505).
+///
+/// Checks:
+/// - No zero-balance entry exists in `State::external_balances`.
+/// - `sum(external_balances[(_, AssetId::USDC)]) == bridge.total_minted - bridge.total_burned`.
+/// - `bridge.total_minted <= bridge.mint_cap`.
+/// - If `loss_claim` is active, `claimed_total <= pool_cap`.
+pub fn check_assets(s: &State) -> Result<(), Breach> {
+    let mut usdc_sum: Amount = 0;
+    for (&(_, asset), &bal) in &s.external_balances {
+        if bal == 0 {
+            return Err(Breach::Assets(
+                "external_balances contains a zero-balance entry",
+            ));
+        }
+        if asset == crate::types::AssetId::USDC {
+            usdc_sum = add(usdc_sum, bal);
+        }
+    }
+    let Some(net_usdc) = s.bridge.total_minted.checked_sub(s.bridge.total_burned) else {
+        return Err(Breach::Assets("bridge.total_burned exceeds total_minted"));
+    };
+    if usdc_sum != net_usdc {
+        return Err(Breach::Assets(
+            "sum(external_balances[USDC]) disagrees with bridge.total_minted - total_burned",
+        ));
+    }
+    if s.bridge.total_minted > s.bridge.mint_cap {
+        return Err(Breach::Assets("bridge.total_minted exceeds bridge.mint_cap"));
+    }
+    if let Some(cfg) = s.loss_claim {
+        if cfg.claimed_total > cfg.pool_cap {
+            return Err(Breach::Assets("loss_claim.claimed_total exceeds pool_cap"));
+        }
+    }
+    if let Some(cfg) = s.season1_points {
+        let ceiling = crate::apply::season1_release_ceiling(cfg.pool_cap, cfg.launch_ms, s.time_ms);
+        if cfg.claimed_total > cfg.pool_cap
+            || cfg.claimed_total > ceiling
+            || cfg.pool_cap > s.params.season1_points_mine
+        {
+            return Err(Breach::Assets(
+                "season1_points.claimed_total exceeds pool_cap or linear 365-day ceiling",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Curated ART single-state invariants (`ART-VERTICAL.md` §4.2, `art.rs`, D-505b):
 ///
 /// - A1: for every release, `release.reserve == Σ_{i=0}^{active_supply-1} P(i)` identically.
 /// - A2: `active_supply <= max_active`, `active_supply <= next_serial <= max_mints`, and
-///   `active_supply == count(tokens in release where !burned)`.
-/// - A3: burned tombstones are never listed and carry zero ask price and ask fee.
-/// - A4: every `(release_id, serial)` references an existing release, matches its key, and forms a
-///   bijection with `1..=release.next_serial`.
+///   `active_supply == count(live tokens in release)`.
+/// - A3: permanently burned serials are compacted into `art_burn_bitmap` (1 bit/serial) and removed
+///   from `art_tokens`.
+/// - A4: every live `(release_id, serial)` in `art_tokens` plus every set bit in `art_burn_bitmap`
+///   is disjoint and forms a bijection with `1..=release.next_serial`.
 /// - A5 (batch cleanliness): in-block ART mint/burn/buy batches are empty between blocks.
-/// - A6: every release fee schedule satisfies `artist_bps <= total_bps <= 10_000` (0% studio cut).
+/// - A6: every release fee schedule satisfies `artist_bps <= total_bps <= 10_000`.
 /// - A8 (zero-dilution): when the ART Business Pool (`BusinessId(4)`) runs with `1:1`
 ///   `AttributedRevenue` issuance, `pool.issued == pool.won`.
 pub fn check_art(s: &State) -> Result<(), Breach> {
@@ -494,8 +631,9 @@ pub fn check_art(s: &State) -> Result<(), Breach> {
     if !s.art_mint_batch.is_empty() || !s.art_burn_batch.is_empty() || !s.art_buy_batch.is_empty() {
         return bad("A5: an ART batch queue was not cleared at the end of the block");
     }
-    // Count live and total tokens per release while checking A3, A4, and commit-reveal (`AUD-03`).
-    let mut counts: BTreeMap<u32, (u32, u32)> = BTreeMap::new();
+    // Count live tokens per release while checking A3, A4, and commit-reveal (`AUD-03`).
+    let mut live_counts: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut burned_counts: BTreeMap<u32, u32> = BTreeMap::new();
     let mut expected_unrevealed: std::collections::BTreeSet<(u64, u32, u32)> =
         std::collections::BTreeSet::new();
     for (&(rel_id, serial), tok) in &s.art_tokens {
@@ -509,24 +647,66 @@ pub fn check_art(s: &State) -> Result<(), Breach> {
         {
             return bad("A4: an ART token key disagrees with its leaf or exceeds next_serial");
         }
+        if tok.burned || crate::art::art_is_burned(s, rel_id, serial) {
+            return bad("A3: a burned ART token still exists in art_tokens");
+        }
         if tok.reveal_height <= tok.mint_height {
             return bad("AUD-03: an ART token has reveal_height <= mint_height");
         }
-        if !tok.revealed && (tok.seed != [0u8; 32] || tok.burned || tok.listed) {
+        if tok.ask_mode > crate::art::ASK_MODE_CURVE_PLUS {
+            return bad("A4: an ART token has an unknown ask_mode");
+        }
+        if !tok.revealed && (tok.seed != [0u8; 32] || tok.listed) {
             return bad(
-                "AUD-03: an unrevealed ART token has a non-zero seed, is burned, or is listed",
+                "AUD-03: an unrevealed ART token has a non-zero seed or is listed",
             );
         }
-        if tok.burned && (tok.listed || tok.ask_price != 0 || tok.ask_fee_bps != 0) {
-            return bad("A3: a burned ART tombstone is listed or carries a nonzero ask");
+        if !tok.listed
+            && (tok.ask_mode != crate::art::ASK_MODE_FIXED
+                || tok.ask_price != 0
+                || tok.ask_fee_bps != 0)
+        {
+            return bad("A4: an unlisted ART token carries residual ask fields");
         }
-        if !tok.revealed && !tok.burned {
+        if tok.listed && tok.ask_mode == crate::art::ASK_MODE_FIXED && tok.ask_price == 0 {
+            return bad("A4: a fixed-price ART listing has zero ask_price");
+        }
+        if !tok.revealed {
             expected_unrevealed.insert((tok.reveal_height, rel_id, serial));
         }
-        let entry = counts.entry(rel_id).or_insert((0, 0));
-        entry.0 += 1;
-        if !tok.burned {
-            entry.1 += 1;
+        *live_counts.entry(rel_id).or_insert(0) += 1;
+    }
+    // Check compact 1-bit-per-serial burn bitmap (D-505b).
+    for (&(rel_id, word_idx), word) in &s.art_burn_bitmap {
+        let Some(rel) = s.art_releases.get(&rel_id) else {
+            return bad("A4: an ART burn bitmap word names a release that does not exist");
+        };
+        if *word == [0u8; 32] {
+            return bad("A3: an ART burn bitmap contains an all-zero word");
+        }
+        for (byte_i, &b) in word.iter().enumerate() {
+            if b == 0 {
+                continue;
+            }
+            for bit in 0..8u32 {
+                if (b & (1u8 << bit)) != 0 {
+                    let Some(serial) = word_idx
+                        .checked_mul(256)
+                        .and_then(|v| v.checked_add((byte_i as u32) * 8 + bit + 1))
+                    else {
+                        return bad("A4: ART burn bitmap serial overflow");
+                    };
+                    if serial == 0
+                        || serial > rel.next_serial
+                        || s.art_tokens.contains_key(&(rel_id, serial))
+                    {
+                        return bad(
+                            "A4: ART burn bitmap bit exceeds next_serial or collides with live token",
+                        );
+                    }
+                    *burned_counts.entry(rel_id).or_insert(0) += 1;
+                }
+            }
         }
     }
     if s.art_unrevealed.len() != expected_unrevealed.len()
@@ -545,14 +725,20 @@ pub fn check_art(s: &State) -> Result<(), Breach> {
         if crate::art::validate_release(rel).is_err() {
             return bad("A6: an ART release has invalid curve or fee schedule parameters");
         }
-        // A1: Exact curve reserve conservation.
-        if crate::art::reserve_at(rel, rel.active_supply) != Some(rel.reserve) {
-            return bad("A1: release reserve does not equal exact curve integral");
+        // A1 (V4.2 R8): exact backing solvency `reserve == curve_reserve + surplus_pool` and
+        // `0` stranded on empty release (`active_supply == 0 => reserve == 0 && surplus_pool == 0`).
+        let min_reserve = crate::art::reserve_at(rel, rel.active_supply);
+        if min_reserve.is_none_or(|r| add(r, rel.surplus_pool) != rel.reserve) {
+            return bad("A1: release reserve does not equal curve integral plus surplus_pool");
         }
-        // A2 & A4: Supply bounds and bijection with `1..=next_serial`.
-        let (total_tokens, live_tokens) = counts.get(&rel_id).copied().unwrap_or((0, 0));
-        if total_tokens != rel.next_serial {
-            return bad("A4: ART token count does not equal next_serial");
+        if rel.active_supply == 0 && (rel.surplus_pool != 0 || rel.reserve != 0) {
+            return bad("A1: empty release retains stranded surplus or reserve");
+        }
+        // A2 & A4: Supply bounds and bijection of live + burned bits with `1..=next_serial`.
+        let live_tokens = live_counts.get(&rel_id).copied().unwrap_or(0);
+        let burned_tokens = burned_counts.get(&rel_id).copied().unwrap_or(0);
+        if live_tokens.saturating_add(burned_tokens) != rel.next_serial {
+            return bad("A4: ART live + burned token count does not equal next_serial");
         }
         if rel.active_supply > rel.max_active
             || rel.active_supply > rel.next_serial
@@ -617,12 +803,22 @@ pub fn check_art(s: &State) -> Result<(), Breach> {
     // it identically whenever settlement issuance is active (`timing != AtAccept`).
     if let Some(pool) = s.biz_pools.get(&crate::art::ART_BUSINESS_ID) {
         let r = pool.manifest.issuance_rule;
+        let day0_seeded = if s.params.spot_genesis_pool_mine > 0 {
+            s.params.spot_genesis_pool_mine.saturating_mul(2)
+        } else {
+            0
+        };
+        let fee_issued = pool.issued.saturating_sub(day0_seeded);
         if pool.manifest.policy_version == 1
             && r.basis == crate::biz::IssuanceBasis::AttributedRevenue
             && r.rate.num == r.rate.den
             && r.rate.den > 0
-            && (pool.issued > pool.won
-                || (r.timing != crate::biz::IssuanceTiming::AtAccept && pool.issued != pool.won))
+            && (pool.issued < day0_seeded
+                || fee_issued > pool.won
+                || (s.params.fee_mint_twap_bps == 0
+                    && s.params.daily_fee_mint_cap_per_account == 0
+                    && r.timing != crate::biz::IssuanceTiming::AtAccept
+                    && fee_issued != pool.won))
         {
             return bad("A8: ART pool units issued diverged from cumulative pool_fee won");
         }
@@ -661,7 +857,10 @@ fn check_art_block(before: &State, after: &State, effects: &[Effect]) -> Result<
     }
     for (&key, was) in &before.art_tokens {
         let Some(now) = after.art_tokens.get(&key) else {
-            return bad("A4: an ART token vanished");
+            if !crate::art::art_is_burned(after, key.0, key.1) {
+                return bad("A4: an ART token vanished without being recorded in art_burn_bitmap");
+            }
+            continue;
         };
         if now.release_id != was.release_id
             || now.serial != was.serial
@@ -673,14 +872,15 @@ fn check_art_block(before: &State, after: &State, effects: &[Effect]) -> Result<
         {
             return bad("A3: immutable ART token provenance changed");
         }
-        if was.burned
-            && (!now.burned
-                || now.owner != was.owner
-                || now.burn_height != was.burn_height
-                || now.burn_payout != was.burn_payout
-                || now.listed)
-        {
-            return bad("A3: a burned ART tombstone was revived or mutated");
+    }
+    for (&wkey, &was_word) in &before.art_burn_bitmap {
+        let Some(&now_word) = after.art_burn_bitmap.get(&wkey) else {
+            return bad("A3: an ART burn bitmap word vanished");
+        };
+        for i in 0..32 {
+            if (now_word[i] & was_word[i]) != was_word[i] {
+                return bad("A3: a burned ART bit was cleared");
+            }
         }
     }
     for (&dep_id, was) in &before.art_dependencies {
@@ -782,11 +982,15 @@ fn check_art_block(before: &State, after: &State, effects: &[Effect]) -> Result<
                 total_fee,
                 artist_fee,
                 pool_fee,
+                mine_staker_fee,
                 seller_proceeds,
                 ..
             } => {
-                if add(*artist_fee, *pool_fee) != *total_fee
+                let protocol_fee = total_fee.saturating_sub(*artist_fee);
+                if add(add(*artist_fee, *pool_fee), *mine_staker_fee) != *total_fee
                     || add(*seller_proceeds, *total_fee) != *clearing_price
+                    || *mine_staker_fee != protocol_fee / 2
+                    || *pool_fee != protocol_fee - *mine_staker_fee
                 {
                     return bad("A6: ArtSold fee partition or seller_proceeds mismatch");
                 }
@@ -1143,6 +1347,49 @@ fn check_perp(s: &State) -> Result<(), Breach> {
     Ok(())
 }
 
+/// Unified vote-escrow and zero-burn invariants (D-495).
+fn check_ve_staking(s: &State) -> Result<(), Breach> {
+    let bad = |what: &'static str| Err(Breach::VeStaking(what));
+    if s.params.fee_router_enabled && s.supply.burned != 0 {
+        return bad("MINE burned while D-495 zero-burn fee router is enabled");
+    }
+    if s.params.fee_router_enabled && (s.revenue.mine_today != 0 || s.revenue.mine_closed != 0) {
+        return bad("legacy revenue.mine_today/mine_closed nonzero while D-495 fee router is enabled");
+    }
+    let mut locked_sums: BTreeMap<crate::types::StakeToken, Amount> = BTreeMap::new();
+    let mut claim_sums: BTreeMap<crate::types::StakeToken, Amount> = BTreeMap::new();
+    for ((token, who), lock) in &s.ve_locks {
+        if lock.amount == 0
+            || s.is_service_key(who)
+            || (s.is_project_key(who) && !s.custody.contains_key(who))
+        {
+            return bad("empty vote-escrow lock or non-custody project key lock");
+        }
+        let l = locked_sums.entry(*token).or_insert(0);
+        *l = add(*l, lock.amount);
+        let c = claim_sums.entry(*token).or_insert(0);
+        *c = add(*c, lock.claimable_mine);
+    }
+    for (token, pool) in &s.ve_pools {
+        if pool.claimed_fees > pool.materialized_fees {
+            return bad("ve pool claimed_fees exceeds materialized_fees");
+        }
+        if pool.materialized_fees > pool.settled_fees {
+            return bad("ve pool materialized_fees exceeds settled_fees");
+        }
+        if locked_sums.remove(token).unwrap_or(0) != pool.total_locked {
+            return bad("ve pool total_locked disagrees with lock leaves");
+        }
+        if claim_sums.remove(token).unwrap_or(0) != pool.materialized_fees - pool.claimed_fees {
+            return bad("ve pool unclaimed materialized fees disagree with lock claimable balances");
+        }
+    }
+    if !locked_sums.is_empty() || !claim_sums.is_empty() {
+        return bad("ve lock exists without matching ve pool");
+    }
+    Ok(())
+}
+
 /// The invariants that hold of a single state.
 pub fn check_state(s: &State) -> Result<(), Breach> {
     let p = &s.params;
@@ -1155,6 +1402,42 @@ pub fn check_state(s: &State) -> Result<(), Breach> {
     check_biz(s)?;
     check_perp(s)?;
     check_art(s)?;
+    check_assets(s)?;
+    check_ve_staking(s)?;
+    if !s.meme_batch.is_empty() || !s.meme_ticker_batch.is_empty() {
+        return Err(Breach::Batch);
+    }
+    check_quoting_vault(s)?;
+    check_odds_book(s)?;
+    if !crate::meme_curve::valid(s) {
+        return Err(Breach::Unruly);
+    }
+    // Verify `spot_limit_index` matches `spot_limits` exactly (D-505).
+    if s.spot_limit_index.len() != s.spot_limits.len()
+        || !s
+            .spot_limits
+            .iter()
+            .all(|((asset, who), lim)| s.spot_limit_index.contains(&(*asset, lim.side, lim.price_key, *who)))
+    {
+        return Err(Breach::Spot("spot_limit_index disagrees with spot_limits"));
+    }
+    // Verify `spot_lp_maturities` matches pending entries in `spot_lp_rewards` exactly (`FR24-035`).
+    let pending_lp_count = s
+        .spot_lp_rewards
+        .iter()
+        .filter(|(_, r)| r.pending_shares > 0)
+        .count();
+    if s.spot_lp_maturities.len() != pending_lp_count
+        || !s.spot_lp_rewards.iter().all(|((asset, who), rew)| {
+            rew.pending_shares == 0
+                || s.spot_lp_maturities
+                    .contains(&(*asset, rew.pending_eligible_epoch, *who))
+        })
+    {
+        return Err(Breach::Spot(
+            "spot_lp_maturities disagrees with spot_lp_rewards",
+        ));
+    }
     // 1. Never more than all MINE: `all_mine` beside the EDGE house's allocation is one billion
     // (GDD 9.1, D-304 revised + D-307).
     if issued > p.all_mine + p.house.allocation
@@ -1163,41 +1446,55 @@ pub fn check_state(s: &State) -> Result<(), Breach> {
                 + p.perp_house_mine
                 + p.spot_liquidity_mine
                 + p.mm_guard_mine
+                + p.bots_genesis_mine
+                + p.treasury_genesis_mine
+                + p.spot_genesis_total_mine()
+                + p.grad_treasury_mine
                 + p.house.allocation
                 + p.investors_mine
                 + p.team_mine
+                + p.loss_claim_mine
+                + p.season1_points_mine
+                + p.faucet_reserve
     {
         return Err(Breach::Supply { held, issued });
     }
-    // 2 and 15. The mined total never passes its cap, counting what has landed and is not yet
-    // final; the treasury's credit equals what was mined by work, and nothing else.
+    // 2 and 15. The mined total never passes its effective cap.
     let landed_or_mined = add(
         add(s.supply.mined, s.supply.unchecked),
         add(s.supply.owed, s.mining.pending),
     );
-    if landed_or_mined > p.mined_cap || s.supply.treasury_credit != s.supply.mined {
-        return Err(Breach::Schedule);
-    }
-    // D-304 revised lockstep vesting: investors and team vest in exact lockstep with checked
-    // public mining (`floor(total * supply.mined / mined_cap)`). Neither group may ever vest
-    // ahead of the public curve (zero insider lead), and whenever a group's genesis share is
-    // intact its vested balance equals the curve target exactly (zero rounding drift).
-    if p.mined_cap > 0 {
-        let inv_target = mul_div(p.investors_mine, s.supply.mined, p.mined_cap);
-        let team_target = mul_div(p.team_mine, s.supply.mined, p.mined_cap);
-        let inv_vested = s.rule_balance(RuleAccount::InvestorsVested);
-        let team_vested = s.rule_balance(RuleAccount::TeamVested);
-        let inv_total = add(s.rule_balance(RuleAccount::Investors), inv_vested);
-        let team_total = add(s.rule_balance(RuleAccount::Team), team_vested);
-        if inv_vested > inv_target
-            || team_vested > team_target
-            || inv_total > p.investors_mine
-            || team_total > p.team_mine
-            || (inv_total == p.investors_mine && inv_vested != inv_target)
-            || (team_total == p.team_mine && team_vested != team_target)
+    if p.treasury_equal_credit {
+        let credit_room = p.mined_cap - p.faucet_reserve;
+        if landed_or_mined > p.mined_cap
+            || s.supply.treasury_credit != s.supply.mined.min(credit_room)
         {
             return Err(Breach::Schedule);
         }
+    } else if landed_or_mined > p.effective_mined_cap() || s.supply.treasury_credit != 0 {
+        return Err(Breach::Schedule);
+    }
+    // D-486 issuance-linked release: investors and team vest in exact lockstep with checked
+    // public mining (`floor(total * supply.mined / effective_mined_cap)`).
+    let vest_cap = p.effective_mined_cap();
+    if vest_cap > 0 {
+        let inv_target = mul_div(p.investors_mine, s.supply.mined, vest_cap);
+        let team_target = mul_div(p.team_mine, s.supply.mined, vest_cap);
+        let inv_vested = s.rule_balance(RuleAccount::InvestorsVested);
+        let team_vested = s.rule_balance(RuleAccount::TeamVested);
+        let inv_locked = s.rule_balance(RuleAccount::Investors);
+        let team_locked = s.rule_balance(RuleAccount::Team);
+        if s.investors_vested_total != inv_target
+            || s.team_vested_total != team_target
+            || add(inv_locked, s.investors_vested_total) > p.investors_mine
+            || add(team_locked, s.team_vested_total) > p.team_mine
+            || inv_vested > s.investors_vested_total
+            || team_vested > s.team_vested_total
+        {
+            return Err(Breach::Schedule);
+        }
+    } else if s.investors_vested_total != 0 || s.team_vested_total != 0 {
+        return Err(Breach::Schedule);
     }
     // 3. Provisional shares: what the supply counts as unchecked, owed and waiting is exactly
     // what the hours not yet final hold; an account's count of open hours is exact; it has in
@@ -1341,8 +1638,67 @@ pub fn check_state(s: &State) -> Result<(), Breach> {
         }
     }
     check_spot(s)?;
+    check_graduation(s)?;
     check_mm_guard(s)?;
     check_keys(s)
+}
+
+/// 4-Phase Drop Graduation invariants (`graduation.rs`): escrow, commit counts, and stage consistency.
+fn check_graduation(s: &State) -> Result<(), Breach> {
+    let bad = |what: &'static str| Err(Breach::Graduation(what));
+    if !s.params.drop_graduation_enabled {
+        if !s.drop_graduations.is_empty() || !s.grad_commits.is_empty() {
+            return bad("graduation state present while disabled");
+        }
+        return Ok(());
+    }
+    let mut commit_sums: BTreeMap<crate::types::SpotAsset, (u32, Amount)> = BTreeMap::new();
+    for ((asset, _), rec) in &s.grad_commits {
+        if rec.locked_qty == 0 || !s.drop_graduations.contains_key(asset) {
+            return bad("zero or orphan graduation commit");
+        }
+        let entry = commit_sums.entry(*asset).or_insert((0, 0));
+        entry.0 = entry.0.saturating_add(1);
+        entry.1 = add(entry.1, rec.locked_qty);
+    }
+    for (asset, grad) in &s.drop_graduations {
+        let (cnt, esc_sum) = commit_sums.remove(asset).unwrap_or((0, 0));
+        if cnt != grad.commit_count || esc_sum != grad.escrowed_drop {
+            return bad("graduation commit count or escrowed_drop mismatch");
+        }
+        if grad.grad_escrow_mine > grad.auction_budget {
+            return bad("grad_escrow_mine exceeds auction_budget");
+        }
+        match grad.stage {
+            crate::graduation::GradStage::EarnOnly => {
+                if cnt != 0 || esc_sum != 0 {
+                    return bad("EarnOnly drop retains auction commits");
+                }
+                if s.spot_pools.contains_key(asset) {
+                    return bad("SpotPool exists before graduation cleared");
+                }
+            }
+            crate::graduation::GradStage::AuctionCommit
+            | crate::graduation::GradStage::AuctionReveal => {
+                if s.spot_pools.contains_key(asset) {
+                    return bad("SpotPool exists before graduation cleared");
+                }
+            }
+            crate::graduation::GradStage::Graduated => {
+                if cnt != 0
+                    || esc_sum != 0
+                    || grad.grad_escrow_mine != 0
+                    || !s.spot_pools.contains_key(asset)
+                {
+                    return bad("Graduated drop invariant violated");
+                }
+            }
+        }
+    }
+    if !commit_sums.is_empty() {
+        return bad("orphan graduation commits");
+    }
+    Ok(())
 }
 
 /// Rule-bound market-maker rebalancing guard invariants (`mm_guard.rs`, D-307).
@@ -1418,10 +1774,120 @@ fn check_spot(s: &State) -> Result<(), Breach> {
                 "spot pool reserves must hold both assets when seeded or both zero when empty",
             ));
         }
+        let mut eligible_sum: u128 = 0;
+        for ((ra, who), rew) in &s.spot_lp_rewards {
+            if ra == asset {
+                let total_held = s.spot_lp.get(&(*ra, *who)).copied().unwrap_or(0);
+                if add(rew.eligible_shares, rew.pending_shares) > total_held {
+                    return Err(Breach::Spot("spot LP reward shares exceed LP balance"));
+                }
+                eligible_sum = add(eligible_sum, rew.eligible_shares);
+            }
+        }
+        if eligible_sum != pool.lp_eligible_shares {
+            return Err(Breach::Spot(
+                "spot pool lp_eligible_shares disagrees with spot_lp_rewards",
+            ));
+        }
     }
     for ((asset, _), lim) in &s.spot_limits {
         if lim.amount == 0 || lim.min_out == 0 || !s.spot_pools.contains_key(asset) {
             return Err(Breach::Spot("invalid or orphan spot limit order"));
+        }
+    }
+    Ok(())
+}
+
+/// Shared protocol quoting vault, HIP-2 SPOT ladder, and D-495 maker rebate cap invariants.
+fn check_quoting_vault(s: &State) -> Result<(), Breach> {
+    if s.quoting_vault.vault_fee_bps > crate::fee_split::MAX_VAULT_FEE_BPS
+        || s.quoting_vault.maker_rebate_bps > crate::fee_split::MAX_MAKER_REBATE_BPS
+    {
+        return Err(Breach::MmGuard(
+            "protocol vault fee or maker rebate share exceeds published ceiling",
+        ));
+    }
+    for vm in s.vault_markets.values() {
+        if vm.max_mine_inventory == 0
+            || vm.deployed_mine > vm.max_mine_inventory
+            || (vm.max_base_inventory > 0 && vm.base_inventory > vm.max_base_inventory)
+        {
+            return Err(Breach::MmGuard(
+                "protocol vault deployed inventory exceeds per-market cap",
+            ));
+        }
+    }
+    for ladder in s.spot_ladders.values() {
+        if ladder.active && ladder.refresh_ms < crate::quoting_vault::HIP2_MIN_REFRESH_MS {
+            return Err(Breach::Spot(
+                "HIP-2 SPOT ladder refresh interval below 3 seconds",
+            ));
+        }
+        let bids_mine = ladder
+            .bids
+            .iter()
+            .fold(0u128, |acc, r| add(acc, r.escrow_mine));
+        let asks_base = ladder
+            .asks
+            .iter()
+            .fold(0u128, |acc, r| add(acc, r.size_base));
+        if bids_mine > ladder.bid_mine_escrow || asks_base > ladder.ask_token_escrow {
+            return Err(Breach::Spot(
+                "HIP-2 SPOT ladder rungs exceed escrowed balances",
+            ));
+        }
+        if ladder.bid_mine_escrow == 0 && !ladder.bids.is_empty() {
+            return Err(Breach::Spot(
+                "HIP-2 SPOT ladder posted bids without quote MINE seed",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// ODDS v1 order book collateral and share conservation invariants.
+fn check_odds_book(s: &State) -> Result<(), Breach> {
+    for (&mid, m) in &s.odds_markets {
+        if m.id != mid || m.taker_fee_bps > crate::odds_book::MAX_ODDS_FEE_BPS {
+            return Err(Breach::Unruly);
+        }
+        if m.resolution.is_some() {
+            // No resting orders may remain after resolution.
+            if s.odds_orders.keys().any(|(om, _)| *om == mid) {
+                return Err(Breach::Unruly);
+            }
+            if m.vault_yes != 0 || m.vault_no != 0 {
+                return Err(Breach::Unruly);
+            }
+        } else {
+            // While open, Yes and No share totals across positions, resting sells, and vault match
+            // `open_interest`, and `collateral_escrow == open_interest`.
+            let mut yes_sum = m.vault_yes;
+            let mut no_sum = m.vault_no;
+            for ((pm, _), pos) in &s.odds_positions {
+                if *pm == mid {
+                    yes_sum = add(yes_sum, pos.yes_shares);
+                    no_sum = add(no_sum, pos.no_shares);
+                }
+            }
+            for ((om, _), ord) in &s.odds_orders {
+                if *om == mid && ord.side == crate::odds_book::OddsSide::Sell {
+                    match ord.outcome {
+                        crate::odds_book::OddsOutcome::Yes => {
+                            yes_sum = add(yes_sum, ord.remaining_shares);
+                        }
+                        crate::odds_book::OddsOutcome::No => {
+                            no_sum = add(no_sum, ord.remaining_shares);
+                        }
+                    }
+                }
+            }
+            if yes_sum != m.open_interest
+                || no_sum != m.open_interest
+                || m.collateral_escrow != m.open_interest
+            {
+                return Err(Breach::Unruly);
+            }
         }
     }
     Ok(())
@@ -1544,7 +2010,10 @@ fn check_keys_block(before: &State, after: &State) -> Result<(), Breach> {
 /// it left, `effects` what it reported.
 pub fn check_block(before: &State, after: &State, effects: &[Effect]) -> Result<(), Breach> {
     if let [Effect::BlockRefused(why)] = effects {
-        let known = matches!(why, Refusal::WrongHeight | Refusal::TimeWentBack);
+        let known = matches!(
+            why,
+            Refusal::WrongHeight | Refusal::TimeWentBack | Refusal::UnsupportedRulesVersion
+        );
         return if known && before == after {
             Ok(())
         } else {
@@ -1578,7 +2047,8 @@ pub fn check_block(before: &State, after: &State, effects: &[Effect]) -> Result<
                 treasury,
                 ..
             } => {
-                if treasury != miners {
+                let expected_treasury = if p.treasury_equal_credit { *miners } else { 0 };
+                if *treasury != expected_treasury {
                     return Err(Breach::Schedule);
                 }
                 mined = add(mined, *miners);
@@ -1587,6 +2057,9 @@ pub fn check_block(before: &State, after: &State, effects: &[Effect]) -> Result<
                 if *miners > p.minute_pool(*epoch) * p.minutes as Amount {
                     return Err(Breach::Schedule);
                 }
+            }
+            Effect::FeeBurned { amount, .. } => {
+                burned = add(burned, *amount);
             }
             Effect::TablePaid {
                 table,
@@ -1597,18 +2070,25 @@ pub fn check_block(before: &State, after: &State, effects: &[Effect]) -> Result<
                 stakers,
                 ..
             } => {
-                // 7. Exactly the pool less the rake; 0.5% to places, 0.5% to stakers, 1% and the dust burned.
                 let exact = add(add(*paid, *b), add(*places, *stakers)) == *pool;
-                let rake = *places == part(*pool, p.rake_places_bps)
-                    && *stakers == part(*pool, p.rake_stakers_bps)
-                    && *b >= part(*pool, p.rake_burn_bps);
-                // Dust is at most two units for each seat of this table (GDD 9.3; decision 53). A
-                // table seated and paid in one block is held to the most seats a table may have.
-                let dust = *b - part(*pool, p.rake_burn_bps).min(*b);
                 let seats = before
                     .tables
                     .get(table)
                     .map_or(p.max_seats as usize, |t| t.seats.len());
+                let (rake, dust) = if p.fee_router_enabled {
+                    let base_stakers = part(*pool, p.rake_stakers_bps);
+                    let rake = *b == 0
+                        && *places == part(*pool, p.rake_places_bps)
+                        && *stakers >= base_stakers;
+                    let dust = *stakers - base_stakers.min(*stakers);
+                    (rake, dust)
+                } else {
+                    let rake = *places == part(*pool, p.rake_places_bps)
+                        && *stakers == part(*pool, p.rake_stakers_bps)
+                        && *b >= part(*pool, p.rake_burn_bps);
+                    let dust = *b - part(*pool, p.rake_burn_bps).min(*b);
+                    (rake, dust)
+                };
                 if !exact
                     || !rake
                     || dust > p.dust_per_seat * seats as Amount
@@ -1628,25 +2108,34 @@ pub fn check_block(before: &State, after: &State, effects: &[Effect]) -> Result<
                 stakers,
                 rake_by_seat,
             } => {
-                // 7, for a pot-paid table: exactly the pool, the rake charged on the pot (the
-                // chips that changed hands — POKER-HEADSUP §6), and the per-seat ledger
-                // accounting for all of it.
                 let exact = add(add(*paid, *b), add(*places, *stakers)) == *pool;
-                let rake = *places == part(*pot, p.rake_places_bps)
-                    && *stakers == part(*pot, p.rake_stakers_bps)
-                    && *b >= part(*pot, p.rake_burn_bps);
-                let dust = *b - part(*pot, p.rake_burn_bps).min(*b);
                 let seats = before
                     .tables
                     .get(table)
                     .map_or(p.max_seats as usize, |t| t.seats.len());
-                // The per-seat ledger accounts for the rake on the pot; `dust` is division
-                // remainder, not seat rake, and `settle_pot` checks it out of the ledger.
+                let (rake, dust, expected_ledger) = if p.fee_router_enabled {
+                    let base_stakers = part(*pot, p.rake_stakers_bps);
+                    let rake = *b == 0
+                        && *places == part(*pot, p.rake_places_bps)
+                        && *stakers >= base_stakers;
+                    let dust = *stakers - base_stakers.min(*stakers);
+                    (rake, dust, add(*places, base_stakers))
+                } else {
+                    let rake = *places == part(*pot, p.rake_places_bps)
+                        && *stakers == part(*pot, p.rake_stakers_bps)
+                        && *b >= part(*pot, p.rake_burn_bps);
+                    let dust = *b - part(*pot, p.rake_burn_bps).min(*b);
+                    (
+                        rake,
+                        dust,
+                        add(add(part(*pot, p.rake_burn_bps), *places), *stakers),
+                    )
+                };
                 let ledger = rake_by_seat.len() == seats
                     && rake_by_seat
                         .iter()
                         .try_fold(0u128, |s, r| s.checked_add(*r))
-                        == Some(add(add(part(*pot, p.rake_burn_bps), *places), *stakers));
+                        == Some(expected_ledger);
                 if *pot > *pool
                     || !exact
                     || !rake
@@ -2204,14 +2693,32 @@ pub fn check_block(before: &State, after: &State, effects: &[Effect]) -> Result<
         }
     }
     for (key, was) in &before.biz_receipts {
-        if after.biz_receipts.get(key) != Some(was) {
-            return Err(Breach::Biz("a receipt was rewritten"));
+        match after.biz_receipts.get(key) {
+            Some(now) if now == was => {}
+            None if after.height.saturating_sub(was.height)
+                > crate::state::RECEIPT_RETENTION_BLOCKS => {}
+            _ => return Err(Breach::Biz("a receipt was rewritten or pruned early")),
         }
     }
-    // A match's sums only grow and its records only append (RAKE §2.1 receipt semantics).
+    // A match's sums only grow and its records only append while open; completed matches
+    // (`attributed == charged`) are pruned with a `MatchRakeRecorded` effect (D-505).
     for (key, was) in &before.biz_matches {
         let Some(now) = after.biz_matches.get(key) else {
-            return Err(Breach::Biz("a match vanished"));
+            let completed = effects.iter().any(|e| {
+                matches!(
+                    e,
+                    Effect::MatchRakeRecorded {
+                        business,
+                        product,
+                        match_id,
+                        ..
+                    } if (*business, *product, *match_id) == *key
+                )
+            });
+            if !completed {
+                return Err(Breach::Biz("an open match vanished without completion"));
+            }
+            continue;
         };
         if now.charged != was.charged
             || now.attributed < was.attributed
@@ -2283,6 +2790,17 @@ pub fn check_block(before: &State, after: &State, effects: &[Effect]) -> Result<
             ) == core::cmp::Ordering::Less
         {
             return Err(Breach::Spot("spot pool constant product k fell"));
+        }
+    }
+
+    // D-495 vote-escrow locks: unlock timestamp never shortens and early withdrawal is impossible.
+    for (key, was) in &before.ve_locks {
+        let now = after.ve_locks.get(key).copied().unwrap_or_default();
+        if now.amount > 0 && now.unlock_ms < was.unlock_ms {
+            return Err(Breach::VeStaking("vote-escrow lock shortened"));
+        }
+        if now.amount < was.amount && (was.auto_extend || after.time_ms < was.unlock_ms) {
+            return Err(Breach::VeStaking("early vote-escrow unlock"));
         }
     }
     Ok(())

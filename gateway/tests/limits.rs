@@ -58,6 +58,7 @@ fn devnet_limits() -> WebLimits {
         per_address: flag("--web-per-address").parse().unwrap(),
         opens_per_ten_seconds: flag("--web-opens-per-ten-seconds").parse().unwrap(),
         forwarded_by: Vec::new(),
+        allow_ips: Vec::new(),
     }
 }
 
@@ -173,6 +174,33 @@ fn upgrade(port: u16, forwarded: &[&str]) -> String {
     answer
 }
 
+fn http(port: u16, request: &str) -> (String, String) {
+    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    stream.write_all(request.as_bytes()).unwrap();
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).unwrap();
+    let (head, body) = answer.split_once("\r\n\r\n").unwrap();
+    (head.to_string(), body.to_string())
+}
+
+fn post_stats(port: u16, id: u32, forwarded: &[&str]) -> (String, Json) {
+    let ask = format!("{{\"t\":\"stats\",\"id\":{id}}}");
+    let mut request = format!(
+        "POST / HTTP/1.1\r\nHost: gateway\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
+        ask.len()
+    );
+    for line in forwarded {
+        request.push_str(&format!("X-Forwarded-For: {line}\r\n"));
+    }
+    request.push_str("\r\n");
+    request.push_str(&ask);
+    let (head, body) = http(port, &request);
+    (head, Json::parse(&body).expect("the answer is JSON"))
+}
+
 #[test]
 fn five_addresses_at_their_share_cap_cannot_starve_a_sixth() {
     let port = gateway(WebLimits {
@@ -180,6 +208,7 @@ fn five_addresses_at_their_share_cap_cannot_starve_a_sixth() {
         per_address: 48,
         opens_per_ten_seconds: 0,
         forwarded_by: vec![Ipv4Addr::LOCALHOST.into()],
+        allow_ips: Vec::new(),
     });
     let mut held = Vec::new();
     for address in 1..=5 {
@@ -211,6 +240,7 @@ fn connections_that_send_nothing_count_against_their_address_at_once() {
         per_address: 2,
         opens_per_ten_seconds: 0,
         forwarded_by: Vec::new(),
+        allow_ips: Vec::new(),
     });
     let mut idle: Vec<TcpStream> = (0..2)
         .map(|_| TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap())
@@ -233,6 +263,7 @@ fn a_client_cannot_choose_its_address_with_a_header_of_its_own() {
         per_address: 1,
         opens_per_ten_seconds: 0,
         forwarded_by: vec![Ipv4Addr::LOCALHOST.into()],
+        allow_ips: Vec::new(),
     });
     let first = upgrade(port, &["6.6.6.6", "203.0.113.9"]);
     assert!(first.starts_with("HTTP/1.1 101"), "answered {first:?}");
@@ -241,6 +272,79 @@ fn a_client_cannot_choose_its_address_with_a_header_of_its_own() {
     // Another client behind the same proxy is still let in.
     let other = upgrade(port, &["198.51.100.4"]);
     assert!(other.starts_with("HTTP/1.1 101"), "answered {other:?}");
+}
+
+#[test]
+fn http_reads_keep_their_client_window_when_every_answer_closes() {
+    let port = gateway(WebLimits::default());
+    for id in 1..=200 {
+        let (head, reply) = post_stats(port, id, &[]);
+        assert!(head.starts_with("HTTP/1.1 200"), "read {id}: {head}");
+        assert_eq!(reply.get("t").and_then(Json::as_str), Some("stats"));
+    }
+    let (head, reply) = post_stats(port, 201, &[]);
+    assert!(head.starts_with("HTTP/1.1 429"), "read 201: {head}");
+    assert_eq!(reply.get("t").and_then(Json::as_str), Some("refused"));
+    assert_eq!(
+        reply.get("code").and_then(Json::as_str),
+        Some("gateway/quota")
+    );
+    assert_eq!(reply.get("id").and_then(Json::as_int), Some(201));
+}
+
+#[test]
+fn an_allowlisted_address_is_not_read_quota_limited_across_http_connections() {
+    let port = gateway(WebLimits {
+        allow_ips: vec![Ipv4Addr::LOCALHOST.into()],
+        ..WebLimits::default()
+    });
+    for id in 1..=260 {
+        let (head, reply) = post_stats(port, id, &[]);
+        assert!(head.starts_with("HTTP/1.1 200"), "read {id}: {head}");
+        assert_eq!(reply.get("t").and_then(Json::as_str), Some("stats"));
+    }
+}
+
+#[test]
+fn a_trusted_proxys_forwarded_clients_have_independent_read_windows() {
+    let trusted: std::net::IpAddr = "198.51.100.10".parse().unwrap();
+    let port = gateway(WebLimits {
+        connections: 0,
+        per_address: 0,
+        opens_per_ten_seconds: 0,
+        forwarded_by: vec![Ipv4Addr::LOCALHOST.into()],
+        allow_ips: vec![trusted],
+    });
+    let first = ["6.6.6.6, 203.0.113.7"];
+    for id in 1..=200 {
+        let (head, reply) = post_stats(port, id, &first);
+        assert!(head.starts_with("HTTP/1.1 200"), "first read {id}: {head}");
+        assert_eq!(reply.get("t").and_then(Json::as_str), Some("stats"));
+    }
+    let (head, reply) = post_stats(port, 201, &first);
+    assert!(
+        head.starts_with("HTTP/1.1 429"),
+        "first client's 201st read: {head}"
+    );
+    assert_eq!(
+        reply.get("code").and_then(Json::as_str),
+        Some("gateway/quota")
+    );
+    // The last hop named the client, so a different last hop has its own window.
+    let second = ["6.6.6.6, 203.0.113.8"];
+    let (head, reply) = post_stats(port, 202, &second);
+    assert!(head.starts_with("HTTP/1.1 200"), "second client: {head}");
+    assert_eq!(reply.get("t").and_then(Json::as_str), Some("stats"));
+    // An allowlisted forwarded client is exempt even though the proxy itself is not.
+    let internal = ["6.6.6.6, 198.51.100.10"];
+    for id in 203..=420 {
+        let (head, reply) = post_stats(port, id, &internal);
+        assert!(
+            head.starts_with("HTTP/1.1 200"),
+            "allowlisted read {id}: {head}"
+        );
+        assert_eq!(reply.get("t").and_then(Json::as_str), Some("stats"));
+    }
 }
 
 #[test]
@@ -276,7 +380,7 @@ fn a_head_sent_a_byte_at_a_time_is_cut_off_at_one_deadline() {
     assert!(began.elapsed() < Duration::from_secs(13));
 }
 
-fn tcp_gateway() -> u16 {
+fn tcp_gateway_with_limits(limits: WebLimits) -> u16 {
     let local = Local {
         validators: 4,
         players: 4,
@@ -293,8 +397,102 @@ fn tcp_gateway() -> u16 {
     let hub = Hub::new(Sim::new(local).chain.clone());
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let port = listener.local_addr().unwrap().port();
-    hub.serve(listener);
+    hub.serve_with_limits(listener, limits);
     port
+}
+
+fn tcp_gateway() -> u16 {
+    tcp_gateway_with_limits(WebLimits::default())
+}
+
+fn assert_raw_tcp_rejected(port: u16) {
+    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let mut byte = [0u8; 1];
+    match stream.read(&mut byte) {
+        Ok(0) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {}
+        other => panic!("an over-limit raw TCP connection was not closed at once: {other:?}"),
+    }
+}
+
+fn assert_raw_tcp_stats(port: u16) -> TcpStream {
+    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    stream.write_all(b"{\"t\":\"stats\"}\n").unwrap();
+    let mut answer = String::new();
+    while !answer.ends_with('\n') {
+        let mut buf = [0u8; 2048];
+        let n = stream.read(&mut buf).unwrap();
+        assert!(n > 0, "the gateway closed before answering stats");
+        answer.push_str(std::str::from_utf8(&buf[..n]).unwrap());
+    }
+    assert!(answer.contains("\"t\":\"stats\""), "answered {answer:?}");
+    stream
+}
+
+#[test]
+fn raw_tcp_connections_past_the_total_cap_are_closed_before_a_thread() {
+    let port = tcp_gateway_with_limits(WebLimits {
+        connections: 1,
+        per_address: 0,
+        opens_per_ten_seconds: 0,
+        forwarded_by: Vec::new(),
+        allow_ips: Vec::new(),
+    });
+    let _held = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+    thread::sleep(Duration::from_millis(200));
+    assert_raw_tcp_rejected(port);
+}
+
+#[test]
+fn raw_tcp_connections_past_the_per_address_cap_are_closed_before_a_thread() {
+    let port = tcp_gateway_with_limits(WebLimits {
+        connections: 20,
+        per_address: 1,
+        opens_per_ten_seconds: 0,
+        forwarded_by: Vec::new(),
+        allow_ips: Vec::new(),
+    });
+    let _held = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+    thread::sleep(Duration::from_millis(200));
+    assert_raw_tcp_rejected(port);
+}
+
+#[test]
+fn raw_tcp_allowlisted_addresses_skip_address_caps_but_not_the_total_cap() {
+    let port = tcp_gateway_with_limits(WebLimits {
+        connections: 2,
+        per_address: 1,
+        opens_per_ten_seconds: 1,
+        forwarded_by: Vec::new(),
+        allow_ips: vec![Ipv4Addr::LOCALHOST.into()],
+    });
+    // With connections 2 the share cap is also one place, so the second accepted socket proves
+    // the allowlist exempts the share, per-address and opening caps together.
+    let _first = assert_raw_tcp_stats(port);
+    let _second = assert_raw_tcp_stats(port);
+    assert_raw_tcp_rejected(port);
+}
+
+#[test]
+fn raw_tcp_opening_storms_are_closed_before_a_thread_even_after_sockets_close() {
+    let port = tcp_gateway_with_limits(WebLimits {
+        connections: 20,
+        per_address: 0,
+        opens_per_ten_seconds: 1,
+        forwarded_by: Vec::new(),
+        allow_ips: Vec::new(),
+    });
+    {
+        let _first = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        thread::sleep(Duration::from_millis(200));
+    }
+    assert_raw_tcp_rejected(port);
 }
 
 /// The TCP front's request lines are bounded (`hub::MAX_LINE`): a line past it ends the

@@ -31,6 +31,30 @@ const MILLION: Amount = 1_000_000 * MINE;
 fn d307_params() -> Params {
     let mut p = Params::settled(keys(), GENESIS_MS);
     p.pool_top_bps = 0;
+    // D-307 split mechanics tests exercise transferable PERP/EDGE spot pools and exact fee
+    // routing; V2 genesis receipt rules and 50% fee burn are tested in `rules_economy_v2.rs`.
+    p.receipts_non_transferable = false;
+    p.fee_burn_bps = 0;
+    p.fee_router_enabled = false;
+    p.drop_graduation_enabled = false;
+    p.investors_mine += p.spot_genesis_total_mine();
+    p.spot_genesis_pool_mine = 0;
+    p.perp_oi_cap_bps_of_depth = 0;
+    p.perp_house_mine = 25 * MILLION;
+    p.grad_treasury_mine -= 25 * MILLION;
+    p.perp_lp_target = 0;
+    p.perp_mark_daily_clamp_bps = 0;
+    p.daily_fee_mint_cap_per_account = 0;
+    p.fee_mint_twap_bps = 0;
+    p.fee_mint_lock_days = 0;
+    p.house_edge_lock_days = 0;
+    p.house_max_edge_mint_bps = 0;
+    p.house.lp_target = 0;
+    p.house.k_min = 700_000 * MINE;
+    p.forward.position_bps = 0;
+    p.forward.open_cap_bps = 0;
+    p.forward.trade_cap_bps = 0;
+    p.forward.cap_gross_payout_at_twice_margin = false;
     p
 }
 
@@ -101,7 +125,7 @@ fn perp_rules() -> PerpRules {
         payout: Some(PayoutConvention::LinearReturn),
         issuance: Some(PerpIssuance {
             timing: IssuanceTiming::AtSettle,
-            basis: IssuanceBasis::SettledLoss,
+            basis: IssuanceBasis::ExpectedCost,
         }),
         min_position_margin: 50 * MINE,
         admission_stop_trigger: 25,
@@ -153,7 +177,7 @@ fn seed_edge_spot_pool(s: &mut State, lp: AccountId, mine_in: Amount, edge_in: A
 
 #[test]
 fn genesis_conserves_one_billion_across_d307_trade_split() {
-    let p = d307_params();
+    let p = Params::settled(keys(), GENESIS_MS);
     let s = State::genesis(p.clone()).expect("D-307 genesis");
     check_state(&s).expect("genesis invariants");
 
@@ -166,19 +190,43 @@ fn genesis_conserves_one_billion_across_d307_trade_split() {
         + s.rule_balance(RuleAccount::MarketReserve);
     let spot_liq = s.rule_balance(RuleAccount::Liquidity);
     let mm_guard = s.rule_balance(RuleAccount::MarketMaker);
+    let spot_pools: Amount = s.spot_pools.values().map(|sp| sp.mine_reserve).sum();
 
-    assert_eq!(edge, 40 * MILLION);
-    assert_eq!(perp, 35 * MILLION);
+    assert_eq!(edge, 0);
+    assert_eq!(perp, 0);
     assert_eq!(ndf, 10 * MILLION);
-    assert_eq!(spot_liq, 10 * MILLION);
+    assert_eq!(spot_liq, 0);
+    let grad_treasury = s.rule_balance(RuleAccount::GraduationTreasury);
+    assert_eq!(grad_treasury, 80 * MILLION);
     assert_eq!(mm_guard, 5 * MILLION);
-    assert_eq!(edge + perp + ndf + spot_liq + mm_guard, 100 * MILLION);
+    assert_eq!(spot_pools, 0);
+    let treasury_gen = s.rule_balance(RuleAccount::HeldBack);
+    let bots_gen = s.rule_balance(RuleAccount::Bots);
+    assert_eq!(treasury_gen, 3 * MILLION);
+    assert_eq!(bots_gen, 2 * MILLION);
+    assert_eq!(
+        edge + perp
+            + ndf
+            + spot_liq
+            + grad_treasury
+            + mm_guard
+            + spot_pools
+            + treasury_gen
+            + bots_gen,
+        100 * MILLION
+    );
+    assert_eq!(s.rule_balance(RuleAccount::LossClaim), 50 * MILLION);
+    assert_eq!(s.rule_balance(RuleAccount::Season1Points), 100 * MILLION);
     assert_eq!(s.rule_balance(RuleAccount::Investors), 300 * MILLION);
     assert_eq!(s.rule_balance(RuleAccount::Team), 300 * MILLION);
-    assert_eq!(2 * p.mined_cap, 300 * MILLION);
-    assert_eq!(total_mine(&s), 700 * MILLION);
-    assert_eq!(issued_mine(&s), 700 * MILLION);
-    assert_eq!(total_mine(&s) + 2 * p.mined_cap, 1_000 * MILLION);
+    assert_eq!(p.mined_cap, 150 * MILLION);
+    // D-497 + D-432: 850M + 1.89M faucet reserve issued at genesis + 148.11M mineable = 1B.
+    assert_eq!(total_mine(&s), 850 * MILLION + p.faucet_reserve);
+    assert_eq!(issued_mine(&s), 850 * MILLION + p.faucet_reserve);
+    assert_eq!(
+        total_mine(&s) + p.effective_mined_cap(),
+        1_000 * MILLION
+    );
 }
 
 #[test]

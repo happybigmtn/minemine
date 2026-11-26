@@ -16,6 +16,7 @@ impl State {
                 id,
                 Account {
                     born_day: day,
+                    credits_day: day,
                     ..Account::default()
                 },
             );
@@ -40,12 +41,15 @@ impl State {
     /// key that claims an hour it did not work from spending more than it ever earned honestly
     /// before its check voids the hour.
     pub(crate) fn debit(&mut self, id: AccountId, amount: Amount) -> Result<(), Refusal> {
+        if self.custody.contains_key(&id) {
+            return Err(Refusal::NotAllowed);
+        }
+        self.debit_custody(id, amount)
+    }
+
+    pub(crate) fn debit_custody(&mut self, id: AccountId, amount: Amount) -> Result<(), Refusal> {
         let account = self.accounts.get_mut(&id).ok_or(Refusal::NoAccount)?;
-        let unchecked = spendable_unchecked(account, amount)?;
-        account.fresh -= unchecked;
-        account.in_play = add(account.in_play, unchecked);
-        account.mine -= amount;
-        Ok(())
+        debit_account(account, amount)
     }
 
     /// Adds mined MINE whose hour's check has passed without having landed first (an account
@@ -144,8 +148,18 @@ impl State {
 
     /// Whether an account earns and holds no Embers.
     pub(crate) fn is_barred(&self, id: &AccountId) -> bool {
-        self.barred.contains(id)
+        self.barred.contains(id) || self.custody.contains_key(id)
     }
+}
+
+/// Debits `amount` ordinary MINE from `account`, moving up to `spendable_unchecked` from `fresh`
+/// into `in_play` and refusing `Insufficient` without mutation if `account` cannot spend `amount`.
+pub(crate) fn debit_account(account: &mut Account, amount: Amount) -> Result<(), Refusal> {
+    let unchecked = spendable_unchecked(account, amount)?;
+    account.fresh -= unchecked;
+    account.in_play = add(account.in_play, unchecked);
+    account.mine -= amount;
+    Ok(())
 }
 
 /// How much of a debit of `amount` from `account` is unchecked MINE, or `Insufficient` if the
